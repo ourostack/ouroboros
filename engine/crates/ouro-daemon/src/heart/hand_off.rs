@@ -13,6 +13,7 @@
 //! that restarts cut off wakes the agent first, and is left to the board only if that tells nobody.
 
 use crate::heart::asks::{self, WaitsFor};
+use crate::heart::looks;
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
 use ouro_arc::{
@@ -375,7 +376,7 @@ fn is_own(id: &str, job: &HandOff, task: &ScheduledTask) -> bool {
             || task.created_by_session.as_deref().and_then(job_in) == Some(id))
 }
 
-/// The session that what tells of cut-off `task` comes from. A reminder a job set for a chat isn't
+/// The session that what tells of lost `task` comes from. A reminder a job set for a chat isn't
 /// the job's to go on by, so it comes from where the first job did, and outlives a cancelled one.
 pub(crate) fn notice_from(arc: &ArcStore, task: &ScheduledTask) -> Option<String> {
     let mut from = task.created_by_session.clone()?;
@@ -548,11 +549,12 @@ fn waits(arc: &ArcStore, id: &str, job: &HandOff) -> ouro_arc::Result<bool> {
 }
 
 /// Whether task `id` is a handed-off job, the wake that tells of one, or what tells of a wake that
-/// was cut off.
+/// was lost.
 ///
 /// The id says so, because another machine has the wake without the record of its job.
 pub(crate) fn is_of_one(id: &str) -> bool {
-    let id = id.strip_prefix(super::scheduler::CUT_OFF).unwrap_or(id);
+    let id = id.strip_prefix(super::scheduler::LOST).unwrap_or(id);
+    let id = id.strip_prefix(super::scheduler::REFUSED).unwrap_or(id);
     id.strip_prefix("wake-").unwrap_or(id).starts_with(PREFIX)
 }
 
@@ -1902,19 +1904,33 @@ fn wake(
     Ok(())
 }
 
-/// Reminder `wake_id`, or what tells that it was cut off, won't run again and told nobody, which the
+/// Whether `id` is the reminder of a handed-off job, or what tells of a lost one, whose job is known
+/// here. If nobody hears it, [`wake_lost`] leaves it to the board. Another machine that took it over
+/// has no board for it.
+pub(crate) fn goes_on_board(arc: &ArcStore, id: &str) -> bool {
+    job_of_wake(id).is_some_and(|(_, job)| {
+        let task = arc.get_scheduled_task(job).ok().flatten();
+        let here = |t: ScheduledTask| !arc.elsewhere()(t.machine_id.as_deref());
+        of(arc, job).is_some() && task.is_some_and(|t| here(t.body))
+    })
+}
+
+/// The reminder `id` is or tells of, and the job it is about.
+fn job_of_wake(id: &str) -> Option<(&str, &str)> {
+    // What tells of a lost reminder has its id, and when that was.
+    let wake = id
+        .strip_prefix(super::scheduler::LOST)
+        .and_then(|rest| rest.rsplit_once('-'))
+        .map_or(id, |(wake, _)| wake);
+    let (job, _) = wake.strip_prefix("wake-")?.rsplit_once('-')?;
+    Some((wake, job))
+}
+
+/// Reminder `wake_id`, or what tells that it was lost, won't run again and told nobody, which the
 /// board then shows. Kept before it is settled, so a restart between the two loses nothing. A
 /// reminder of anything but a handed-off job is left as it is.
 pub(crate) fn wake_lost(arc: &ArcStore, wake_id: &str, now_ms: u64) -> Result<(), String> {
-    // What tells of a reminder that was cut off has its id, and when that was.
-    let wake_id = wake_id
-        .strip_prefix(super::scheduler::CUT_OFF)
-        .and_then(|rest| rest.rsplit_once('-'))
-        .map_or(wake_id, |(wake, _)| wake);
-    let Some((id, _)) = wake_id
-        .strip_prefix("wake-")
-        .and_then(|rest| rest.rsplit_once('-'))
-    else {
+    let Some((wake_id, id)) = job_of_wake(wake_id) else {
         return Ok(());
     };
     let job = arc.get_record(KIND_HAND_OFFS, id);
@@ -1973,7 +1989,7 @@ pub(crate) fn unheard(arc: &ArcStore) -> Vec<Unheard> {
 
 /// Whether the model has answered since `history` showed the text beginning with `head`; `None`
 /// when it doesn't show it.
-fn answered(history: &[Message], head: &str) -> Option<bool> {
+pub(super) fn answered(history: &[Message], head: &str) -> Option<bool> {
     answered_since(history, |text| text.starts_with(head))
 }
 
@@ -2018,7 +2034,7 @@ fn running_turns() -> MutexGuard<'static, Running> {
 
 /// Whether a turn runs in `session` that may hear what a job with `trust` says. One left behind for
 /// dead may never return, so it hears nothing.
-fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust) -> bool {
+pub(super) fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust) -> bool {
     runs(arc, session, |turn| turn.trust >= trust)
 }
 
@@ -2034,8 +2050,8 @@ fn runs(arc: &ArcStore, session: &str, like: impl Fn(&RunningTurn) -> bool) -> b
         .is_some_and(|turns| turns.iter().any(|t| like(t) && !t.turn.is_abandoned()))
 }
 
-/// A running turn's hold on the news of the jobs its chat handed off, and on what its own job is
-/// told, until it is dropped.
+/// A running turn's hold on the news of the jobs its chat handed off, on what its slow looks
+/// found ([`looks`]), and on what its own job is told, until it is dropped.
 pub(crate) struct InTurn<'a> {
     arc: &'a ArcStore,
     redactor: &'a SecretRedactor,
@@ -2112,7 +2128,8 @@ impl<'a> InTurn<'a> {
         {
             self.read.store(told(&job, &task.body), Ordering::SeqCst);
         }
-        let news = news(self.arc, &self.key.1, self.trust, history);
+        let mut news = news(self.arc, &self.key.1, self.trust, history);
+        news.extend(looks::news(self.arc, &self.key.1, self.trust, history));
         news.iter().map(|text| self.redactor.redact(text)).collect()
     }
 
@@ -2162,6 +2179,7 @@ impl<'a> InTurn<'a> {
         }
         if !refused {
             settle(self.arc, session, self.trust, history);
+            looks::settle(self.arc, session, self.trust, history);
         }
     }
 }
@@ -2499,6 +2517,7 @@ mod tests {
             "handoff-1",
             "wake-handoff-1-1",
             "cut-off-wake-handoff-1-1-5",
+            "cut-off-refused-wake-handoff-1-1-5",
         ] {
             assert!(is_of_one(id), "{id}");
         }

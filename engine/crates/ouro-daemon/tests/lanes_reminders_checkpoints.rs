@@ -647,7 +647,17 @@ fn a_reminder_answered_only_in_prose_is_retried_then_reported_undelivered() {
     // Attempt 3 is the last: the reminder fails with one diagnostic and never runs again.
     clock.advance(300_000);
     let third = scheduler.tick();
-    assert_eq!(third.tasks_ran, ["rem-prose"]);
+    // The agent hears of it once, in a turn of its own.
+    let [ran, told] = &third.tasks_ran[..] else {
+        panic!("{third:?}");
+    };
+    assert_eq!(ran, "rem-prose");
+    assert!(told.starts_with("cut-off-rem-prose-"), "{told}");
+    let prompt = model.prompts().pop().unwrap();
+    assert!(
+        prompt.contains("teams conversation `conv-owner`"),
+        "{prompt}"
+    );
     assert_eq!(third.errors.len(), 1, "{:?}", third.errors);
     let diagnostic = &third.errors[0];
     assert!(
@@ -673,7 +683,7 @@ fn a_reminder_answered_only_in_prose_is_retried_then_reported_undelivered() {
 
     clock.advance(24 * 3_600_000);
     assert!(scheduler.tick().tasks_ran.is_empty());
-    assert_eq!(model.count(), 3);
+    assert_eq!(model.count(), 4);
     let receipts = store.list_habit_receipts(Some("rem-prose")).unwrap();
     assert_eq!(receipts.len(), 3);
     assert!(receipts.iter().all(|r| r.outcome == "undelivered"));
@@ -757,8 +767,69 @@ fn a_handed_reminder_lost_before_the_first_checkpoint_is_not_saved_by_a_reaction
         store.latest_habit_receipt("lost").unwrap().unwrap().outcome,
         "undelivered"
     );
-    assert!(scheduler.tick().errors.is_empty());
-    assert_eq!(model.count(), 0);
+    // The chat never settled it, so nothing else tells the agent.
+    assert_eq!(failed.tasks_ran, ["cut-off-lost-1000"]);
+    assert_eq!(model.count(), 1);
+    let prompt = model.prompts().pop().unwrap();
+    for says in ["nothing shows that it was said", "`conv-owner`"] {
+        assert!(prompt.contains(says), "{says}: {prompt}");
+    }
+    clock.advance(24 * 3_600_000);
+    assert!(scheduler.tick().tasks_ran.is_empty());
+}
+
+/// The daemon stopped before it noted the hand-off, and the next one can't write the wake at first.
+#[test]
+fn a_lost_handed_reminder_is_told_of_once_the_wake_can_be_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "full-agent", json!({}));
+    let clock = Arc::new(ManualClock::new(1_000));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let store = daemon.arc_store().unwrap();
+    let task = reminder("full", 1_000);
+    store.create_scheduled_task(&task).unwrap();
+    (store
+        .claim_due_scheduled_task(1_000, "old", false, &[])
+        .unwrap())
+    .unwrap();
+    let run = "scheduled:full:1000";
+    let event = |key, payload| InboundEvent {
+        transport: "test",
+        idempotency_key: key,
+        payload,
+    };
+    let (of_run, of_relay) = (json!({"session": "scheduled:full"}), json!({}));
+    store.record_inbound(&event(run, &of_run), 1_000).unwrap();
+    store.begin_turn(run, 3, 1_000).unwrap();
+    let relay = event("relay", &of_relay);
+    (store.record_inbound_for_reminder(&relay, 1_000, Some((run, "send")))).unwrap();
+    store.fail_turn("relay", "the sense gave up", 0).unwrap();
+    store.complete_turn(run).unwrap();
+
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_wake BEFORE INSERT ON scheduled_tasks \
+         BEGIN SELECT RAISE(ABORT, 'no room'); END",
+    )
+    .unwrap();
+    let model = ScriptedModel::replying("I'll look.");
+    let scheduler = BackgroundScheduler::new(daemon, model.clone(), SchedulerConfig::default());
+    for _ in 0..2 {
+        let stuck = scheduler.tick();
+        assert!(
+            stuck.errors.iter().any(|e| e.contains("no room")),
+            "{stuck:?}"
+        );
+    }
+    db.execute_batch("DROP TRIGGER no_wake").unwrap();
+    for _ in 0..3 {
+        clock.advance(600_000);
+        scheduler.tick();
+    }
+    let status = |id: &str| store.get_scheduled_task(id).unwrap().unwrap().body.status;
+    assert_eq!(status("full"), "failed");
+    assert_eq!(status("cut-off-full-1000"), "completed");
+    assert_eq!(model.count(), 1);
 }
 
 #[test]

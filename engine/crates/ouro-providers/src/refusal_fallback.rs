@@ -38,20 +38,18 @@ fn names_no_category(outcome: &str) -> bool {
     ModelError::refusal(outcome).is_some()
 }
 
-/// The maker's own models that its docs permit for a refusal of `model` with `category` and that are
-/// asked first, best first and with `-` for `.`. The newest Opus comes first because the owner of this
-/// harness chose so on 2027-01-01, from what had answered him. The docs send `cyber` to Opus 4.8
-/// instead, which is in [`further`]:
+/// The maker's own models asked first for a refusal of `model` with `category`, best first and with
+/// `-` for `.`. For every Opus the newest ones come first because the owner of this harness chose so on
+/// 2027-01-01, from what had answered him. The docs permit an older model in place of a newer one, not
+/// the other way round, and send `cyber` to Opus 4.8, which is in [`further`]:
 /// <https://support.claude.com/en/articles/16049681-why-claude-switched-models-in-your-conversation-with-opus-models>.
 fn permitted(model: &str, category: &str) -> &'static [&'static str] {
     match (model, category) {
-        ("claude-opus-5-6", _) => &["claude-opus-5-5", "claude-opus-5"],
-        ("claude-opus-5-5" | "claude-fable-5-2" | "claude-fable-5-1" | "claude-fable-5", _) => {
-            &["claude-opus-5"]
-        }
+        ("claude-fable-5-2" | "claude-fable-5-1" | "claude-fable-5", _) => &["claude-opus-5"],
         ("claude-sonnet-5-6", "bio" | "cryptanalysis") => &["claude-sonnet-5-5", "claude-sonnet-5"],
         ("claude-sonnet-5-6", _) => &["claude-sonnet-5", "claude-sonnet-5-5"],
         ("claude-sonnet-5-5", _) => &["claude-sonnet-5"],
+        _ if model.starts_with("claude-opus-") => &["claude-opus-5-5", "claude-opus-5"],
         _ => &[],
     }
 }
@@ -59,16 +57,17 @@ fn permitted(model: &str, category: &str) -> &'static [&'static str] {
 /// The families asked after those, each by its strongest model, in the order the same owner chose.
 const NEXT_FAMILIES: [&str; 2] = ["gpt-astra", "gpt-sol"];
 
-/// More of the maker's own, asked after those. Opus 4.8 is on the docs' permitted list, the others
-/// aren't. That list binds only the docs' own fallback and credit tokens: "A retry with no token can
-/// go to any model", and ours carry none. The docs send a Sonnet's `cyber` to Sonnet 5.
+/// More of the maker's own, asked after those. Opus 4.8 is on the docs' permitted list for a newer
+/// Opus, the others aren't. That list binds only the docs' own fallback and credit tokens: "A retry
+/// with no token can go to any model", and ours carry none. The docs send a Sonnet's `cyber` to
+/// Sonnet 5.
 fn further(model: &str, category: &str) -> &'static [&'static str] {
-    let documented = model.starts_with("claude-opus-5") || model.starts_with("claude-fable-5");
+    let has_4_8 = model.starts_with("claude-opus-") || model.starts_with("claude-fable-5");
     match category {
         _ if !model.starts_with("claude-") => &[],
-        "cyber" if documented => &[OPUS_4_8, "claude-opus-4-6", "claude-sonnet-5"],
+        "cyber" if has_4_8 => &[OPUS_4_8, "claude-opus-4-6", "claude-sonnet-5"],
         "cyber" => &["claude-opus-4-6", "claude-sonnet-5"],
-        _ if documented => &[OPUS_4_8, "claude-opus-4-6"],
+        _ if has_4_8 => &[OPUS_4_8, "claude-opus-4-6"],
         _ => &["claude-opus-4-6"],
     }
 }
@@ -354,7 +353,7 @@ mod tests {
             for (model, newer) in [
                 ("claude-opus-5.6", &["claude-opus-5.5", "claude-opus-5"][..]),
                 ("claude-opus-5.5", &["claude-opus-5"]),
-                ("claude-opus-5", &[]),
+                ("claude-opus-5", &["claude-opus-5.5"]),
             ] {
                 let blocked = ModelError::Refused(category.into());
                 let (order, _) = asked(model, &[blocked], Some(offered.clone()));
@@ -363,6 +362,17 @@ mod tests {
                 assert_eq!(order[1..], expect, "{model} {category}");
             }
         }
+        let (order, _) = asked("claude-opus-4.6", &[cyber()], Some(offered));
+        let expect = [
+            "claude-opus-5.5",
+            "claude-opus-5",
+            "gpt-6.3-astra",
+            "gpt-6.1-sol",
+            "claude-opus-4.8",
+            "claude-sonnet-5",
+            "grok-4.7",
+        ];
+        assert_eq!(order[1..], expect);
         let sonnets = listed(&[
             ("claude-sonnet-5.6", "Anthropic", 2),
             ("claude-sonnet-5", "Anthropic", 0),

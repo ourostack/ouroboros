@@ -11,6 +11,7 @@ import { isGuest } from "../repertoire/guest-tools";
 import { findToolsSkillNote } from "../repertoire/skill-search";
 import { declaredTools } from "../repertoire/skill-summaries";
 import { APPROVAL_UNAVAILABLE_REJECTION, approvalPolicyForToolName, classifyApprovalForInvocation, executeTool, preflightToolCall, summarizeArgs, buildToolResultSummary, selectToolsForChannel, reduceToolSelection, ToolSelectionError, riskProfileForToolName, resolveToolDefinition, turnAdmitsTool } from "../repertoire/tools";
+import { collectResultNotes, splitResultNotes } from "../repertoire/result-notes";
 import { shellCommandLooksUp } from "../repertoire/guardrails";
 import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelection } from "../repertoire/tools-base";
 import { withCode } from "../repertoire/tools-base";
@@ -1776,23 +1777,28 @@ export function fitRequestBytes(
   dropImages(current, messages.length)
 
   // Last: the current turn's own tool results, longest first, cut to what fits.
-  while (bytes > budget) {
-    let longest = -1
-    for (let index = current; index < messages.length; index++) {
-      const message = messages[index]
-      if (message.role !== "tool" || typeof message.content !== "string") continue
-      if (longest === -1 || (message.content.length > (messages[longest].content as string).length)) longest = index
+  // The product's notes after them stay whole, unless the request can't fit with them.
+  const shortenResults = (split: (content: string) => { result: string; notes: string }): void => {
+    while (bytes > budget) {
+      let longest = -1
+      let parts = { result: "", notes: "" }
+      for (let index = current; index < messages.length; index++) {
+        const message = messages[index]
+        if (message.role !== "tool" || typeof message.content !== "string") continue
+        const candidate = split(message.content)
+        if (longest === -1 || candidate.result.length > parts.result.length) [longest, parts] = [index, candidate]
+      }
+      if (longest === -1) break
+      const { result, notes } = parts
+      const keep = Math.max(0, result.length - (bytes - budget) - 200)
+      const shortened = `${result.slice(0, keep)}\n[result cut here: the rest was ${result.length - keep} characters, over the provider's request size limit]`
+      if (shortened.length >= result.length) break
+      replace(longest, { ...messages[longest], content: `${shortened}${notes}` } as OpenAI.ChatCompletionToolMessageParam)
+      fitted.resultsShortened += 1
     }
-    if (longest === -1) break
-    const message = messages[longest] as OpenAI.ChatCompletionToolMessageParam & { content: string }
-    const over = bytes - budget
-    const keep = Math.max(0, message.content.length - over - 200)
-    if (keep >= message.content.length) break
-    const content = `${message.content.slice(0, keep)}\n[result cut here: the rest was ${message.content.length - keep} characters, over the provider's request size limit]`
-    if (content.length >= message.content.length) break
-    replace(longest, { ...message, content })
-    fitted.resultsShortened += 1
   }
+  shortenResults(splitResultNotes)
+  shortenResults((content) => ({ result: content, notes: "" }))
   return done()
 }
 
@@ -3410,13 +3416,14 @@ async function runCountedTurn(
           let terminalResult: string
           let terminalSucceeded = false
           let terminalRefused = false
+          const terminalNotes = collectResultNotes()
           try {
             if (options?.execTool && !relationship) {
               await callbacks.onToolDispatch?.(soleTerminalCall.name)
-              terminalResult = await options.execTool(soleTerminalCall.name, terminalArgs, trustedToolContext)
+              terminalResult = await options.execTool(soleTerminalCall.name, terminalArgs, terminalNotes.into(trustedToolContext))
               terminalSucceeded = true
             } else {
-              const execution = await executeTool(soleTerminalCall.name, terminalArgs, withDispatchNotice(augmentedToolContext, soleTerminalCall.name), options?.execTool)
+              const execution = await executeTool(soleTerminalCall.name, terminalArgs, terminalNotes.into(withDispatchNotice(augmentedToolContext, soleTerminalCall.name)), options?.execTool)
               terminalResult = "error" in execution
                 ? `error: ${execution.error instanceof Error ? execution.error.message : String(execution.error)}`
                 : execution.text
@@ -3433,7 +3440,7 @@ async function runCountedTurn(
           )
           pushGenerated(msg)
           const shieldedTerminalResult = shieldDelegatedBanner(terminalResult)
-          const receipt = terminalRefused ? neverRan(shieldedTerminalResult) : shieldedTerminalResult
+          const receipt = terminalNotes.after(terminalRefused ? neverRan(shieldedTerminalResult) : shieldedTerminalResult)
           pushGenerated({ role: "tool", tool_call_id: soleTerminalCall.id, content: receipt })
           providerRuntime.appendToolOutput(soleTerminalCall.id, receipt)
           callbacks.onTextChunk(terminalResult)
@@ -4205,8 +4212,9 @@ async function runCountedTurn(
           // Only an explicit pre-handler refusal proves nothing ran. An exception leaves dispatch unknown.
           let invoked: boolean | undefined;
           const toolImages: ToolResultImage[] = [];
+          const resultNotes = collectResultNotes();
           const withToolImageSink = (context: ToolContext | undefined): ToolContext | undefined => context
-            ? { ...context, attachToolImages: (images: ToolResultImage[]) => { toolImages.push(...images) } }
+            ? { ...context, attachToolImages: (images: ToolResultImage[]) => { toolImages.push(...images) }, attachResultNote: resultNotes.attach }
             : context;
           try {
             const routineActionSelection = approvalCalls.find((entry) => entry.call.id === tc.id)?.routineActionSelection
@@ -4261,7 +4269,7 @@ async function runCountedTurn(
           if (recordToolOutcome(toolLoopState, tc.name, args, fittedResult, success, bringsChange, answerSaysItFailed(tc.name, toolResult), toolResult)) lastProgressIteration = providerIterations
           // A refused report comes back as text with an error code; only one that was filed or saved ends the tries.
           if (success && stepReportIteration !== null && tc.name === "report_failure" && !FAILURE_CODE.test(toolResult)) wrapUpReportTries = WRAP_UP_REPORT_TRIES
-          const modelResult = withBudgetNote(invoked === false ? neverRan(fittedResult) : fittedResult, isLastCall(tc), candidateToolNames)
+          const modelResult = withBudgetNote(resultNotes.after(invoked === false ? neverRan(fittedResult) : fittedResult), isLastCall(tc), candidateToolNames)
           pushGenerated({ role: "tool", tool_call_id: tc.id, content: modelResult });
           providerRuntime.appendToolOutput(tc.id, modelResult);
           if (!success) augmentedToolContext?.habitSession?.recordError?.(toolResult);

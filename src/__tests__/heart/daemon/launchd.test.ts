@@ -10,6 +10,7 @@ import {
   ForeignDaemonJobError,
   uninstallLaunchAgent,
   isDaemonInstalled,
+  keepsV1Running,
   DAEMON_PLIST_LABEL,
   writeLaunchAgentPlist,
 } from "../../../heart/daemon/launchd"
@@ -283,6 +284,15 @@ describe("launchd daemon management", () => {
       expect(foreignDaemonProgram(job(v1Loaded, v1Plist))).toBeNull()
       expect(foreignDaemonProgram(job("no job here", "old-plist"))).toBeNull()
       expect(foreignDaemonProgram(job(null, "<key>ProgramArguments</key><array></array>"))).toBeNull()
+    })
+
+    it("takes the loaded job for v1's only on the socket asked about", () => {
+      const withSocket = v1Loaded.replace("daemon-entry.js", "daemon-entry.js\n\t\t--socket\n\t\t/tmp/ouroboros-daemon.sock")
+      expect(keepsV1Running(job(withSocket, v1Plist), "/tmp/ouroboros-daemon.sock")).toBe(true)
+      expect(keepsV1Running(job(withSocket, v1Plist), "/tmp/a-test.sock")).toBe(false)
+      expect(keepsV1Running(job(null, v1Plist), "/tmp/ouroboros-daemon.sock")).toBe(false)
+      expect(keepsV1Running(job("no job here", v1Plist), "/tmp/ouroboros-daemon.sock")).toBe(false)
+      expect(keepsV1Running(job(withSocket, v2Plist), "/tmp/ouroboros-daemon.sock")).toBe(false)
     })
 
     it("refuses to write the plist over ouro-v2's job and says how to run both", () => {

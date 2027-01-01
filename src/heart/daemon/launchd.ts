@@ -50,6 +50,12 @@ export function foreignDaemonProgram(job: DaemonJobView): string | null {
   return null
 }
 
+/** Whether launchd keeps v1's daemon for `socketPath` running. The label is one per login, so a daemon on another socket, such as a test's, isn't it. */
+export function keepsV1Running(job: DaemonJobView, socketPath: string): boolean {
+  const args = programArguments(job.loaded() ?? "") ?? []
+  return args.some((arg, index) => arg === "--socket" && args[index + 1] === socketPath) && foreignDaemonProgram(job) === null
+}
+
 /** Thrown instead of writing over another program's job under {@link DAEMON_PLIST_LABEL}. */
 export class ForeignDaemonJobError extends Error {
   constructor(readonly program: string) {

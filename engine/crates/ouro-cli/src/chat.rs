@@ -3348,7 +3348,7 @@ should-not-run
             "approvals: none pending",
             "usage: /approve <approval-id>; `/approvals` lists the ones waiting",
             "no approval `nope` is waiting; `/approvals` lists the ones that are",
-            "  work    green  nothing stuck",
+            "  work     green  nothing stuck",
             "did you mean `/status`",
             "goodbye.",
         ] {

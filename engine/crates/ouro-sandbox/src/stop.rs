@@ -428,6 +428,22 @@ pub fn watch_for_stop() {
     }
 }
 
+/// Has this process stop as if SIGTERM had come: [`stop_if_told`] does the rest. Where nothing
+/// watches for a stop it ends at once, and Windows has no such signal.
+pub fn stop_self() {
+    #[cfg(unix)]
+    // SAFETY: `raise` takes a plain integer.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::raise(libc::SIGTERM);
+    }
+}
+
+/// Whether SIGTERM or SIGINT came, so that [`stop_if_told`] ends this process at its next look.
+pub fn told_to_stop() -> bool {
+    TOLD.load(Ordering::SeqCst) != 0
+}
+
 /// Once SIGTERM or SIGINT came: stops the foreground commands, does `last`, then ends the process
 /// by that signal, so whoever sent it sees what it asked for.
 pub fn stop_if_told(last: impl FnOnce()) {

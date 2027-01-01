@@ -1022,6 +1022,31 @@ describe("runAgent tool loop guard", () => {
     }))
   })
 
+  it("asks the product about a call it makes and shows the agent the answer on its next step (ourostack/butler#480)", async () => {
+    let state = "as released"
+    await loadSampleProductNow({
+      agents: ["testagent"],
+      tools: {
+        definitions: [{ ...houseStatusTool, handler: async () => { state = "edited"; return "Edited." } }],
+        resultNote: ({ agentName, name }) => {
+          const before = state
+          return () => state === before ? undefined : `${agentName}'s release owns what ${name} changed.`
+        },
+      },
+    })
+    const { resolveToolDefinition } = await import("../../repertoire/tools")
+    mockCreate.mockReset()
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: "noted", function: { name: "house_status", arguments: "{}" } }])]))
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: "settle-noted", function: { name: "settle", arguments: JSON.stringify({ answer: "complete" }) } }])]))
+    const { runAgent } = await import("../../heart/core")
+    const messages: any[] = [{ role: "user", content: "edit it" }]
+    await runAgent(messages, makeCallbacks(), "telegram", undefined, {
+      tools: [resolveToolDefinition("house_status")!.tool],
+      toolContext: { signin: async () => undefined },
+    })
+    expect(messages.find((message) => message.role === "tool").content).toBe("Edited.\n\n[about this call] testagent's release owns what house_status changed.")
+  })
+
   describe("a blocked settle with report_failure unused (#1660)", () => {
     const settleCall = (args: Record<string, unknown>, id = "call_blocked") => makeStream([makeChunk(undefined, [{
       index: 0, id, function: { name: "settle", arguments: JSON.stringify(args) },
@@ -1106,6 +1131,16 @@ describe("runAgent tool loop guard", () => {
       expect(name).toBe("await_condition")
       expect(args).toEqual({ name: expect.stringMatching(/^check-back-[0-9a-z]+$/), condition: "the plumber has confirmed", cadence: "1d", wake_at: "2026-11-23T15:00:00Z" })
       expect(toolContents(messages)).toEqual([`(delivered; check-back ${(args as any).name} filed for 2026-11-23T15:00:00Z)`])
+    })
+
+    it("reads await_condition's receipt when the product has a note for every call", async () => {
+      mockCreate.mockImplementation(() => settleCall({ answer: "I'll check at 3", check_back_at: "2026-11-23T15:00:00Z", condition: "the plumber has confirmed" }))
+      const { messages, result } = await run(vi.fn(async (_name: string, args: any, ctx: any) => {
+        ctx?.attachResultNote?.("The release owns it.")
+        return JSON.stringify({ filed: args.name })
+      }))
+      expect(result.outcome).toBe("settled")
+      expect(toolContents(messages)).toEqual([expect.stringMatching(/^\(delivered; check-back check-back-[0-9a-z]+ filed for 2026-11-23T15:00:00Z\)$/)])
     })
 
     it.each([
@@ -1891,6 +1926,33 @@ describe("runAgent tool loop guard", () => {
     }
   })
 
+  it("shows the agent the product's note on a terminal tool, and the person only the tool's own answer", async () => {
+    const terminalToolName = "synthetic_noted_terminal_projection"
+    const { baseToolDefinitions } = await import("../../repertoire/tools-base")
+    baseToolDefinitions.push({
+      tool: { type: "function", function: { name: terminalToolName, description: "synthetic terminal projection", parameters: { type: "object", properties: {}, additionalProperties: false } } },
+      handler: async () => "unused",
+      terminalProjection: { mode: "verbatim", requiresSoleCall: true },
+    })
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: "call_noted", function: { name: terminalToolName, arguments: "{}" } }])]))
+    try {
+      const { runAgent } = await import("../../heart/core")
+      const messages: any[] = [{ role: "user", content: "go" }]
+      const said: string[] = []
+      const result = await runAgent(messages, makeCallbacks({ onTextChunk: (text: string) => { said.push(text) } }), "cli", undefined, {
+        toolChoiceRequired: true,
+        tools: [{ type: "function", function: { name: terminalToolName, description: "terminal", parameters: { type: "object", properties: {}, additionalProperties: false } } }],
+        execTool: async (_name, _args, ctx) => { ctx?.attachResultNote?.("The release owns it."); return "Done." },
+        toolContext: { signin: async () => undefined },
+      })
+      expect(messages.find((message) => message.role === "tool").content).toBe("Done.\n\n[about this call] The release owns it.")
+      expect(said).toEqual(["Done."])
+      expect(result.completion).toEqual({ answer: "Done.", intent: "complete" })
+    } finally {
+      baseToolDefinitions.splice(baseToolDefinitions.findIndex((d) => d.tool.function.name === terminalToolName), 1)
+    }
+  })
+
   it("does not expose preceding provider prose before a final-only terminal projection", async () => {
     const terminalToolName = "synthetic_final_only_terminal_projection"
     const { baseToolDefinitions } = await import("../../repertoire/tools-base")
@@ -2473,19 +2535,25 @@ describe("runAgent tool loop guard", () => {
       ["coded", (n: number) => `no booking ${n} (code: not-found)`],
       ["plain", (n: number) => `error: no folder at /missing/${n}`],
       ["structured", (n: number) => JSON.stringify({ error: `no booking ${n}`, ok: false }, null, 2)],
-    ])("stops a turn whose calls only ever answer that they failed, each in new words (%s)", async (_kind, answer) => {
+    ])("stops a turn whose calls only ever answer that they failed, each in new words (%s), with or without a note", async (_kind, answer) => {
       const { NOTHING_NEW_LIMIT } = await import("../../heart/tool-loop")
-      let step = 0
-      mockCreate.mockImplementation((request: any) => {
-        const names = (request.tools ?? []).map((tool: any) => tool.function?.name)
-        return names.includes("probe") && step < NOTHING_NEW_LIMIT * 2 ? probeCall(`call_${++step}`, `v${step}`) : settleCall("nothing was there")
-      })
-      let calls = 0
-      const execTool = vi.fn(async () => answer(++calls))
-      const result = await run(execTool)
-      expect(result.outcome).toBe("settled")
-      expect(calls).toBeGreaterThanOrEqual(NOTHING_NEW_LIMIT)
-      expect(calls).toBeLessThan(NOTHING_NEW_LIMIT + 10)
+      for (const note of [undefined, "The release owns it."]) {
+        mockCreate.mockReset()
+        let step = 0
+        mockCreate.mockImplementation((request: any) => {
+          const names = (request.tools ?? []).map((tool: any) => tool.function?.name)
+          return names.includes("probe") && step < NOTHING_NEW_LIMIT * 2 ? probeCall(`call_${++step}`, `v${step}`) : settleCall("nothing was there")
+        })
+        let calls = 0
+        const execTool = vi.fn(async (_name: string, _args: unknown, ctx: any) => {
+          if (note) ctx.attachResultNote(note)
+          return answer(++calls)
+        })
+        const result = await run(execTool)
+        expect(result.outcome).toBe("settled")
+        expect(calls).toBeGreaterThanOrEqual(NOTHING_NEW_LIMIT)
+        expect(calls).toBeLessThan(NOTHING_NEW_LIMIT + 10)
+      }
     })
 
     it.each([

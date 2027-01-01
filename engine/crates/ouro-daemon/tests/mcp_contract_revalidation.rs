@@ -53,6 +53,8 @@ const ENCODED_AND_UNRESOLVED_REFS: &str = "encoded_and_unresolved_refs";
 const FLOAT_ARRAY_BOUNDS: &str = "float_array_bounds";
 /// Version 2 marks `do_thing` destructive, still idempotent.
 const DESTRUCTIVE: &str = "destructive";
+/// Version 2 no longer marks `read_item` read-only; it is idempotent.
+const WRITES: &str = "writes";
 /// Every process adds tools whose `_meta` keeps some or all of their calls to Family trust.
 const NEEDS_FAMILY: &str = "needs_family";
 /// Every process asks whose turn calls `do_thing`, and logs what it hears.
@@ -406,6 +408,7 @@ fn v2_tools(change: &str) -> Vec<Value> {
         DESTRUCTIVE => {
             tools[2]["annotations"] = json!({"idempotentHint": true, "destructiveHint": true});
         }
+        WRITES => tools[1]["annotations"] = json!({"idempotentHint": true}),
         TWINS => {
             let mut twin = tools[2].clone();
             twin["name"] = json!("do.thing");
@@ -596,7 +599,18 @@ fn call_as(
     input: Value,
     approved: bool,
 ) -> ToolOutcome {
-    mcp.execute(
+    call_with(&CancelToken::new(), trust, mcp, tool, input, approved)
+}
+
+fn call_with(
+    cancel: &CancelToken,
+    trust: Trust,
+    mcp: &dyn ToolExecutor,
+    tool: &str,
+    input: Value,
+    approved: bool,
+) -> ToolOutcome {
+    mcp.execute_cancellable(
         &ToolCall {
             id: "call".into(),
             name: tool.into(),
@@ -610,6 +624,7 @@ fn call_as(
             subagent_depth: 0,
             action_key: None,
         },
+        cancel,
     )
 }
 
@@ -1262,6 +1277,52 @@ fn a_sign_in_page_points_a_family_turn_to_the_persons_browser_and_nobody_below_g
     assert!(!go(&alone, Trust::Family, sign_in).contains("browser_context"));
 }
 
+/// A look can go on without its turn and be made twice, so nothing that changes may run as one.
+#[test]
+fn a_look_is_not_sent_once_its_server_lists_the_tool_as_changing_something() {
+    for (first, before, says) in [
+        (
+            EXIT_AFTER_CALL,
+            "1 ping {}",
+            "did not run, because the `mock` MCP server no longer marks it read-only.",
+        ),
+        (
+            DIE_MID_CALL,
+            r#"1 read_item {"id":"a"}"#,
+            "did not run the call again, because it no longer marks `mcp__mock__read_item` read-only.",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp = mcp_tools(
+            dir.path(),
+            vec![mock_entry("mock", dir.path(), first, WRITES, false)],
+        );
+        let planned = descriptor(&mcp, "mcp__mock__read_item");
+        assert_eq!(planned.effect, Effect::Read);
+        if first == EXIT_AFTER_CALL {
+            call(&mcp, "mcp__mock__ping", json!({}), false);
+            wait_until_exited(&mcp, "mock");
+        }
+        let read = |cancel: CancelToken| {
+            let id = json!({"id": "a"});
+            call_with(&cancel, Trust::Own, &mcp, "mcp__mock__read_item", id, false)
+        };
+        let out = read(CancelToken::for_look(true));
+        assert!(
+            out.is_error && out.content.contains(says),
+            "{}",
+            out.content
+        );
+        assert_eq!(calls(dir.path()), [before]);
+
+        // Listed so, it is no look any more, and the call the agent makes again runs.
+        let now = descriptor(&mcp, "mcp__mock__read_item");
+        assert_eq!(now.effect, Effect::Write);
+        assert!(!read(CancelToken::new()).is_error);
+        assert_eq!(calls(dir.path()), [before, r#"2 read_item {"id":"a"}"#]);
+    }
+}
+
 #[test]
 fn a_call_of_ouros_own_is_not_sent_once_a_restart_makes_its_tool_need_approval() {
     let dir = tempfile::tempdir().unwrap();
@@ -1441,7 +1502,7 @@ fn lists(listing: &str, name: &str) -> bool {
         .unwrap();
     listing.lines().any(|line| {
         line.split_once(": ").is_some_and(|(servers, tools)| {
-            servers.split(", ").any(|s| s == server) && tools.split(", ").any(|t| t == tool)
+            servers.split(", ").any(|s| s == server) && tools.split(' ').any(|t| t == tool)
         })
     })
 }

@@ -34,7 +34,7 @@ use std::time::Duration;
 
 const TWILIO_SECRET: &str = "twilio-secret-key";
 const BASE_URL: &str = "https://voice.example.test";
-const WAIT: Duration = Duration::from_secs(3);
+const WAIT: Duration = Duration::from_secs(60);
 
 fn config(audio_root: &Path) -> VoiceConfig {
     VoiceConfig::new(

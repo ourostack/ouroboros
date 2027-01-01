@@ -49,6 +49,8 @@ npx ouro.bot@latest
 
 On a computer with no agents yet, this first installs `ouro-v2`, the program that runs them, in `~/.local/bin`. (If this machine already runs v1 agents, a new one is made on v1 too, until you [move them](docs/migrations/v1-to-v2-cutover.md).) From then on you type `ouro`, in a new terminal, so your shell finds it.
 
+The Mac programs are signed and notarized. If you downloaded them with a browser, be online the first time you run one, so macOS can check it with Apple. If macOS blocks one from a release that is only minutes old, Apple may still be checking it: try again a little later.
+
 On Linux and in WSL2 this needs glibc 2.34, or 2.39 on Arm: Ubuntu 24.04 has both. On an older or different one, the agent is made on v1.
 
 On Windows, do this inside WSL2, because the guide doesn't run on Windows itself. To make an agent on Windows itself, [install `ouro-v2` there](engine/README.md#install-a-release) and [give it a file of answers](engine/README.md#set-up-an-agent-for-somebody).

@@ -49,6 +49,7 @@ This harness is built for the agent inhabiting it. Two principles guide everythi
 - In Rust tests, wait for something with `until`, `until_some` or `eventually` from `engine/test-support/patience.rs` (60 seconds, included by `#[path]`), not a loop with its own limit. A timer that could end the wait with the code broken, such as a test command's `sleep`, has to be much longer.
 - Keep `npx tsc --noEmit` green.
 - Maintain complete coverage for new and modified code.
+- To test that nothing happens, wait briefly. To test that A doesn't wait for B, hold B until the test has seen A.
 - When you add or change a command or tool, run `npm run check:cards` before you push: seconds, no build. A card's `when` is one line of 6 to 200 characters with at least three words beyond the door's own name and description, and none of "always", "never", "do not", "use this whenever" or "you must". Each error's `means` and `fix` is one line of up to 200 (enforced: the `xray` check, by `scripts/ouro-census/cards.mts`).
 - A limit needs an origin or it doesn't gate: write beside it who chose it, when, why and how sure they were, or delete it (enforced: `scripts/limit-origins-gate.cjs`, in `npm run lint`). Limits from before the rule are in `docs/unowned-limits.json`, which only shrinks.
 

@@ -463,13 +463,15 @@ fn malformed_target_envelopes_do_not_break_the_next_call_on_the_same_sense() {
     .unwrap();
     let (host, connector) = MockHost::new("bad-page", Limits::default(), true);
     let dir = tempfile::tempdir().unwrap();
-    let cfg = IMessageConfig::new(
+    let mut cfg = IMessageConfig::new(
         "127.0.0.1:0",
         &format!("http://{addr}"),
         "test",
         "hook",
         dir.path().into(),
     );
+    // The calls are counted, so none may come from the catch-up.
+    cfg.catch_up_every = Duration::from_secs(3600);
     let sense =
         IMessageSense::start(cfg, "bad-page", Arc::new(connector), Arc::new(NullSink)).unwrap();
     let wait = Duration::from_secs(3);
@@ -995,6 +997,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
         staging.path().to_path_buf(),
     );
     cfg.allow_loopback_http = true;
+    cfg.catch_up_every = Duration::from_secs(3600);
     let sense =
         IMessageSense::start(cfg, "tok-bb", Arc::new(connector), Arc::new(NullSink)).unwrap();
     assert!(sense.client().wait_connected(Duration::from_secs(3)));

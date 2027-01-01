@@ -515,9 +515,9 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   "migrate-arc": {
     category: "System",
-    description: "Bring an agent's v1 records into ouro-v2",
+    description: "Move an agent from v1, with its records",
     usage: "ouro migrate-arc [--agent <name>] [--export [--prune-stale]] [--json]",
-    example: "ouro migrate-arc",
+    example: "ouro migrate-arc --agent ada",
   },
   "connect-messages": {
     category: "System",

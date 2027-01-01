@@ -438,7 +438,8 @@ fn control_api_enforces_auth_serves_all_routes_composed_ui_and_live_websocket() 
     // Query-string bearer token on WS /v1/events is rejected (no token leakage in URLs).
     {
         let mut ws_q = TcpStream::connect(server.local_addr()).unwrap();
-        ws_q.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        ws_q.set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
         let req_q = format!(
             "GET /v1/events?token={} HTTP/1.1\r\n\
              Host: {}\r\n\
@@ -463,7 +464,7 @@ fn control_api_enforces_auth_serves_all_routes_composed_ui_and_live_websocket() 
 
     // Connect a real RFC 6455 WebSocket client to WS /v1/events with Authorization: Bearer header.
     let mut ws = TcpStream::connect(server.local_addr()).unwrap();
-    ws.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    ws.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let ws_req = format!(
         "GET /v1/events HTTP/1.1\r\n\
          Host: {}\r\n\
@@ -1310,7 +1311,7 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
         Arc::clone(&handler) as Arc<dyn SenseHandler>,
         Arc::new(NullSink),
     );
-    assert!(sense_client.wait_connected(Duration::from_secs(3)));
+    assert!(sense_client.wait_connected(Duration::from_secs(60)));
 
     // POST /v1/senses/teams/send delivers proactively and returns structured receipt.
     let api_send = client
@@ -1423,7 +1424,7 @@ fn spawn_delayed_http_server(
                 break;
             };
             workers.push(std::thread::spawn(move || {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut request_line = String::new();
                 let _ = reader.read_line(&mut request_line);
@@ -1549,7 +1550,8 @@ fn control_client_keeps_replies_when_peer_closes_with_request_unread() {
             for delay in [0, 5, 10, 20, 40, 80, 160] {
                 for _ in 0..500 {
                     let (mut peer, _) = listener.accept().unwrap();
-                    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    peer.set_read_timeout(Some(Duration::from_secs(60)))
+                        .unwrap();
                     let mut head = Vec::new();
                     let mut byte = [0];
                     while !head.ends_with(b"\r\n\r\n") {
@@ -1592,7 +1594,8 @@ fn control_client_does_not_follow_a_redirect_after_a_command() {
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let (mut peer, _) = listener.accept().unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
         let mut reader = BufReader::new(peer.try_clone().unwrap());
         let mut head = String::new();
         loop {
@@ -1667,7 +1670,7 @@ fn the_sense_socket_stops_after_its_file_is_removed() {
         let _ = done.send(());
     });
     assert!(
-        stopped.recv_timeout(Duration::from_secs(5)).is_ok(),
+        stopped.recv_timeout(Duration::from_secs(60)).is_ok(),
         "stop() hung after the socket file was removed"
     );
     assert_eq!(

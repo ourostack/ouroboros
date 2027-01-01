@@ -1,0 +1,1 @@
+When the agent catches up on messages it missed, it no longer counts one as answered if it wasn't shown all of it. That happened to the older ones when more than ten were waiting, and to a question at the end of a long message. Each now stays waiting until the agent has read it whole. If a second try at a very long message fails too, the agent answers from its start and its end.

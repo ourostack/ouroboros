@@ -8,6 +8,7 @@ pub(crate) mod chat_history;
 pub(crate) mod contacts;
 pub mod desk;
 pub(crate) mod friction_issue;
+pub(crate) mod last_calls;
 pub mod mcp_client;
 pub mod memory_reader;
 pub mod memory_tools;

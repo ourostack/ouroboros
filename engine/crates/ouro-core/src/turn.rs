@@ -56,6 +56,9 @@ const WROTE_CALL_LIMIT: u32 = 3;
 /// Opens the message that has a turn go on after the daemon restarted or the model failed.
 pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them, until they have the reply you owe.]";
 
+/// Opens it instead when the daemon let the turn go between two steps, so nothing was cut off.
+pub const LET_GO: &str = "[The daemon restarted between two of your steps, so that cut nothing off: any calls you made have their results above. Go on from there without repeating them, except one whose result says it did not run, until they have the reply you owe.]";
+
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
 const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with it";
 
@@ -6077,6 +6080,11 @@ fn record_block(
     );
 }
 
+/// How long a turn that has read news holds its answer back for people who keep writing.
+/// 8 s: this change's author 01-01, so news is said within 15 s in a room that never pauses when
+/// an answer takes 2 s; a guess, not measured.
+const NEWS_GIVES_WAY_MS: u64 = 8_000;
+
 /// Runs the turn's steps. Once the model is blocked, `fallback` holds who answers the rest of the
 /// turn, and the category it was for.
 fn drive_on(
@@ -6108,6 +6116,8 @@ fn drive_on(
     // Whether nobody has been shown the start of a reply the output limit cut: one that has read
     // news is shown whole.
     let mut kept_back = deps.cancel.read_news();
+    // When the first of its latest answers ended that each had somebody writing meanwhile.
+    let mut written_since: Option<u64> = None;
     // A resumed reply is streamed again from its start.
     if let (false, Some(so_far), Some(cb)) = (
         wrote || kept_back,
@@ -6235,11 +6245,17 @@ fn drive_on(
                 && (continuing || text.trim().is_empty() || !crate::is_silent_reply(&text))
                 && !breaker.is_last_cut(&text)
         };
-        let mut overtaken;
+        let (mut written, mut overtaken);
         let mut response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             // A tool's own model, such as a memory search, may have left its list there.
             deps.cancel.set_models_tried(Vec::new());
+            // They may have said to stop, so what it says waits for them. Where somebody always
+            // writes, the news would never be said, so an answer begun this long after the first
+            // goes out, and only what came before it was begun is read first.
+            let now_ms = deps.clock.now_ms();
+            let mut gives_way = deps.cancel.person_before_news(usize::MAX)
+                || written_since.is_none_or(|t| now_ms.saturating_sub(t) < NEWS_GIVES_WAY_MS);
             let sent = match deps.model.complete(&request, deps.cancel) {
                 // The older model gets the blocked request as it is or not at all.
                 Err(ModelError::InvalidRequest(why)) if !request.is_handed_over() => {
@@ -6250,6 +6266,7 @@ fn drive_on(
                     );
                     // Blocked next, it is this one the older model gets.
                     request = request.repaired();
+                    gives_way |= deps.cancel.person_before_news(usize::MAX);
                     deps.model.complete(&request, deps.cancel)
                 }
                 other => other,
@@ -6324,10 +6341,11 @@ fn drive_on(
                             emit(chunk);
                         }
                     });
-                    overtaken = held && deps.cancel.person_before_news(usize::MAX);
+                    written = held && deps.cancel.person_before_news(usize::MAX);
+                    overtaken = written && gives_way;
                     if checking
                         && !overtaken
-                        && resp.as_ref().is_ok_and(|resp| !keeps(resp))
+                        && resp.as_ref().is_ok_and(|resp| written || !keeps(resp))
                         && (continuing || !crate::is_silent_reply(&pending))
                     {
                         emit(without_restart(so_far.as_deref(), &pending));
@@ -6351,7 +6369,8 @@ fn drive_on(
                 }
                 None => {
                     let resp = collect_response(stream);
-                    overtaken = held && deps.cancel.person_before_news(usize::MAX);
+                    written = held && deps.cancel.person_before_news(usize::MAX);
+                    overtaken = written && gives_way;
                     resp
                 }
             };
@@ -6395,7 +6414,8 @@ fn drive_on(
                 .attr("step", breaker.steps())
                 .attr("output_tokens", response.usage.output_tokens),
         );
-        kept_back = keeps(&response) || overtaken && kept_back;
+        kept_back = (overtaken || !written) && keeps(&response) || overtaken && kept_back;
+        written_since = written.then(|| written_since.unwrap_or_else(|| deps.clock.now_ms()));
         if overtaken {
             deps.telemetry
                 .emit(event(deps, cfg, "news_reply_overtaken", Level::Info));
@@ -6614,6 +6634,7 @@ fn drive_on(
             unsent,
             wrote,
         };
+        deps.cancel.set_unheard(waits_for_word(cfg, wait.as_ref()));
         let calls_began = Instant::now();
         let ran = process_calls(deps, cfg, batch, &mut breaker).step;
         timer.calls = Some((calls_began.elapsed(), calls.len()));
@@ -6845,7 +6866,8 @@ pub(crate) fn mid_reply(mut history: &[Message]) -> (Option<String>, &[Message])
             _ if last.proactive_outbound
                 || asks(THOUGHT_ONLY_PROMPT)
                 || asks(WROTE_CALL_PROMPT)
-                || asks(GO_ON) =>
+                || asks(GO_ON)
+                || asks(LET_GO) =>
             {
                 before
             }
@@ -6890,6 +6912,12 @@ fn without_restart<'a>(so_far: Option<&str>, text: &'a str) -> &'a str {
     so_far
         .and_then(|so_far| unfinished(so_far).find_map(|part| text.trim_start().strip_prefix(part)))
         .unwrap_or(text)
+}
+
+/// Whether one person waits on the turn and has had no word since they wrote.
+fn waits_for_word(cfg: &TurnConfig, wait: Option<&Wait>) -> bool {
+    let someone = cfg.waiting.as_ref().is_some_and(|w| w.who.is_some());
+    someone && wait.is_some_and(|w| !w.replied)
 }
 
 /// Whether a call in this batch delivered a message to the waiting person.
@@ -7047,16 +7075,19 @@ fn preflight(
     })
 }
 
+/// What a call came back with, and how long it took. `None` marks one that never started because
+/// the turn was cancelled first.
+type Ran = (Option<ToolOutcome>, Duration);
+
 /// Runs a group's calls and returns one entry per member, in order: concurrently when more
-/// than one can run, otherwise on this thread. `None` marks a call that never started because
-/// the turn was cancelled first. When an [`OwnershipFence`] is active, EVERY individual worker
+/// than one can run, otherwise on this thread. When an [`OwnershipFence`] is active, EVERY individual worker
 /// verifies ownership synchronously right BEFORE invoking `tools.execute_cancellable(...)`.
 fn execute_group(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     group: &[Prepared],
     ownership_fence: Option<&OwnershipFence<'_>>,
-) -> Result<Vec<Option<ToolOutcome>>, TurnError> {
+) -> Result<Vec<Ran>, TurnError> {
     let tools = deps.tools;
     let cancel = deps.cancel;
     cancel.asked_by(cfg.trust);
@@ -7068,16 +7099,17 @@ fn execute_group(
         subagent_depth: cfg.subagent_depth,
         action_key: None,
     };
-    let run = |member: &Prepared| -> Result<Option<ToolOutcome>, TurnError> {
+    let run = |member: &Prepared| -> Result<Ran, TurnError> {
+        let began = Instant::now();
         match &member.action {
-            Err(why) => Ok(Some(ToolOutcome::error(why.clone()))),
+            Err(why) => Ok((Some(ToolOutcome::error(why.clone())), Duration::ZERO)),
             Ok(cleared) => {
                 let approved = *cleared == Cleared::Approved;
                 if let Some(fence) = ownership_fence {
                     fence.verify_still_owner()?;
                 }
                 if cancel.is_cancelled() {
-                    return Ok(None);
+                    return Ok((None, Duration::ZERO));
                 }
                 let ctx = ToolContext {
                     approved,
@@ -7104,7 +7136,7 @@ fn execute_group(
                     })
                 };
                 cancel.beat();
-                Ok(Some(out))
+                Ok((Some(out), began.elapsed()))
             }
         }
     };
@@ -7114,7 +7146,7 @@ fn execute_group(
     }
     deps.telemetry
         .emit(event(deps, cfg, "tool_batch", Level::Debug).attr("calls", runnable));
-    let slots: Vec<Mutex<Option<ToolOutcome>>> = group.iter().map(|_| Mutex::new(None)).collect();
+    let slots: Vec<Mutex<Ran>> = group.iter().map(|_| Mutex::default()).collect();
     let fence_err: Mutex<Option<TurnError>> = Mutex::new(None);
     let next = AtomicUsize::new(0);
     let worker = || {
@@ -7261,35 +7293,27 @@ fn settle(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     call: &ToolCall,
-    out: ToolOutcome,
+    (out, took): (ToolOutcome, Duration),
     pre_context: &[String],
     results: &mut Vec<ContentBlock>,
     found: &mut SearchMatches<'_>,
 ) {
+    let out = after_tool(
+        deps.redactor,
+        cfg.chat.as_ref(),
+        call,
+        out,
+        pre_context,
+        |input| run_hooks(deps, cfg, HookEvent::PostToolUse, &call.name, input),
+    );
     let ToolOutcome {
         content,
-        mut is_error,
-        mut media,
+        is_error,
+        media,
     } = out;
-    let mut content = deps.redactor.redact(&content);
-    let mut input =
-        serde_json::json!({ "args": call.input, "content": content, "is_error": is_error });
-    if let Some(chat) = &cfg.chat {
-        input["chat"] = chat.clone();
-    }
-    let post = run_hooks(deps, cfg, HookEvent::PostToolUse, &call.name, &input);
-    if let Some(reason) = post.blocked {
-        content = format!("blocked by hook: {reason}");
-        is_error = true;
-        media.clear();
-    } else if let Some(replaced) = post.content {
-        content = deps.redactor.redact(&replaced);
-    }
-    let mut context = pre_context.to_vec();
-    context.extend(post.injected_context);
-    let content = with_hook_context(content, &context);
     let mut usage = event(deps, cfg, "tool_call", Level::Debug)
         .attr("tool", call.name.as_str())
+        .attr("took_ms", took.as_millis() as u64)
         .attr("is_error", is_error);
     let tool_search = found.search == Some(call.name.as_str());
     if tool_search {
@@ -7306,6 +7330,82 @@ fn settle(
         cache_control: None,
         media,
     });
+}
+
+/// What the model may read of what `call` came back with: redacted, and as the post-tool hooks,
+/// which `run_hooks` runs on the input it is given, leave it. `pre_context` is what the hooks
+/// before the call added.
+pub fn after_tool(
+    redactor: &SecretRedactor,
+    chat: Option<&serde_json::Value>,
+    call: &ToolCall,
+    out: ToolOutcome,
+    pre_context: &[String],
+    run_hooks: impl FnOnce(&serde_json::Value) -> HookOutcome,
+) -> ToolOutcome {
+    let ToolOutcome {
+        content,
+        mut is_error,
+        mut media,
+    } = out;
+    let mut content = redactor.redact(&content);
+    let mut input =
+        serde_json::json!({ "args": call.input, "content": content, "is_error": is_error });
+    if let Some(chat) = chat {
+        input["chat"] = chat.clone();
+    }
+    let post = run_hooks(&input);
+    if let Some(reason) = post.blocked {
+        content = format!("blocked by hook: {reason}");
+        is_error = true;
+        media.clear();
+    } else if let Some(replaced) = post.content {
+        content = redactor.redact(&replaced);
+    }
+    let mut context = pre_context.to_vec();
+    context.extend(post.injected_context);
+    ToolOutcome {
+        content: with_hook_context(content, &context),
+        is_error,
+        media,
+    }
+}
+
+/// A call that took at least this long says so in its result, so a slow one can be found later.
+const SAY_TOOK: Duration = Duration::from_secs(5);
+
+/// Says in the last of `results` how long its call took, when that was long. What a tool search
+/// found has a shape of its own and is left alone.
+fn say_took(took: Duration, results: &mut [ContentBlock]) {
+    if took >= SAY_TOOK
+        && let Some(ContentBlock::ToolResult {
+            content,
+            tool_search: false,
+            ..
+        }) = results.last_mut()
+    {
+        let seconds = took.as_secs();
+        add_note(content, "took_seconds", seconds.into(), || {
+            format!("[took {seconds} s]")
+        });
+    }
+}
+
+/// Adds a note to a result: under `key` inside a JSON object, so that what reads a receipt still
+/// can, else as `text` below it.
+fn add_note(
+    content: &mut String,
+    key: &str,
+    value: serde_json::Value,
+    text: impl FnOnce() -> String,
+) {
+    match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(content) {
+        Ok(mut object) => {
+            object.insert(key.into(), value);
+            *content = serde_json::Value::Object(object).to_string();
+        }
+        Err(_) => content.push_str(&format!("\n\n{}", text())),
+    }
 }
 
 /// Counts `call`, which took `took` and whose result is the last of `results`, and says there how
@@ -7327,13 +7427,7 @@ fn note_repeat(
     let shown = serde_json::json!([&*content, &*media]).to_string();
     let (note, broken) = breaker.record(&call.name, &call.input, &shown, took);
     if let Some(note) = note {
-        match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(content) {
-            Ok(mut object) => {
-                object.insert("repeated".into(), note.into());
-                *content = serde_json::Value::Object(object).to_string();
-            }
-            Err(_) => content.push_str(&format!("\n\n{note}")),
-        }
+        add_note(content, "repeated", note.clone().into(), || note);
     }
     broken
 }
@@ -7553,7 +7647,6 @@ fn process_calls(
                 forced_disposition,
             };
         }
-        let started = Instant::now();
         let outcomes = match execute_group(deps, cfg, &group, ownership_fence) {
             Ok(outcomes) => outcomes,
             Err(err) => {
@@ -7563,10 +7656,9 @@ fn process_calls(
                 };
             }
         };
-        let took = started.elapsed();
         let mut broken: Option<BreakReason> = None;
         let mut cancelled = false;
-        for (idx, (member, outcome)) in group.iter().zip(outcomes).enumerate() {
+        for (idx, (member, (outcome, took))) in group.iter().zip(outcomes).enumerate() {
             let is_forced_member = idx == 0 && group_forced.is_some();
             let Some(out) = outcome else {
                 cancelled = true;
@@ -7588,7 +7680,7 @@ fn process_calls(
                 deps,
                 cfg,
                 &member.call,
-                out,
+                (out, took),
                 &member.context,
                 &mut results,
                 &mut found,
@@ -7612,6 +7704,16 @@ fn process_calls(
             }
             // Calls in the same group already ran; their real results still land in history.
             broken = broken.or(note_repeat(breaker, &member.call, took, &mut results));
+            say_took(took, &mut results);
+            // The calls after a word to whoever waits needn't hurry.
+            if !raw_executor_failed
+                && cfg
+                    .waiting
+                    .as_ref()
+                    .is_some_and(|w| w.reaches_them(&member.call))
+            {
+                deps.cancel.set_unheard(false);
+            }
         }
         i += group.len();
         if let Some(reason) = broken {
@@ -7690,7 +7792,15 @@ fn process_calls(
         }
         if let Err(e) = deps.approvals.put(&cp) {
             let out = ToolOutcome::error(format!("approval could not be recorded: {e}"));
-            settle(deps, cfg, &call, out, &[], &mut results, &mut found);
+            settle(
+                deps,
+                cfg,
+                &call,
+                (out, Duration::ZERO),
+                &[],
+                &mut results,
+                &mut found,
+            );
             i += 1;
             if let Some(reason) = note_repeat(breaker, &call, Duration::ZERO, &mut results) {
                 skipped(calls, i, &mut results, "tool loop broken");

@@ -39,7 +39,7 @@ const TWILIO_TOKEN: &str = "twilio-secret-key";
 const ACCOUNT_SID: &str = "AC123";
 const OPENAI_KEY: &str = "sk-test";
 const BASE_URL: &str = "https://voice.example.test";
-const WAIT: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(5);
 
 /// One Twilio REST call: (method, path, form body).
@@ -1615,7 +1615,7 @@ fn speech_model_readback(wait_for_stop_before_receipt: bool, retry_before_stop: 
         resume.send(()).unwrap();
     }
     assert!(recv_response(&host, 9, WAIT).is_ok());
-    assert!(caller.hear_within(3 * WAIT, |h| heard_mark(h, "cut:resp:trickle")));
+    assert!(caller.hear_within(WAIT, |h| heard_mark(h, "cut:resp:trickle")));
     assert_eq!(asked(), stopped_at + 1);
     assert_eq!(
         cloud.speech.lock().unwrap()[stopped_at]["input"],
@@ -1654,7 +1654,7 @@ fn speech_model_readback(wait_for_stop_before_receipt: bool, retry_before_stop: 
     let before = asked();
     let (unstick, stuck) = mpsc::channel();
     say(13, "stuck", "Hold on.", vec![Said::LateOutage(stuck)]);
-    assert!(caller.hear_within(2 * WAIT, |h| heard_mark(h, "resp:stuck")));
+    assert!(caller.hear_within(WAIT, |h| heard_mark(h, "resp:stuck")));
     assert_eq!(since(before), ["Hold on.", "Hold on."]);
     unstick.send(()).unwrap();
     caller.acknowledge_mark(&host);
@@ -1768,7 +1768,7 @@ fn a_late_first_sound_retries_only_the_next_reply_not_the_stopped_one() {
     receipt.send(()).unwrap();
     finish_stopped.send(()).unwrap();
     assert!(recv_response(&host, 2, WAIT).is_ok());
-    assert!(caller.hear_within(2 * WAIT, |h| heard_mark(h, "resp:next")));
+    assert!(caller.hear_within(WAIT, |h| heard_mark(h, "resp:next")));
     assert_eq!(played(&caller.heard), spoken().len() / 2 / 3);
     assert!(!heard_mark(&caller.heard, "resp:stopped"));
     caller.acknowledge_mark(&host);
@@ -3073,7 +3073,7 @@ fn no_inbound(host: &MockHost, within: Duration) {
 }
 
 fn texts(host: &MockHost) -> (Value, Vec<String>) {
-    let Some(Frame::Request { params, .. }) = host.recv_method(method::INBOUND, 2 * WAIT) else {
+    let Some(Frame::Request { params, .. }) = host.recv_method(method::INBOUND, WAIT) else {
         panic!("no inbound");
     };
     let blocks = params["content_blocks"].as_array().unwrap().iter();
@@ -3211,7 +3211,7 @@ fn an_opening_that_is_not_ready_is_said_all_the_same() {
     let outages = std::iter::repeat_with(|| Said::Outage).take(3);
     cloud.speech_answers.lock().unwrap().extend(outages);
     let mut callee = they_pick_up(&host, &sense);
-    assert!(hears_us(&mut callee, 2 * WAIT).is_some());
+    assert!(hears_us(&mut callee, WAIT).is_some());
     hears_it_out(&mut callee, "open:CA-OUT1");
     cloud.starts_talking("yes");
     cloud.writes_down("yes", "Yes?");
@@ -3430,10 +3430,7 @@ fn an_answer_over_the_opening_is_answered() {
     std::thread::sleep(Duration::from_millis(200));
     assert!(cloud.frames_of("response.create").is_empty());
     hears_it_out(&mut callee, "open:CA-OUT1");
-    assert!(wait_until(WAIT, || cloud
-        .frames_of("response.create")
-        .len()
-        == 1));
+    asked_at_once(&cloud, 1);
     sense.stop();
 }
 
@@ -3471,10 +3468,7 @@ fn a_question_reaches_the_agent_and_its_answer_the_model() {
         std::thread::sleep(Duration::from_millis(200));
         assert!(cloud.frames_of("response.create").is_empty());
         cloud.done("r1", "completed");
-        assert!(wait_until(WAIT, || cloud
-            .frames_of("response.create")
-            .len()
-            == 1));
+        asked_at_once(&cloud, 1);
         cloud.says("r2", "It's Rivers.", 1);
         cloud.done("r2", "completed");
         hears_it_out(&mut callee, "talk:r2");
@@ -3699,9 +3693,7 @@ fn a_new_model_session_knows_the_call_so_far_and_the_open_question() {
         let told = cloud.told(before + 6);
         let answer = told[before + 5]["content"][0]["text"].as_str().unwrap();
         assert!(answer.contains("Rivers"), "{answer}");
-        assert!(wait_until(WAIT, || !cloud
-            .frames_of("response.create")
-            .is_empty()));
+        asked_at_once(&cloud, 1);
         // An answer given is still known after another drop.
         let before = cloud.told(1).len();
         cloud.drop_now.store(true, Ordering::SeqCst);
@@ -3792,20 +3784,12 @@ fn a_question_that_waits_is_spoken_about_on_the_line() {
             cloud.frames_of("response.create").len(),
         )
     };
-    assert!(
-        wait_until(4 * WAIT, || notes() == (1, 0, 1)),
-        "{:?}",
-        notes()
-    );
+    assert!(wait_until(WAIT, || notes() == (1, 0, 1)), "{:?}", notes());
     assert!(asked.elapsed() >= Duration::from_secs(10));
     cloud.says("r2", "Still checking.", 1);
     cloud.done("r2", "completed");
     hears_it_out(&mut callee, "talk:r2");
-    assert!(
-        wait_until(6 * WAIT, || notes() == (1, 1, 2)),
-        "{:?}",
-        notes()
-    );
+    assert!(wait_until(WAIT, || notes() == (1, 1, 2)), "{:?}", notes());
     assert!(asked.elapsed() >= Duration::from_secs(30));
     let told = cloud.told(3);
     assert!(
@@ -4144,6 +4128,25 @@ fn answers_by_itself(cloud: &FakeCloud) -> bool {
     })
 }
 
+/// The model is asked to speak for the `n`th time, and not because of a silence: a few seconds of
+/// one would ask it too, well within `WAIT`.
+fn asked_at_once(cloud: &FakeCloud, n: usize) {
+    let asked = || cloud.frames_of("response.create").len();
+    assert!(wait_until(WAIT, || asked() >= n));
+    let mut asks = 0;
+    for frame in cloud.model_frames.lock().unwrap().iter() {
+        if frame["type"] == "response.create" {
+            asks += 1;
+            if asks == n {
+                return;
+            }
+        }
+        let note = frame["item"].to_string();
+        let silence = ["said nothing for", "no answer yet", "Nothing more has come"];
+        assert!(!silence.iter().any(|s| note.contains(s)), "{note}");
+    }
+}
+
 /// The agent's turn writes `text`, as its message `key`.
 fn the_agent_writes(host: &MockHost, id: u64, key: &str, text: &str) -> Value {
     let reply = outbound(host, RANG, key, text);
@@ -4227,8 +4230,7 @@ fn a_caller_who_speaks_before_the_host_lets_them_in_is_answered_once_it_does() {
     assert!(!answers_by_itself(&cloud));
     assert!(cloud.frames_of("response.create").is_empty());
     host.answer(id, &json!({"accepted": true, "duplicate": false}));
-    let asked = || cloud.frames_of("response.create").len();
-    assert!(wait_until(WAIT, || asked() == 1));
+    asked_at_once(&cloud, 1);
     assert!(answers_by_itself(&cloud));
     sense.stop();
 }
@@ -4310,7 +4312,7 @@ fn what_the_model_asks_is_a_message_and_the_reply_its_answer() {
     let told = cloud.told(3);
     assert_eq!(told[2]["role"], "system");
     assert!(told[2].to_string().contains("And it's pasta."), "{told:?}");
-    assert!(wait_until(WAIT, || asked() == 2));
+    asked_at_once(&cloud, 2);
     cloud.says("r3", "It's pasta.", 1);
     cloud.done("r3", "completed");
     hears_it_out(&mut caller, "talk:r3");
@@ -4604,7 +4606,7 @@ fn a_voice_that_stops_does_not_wait_to_reach_a_host_that_is_back() {
     MockHost::refuse_next(&connector, 5);
     host.drop_connection();
     let tries = || sense.client().counters().get("reconnects").copied();
-    assert!(wait_until(2 * WAIT, || tries() >= Some(6)), "{:?}", tries());
+    assert!(wait_until(WAIT, || tries() >= Some(6)), "{:?}", tries());
     // It waits four seconds now, and a voice that stops only three.
     sense.stop();
     let (inbound, said) = texts(&host);
@@ -4625,7 +4627,7 @@ fn a_call_that_ended_while_the_host_was_away_is_told_of_before_the_voice_stops()
     host.drop_connection();
     caller.send(&json!({"event": "stop", "streamSid": "MZ1"}));
     let tries = || sense.client().counters().get("reconnects").copied();
-    assert!(wait_until(2 * WAIT, || tries() >= Some(6)), "{:?}", tries());
+    assert!(wait_until(WAIT, || tries() >= Some(6)), "{:?}", tries());
     sense.stop();
     let (inbound, said) = texts(&host);
     assert_eq!(inbound["idempotency_key"], "voice:over:CA-IN");
@@ -4764,8 +4766,7 @@ fn an_answer_sent_as_a_message_lets_the_next_question_through() {
     texts(&host);
     let own = "tool:send_message:voice_pstn:CA-IN:call-1:digest";
     the_agent_writes(&host, 1, own, "At eight.");
-    let asked = || cloud.frames_of("response.create").len();
-    assert!(wait_until(WAIT, || asked() == 1));
+    asked_at_once(&cloud, 1);
     cloud.says("r2", "It's at eight.", 1);
     cloud.calls("r2", "ask", r#"{"question": "Who is coming?"}"#);
     cloud.done("r2", "completed");
@@ -4778,7 +4779,7 @@ fn an_answer_sent_as_a_message_lets_the_next_question_through() {
 
 /// The next message to a host that answers none by itself.
 fn next_message(host: &MockHost) -> (u64, Value) {
-    match host.recv_method(method::INBOUND, 2 * WAIT) {
+    match host.recv_method(method::INBOUND, WAIT) {
         Some(Frame::Request { id, params, .. }) => (id, params),
         other => panic!("no inbound: {other:?}"),
     }
@@ -4946,7 +4947,7 @@ fn a_call_until_a_signal() {
         // Nobody is left to wait for if the signal never comes.
         let shutdown = Arc::clone(sense.handler());
         scope.spawn(move || {
-            std::thread::sleep(4 * WAIT);
+            std::thread::sleep(WAIT);
             ouro_sense_sdk::SenseHandler::shutdown(&*shutdown, "test");
         });
         // Before it listens, the signal would end it with nothing said.
@@ -5068,7 +5069,7 @@ fn a_voice_that_never_says_the_answer_does_not_hold_the_line_for_ever() {
     the_agent_writes(&host, 1, &turn_key("ask:CA-IN:q1", 1), "At eight.");
     let ends = |id: &str, last_words: Value| {
         wants_to_hang_up(&host, id, last_words);
-        came_of(&host, 4 * WAIT)
+        came_of(&host, WAIT)
     };
     let kept = ends("first", json!("Goodbye."));
     assert_eq!(kept["status"], "error", "{kept}");

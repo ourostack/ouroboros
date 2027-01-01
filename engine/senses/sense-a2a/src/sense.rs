@@ -20,6 +20,7 @@ use crate::crypto::{
 };
 use crate::handoff::{self, KEY_HANDOFFS_FIELD, KeyHandoff, NotFollowed, PeerFiles};
 use crate::health::{A2AHealth, A2AHealthReport};
+use crate::program::DaemonProgram;
 use crate::relay::{self, RelayClient};
 use crate::seen::SeenLedger;
 use crate::server::{
@@ -227,6 +228,8 @@ pub struct A2AConfig {
     pub collect_every: Duration,
     /// How soon a peer that hasn't answered is told again of this agent's key change.
     pub tell_again: Duration,
+    /// Where the daemon's program should be, for the card to say when it is gone.
+    pub daemon_program: Arc<DaemonProgram>,
 }
 
 impl A2AConfig {
@@ -244,6 +247,7 @@ impl A2AConfig {
             own_handoffs: Vec::new(),
             collect_every: relay::COLLECT_EVERY,
             tell_again: TELL_AGAIN,
+            daemon_program: Arc::new(DaemonProgram::installed(agent_name)),
         }
     }
 }
@@ -1049,6 +1053,7 @@ impl A2ASense {
             agent_name: cfg.agent_name,
             public_url: cfg.public_url,
             rate_limit: cfg.rate_limit,
+            daemon_program: cfg.daemon_program,
             intake: Arc::clone(&intake),
         })?;
         if handler.own_handoffs().is_some() {

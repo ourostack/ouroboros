@@ -235,7 +235,7 @@ import { createProviderPingProgressReporter } from "./provider-ping-progress"
 import { COPILOT_INTEGRATION_HEADERS } from "../providers/account-pool"
 import type { PingResult, ProviderPingOptions } from "../provider-ping"
 import { recordProviderLaneReadiness } from "../provider-readiness-cache"
-import { listAllBundleAgents, listBundleSyncRows, listHomeBundleAgents } from "./agent-discovery"
+import { listAllBundleAgents, listBundleSyncRows, listHomeBundleAgents, otherV1Machine } from "./agent-discovery"
 import { machineDisplayName, moveAgentHomeHere } from "./agent-home"
 import { handoffPresenceSense, joinPresenceRoster, presenceFailover, presenceStatusJson, renderPresenceStatus } from "./presence-roster"
 import { readFailoverLeases, readLocalPresenceSettings, readPeerRecords, readPresence, readPresenceForAgent, writeLocalPresenceSettings } from "./presence"
@@ -255,6 +255,7 @@ import {
   vaultItemTemplateSecretFields,
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
+import { readJsonObject } from "./v2-bundle"
 import { agentsOnV2OnlyMachine, anyAgentIn, captureV2Command, findLiveV2Daemon, findOuroV2Binary, hasNoModel, isV2Bundle, listChoosableAgents, ouroHere, runsOnOuroV2, runV2Command, startV2Chat, V2_PROVIDERS, v2AuthArgs } from "./v2-daemon"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
@@ -1185,9 +1186,9 @@ async function messageV2Agent(command: Extract<OuroCliCommand, { kind: "message.
 }
 
 /** Installs ouro-v2 when this computer has none and can. False when it can't, and the caller says what that means. */
-export async function getOuroV2(effect: string, deps: OuroCliDeps): Promise<boolean> {
+export async function getOuroV2(effect: string, deps: OuroCliDeps, say: (line: string) => void = deps.writeStdout): Promise<boolean> {
   if (!deps.installOuroV2) return false
-  deps.writeStdout("Installing what runs agents here (ouro-v2). This can take a minute.")
+  say("Installing what runs agents here (ouro-v2). This can take a minute.")
   try {
     await deps.installOuroV2()
   } catch (error) {
@@ -1324,7 +1325,12 @@ const V1_INSTEAD: Readonly<Record<string, string>> = {
   "sessions": "session list --agent",
   "run-turn": 'msg "<message>" --why "<who asked you, and what they said>" --to',
   "friction add": 'desk friction add "<what got in the way>" --agent',
+  "migrate-arc": "migrate-arc --agent",
+  "bundle inspect": "bundle inspect --agent",
 }
+
+/** What ouro-v2 also does for an agent still on v1, when it is named: looking at it, and moving it over. */
+const FOR_V1_TOO: ReadonlySet<string> = new Set(["migrate-arc", "bundle inspect"])
 
 /** Lists the models a v1 agent can use. ouro-v2 answers for its own agents. */
 async function listV1Models(agent: string, args: string[], deps: OuroCliDeps): Promise<string> {
@@ -1422,20 +1428,56 @@ async function offerClaudeCode(agentName: string, deps: OuroCliDeps): Promise<vo
   /* v8 ignore stop */
 }
 
+/** The bundle a line names itself, with --bundle. */
+function bundleNamed(args: string[]): string | undefined {
+  const at = args.findIndex((word) => word === "--bundle" || word.startsWith("--bundle="))
+  const named = args[at]?.startsWith("--bundle=") ? args[at].slice("--bundle=".length) : args[at + 1]
+  return at < 0 || !named ? undefined : path.resolve(named)
+}
+
+/** Whether v1's daemon runs here, or launchd is about to start it again. A busy one can miss a single check. */
+async function v1Runs(deps: OuroCliDeps): Promise<boolean> {
+  if (deps.v1JobLoaded?.()) return true
+  for (let tries = 0; tries < 3; tries += 1) if (await deps.checkSocketAlive(deps.socketPath)) return true
+  return false
+}
+
 /** Runs a command ouro-v2 does, on the agent named or picked, and leaves the output and exit code to ouro-v2. */
 async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" | "v2.keep" }>, deps: OuroCliDeps): Promise<string> {
   const { name } = command
   const namesBundle = command.args.some((word) => word === "--bundle" || word.startsWith("--bundle="))
   const forMachine = CLI_COMMANDS.find((declared) => declared.name === name)?.v2 === "machine"
   const agent = namesBundle || forMachine ? undefined : await agentForV2Command(command, deps)
-  if (agent && !runsOnV2(agent, deps)) return listV1Models(agent, command.args.slice(1), deps)
+  const onV1 = agent !== undefined && !runsOnV2(agent, deps)
+  if (onV1 && name === "models") return listV1Models(agent, command.args.slice(1), deps)
+  const moving = name === "migrate-arc" ? (onV1 ? agentBundleRoot(agent, deps) : bundleNamed(command.args)) : undefined
+  const fromV1 = moving !== undefined && !runsOnOuroV2(moving)
+  const movingName = moving === undefined ? "" : path.basename(moving, ".ouro")
+  // v1 would go on answering the same people and writing the records being moved.
+  const other = fromV1 ? otherV1Machine(moving) : null
+  if (other) {
+    throw Object.assign(new Error(`v1 may still run ${movingName} on ${other.name}, and both would answer the same people. Nothing was changed. ${other.present
+      ? `Stop v1 there, take that machine out of \`presence\` in ${movingName}'s agent.json, then run this again.`
+      : `Run this on that machine instead, or bring the agent here first: ouro move ${shellArg(movingName)} here`}`), { code: "v1-elsewhere" })
+  }
+  if (fromV1 && await v1Runs(deps)) {
+    throw Object.assign(new Error(`${movingName} runs on v1, and v1 is running here. Nothing was changed. Stop it first, which stops every agent on v1 here: ouro stop --v1\nThen run this again. \`ouro up\` starts the agents that belong here afterwards.`), { code: "v1-running" })
+  }
   const args = agent ? [...command.args, "--bundle", agentBundleRoot(agent, deps)] : command.args
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
-  const exitCode = await (deps.runV2Command ?? runV2Command)(name, args)
+  const runV2 = deps.runV2Command ?? runV2Command
+  let exitCode = await runV2(name, args)
+  if (exitCode === null && fromV1 && await getOuroV2(`\`ouro ${name}\` can't run`, deps, (line) => (command.args.includes("--json") ? deps.writeStderr?.(line) : deps.writeStdout(line)))) exitCode = await runV2(name, args)
+  // ouro-v2 makes its database first and marks the bundle last. Left without the mark, it would pass for a moved agent.
+  if (fromV1 && exitCode !== 0 && readJsonObject(path.join(moving, "bundle-meta.json")).engine !== "rust-v2") {
+    for (const end of ["", "-wal", "-shm"]) fs.rmSync(path.join(moving, "state", `ouro.db${end}`), { force: true })
+  }
   if (exitCode === null) {
     // The error is logged too, so it leaves out what was typed: that may be what someone searched an agent's memory for.
     throw v2Missing(`ouro-v2 does \`ouro ${name}\``, "it can't run", ...(agent ? [] : [false]))
   }
+  // One that was only starting before chose its agents already.
+  if (fromV1 && exitCode === 0 && await v1Runs(deps)) deps.writeStderr?.(`v1 started while ${movingName} was moved, and may still run it. Before \`ouro up\`, run: ouro stop --v1`)
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
@@ -1462,7 +1504,7 @@ async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCo
   }
   if (usable.includes(agent) || runsOnV2(agent, deps)) return agent
   if (!fs.existsSync(agentBundleRoot(agent, deps))) throw Object.assign(new Error(`There is no agent named ${agent} here. ${choices}`), { code: "no-agent" })
-  if (name === "models") return agent
+  if (name === "models" || FOR_V1_TOO.has(name)) return agent
   const instead = V1_INSTEAD[name] ? ` For ${agent}, run: ouro ${V1_INSTEAD[name]} ${shellArg(agent)}` : ""
   throw Object.assign(new Error(`\`ouro ${name}\` works for agents that run on ouro-v2, and ${agent} runs on v1. ${choices}${instead}`), { code: "needs-v2" })
 }
@@ -8515,7 +8557,7 @@ async function executeA2AClientCommand(command: A2AClientCliCommand, deps: OuroC
   const { changeSelfA2AKey, copyA2AIdentityForV2, defaultA2AIdentityFile, loadOrMintA2AIdentityFile, loadSelfA2AIdentity } = await import("../../a2a/identity")
   if (command.kind === "a2a.identity" && command.agent && command.changeKey) {
     const changed = await changeSelfA2AKey({ agentName: command.agent })
-    const next = `Restart the daemon to use the new key (\`ouro stop\`, then \`ouro up\`): until then ${command.agent} still uses the old one. Agents that trust ${command.agent} follow it from its next message. Grants an operator tied to the old DID must be granted again. If a buddy agent keeps vault copies with ${command.agent}, seal them again: \`ouro vault escrow --agent <buddy>\`, then \`ouro vault escrow --agent ${command.agent}\`.`
+    const next = `Restart the daemon to use the new key (\`ouro stop && ouro up\`): until then ${command.agent} still uses the old one. Agents that trust ${command.agent} follow it from its next message. Grants an operator tied to the old DID must be granted again. If a buddy agent keeps vault copies with ${command.agent}, seal them again: \`ouro vault escrow --agent <buddy>\`, then \`ouro vault escrow --agent ${command.agent}\`.`
     const message = command.json ? JSON.stringify({ agent: command.agent, ...changed, next }) : `old did: ${changed.oldDid}\nnew did: ${changed.newDid}\n${next}`
     deps.writeStdout(message)
     return message
@@ -11599,6 +11641,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   let response: DaemonResponse
   try {
     response = await deps.sendCommand(deps.socketPath, daemonCommand)
+    // launchd would start it again at once.
+    if (command.kind === "daemon.stop") deps.unloadV1Job?.()
     // `ouro msg` is operator-driven and expects the recipient to process the
     // message now (vs. on next natural turn). message.send is queue-only as
     // of the 2026-05-11 fix; we explicitly fire private.wake to preserve the
@@ -11646,6 +11690,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       return withV2
     }
     if (command.kind === "daemon.stop" && isDaemonUnavailableError(error)) {
+      deps.unloadV1Job?.()
       const message = "daemon not running"
       deps.writeStdout(message)
       return message

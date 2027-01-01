@@ -463,12 +463,12 @@ impl ToolExecutor for Rest {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let mut args = json!({"type":"object","additionalProperties":false,
         "properties":{
-            "reason":{"type":"string","description":"Why stay quiet, in a few words your other sessions see. For example: already answered, or they're off to bed."},
-            "react":{"type":"string","description":"Optional tapback, such as heart, thumbs_up or laugh. No text fallback."},
-            "react_to":{"type":"string","description":"The message the tapback goes on, by its id. Left out, it is the turn's `message_id`, not one that arrived later."}
+            "reason":{"type":"string","description":"Why, in a few words your other sessions see."},
+            "react":{"type":"string","description":"Tapback to leave, such as heart, thumbs_up or laugh."},
+            "react_to":{"type":"string","description":"A message id. Default: the one that opened the turn."}
         }});
         let mut about = String::from(
-            "End the turn without a message. For when you are listening, someone else was asked, or the conversation is over. Calls beside it run first; if one fails or needs approval, or a message comes, the turn goes on so you can read it. Before you rest in a live conversation, ask whether it is alive, not only whether you owe an answer: with a friend, something you're curious about or want to tell them is reason enough to speak. If a heartbeat finds nothing surprising, rest rather than inventing work. An owed answer stays visible. Optionally react to a message on a supported chat (Friend trust).",
+            "End the turn without a message. Calls beside it run first; if one fails or needs approval, or a message comes, the turn goes on. With a friend, something you're curious about or want to tell them is reason enough to speak. Don't invent work for a quiet heartbeat.",
         );
         if self.call.is_some() {
             about.push_str(

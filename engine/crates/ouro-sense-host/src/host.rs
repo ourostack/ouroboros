@@ -99,6 +99,9 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 // 12 s: iMessage recovery lane 2026-12-27, the sense's 10 s VERDICT_BY plus 2 s
 // for the response to reach us; margin is a guess, not a measured transport bound.
 const IMESSAGE_CHECK_BUDGET: Duration = Duration::from_secs(12);
+/// How long a turn or a look at a chat waits for that check.
+// 3 s: agent ouroboros 2026-12-30, a look that asks answers within 5 (ouroboros#5551); guess
+const CHECK_SOON: Duration = Duration::from_secs(3);
 
 /// How long to wait for a message's receipt. A sense may upload its `files` one at a time.
 fn receipt_timeout(transport: &str, attachments: &[AttachmentRef]) -> Duration {
@@ -604,6 +607,9 @@ struct Turn {
     /// Prefix it had read when it last said something on the way to its answer
     /// ([`Host::turn_spoke`]).
     spoken_through: usize,
+    /// The messages, its own among them, that its recovery is shown only the start of. Nothing it
+    /// says is taken for an answer to them.
+    cut: Vec<String>,
     notes: ouro_core::SteerNotes,
     /// The keys of the waiting messages it was told of ([`Conv::overhear`]).
     overheard: HashSet<String>,
@@ -722,6 +728,7 @@ impl Turn {
             opened_with: 0,
             written_through: 0,
             spoken_through: 0,
+            cut: Vec::new(),
             goes_on: false,
             carries_on: false,
             talked_over: false,
@@ -803,19 +810,6 @@ impl Turn {
         let mut rest = self.absorbed.iter().filter(|job| job.burst == burst);
         let together = rest.all(|job| reply_target(&job.params) == to);
         to.filter(|_| together)
-    }
-
-    /// What the person wrote that the turn read after it opened, oldest first, each with whether it
-    /// is answered in another place than the turn is.
-    fn read_later(&self) -> Vec<(bool, String)> {
-        let opened = self.answers();
-        let later = self.absorbed.iter().skip(self.opened_with);
-        let later = later.filter(|job| !job.is_handed()).filter_map(|job| {
-            let read = job.as_read()?;
-            let apart = reply_target(&job.params) != opened && gives_address(&read);
-            Some((apart, read))
-        });
-        later.collect()
     }
 
     /// The mailbox, while guidance can still reach the turn.
@@ -1315,6 +1309,35 @@ fn clip(text: &str, max: usize) -> String {
     format!("{}\u{2026}", cut.trim_end())
 }
 
+/// The start and the end of `text`, with a line for what is left out between them, in as many
+/// characters as a recovery turn is shown: the question is mostly at one of the two.
+fn both_ends(text: &str) -> String {
+    const LEFT_OUT: &str = "\n[the middle is left out here]\n";
+    let text = text.trim();
+    let half = (RECOVERY_QUOTE_CHARS - LEFT_OUT.len()) / 2;
+    // told: the LEFT_OUT line between the two ends
+    let start: String = text.chars().take(half).collect();
+    let end: String = (text.chars())
+        .skip(text.chars().count().saturating_sub(half))
+        .collect();
+    format!("{start}{LEFT_OUT}{end}")
+}
+
+fn recovery_quote_is_whole(text: &str) -> bool {
+    let text = text.trim();
+    text.is_empty() || text.chars().count() <= RECOVERY_QUOTE_CHARS
+}
+
+/// A message a failed turn read besides the one it answers.
+struct AlsoRead {
+    key: String,
+    /// It opened the turn too, as part of a quick burst.
+    with_it: bool,
+    /// It is answered in another place than the turn is.
+    apart: bool,
+    words: String,
+}
+
 /// What the person may have heard from the turn that failed.
 #[derive(Clone, Copy, PartialEq)]
 enum Heard {
@@ -1328,12 +1351,12 @@ enum Heard {
 }
 
 /// The message a recovery turn starts from: what failed, where in the request the provider
-/// pointed if it said, what the failed turn was asked and what it read later, and what the agent last
+/// pointed if it said, what the failed turn was asked and what else it read, and what the agent last
 /// sent in the chat.
 fn recovery_brief(
     detail: &str,
     streak: u32,
-    (asked, later): (&str, &[(bool, String)]),
+    (asked, others): (&str, &[AlsoRead]),
     earlier: Option<&str>,
     recent: &[(u64, String)],
     now_ms: u64,
@@ -1391,12 +1414,15 @@ fn recovery_brief(
             quote(&mut brief, asked);
         }
     }
-    for (apart, read) in later {
-        brief.push_str("That turn had also read this, which they wrote while it worked:\n");
-        if *apart {
+    for other in others {
+        brief.push_str(match other.with_it {
+            true => "Right after it they wrote this, which that turn also read:\n",
+            false => "That turn had also read this, which they wrote while it worked:\n",
+        });
+        if other.apart {
             brief.push_str(&format!("{JOINED_APART}\n"));
         }
-        quote(&mut brief, read);
+        quote(&mut brief, &other.words);
     }
     if !wrote.is_empty() {
         brief.push_str("What you sent them about it before it failed:\n");
@@ -2680,8 +2706,9 @@ impl Host {
     /// in by then: after a restart it goes on from them, and isn't given those messages again.
     pub fn turn_saved(&self, turn_key: &str) {
         let read = self.on_turn(turn_key, |turn| {
+            let cut = turn.cut.clone();
             let new = (turn.read()).filter(|job| !job.saved && !job.is_handed());
-            let new = new.map(|job| {
+            let new = new.filter(|job| !cut.contains(&job.key)).map(|job| {
                 job.saved = true;
                 job.key.clone()
             });
@@ -2790,11 +2817,23 @@ impl Host {
             ))
             .is_some(),
         };
-        if said {
-            if handed.from.starts_with("scheduled:")
-                && let Err(error) = store.confirm_relay(&job.key, self.now())
-            {
-                self.alert("relay_receipt_failed", &job.key, &error.to_string());
+        let elsewhere = match self.inner.copies.get() {
+            Some(copies) if !said => copies.line(&job.key, job.params.sent_at),
+            _ => Say::Act,
+        };
+        if elsewhere == Say::Done {
+            self.emit(
+                "answered_by_another_copy",
+                Level::Info,
+                &[("key", json!(job.key))],
+            );
+        }
+        if said || elsewhere == Say::Done {
+            let given = match self.inner.copies.get() {
+                Some(copies) if !said => copies.given(&job.key),
+                _ => Say::Done,
+            };
+            if !self.confirm_reminder(job, given) {
                 let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
                 self.book_replay(job, ctx.attempt);
                 return false;
@@ -2807,7 +2846,10 @@ impl Host {
         };
         // A send still being tried may land with the words in it, and a failed turn goes on from
         // steps that still ask it to say them. Judge once that is over, however long it takes.
-        if says(&sent("j.status = 'attempted'")) || turn.as_ref().is_some_and(tries_again) {
+        if elsewhere == Say::Wait
+            || says(&sent("j.status = 'attempted'"))
+            || turn.as_ref().is_some_and(tries_again)
+        {
             let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
             self.book_replay(job, ctx.attempt);
             return false;
@@ -2822,6 +2864,8 @@ impl Host {
             let runner = &self.inner.runner;
             let sent = runner.send_handed(self, &job.sense_id, conversation_id, handed);
             let Err(error) = sent else {
+                // The other copies hear from this that the person has it.
+                self.confirm_reminder(job, Say::Done);
                 return true;
             };
             if matches!(store.get_side_effect(handed.key), Ok(None)) {
@@ -4133,14 +4177,13 @@ impl Host {
     fn settle_absorbed(&self, turn_key: &str, settled: bool, absorbed: &[Job]) {
         let store = &self.inner.store;
         if settled {
-            match store.turn_refused(turn_key) {
-                Ok(true) => return,
+            let refused = match store.turn_refused(turn_key) {
+                Ok(refused) => refused,
                 Err(error) => {
                     self.alert("turn_status_unreadable", turn_key, &error.to_string());
                     return;
                 }
-                Ok(false) => {}
-            }
+            };
             // A turn that failed without an answer leaves what it took in owed with it, apart from
             // what `settle_read` settled.
             let failed = store
@@ -4152,7 +4195,11 @@ impl Host {
                 .flag(&format!("unanswered:{turn_key}"))
                 .unwrap_or(false);
             for steer in absorbed {
-                if silent {
+                // The refusal settled all it was about, which a message shown only in part isn't.
+                if refused && !matches!(store.unshown(turn_key, &steer.key), Ok(true)) {
+                    continue;
+                }
+                if silent && matches!(store.unshown(turn_key, &steer.key), Ok(false)) {
                     let _ = store.mark_unanswered(&steer.key, self.now());
                 }
                 if let Some(error) = &failed {
@@ -4464,6 +4511,7 @@ impl Host {
             asked: String::new(),
             check_imessage: false,
             recovering: false,
+            own_whole: false,
             recovery_failed: false,
             refusal_settled: false,
             wrote: false,
@@ -4492,6 +4540,9 @@ impl Host {
                 )
             },
         );
+        if finished {
+            self.retry_cut(job);
+        }
         let settled = ctx.refusal_settled
             || (finished && store.complete_turn(&job.key).is_ok())
             || (job.sense_id == "voice"
@@ -4528,6 +4579,17 @@ impl Host {
     /// waits up to `patience` for them.
     pub fn set_contacts(&self, contacts: Arc<dyn Contacts>, patience: Duration) {
         self.inner.friends.read_from(contacts, patience);
+    }
+
+    /// Has a message its turn was shown only the start of asked about again. Its recovery did that
+    /// already, unless the host stopped first and the turn went on from what that had saved.
+    fn retry_cut(&self, job: &Job) {
+        let store = &self.inner.store;
+        if matches!(store.unshown(&job.key, &job.key), Ok(true))
+            && matches!(store.turn_attempt(&job.key), Ok(Some(t)) if t.last_error.is_none())
+        {
+            self.note_tried(&job.key, &job.sense_id, false);
+        }
     }
 
     /// Whether someone with no friend record may talk to the agent all the same: it phoned them
@@ -4764,7 +4826,7 @@ impl Host {
                 return true;
             }
             if ctx.afresh {
-                self.note_shown(&ctx.job.key, owed::quoted(&owed));
+                self.note_shown(&ctx.job.key, &owed::quoted_whole(&owed, true));
             }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
             let brief = self.take_notes(ctx, &ck, &owed)
@@ -4776,7 +4838,7 @@ impl Host {
                 // this build could say it twice. One that goes on from saved steps may have been
                 // shown only its own.
                 let shown = if ctx.attempt == 1 {
-                    owed::quoted(&owed)
+                    &owed::quoted_whole(&owed, true)
                 } else {
                     &owed[owed.len() - 1..]
                 };
@@ -4941,7 +5003,7 @@ impl Host {
         text.insert_str(0, &self.take_notes(ctx, &ck, &owed));
         if !owed.is_empty() {
             if ctx.afresh {
-                self.note_shown(&ctx.job.key, owed::quoted(&owed));
+                self.note_shown(&ctx.job.key, &owed::quoted_whole(&owed, false));
             }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
             ctx.preface = Some(self.owed_preface(&owed));
@@ -5318,6 +5380,9 @@ impl Host {
                     }
                 };
                 let split = !again.is_empty() && !decided;
+                // One shown only in part stays owed, unless it is now queued to be read whole.
+                let whole_next: HashSet<&str> =
+                    (again.iter().filter_map(|j| j.key.strip_suffix(ALONE))).collect();
                 // A2A carries replies as plain text. Only once the provider has explicitly
                 // refused, don't answer another agent's identical receipt with one of our own.
                 let receipt = ctx.job.sense_id == "a2a"
@@ -5347,6 +5412,10 @@ impl Host {
                                 .absorbed
                                 .iter()
                                 .filter(|j| !j.is_handed())
+                                .filter(|j| {
+                                    !c.turn.cut.contains(&j.key)
+                                        || whole_next.contains(j.key.as_str())
+                                })
                                 .map(|j| j.key.clone())
                                 .collect(),
                             c.turn.notes.clone(),
@@ -5643,6 +5712,61 @@ impl Host {
         self.inner.runner.wrote(&ctx.session_id, message, &to)
     }
 
+    /// What the failed turn was asked, given as `asked`, and what else it read, each on its own: a
+    /// question sent right after a long paste is not cut off with it.
+    fn recovery_messages(&self, ctx: &Ctx<'_>, ck: &str, asked: String) -> (String, Vec<AlsoRead>) {
+        let turn = self.on_conv(ck, |conv| {
+            let turn = &conv.turn;
+            let absorbed = turn.absorbed.clone();
+            (
+                turn.opening.clone(),
+                absorbed,
+                turn.opened_with,
+                turn.answers(),
+            )
+        });
+        let Some((opening, absorbed, opened_with, opened)) = turn else {
+            return (asked, Vec::new());
+        };
+        let read = absorbed.iter().enumerate();
+        let read = read.filter(|(_, job)| !job.is_handed() && !owed::is_owed_replay(&job.key));
+        let others = read.filter_map(|(at, job)| {
+            let words = self.quoted_alone(job)?;
+            Some(AlsoRead {
+                key: job.key.clone(),
+                with_it: at < opened_with,
+                apart: reply_target(&job.params) != opened && gives_address(&words),
+                words,
+            })
+        });
+        let others = others.collect();
+        let alone = opened_with == 0 || owed::is_owed_replay(&ctx.job.key);
+        let opening = (!alone).then(|| self.quoted_alone(&opening)).flatten();
+        (opening.unwrap_or(asked), others)
+    }
+
+    /// What a turn read of `job`, without the rest of its burst. One that can't steer, such as a
+    /// message being tried again, has its words only in its content.
+    fn quoted_alone(&self, job: &Job) -> Option<String> {
+        if job.steer.is_some() {
+            return job.as_read();
+        }
+        let words = job.params.content_blocks.iter().filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        });
+        let words = words.collect::<Vec<_>>().join("\n");
+        let notes = job.file_notes();
+        if words.trim().is_empty() && notes.is_empty() {
+            return None;
+        }
+        let heading = self.heading_with_address(&job.sense_id, &job.params);
+        let heading = heading.filter(|heading| !words.contains(heading));
+        let lines = job.waited.clone().into_iter().chain(heading);
+        let lines = lines.chain((!words.trim().is_empty()).then_some(words));
+        Some(lines.chain(notes).collect::<Vec<_>>().join("\n"))
+    }
+
     /// Runs the recovery turn for a turn that failed without an answer. It runs in the same
     /// conversation on a clean context (none of the stored history, in case something in it
     /// caused the failure) and its message says what failed, what was asked and what the agent
@@ -5654,16 +5778,34 @@ impl Host {
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
-        let shown = owed::quoted(&earlier).iter();
-        let mut shown: Vec<String> = shown.map(|m| m.inbound_key.clone()).collect();
-        // What it read later settles with it, so this turn has to know of it (ouroboros#5463).
-        let later = self.on_conv(&ck, |conv| conv.turn.read_later());
-        let later = later.unwrap_or_default();
-        self.note_shown(&ctx.job.key, owed::quoted(&earlier));
-        let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
+        let mut shown: Vec<String> = owed::quoted_whole(&earlier, false)
+            .iter()
+            .map(|m| m.inbound_key.clone())
+            .collect();
+        self.note_shown(&ctx.job.key, &owed::quoted_whole(&earlier, false));
+        let earlier_quote = (!earlier.is_empty()).then(|| self.quote_owed(&earlier, false));
+        let (asked, others) = self.recovery_messages(ctx, &ck, asked);
+        // A quote that was cut may have lost the question, so what it is of stays owed, even when the
+        // failed turn wrote after reading it whole: that may have been only a promise. A retry's own
+        // message doesn't: were it owed again, each try could fail and answer anew, and hold back
+        // the older ones. So its quote has both ends of it.
+        let own_whole = recovery_quote_is_whole(&asked);
+        let own_done = own_whole || owed::is_owed_replay(&ctx.job.key);
+        let asked = match own_done && !own_whole {
+            true => both_ends(&asked),
+            false => asked,
+        };
+        let cut = others.iter();
+        let cut = cut.filter(|o| !recovery_quote_is_whole(&o.words));
+        let mut cut: Vec<String> = cut.map(|o| o.key.clone()).collect();
+        cut.extend((!own_done).then(|| ctx.job.key.clone()));
+        if let Err(e) = (self.inner.store).note_cut(&ctx.job.key, &cut, self.now()) {
+            self.alert("unshown_not_noted", &ctx.job.key, &e.to_string());
+        }
+        self.on_conv(&ck, |conv| conv.turn.cut = cut);
         // Side words about the first of the messages the turn took in say nothing of the rest.
         let joined = self.inner.store.joined_to(&ctx.job.key).unwrap_or_default();
-        let alone = joined.is_empty() && later.is_empty();
+        let alone = joined.is_empty() && others.is_empty();
         let beside = self
             .told_beside(&ck, &ctx.job.key, &ctx.job.sense_id, &p.conversation_id)
             .filter(|_| alone);
@@ -5684,8 +5826,8 @@ impl Host {
         let brief = recovery_brief(
             detail,
             streak,
-            (&asked, &later),
-            earlier.as_deref(),
+            (&asked, &others),
+            earlier_quote.as_deref(),
             &recent,
             self.now(),
             (heard, said.as_str(), wrote.as_str()),
@@ -5696,6 +5838,7 @@ impl Host {
             &[("key", json!(ctx.job.key)), ("attempt", json!(ctx.attempt))],
         );
         ctx.recovering = true;
+        ctx.own_whole = own_whole;
         let session_id = ctx.session_id.clone();
         let wrote_before = std::mem::take(&mut ctx.wrote) || !wrote.is_empty();
         let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
@@ -5718,25 +5861,21 @@ impl Host {
         let wrote_now = !own.is_empty() && own.iter().all(|w| w.confirmed);
         let quiet = ctx.rested && !ctx.wrote && !ctx.echoed;
         ctx.wrote |= wrote_before;
-        // Silence settles nothing when what it was shown may not have arrived, or while something
-        // older is owed there, which would settle with it.
-        let silence = quiet && wrote_before && arrived && !self.owes_older(ctx);
+        // Silence settles nothing when what it was shown may not have arrived, when it saw only the
+        // start of the message, or while something older is owed there, which would settle with it.
+        let silence = quiet && wrote_before && arrived && own_whole && !self.owes_older(ctx);
         if finished && decided && (answered || wrote_now || silence) {
             self.settle_read(&ck, &ctx.job.key);
         } else if finished && !ctx.recovery_failed && ctx.sent == 0 && ctx.rested {
-            shown.push(ctx.job.key.clone());
-            // And what the turn read after it opened, before it failed or since.
-            shown.extend(self.read_by_turn(&ck));
+            shown.extend(self.read_whole(&ck, &ctx.job.key));
             shown.iter().for_each(|key| self.note_left_unanswered(key));
         }
     }
 
-    /// Settles the message `key` of the turn running in `ck`, with everything that turn read.
+    /// Settles the message `key` of the turn running in `ck`, with everything that turn read whole.
     fn settle_read(&self, ck: &str, key: &str) {
-        self.settle_owed(key);
-        self.read_by_turn(ck)
-            .iter()
-            .for_each(|key| self.settle_owed(key));
+        let read = self.read_whole(ck, key);
+        read.iter().for_each(|key| self.settle_owed(key));
     }
 
     /// The messages the turn running in `ck` read after it opened.
@@ -5746,6 +5885,15 @@ impl Host {
             read.map(|job| job.key.clone()).collect()
         });
         read.unwrap_or_default()
+    }
+
+    /// The message `key` of the turn running in `ck` and everything that turn read, without those
+    /// its recovery was shown only the start of.
+    fn read_whole(&self, ck: &str, key: &str) -> Vec<String> {
+        let cut = self.on_conv(ck, |conv| conv.turn.cut.clone());
+        let cut = cut.unwrap_or_default();
+        let read = std::iter::once(key.to_string()).chain(self.read_by_turn(ck));
+        read.filter(|key| !cut.contains(key)).collect()
     }
 
     fn settle_owed(&self, key: &str) {
@@ -7123,7 +7271,9 @@ impl Host {
                 false => !asks || job.burst == burst,
             });
             let handed = joined.len();
-            joined.extend(conv.turn.absorbed.iter().map(|job| job.key.clone()));
+            let whole = conv.turn.absorbed.iter();
+            let whole = whole.filter(|job| !conv.turn.cut.contains(&job.key));
+            joined.extend(whole.map(|job| job.key.clone()));
             (unseen, read, joined, handed)
         });
         if let Some((unseen, read, joined, handed)) = closed {
@@ -9076,6 +9226,31 @@ impl Host {
         }
     }
 
+    /// [`Self::check_sends`] for someone who can't wait on a sense that says nothing: what
+    /// isn't known within [`CHECK_SOON`] is still unconfirmed here. The check goes on, and keeps
+    /// what it learns for the next look. Its thread runs `first` before anything else.
+    pub fn check_sends_soon(&self, session: &str, first: fn()) -> ouro_arc::Result<Vec<Moment>> {
+        let sends = self.inner.store.checked_sends(session)?;
+        if sends.iter().all(|s| s.kind != MomentKind::Unconfirmed) {
+            return Ok(sends);
+        }
+        let (tell, told) = std::sync::mpsc::channel();
+        let (host, chat) = (self.clone(), session.to_string());
+        let started = std::thread::Builder::new()
+            .name("ouro-sends-check".into())
+            .spawn(move || {
+                first();
+                let _ = tell.send(host.check_sends(&chat));
+            });
+        if started.is_err() {
+            return Ok(sends);
+        }
+        match told.recv_timeout(CHECK_SOON) {
+            Ok(checked) => checked,
+            Err(_) => self.inner.store.checked_sends(session),
+        }
+    }
+
     // ---- recovery ------------------------------------------------------------------------
 
     fn owns_transport(&self, sense_id: &str, transport: &str) -> bool {
@@ -9756,13 +9931,28 @@ impl Host {
             let _ = (self.inner.store).refuse_turn(&job.key, "refusal", None, &[], &notes, now);
             return false;
         }
-        // A message that joined a turn was answered by that turn's answer. A handed one is
-        // settled on what the answer said.
+        // A message that joined a turn was answered by that turn's answer, unless its recovery gave
+        // that, shown only the start of the message. Until that has landed it goes with the turn
+        // again, if the turn starts over: what it saved may be only what the recovery was shown. A
+        // handed one is settled on what the answer said.
         let joined = self.inner.store.joined_turn(&job.key).ok().flatten();
         let joined = joined.filter(|_| !job.is_handed());
+        let starts_over = |turn: &str| {
+            let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+            let session = session_of(&ck, &job.params);
+            matches!(self.inner.runner.goes_on(&session, turn), Ok(false))
+        };
+        let joined = joined.filter(|turn| {
+            matches!(self.inner.store.unshown(turn, &job.key), Ok(false))
+                || !self.answered(turn) && starts_over(turn)
+        });
         let turn = joined.unwrap_or_else(|| job.key.clone());
         if self.answered(&job.key) || self.answered(&turn) {
             let completed = self.inner.store.complete_turn(&job.key).is_ok();
+            if matches!(self.inner.store.unshown(&job.key, &job.key), Ok(true)) {
+                let at = self.now().saturating_add(owed::LOOK_AGAIN_MS);
+                self.look_for_owed(&job.sense_id, at);
+            }
             self.emit(
                 "turn_already_answered",
                 Level::Info,
@@ -10301,6 +10491,8 @@ struct Ctx<'a> {
     check_imessage: bool,
     /// Whether this is the recovery turn after a failure, which is never itself recovered.
     recovering: bool,
+    /// Whether the recovery turn was shown all of the turn's own message.
+    own_whole: bool,
     /// Set when the recovery turn failed too.
     recovery_failed: bool,
     /// Set when the turn answered with `send_message` ([`TurnReply::Sent`]).

@@ -1,0 +1,3 @@
+- `ouro migrate-arc --agent <name>` moves an agent from v1. Before, it refused every agent still on v1, so you had to run `ouro-v2` yourself. It asks you to stop v1 first, and installs the v2 engine if this computer has none. `ouro bundle inspect --agent <name>` now looks at an agent on v1 too.
+- v1 no longer runs an agent that ouro-v2 runs, so the two can't both answer the same people.
+- On a Mac, `ouro stop` keeps v1 stopped until `ouro up` or the next login. Before, macOS started it again at once.

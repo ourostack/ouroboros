@@ -72,7 +72,7 @@ pub(crate) fn waited_flag(reader: &str, member: &str) -> String {
 
 /// The flag that says the turn `turn_key` ran without being shown `inbound_key`, an unanswered
 /// message of its chat, so its answer is none to that one. Off, it says the turn was shown it.
-fn unshown_flag(turn_key: &str, inbound_key: &str) -> String {
+pub(crate) fn unshown_flag(turn_key: &str, inbound_key: &str) -> String {
     format!("unshown:{inbound_key}\n{turn_key}")
 }
 
@@ -199,6 +199,9 @@ chat AS NOT MATERIALIZED (
          i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts, t.machine_id,
          t.answerer,
          EXISTS (SELECT 1 FROM control_flags f
+                 WHERE f.name = 'unshown:' || i.idempotency_key || char(10) || t.answerer
+                 AND f.value = 1) AS unshown_by_answerer,
+         EXISTS (SELECT 1 FROM control_flags f
                  WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
          t.lost,
          EXISTS (SELECT 1 FROM side_effect_journal j
@@ -224,7 +227,11 @@ chat AS NOT MATERIALIZED (
 owed AS MATERIALIZED (
   SELECT c.seq, c.k, c.tr, c.conv, c.at, c.lost, c.last_error, c.machine_id
   FROM failed CROSS JOIN chat c ON c.seq = failed.seq
-  WHERE c.words AND c.conv IS NOT NULL AND NOT c.settled AND (c.lost OR NOT c.replied)
+  WHERE c.words AND c.conv IS NOT NULL AND NOT c.settled
+  AND (c.lost OR NOT c.replied OR c.unshown_by_answerer)
+  -- One journaled again to be read alone is owed there, whole, even if the host stopped before it
+  -- recorded the refusal that led to it.
+  AND NOT EXISTS (SELECT 1 FROM inbound_journal a WHERE a.idempotency_key = c.k || '#alone')
 ),
 -- The newest message answered in each chat that has one of those. One before all of them settles
 -- none, so the search ends there: the chat may be long.
@@ -591,6 +598,17 @@ impl ArcStore {
         self.transaction(|tx| {
             for m in owed {
                 set_flag(tx, &unshown_flag(turn_key, &m.inbound_key), false, now_ms)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Records that the turn `turn_key` is shown only the start of the messages `keys`, which can be
+    /// its own or one that joined it: its answer isn't taken for one to them.
+    pub fn note_cut(&self, turn_key: &str, keys: &[String], now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            for key in keys {
+                set_flag(tx, &unshown_flag(turn_key, key), true, now_ms)?;
             }
             Ok(())
         })
@@ -1060,6 +1078,9 @@ chat AS (
          i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts, t.machine_id,
          t.answerer,
          EXISTS (SELECT 1 FROM control_flags f
+                 WHERE f.name = 'unshown:' || i.idempotency_key || char(10) || t.answerer
+                 AND f.value = 1) AS unshown_by_answerer,
+         EXISTS (SELECT 1 FROM control_flags f
                  WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
          EXISTS (SELECT 1 FROM side_effect_journal j
                  WHERE j.idempotency_key > 'out:' || t.answerer || ':'
@@ -1103,7 +1124,7 @@ SELECT c.k, c.tr, c.conv, c.payload, c.at, CASE WHEN c.lost THEN ?2 ELSE c.last_
 FROM chat c
 WHERE substr(c.k, 1, 5) <> 'owed:' AND c.words AND c.conv IS NOT NULL
   AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.last_error IS NOT NULL)))
-  AND NOT c.settled AND (c.lost OR NOT c.replied)
+  AND NOT c.settled AND (c.lost OR NOT c.replied OR c.unshown_by_answerer)
   AND NOT EXISTS (SELECT 1 FROM answered a WHERE a.tr = c.tr AND a.conv = c.conv AND a.s >= c.seq
                   AND NOT EXISTS (SELECT 1 FROM control_flags f
                                   WHERE f.name = 'unshown:' || c.k || char(10) || a.answerer

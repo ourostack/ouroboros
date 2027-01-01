@@ -6,6 +6,7 @@ import { readMachineIdentity } from "../machine-identity"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { readBundleSyncHealth, type BundleSyncFailure, type BundleSyncSkippedFile } from "../sync-health"
 import { parsePresenceBlock, readLocalPresenceSettings, type PresenceBlock } from "./presence"
+import { readJsonObject, runsOnOuroV2 } from "./v2-bundle"
 
 type Readdir = (target: string, options: { withFileTypes: true }) => fs.Dirent[]
 type ReadText = (target: string, encoding: "utf-8") => string
@@ -199,6 +200,15 @@ export function readAgentHomeElsewhere(
   return home && home.machineId !== machineId ? home : null
 }
 
+/** Another machine v1 may run this agent on: its home, or one it is present on. Null when there is none. */
+export function otherV1Machine(agentRoot: string, machineId: string | null = readMachineIdentity()?.machineId ?? null): { name: string; present: boolean } | null {
+  const config = readJsonObject(path.join(agentRoot, "agent.json"))
+  const other = parsePresenceBlock(config.presence)?.machines.find((machine) => machine.machineId !== machineId)
+  if (other) return { name: other.name, present: true }
+  const home = parseAgentHome(config.home)
+  return home && home.machineId !== machineId ? { name: agentHomeLabel(home), present: false } : null
+}
+
 function stripDiscoveryMetadata(row: DiscoveredBundleAgentRow): BundleAgentRow {
   const publicRow: BundleAgentRow = { name: row.name, enabled: row.enabled }
   if (row.kind !== undefined) publicRow.kind = row.kind
@@ -321,12 +331,14 @@ export function listEnabledBundleAgents(options: AgentDiscoveryOptions = {}): st
 
 /**
  * The agents this machine's daemon runs: enabled, manageable agents homed here,
- * plus unclaimed agents while this machine holds no home (`fallback`).
+ * plus unclaimed agents while this machine holds no home (`fallback`). Never one
+ * that ouro-v2 runs: both would answer the same people.
  */
 export function listHomeBundleAgents(options: AgentDiscoveryOptions = {}): string[] {
   return discoverBundleAgents(options)
     .filter((row) => row.enabled && !isLibraryKind(row.kind) && row.manageable)
     .filter((row) => row.homeState === "here" || row.homeState === "fallback")
+    .filter((row) => !runsOnOuroV2(path.join(options.bundlesRoot ?? getAgentBundlesRoot(), `${row.name}.ouro`)))
     .map((row) => row.name)
 }
 

@@ -9,6 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use ouro_arc::ReminderRelay;
 #[cfg(unix)]
 use ouro_arc::extract_habit_status;
 use ouro_arc::{ArcStore, ScheduledTask};
@@ -33,6 +34,7 @@ use ouro_daemon::{
 use ouro_mind::LaneName;
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Copies as _, Host, HostParts};
+use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
 use ouro_sense_sdk::{
@@ -545,6 +547,7 @@ impl World {
 
     fn copy_database(&self) {
         let to = self.root("studio").join("state/ouro.db");
+        let _ = std::fs::remove_file(&to);
         rusqlite::Connection::open(ouro_arc::bundle_db_path(&self.root("mini")))
             .unwrap()
             .execute("VACUUM INTO ?1", [to.to_str().unwrap()])
@@ -2782,7 +2785,9 @@ fn a_watch_whose_machine_died_still_wakes_the_agent_from_the_other() {
     let (w, first, second) = watch_before_loss(true);
     w.pass(2 * MINUTE, &[&second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
-    w.pass(4 * MINUTE, &[&second]);
+    w.pass(3 * MINUTE, &[&second]);
+    until_printed(&[&second], "orphan-watch", "READY fictional delivery");
+    w.pass(MINUTE, &[&second]);
     assert_eq!(first.requests_with(|b| matches!(b, ouro_core::ContentBlock::Text { text, .. } if text.contains("remember fictional delivery"))), 0);
     assert_eq!(total(&[&second], "remember fictional delivery"), 1);
     assert_eq!(second.asked("READY fictional delivery"), 1);
@@ -2804,7 +2809,9 @@ fn a_watch_that_cannot_move_wakes_the_agent_once_and_says_why() {
 #[test]
 fn a_machine_that_comes_back_does_not_wake_the_agent_for_the_same_thing_again() {
     let (w, first, second) = watch_before_loss(true);
-    w.pass(6 * MINUTE, &[&second]);
+    w.pass(5 * MINUTE, &[&second]);
+    until_printed(&[&second], "orphan-watch", "READY fictional delivery");
+    w.pass(MINUTE, &[&second]);
     assert_eq!(total(&[&second], "remember fictional delivery"), 1);
     w.pass(4 * MINUTE, &[&first, &second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
@@ -2844,7 +2851,9 @@ fn a_paused_or_unready_copy_takes_no_orphaned_command_watch() {
             .set_flag("paused", false, w.clock.now_ms())
             .unwrap();
         second.model.unready.store(false, SeqCst);
-        w.pass(3 * MINUTE, &[&second]);
+        w.pass(2 * MINUTE, &[&second]);
+        until_printed(&[&second], "orphan-watch", "READY fictional delivery");
+        w.pass(MINUTE, &[&second]);
         assert_eq!(total(&[&second], "remember fictional delivery"), 1);
     }
 }
@@ -2992,6 +3001,31 @@ impl FictionalCondition {
     }
 }
 
+/// Waits until the command of watch `id` has printed `line` on one of `copies`. It runs in real time,
+/// and a made-up minute takes a moment, so without this the clock can run out before it printed.
+fn until_printed(copies: &[&Copy], id: &str, line: &str) {
+    let printed = |copy: &&Copy| {
+        let monitor = (copy.store)
+            .get_record(ouro_arc::KIND_JOB_MONITORS, id)
+            .unwrap();
+        let Some(job) = monitor.map(|monitor| monitor.body["job_id"].clone()) else {
+            return false;
+        };
+        let job = tool_on(copy, "job_status", json!({"job_id": job}));
+        job.is_ok_and(|job| {
+            job["log_tail"].as_str().is_some_and(|log| {
+                log.split_inclusive('\n')
+                    .any(|printed| printed.ends_with('\n') && printed.contains(line))
+            })
+        })
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !copies.iter().any(printed) {
+        assert!(std::time::Instant::now() < until, "it never printed {line}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 impl Drop for FictionalCondition {
     fn drop(&mut self) {
         self.stop.store(true, SeqCst);
@@ -3079,7 +3113,9 @@ fn a_command_event_in_the_missed_interval_is_found_on_the_other_copy() {
     condition.ready.store(true, SeqCst);
     w.pass(MINUTE, &[&second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
-    w.pass(4 * MINUTE, &[&second]);
+    w.pass(3 * MINUTE, &[&second]);
+    until_printed(&[&second], &id, "READY fictional delivery");
+    w.pass(MINUTE, &[&second]);
     assert_eq!(second.asked("READY fictional delivery"), 1);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
     w.pass(3 * MINUTE, &[&first, &second]);
@@ -3146,6 +3182,7 @@ fn a_returning_copy_stops_only_its_obsolete_command_before_the_event() {
         "running"
     );
     condition.ready.store(true, SeqCst);
+    until_printed(&[&second], &id, "READY fictional delivery");
     w.pass(3 * MINUTE, &[&first, &second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
 }
@@ -3447,7 +3484,9 @@ fn a_pause_not_yet_published_survives_takeover_and_return_until_explicit_resume(
         json!({"id": "orphan-watch", "status": "watching"}),
     )
     .unwrap();
-    w.pass(2 * MINUTE, &[&first, &second]);
+    w.pass(MINUTE, &[&first, &second]);
+    until_printed(&[&first, &second], "orphan-watch", "READY");
+    w.pass(MINUTE, &[&first, &second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
 }
 
@@ -3464,12 +3503,15 @@ fn a_portable_standing_watch_replays_missed_history_without_repeating_an_answere
         "wake_on": "line", "match": "^READY", "portable": true, "max_wakes": 2,
         "prompt": "remember fictional delivery"
     })).unwrap();
-    w.pass(MINUTE, &[&first, &second]);
     let id = result["watch_id"].as_str().unwrap();
+    until_printed(&[&first], id, "READY event A");
+    w.pass(MINUTE, &[&first, &second]);
     assert_eq!(total(&[&first], "remember fictional delivery"), 1);
     w.pass(MINUTE, &[&second]);
     condition.later.as_ref().unwrap().store(true, SeqCst);
-    w.pass(5 * MINUTE, &[&second]);
+    w.pass(4 * MINUTE, &[&second]);
+    until_printed(&[&second], id, "READY event B");
+    w.pass(MINUTE, &[&second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 2);
     assert_eq!(second.asked("Matched lines:\nREADY event A"), 0);
     assert_eq!(second.asked("Matched lines:\nREADY event B"), 1);
@@ -6503,6 +6545,198 @@ fn a_chat_turn_cut_off_by_a_move_is_answered_on_the_machine_its_sense_moved_to()
     hangs.store(false, SeqCst);
 }
 
+fn hand_a_line(copy: &Copy) {
+    hand_a_line_in(copy, "teams", "a:chat");
+}
+
+fn hand_a_line_in(copy: &Copy, sense: &str, chat: &str) {
+    let handed = Handed {
+        from: "scheduled:trip on another machine",
+        text: "Your train leaves at nine.",
+        in_reply_to: None,
+        key: "line-1",
+    };
+    let relayed = (copy.host).relay(sense, chat, &handed, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+}
+
+/// What `copy` tells the reminder's own machine of the line.
+fn told_of_the_line(copy: &Copy) -> Option<ReminderRelay> {
+    let handoffs = copy.store.reminder_handoffs("forwarded:line-1");
+    handoffs.unwrap().outcome
+}
+
+/// The first machine is busy in Teams when a reminder hands that chat a line, `quiet` after its
+/// last note. Its database is then copied.
+fn copied_with_a_line_handed(quiet: u64) -> (World, Copy, Chatting, Arc<AtomicBool>) {
+    let (w, first, teams, hangs) = copied_with_teams_up(false);
+    // Alone, it reads each minute and writes a note only every 15.
+    for _ in 0..quiet / MINUTE {
+        w.clock.advance(MINUTE);
+        first.copies.beat();
+    }
+    hand_a_line(&first);
+    w.copy_database();
+    (w, first, teams, hangs)
+}
+
+fn lines(teams: &Chatting) -> usize {
+    let sent = teams.sent.lock().unwrap();
+    sent.iter().filter(|text| text.contains("at nine")).count()
+}
+
+/// How often the line went out from its own machine, which dies and is back after `away`, and
+/// from the other one, which has Teams.
+fn line_whose_machine_restarts(quiet: u64, away: u64) -> (usize, usize) {
+    let (w, first, teams, _hangs) = copied_with_a_line_handed(quiet);
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    drop(first);
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(away, &[&second]);
+    assert_eq!(lines(&there), 1, "the other machine took it over");
+    let first = w.start("mini");
+    let back = w.teams_on(&first);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!(told_of_the_line(&first), Some(ReminderRelay::Delivered));
+    (lines(&back), lines(&there))
+}
+
+#[test]
+fn a_handed_line_the_other_machine_sent_is_not_sent_again_when_its_own_comes_back() {
+    assert_eq!(line_whose_machine_restarts(0, 8 * MINUTE), (0, 1));
+}
+
+#[test]
+fn a_handed_line_sent_elsewhere_is_not_sent_again_however_soon_its_machine_is_back() {
+    let seen_long_ago = 10 * MINUTE;
+    let soon = 150 * SECOND;
+    assert_eq!(line_whose_machine_restarts(seen_long_ago, soon), (0, 1));
+}
+
+/// The same when its own machine only slept.
+fn line_whose_machine_sleeps(quiet: u64, away: u64) -> (usize, usize) {
+    let (w, first, teams, hangs) = copied_with_a_line_handed(quiet);
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(away, &[&second]);
+    assert_eq!(lines(&there), 1, "the other machine took it over");
+    // Its turn ends before it has heard of the other machine.
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(lines(&teams), 0);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    (lines(&teams), lines(&there))
+}
+
+#[test]
+fn a_handed_line_the_other_machine_sent_is_not_sent_again_when_its_own_wakes() {
+    assert_eq!(line_whose_machine_sleeps(0, 8 * MINUTE), (0, 1));
+}
+
+#[test]
+fn a_handed_line_sent_elsewhere_is_not_sent_again_however_short_its_machine_slept() {
+    let (seen_long_ago, short) = (10 * MINUTE, 150 * SECOND);
+    assert_eq!(line_whose_machine_sleeps(seen_long_ago, short), (0, 1));
+}
+
+#[test]
+fn a_handed_line_waits_a_little_and_goes_out_once_when_its_machine_wakes_offline() {
+    let (w, first, teams, hangs) = copied_with_a_line_handed(0);
+    move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
+    w.clock.advance(8 * MINUTE);
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(lines(&teams), 0);
+    w.pass_for_chats_while_busy(3 * MINUTE, &[&first]);
+    assert_eq!(lines(&teams), 1);
+}
+
+#[test]
+fn a_reminder_the_other_machine_sent_by_imessage_counts_as_delivered() {
+    let w = World::new();
+    let first = w.start("mini");
+    w.pass(3 * MINUTE, &[&first]);
+    let _hangs = w.hang_next();
+    first.hear(w.message("one"));
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    hand_a_line_in(&first, "imessage", "iMessage;-;+15550199");
+    w.copy_database();
+    drop(first);
+    let second = w.start("studio");
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    let texts = |copy: &Copy| {
+        let sent = copy.sent.lock().unwrap();
+        sent.iter()
+            .filter(|t| format!("{t:?}").contains("at nine"))
+            .count()
+    };
+    assert_eq!(texts(&second), 1, "the other machine took it over");
+    let first = w.start("mini");
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!((texts(&first), texts(&second)), (0, 1));
+    assert_eq!(told_of_the_line(&first), Some(ReminderRelay::Delivered));
+}
+
+#[test]
+fn a_line_the_other_machine_left_out_is_not_sent_and_not_called_delivered() {
+    let (w, first, teams, _hangs) = copied_with_a_line_handed(0);
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    drop(first);
+    let second = w.start("studio");
+    let turns = second.store.recent_turns(0, 10).unwrap();
+    let line = turns.iter().find(|t| t.key.ends_with("line-1")).unwrap();
+    second.store.complete_turn(&line.key).unwrap();
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    let first = w.start("mini");
+    let back = w.teams_on(&first);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!(lines(&back), 0);
+    assert_eq!(told_of_the_line(&first), Some(ReminderRelay::Unconfirmed));
+}
+
+#[test]
+fn a_line_handed_over_just_after_a_restart_goes_out_at_once() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(5 * MINUTE, &[&first, &second]);
+    drop(first);
+    let first = w.start("mini");
+    let teams = w.teams_on(&first);
+    first.copies.beat();
+    let hangs = w.hang_next();
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    hand_a_line(&first);
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(lines(&teams), 1);
+}
+
+#[test]
+fn an_old_handed_line_no_other_machine_sent_goes_out_once_its_own_is_back() {
+    let (w, first, teams, _hangs) = copied_with_a_line_handed(0);
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    drop(first);
+    let second = w.start("studio");
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    let first = w.start("mini");
+    let back = w.teams_on(&first);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!(lines(&back), 1);
+}
+
 #[test]
 fn an_answer_the_old_machine_could_not_send_after_a_move_is_given_by_the_new_one() {
     let (w, first, hangs) = copied_while_answering();
@@ -6800,8 +7034,11 @@ fn a_handed_reminder_withdrawn_before_dispatch_reports_loss_even_after_a_crash()
                 .status,
             "failed"
         );
-        assert_eq!(total(&[&first, &second], &format!("remember {id}")), 0);
+        // It isn't run again. What tells the agent of it says what it was.
+        assert_eq!(total(&[&first, &second], &format!("remember {id}")), 1);
     }
+    let told = "nothing shows that it was said";
+    assert_eq!(total(&[&first, &second], told), 2);
 }
 
 #[test]
@@ -7680,10 +7917,18 @@ fn tool_in(chat: &str, daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Resul
         .find(|b| b["type"] == "tool_result")
         .unwrap();
     let text = result["content"].as_str().unwrap();
+    // On a slow machine a result also says how long its call took.
+    let text = text
+        .rsplit_once("\n\n[took ")
+        .map_or(text, |(said, _)| said);
     if result["is_error"] == true {
         return Err(text.into());
     }
-    Ok(serde_json::from_str(text).unwrap_or_else(|_| text.into()))
+    let mut out = serde_json::from_str(text).unwrap_or_else(|_| text.into());
+    if let Value::Object(out) = &mut out {
+        out.remove("took_seconds");
+    }
+    Ok(out)
 }
 
 #[cfg(unix)]

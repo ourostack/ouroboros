@@ -1,0 +1,1 @@
+- On Windows, stopping a background command that has just ended by itself no longer says that the stop couldn't be confirmed. It shows how the command ended, as on macOS and Linux.

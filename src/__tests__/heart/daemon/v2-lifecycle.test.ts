@@ -514,6 +514,27 @@ describe("ouro stop", () => {
     expect(asked).toEqual([])
   })
 
+  it("has launchd let go of v1's daemon when it stops, or is down and about to be started again", async () => {
+    bundle("butler", V1)
+    const unloadV1Job = vi.fn()
+    const { deps } = cli({}, true)
+    await runOuroCli(["stop", "--v1"], { ...deps, unloadV1Job })
+    expect(unloadV1Job).toHaveBeenCalledOnce()
+    const gone = vi.fn(async () => { throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) })
+    expect(await runOuroCli(["stop", "--v1"], { ...deps, unloadV1Job, sendCommand: gone })).toBe("daemon not running")
+    expect(unloadV1Job).toHaveBeenCalledTimes(2)
+    await runOuroCli(["status"], { ...deps, unloadV1Job })
+    expect(unloadV1Job).toHaveBeenCalledTimes(2)
+  })
+
+  it("stops v1 with --all while launchd is between two starts of it", async () => {
+    v2Agent("ada", "live")
+    bundle("butler", V1)
+    const { deps } = cli()
+    await runOuroCli(["stop", "--all"], { ...deps, v1JobLoaded: () => true })
+    expect(deps.sendCommand).toHaveBeenCalledOnce()
+  })
+
   it("stops the one that runs among several, and nothing when none does", async () => {
     v2Agent("ada", "stopped")
     v2Agent("bea", "stopped")

@@ -1,0 +1,1 @@
+A product built on the harness can now add a note to what a tool tells the agent (`tools.resultNote`), for the harness's own tools too. For example, when the agent edits a file that came with the product's release, the result can say that the release will put its own copy back, and where a lasting fix goes.

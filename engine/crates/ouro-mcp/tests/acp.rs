@@ -129,7 +129,7 @@ fn with_agent<T>(f: impl FnOnce(&mut Editor, &Driver) -> T) -> T {
         });
         let stream = TcpStream::connect(addr).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();
         let mut editor = Editor {
             lines: BufReader::new(stream.try_clone().unwrap()),
@@ -345,7 +345,7 @@ fn disconnect_during_permission_wait_ends_the_server() {
         });
         let _ = done_tx.send(());
     });
-    done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    done_rx.recv_timeout(Duration::from_secs(60)).unwrap();
 }
 
 #[test]

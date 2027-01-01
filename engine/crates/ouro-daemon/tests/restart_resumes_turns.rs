@@ -405,6 +405,261 @@ fn a_turn_that_crashes_a_good_build_is_given_up_though_a_release_was_on_trial_at
     assert_eq!(started, [4, 4]);
 }
 
+#[cfg(unix)]
+/// Notes what it is told, then stays in the call until it may return. One in `kitchen` never does.
+struct GatedNote(PathBuf, Arc<(Mutex<(usize, bool)>, Condvar)>);
+
+#[cfg(unix)]
+impl GatedNote {
+    fn new(root: &Path) -> Self {
+        Self(root.join("notes.txt"), Arc::default())
+    }
+}
+
+#[cfg(unix)]
+/// Waits until `calls` calls run.
+fn in_call(gate: &(Mutex<(usize, bool)>, Condvar), calls: usize) {
+    let (state, changed) = gate;
+    let state = state.lock().unwrap();
+    let waited = changed.wait_timeout_while(state, PATIENCE, |s| s.0 < calls);
+    assert!(!waited.unwrap().1.timed_out(), "the calls never began");
+}
+
+#[cfg(unix)]
+/// Lets the calls return.
+fn open(gate: &(Mutex<(usize, bool)>, Condvar)) {
+    gate.0.lock().unwrap().1 = true;
+    gate.1.notify_all();
+}
+
+#[cfg(unix)]
+impl ToolExecutor for GatedNote {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        NoteTool(self.0.clone(), Arc::new(Stuck(None))).descriptors()
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        let done = NoteTool(self.0.clone(), Arc::new(Stuck(None))).execute(call, ctx);
+        let (state, changed) = &*self.1;
+        let mut state = state.lock().unwrap();
+        state.0 += 1;
+        changed.notify_all();
+        let never = ctx.session_id == "kitchen";
+        drop(changed.wait_while(state, |s| never || !s.1).unwrap());
+        done
+    }
+}
+
+#[cfg(unix)]
+/// What a daemon that lets go prints before what it answered.
+const LET_GO_SAID: &str = "let go: ";
+#[cfg(unix)]
+const LATE: &str = "mcp-v1:late:1";
+#[cfg(unix)]
+/// Long enough for the other call to be saved on a busy machine. The test waits it out.
+const LET_GO_WITHIN: Duration = Duration::from_secs(15);
+
+#[cfg(unix)]
+/// Runs the helper `named` on `root` until it ends, and answers what it said when it let go.
+fn let_go_by(named: &str, root: &Path) -> Value {
+    let mut leaving = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", named, "--nocapture"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(leaving.stdin.as_mut().unwrap(), "{}", root.display()).unwrap();
+    let lines = BufReader::new(leaving.stdout.take().unwrap()).lines();
+    let said = lines
+        .map_while(Result::ok)
+        .find_map(|line| Some(line.split_once(LET_GO_SAID)?.1.to_string()));
+    leaving.wait().unwrap();
+    serde_json::from_str(&said.expect("the helper let go")).unwrap()
+}
+
+#[cfg(unix)]
+/// Re-entered by the test below: a daemon asked to let go while one call is about to return and
+/// another never does, and asked something new after that. It then ends as if it was killed.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_lets_go() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    // A failed check must end it: a call that never returns would keep it for ever.
+    std::panic::set_hook(Box::new(|why| {
+        eprintln!("{why}");
+        std::process::exit(101);
+    }));
+    let root = Path::new(line.trim());
+    let tool = GatedNote::new(root);
+    let gate = Arc::clone(&tool.1);
+    let daemon = Arc::new(Daemon::open(root).unwrap().with_tools(Box::new(tool)));
+    let model = Arc::new(NoteModel(Arc::new(Stuck(None)), Mutex::default()));
+    let config = ControlConfig::default();
+    let server = ControlServer::start(daemon, model.clone(), None, config).unwrap();
+    std::thread::scope(|s| {
+        for key in [AFTER_CALL, IN_CALL] {
+            let server = &server;
+            s.spawn(move || ask(server, key));
+        }
+        in_call(&gate, 2);
+        let asked = Instant::now();
+        let letting = s.spawn(|| server.client().let_go(LET_GO_WITHIN).unwrap());
+        while !server.is_letting_go() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!letting.is_finished(), "it waits for the call");
+        open(&gate);
+        let mut said = letting.join().unwrap();
+        assert!(asked.elapsed() >= LET_GO_WITHIN, "one never ends");
+        let before = model.1.lock().unwrap().len();
+        said["late"] = ask(&server, LATE).unwrap()["status"].clone();
+        said["asked_since"] = json!(model.1.lock().unwrap().len() - before);
+        println!("{LET_GO_SAID}{said}");
+        std::process::exit(0);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_daemon_that_lets_go_finishes_steps_and_the_next_one_goes_on_from_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let said = let_go_by("restart_resumes_turns::daemon_that_lets_go", &root);
+    assert_eq!((&said["ran"], &said["still"]), (&json!(2), &json!(1)));
+    // What comes after it is kept for the next daemon, and no model is asked.
+    assert_eq!(said["late"], "in_progress");
+    assert_eq!(said["asked_since"], 0);
+
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let turn = |key| store.poll_turn_attempt(key).unwrap().unwrap();
+    assert_eq!(turn(AFTER_CALL).status, TurnStatus::Pending);
+    assert_eq!(
+        turn(IN_CALL).status,
+        TurnStatus::Running,
+        "still in its call"
+    );
+    assert_eq!(
+        (turn(LATE).status, turn(LATE).attempts),
+        (TurnStatus::Pending, 0)
+    );
+
+    let (_daemon, model, _server) = start(&root, Arc::new(Stuck(None)));
+    let give_up = Instant::now() + PATIENCE;
+    for key in [AFTER_CALL, IN_CALL, LATE] {
+        while turn(key).status != TurnStatus::Completed {
+            assert!(Instant::now() < give_up, "{key}: {:?}", turn(key));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    let mut noted: Vec<&str> = notes.lines().collect();
+    noted.sort_unstable();
+    assert_eq!(noted, ["desk", "kitchen", "late"], "each call ran once");
+    // One more request for each that had called, and two for the one that hadn't begun.
+    assert_eq!(model.1.lock().unwrap().len(), 4);
+    let told = |session| store.session_history_blob(session).unwrap().unwrap();
+    let whole = "cut nothing off";
+    let cut = "You were cut off";
+    assert!(told("desk").contains(whole) && !told("desk").contains(cut));
+    assert!(told("kitchen").contains(cut) && !told("kitchen").contains(whole));
+    assert!(told("kitchen").contains("it may or may not have finished"));
+    assert!(!told("late").contains(cut) && !told("late").contains(whole));
+}
+
+#[cfg(unix)]
+/// Re-entered by the test below: a daemon asked to let go in the middle of a chat turn's call.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_lets_go_of_a_chat() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    // A failed check must end it: a call that never returns would keep it for ever.
+    std::panic::set_hook(Box::new(|why| {
+        eprintln!("{why}");
+        std::process::exit(101);
+    }));
+    let root = Path::new(line.trim());
+    let tool = GatedNote::new(root);
+    let gate = Arc::clone(&tool.1);
+    let model = Arc::new(NoteModel(Arc::new(Stuck(None)), Mutex::default()));
+    let (daemon, host, sense, outbox, _) =
+        connected_with(root, Arc::new(tool), model.clone(), NOON, None);
+    let config = ControlConfig::default();
+    let server = ControlServer::start(daemon, model, Some(host), config).unwrap();
+    say(&sense, "m1", "note it", NOON);
+    in_call(&gate, 1);
+    std::thread::scope(|s| {
+        let letting = s.spawn(|| server.client().let_go(PATIENCE).unwrap());
+        while !server.is_letting_go() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!letting.is_finished(), "it waits for the call");
+        // Another message comes while it does. It is taken in, and nothing answers it here.
+        say(&sense, "m2", "and the red one", NOON + MIN);
+        // This process ends once the first turn has left, so the message has to be saved by then.
+        let store = ArcStore::open_bundle(root).unwrap();
+        let give_up = Instant::now() + PATIENCE;
+        while store
+            .turn_attempt("imessage:imessage:m2")
+            .unwrap()
+            .is_none()
+        {
+            assert!(Instant::now() < give_up, "the message was never taken in");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        open(&gate);
+        let mut said = letting.join().unwrap();
+        said["sent"] = json!(outbox.0.lock().unwrap().len());
+        println!("{LET_GO_SAID}{said}");
+        std::process::exit(0);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_chat_turn_that_was_let_go_is_answered_once_by_the_next_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let said = let_go_by(
+        "restart_resumes_turns::daemon_that_lets_go_of_a_chat",
+        &root,
+    );
+    assert_eq!((&said["still"], &said["sent"]), (&json!(0), &json!(0)));
+
+    let alive = Arc::new(Stuck(None));
+    let model = Arc::new(NoteModel(Arc::clone(&alive), Mutex::default()));
+    let (host, sense, outbox, _) = chatting(&root, alive, model, NOON + 2 * MIN);
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let done = |id: &str| {
+        let turn = store
+            .turn_attempt(&format!("imessage:imessage:{id}"))
+            .unwrap();
+        turn.is_some_and(|t| t.status == TurnStatus::Completed)
+    };
+    let give_up = Instant::now() + PATIENCE;
+    while !(done("m1") && done("m2")) {
+        assert!(Instant::now() < give_up, "a message was never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(host.wait_idle(PATIENCE));
+    let answers = outbox.0.lock().unwrap().clone();
+    assert!(
+        (1..=2).contains(&answers.len()) && answers.iter().all(|a| a == REPLY),
+        "one answer for each message at most: {answers:?}"
+    );
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    assert_eq!(notes.lines().count(), 1, "its call ran once");
+    sense.shutdown();
+    host.shutdown();
+}
+
 /// When the message below comes in.
 const NOON: u64 = 1_798_113_600_000;
 const MIN: u64 = 60_000;
@@ -2491,7 +2746,7 @@ fn stopped_three_times(
     (scheduler, model, ticked.errors)
 }
 
-/// The tasks that tell of one restarts kept cutting off.
+/// The tasks that tell of one that was lost.
 fn told_of_cut_off(store: &ArcStore, id: &str) -> Vec<ScheduledTask> {
     let mut tasks = store.list_scheduled_tasks().unwrap();
     tasks.retain(|t| t.id.starts_with(&format!("cut-off-{id}")));
@@ -2649,7 +2904,7 @@ fn a_notice_with_a_chat_that_failed_twice_is_still_tried_again_when_restarts_cut
         assert_eq!(observed_task(&store, &notice.id).status, "active");
     }
     fails(&root, &clock, &notice.id, None);
-    assert_eq!(observed_task(&store, &notice.id).status, "failed");
+    assert_eq!(observed_task(&store, &notice.id).status, "active");
 }
 
 /// A model whose turn ends with these events, or is refused.
@@ -2665,15 +2920,15 @@ impl ModelExecutor for Ends {
     }
 }
 
-/// One that was refused isn't told of by a turn that would be refused too, and one that waits for
-/// a yes may still send.
+/// One that was refused is told of without its words, which would be refused too. One that waits
+/// for a yes may still send.
 #[test]
 fn a_reminder_cut_off_that_then_ends_without_sending_is_told_of() {
     let says = ModelEvent::TextDelta(REPLY.into());
     let signs = ModelEvent::Block(ContentBlock::tool_use("call_0", "sign", json!({})));
     for (events, told) in [
         (Some(vec![says, ModelEvent::Stop(StopReason::EndTurn)]), 1),
-        (None, 0),
+        (None, 1),
         (Some(vec![signs, ModelEvent::Stop(StopReason::ToolUse)]), 0),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -2706,9 +2961,12 @@ fn a_reminder_cut_off_that_then_ends_without_sending_is_told_of() {
         let prompt = asked[0].last().unwrap().text();
         assert!(prompt.contains("may already have sent"), "{prompt}");
         assert!(!prompt.contains("did not deliver it"), "{prompt}");
-        let notices = told_of_cut_off(&store, "rem-1");
+        let notices = told_of_cut_off(&store, "");
         assert_eq!(notices.len(), told, "{ticked:?}");
-        if let Some(one) = notices.first() {
+        if let (Some(one), None) = (notices.first(), &model.0) {
+            assert!(!one.prompt.contains("note it"), "{}", one.prompt);
+            assert!(one.prompt.contains("`sam`"), "{}", one.prompt);
+        } else if let Some(one) = notices.first() {
             let says = "may have sent it. This one didn't";
             assert!(one.prompt.contains(says), "{}", one.prompt);
             assert!(!one.prompt.contains("Not delivered"), "{}", one.prompt);
@@ -2716,11 +2974,12 @@ fn a_reminder_cut_off_that_then_ends_without_sending_is_told_of() {
             assert!(ticked.errors.iter().any(unsure), "{ticked:?}");
         }
         let signed = store.list_approvals(None).unwrap().len();
-        let waits = ticked
-            .errors
-            .iter()
-            .any(|e| e.contains("waiting for approval"));
+        let waits = ticked.errors.iter().any(|e| {
+            e.contains("waiting for approval") && e.contains("may or may not have reached")
+        });
         assert_eq!(signed > 0, waits, "{ticked:?}");
+        let sure = |e: &String| e.contains("was not delivered");
+        assert!(!ticked.errors.iter().any(sure), "{ticked:?}");
     }
 }
 
@@ -2747,6 +3006,138 @@ fn a_task_cut_off_and_then_stopped_for_going_in_circles_is_told_of() {
     let last = store.latest_habit_receipt("rem-1").unwrap().unwrap();
     assert_eq!(last.outcome, "loop_broken", "{ticked:?}");
     assert_eq!(told_of_cut_off(&store, "rem-1").len(), 1, "{ticked:?}");
+}
+
+/// What failed the task may still fail what tells of it, so that is tried until it is heard.
+#[test]
+fn a_one_time_task_that_fails_every_try_is_told_once_when_the_agent_can_run_again() {
+    for to in [None, Some("sam")] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let store = ArcStore::open_bundle(&root).unwrap();
+        let clock = Arc::new(ManualClock::new(5_000));
+        let mut task = reminder();
+        task.target_sense = to.map(|_| "imessage".into());
+        task.target_conversation_id = to.map(str::to_string);
+        store.create_scheduled_task(&task).unwrap();
+        for _ in 0..3 {
+            assert!(told_of_cut_off(&store, "rem-1").is_empty());
+            fails(&root, &clock, "rem-1", None);
+        }
+        assert_eq!(observed_task(&store, "rem-1").status, "failed");
+        let told = told_of_cut_off(&store, "");
+        let [one] = &told[..] else {
+            panic!("{told:?}");
+        };
+        for says in ["note it", "not supported", "won't be tried again"] {
+            assert!(one.prompt.contains(says), "{says}: {}", one.prompt);
+        }
+        assert_eq!(one.prompt.contains("`sam`"), to.is_some());
+        assert!(!one.prompt.contains("was cut off"), "{}", one.prompt);
+
+        for _ in 0..8 {
+            fails(&root, &clock, &one.id, None);
+            let waits = observed_task(&store, &one.id);
+            assert_eq!(waits.status, "active");
+            let wait = waits.next_run_ms.unwrap() - clock.now_ms();
+            assert!((60_000..=3_600_000).contains(&wait), "{wait}");
+        }
+        assert_eq!(told_of_cut_off(&store, "").len(), 1, "nothing tells of it");
+        let (daemon, model, _) = quiet(&root);
+        let scheduler = BackgroundScheduler::new(daemon, model.clone(), SchedulerConfig::default());
+        assert_eq!(scheduler.tick().tasks_ran, [one.id.as_str()]);
+        assert_eq!(observed_task(&store, &one.id).status, "completed");
+        let asked = model.1.lock().unwrap();
+        assert!(asked[0].last().unwrap().text().contains("note it"));
+        assert!(scheduler.tick().tasks_ran.is_empty());
+        assert_eq!(told_of_cut_off(&store, "").len(), 1, "told once");
+    }
+}
+
+/// A model that refuses what a lost task was for would leave the agent knowing nothing.
+#[test]
+fn what_tells_of_a_lost_task_is_told_without_its_words_once_a_model_refuses_them() {
+    for guest in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let store = ArcStore::open_bundle(&root).unwrap();
+        let clock = Arc::new(ManualClock::new(5_000));
+        let mut task = reminder();
+        task.target_sense = Some("imessage".into());
+        task.target_conversation_id = Some("sam".into());
+        task.trust = guest.then(|| "friend".into());
+        store.create_scheduled_task(&task).unwrap();
+        for _ in 0..3 {
+            fails(&root, &clock, "rem-1", None);
+        }
+        let told = told_of_cut_off(&store, "rem-1").remove(0);
+        // Why it failed can name what a guest isn't shown.
+        assert_eq!(told.prompt.contains("not supported"), !guest, "{told:?}");
+        let tick = || {
+            clock.advance(600_000);
+            let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+            let model = Arc::new(Ends(None, Mutex::default()));
+            let config = SchedulerConfig {
+                max_runs_per_tick: 1,
+                ..SchedulerConfig::default()
+            };
+            BackgroundScheduler::new(Arc::new(daemon), model, config)
+                .tick()
+                .tasks_ran
+        };
+        assert_eq!(tick(), [told.id.as_str()]);
+        let wordless = told_of_cut_off(&store, "refused-rem-1");
+        let [one] = &wordless[..] else {
+            panic!("{wordless:?}");
+        };
+        assert!(one.prompt.contains("`rem-1`") && one.prompt.contains("`sam`"));
+        for words in [&one.title, &one.prompt] {
+            assert!(!words.to_lowercase().contains("note it"), "{words}");
+        }
+        assert_eq!(one.trust, told.trust);
+        assert_eq!(tick(), [one.id.as_str()]);
+        assert!(tick().is_empty());
+        assert_eq!(told_of_cut_off(&store, "").len(), 2, "nothing tells of it");
+    }
+}
+
+/// Going in circles ends a task at its first run. A daemon that stops before it settles the task
+/// leaves that to the next one.
+#[test]
+fn a_task_that_ended_early_is_told_of_also_when_the_daemon_stopped_before_it_was_settled() {
+    for stopped in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let store = ArcStore::open_bundle(&root).unwrap();
+        store.create_scheduled_task(&reminder()).unwrap();
+        let again = ModelEvent::Block(ContentBlock::tool_use("call_0", "note", json!({})));
+        let events = vec![again, ModelEvent::Stop(StopReason::ToolUse)];
+        let model = Arc::new(Ends(Some(events), Mutex::default()));
+        if stopped {
+            let (daemon, ..) = quiet(&root);
+            let mut run = TurnRequest::new("scheduled:rem-1", "note it");
+            run.inbound_key = Some(REMINDER.into());
+            let ran = daemon.try_run_scheduled_turn_arc(&run, model.clone());
+            assert_eq!(ran.unwrap().unwrap().status, "loop_broken");
+        }
+        let asked = model.1.lock().unwrap().len();
+        let (daemon, ..) = quiet(&root);
+        let config = SchedulerConfig {
+            max_runs_per_tick: 1,
+            ..SchedulerConfig::default()
+        };
+        let ticked = BackgroundScheduler::new(daemon, model.clone(), config).tick();
+        assert_eq!(ticked.tasks_ran, ["rem-1"], "{ticked:?}");
+        let more = model.1.lock().unwrap().len() > asked;
+        assert_eq!(more, !stopped, "a run that ended isn't run again");
+        let last = store.latest_habit_receipt("rem-1").unwrap().unwrap();
+        assert_eq!(last.outcome, "loop_broken", "{ticked:?}");
+        assert!(!last.summary.is_empty());
+        assert_eq!(observed_task(&store, "rem-1").status, "failed");
+        let told = told_of_cut_off(&store, "");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].prompt.contains(&last.summary), "{}", told[0].prompt);
+    }
 }
 
 /// The turn that says a message was refused may do nothing else, and what told of it could.

@@ -113,30 +113,31 @@ Every step below names who runs it, consistent with Ouroboros's repair-actor con
 
 Before touching `state/ouro.db` or switching daemons:
 
-1. **Stop the v1 daemon for the target bundle (`agent-runnable`).**
-   Ensure no v1 process holds any `arc/**/.mutation` lock directory. `ouro-v2 migrate-arc` refuses to import (`V1LockHeld`) while any `.mutation` lock exists, so v1 and v2 never write the same bundle concurrently.
+1. **Stop the v1 daemon (`agent-runnable`).**
+   Run `ouro stop --v1`. It stops every agent on v1 here and keeps them stopped until `ouro up` or the next login, so v1 and v2 never write the same bundle at once. `ouro migrate-arc` refuses an agent on v1 while v1 runs. If v1 runs the agent on another machine, make the move there, or bring the agent here first with `ouro move <agent> here`. After the move, `ouro up` starts the other agents that belong here on v1 and this one on v2.
 2. **Verify `.gitignore` excludes `state/` (`agent-runnable`).**
    Live SQLite WAL files (`state/ouro.db`, `-wal`, `-shm`) are machine-local and MUST never be git-synced. Confirm `<bundle>/.gitignore` ignores `state/` and keeps `arc/` tracked.
 3. **Inspect the v1 bundle without mutating it (`agent-runnable`).**
    ```bash
-   ouro-v2 bundle inspect --bundle ~/AgentBundles/<agent>.ouro --json
-   ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
+   ouro bundle inspect --agent <agent> --json
    ```
-   Review every reported finding (`exit 0` = clean, `exit 3` = findings with explicit actor and repair). Note any legacy `humanFacing` / `agentFacing` aliases (still read-only compatible in v2; canonical v2 keys are `outward` and `inner`), any embedded SMTP listener config, and any enabled product verticals (`rsvp`, `trips`, `commerce`).
+   This needs the v2 engine. If this computer has none, skip it: Phase 2 installs the engine. Note any legacy `humanFacing` / `agentFacing` aliases (still read-only compatible in v2; canonical v2 keys are `outward` and `inner`), any embedded SMTP listener config, and any enabled product verticals (`rsvp`, `trips`, `commerce`).
 4. **Snapshot a pre-cutover bundle backup (`agent-runnable`).**
    Commit or tag the clean bundle git tree (if `sync.enabled` is true) and verify `git status` is clean before importing.
 
 ---
 
-## Phase 2: `.ouro` Bundle v1 -> v2 SQLite WAL Import (`ouro-v2 migrate-arc`)
+## Phase 2: `.ouro` Bundle v1 -> v2 SQLite WAL Import (`ouro migrate-arc`)
 
 Run the idempotent v1 `arc/` importer:
 
 ```bash
-ouro-v2 migrate-arc --bundle ~/AgentBundles/<agent>.ouro --json
+ouro migrate-arc --agent <agent> --json
 ```
 
-### What `ouro-v2 migrate-arc` Does
+It installs the v2 engine first if this computer has none. From here on, `ouro` treats the agent as one on v2.
+
+### What `ouro migrate-arc` Does
 
 - Walks `<bundle>/arc/` recursively inside one SQLite WAL transaction per kind (`state/ouro.db`, `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;`).
 - Maps every v1 nested directory into its v2 SQLite table:
@@ -153,18 +154,20 @@ ouro-v2 migrate-arc --bundle ~/AgentBundles/<agent>.ouro --json
 | `arc/claims/`, `arc/awaiting/habits/`, `arc/history/`, `arc/friends/state/`, `arc/tasks/`, or other dirs | Generic `arc_records(kind, path, id, body, generation)` table; unknown kinds reported in receipt |
 | `state/presence/self.json` | `presence` table |
 
-- **Strict fail-loud parsing:** Any corrupt or malformed v1 file is copied to `state/quarantine/arc/<original-relative-path>` and reported in `ouro-v2 doctor` — never silently dropped.
-- **Idempotency:** Each imported row records `generation = 1`, its source path, and SHA-256. Re-running `ouro-v2 migrate-arc` inserts `0` new rows and writes an identical receipt in `bundle-meta.json` and `state/ouro.db`.
+- **Strict fail-loud parsing:** Any corrupt or malformed v1 file is copied to `state/quarantine/arc/<original-relative-path>` and reported in `ouro doctor` — never silently dropped.
+- **Idempotency:** Each imported row records `generation = 1`, its source path, and SHA-256. Re-running `ouro migrate-arc` inserts `0` new rows and writes an identical receipt in `bundle-meta.json` and `state/ouro.db`.
 - **Original files preserved:** v2 never deletes v1 `arc/` files automatically. They stay on disk until an operator explicitly runs cleanup after full verification.
 - **Git sync after cutover:** `ouro-arc` exports deterministic, byte-stable JSON snapshots (plus `arc/SUMMARY.md`) back into `arc/` for git sync while keeping `state/ouro.db` git-ignored.
 
 ### Verification (`agent-runnable`)
 
 ```bash
-ouro-v2 migrate-arc --bundle ~/AgentBundles/<agent>.ouro --json   # second run: inserted counts must all be 0
-ouro-v2 status --bundle ~/AgentBundles/<agent>.ouro --json
-ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
+ouro migrate-arc --agent <agent> --json   # second run: inserted counts must all be 0
+ouro status --agent <agent> --json
+ouro doctor --agent <agent> --json
 ```
+
+Settle every finding doctor reports before you start the daemon, except that it isn't running yet; each says who fixes it and how.
 
 Inspect `quarantined` and `unknown_kinds` in the import receipt and resolve any quarantined file before continuing.
 
@@ -177,7 +180,7 @@ All v2 senses run out-of-process over Sense Protocol v1 (authenticated Unix doma
 ### 3.0 Start the Daemon (`agent-runnable`)
 
 ```bash
-ouro-v2 up --bundle ~/AgentBundles/<agent>.ouro
+ouro up --agent <agent>
 ```
 
 - The daemon listens for senses on `<bundle>/state/sense.sock` (`--sense-socket` overrides it) and writes a token for each sense enabled under `senses` in `agent.json` to `<bundle>/state/sense-tokens/<sense>.token` (mode `0600`). v1's `~/.ouro-cli/sockets/` and `~/.ouro-cli/tokens/` paths are not used.
@@ -419,7 +422,7 @@ Run every item in order and record the command output before marking a bundle cu
 
 ### Fast Rollback Procedure
 
-1. Stop `ouro-v2` daemon and v2 sense processes (`agent-runnable`).
+1. Stop the agent on v2 and its senses: `ouro stop --agent <agent>` (`agent-runnable`). That holds only until the next login, so also take away what starts it again. On a Mac, delete `bot.ouro.v2.<agent>.plist` and `bot.ouro.v2.<agent>.minder.plist` from `~/Library/LaunchAgents`. On Linux, disable the systemd units that start it.
 2. Restore the `bundle-meta.json` engine marker to v1 and remove (or archive outside the bundle) `state/ouro.db`, `state/ouro.db-wal`, and `state/ouro.db-shm` (`agent-runnable`).
 3. If the agent's folder syncs to a git remote, take ouro-v2's notes off it, so `ouro clone` on another computer doesn't take the agent for one on ouro-v2. Push the restored marker too (`agent-runnable`):
 

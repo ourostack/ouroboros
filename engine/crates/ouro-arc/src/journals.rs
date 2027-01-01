@@ -91,6 +91,9 @@ pub type ForwardedReminder = (String, String, Option<u64>);
 pub struct ReminderHandoffs {
     pub outcome: Option<ReminderRelay>,
     pub forwarded: Vec<ForwardedReminder>,
+    /// A line wasn't confirmed, and its chat here never settled it, so nobody was woken about it
+    /// here. Whether another machine woke the agent about a forwarded one isn't known.
+    pub untold: bool,
 }
 
 impl ReminderHandoffs {
@@ -215,7 +218,8 @@ pub struct RecentTurn {
     #[serde(default)]
     pub limit_ms: u64,
     /// Whether an answer of its may have reached the chat: `false` when each certainly never left
-    /// ([`ArcStore::mark_unsent`]), `None` when it gave none or its build doesn't say.
+    /// ([`ArcStore::mark_unsent`]), `None` when it gave none or its build doesn't say. For a line
+    /// handed to the chat, `true` once the person has it ([`ArcStore::confirm_relay`]).
     #[serde(default)]
     pub went_out: Option<bool>,
 }
@@ -238,12 +242,14 @@ SELECT i.idempotency_key,
        END,
        coalesce((SELECT b.generation FROM runtime_blobs b WHERE b.key =
                  'session_history:' || json_extract(i.payload, '$.session')), 0),
+       coalesce((SELECT 1 FROM control_flags
+                 WHERE name = 'relay-sent:' || i.idempotency_key AND value = 1),
        (SELECT max(NOT (j.receipt IS NULL AND j.attempts = 1
                         AND EXISTS (SELECT 1 FROM control_flags f
                                     WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1)))
         FROM side_effect_journal j
         WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
-        AND j.idempotency_key < 'out:' || i.idempotency_key || ';')
+        AND j.idempotency_key < 'out:' || i.idempotency_key || ';'))
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE i.received_at_ms >= ?1
 ORDER BY i.seq DESC LIMIT ?2"
@@ -602,7 +608,7 @@ impl ArcStore {
         })
     }
 
-    /// The chat said the handed words in its own answer, under a different send key.
+    /// The person has the handed words, whether from the host or in the chat's own answer.
     pub fn confirm_relay(&self, key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&format!("relay-sent:{key}"), true, now_ms)
     }
@@ -717,7 +723,9 @@ impl ArcStore {
             while let Some(row) = rows.next()? {
                 if let Some(machine) = row.get::<_, Option<String>>(2)? {
                     if let Some(answer) = row.get::<_, Option<String>>(4)? {
-                        result.include(serde_json::from_str(&answer)?);
+                        let answer = serde_json::from_str(&answer)?;
+                        result.untold |= answer == ReminderRelay::Unconfirmed;
+                        result.include(answer);
                     } else {
                         result.forwarded.push((machine, row.get(3)?, row.get(5)?));
                         result.include(ReminderRelay::Waiting);
@@ -726,6 +734,8 @@ impl ArcStore {
                 }
                 let status: Option<String> = row.get(0)?;
                 let sent: bool = row.get(1)?;
+                let over = matches!(status.as_deref(), Some("running" | "pending" | "completed"));
+                result.untold |= !sent && !over;
                 result.include(match (sent, status.as_deref()) {
                     (true, _) => ReminderRelay::Delivered,
                     (_, Some("running" | "pending")) => ReminderRelay::Waiting,
@@ -1175,7 +1185,7 @@ impl ArcStore {
                 format!(
                     "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
                      '$.stepped', '$.stalls', '$.spared', '$.unstepped', '$.alive_ms', \
-                     '$.read_failed', '$.shown_to')"
+                     '$.read_failed', '$.shown_to', '$.let_go')"
                 )
             };
             let sql = format!(
@@ -1271,8 +1281,37 @@ impl ArcStore {
     /// Settles a turn: `running` once its attempt is done, or `pending` when recovery finds
     /// the turn already answered and it must not run again. Terminal turns stay as they are.
     /// Failed messages it read are settled in the same transaction, unless retried meanwhile.
+    ///
+    /// One that was shown only the start of its own message ([`Self::note_cut`]) is recorded as
+    /// failed: starting it again cleared why it had, and its answer would pass for one to all of it.
     pub fn complete_turn(&self, inbound_key: &str) -> Result<()> {
+        self.complete_turn_as(inbound_key, None)
+    }
+
+    /// [`Self::complete_turn`] for one that was stopped before it was done. `ended` says how, for a
+    /// daemon that stopped before it used that ([`Self::ended_early`]).
+    pub fn complete_turn_early(&self, inbound_key: &str, ended: &Value) -> Result<()> {
+        self.complete_turn_as(inbound_key, Some(ended))
+    }
+
+    /// How a completed turn was stopped before it was done, if it was.
+    pub fn ended_early(&self, inbound_key: &str) -> Result<Option<Value>> {
+        self.find_payload(
+            "SELECT json_extract(payload, '$.ended') FROM inbound_journal \
+             WHERE idempotency_key = ?1 AND json_type(payload, '$.ended') = 'object'",
+            &[inbound_key],
+        )
+    }
+
+    fn complete_turn_as(&self, inbound_key: &str, ended: Option<&Value>) -> Result<()> {
         self.transaction(|tx| {
+            if let Some(ended) = ended {
+                tx.conn().execute(
+                    "UPDATE inbound_journal SET payload = json_set(payload, '$.ended', json(?2)) \
+                     WHERE idempotency_key = ?1",
+                    params![inbound_key, serde_json::to_string(ended)?],
+                )?;
+            }
             let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
                 kind: "turn_attempts".into(),
                 id: inbound_key.into(),
@@ -1286,13 +1325,15 @@ impl ArcStore {
                     ),
                 });
             }
+            let cut = turn.last_error.is_none()
+                && flag_in(tx, &crate::owed::unshown_flag(inbound_key, inbound_key))?;
             set_turn(
                 tx,
                 inbound_key,
                 TurnStatus::Completed,
                 turn.attempts,
                 None,
-                None,
+                cut.then_some("it was shown only the start of its message"),
             )?;
             let failed = tx
                 .conn()
@@ -1491,6 +1532,32 @@ impl ArcStore {
         let ours =
             "t.status = 'running' AND (t.machine_id IS NULL OR ?1 IS NULL OR t.machine_id = ?1)";
         self.transaction(|tx| spare_attempts(tx, ours, here.as_deref()))
+    }
+
+    /// Notes that the running attempt of turn `inbound_key` left between two steps, so that the
+    /// next attempt knows nothing of it was cut off.
+    pub fn note_let_go(&self, inbound_key: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.let_go', t.attempts) \
+                 FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1",
+                params![inbound_key],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether [`Self::note_let_go`] was the last word on turn `inbound_key`. It says so once: a
+    /// later attempt may be cut off like any other.
+    pub fn take_let_go(&self, inbound_key: &str) -> Result<bool> {
+        self.transaction(|tx| {
+            let taken = tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_remove(payload, '$.let_go') \
+                 WHERE idempotency_key = ?1 AND json_extract(payload, '$.let_go') IS NOT NULL",
+                params![inbound_key],
+            )?;
+            Ok(taken > 0)
+        })
     }
 
     /// The turns of `session` keyed `<session>:<when>` that were cut off and wait to run again,

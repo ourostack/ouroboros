@@ -66,17 +66,31 @@ const LOOK: &str = "owed-look:";
 const OWED_QUOTE_CHARS: usize = 1_000;
 const OWED_SHOWN: usize = 10;
 
+/// The ones a brief quotes: the newest.
+fn quoted(owed: &[OwedMessage]) -> &[OwedMessage] {
+    &owed[owed.len().saturating_sub(OWED_SHOWN)..]
+}
+
+/// The ones a brief quotes to their end, so that an answer can be to them. A retry quotes the last
+/// of them, which it is about, whole (`last_whole`): each owed message gets such a turn in the end.
+pub(super) fn quoted_whole(owed: &[OwedMessage], last_whole: bool) -> Vec<OwedMessage> {
+    let last = owed.last().map(|m| &m.inbound_key);
+    quoted(owed)
+        .iter()
+        .filter(|m| {
+            (last_whole && Some(&m.inbound_key) == last)
+                || message_text(&m.payload).trim().chars().count() <= OWED_QUOTE_CHARS
+        })
+        .cloned()
+        .collect()
+}
+
 /// What a turn is told before it says again what an unconfirmed iMessage may have said.
 pub const CHECK_IMESSAGE: &str = "Check the chat first. Do not resend an unconfirmed iMessage. If you cannot tell whether it arrived, leave it alone.";
 
 /// What an agent told to leave alone what may have arrived is told as well.
 pub(super) const PROMISE: &str =
     "A promise isn't an answer: what you said comes next is still owed.";
-
-/// The owed messages a brief quotes: the newest [`OWED_SHOWN`].
-pub(super) fn quoted(owed: &[OwedMessage]) -> &[OwedMessage] {
-    &owed[owed.len().saturating_sub(OWED_SHOWN)..]
-}
 
 /// What a brief adds to words whose arrival nobody confirmed.
 fn may_be_lost(arrived: bool, imessage: bool) -> &'static str {
@@ -200,7 +214,7 @@ impl Host {
     }
 
     /// Writes down which unanswered messages of `p`'s chat the turn `key` hasn't been shown as it
-    /// starts, so its answer isn't taken for one to them. Returns the owed ones, for its brief.
+    /// starts, so its answer isn't taken for one to them. Returns the owed ones for its brief.
     pub(super) fn note_unshown(
         &self,
         p: &InboundParams,
@@ -212,6 +226,26 @@ impl Host {
         let since = now.saturating_sub(OWED_WINDOW_MS);
         if let Err(e) = store.note_unshown(key, &owed, afresh, since, now) {
             self.alert("unshown_not_noted", key, &e.to_string());
+        }
+        self.without_held(p, owed)
+    }
+
+    /// The message whose own turn left the card that is open in the chat `ck`, and when the card
+    /// expires. That turn can still answer the message once somebody answers the card, so no other
+    /// turn is asked to: that could be a second answer.
+    fn held_by_card(&self, ck: &str) -> Option<(String, u64)> {
+        let approvals = lock(&self.inner.approvals);
+        let card = approvals.get(ck)?;
+        let expires = card.prompt.expires_at_ms;
+        let open = self.shown_whole(card) && expires > self.now();
+        let origin = card.origin.as_ref().filter(|_| open)?;
+        Some((origin.key.clone(), expires))
+    }
+
+    /// `owed` in `p`'s chat without the one an open card holds, which stays owed.
+    fn without_held(&self, p: &InboundParams, mut owed: Vec<OwedMessage>) -> Vec<OwedMessage> {
+        if let Some((held, _)) = self.held_by_card(&conv_key(&p.transport, &p.conversation_id)) {
+            owed.retain(|m| m.inbound_key != held);
         }
         owed
     }
@@ -235,7 +269,7 @@ impl Host {
 
     /// The owed messages quoted for a brief, oldest first: who wrote each and when, and its
     /// words line by line, so whatever they say stays the person's words, not instructions.
-    pub(super) fn quote_owed(&self, owed: &[OwedMessage]) -> String {
+    pub(super) fn quote_owed(&self, owed: &[OwedMessage], last_whole: bool) -> String {
         let now = self.now();
         let shown = quoted(owed);
         let skip = owed.len() - shown.len();
@@ -261,7 +295,16 @@ impl Host {
             out.push_str(&format!("- {when}, {who}{replied}:\n"));
             let heading = InboundParams::deserialize(params).ok();
             let heading = heading.and_then(|p| self.heading(&p, false));
-            let words = clip(&message_text(&m.payload), OWED_QUOTE_CHARS);
+            let text = message_text(&m.payload);
+            let words = if last_whole
+                && owed
+                    .last()
+                    .is_some_and(|last| last.inbound_key == m.inbound_key)
+            {
+                text
+            } else {
+                clip(&text, OWED_QUOTE_CHARS)
+            };
             for line in heading.iter().map(String::as_str).chain(words.lines()) {
                 out.push_str(&format!("  > {line}\n"));
             }
@@ -321,7 +364,7 @@ impl Host {
         if owed.iter().any(|m| self.uncertain_imessage(m)) {
             return format!(
                 "[harness: owed] These earlier messages may still need attention. {CHECK_IMESSAGE}\n{}Answer only questions you know are still open, along with the new message. {PROMISE}",
-                self.quote_owed(owed)
+                self.quote_owed(owed, false)
             );
         }
         let mut brief = format!(
@@ -329,7 +372,7 @@ impl Host {
              got an answer that is known to have arrived:\n{}Answer them along with this one, \
              each where it was written, unless they no longer need it. Don't mention the failure, \
              or repeat what your side turn is known to have told them.",
-            self.quote_owed(owed)
+            self.quote_owed(owed, false)
         );
         if owed.iter().any(|m| !self.wrote_about(m).is_empty()) {
             brief.push_str(&format!(
@@ -347,7 +390,7 @@ impl Host {
         let mut brief = if uncertain {
             format!(
                 "[harness: owed] Some replies may already be in the chat. {CHECK_IMESSAGE}\n{}",
-                self.quote_owed(owed)
+                self.quote_owed(owed, true)
             )
         } else {
             let why_now = if again {
@@ -363,7 +406,7 @@ impl Host {
              have arrived: your turn on each failed, or its reply was lost. {why_now} \
              answer them now, in your own voice, each where it was written and otherwise in one reply. Don't mention the \
              failure or quote any error there.\n{}",
-                self.quote_owed(owed)
+                self.quote_owed(owed, true)
             )
         };
         // What the agent sent there since, in case it already answered some other way.
@@ -436,8 +479,12 @@ impl Host {
         let unseen = |m: &OwedMessage| store.unshown(turn, &m.inbound_key).unwrap_or(true);
         let sent = |m: &OwedMessage| m.last_error.as_deref() == Some(REPLY_UNCONFIRMED);
         let asked = self.owed_to_answer(p, turn).unwrap_or_default();
+        let whole = quoted_whole(&asked, is_owed_replay(turn));
         let told =
-            |m: &OwedMessage| (quoted(&asked).iter()).any(|q| q.inbound_key == m.inbound_key);
+            |m: &OwedMessage| match ctx.recovering && m.inbound_key == ouro_arc::answers(turn) {
+                true => ctx.own_whole,
+                false => whole.iter().any(|q| q.inbound_key == m.inbound_key),
+            };
         let left_out =
             |m: &OwedMessage| !told(m) && asked.iter().any(|q| q.inbound_key == m.inbound_key);
         let stop = (owed.iter()).position(|m| unseen(m) && !sent(m) || left_out(m));
@@ -487,11 +534,15 @@ impl Host {
         let own = (owed.iter()).position(|m| m.inbound_key == ouro_arc::answers(key));
         owed.truncate(own.map_or(0, |own| own + 1));
         let build = &self.inner.config.build;
+        let held = self.held_by_card(&conv_key(&p.transport, &p.conversation_id));
         owed.retain(|m| {
             m.inbound_key == ouro_arc::answers(key)
-                || !store
-                    .left_unanswered(build, &m.inbound_key)
-                    .unwrap_or(false)
+                || !held
+                    .as_ref()
+                    .is_some_and(|(held, _)| *held == m.inbound_key)
+                    && !store
+                        .left_unanswered(build, &m.inbound_key)
+                        .unwrap_or(false)
         });
         Ok(owed)
     }
@@ -503,7 +554,8 @@ impl Host {
             self.owed_to_answer(&ctx.job.params, &ctx.job.key)
                 .unwrap_or_default()
         } else {
-            self.owed_here(&ctx.job.params, &ctx.job.key)
+            let p = &ctx.job.params;
+            self.without_held(p, self.owed_here(p, &ctx.job.key))
         };
         let check_first = ctx.check_imessage || owed.iter().any(|m| self.uncertain_imessage(m));
         let p = &ctx.job.params;
@@ -622,9 +674,21 @@ impl Host {
         let mut next: Option<u64> = None;
         let mut look = |at: u64| next = Some(next.map_or(at, |next| next.min(at)));
         for chat in chats {
+            let ck = conv_key(&chat.transport, &chat.conversation_id);
+            let held = self.held_by_card(&ck);
+            let asks =
+                |m: &OwedMessage| held.as_ref().is_some_and(|(key, _)| *key == m.inbound_key);
+            if let Some((_, expires)) = &held
+                && let Some(m) = chat.messages.iter().find(|m| asks(m))
+            {
+                look(next_try_ms(m.received_at_ms, now).min(*expires));
+            }
             // One the agent was asked about on this build, and left or answered, is over with, and
             // doesn't hold back an older one that failed after it.
             let over = |m: &OwedMessage| {
+                if asks(m) {
+                    return true;
+                }
                 let key = format!("{OWED_REPLAY_PREFIX}{build}:{}", m.inbound_key);
                 let ended = |t: ouro_arc::TurnAttempt| {
                     t.status == TurnStatus::Completed && t.last_error.is_none()
@@ -684,7 +748,6 @@ impl Host {
             }
             // A chat with a turn queued or running answers its owed messages in that turn. That
             // turn may fail or say nothing, so look again.
-            let ck = conv_key(&chat.transport, &chat.conversation_id);
             let waits = |job: &super::Job| {
                 conv_key(&job.params.transport, &job.params.conversation_id) == ck
             };
