@@ -922,9 +922,12 @@ class ModelRequest:
 
     def is_second_look(self) -> bool:
         """Whether this turn is the agent's second look at what a person wrote
-        (`ouro_core::waiting::look_again`): it quotes them, but they said nothing new."""
+        (`ouro_core::waiting::look_again`): it quotes them, but they said nothing new. One that a
+        new message joined, below the look, is a turn about that message."""
         final = self.final_message()
-        return final.get("role") == "user" and SECOND_LOOK in message_text(final)
+        text = message_text(final).rstrip()
+        return final.get("role") == "user" and SECOND_LOOK in text \
+            and text.endswith(SECOND_LOOK_ENDS)
 
     def final_role(self) -> str:
         return str(self.final_message().get("role", ""))
@@ -968,6 +971,7 @@ WAITING_LINE = re.compile(r"\[.+ has waited \d+ (?:s|min) for your reply; .+\.\]
 
 # How an agent's second look at what a person wrote starts (`ouro_core::waiting::LOOK_AGAIN`).
 SECOND_LOOK = "[Your turn here is over. Read once more what "
+SECOND_LOOK_ENDS = "If nothing is missing, call rest.]"
 
 
 def when_user_says(fragment: str) -> Callable[[ModelRequest], bool]:
@@ -2499,6 +2503,11 @@ class World:
         receipt, so a restart from here on finds nothing left to recover."""
         return wait_until(lambda: self.turn_status(key) == "completed", timeout, 0.1)
 
+    def wait_chat_settled(self, key: str) -> bool:
+        """Waits for a chat's turn and the agent's second look after it, so that what is written
+        next opens a turn of its own instead of joining the look."""
+        return self.wait_turn_settled(key) and self.wait_turn_settled(key + "#look")
+
     def habit_turn_status(self, habit_id: str) -> Optional[str]:
         """The turn journal's status for the habit's latest run (`habit:<id>:<due>`), if any."""
         try:
@@ -3586,7 +3595,7 @@ def scenario_j(ctx: Context) -> ScenarioResult:
         w.deliver("li-j-1", m1)
         ok1 = w.wait_reply("li-j-1", a1)
         _check_first_request_skills(r, w.model.requests_where(when_user_ends_with(m1)))
-        w.wait_turn_settled(imessage_turn_key("li-j-1"))
+        w.wait_chat_settled(imessage_turn_key("li-j-1"))
         w.deliver("li-j-2", m2)
         ok2 = w.wait_reply("li-j-2", a2)
         asked1 = w.model.requests_where(when_user_ends_with(m1))
@@ -3602,7 +3611,7 @@ def scenario_j(ctx: Context) -> ScenarioResult:
         context2 = turn_context_block(second.final_text())
         times = [evidence_line(context1, "time_utc"), evidence_line(context2, "time_utc")]
         resent = bool(sent1) and sent2[:len(sent1)] == sent1
-        reply = json.loads(sent2[len(sent1)]) if resent and len(sent2) == len(sent1) + 2 else {}
+        reply = json.loads(sent2[len(sent1)]) if resent and len(sent2) > len(sent1) + 1 else {}
         reply = reply if isinstance(reply, dict) else {}
         reused = [tools2] + sent1 if resent and tools1 == tools2 else []
         r.metrics.update({
@@ -3855,7 +3864,7 @@ def scenario_l(ctx: Context) -> ScenarioResult:
         w.deliver("li-l-1", m1)
         ok1 = w.wait_reply("li-l-1", a1)
         _check_first_request_skills(r, w.model.requests_where(when_user_ends_with(m1)))
-        w.wait_turn_settled(imessage_turn_key("li-l-1"))
+        w.wait_chat_settled(imessage_turn_key("li-l-1"))
         # While the agent runs, the owner adds a line to TACIT.md and writes a hooks.json.
         tacit = w.bundle / "psyche" / "TACIT.md"
         before = tacit.read_text(encoding="utf-8")
@@ -3866,9 +3875,9 @@ def scenario_l(ctx: Context) -> ScenarioResult:
                                              encoding="utf-8")
         w.deliver("li-l-2", m2)
         ok2 = w.wait_reply("li-l-2", a2)
-        settled = w.wait_turn_settled(imessage_turn_key("li-l-2"))
+        settled = w.wait_chat_settled(imessage_turn_key("li-l-2"))
         # The end hook runs as the turn ends: wait for its record, then long enough for a repeat.
-        wait_until(lambda: read_jsonl(records / "turn-end.jsonl"), 10)
+        wait_until(lambda: len(read_jsonl(records / "turn-end.jsonl")) > 1, 10)
         time.sleep(GRACE_SECONDS)
         starts = read_jsonl(records / "turn-start.jsonl")
         ends = read_jsonl(records / "turn-end.jsonl")
@@ -3881,8 +3890,10 @@ def scenario_l(ctx: Context) -> ScenarioResult:
         says1, says2 = first.system_text(), second.system_text()
         old, new, line = before.strip(), (before + TACIT_EDIT).strip(), TACIT_EDIT.strip()
         context2 = turn_context_block(second.final_text())
-        start = starts[0] if len(starts) == 1 and isinstance(starts[0], dict) else {}
-        end = ends[0] if len(ends) == 1 and isinstance(ends[0], dict) else {}
+        # The second pair is the agent's second look.
+        pairs = len(starts) == len(ends) == 2 and SECOND_LOOK in json.dumps(starts[1])
+        start = starts[0] if pairs and isinstance(starts[0], dict) else {}
+        end = ends[0] if pairs and isinstance(ends[0], dict) else {}
         ended = end.get("input") if isinstance(end.get("input"), dict) else {}
         r.metrics.update({
             "daemon_kept_running": one_daemon,
@@ -3925,8 +3936,8 @@ def scenario_l(ctx: Context) -> ScenarioResult:
             and start.get("subject") == "imessage" and end.get("event") == "turnEnd" \
             and ended.get("outcome") == "completed" and ended.get("text") == a2
         r.check("hooks_saw_the_next_turn", saw and settled,
-                "the start hook ran once, handed the friend's message, and the end hook once, "
-                "handed the reply the turn completed with" if saw and settled
+                "the start hook ran once for the friend's message, handed it, and the end hook once, "
+                "handed the reply the turn completed with; both ran once more for the second look" if saw and settled
                 else f"{len(starts)} start and {len(ends)} end record(s): start "
                      f"{json.dumps(start)[:240]}, end {json.dumps(end)[:240]}; the turn is "
                      f"{w.turn_status(imessage_turn_key('li-l-2'))!r}")
@@ -4075,7 +4086,7 @@ def scenario_n(ctx: Context) -> ScenarioResult:
         # The first turn after a start waits for the tool servers to come up, now and then for 10 s.
         # Scenario A has that wait; this one is about the look-up.
         w.deliver("li-n-0", hello)
-        w.wait_turn_settled(imessage_turn_key("li-n-0"))
+        w.wait_chat_settled(imessage_turn_key("li-n-0"))
         try:
             began = time.monotonic()
             waits = [seconds_to("li-n-1", first), seconds_to("li-n-2", note)]
@@ -4518,7 +4529,7 @@ def scenario_s(ctx: Context) -> ScenarioResult:
         # 1. The friend asks, with a key pasted in by mistake, and the agent promises.
         w.deliver("li-s-1", ask)
         replied = w.wait_reply("li-s-1", PROMISE)
-        settled = w.wait_turn_settled(turn_key) and w.wait_turn_settled(turn_key + "#look")
+        settled = w.wait_chat_settled(turn_key)
         bubbles = [b.text for b in w.bb.agent_bubbles_after("li-s-1")]
 
         def owner(name: str, *args: str) -> Dict[str, Any]:
@@ -5338,7 +5349,7 @@ def scenario_y(ctx: Context) -> ScenarioResult:
     key = imessage_turn_key("li-y-1")
     counted = CORE_TABLES + ("turn_attempts",)
     # What the owner backs up: the habit the owner keeps paused, the built-in heartbeat and AX
-    # review every agent has, and the friend's one turn.
+    # review every agent has, the friend's one turn and the second look after it.
     want = {"episodes": 0, "obligations": 0, "cares": 0, "intentions": 0, "habits": 3}
     runs: Dict[str, Dict[str, Any]] = {}
     habits = {f"{BACKUP_HABIT}.md": habit_note("Weekly review", "1w", "paused")}
@@ -5361,7 +5372,7 @@ def scenario_y(ctx: Context) -> ScenarioResult:
         # 1. The friend asks and the agent promises.
         w.deliver("li-y-1", ask)
         replied = w.wait_reply("li-y-1", PROMISE)
-        settled = w.wait_turn_settled(key)
+        settled = w.wait_chat_settled(key)
         # 2. With the agent running, the owner backs it up, lists the backups and verifies one.
         live = w.record_counts(counted)
         journals = w.journals([key])
@@ -5411,9 +5422,10 @@ def scenario_y(ctx: Context) -> ScenarioResult:
             if isinstance(rdata.get("problems"), list) else rdata.get("problems"),
         })
         core = {t: live.get(t) for t in CORE_TABLES}
-        kept = replied and settled and core == want and live.get("turn_attempts") == 1
+        kept = replied and settled and core == want and live.get("turn_attempts") == 2
         r.check("records_to_back_up", kept,
-                f"the friend got the agent's promise, and the live store holds {core} and 1 turn"
+                f"the friend got the agent's promise, and the live store holds {core}, "
+                "the turn and the second look after it"
                 if kept
                 else f"the friend got the promise: {replied}, its turn settled: {settled}; the "
                      f"live store holds {live}")
@@ -5660,7 +5672,7 @@ def scenario_ab(ctx: Context) -> ScenarioResult:
         data = shared_pin("li-ab-1")
         data["dateCreated"] -= 3 * 60 * 60 * 1000
         posted = w.webhook_answer({"type": "new-message", "data": data})
-        settled = w.wait_turn_settled(imessage_turn_key(data["guid"]))
+        settled = w.wait_chat_settled(imessage_turn_key(data["guid"]))
         pins = w.model.requests_where(when_user_ends_with(pin))
         r.check("shared_place", posted == (200, "ok") and settled and len(pins) == 1,
                 f"webhook {posted}, settled {settled}, {len(pins)} turns with coordinates")
@@ -5668,7 +5680,7 @@ def scenario_ab(ctx: Context) -> ScenarioResult:
         guid = "li-ab-2"
         start = time.time()
         w.deliver(guid, link)
-        settled = w.wait_turn_settled(imessage_turn_key(guid))
+        settled = w.wait_chat_settled(imessage_turn_key(guid))
         end = time.time()
         links = w.model.requests_where(when_user_ends_with(link))
         context = turn_context_block(links[0].final_text()) if links else None

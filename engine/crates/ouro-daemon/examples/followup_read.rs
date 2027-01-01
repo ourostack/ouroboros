@@ -36,6 +36,8 @@ const READ: Duration = Duration::from_secs(90);
 const CHAT: &str = "conv-nora";
 const FOLLOWUP: &str = "What time is the van? You know already: it leaves at eight.";
 const FOUND: &str = "High tide is at nine on Sunday.";
+/// How the second look (#4111) starts, in a version that has one.
+const LOOK_AGAIN: &str = "[Your turn here is over. Read once more what ";
 
 #[derive(Default)]
 struct Tide {
@@ -190,7 +192,8 @@ impl ModelExecutor for StandIn {
         if last.content.iter().any(|b| {
             matches!(b, ContentBlock::ToolResult { content, .. }
             if content.contains("\"delivered\":true"))
-        }) {
+        }) || last.text().contains(LOOK_AGAIN)
+        {
             return Ok(stream(
                 Some(ContentBlock::tool_use(
                     "rest",

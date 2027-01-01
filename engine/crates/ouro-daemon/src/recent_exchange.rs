@@ -692,6 +692,11 @@ pub(crate) fn turn_taking(
 ) -> (String, Vec<crate::rest::Owed>) {
     let mut said = plain_messages(history, req.reply_to.as_ref());
     let current = spoken(&req.message);
+    if is_look(&req.message) {
+        // It quotes what they wrote, which nobody asks again, and only what was missed is to be said.
+        let owed = questions_in(&said, req.group.as_ref(), agent, now).1;
+        return (String::new(), owed);
+    }
     if !req.clean_context && !current.trim().is_empty() {
         said.push(Said {
             from_agent: false,
