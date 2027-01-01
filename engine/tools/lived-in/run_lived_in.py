@@ -5926,15 +5926,17 @@ def scenario_af(ctx: Context) -> ScenarioResult:
 def scenario_ag(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("AG", TITLES["AG"])
     ask, answer = "Is the ferry on Sunday running?", "Yes, the Sunday ferry leaves at 10:15."
-    work, worked = "Tidy the download folder.", "I was cut off, and the folder is tidy now."
+    work, worked = "Tidy the download folder.", "The folder is tidy now."
     late, late_answer = "And is there parking at the pier?", "Yes, the pier car park opens at 9."
     note, cut_off = "Sunday ferry: 10:15.", "it may or may not have finished"
+    tidied = "9 old downloads removed"
     keys = [imessage_turn_key("li-ag-1"), "lived-in-ag-work"]
     hold = threading.Event()
     with World("AG", ctx) as w:
         (w.bundle / "notes").mkdir(exist_ok=True)
         (w.bundle / "notes" / "ferry.md").write_text(note + "\n")
-        ran = w.root / "ran"
+        # The command ends once `finish` exists, which is only after the new daemon is up.
+        ran, finish = w.root / "ran", w.root / "finish"
 
         def runs() -> int:
             return len(ran.read_text().splitlines()) if ran.exists() else 0
@@ -5955,8 +5957,10 @@ def scenario_ag(ctx: Context) -> ScenarioResult:
             return matches
 
         w.model.add_rule("cut-off", about(work, cut_off), Reply(text=worked))
+        w.model.add_rule("tidied", about(work, tidied), Reply(text=worked))
         w.model.add_rule("tidy", about(work), Reply(tool_name="shell", tool_args={
-            "command": f"echo ran >> '{ran}'; sleep 300", "timeout_ms": 600_000}))
+            "command": f"echo ran >> '{ran}'; until [ -s '{finish}' ]; do sleep 0.2; done; "
+                       f"cat '{finish}'", "timeout_ms": 600_000}))
         w.model.add_rule("parking", about(late), Reply(text=late_answer))
         w.model.add_rule("noted", about(ask, note), Reply(
             text=answer, hold=hold, hold_s=2 * START_SECONDS))
@@ -5994,6 +5998,7 @@ def scenario_ag(ctx: Context) -> ScenarioResult:
             w.start_sense()
         finally:
             hold.set()
+            finish.write_text(tidied + "\n")
         settled = [w.wait_turn_settled(key, 60) for key in keys]
         w.bb.history.append(row)
         caught_up = wait_until(lambda: w.bb.agent_bubbles_with(late_answer), 45)
@@ -6012,11 +6017,12 @@ def scenario_ag(ctx: Context) -> ScenarioResult:
         r.check("both_turns_go_on", settled == [True, True] and all(
             turn == {"status": "completed", "attempts": 2} for turn in turns),
                 f"after the update the turns were {turns}")
-        steps = [asked("ferry"), runs(), asked("cut-off")]
-        r.check("no_step_runs_twice", steps[:2] == [1, 1] and steps[2] > 0,
+        steps = [asked("ferry"), runs(), asked("tidied"), asked("cut-off")]
+        r.check("no_step_runs_twice", steps[:2] == [1, 1] and steps[2] > 0 and steps[3] == 0,
                 f"the model chose the first turn's look-up {steps[0]} time(s), the second's "
-                f"command ran {steps[1]} time(s), and the model was told {steps[2]} time(s) that "
-                "it may or may not have finished")
+                f"command ran {steps[1]} time(s), and the model got what it printed after the "
+                f"update {steps[2]} time(s) and was told {steps[3]} time(s) that it may or may "
+                "not have finished")
         r.check("each_answered_once", refused == 503 and caught_up
                 and sees == [answer, late_answer],
                 f"the friend saw {sees!r}, the second to a message that sense-imessage answered "

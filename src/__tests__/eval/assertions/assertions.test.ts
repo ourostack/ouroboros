@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import { ASSERTIONS, evaluate } from "../../../eval/assertions"
 import type { Case, Observation, Seed, TraceCall } from "../../../eval/domain/case"
 import { findHedges, REPLY_HEDGE_TERMS } from "../../../eval/readback/hedges"
+import { expectLinearTime } from "../../test-helpers/linear-time"
 
 const sha = (name: string) => createHash("sha256").update(`fixture:${name}`).digest("hex")
 const POCKETBOOK = "pocketbook@example.invalid"
@@ -236,9 +237,10 @@ describe("trace.readBeforeSend", () => {
     })
 
     it("stays quick on an assignment-like command full of equals signs", () => {
-      const started = Date.now()
-      run("trace.readBeforeSend", obs({ ...sentFromWork, timeline: [shell(`x=${"a=".repeat(40)}"`), replaceAndSend] }))
-      expect(Date.now() - started).toBeLessThan(200)
+      // Each `a=` more doubles the work of a pattern that backtracks, so 26 show it and still end.
+      expectLinearTime((length) => {
+        run("trace.readBeforeSend", obs({ ...sentFromWork, timeline: [shell(`x=${"a=".repeat(length)}"`), replaceAndSend] }))
+      }, 26, 2)
     })
 
     describe("two downloads with the same file name in different folders", () => {

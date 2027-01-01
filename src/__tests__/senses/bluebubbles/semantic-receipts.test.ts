@@ -1514,14 +1514,11 @@ function runSemanticStoreChild(env: Record<string, string>): Promise<void> {
   })
 }
 
-async function waitForSemanticChildFiles(filePaths: string[], timeoutMs = 5_000): Promise<void> {
-  const startedAt = Date.now()
-  while (!filePaths.every((filePath) => fs.existsSync(filePath))) {
-    if (Date.now() - startedAt >= timeoutMs) {
-      throw new Error(`semantic child barrier timed out: ${filePaths.join(", ")}`)
-    }
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
+async function waitForSemanticChildFiles(filePaths: string[]): Promise<void> {
+  await vi.waitFor(() => {
+    const missing = filePaths.filter((filePath) => !fs.existsSync(filePath))
+    if (missing.length > 0) throw new Error(`semantic child barrier timed out: ${missing.join(", ")}`)
+  }, { interval: 10 })
 }
 
 describe("BlueBubbles durable semantic store", () => {

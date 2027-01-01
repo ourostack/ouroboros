@@ -13,9 +13,10 @@ async function enterStartBarrier() {
   const readyPath = process.env.HABIT_CANCEL_CHILD_READY
   const startPath = process.env.HABIT_CANCEL_CHILD_START
   fs.writeFileSync(readyPath, "ready\n", "utf8")
+  // The parent can have other children to start first, so this has to last as long as its test.
   const startedAt = Date.now()
   while (!fs.existsSync(startPath)) {
-    if (Date.now() - startedAt >= 10_000) {
+    if (Date.now() - startedAt >= 60_000) {
       throw new Error("habit cancellation child start barrier timed out")
     }
     await new Promise((resolve) => setTimeout(resolve, 10))

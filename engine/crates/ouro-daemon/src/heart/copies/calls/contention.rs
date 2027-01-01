@@ -24,6 +24,7 @@ fn git(root: &Path, args: &[&str]) {
 
 struct Remote {
     copy: Copies,
+    clock: Arc<ManualClock>,
     dir: tempfile::TempDir,
 }
 
@@ -51,8 +52,10 @@ impl Remote {
                 dir.path().join("remote.git").to_str().unwrap(),
             ],
         );
+        std::fs::write(bundle.join(".gitignore"), "state/\n").unwrap();
         std::fs::create_dir(bundle.join("state")).unwrap();
         make_key(&bundle).unwrap();
+        let clock = Arc::new(ManualClock::new(20));
         let mut copy = Copies::new(
             Place {
                 bundle: bundle.clone(),
@@ -63,12 +66,12 @@ impl Remote {
                 vault: None,
             },
             ArcStore::open(&bundle.join("state/sends.db")).unwrap(),
-            Arc::new(ManualClock::new(20)),
+            clock.clone(),
             Box::new(Here::default),
             Arc::new(NullSink),
         );
         copy.git_limit = HELD_LIMIT;
-        Self { dir, copy }
+        Self { dir, copy, clock }
     }
 
     fn call(&self, n: usize) -> Call {
@@ -507,4 +510,281 @@ fn slow_pushes_do_not_serialize_writers_or_hold_up_a_read() {
         .fetch::<Call>(&format!("{CALLS}there/"))
         .unwrap();
     assert_eq!(left.len(), WRITERS);
+}
+
+/// Has the next note or read of `remote`'s copy hang, and returns what came of it once it was ended.
+/// The one after it has nothing in its way.
+fn hangs<T>(remote: &mut Remote, helper: &str, go: impl Fn(&Copies) -> T) -> T {
+    let held = remote.hold(helper, "held");
+    // Time to get to where it hangs. Ended before that, it is ended all the same.
+    remote.copy.remote_limit = Duration::from_secs(3);
+    let came = go(&remote.copy);
+    remote.copy.remote_limit = HELD_LIMIT;
+    let setting = format!("remote.origin.{}", helper.replace('-', ""));
+    git(&remote.copy.place.bundle, &["config", "--unset", &setting]);
+    drop(held);
+    came
+}
+
+#[test]
+fn a_note_that_hangs_is_ended_and_the_next_one_goes_out() {
+    let mut remote = Remote::new();
+    remote.copy.open().unwrap();
+    let remote_at = remote.dir.path().join("remote.git");
+    let publish = |copy: &Copies| copy.publish_within(copy.remote_limit, copy.remote_limit, false);
+    remote.copy.remote_limit = HELD_LIMIT;
+    publish(&remote.copy).unwrap();
+    let there = || own_note(&remote_at);
+    let first = there();
+    assert!(hangs(&mut remote, "receive-pack", publish).is_err());
+    assert_eq!(there(), first);
+    publish(&remote.copy).unwrap();
+    assert_ne!(there(), first);
+}
+
+#[test]
+fn a_read_that_hangs_is_ended_and_the_next_one_gets_through() {
+    let mut remote = Remote::new();
+    remote.copy.open().unwrap();
+    let read = |copy: &Copies| copy.read(&[], copy.remote_limit);
+    assert!(hangs(&mut remote, "upload-pack", read).is_err());
+    assert!(lock(&remote.copy.state).blind_since.is_some());
+    read(&remote.copy).unwrap();
+    assert!(lock(&remote.copy.state).blind_since.is_none());
+}
+
+/// A copy whose note is out, and read back.
+fn up() -> Remote {
+    let mut remote = Remote::new();
+    remote.copy.remote_limit = HELD_LIMIT;
+    remote.copy.open().unwrap();
+    remote.copy.publish(false).unwrap();
+    remote.copy.read(&[], HELD_LIMIT).unwrap();
+    assert_eq!(notes_here(&remote), 1);
+    remote
+}
+
+fn notes_here(remote: &Remote) -> usize {
+    remote.copy.heard().unwrap().0.len()
+}
+
+/// The commit of this copy's note in the repository at `root`.
+fn own_note(root: &Path) -> String {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(root)
+        .args(["rev-parse", &format!("{REFS}here")])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A note written at `now`, ready to go out.
+fn ready(copy: &Copies, now: u64) -> remote::Outgoing<'_> {
+    copy.make_ready(copy.note(now, false).unwrap(), now, Vec::new())
+        .unwrap()
+}
+
+/// Puts `note` on the remote as a push does that got there though it was ended.
+fn arrives(remote: &Remote, note: &remote::Outgoing) {
+    let to = format!("+{}:{REFS}here", note.commit);
+    let at = remote.dir.path().join("remote.git");
+    let repo = remote.copy.place.repo();
+    git(&repo, &["push", "-q", at.to_str().unwrap(), &to]);
+}
+
+#[test]
+fn a_read_that_fails_keeps_the_notes_that_are_here() {
+    let mut remote = up();
+    let before = lock(&remote.copy.state).on_remote.clone();
+    let read = |copy: &Copies| copy.read(&[], copy.remote_limit);
+    assert!(hangs(&mut remote, "upload-pack", read).is_err());
+    assert_eq!(notes_here(&remote), 1);
+    assert!(lock(&remote.copy.state).on_remote == before);
+}
+
+#[test]
+fn a_short_read_that_fails_does_not_undo_a_slow_one_that_began_before_it() {
+    let remote = up();
+    std::thread::scope(|s| {
+        let held = remote.hold_fetches();
+        let slow = s.spawn(|| remote.copy.read(&[], HELD_LIMIT));
+        remote.fetching();
+        let short = remote.copy.read(&[], Duration::from_millis(500));
+        assert!(short.is_err());
+        drop(held);
+        slow.join().unwrap().unwrap();
+    });
+    assert_eq!(notes_here(&remote), 1);
+    assert!(lock(&remote.copy.state).blind_since.is_none());
+}
+
+#[test]
+fn a_read_that_began_before_a_note_went_out_leaves_that_note_here() {
+    let remote = up();
+    let read = remote.copy.begin_read();
+    let time = remote::Time::new(HELD_LIMIT, HELD_LIMIT);
+    remote.copy.fetch_notes(&read, time, &|_| {}).unwrap();
+    remote.clock.advance(MINUTE);
+    remote.copy.publish(false).unwrap();
+    remote.copy.keep_what_came(&read, true).unwrap();
+    let there = own_note(&remote.dir.path().join("remote.git"));
+    assert_eq!(own_note(&remote.copy.place.repo()), there);
+}
+
+/// As on `main`, where each slow one was ended after as long.
+#[test]
+fn rounds_that_hang_hold_up_no_other_and_messages_do_not_pile_them_up() {
+    const APART: Duration = Duration::from_secs(1);
+    let mut remote = up();
+    remote.copy.git_limit = APART;
+    std::thread::scope(|s| {
+        let held = remote.hold_pushes();
+        let began = Instant::now();
+        s.spawn(|| remote.copy.run());
+        // Less than a push may take.
+        while remote.at_the_remote("pushes") < 4 && began.elapsed() < HELD_LIMIT / 2 {
+            remote.copy.kick();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pushes = remote.at_the_remote("pushes");
+        let could = began.elapsed().as_secs() / APART.as_secs() + 1;
+        remote.copy.stop.store(true, Ordering::SeqCst);
+        remote.copy.kick();
+        drop(held);
+        assert!(pushes >= 4, "{pushes}");
+        assert!(pushes as u64 <= could, "{pushes} of {could}");
+    });
+}
+
+/// The time in a note is the clock's, and a clock can be set back.
+#[test]
+fn a_newer_note_stays_on_the_remote_though_the_clock_was_set_back() {
+    let remote = up();
+    let older = ready(&remote.copy, 2 * MINUTE);
+    let newer = ready(&remote.copy, MINUTE);
+    arrives(&remote, &newer);
+    let time = remote::Time::new(HELD_LIMIT, HELD_LIMIT);
+    assert_eq!(remote.copy.send(older, time), Ok(false));
+    let there = own_note(&remote.dir.path().join("remote.git"));
+    assert_eq!(there, newer.commit);
+}
+
+/// Git goes on without a hook that it may not run.
+#[cfg(unix)]
+#[test]
+fn a_copied_bundle_still_keeps_an_older_note_from_replacing_a_newer_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let remote = up();
+    let hook = remote.copy.place.repo().join("ouro-hooks/pre-push");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let older = ready(&remote.copy, MINUTE);
+    let newer = ready(&remote.copy, MINUTE);
+    arrives(&remote, &newer);
+    let time = remote::Time::new(HELD_LIMIT, HELD_LIMIT);
+    assert_eq!(remote.copy.send(older, time), Ok(false));
+    let there = own_note(&remote.dir.path().join("remote.git"));
+    assert_eq!(there, newer.commit);
+}
+
+/// It has no time left to read first what came of a push that was ended.
+#[test]
+fn the_last_note_takes_the_place_of_one_that_got_there_though_it_was_ended() {
+    let mut remote = up();
+    remote.clock.advance(MINUTE);
+    let none = remote::Time::new(Duration::ZERO, Duration::ZERO);
+    let ended: Vec<_> = (0..5).map(|n| ready(&remote.copy, MINUTE + n)).collect();
+    let (commit, number) = (ended[0].commit.clone(), ended[4].number);
+    arrives(&remote, &ended[0]);
+    for note in ended {
+        assert!(remote.copy.send(note, none).is_err());
+    }
+    remote.copy.git_limit = Duration::from_secs(20);
+    let held = remote.hold_fetches();
+    let last = remote.copy.publish(true);
+    let read = remote.at_the_remote("fetches");
+    drop(held);
+    last.unwrap();
+    assert_eq!(read, 0);
+    assert!(lock(&remote.copy.state).note_out > number);
+    assert_ne!(own_note(&remote.dir.path().join("remote.git")), commit);
+}
+
+#[test]
+fn the_last_note_stays_whatever_gets_to_the_remote_beside_it() {
+    let remote = up();
+    remote.clock.advance(MINUTE);
+    std::thread::scope(|s| {
+        let held = remote.hold_pushes();
+        let tool = s.spawn(|| remote.copy.publish(false));
+        remote.started("pushes");
+        let last = s.spawn(|| remote.copy.publish(true));
+        while remote.at_the_remote("pushes") < 2 {
+            assert!(!last.is_finished());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(held);
+        tool.join().unwrap().unwrap();
+        last.join().unwrap().unwrap();
+    });
+    remote.copy.read(&[], HELD_LIMIT).unwrap();
+    assert!(remote.copy.heard().unwrap().0[0].stopped);
+}
+
+/// How many commits are in the notes' repository here, needed or not.
+fn commits_here(remote: &Remote) -> usize {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(remote.copy.place.repo())
+        .args(["cat-file", "--batch-all-objects", "--batch-check"])
+        .output()
+        .unwrap();
+    let objects = String::from_utf8(out.stdout).unwrap();
+    objects.lines().filter(|o| o.contains(" commit ")).count()
+}
+
+#[test]
+fn notes_that_never_get_out_do_not_pile_up_here() {
+    let remote = up();
+    let setting = "remote.origin.receivepack";
+    git(&remote.copy.place.bundle, &["config", setting, "false"]);
+    for n in 1..TIDY_FIRST {
+        assert_eq!(commits_here(&remote) as u64, n);
+        remote.clock.advance(MINUTE);
+        assert!(remote.copy.publish(false).is_err());
+    }
+    assert_eq!(commits_here(&remote), 1, "the one that is out");
+}
+
+#[test]
+fn a_tidy_up_leaves_a_note_that_is_on_its_way() {
+    let remote = up();
+    remote.clock.advance(MINUTE);
+    let note = ready(&remote.copy, MINUTE);
+    let commit = note.commit.clone();
+    lock(&remote.copy.state).tidy_due = true;
+    remote.copy.tidy_when_due();
+    let state = lock(&remote.copy.state);
+    assert!(
+        !state.tidy_due && state.tidied_partly,
+        "it comes again soon"
+    );
+    drop(state);
+    let time = remote::Time::new(HELD_LIMIT, HELD_LIMIT);
+    remote.copy.send(note, time).unwrap();
+    assert_eq!(own_note(&remote.dir.path().join("remote.git")), commit);
+}
+
+/// What a slow read brings is old by then, so waiting for a fresh one could go on for ever.
+#[test]
+fn a_line_goes_out_though_every_read_is_slow() {
+    let mut remote = up();
+    remote.copy.git_limit = Duration::from_secs(1);
+    remote.slow();
+    remote.clock.advance(10 * MINUTE);
+    remote.copy.read(&[], HELD_LIMIT).unwrap();
+    assert!(lock(&remote.copy.state).blind_since.is_none());
+    let handed = remote.clock.now_ms();
+    remote.clock.advance(SETTLE);
+    assert_eq!(remote.copy.line("synthetic", handed), Say::Act);
 }

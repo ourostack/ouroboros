@@ -6,7 +6,7 @@ import * as path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 
 import Database from "better-sqlite3"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import {
   HABIT_LIFECYCLE_POLL_MS,
@@ -258,14 +258,11 @@ function cancellationPreparation(
   }
 }
 
-// The paths come from real child processes, which a busy CI runner can hold up past 3 s (coverage run 51463379300,
-// 2026-12-23). 15 s keeps this wait's own message ahead of the shortest test's 20 s limit.
-async function waitForPath(filePath: string, timeoutMs = 15_000): Promise<void> {
-  const startedAt = Date.now()
-  while (!fs.existsSync(filePath)) {
-    if (Date.now() - startedAt >= timeoutMs) throw new Error(`timed out waiting for ${filePath}`)
-    await sleep(10)
-  }
+// The paths come from real child processes, which a busy machine has held up past 15 s.
+async function waitForPath(filePath: string): Promise<void> {
+  await vi.waitFor(() => {
+    if (!fs.existsSync(filePath)) throw new Error(`timed out waiting for ${filePath}`)
+  }, { interval: 10 })
 }
 
 function spawnLifecycleChild(input: {
@@ -1537,7 +1534,7 @@ describe("habit lifecycle filesystem protocol", () => {
       }))
       await Promise.all(readyPaths.map((readyPath) => waitForPath(readyPath)))
       fs.writeFileSync(startPath, "start\n", "utf8")
-      await Promise.all(resultPaths.map((resultPath) => waitForPath(resultPath, 10_000)))
+      await Promise.all(resultPaths.map((resultPath) => waitForPath(resultPath)))
       const completions = await Promise.all(children.map(({ completion }) => completion))
       expect(completions.map(({ code }) => code)).toEqual([0, 0])
       return resultPaths.map((resultPath) => (
@@ -1609,7 +1606,7 @@ describe("habit lifecycle filesystem protocol", () => {
 
     await Promise.all(readyPaths.map((readyPath) => waitForPath(readyPath)))
     fs.writeFileSync(startPath, "start\n", "utf8")
-    await Promise.all(resultPaths.map((resultPath) => waitForPath(resultPath, 10_000)))
+    await Promise.all(resultPaths.map((resultPath) => waitForPath(resultPath)))
     const completions = await Promise.all(children.map(({ completion }) => completion))
     expect(completions.map(({ code }) => code)).toEqual([0, 0])
     const outcomes = resultPaths.map((resultPath) => (
@@ -1927,12 +1924,19 @@ describe("habit lifecycle filesystem protocol", () => {
     const paths = getHabitLifecyclePaths({ agentRoot: releaseRoot, habitId: "rsvp-demo" })
     const database = new Database(paths.coordination)
     database.exec("BEGIN IMMEDIATE")
+    // How long each connection of the release lets SQLite wait for the busy database.
+    const waits: unknown[] = []
+    const realClose = Database.prototype.close
+    const close = vi.spyOn(Database.prototype, "close").mockImplementation(function (this: Database.Database) {
+      waits.push(this.pragma("busy_timeout", { simple: true }))
+      return realClose.call(this)
+    })
     try {
-      const startedAt = Date.now()
       expect(releaseHabitLifecycleLock(lock.lease, fixedDeps())).toBe(false)
-      expect(Date.now() - startedAt).toBeLessThan(250)
+      expect(waits).toEqual([0])
       expect(fs.existsSync(paths.owner)).toBe(true)
     } finally {
+      close.mockRestore()
       database.exec("ROLLBACK")
       database.close()
     }

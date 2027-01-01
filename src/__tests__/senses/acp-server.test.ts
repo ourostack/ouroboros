@@ -54,12 +54,11 @@ function collect(output: PassThrough) {
 }
 
 async function waitFor(messages: any[], predicate: (message: any) => boolean): Promise<any> {
-  for (let attempt = 0; attempt < 100; attempt++) {
+  return vi.waitFor(() => {
     const found = messages.find(predicate)
-    if (found) return found
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-  throw new Error("ACP message did not arrive")
+    if (!found) throw new Error("ACP message did not arrive")
+    return found
+  }, { interval: 5 })
 }
 
 async function setup(overrides: Record<string, unknown> = {}) {

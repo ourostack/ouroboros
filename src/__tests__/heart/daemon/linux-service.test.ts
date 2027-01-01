@@ -368,19 +368,14 @@ describe("the generated SysV script, run for real", () => {
     const script = path.join(root, "S99ouro")
     fs.writeFileSync(script, generateSysvInitScript({ ...OPTIONS, nodePath: process.execPath, entryPath: entry, homeDir: root, ouroCliHome: cliHome, socketPath: path.join(root, "d.sock"), envPath: process.env.PATH }), { mode: 0o755 })
     const readPids = () => (fs.existsSync(pids) ? fs.readFileSync(pids, "utf8").trim().split("\n").filter(Boolean) : [])
-    const waitFor = async (check: () => boolean, ms = 10_000) => {
-      const deadline = Date.now() + ms
-      while (Date.now() < deadline) { if (check()) return true; await new Promise((r) => setTimeout(r, 50)) }
-      return false
-    }
     try {
       expect(spawnSync(script, ["start"], { encoding: "utf8" }).stdout).toContain("ouro: started")
-      expect(await waitFor(() => readPids().length === 1)).toBe(true)
+      await vi.waitFor(() => expect(readPids()).toHaveLength(1))
       const first = readPids()[0]!
       fs.writeFileSync(path.join(root, `stop-${first}`), "")
-      expect(await waitFor(() => fs.existsSync(path.join(root, `stop-${first}.closed`)))).toBe(true)
+      await vi.waitUntil(() => fs.existsSync(path.join(root, `stop-${first}.closed`)))
       expect(spawnSync(script, ["restart"], { encoding: "utf8" }).status).toBe(0)
-      expect(await waitFor(() => readPids().length === 2)).toBe(true)
+      await vi.waitFor(() => expect(readPids()).toHaveLength(2))
       const second = readPids()[1]!
       expect(second).not.toBe(first)
       expect(() => process.kill(Number(second), 0)).not.toThrow()

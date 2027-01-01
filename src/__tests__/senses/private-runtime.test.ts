@@ -886,7 +886,7 @@ describe("private runtime", () => {
         now: () => new Date("2026-03-06T12:00:00.000Z"),
         _withSessionTurnLease: withSessionTurnLease,
       } as any)
-      await Promise.race([entered.promise, new Promise((_, reject) => setTimeout(() => reject(new Error("lease was not acquired")), 100))])
+      await Promise.race([entered.promise, running])
       expect(mockLoadSession).not.toHaveBeenCalled()
       expect(mockHandleInboundTurn).not.toHaveBeenCalled()
       expect(mockRunAgent).not.toHaveBeenCalled()

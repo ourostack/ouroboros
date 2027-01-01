@@ -2,7 +2,6 @@ import { spawn } from "node:child_process"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { setTimeout as sleep } from "node:timers/promises"
 
 import Database from "better-sqlite3"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -97,12 +96,10 @@ function lifecycleRoot(agentRoot: string): string {
   return getHabitLifecyclePaths({ agentRoot, habitId: SYNTHETIC_HABIT_ID }).root
 }
 
-async function waitForPath(filePath: string, timeoutMs = 10_000): Promise<void> {
-  const startedAt = Date.now()
-  while (!fs.existsSync(filePath)) {
-    if (Date.now() - startedAt >= timeoutMs) throw new Error(`timed out waiting for ${filePath}`)
-    await sleep(10)
-  }
+async function waitForPath(filePath: string): Promise<void> {
+  await vi.waitFor(() => {
+    if (!fs.existsSync(filePath)) throw new Error(`timed out waiting for ${filePath}`)
+  }, { interval: 10 })
 }
 
 function spawnCancellationChild(input: {
@@ -2053,7 +2050,6 @@ describe("atomic habit cancellation", () => {
         .toEqual(preparedJournal.cancellationPreparation)
       expect(fs.readFileSync(definition.path, "utf8")).toBe(cancelledDefinitionBytes)
     },
-    45_000,
   )
 
   it.each([
@@ -2138,7 +2134,6 @@ describe("atomic habit cancellation", () => {
       expect(fs.readFileSync(journalPath, "utf8")).toBe(preparedJournalBytes)
       expect(fs.readFileSync(definition.path, "utf8")).toBe(definitionBytesBeforeRecovery)
     },
-    45_000,
   )
 
   it("recovers a cancelled definition after receipt publication fails without rolling it active", async () => {
