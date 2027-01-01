@@ -81,6 +81,12 @@ impl ApiTurns {
     }
 
     #[cfg(test)]
+    pub(super) fn with_listings_locked(&self, work: impl FnOnce()) {
+        let _held = lock(&self.running);
+        work();
+    }
+
+    #[cfg(test)]
     pub(super) fn steps(&self, session: &str) -> Option<u64> {
         let running = self.running();
         let run = running.iter().find(|r| r.session == session)?;
