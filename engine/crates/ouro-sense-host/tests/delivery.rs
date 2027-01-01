@@ -845,8 +845,8 @@ fn stuck_params(transport: &str, key: &str) -> OutboundParams {
     OutboundParams {
         in_reply_to: None,
         meta: HostMeta {
-            nonce: "n".into(),
-            seq: 1,
+            nonce: String::new(),
+            seq: 0,
         },
         idempotency_key: key.into(),
         transport: transport.into(),
@@ -1930,6 +1930,234 @@ fn a_late_word_that_nothing_was_sent_is_kept_and_lets_the_words_go_again() {
         client.shutdown();
         rig.host.shutdown();
     }
+}
+
+/// The daemon died while a message that had waited for its chat went out, and iMessage then says
+/// that nothing went. Its writer was told it goes out, so the hand-off sends it after all.
+#[test]
+fn a_handed_imessage_refused_after_a_crash_still_goes_out_once() {
+    let (sent, status, on_record) = handed_imessage_after_a_crash(Tries::Left, false);
+    assert_eq!((sent, status), (1, SideEffectStatus::Receipt));
+    assert!(on_record.is_empty(), "{on_record:?}");
+}
+
+/// When that was the last try, the record waits for iMessage's word on whether it arrived.
+#[test]
+fn a_handed_imessage_given_up_by_a_crash_is_only_on_record_if_it_never_went() {
+    // A second crash can come after it was given up and before iMessage was asked.
+    for tries in [Tries::Last, Tries::GivenUp] {
+        let (sent, status, on_record) = handed_imessage_after_a_crash(tries, true);
+        assert_eq!((sent, status), (0, SideEffectStatus::Receipt));
+        assert!(on_record.is_empty(), "{on_record:?}");
+        let (sent, status, on_record) = handed_imessage_after_a_crash(tries, false);
+        assert_eq!((sent, status), (0, SideEffectStatus::Cleared));
+        assert_eq!(on_record.len(), 1, "{on_record:?}");
+        assert!(on_record[0].contains("never went out"), "{on_record:?}");
+    }
+}
+
+/// Where a crash left the hand-off of a message.
+#[derive(Clone, Copy, PartialEq)]
+enum Tries {
+    Left,
+    Last,
+    GivenUp,
+}
+
+const HANDED: &str = "tool:send_message:cli:s1:0f";
+
+/// Journals the hand-off of a message for `c1` as a crash left it.
+fn crashed_hand_off(rig: &Rig, (sense, transport): (&str, &str), tries: Tries, max: u32, now: u64) {
+    let line = ouro_sense_host::relay::Handed {
+        from: "cli:s1",
+        text: ANSWER,
+        in_reply_to: None,
+        key: HANDED,
+    };
+    let mut params = inbound(
+        transport,
+        "c1",
+        "dana-ext",
+        &line.journal_key(),
+        &line.framed(),
+    );
+    params.transport_meta = serde_json::json!({"relay": line.meta(ouro_core::exec::Trust::Family)});
+    let key = format!("{sense}:{transport}:{}", params.idempotency_key);
+    let event = ouro_arc::InboundEvent {
+        transport,
+        idempotency_key: &key,
+        payload: &serde_json::json!({"sense_id": sense, "key": key, "params": params, "bound_approval": null}),
+    };
+    rig.store.record_inbound(&event, now).unwrap();
+    if tries != Tries::Left {
+        for _ in 1..max {
+            rig.store.begin_turn(&key, max, now).unwrap();
+            rig.store.fail_turn(&key, "cut off", max).unwrap();
+        }
+        rig.store.begin_turn(&key, max, now).unwrap();
+    }
+    if tries == Tries::GivenUp {
+        let turn = rig.store.fail_turn(&key, "cut off", max).unwrap();
+        assert_eq!(turn, TurnStatus::Abandoned);
+    }
+}
+
+/// It was given up, the crash came before its send was tried again, and the sense stayed away until
+/// that send was too old for it.
+#[test]
+fn a_given_up_message_whose_send_grew_too_old_meanwhile_is_on_record() {
+    const NOW: u64 = 1_700_000_000_000;
+    let runner = FnRunner::new(|_, _| TurnReply::Silent);
+    let (mut max, mut window) = (0, 0);
+    let rig = rig_on(
+        Arc::new(ouro_core::ManualClock::new(NOW)),
+        runner.clone(),
+        |c| (max, window) = (c.max_turn_attempts, c.outbound_resend_window_ms),
+    );
+    crashed_hand_off(&rig, ("chat", "chat-dm"), Tries::GivenUp, max, NOW);
+    stuck_answer(&rig, HANDED, NOW - window - 1);
+    let sense = Scripted::new(|_, _| Ok(()));
+    let client = connect_scripted(&rig, sense.clone());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(sense.whole(OutboundKind::Message), 0);
+    let row = rig.store.get_side_effect(HANDED).unwrap().unwrap();
+    assert_eq!(row.status, SideEffectStatus::Unknown);
+    let friction = runner.friction.lock().unwrap();
+    assert_eq!(friction.len(), 1, "{friction:?}");
+    let symptom = &friction[0].symptom;
+    assert!(symptom.contains("may not have arrived"), "{symptom}");
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+/// It was given up with its send still open, and the sense can't say at first what became of that.
+/// Nothing goes on record until it does, and then only once, if the message didn't arrive.
+#[test]
+fn a_given_up_message_is_on_record_only_once_its_send_is_settled() {
+    const NOW: u64 = 1_700_000_000_000;
+    for arrives in [true, false] {
+        let clock = Arc::new(ouro_core::ManualClock::new(NOW));
+        let runner = FnRunner::new(|_, _| TurnReply::Silent);
+        let mut max = 0;
+        let rig = rig_on(clock.clone(), runner.clone(), |c| {
+            max = c.max_turn_attempts;
+        });
+        crashed_hand_off(&rig, ("chat", "chat-dm"), Tries::GivenUp, max, NOW);
+        stuck_answer(&rig, HANDED, NOW);
+        let sense = Scripted::new(move |_, n| match (n, arrives) {
+            (1, _) => Err(RpcError::new(code::INTERNAL_ERROR, "lost")),
+            (_, true) => Ok(()),
+            (_, false) => Err(RpcError::new(code::TERMINAL, "refused")),
+        });
+        let client = connect_scripted(&rig, sense.clone());
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(sense.whole(OutboundKind::Message), 1);
+        let on_record = || runner.friction.lock().unwrap().len();
+        assert_eq!(on_record(), 0, "it may still arrive");
+        for _ in 0..3 {
+            // Past its time in flight, and not yet too old to send again.
+            clock.advance(300_000);
+            rig.host.sweep_stuck_outbound();
+            assert!(rig.host.wait_idle(T));
+        }
+        let row = rig.store.get_side_effect(HANDED).unwrap().unwrap();
+        assert_eq!(row.status == SideEffectStatus::Receipt, arrives);
+        assert_eq!(sense.whole(OutboundKind::Message), 2);
+        assert_eq!(on_record(), usize::from(!arrives));
+        client.shutdown();
+        rig.host.shutdown();
+    }
+}
+
+/// Whichever sense comes back first settles a send that can't be asked about, and reports it.
+#[test]
+fn a_given_up_message_another_sense_settled_is_on_record() {
+    const NOW: u64 = 1_700_000_000_000;
+    let runner = FnRunner::new(|_, _| TurnReply::Silent);
+    let mut max = 0;
+    let clock = Arc::new(ouro_core::ManualClock::new(NOW));
+    let rig = rig_on(clock, runner.clone(), |c| max = c.max_turn_attempts);
+    crashed_hand_off(&rig, ("chat", "chat-dm"), Tries::GivenUp, max, NOW);
+    stuck_sending(&rig, "chat-dm", HANDED, NOW, false);
+    let voice = connect_as(&rig, "voice", Scripted::new(|_, _| Ok(())));
+    assert!(rig.host.wait_idle(T));
+    let chat = connect_scripted(&rig, Scripted::new(|_, _| Ok(())));
+    assert!(rig.host.wait_idle(T));
+    let row = rig.store.get_side_effect(HANDED).unwrap().unwrap();
+    assert_eq!(row.status, SideEffectStatus::Unknown);
+    assert_eq!(runner.friction.lock().unwrap().len(), 1);
+    voice.shutdown();
+    chat.shutdown();
+    rig.host.shutdown();
+}
+
+/// How often the message was sent after the crash, what became of it, and what went on record.
+fn handed_imessage_after_a_crash(
+    tries: Tries,
+    arrived: bool,
+) -> (usize, SideEffectStatus, Vec<String>) {
+    use ouro_core::Clock;
+    use std::sync::atomic::AtomicUsize;
+
+    struct Phone {
+        arrived: bool,
+        lookups: AtomicUsize,
+        sent: Mutex<Vec<String>>,
+    }
+    impl SenseHandler for Phone {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.sent.lock().unwrap().push(p.text);
+            Ok(DeliveryReceipt {
+                external_message_id: "new".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+        fn recover_outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            if !self.arrived {
+                return Err(RpcError::new(code::TERMINAL, "refused").nothing_sent());
+            }
+            Ok(DeliveryReceipt {
+                external_message_id: "old".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+    }
+    const NOW: u64 = 1_700_000_000_000;
+    let clock = Arc::new(ouro_core::ManualClock::new(NOW));
+    let runner = FnRunner::new(|_, _| TurnReply::Silent);
+    let mut max = 0;
+    let rig = rig_on(clock.clone(), runner.clone(), |c| {
+        imessage(c);
+        max = c.max_turn_attempts;
+    });
+    crashed_hand_off(&rig, ("imessage", "imessage"), tries, max, NOW);
+    let key = HANDED;
+    stuck_on(&rig, "imessage", key, clock.now_ms());
+
+    let phone = Arc::new(Phone {
+        arrived,
+        lookups: AtomicUsize::new(0),
+        sent: Mutex::default(),
+    });
+    let client = connect_as(&rig, "imessage", phone.clone());
+    for _ in 0..5 {
+        assert!(rig.host.wait_idle(T));
+        clock.advance(60_000);
+        rig.host.poll_outage_replays();
+    }
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(phone.lookups.load(Ordering::SeqCst), 1);
+    let row = rig.store.get_side_effect(key).unwrap().unwrap();
+    assert!(runner.left_out.lock().unwrap().is_empty());
+    let sent = phone.sent.lock().unwrap().len();
+    let friction = runner.friction.lock().unwrap();
+    let on_record = friction.iter().map(|f| f.symptom.clone()).collect();
+    client.shutdown();
+    rig.host.shutdown();
+    (sent, row.status, on_record)
 }
 
 #[test]

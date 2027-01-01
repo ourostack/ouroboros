@@ -88,6 +88,32 @@ impl RpcError {
         }
     }
 
+    /// Says that no try at this message has shown the person any of it, so new words can't tell
+    /// them twice. Without it the host takes a failed send for one that may have arrived.
+    pub fn nothing_sent(self) -> Self {
+        self.with("nothing_sent", true)
+    }
+
+    /// Says that the person may have some of this message, from this try or an earlier one. A
+    /// refusal of the rest otherwise reads as if nothing was sent.
+    pub fn may_have_arrived(self) -> Self {
+        self.with("may_have_arrived", true)
+    }
+
+    fn with(mut self, name: &str, value: bool) -> Self {
+        let mut data = match self.data.take() {
+            Some(Value::Object(data)) => data,
+            _ => serde_json::Map::new(),
+        };
+        data.insert(name.into(), Value::Bool(value));
+        self.data = Some(Value::Object(data));
+        self
+    }
+
+    pub fn is_nothing_sent(&self) -> bool {
+        (self.data.as_ref()).is_some_and(|data| data["nothing_sent"] == true)
+    }
+
     pub fn is_retryable(&self) -> bool {
         self.code == code::RETRYABLE || self.code == code::BACKPRESSURE
     }

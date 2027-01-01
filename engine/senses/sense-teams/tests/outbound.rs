@@ -425,6 +425,7 @@ fn only_a_refused_post_is_safe_to_retry() {
         let p = msg(&status.to_string(), "x");
         let e = err_of(r.handler.outbound(p.clone()));
         assert_eq!(e.code, code::RETRYABLE);
+        assert!(e.is_nothing_sent());
         assert_eq!(e.data.unwrap()["retry_after_ms"], 7000);
         r.handler.outbound(p).unwrap();
     }
@@ -433,6 +434,7 @@ fn only_a_refused_post_is_safe_to_retry() {
         let p = msg(&status.to_string(), "x");
         let e = err_of(r.handler.outbound(p.clone()));
         assert_eq!(e.code, code::UNCONFIRMED);
+        assert!(!e.is_nothing_sent());
         assert_eq!(e.data.unwrap()["http_status"], status);
         assert_eq!(err_of(r.handler.outbound(p)).code, code::UNCONFIRMED);
     }
@@ -448,6 +450,54 @@ fn only_a_refused_post_is_safe_to_retry() {
     );
 }
 
+/// Teams still has nothing after the second refusal. A card it may have taken stays in doubt,
+/// whatever a later try is told.
+#[test]
+fn a_second_refusal_says_what_is_known_of_the_first() {
+    let r = rig(4000);
+    for _ in 0..2 {
+        r.fake.fail_next(429, None);
+        let e = err_of(r.handler.outbound(msg("twice", "x")));
+        assert!(e.is_nothing_sent(), "{e}");
+    }
+    r.handler.outbound(msg("twice", "x")).unwrap();
+    let mut card = msg("card", "x");
+    card.composed_ui = Some(ComposedUi {
+        title: "Run the deploy?".into(),
+        body: "Production".into(),
+        facts: vec![],
+        actions: vec![],
+    });
+    for status in [503, 429] {
+        r.fake.fail_next(status, None);
+        let e = err_of(r.handler.outbound(card.clone()));
+        assert_eq!(e.code, code::RETRYABLE);
+        assert!(!e.is_nothing_sent(), "{status}: it may be there");
+    }
+    r.handler.outbound(card).unwrap();
+}
+
+/// The words or a picture on its own may be there from an earlier try, so a pause that meets the
+/// rest can't say that nothing was sent.
+#[test]
+fn a_pause_after_part_of_it_arrived_never_says_nothing_was_sent() {
+    for (words, first) in [("Here you go", 200), ("", 503)] {
+        let r = rig(4000);
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = msg("k", words);
+        p.attachments = vec![staged(dir.path(), "one.png", "image/png", &png(3, 2))];
+        r.fake.fail_next(first, None);
+        if first == 200 {
+            r.fake.fail_next(429, None);
+        }
+        let e = err_of(r.handler.outbound(p.clone()));
+        assert!(!e.is_nothing_sent(), "{e}");
+        r.handler.pause(true);
+        let e = err_of(r.handler.outbound(p));
+        assert!(e.is_paused() && !e.is_nothing_sent(), "{e}");
+    }
+}
+
 #[test]
 fn unreachable_connector_is_retryable() {
     let r = rig(4000);
@@ -461,7 +511,9 @@ fn unreachable_connector_is_retryable() {
     );
     let mut p = msg("k", "x");
     p.conversation_id = "19:gone".into();
-    assert_eq!(err_of(r.handler.outbound(p)).code, code::RETRYABLE);
+    let e = err_of(r.handler.outbound(p));
+    assert_eq!(e.code, code::RETRYABLE);
+    assert!(e.is_nothing_sent(), "nobody answered the connection");
 }
 
 #[test]
@@ -482,10 +534,14 @@ fn retry_after_partial_delivery_sends_only_the_missing_chunks() {
         .join(" ");
     r.fake.fail_next(200, None);
     r.fake.fail_next(429, None);
-    assert_eq!(
-        err_of(r.handler.outbound(msg("multi", &text))).code,
-        code::RETRYABLE
-    );
+    let e = err_of(r.handler.outbound(msg("multi", &text)));
+    assert_eq!(e.code, code::RETRYABLE);
+    assert!(!e.is_nothing_sent(), "they have the first part");
+    // Refused for good instead, it must not read as if nothing was sent.
+    r.fake.fail_next(403, None);
+    let e = err_of(r.handler.outbound(msg("multi", &text)));
+    assert_eq!(e.code, code::TERMINAL);
+    assert_eq!(e.data.unwrap()["may_have_arrived"], true);
     let receipt = r.handler.outbound(msg("multi", &text)).unwrap();
     assert_eq!(receipt.external_message_id, "m1");
     assert_eq!(receipt.other_message_ids[0], "m2");
@@ -509,16 +565,15 @@ fn unknown_conversation_empty_text_and_pause_are_refused_clearly() {
     let r = rig(4000);
     let mut p = msg("k", "x");
     p.conversation_id = "19:never-seen".into();
-    assert_eq!(err_of(r.handler.outbound(p)).code, code::TERMINAL);
-    assert_eq!(
-        err_of(r.handler.outbound(msg("e", "  "))).code,
-        code::TERMINAL
-    );
+    let refused = |p, code| {
+        let e = err_of(r.handler.outbound(p));
+        assert_eq!(e.code, code);
+        assert!(e.is_nothing_sent(), "{e}");
+    };
+    refused(p, code::TERMINAL);
+    refused(msg("e", "  "), code::TERMINAL);
     r.handler.pause(true);
-    assert_eq!(
-        err_of(r.handler.outbound(msg("p", "x"))).code,
-        code::RETRYABLE
-    );
+    refused(msg("p", "x"), code::RETRYABLE);
     r.handler.pause(false);
     assert!(r.handler.outbound(msg("p", "x")).is_ok());
 }

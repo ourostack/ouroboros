@@ -2492,6 +2492,11 @@ impl ArcStore {
         self.store_refusal(key, turn_key, None, now_ms)
     }
 
+    /// Whether `key` was refused in a way that rules out another attempt under it.
+    pub fn refused_for_good(&self, key: &str) -> Result<bool> {
+        self.read_transaction(|tx| terminal_refusal(tx, key))
+    }
+
     /// A recovery refusal, like a recovery receipt, can only settle its own attempt.
     pub fn record_attempt_refusal(&self, key: &str, attempt: u32, now_ms: u64) -> Result<()> {
         self.store_refusal(key, None, Some(attempt), now_ms)
@@ -2583,6 +2588,21 @@ impl ArcStore {
             }
             set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
             flight(tx, now_ms, "side_effect.cleared", &rec)
+        })
+    }
+
+    /// The same for the attempt `attempt` alone. False if that one is over already: a newer one
+    /// must get its own chance to settle.
+    pub fn clear_attempt(&self, key: &str, attempt: u32, now_ms: u64) -> Result<bool> {
+        let _guard = self.receipt_mutation(key)?;
+        self.transaction(|tx| {
+            let rec = require_side_effect(tx, key)?;
+            if rec.attempts != attempt || rec.status != SideEffectStatus::Attempted {
+                return Ok(false);
+            }
+            set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
+            flight(tx, now_ms, "side_effect.cleared", &rec)?;
+            Ok(true)
         })
     }
 
