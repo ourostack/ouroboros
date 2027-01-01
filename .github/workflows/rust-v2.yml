@@ -28,7 +28,7 @@ on:
         description: Says true when everything passed or there was nothing to test. Anything else, or nothing at all, is a failure.
         value: >-
           ${{ jobs.changes.result == 'success' && (jobs.changes.outputs.engine == 'false' ||
-          jobs.changes.outputs.engine == 'true' && jobs.rust.result == 'success' && jobs.install.result == 'success' && jobs.audit.result == 'success') }}
+          jobs.changes.outputs.engine == 'true' && jobs.rust.result == 'success' && jobs['mac-code'].result == 'success' && jobs.install.result == 'success' && jobs.audit.result == 'success') }}
 
 permissions:
   contents: read
@@ -489,6 +489,31 @@ jobs:
       - name: Check a local install and a running daemon across builds
         run: python3 -u tools/test_v2_install.py -v
 
+  # Pull requests get no Mac, so code that only a Mac compiles was first built in the merge queue, where a mistake in it failed
+  # every build behind it too (#5657). Linux can check that code: only linking and running it need a Mac. The queue has its Macs.
+  mac-code:
+    name: rust (compiles for a Mac)
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-latest
+    # arimendelow, 2026-12-31: the uncached proof took 78 seconds; 15 minutes leaves toolchain/network headroom (provisional).
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+      SDKROOT: /
+      CC_aarch64_apple_darwin: ${{ github.workspace }}/engine/tools/no-c-compiler.sh
+      CXX_aarch64_apple_darwin: ${{ github.workspace }}/engine/tools/no-c-compiler.sh
+      AR_aarch64_apple_darwin: ${{ github.workspace }}/engine/tools/no-c-compiler.sh
+    steps:
+      - *checkout
+      - *checkout-again
+
+      - name: Install pinned toolchain
+        run: (rustup show active-toolchain || rustup toolchain install) && rustup target add aarch64-apple-darwin
+
+      - name: Clippy for a Mac
+        run: cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings
+
   # RustSec advisories against engine/Cargo.lock. cargo-audit reads the lockfile alone, so this
   # job builds nothing and runs in seconds. It fails for a vulnerability the change adds, names the
   # ones the base already has, and prints yanked crates as warnings.
@@ -558,11 +583,13 @@ jobs:
   # test. It takes a machine only to fail. `always()`, because without it one cancelled or failed job would skip this one too.
   failed:
     name: rust-v2 failed
-    needs: [changes, rust, install, audit]
+    needs: [changes, rust, mac-code, install, audit]
     if: >-
       always() && github.event_name != 'pull_request' &&
       !(needs.changes.result == 'success' && (needs.changes.outputs.engine == 'false' ||
-      needs.changes.outputs.engine == 'true' && needs.rust.result == 'success' && needs.install.result == 'success' && needs.audit.result == 'success'))
+      needs.changes.outputs.engine == 'true' && needs.rust.result == 'success' &&
+      (needs['mac-code'].result == 'success' || needs['mac-code'].result == 'skipped') &&
+      needs.install.result == 'success' && needs.audit.result == 'success'))
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 3
     defaults:
@@ -571,9 +598,9 @@ jobs:
     steps:
       - name: Say what didn't pass
         env:
-          RESULTS: changes=${{ needs.changes.result }} engine=${{ needs.changes.outputs.engine }} rust=${{ needs.rust.result }} install=${{ needs.install.result }} audit=${{ needs.audit.result }}
+          RESULTS: changes=${{ needs.changes.result }} engine=${{ needs.changes.outputs.engine }} rust=${{ needs.rust.result }} mac-code=${{ needs['mac-code'].result }} install=${{ needs.install.result }} audit=${{ needs.audit.result }}
         run: |
-          echo "::error::rust-v2 needs changes, and then rust, install and audit, to succeed: $RESULTS"
+          echo "::error::rust-v2 needs changes, and then rust, code for a Mac (which may be skipped outside pull requests), install and audit, to succeed: $RESULTS"
           exit 1
 
   # The queue's side of it, on one machine that it asks for while the tests wait for theirs, so nothing waits for a machine once
