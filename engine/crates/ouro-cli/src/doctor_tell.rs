@@ -1074,8 +1074,8 @@ fn gap_inbound(
         "SELECT COUNT(*) AS abandoned FROM turn_attempts t \
          JOIN inbound_journal j ON j.idempotency_key = t.inbound_key \
          WHERE (t.status = 'abandoned' OR (t.status = 'completed' AND t.last_error IS NOT NULL)) \
-         AND COALESCE(json_extract(j.payload, '$.stepped'), 0) = 0 \
-         AND (t.inbound_key = '{base}' OR t.inbound_key LIKE '{base}:%')"
+         AND NOT {} AND (t.inbound_key = '{base}' OR t.inbound_key LIKE '{base}:%')",
+        ouro_arc::HAS_STEPPED
     );
     let found = ouro_arc::query_readonly_sql(&db, &sql, Default::default())
         .map_err(|error| format!("cannot read doctor delivery attempts: {error}"))?;
@@ -2629,7 +2629,7 @@ mod tests {
         use std::cell::RefCell;
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
-        for outcome in ["completed", "stepped", "abandoned", "refused"] {
+        for outcome in ["completed", "stepped", "abandoned", "spared", "refused"] {
             let runs = runs();
             let root = member("slugger").local_root(Some(runs.home.path()));
             std::fs::create_dir_all(&root).unwrap();
@@ -2697,6 +2697,10 @@ mod tests {
                         store.note_turn_step(&key).unwrap();
                         store.fail_turn(&key, "synthetic later failure", 3).unwrap();
                     }
+                    if outcome == "spared" {
+                        store.note_update_cuts_turns().unwrap();
+                        store.fail_turn(&key, "synthetic restart", 3).unwrap();
+                    }
                     for _ in 0..3 {
                         store.begin_turn(&key, 3, 8).unwrap();
                         store
@@ -2733,7 +2737,7 @@ mod tests {
                     original
                 );
             }
-            let retry = matches!(outcome, "abandoned" | "refused");
+            let retry = matches!(outcome, "abandoned" | "spared" | "refused");
             let delivered = std::cell::Cell::new(0);
             assert_eq!(
                 run(&changed, &|text, next_key| {

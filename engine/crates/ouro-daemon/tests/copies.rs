@@ -7058,14 +7058,15 @@ fn a_watch_whose_machine_is_gone_ends_at_its_expiry_and_can_be_cancelled() {
 #[cfg(unix)]
 #[test]
 fn a_cancel_left_for_a_machine_keeps_the_lines_of_a_wake_it_was_cut_off_from() {
-    for stepped in [false, true] {
-        assert_eq!(lines_of_a_wake_cut_off(stepped).is_null(), stepped);
+    for by in ["a crash", "an update", "a crash after a step"] {
+        let given = !lines_of_a_wake_cut_off(by).is_null();
+        assert_eq!(given, by != "a crash after a step", "{by}");
     }
 }
 
 /// What asking again gives of a wake's one line, when a restart cut its turn off.
 #[cfg(unix)]
-fn lines_of_a_wake_cut_off(stepped: bool) -> Value {
+fn lines_of_a_wake_cut_off(by: &str) -> Value {
     let w = World::new();
     let gone = w.start("mini");
     w.pass(MINUTE, &[&gone]);
@@ -7094,8 +7095,10 @@ fn lines_of_a_wake_cut_off(stepped: bool) -> Value {
     );
     let run = format!("scheduled:{id}:{now}");
     cut_off_in(&gone.store, &format!("scheduled:{id}"), &run, now);
-    if stepped {
-        gone.store.note_turn_step(&run).unwrap();
+    match by {
+        "an update" => gone.store.note_update_cuts_turns().unwrap(),
+        "a crash after a step" => gone.store.note_turn_step(&run).unwrap(),
+        _ => {}
     }
     drop(gone);
 
