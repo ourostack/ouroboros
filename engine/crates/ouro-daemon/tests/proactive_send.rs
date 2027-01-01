@@ -2898,7 +2898,11 @@ impl ModelExecutor for Booker {
         let results = blocks.filter(|b| matches!(b, Block::ToolResult { .. }));
         let results = results.count();
         let ends_itself = (request.messages.iter()).any(|m| m.text().contains("Book last"));
-        let twice = (request.messages.iter()).any(|m| m.text().contains("Book two tables."));
+        let twice = (request.messages.iter()).any(|m| {
+            ["Book twice", "Book two tables."]
+                .iter()
+                .any(|job| m.text().contains(job))
+        });
         let came_of_it = results > usize::from(ends_itself || twice)
             || request
                 .messages
@@ -3627,6 +3631,53 @@ fn a_job_nobody_could_be_asked_about_is_told_so() {
     let job = world.job_said("dinner");
     assert!(job.contains("Nobody could be asked in time"), "{job}");
     assert!(job.contains("Done with the table."), "{job}");
+}
+
+#[test]
+fn a_request_that_arrived_only_in_part_was_not_asked() {
+    let (world, clock) = World::at_send_time();
+    let scheduler = jobs_made_in("imessage:ari", &["party"], &world, &clock, Arc::default());
+    world.request_is("unknown", ":1");
+    world.in_store(
+        "INSERT INTO runtime_blobs(key, body) SELECT 'send-check:' || idempotency_key, \
+             '{\"detail\": \"\", \"partial\": 1}' \
+         FROM side_effect_journal WHERE idempotency_key GLOB 'ask:*:1'",
+    );
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
+    let job = world.job_said("party");
+    assert!(job.contains("Nobody could be asked in time"), "{job}");
+}
+
+/// The daemon died once the job had asked again, before it noted that the first answer was used.
+#[test]
+fn a_second_yes_counts_after_a_crash_that_left_the_first_question_owed() {
+    let (world, _, scheduler) = waiting_jobs(&["twice"]);
+    let store = world.daemon.arc_store().unwrap();
+    let first = store.list_approvals(None).unwrap()[0].id.clone();
+    world.ari_says("approve 101");
+    scheduler.tick();
+    scheduler.tick();
+    assert!(
+        world
+            .outbox
+            .sent()
+            .last()
+            .unwrap()
+            .1
+            .contains("approve 102")
+    );
+    store
+        .incr_counter(&format!("asks_owed:{first}"), 1)
+        .unwrap();
+    scheduler.tick();
+    assert_eq!(world.waiting(), 1);
+    assert!(world.ari_says("approve 102").contains("[This approved"));
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    let job = world.job_said("twice");
+    assert!(job.ends_with("Done with the table.\n"), "{job}");
+    assert!(!job.contains("your turn stopped"), "{job}");
 }
 
 #[test]
