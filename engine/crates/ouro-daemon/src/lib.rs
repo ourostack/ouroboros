@@ -2613,7 +2613,7 @@ impl ImessageEvidence<'_> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct TrimState {
     /// Messages dropped from the front of the loop's history.
     dropped: usize,
@@ -2634,7 +2634,7 @@ struct TrimState {
     refused: Option<(Message, usize)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct TrimNotice {
     times: Option<(u64, u64)>,
     /// The last message of the first request that told it, in the loop's history.
@@ -2642,6 +2642,15 @@ struct TrimNotice {
 }
 
 impl TrimState {
+    /// Goes on from where a request left it, unless another beside it has cut further since.
+    fn follow(&mut self, request: Self) {
+        if (request.dropped, request.outputs_before) < (self.dropped, self.outputs_before) {
+            self.refused = request.refused;
+        } else {
+            *self = request;
+        }
+    }
+
     /// Notes the messages a trim dropped, if any: an output that left has a line of its own.
     fn note_cut(&mut self, dropped: &[Message]) {
         if dropped.is_empty() {
@@ -2945,7 +2954,25 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> std::result::Result<ModelStream, ModelError> {
-        let mut state = self.state();
+        // Not under the lock: a first word is asked for while this request still says nothing.
+        let mut state = self.state().clone();
+        let answer = self.complete_from(&mut state, request, cancel);
+        if !cancel.is_dropped() {
+            self.state().follow(state);
+        }
+        answer
+    }
+}
+
+impl TrimmingExecutor<'_> {
+    /// Sends `request` with what `state` says was cut, and cuts more if the provider finds it too
+    /// long.
+    fn complete_from(
+        &self,
+        state: &mut TrimState,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> std::result::Result<ModelStream, ModelError> {
         // The loop's history with the sender's look-alike tags defused and what an earlier step
         // trimmed left out; sent in place of the request's own messages when that changed them.
         let guarded = self.guard.apply(&request.messages);
@@ -2975,21 +3002,21 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         // A refused item is looked up in the stored history, which holds it whole.
         let stored = rewritten.then_some(&*guarded);
         let session = (state.dropped > 0 || state.outputs_before > 0 || differs)
-            .then(|| without_cache_marks(self.trimmed(&state, &history)));
+            .then(|| without_cache_marks(self.trimmed(state, &history)));
         let may_trim = !request.is_handed_over();
-        let mut overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
+        let mut overflow = match self.send(request, session.as_deref(), cancel, state) {
             Err(error) if may_trim && is_context_overflow(&error) => error,
             other => {
                 let sent = session.as_deref().unwrap_or(&request.messages);
                 let first = state.dropped;
-                return Self::note_refusal(&mut state, sent, stored, first, other);
+                return Self::note_refusal(state, sent, stored, first, other);
             }
         };
         let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
         // Sized from the request itself, so every caller's instructions and tools count.
         let overhead = request_overhead_tokens(&request.system, &request.tools);
         let mut budget = self.budget.after_refusal().with_fixed(overhead);
-        let measure = Self::latest_measure(&state).or(self.earlier_measure);
+        let measure = Self::latest_measure(state).or(self.earlier_measure);
         let known = measure
             .map(|m| {
                 let scaled = |estimate: usize| (estimate as f64 * m.scale()) as usize;
@@ -3013,7 +3040,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         for size in known.map(Some).into_iter().chain([None]) {
             // The cut is made in the saved history too, so it is chosen where every call is in
             // sight.
-            let whole = self.trimmed(&state, &guarded);
+            let whole = self.trimmed(state, &guarded);
             let trim = trim_report_with_tools(
                 &whole,
                 &working,
@@ -3047,11 +3074,11 @@ impl ModelExecutor for TrimmingExecutor<'_> {
                 .attr("messages_dropped", trim.messages_dropped)
                 .attr("outputs_dropped", trim.outputs_dropped),
             );
-            match self.send(request, Some(&working), cancel, &mut state) {
+            match self.send(request, Some(&working), cancel, state) {
                 Err(error) if is_context_overflow(&error) => overflow = error,
                 other => {
                     let first = state.dropped;
-                    return Self::note_refusal(&mut state, &working, stored, first, other);
+                    return Self::note_refusal(state, &working, stored, first, other);
                 }
             }
         }
@@ -12836,7 +12863,10 @@ mod imessage_verdict_tests {
 #[allow(clippy::unwrap_used)]
 mod waiting_tests {
     use super::*;
+    use ouro_core::exec::ManualClock;
+    use ouro_core::telemetry::MemorySink;
     use ouro_sense_host::identity::GroupChat;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
     fn dm(sense: &str) -> TurnRequest {
         let mut req = TurnRequest::new(&format!("{sense}:chat-1"), "hi");
@@ -12915,6 +12945,75 @@ mod waiting_tests {
         assert!(waiting(&stranger, 0).unwrap().who.is_none());
         assert!(waiting(&TurnRequest::new("s", "hi"), 0).is_none());
         assert!(!seen_as_written(&group) && !seen_as_written(&stranger));
+    }
+
+    /// Says nothing to the first request until the word beside it has been answered, which its
+    /// provider first finds too long.
+    #[derive(Default)]
+    struct SilentFirst {
+        asked: AtomicUsize,
+        answered: AtomicBool,
+    }
+
+    impl ModelExecutor for SilentFirst {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            _: &CancelToken,
+        ) -> std::result::Result<ModelStream, ModelError> {
+            let asked = self.asked.fetch_add(1, SeqCst);
+            if request.beside_another && asked == 1 {
+                return Err(ModelError::ContextOverflow("prompt is too long".into()));
+            }
+            if !request.beside_another {
+                crate::patience::until("the word is answered", || self.answered.load(SeqCst));
+            }
+            Ok(Box::new(
+                [Ok(ModelEvent::TextDelta("At 4.".into()))].into_iter(),
+            ))
+        }
+    }
+
+    #[test]
+    fn a_word_isnt_held_up_by_the_request_it_goes_out_beside_and_its_cut_stays() {
+        let (model, sink) = (SilentFirst::default(), MemorySink::default());
+        let (clock, dir) = (ManualClock::new(0), tempfile::tempdir().unwrap());
+        let media = SessionMediaExecutor::new(&model, dir.path(), &sink, &clock);
+        let long = "the timetable ".repeat(2_000);
+        let history = vec![
+            Message::user_text(long.clone()),
+            Message::assistant(vec![ContentBlock::text(long)]),
+            Message::user_text("When is my train?"),
+        ];
+        let guard = TurnGuard {
+            start: 2,
+            attempts: Vec::new(),
+            evidence_first: false,
+        };
+        let sends = outbound_record::TakenSends::of(&history);
+        let budget = context_budget("o3", None, &Default::default());
+        let looped = TrimmingExecutor::new(
+            &media,
+            budget,
+            "chat-1",
+            &sink,
+            &clock,
+            guard,
+            (Trust::Friend, None, sends),
+        );
+        let first = ModelRequest::new("outward", "synthetic", history);
+        let mut word = first.clone();
+        word.beside_another = true;
+        let turn = CancelToken::new();
+        std::thread::scope(|requests| {
+            let running = requests.spawn(|| looped.complete(&first, &turn).map(drop));
+            crate::patience::until("the first is asked", || model.asked.load(SeqCst) == 1);
+            looped.complete(&word, &turn).map(drop).unwrap();
+            assert!(looped.dropped() > 0);
+            model.answered.store(true, SeqCst);
+            running.join().unwrap().unwrap();
+        });
+        assert!(looped.dropped() > 0);
     }
 }
 

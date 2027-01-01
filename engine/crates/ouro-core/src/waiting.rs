@@ -9,8 +9,10 @@
 //! ([`NOT_SENT`]), so an answer written there is sent rather than lost.
 //!
 //! The first word is not left to the model alone, since it can't speak while it thinks. Once they
-//! have gone [`Waiting::word_within`] without one, the turn loop lets go of a request that has
-//! said nothing yet and asks for that word first ([`Waiting::ask`]).
+//! have gone [`Waiting::word_within`] without one, the turn loop asks for that word beside the
+//! request that has said nothing yet ([`Waiting::ask`]). That one goes on: what it says is the
+//! turn's next step, unless the word was the whole answer. Only a word that opens with [`MORE`]
+//! isn't, so an answer never goes out twice.
 
 use crate::exec::{ModelResponse, StopReason, ToolCall};
 use crate::message::{AS_SAID, ContentBlock, SILENT_REPLY};
@@ -32,6 +34,30 @@ pub const SIZE: &str = " What they get is a text: under 45 words, only what they
 /// What the model is told of the start of a long answer that nobody has seen, when somebody in the
 /// chat wrote before it was whole.
 pub const OVERTAKEN: &str = "[Not sent: they wrote in this chat before that answer was finished, so nobody has seen any of it. Read what they wrote below, then write the whole answer again as it should be now, or call rest if none is due.]";
+
+/// What a word opens with when the answer is still to come. They never see it.
+pub const MORE: &str = "MORE:";
+
+/// The rest of a word that opens with [`MORE`].
+pub fn after_more(text: &str) -> Option<&str> {
+    let (mark, rest) = text.trim_start().split_at_checked(MORE.len())?;
+    mark.eq_ignore_ascii_case(MORE).then(|| rest.trim_start())
+}
+
+/// Whether a word that starts with `text` may still turn out to open with [`MORE`], or does and
+/// says nothing yet.
+pub(crate) fn may_open_with_more(text: &str) -> bool {
+    let start = text.trim_start();
+    let begun = |mark: &str| mark.eq_ignore_ascii_case(start);
+    match after_more(text) {
+        Some(rest) => rest.is_empty(),
+        None => MORE.get(..start.len()).is_some_and(begun),
+    }
+}
+
+/// What the model is told of a message it sent beside its next work, when they had just been told
+/// that the answer is still to come.
+pub(crate) const TOLD_ALREADY: &str = "they were told just before this that you're on it and the answer is still to come. If this says more than that, send it again";
 
 /// What follows [`NOT_SENT`] or [`OVERTAKEN`] in `text`, when it opens with one: the words before it
 /// reached no one.
@@ -162,8 +188,8 @@ impl Waiting {
                 ", so start nothing else first. If they asked for no answer, call rest instead, unless somebody is in danger and doesn't know it.",
             ),
             false => (
-                "the answer if you have it, otherwise one short line of your own about what they asked and what you're doing about it",
-                ", and you go on right after, so start nothing else first. If it needs no reply, call rest.",
+                "the whole answer if you have it, otherwise MORE: and then one short line of your own about what they asked and what you're doing about it",
+                ", without the MORE:, which only says that the answer is still to come. You go on right after, so start nothing else first. If it needs no reply, call rest.",
             ),
         };
         format!(
@@ -171,10 +197,42 @@ impl Waiting {
         )
     }
 
-    /// The `send_message` arguments that send them `text`, in the thread they wrote in.
-    pub fn word(&self, text: &str, wait: Option<&Wait>) -> serde_json::Value {
+    /// Takes [`MORE`] off the word in `blocks`, written out or sent. Whether it was there.
+    pub(crate) fn take_more(&self, blocks: &mut [ContentBlock]) -> bool {
+        let mut more = false;
+        for block in blocks {
+            let text = match block {
+                ContentBlock::Text { text, .. } => text,
+                ContentBlock::ToolUse { id, name, input } => {
+                    let call = ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: input.clone(),
+                    };
+                    match input.get_mut("text") {
+                        Some(serde_json::Value::String(text)) if self.reaches_them(&call) => text,
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            if let Some(rest) = after_more(text) {
+                *text = rest.to_string();
+                more = true;
+            }
+        }
+        more
+    }
+
+    /// The `send_message` arguments that send them `text`, in the thread they wrote in: a first
+    /// word, or the answer one `promised`.
+    pub fn word(&self, text: &str, wait: Option<&Wait>, promised: bool) -> serde_json::Value {
+        let said = match promised {
+            true => "I told them that the answer was still to come. This is it.",
+            false => "They have had no word from me since they wrote.",
+        };
         let mut input = serde_json::json!({
-            AS_SAID: "They have had no word from me since they wrote.",
+            AS_SAID: said,
             "sense": self.sense,
             "conversation_id": self.conversation_id,
             "text": text.trim(),

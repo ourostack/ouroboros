@@ -1,0 +1,1 @@
+When somebody texting your agent one-to-one waits long enough that it is asked for a short first word, what it was already thinking through is no longer thrown away. It goes on while the word is written, so the whole answer comes sooner, most of all when the model thinks for long. They still get one answer: when the word already was the whole answer, nothing follows it.
