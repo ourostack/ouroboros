@@ -1,0 +1,1 @@
+When you correct your agent or praise something it did, it's now reminded of your words when they matter: just before it uses the tool they're about, or when you ask for something they bear on. Only you are shown what you said, and never in a chat where somebody else couldn't already read it.
