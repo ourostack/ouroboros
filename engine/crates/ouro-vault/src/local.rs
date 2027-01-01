@@ -29,7 +29,7 @@ pub enum StoreKind {
 /// One secret's place in every store.
 #[derive(Debug, Clone)]
 pub struct Slot {
-    pub service: &'static str,
+    pub service: String,
     pub account: String,
     /// Names the file in the file-backed stores.
     pub id: String,
@@ -62,7 +62,7 @@ impl LocalStore {
                     &[
                         "find-generic-password",
                         "-s",
-                        slot.service,
+                        &slot.service,
                         "-a",
                         &slot.account,
                         "-w",
@@ -84,7 +84,7 @@ impl LocalStore {
             }
             StoreKind::LinuxSecretService => {
                 let mut c = Command::new("secret-tool");
-                c.args(["lookup", "service", slot.service, "account", &slot.account]);
+                c.args(["lookup", "service", &slot.service, "account", &slot.account]);
                 keychain_read(c, self.kind, slot)
             }
             StoreKind::WindowsDpapi | StoreKind::SealedFile | StoreKind::PlaintextFile => {
@@ -108,7 +108,7 @@ impl LocalStore {
             StoreKind::LinuxSecretService => {
                 let mut c = Command::new("secret-tool");
                 c.args(["store", "--label", &slot.label]);
-                c.args(["service", slot.service, "account", &slot.account]);
+                c.args(["service", &slot.service, "account", &slot.account]);
                 keychain_write(c, secret, self.kind, slot)
             }
             StoreKind::WindowsDpapi => {
@@ -119,6 +119,24 @@ impl LocalStore {
             StoreKind::PlaintextFile => {
                 self.write_file(slot, &Zeroizing::new(format!("{secret}\n")))
             }
+        }
+    }
+
+    /// Whether a file-backed store has a file for `slot`, readable or not.
+    pub fn has_file(&self, slot: &Slot) -> bool {
+        self.file(slot).symlink_metadata().is_ok()
+    }
+
+    /// Removes `slot`'s file from a file-backed store; one that isn't there is fine.
+    pub fn remove_file(&self, slot: &Slot) -> Result<(), VaultError> {
+        let file = self.file(slot);
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(VaultError::failed(format!(
+                "the {} file at {} can't be removed: {e}",
+                slot.noun,
+                file.display()
+            ))),
+            _ => Ok(()),
         }
     }
 
@@ -399,7 +417,7 @@ fn write_macos(
 ) -> Result<(), VaultError> {
     // The secret goes in on standard input: any process can see another's arguments.
     let mut line = Zeroizing::new(String::from("add-generic-password -U"));
-    for word in ["-s", slot.service, "-a", &slot.account, "-w", secret] {
+    for word in ["-s", &slot.service, "-a", &slot.account, "-w", secret] {
         line.push(' ');
         line.push_str(&quoted(word)?);
     }
@@ -538,9 +556,7 @@ fn seal(slot: &Slot, secret: &str) -> Result<String, VaultError> {
         }))
     });
     sealed.map(|s| format!("{s}\n")).ok_or_else(|| {
-        VaultError::failed(
-            "a sealed file needs this machine's identity, and none is readable here; use a plaintext file",
-        )
+        VaultError::failed("a sealed file needs this machine's identity, and none is readable here")
     })
 }
 
@@ -692,7 +708,7 @@ mod tests {
     #[cfg(unix)]
     fn slot() -> Slot {
         Slot {
-            service: "ouro.vault",
+            service: "ouro.vault".into(),
             account: "https://v.example:a@b.c".into(),
             id: "https://v.example:a@b.c".into(),
             noun: "vault unlock secret",

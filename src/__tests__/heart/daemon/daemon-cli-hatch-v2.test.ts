@@ -41,6 +41,7 @@ function run(args: string[], over: Partial<OuroCliDeps> = {}) {
   const deps = {
     socketPath: path.join(home, "none.sock"),
     homeDir: home,
+    platform: "darwin",
     bundlesRoot,
     writeStdout: (text: string) => { out.push(text) },
     setExitCode,
@@ -259,6 +260,43 @@ describe("ouro hatch on a machine whose agents run on ouro-v2", () => {
     expect(out.join("\n")).toContain("ouro auth --agent Ada --provider anthropic, then ouro up --agent Ada")
     expect(setExitCode).toHaveBeenCalledWith(code)
     expect(deps.captureV2Command).not.toHaveBeenCalled()
+  })
+
+  const REFUSED = { exitCode: 4, stdout: "", stderr: JSON.stringify({ error: { code: "credential_error", problem: "this machine can't keep a credential: no keyring" } }) }
+
+  it("makes no agent on Linux when ouro-v2 can't keep its key, and says why", async () => {
+    const { done, deps } = run(["hatch", "--answers", answersFile(ANSWERS), "--no-chat"], { platform: "linux", captureV2Command: vi.fn(async () => REFUSED) })
+    await expect(done).rejects.toMatchObject({ code: "key-not-kept", message: expect.stringMatching(/no keyring\. Nothing was changed\..*ouro hatch/) })
+    expect(deps.captureV2Command).toHaveBeenCalledWith(["auth", "--provider", "anthropic", "--can-keep", "--json"])
+    expect(fs.readdirSync(bundlesRoot)).toEqual([])
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["it can", { exitCode: 0, stdout: "{}", stderr: "" }],
+    ["it is too old to say", { exitCode: 2, stdout: "", stderr: "auth does not accept --can-keep" }],
+    ["it says nothing", { exitCode: 0, stdout: "", stderr: "" }],
+  ])("hatches on Linux when ouro-v2 is asked and %s", async (_what, answer) => {
+    const { done, root } = run(["hatch", "--answers", answersFile(ANSWERS), "--no-chat"], { platform: "linux", captureV2Command: async () => answer })
+    await done
+    expect(fs.existsSync(root)).toBe(true)
+  })
+
+  it("hatches on the machine it runs on when no platform is named", async () => {
+    const { done, root } = run(["hatch", "--answers", answersFile(ANSWERS), "--no-chat"], { platform: undefined })
+    await done
+    expect(fs.existsSync(root)).toBe(true)
+  })
+
+  it.each([
+    ["github-copilot", { githubToken: "gho_1", baseUrl: "b" }],
+    ["anthropic", ANSWERS.credentials],
+  ])("doesn't ask whether ouro-v2 can keep a %s key that its new vault can give", async (provider, credentials) => {
+    const secret = path.join(home, "secret")
+    fs.writeFileSync(secret, "Correct-horse-9\n")
+    const { done, deps } = run(["hatch", "--answers", answersFile({ ...ANSWERS, provider, credentials }), "--secret-file", secret, "--no-chat"], { platform: "linux", storeAuthCredentials: async () => undefined })
+    await done
+    expect(deps.captureV2Command).not.toHaveBeenCalledWith(expect.arrayContaining(["--can-keep"]))
   })
 
   it("points at doctor when the new agent doesn't start", async () => {
@@ -529,6 +567,23 @@ describe("hatching with the guide on ouro-v2", () => {
     const runSerpentGuide = guide(false)
     await run(args, { runSerpentGuide, findOuroV2: () => null, listDiscoveredAgents: () => [] }).done
     expect(runSerpentGuide).toHaveBeenCalledWith()
+  })
+
+  it.each(["", "sealed-file"])("doesn't start the guide on Linux when ouro-v2 can't keep a key (unlock store '%s')", async (store) => {
+    vi.stubEnv("OURO_VAULT_UNLOCK_STORE", store)
+    const runSerpentGuide = guide(true)
+    const { done } = run(["hatch"], { platform: "linux", canAskPerson: () => true, runSerpentGuide, captureV2Command: async () => ({ exitCode: 4, stdout: "", stderr: '{"error":{"code":"credential_error","problem":"no keyring"}}' }) })
+    await expect(done.finally(() => vi.unstubAllEnvs())).rejects.toMatchObject({ code: "key-not-kept" })
+    expect(runSerpentGuide).not.toHaveBeenCalled()
+  })
+
+  it("leaves the key question to the guide where the person chose a plaintext vault unlock", async () => {
+    vi.stubEnv("OURO_VAULT_UNLOCK_STORE", "plaintext-file")
+    const runSerpentGuide = guide(false)
+    const { done, deps } = run(["hatch"], { platform: "linux", canAskPerson: () => true, runSerpentGuide })
+    await done.finally(() => vi.unstubAllEnvs())
+    expect(runSerpentGuide).toHaveBeenCalled()
+    expect(deps.captureV2Command).not.toHaveBeenCalled()
   })
 
   it("starts nothing when the person leaves the guide", async () => {

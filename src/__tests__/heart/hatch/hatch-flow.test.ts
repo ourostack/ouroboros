@@ -89,6 +89,23 @@ describe("hatch flow", () => {
     expect(vaultMocks.createVaultAccount).not.toHaveBeenCalled()
   })
 
+  it("marks an ouro-v2 agent's bundle and leaves its credential to the caller", async () => {
+    const bundlesRoot = makeTempDir("hatch-v2-bundles")
+    const specialistSource = makeTempDir("hatch-v2-specialist")
+    const specialistTarget = makeTempDir("hatch-v2-specialist-target")
+    cleanup.push(bundlesRoot, specialistSource, specialistTarget)
+    fs.writeFileSync(path.join(specialistSource, "medusa.md"), "# Medusa\n", "utf-8")
+
+    const result = await runHatchFlow(
+      { agentName: "Hatchling", humanName: "Ari", provider: "minimax", credentials: { apiKey: "k" }, engine: "v2" },
+      { bundlesRoot, specialistIdentitySourceDir: specialistSource, specialistIdentityTargetDir: specialistTarget },
+    )
+
+    expect(JSON.parse(fs.readFileSync(path.join(result.bundleRoot, "bundle-meta.json"), "utf-8"))).toMatchObject({ engine: "rust-v2" })
+    expect(result.credentialPath).toBeNull()
+    expect(mockStoreProviderCredentials).not.toHaveBeenCalled()
+  })
+
   it("creates a canonical hatchling bundle with family imprint and heartbeat habit", async () => {
     const bundlesRoot = makeTempDir("hatch-bundles")
     const specialistSource = makeTempDir("hatch-specialist")

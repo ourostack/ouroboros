@@ -18,7 +18,7 @@ mod unlock;
 
 pub use error::{VaultError, VaultErrorKind};
 pub use items::{ItemText, copies_key_is_valid, takes_api_key};
-pub use local::{StoreKind, WindowsCredentials};
+pub use local::{LocalStore, Slot, StoreKind, WindowsCredentials};
 pub use sign_ins::{KeptSignIns, Looked, SignIn, Standing};
 pub use unlock::{Address, Unlocks};
 
