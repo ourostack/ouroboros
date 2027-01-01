@@ -289,6 +289,8 @@ pub(crate) fn declare(
 impl Note {
     /// Do not put a watch back on the board from a stale note about a lost machine.
     pub(super) fn drop_old_watches(&mut self, before: u64) {
+        self.command_watches
+            .retain(|w| w.task.created_at_ms.unwrap_or(self.at_ms) >= before);
         self.watching
             .retain(|w| w.created_at_ms.unwrap_or(self.at_ms) >= before);
         if let Some(ids) = &mut self.watches {

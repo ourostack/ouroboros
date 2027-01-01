@@ -148,7 +148,7 @@ fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
 }
 
 /// Ends a job, if it is one of this machine's. One that couldn't be ended is tried again.
-fn end_job(jobs: &JobManager, id: &str) -> Result<(), String> {
+pub(super) fn end_job(jobs: &JobManager, id: &str) -> Result<(), String> {
     match jobs.kill(id) {
         Ok(_) | Err(JobError::Unknown(_) | JobError::Elsewhere(..)) => Ok(()),
         Err(e) => Err(e.to_string()),
@@ -964,7 +964,7 @@ fn read_from(path: &std::path::Path, offset: u64) -> Option<Vec<u8>> {
 /// has passed since the first (at once when the job has ended); otherwise the job's end wakes,
 /// unless it was stopped by hand. Lines an earlier run had printed too wake the same way, but use
 /// up none of the wakes asked for.
-fn next_wake(monitor: &mut JobMonitor, now_ms: u64) -> Option<MonitorWake> {
+pub(super) fn next_wake(monitor: &mut JobMonitor, now_ms: u64) -> Option<MonitorWake> {
     let settled = monitor
         .matched_since_ms
         .is_some_and(|since| now_ms >= since.saturating_add(monitor.debounce_ms));
@@ -1543,6 +1543,9 @@ pub(crate) fn watch_look(
         job_id: job.into(),
         command: again.name.clone(),
         cwd: String::new(),
+        portable: false,
+        copy_epoch: 0,
+        copy_reason: None,
         start_again: false,
         wake_on: WakeOn::Exit,
         pattern: None,
@@ -1594,6 +1597,7 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         return event_lines(monitor, wake, task_id);
     }
     let why = match wake.reason.as_str() {
+        "cannot_move" => monitor.copy_reason.clone().unwrap_or_else(|| "its computer stopped answering; the command was not declared portable, so it was not run again. Check the original condition before setting a new watch".into()),
         "matched" => "a line matched".to_string(),
         "exited" => {
             let code = wake.exit_code.map(|c| format!(" with code {c}"));
