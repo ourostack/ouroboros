@@ -38,9 +38,12 @@ fn told_key(checkpoint_id: &str) -> String {
     format!("decisions:ask_told:{checkpoint_id}")
 }
 
+/// What the key of a job's wait for a yes starts with, as its chat is told of it and as it's sent.
+pub(super) const ASK: &str = "ask:";
+
 /// The side-effect key a question is sent under.
 pub fn ask_send_key(checkpoint_id: &str) -> String {
-    format!("ask:{checkpoint_id}")
+    format!("{ASK}{checkpoint_id}")
 }
 
 /// The session whose turn stopped at `checkpoint_id`, once its question has been made.
@@ -120,6 +123,30 @@ impl Ask {
             }
         }
         Ok(true)
+    }
+
+    /// Whether it can never be shown whole, so no answer to it can count: its arguments can't be
+    /// read, a part of it isn't known to have arrived, or its chat refused one.
+    pub fn is_lost(&self, store: &ArcStore) -> Result<bool, String> {
+        if self.text.is_empty() {
+            return Ok(true);
+        }
+        let last = ask_send_key(&self.checkpoint_id);
+        for (key, _) in self.messages() {
+            let sent = store.get_side_effect(&key).map_err(|e| e.to_string())?;
+            use SideEffectStatus::{Cleared, Receipt, Unknown};
+            let Some(Cleared | Receipt | Unknown) = sent.map(|r| r.status) else {
+                return Ok(false);
+            };
+            let there = match key == last {
+                true => is_out(store, &key)?,
+                false => arrived(store, &key)?,
+            };
+            if !there {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
