@@ -1131,7 +1131,7 @@ impl Desk {
         order.extend((0..changed.len()).map(|at| lines + at));
         order.extend(turn(&excerpt, Rank::Rest));
         let quotes: Vec<bool> = (excerpt.iter().flat_map(|e| &e.lines))
-            .map(|l| l.quotes && l.rank != Rank::Next)
+            .map(|l| l.quotes)
             .collect();
         let own = changed.iter().position(|c| c.own);
         let mut show = |at: usize, shown: bool| {

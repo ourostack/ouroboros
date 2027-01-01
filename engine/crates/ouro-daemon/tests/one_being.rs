@@ -4459,19 +4459,25 @@ fn nothing_brings_back_words_whose_change_had_no_room() {
          ## Day 3\n\nPat: \"{hold}\".\n\n## Day 4\n\nPat: \"count the green crates\".\n\n\
          ## Day 5\n\nPat: \"check the south ramp\".\n"
     );
-    for (log, newest, older) in [
+    let step = "Launch the boat from a berth";
+    let quoted = "Pat said \"cast off\" from the slipway";
+    let ramp = "- Day 5: Pat: \"check the south ramp\"";
+    for (step, log, newest, older) in [
         (
+            step,
             entry,
             "- Today\n  - Pat: \"thanks\"",
             "launch the boat today",
         ),
-        (days, "- Day 5: Pat: \"check the south ramp\"", "go ahead"),
+        (step, days.clone(), ramp, "go ahead"),
+        (quoted, days, ramp, "cast off"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = bundle(dir.path());
         desk(&root);
-        let task = "---\ntitle: The slipway\nstatus: processing\n---\n\n**Next step:** Launch the boat from a berth.\n";
-        write(&root, "desk/home/slipway/task.md", task);
+        let task =
+            format!("---\ntitle: The slipway\nstatus: processing\n---\n\n**Next step:** {step}.\n");
+        write(&root, "desk/home/slipway/task.md", &task);
         write(&root, "desk/home/slipway/log.md", &log);
         let d = Daemon::open(&root).unwrap();
         let ask = "launch the boat from the slipway now?";
