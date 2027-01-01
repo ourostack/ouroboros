@@ -226,65 +226,72 @@ fn a_call_given_up_on_counts_until_it_is_answered_or_the_server_falls_silent() {
             Ok(json!({}))
         }
     }
-    let (transport, peer) = ChannelTransport::pair();
-    let tell = move |message| peer.to_client.send(message).unwrap();
-    let hears = move || peer.from_client.recv_timeout(PATIENCE).unwrap();
-    let (done_thinking, thinks) = std::sync::mpsc::channel();
+    // Too short for a busy machine to see a call counted before it is answered, so that has a long one.
     let silence = Duration::from_millis(300);
-    let options = ClientOptions {
-        given_up_counts: silence,
-        ..ClientOptions::default()
-    };
-    let client = std::thread::scope(|threads| {
-        let handler = Arc::new(Thinks(std::sync::Mutex::new(thinks)));
-        let client = threads.spawn(|| Client::connect(Box::new(transport), handler, options));
-        tell(crate::common::init_result(&hears()["id"]));
-        client.join().unwrap().unwrap()
-    });
-    let hears_method = |method: &str| {
-        loop {
-            let message = hears();
-            if message["method"] == method {
-                return message;
+    for counts in [Duration::from_secs(600), silence] {
+        let (transport, peer) = ChannelTransport::pair();
+        let tell = move |message| peer.to_client.send(message).unwrap();
+        let hears = move || peer.from_client.recv_timeout(PATIENCE).unwrap();
+        let (done_thinking, thinks) = std::sync::mpsc::channel();
+        let options = ClientOptions {
+            given_up_counts: counts,
+            ..ClientOptions::default()
+        };
+        let client = std::thread::scope(|threads| {
+            let handler = Arc::new(Thinks(std::sync::Mutex::new(thinks)));
+            let client = threads.spawn(|| Client::connect(Box::new(transport), handler, options));
+            tell(crate::common::init_result(&hears()["id"]));
+            client.join().unwrap().unwrap()
+        });
+        let hears_method = |method: &str| {
+            loop {
+                let message = hears();
+                if message["method"] == method {
+                    return message;
+                }
             }
-        }
-    };
-    let gives_up = |timed_out: bool| {
-        let stop = CancelToken::new();
-        let limit = timed_out.then_some(Duration::from_millis(20));
-        if !timed_out {
-            stop.cancel();
-        }
-        let ended = client.call_tool_keyed("save", json!({}), None, Some(&stop), limit);
-        assert!(ended.is_err());
-        hears_method("tools/call")["id"].clone()
-    };
+        };
+        let gives_up = |timed_out: bool| {
+            let stop = CancelToken::new();
+            let limit = timed_out.then_some(Duration::from_millis(20));
+            if !timed_out {
+                stop.cancel();
+            }
+            let ended = client.call_tool_keyed("save", json!({}), None, Some(&stop), limit);
+            assert!(ended.is_err());
+            hears_method("tools/call")["id"].clone()
+        };
 
-    assert!(!client.works_on_given_up());
-    for timed_out in [true, false] {
-        let id = gives_up(timed_out);
+        assert!(!client.works_on_given_up());
+        if counts > silence {
+            for timed_out in [true, false] {
+                let id = gives_up(timed_out);
+                assert!(client.works_on_given_up());
+                tell(json!({"jsonrpc": "2.0", "id": id, "result": {"content": []}}));
+                let asked = std::time::Instant::now();
+                while client.works_on_given_up() {
+                    assert!(asked.elapsed() < PATIENCE);
+                }
+            }
+
+            continue;
+        }
+
+        // It asks for the model, so it is still at it however long the answer takes.
+        gives_up(false);
+        tell(json!({"jsonrpc": "2.0", "id": 7, "method": "sampling/createMessage", "params": {}}));
+        tell(json!({"jsonrpc": "2.0", "id": 8, "method": "ping"}));
+        while hears()["id"] != 8 {}
+        std::thread::sleep(silence * 2);
         assert!(client.works_on_given_up());
-        tell(json!({"jsonrpc": "2.0", "id": id, "result": {"content": []}}));
+        done_thinking.send(()).unwrap();
+        while hears()["id"] != 7 {}
+        // Then it may write, until it has been silent for as long as counts.
         let asked = std::time::Instant::now();
         while client.works_on_given_up() {
             assert!(asked.elapsed() < PATIENCE);
+            std::thread::sleep(Duration::from_millis(10));
         }
-    }
-
-    // It asks for the model, so it is still at it however long the answer takes.
-    gives_up(false);
-    tell(json!({"jsonrpc": "2.0", "id": 7, "method": "sampling/createMessage", "params": {}}));
-    tell(json!({"jsonrpc": "2.0", "id": 8, "method": "ping"}));
-    while hears()["id"] != 8 {}
-    std::thread::sleep(silence * 2);
-    assert!(client.works_on_given_up());
-    done_thinking.send(()).unwrap();
-    while hears()["id"] != 7 {}
-    // Then it may write, until it has been silent for as long as counts.
-    let asked = std::time::Instant::now();
-    while client.works_on_given_up() {
-        assert!(asked.elapsed() < PATIENCE);
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

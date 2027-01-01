@@ -4191,7 +4191,6 @@ for line in sys.stdin:
         );
         let hour = std::time::Duration::from_secs(3600);
         tools.set_timeout(hour);
-        tools.registry_on_loopback(npm.port());
         tools.ensure_connected();
         let held = Held::new(&root, "call");
         tools.set_timeout(std::time::Duration::from_secs(1));
@@ -4202,6 +4201,7 @@ for line in sys.stdin:
                 .is_err()
         );
         tools.set_timeout(hour);
+        tools.registry_on_loopback(npm.port());
         let package = || tools.status_snapshot()["servers"][0]["package"].clone();
         tools.check_updates_on_loopback(Some(npm.port()), Turn::Alone);
         assert_eq!(package()["running"], "0.1.0-alpha.57");
