@@ -27,6 +27,11 @@ describe("daemon socket client", () => {
     vi.resetModules()
   })
 
+  // Here too, because a test that runs out of time never reaches its own `finally`.
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   it("keeps the private-runtime acknowledgement deadline inside the command transport deadline", async () => {
     const { DEFAULT_DAEMON_COMMAND_TIMEOUT_MS } = await import("../../../heart/daemon/socket-client")
     const { PRIVATE_RUNTIME_DISPATCH_ACK_TIMEOUT_MS } = await import("../../../heart/daemon/process-manager")
@@ -280,6 +285,8 @@ describe("daemon socket client", () => {
       await new Promise<void>((resolve) => setImmediate(resolve))
       expect(settled).toBe(false)
       vi.advanceTimersByTime(1)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(settled).toBe(true)
       expect((await outcome as NodeJS.ErrnoException).code).toBe("ETIMEDOUT")
     } finally {
       vi.useRealTimers()

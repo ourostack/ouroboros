@@ -125,6 +125,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   unregisterSink()
   setSyncOwnerNotifier(null)
   __testHooks.fetchTimeoutMs = undefined
@@ -431,18 +432,26 @@ describe("bundle sync merges and never rebases or stashes", () => {
     git(agent, ["remote", "set-url", "origin", "ssh://git@hang.invalid/repo.git"])
     __testHooks.fetchTimeoutMs = 1500
 
-    const result = await fetchRemote(agent, CONFIG)
+    // The timeout's clock is made up, so it can't run out before both processes are there.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    const fetching = fetchRemote(agent, CONFIG)
+    const pids = await new Promise<number[]>((resolve) => {
+      const poll = setInterval(() => {
+        const lines = fs.existsSync(pidFile) ? fs.readFileSync(pidFile, "utf-8").split("\n").slice(0, -1) : []
+        if (lines.length < 2) return
+        clearInterval(poll)
+        resolve(lines.map(Number))
+      }, 10)
+    })
+    vi.advanceTimersByTime(1500)
+    const result = await fetching
+    vi.useRealTimers()
     expect(result.ok).toBe(false)
     expect(result.error).toContain("timed out")
-
-    const pids = fs.readFileSync(pidFile, "utf-8").trim().split("\n").map(Number)
-    expect(pids).toHaveLength(2)
     const alive = (pid: number): boolean => {
       try { process.kill(pid, 0); return true } catch { return false }
     }
-    const deadline = Date.now() + 3000
-    while (pids.some(alive) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50))
-    expect(pids.filter(alive)).toEqual([])
+    await vi.waitFor(() => expect(pids.filter(alive)).toEqual([]))
   })
 
   it("a timed-out fetch gets SIGTERM first, so sudo can relay it, then SIGKILL after the grace", async () => {

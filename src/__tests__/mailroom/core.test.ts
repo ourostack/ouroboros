@@ -57,9 +57,10 @@ describe("mailroom core", () => {
   })
 
   it("reads long addresses in linear time", () => {
-    for (const part of ["x", "@", "."]) expectLinearTime((length) => {
+    // `@` is the shortest: with the old pattern its time grew with the cube of its length.
+    for (const [part, most] of [["x", 20_000], ["@", 2_000], [".", 20_000]] as const) expectLinearTime((length) => {
       expect(() => normalizeMailAddress(`a@${part.repeat(length)}@ b`)).toThrow("Invalid email address")
-    }, 5_000)
+    }, most)
     expectLinearTime((length) => {
       expect(normalizeMailAddress(`Alex <${"x".repeat(length)}@example.test>`)).toBe(`${"x".repeat(length)}@example.test`)
     }, 100_000)
