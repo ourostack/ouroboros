@@ -1987,6 +1987,37 @@ fn a_refusal_a_second_pause_held_is_kept_as_undelivered() {
     stop(d, client);
 }
 
+/// The older message named the agent and its turn failed. What came after it was group talk.
+#[test]
+fn a_group_hears_of_a_refusal_when_an_owed_message_was_for_the_agent() {
+    let (runner, _) = poisoned_build();
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    let mut asked = in_group("e1", "juno-ext", "Still there?");
+    asked.transport_meta["bot_mentioned"] = true.into();
+    send(&d, &client, &asked);
+    d.rig.store.set_flag("paused", true, T15).unwrap();
+    send(&d, &client, &in_group("e2", "alice-ext", "Lunch?"));
+    let dir = stop(d, client);
+
+    let (runner, seen) = model(|req| match req.text.contains("Lunch?") {
+        true => TurnReply::Refused {
+            reason: "declined".into(),
+            already_sent: false,
+        },
+        false => TurnReply::Text("told".into()),
+    });
+    let d = start(Some(dir), "v2", runner, T15 + HOUR);
+    let (client, rec) = connected(&d);
+    resume(&d, &rec, "paused");
+    let turns: Vec<_> = (seen.lock().unwrap().iter())
+        .map(|turn| turn.text.clone())
+        .collect();
+    assert!(turns[0].contains("Still there?"), "{turns:?}");
+    assert_eq!(sent_to(&rec, GROUP), ["told"], "{turns:?}");
+    stop(d, client);
+}
+
 #[test]
 fn a_reply_that_more_than_a_pause_refused_is_not_sent_again() {
     for error in [

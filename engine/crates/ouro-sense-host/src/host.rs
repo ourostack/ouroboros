@@ -2615,6 +2615,31 @@ impl Host {
         }
     }
 
+    /// Whether the turn in `ck` that `p` opened, and all that joined it, is group talk that wasn't
+    /// for the agent. Once it has written something before a tool call, they wait for the rest.
+    fn only_overheard(&self, ck: &str, key: &str, p: &InboundParams) -> bool {
+        let joined: Vec<_> = (lock(&self.inner.convs).running.get(ck))
+            .map(|c| c.turn.absorbed.iter().map(|j| j.params.clone()).collect())
+            .unwrap_or_default();
+        identity::is_group(&p.transport, &p.transport_meta)
+            && !std::iter::once(p).chain(&joined).any(|p| self.is_for_me(p))
+            && !self.wrote_before_a_tool(key)
+    }
+
+    /// Whether any try at the turn `key`, or the turn its message is read again alone after, sent
+    /// words that it wrote before calling a tool.
+    fn wrote_before_a_tool(&self, key: &str) -> bool {
+        let sent = "SELECT payload FROM side_effect_payloads WHERE idempotency_key > ?1 \
+             AND idempotency_key < ?2 AND json_extract(payload, '$.kind') = 'stream_final' LIMIT 1";
+        [Some(key), key.strip_suffix(ALONE)]
+            .into_iter()
+            .flatten()
+            .any(|key| {
+                let (from, to) = (format!("notice:{key}:"), format!("notice:{key};"));
+                self.recall_payload(sent, &[&from, &to]).is_some()
+            })
+    }
+
     /// Journals the one more turn that lets the agent tell a chat, in its own words, that a model
     /// refused the turn of `ctx`. It brings the facts and none of what was refused.
     fn tell_refused(&self, ctx: &Ctx<'_>, why: &ouro_core::Refusal) -> Result<Job, String> {
@@ -4725,6 +4750,7 @@ impl Host {
             stalled: false,
             again: self.tried_again(&job.key),
             preface: None,
+            with_owed: false,
             put_back: false,
         };
         let store = &self.inner.store;
@@ -5210,6 +5236,7 @@ impl Host {
             }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
             ctx.preface = Some(self.owed_preface(&owed));
+            ctx.with_owed = true;
         }
         if let Some(back) = self.rang_back(p) {
             text = format!("{back}\n{text}");
@@ -5591,13 +5618,21 @@ impl Host {
                 let receipt = ctx.job.sense_id == "a2a"
                     && ctx.job.params.attachments.is_empty()
                     && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if crate::runner::is_refusal_reply(text));
+                // In a group nobody waits for an answer to what wasn't for the agent. A turn that
+                // also answers owed messages isn't judged by its own: one of them may have been.
+                let overheard = stream_id.is_none()
+                    && !ctx.with_owed
+                    && !owed::is_owed_replay(&ctx.job.key)
+                    && !(already_sent || decided || ctx.job.is_news() || ctx.job.tells_refused())
+                    && self.only_overheard(ck, &key, &ctx.job.params);
                 // The agent tells the chat itself, in one more turn. When that is refused too, or the
                 // person already sees part of an answer, the harness's own line ends it. So it does for
                 // another agent, and on a call, where the caller waits for an answer by its key.
-                let tells = !(already_sent || split || decided || ctx.job.tells_refused())
-                    && stream_id.is_none()
-                    && !["a2a", "voice"].contains(&ctx.job.sense_id.as_str())
-                    && !self.answered_elsewhere(ctx.job);
+                let tells =
+                    !(already_sent || split || decided || overheard || ctx.job.tells_refused())
+                        && stream_id.is_none()
+                        && !["a2a", "voice"].contains(&ctx.job.sense_id.as_str())
+                        && !self.answered_elsewhere(ctx.job);
                 let tell = tells.then(|| self.tell_refused(ctx, &reason)).transpose();
                 let tell = tell.unwrap_or_else(|e| {
                     self.alert("refusal_not_told", &key, &e);
@@ -5617,7 +5652,7 @@ impl Host {
                     })
                     .transpose();
                 let text = ctx.job.refusal_line(now, reason.asked());
-                let says_line = !(already_sent || split || tell.is_some() || receipt)
+                let says_line = !(already_sent || split || overheard || tell.is_some() || receipt)
                     && (ctx.job.sense_id != "a2a" || ctx.job.params.transport_meta["peer"] == true);
                 let kind = match stream_id {
                     Some(_) => OutboundKind::StreamFinal,
@@ -11025,6 +11060,8 @@ struct Ctx<'a> {
     /// What the model is told before the turn's message (the chat's owed messages); never
     /// part of what a recovery turn quotes as the message.
     preface: Option<String>,
+    /// Whether it was shown messages the chat was owed, its own apart.
+    with_owed: bool,
     /// A pause held its answer, so the turn runs again at the next resume.
     put_back: bool,
 }
