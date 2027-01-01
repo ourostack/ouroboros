@@ -111,11 +111,18 @@ impl Objects {
 /// Dates `file` as just written, as git does, so that no tidy-up takes it for an old one. An error
 /// when it isn't there.
 fn date_as_new(file: &Path) -> std::io::Result<()> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        // Windows lets only a writer change the date.
-        .write(cfg!(windows))
-        .open(file)?;
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(not(windows))]
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // No more than its date asks for, which neither its being read-only, as git leaves those it
+        // brings, nor another that has it open stands in the way of.
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        options.access_mode(FILE_WRITE_ATTRIBUTES);
+    }
+    let file = options.open(file)?;
     file.set_modified(std::time::SystemTime::now())
 }
 
