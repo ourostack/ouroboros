@@ -234,7 +234,7 @@ const CASES: &[Case] = &[
         remark: "ha, the time it's on the table! that's so useful, I never know when to call them",
         later: Some(Later {
             asks: "and a lasagne, how? starting at 16:30",
-            right: |reply, _| has(reply, &["17:", "18:", "5:", "6:"]),
+            right: |reply, _| has(reply, &["17:", "18:", "17.", "18."]),
         }),
     },
     Case {
