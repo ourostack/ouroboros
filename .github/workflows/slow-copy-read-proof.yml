@@ -33,10 +33,10 @@ jobs:
       - name: Build the original integration-test executable
         run: |
           mkdir -p proof
-          cargo test --locked -p ouro-daemon --test main --no-run --message-format=json > proof/build.jsonl
-          jq -r 'select(.reason == "compiler-artifact" and .target.name == "main" and .executable != null) | .executable' proof/build.jsonl | tail -1 > proof/executable
-          test -s proof/executable
           git rev-parse HEAD > proof/sha
+          cargo test --locked -p ouro-daemon --test ouro-daemon --no-run --message-format=json > proof/build.jsonl
+          jq -r 'select(.reason == "compiler-artifact" and .target.name == "ouro-daemon" and .executable != null) | .executable' proof/build.jsonl | tail -1 > proof/executable
+          test -s proof/executable
       - name: Thirty-six rounds, six independent processes at a time
         run: |
           executable="$(cat proof/executable)"
@@ -68,7 +68,7 @@ jobs:
           "$executable" copies::only_one_has:: --test-threads=6 --nocapture > proof/controls.log 2>&1 || status=$?
           echo "$status" > proof/controls.status
       - name: Record measured results
-        if: always()
+        if: always() && hashFiles('engine/proof/parallel.csv') != ''
         run: |
           {
             echo "Commit: $(cat proof/sha)"
