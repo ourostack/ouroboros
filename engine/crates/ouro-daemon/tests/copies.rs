@@ -2595,6 +2595,91 @@ fn a_copy_that_was_away_counts_the_turns_a_finished_card_had() {
     }
 }
 
+fn put_checked_card(copy: &Copy, updated: &str, section: &str) {
+    let root = copy.daemon.bundle().root();
+    let card = root.join("desk/island/ferry-page/task.md");
+    std::fs::create_dir_all(card.parent().unwrap()).unwrap();
+    let text = format!(
+        "---\nstatus: done\ncreated: '2026-01-02T08:00:00Z'\nupdated: '{updated}'\n---\n{section}"
+    );
+    std::fs::write(card, text).unwrap();
+}
+
+const HOURLY: &str = "## Keep checking\n\nEvery: 1h\n";
+
+fn checks_on(copy: &Copy) -> usize {
+    let tasks = copy.daemon.arc_store().unwrap().list_scheduled_tasks();
+    let tasks = tasks.unwrap().into_iter();
+    tasks
+        .filter(|t| t.enabled && t.id.starts_with("check-"))
+        .count()
+}
+
+#[test]
+fn a_finished_card_is_checked_by_one_copy_each_time() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    for (copy, updated) in [(&a, "2026-01-02T09:00:00Z"), (&b, "2026-01-02T09:01:00Z")] {
+        put_checked_card(copy, updated, HOURLY);
+    }
+    w.pass(20 * MINUTE, &[&a, &b]);
+    let before = total(&[&a, &b], "one such check");
+    w.pass(3 * 60 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "one such check") - before, 3);
+    assert_eq!((checks_on(&a), checks_on(&b)), (1, 1));
+}
+
+#[test]
+fn a_copy_with_an_older_card_ends_no_check_and_one_with_a_newer_card_does() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    put_checked_card(&a, "2026-01-02T09:00:00Z", HOURLY);
+    put_checked_card(&b, "2026-01-02T08:30:00Z", "");
+    w.pass(60 * MINUTE, &[&a, &b]);
+    assert_eq!((checks_on(&a), checks_on(&b)), (1, 1));
+    put_checked_card(&b, "2026-01-02T09:30:00Z", "");
+    w.pass(20 * MINUTE, &[&a, &b]);
+    assert_eq!((checks_on(&a), checks_on(&b)), (0, 0));
+}
+
+#[test]
+fn a_check_asked_for_again_goes_on_when_copies_saw_it_end_at_different_times() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    for copy in [&a, &b] {
+        put_checked_card(copy, "2026-01-02T09:00:00Z", HOURLY);
+    }
+    w.pass(20 * MINUTE, &[&a, &b]);
+    put_checked_card(&a, "2026-01-02T09:30:00Z", "");
+    put_checked_card(&b, "2026-01-02T09:40:00Z", "");
+    w.pass(20 * MINUTE, &[&a, &b]);
+    assert_eq!((checks_on(&a), checks_on(&b)), (0, 0));
+    put_checked_card(&a, "2026-01-02T09:50:00Z", HOURLY);
+    w.pass(20 * MINUTE, &[&a, &b]);
+    assert_eq!((checks_on(&a), checks_on(&b)), (1, 1));
+    put_checked_card(&b, "2026-01-02T09:50:00Z", HOURLY);
+    w.pass(20 * MINUTE, &[&a, &b]);
+    assert_eq!((checks_on(&a), checks_on(&b)), (1, 1));
+}
+
+#[test]
+fn a_cancelled_check_stays_off_when_a_copy_that_never_heard_of_it_joins() {
+    let w = World::new();
+    let a = w.start("mini");
+    put_checked_card(&a, "2026-01-02T09:00:00Z", HOURLY);
+    w.pass(20 * MINUTE, &[&a]);
+    let arc = a.daemon.arc_store().unwrap();
+    let tasks = arc.list_scheduled_tasks().unwrap();
+    let check = tasks.iter().find(|t| t.id.starts_with("check-")).unwrap();
+    arc.cancel_scheduled_task(&check.id).unwrap();
+    put_checked_card(&a, "2026-01-02T09:30:00Z", HOURLY);
+    w.pass(20 * MINUTE, &[&a]);
+    let b = w.start("studio");
+    put_checked_card(&b, "2026-01-02T09:30:00Z", HOURLY);
+    w.pass(30 * MINUTE, &[&a, &b]);
+    assert_eq!((checks_on(&a), checks_on(&b)), (0, 0));
+}
+
 fn wait_for_model_calls(copy: &Copy, count: usize) {
     let until = std::time::Instant::now() + crate::patience::PATIENCE;
     while copy.model.asked.lock().unwrap().len() < count {

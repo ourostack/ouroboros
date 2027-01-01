@@ -3539,3 +3539,230 @@ mod finished_cards_nobody_was_told_about {
         assert_eq!(desk.turns_in(10 * DAY), 3);
     }
 }
+
+/// A wish somebody said yes to goes on being checked after it's made (#4137).
+mod things_somebody_goes_on_using {
+    use super::*;
+
+    const MINUTE: u64 = 60 * 1000;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    const LIVE: &str = "desk/island/ferry-page/task.md";
+    const ARCHIVED: &str = "desk/island/_archive/ferry-page/task.md";
+    const DAILY: &str = "## Keep checking\n\nEvery: 1d\n\
+         Look at: https://ferry.example\nCompare with: https://timetable.example\n\n";
+
+    struct Desk {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        clock: Arc<ManualClock>,
+        daemon: Arc<Daemon>,
+        model: Arc<RecordingModel>,
+        scheduler: BackgroundScheduler,
+    }
+
+    impl Desk {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = make_bundle(dir.path(), "checks", json!({}));
+            let noon = parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap();
+            let clock = Arc::new(ManualClock::new(noon));
+            let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+            let model = Arc::new(RecordingModel::new());
+            let config = SchedulerConfig::default();
+            let scheduler = BackgroundScheduler::new(daemon.clone(), model.clone(), config);
+            Self {
+                _dir: dir,
+                root,
+                clock,
+                daemon,
+                model,
+                scheduler,
+            }
+        }
+
+        fn card(&self, file: &str, status: &str, build: &str, section: &str) {
+            let now = ouro_arc::format_iso8601_utc(ouro_core::Clock::now_ms(&*self.clock));
+            let card = format!(
+                "---\nstatus: {status}\ncreated: '2026-12-10T11:58:00Z'\nupdated: '{now}'\n---\n## Steps\n\n\
+                 | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
+                 | build | — | — | {build} | |\n\n{section}## Next step\n"
+            );
+            write_file(&self.root, file, &card);
+        }
+
+        fn prompts(&self) -> Vec<String> {
+            let mut prompts = self.model.prompts();
+            prompts.retain(|p| p.contains("one such check"));
+            prompts
+        }
+
+        /// How many checks start in `ms` from now.
+        fn checks_in(&self, ms: u64) -> usize {
+            let before = self.prompts().len();
+            for _ in 0..ms / (5 * MINUTE) {
+                self.clock.advance(5 * MINUTE);
+                let report = self.scheduler.tick();
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+            }
+            self.prompts().len() - before
+        }
+
+        fn running(&self) -> Vec<String> {
+            let tasks = self.daemon.arc_store().unwrap().list_scheduled_tasks();
+            let tasks = tasks.unwrap().into_iter();
+            let on = tasks.filter(|t| t.enabled && t.id.starts_with("check-"));
+            on.map(|t| t.id).collect()
+        }
+    }
+
+    #[test]
+    fn a_go_on_a_wish_starts_one_check_that_outlives_its_card() {
+        let desk = Desk::new();
+        desk.card(LIVE, "processing", "in progress", DAILY);
+        assert_eq!(desk.checks_in(2 * DAY), 0);
+        desk.card(LIVE, "done", "delivered", DAILY);
+        desk.checks_in(HOUR);
+        assert_eq!(desk.running().len(), 1);
+        assert_eq!(desk.checks_in(3 * DAY), 3);
+        std::fs::remove_file(desk.root.join(LIVE)).unwrap();
+        desk.card(ARCHIVED, "done", "delivered", DAILY);
+        assert_eq!(desk.checks_in(3 * DAY), 3);
+        assert_eq!(desk.running().len(), 1);
+    }
+
+    #[test]
+    fn a_wish_still_being_talked_about_starts_none() {
+        let desk = Desk::new();
+        desk.card(LIVE, "drafting", "delivered", DAILY);
+        assert_eq!(desk.checks_in(3 * DAY), 0);
+        assert!(desk.running().is_empty());
+    }
+
+    #[test]
+    fn the_check_compares_with_the_real_world() {
+        let desk = Desk::new();
+        desk.card(LIVE, "done", "delivered", DAILY);
+        assert_eq!(desk.checks_in(DAY + HOUR), 1);
+        let prompt = desk.prompts().pop().unwrap();
+        for said in [
+            "island/ferry-page",
+            "look up the same facts at the source",
+            "hasn't passed",
+            "set the card to `processing`",
+        ] {
+            assert!(prompt.contains(said), "{said}: {prompt}");
+        }
+        assert!(!prompt.contains("once a day"), "{prompt}");
+    }
+
+    #[test]
+    fn a_plan_on_paper_starts_none() {
+        let desk = Desk::new();
+        desk.card(LIVE, "done", "delivered", "");
+        assert_eq!(desk.checks_in(3 * DAY), 0);
+    }
+
+    #[test]
+    fn a_check_goes_on_while_what_it_found_is_put_right() {
+        let desk = Desk::new();
+        desk.card(LIVE, "done", "delivered", DAILY);
+        assert_eq!(desk.checks_in(DAY + HOUR), 1);
+        desk.card(LIVE, "processing", "pending", DAILY);
+        assert_eq!(desk.checks_in(DAY), 1);
+    }
+
+    #[test]
+    fn a_check_ends_with_its_section_or_card_and_starts_again_with_it() {
+        let desk = Desk::new();
+        for (status, section) in [("done", ""), ("cancelled", DAILY)] {
+            desk.card(LIVE, "done", "delivered", DAILY);
+            desk.checks_in(HOUR);
+            assert_eq!(desk.running().len(), 1, "{status}");
+            desk.card(LIVE, status, "delivered", section);
+            desk.checks_in(HOUR);
+            assert!(desk.running().is_empty(), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_check_somebody_cancelled_stays_off_until_the_card_asks_for_another() {
+        let desk = Desk::new();
+        desk.card(LIVE, "done", "delivered", DAILY);
+        desk.checks_in(HOUR);
+        let arc = desk.daemon.arc_store().unwrap();
+        arc.cancel_scheduled_task(&desk.running()[0]).unwrap();
+        assert_eq!(desk.checks_in(2 * DAY), 0);
+        desk.card(LIVE, "done", "delivered", "");
+        desk.checks_in(HOUR);
+        desk.card(LIVE, "done", "delivered", DAILY);
+        desk.checks_in(HOUR);
+        assert_eq!(desk.running().len(), 1);
+        desk.card(LIVE, "done", "delivered", &DAILY.replace("1d", "6h"));
+        assert_eq!(desk.checks_in(DAY), 4);
+    }
+
+    #[test]
+    fn a_renamed_card_keeps_its_one_check() {
+        let desk = Desk::new();
+        desk.card(LIVE, "done", "delivered", DAILY);
+        desk.checks_in(HOUR);
+        let check = desk.running();
+        std::fs::remove_file(desk.root.join(LIVE)).unwrap();
+        desk.card("desk/island/boats/task.md", "done", "delivered", DAILY);
+        desk.checks_in(2 * DAY);
+        assert_eq!(desk.running(), check);
+    }
+
+    #[test]
+    fn a_card_gone_for_a_day_ends_its_check_unless_its_whole_desk_is() {
+        let desk = Desk::new();
+        desk.card(LIVE, "done", "delivered", DAILY);
+        desk.checks_in(HOUR);
+        let (here, away) = (desk.root.join("desk"), desk.root.join("away"));
+        std::fs::rename(&here, &away).unwrap();
+        assert_eq!(desk.checks_in(3 * DAY), 3);
+        std::fs::create_dir(&here).unwrap();
+        assert_eq!(desk.checks_in(3 * DAY), 3);
+        std::fs::remove_dir(&here).unwrap();
+        std::fs::rename(&away, &here).unwrap();
+        std::fs::remove_file(desk.root.join(LIVE)).unwrap();
+        desk.checks_in(23 * HOUR);
+        assert_eq!(desk.running().len(), 1);
+        desk.checks_in(2 * HOUR);
+        assert!(desk.running().is_empty());
+        desk.card(LIVE, "done", "delivered", DAILY);
+        desk.checks_in(HOUR);
+        assert_eq!(desk.running().len(), 1);
+    }
+
+    #[test]
+    fn a_card_without_a_date_ends_its_check_too() {
+        let desk = Desk::new();
+        for section in [DAILY, "", DAILY, ""] {
+            let card = format!("---\nstatus: done\n---\n{section}");
+            write_file(&desk.root, LIVE, &card);
+            desk.checks_in(HOUR);
+            assert_eq!(desk.running().len(), usize::from(!section.is_empty()));
+        }
+    }
+
+    #[test]
+    fn a_check_runs_as_often_as_its_card_says_and_daily_when_that_cannot_be_read() {
+        for (every, checks, asks_for_one) in [
+            ("- **Every:** `12h`", 4, false),
+            ("Every: 0 9 * * *", 2, false),
+            ("Every: now and then", 2, true),
+            ("Every: 2027-01-05T10:00Z", 2, true),
+            ("Every: 0 0 30 2 *", 2, true),
+            ("How often: 2h", 2, true),
+        ] {
+            let desk = Desk::new();
+            let section = DAILY.replace("Every: 1d", every);
+            desk.card(LIVE, "done", "delivered", &section);
+            assert_eq!(desk.checks_in(2 * DAY), checks, "{every}");
+            let prompt = desk.prompts().pop().unwrap();
+            assert_eq!(prompt.contains("once a day"), asks_for_one, "{every}");
+        }
+    }
+}
