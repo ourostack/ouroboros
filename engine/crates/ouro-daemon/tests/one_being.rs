@@ -4472,18 +4472,21 @@ fn nothing_brings_back_words_whose_change_had_no_room() {
         (step, days.clone(), ramp, "go ahead"),
         (quoted, days, ramp, "cast off"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let root = bundle(dir.path());
-        desk(&root);
-        let task =
-            format!("---\ntitle: The slipway\nstatus: processing\n---\n\n**Next step:** {step}.\n");
-        write(&root, "desk/home/slipway/task.md", &task);
-        write(&root, "desk/home/slipway/log.md", &log);
-        let d = Daemon::open(&root).unwrap();
-        let ask = "launch the boat from the slipway now?";
-        let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, ask)[0]);
-        assert!(seen.contains(newest), "{seen}");
-        assert!(!seen.contains(older), "{seen}");
+        for card in ["", "boats/slipway: "] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = bundle(dir.path());
+            desk(&root);
+            let task = format!(
+                "---\ntitle: The slipway\nstatus: processing\n---\n\n**Next step:** {step}.\n"
+            );
+            write(&root, "desk/boats/slipway/task.md", &task);
+            write(&root, "desk/boats/slipway/log.md", &log);
+            let d = Daemon::open(&root).unwrap();
+            let ask = format!("{card}launch the boat from the slipway now?");
+            let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, &ask)[0]);
+            assert!(seen.contains(newest), "{seen}");
+            assert!(!seen.contains(older), "{seen}");
+        }
     }
 }
 
