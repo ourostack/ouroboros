@@ -101,8 +101,12 @@ impl Harness {
     }
 
     fn call(&self, name: &str, input: Value) -> Result<Value, String> {
+        self.call_until(name, input, &CancelToken::new())
+    }
+
+    fn call_until(&self, name: &str, input: Value, stop: &CancelToken) -> Result<Value, String> {
         self.clock.advance(1_000);
-        let outcome = self.tools.execute(
+        let outcome = self.tools.execute_cancellable(
             &ToolCall {
                 id: "call-1".into(),
                 name: name.into(),
@@ -116,6 +120,7 @@ impl Harness {
                 subagent_depth: 0,
                 action_key: None,
             },
+            stop,
         );
         if outcome.is_error {
             Err(outcome.content)
@@ -1712,4 +1717,323 @@ fn daemon_turns_route_the_tools_and_carry_open_promises_until_closed() {
         "{volatile}"
     );
     assert!(!volatile.contains("flight confirmation"), "{volatile}");
+}
+
+/// A model that reads memories: it answers with the numbers of the lines that have `wanted`, with
+/// an empty list when that is empty, or fails, and keeps what it was asked.
+struct Reader {
+    wanted: Option<&'static str>,
+    takes: std::time::Duration,
+    asked: Mutex<Vec<String>>,
+}
+
+impl ModelExecutor for Reader {
+    fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        std::thread::sleep(self.takes);
+        let asked = request.messages[0].text();
+        let wanted = self
+            .wanted
+            .ok_or(ModelError::Unavailable("no network".into()));
+        let answer = wanted.map(|wanted| {
+            if wanted.is_empty() {
+                return "Only repeated words.\nPICKS []".to_string();
+            }
+            let numbers = asked.lines().filter(|line| line.contains(wanted));
+            let numbers: Vec<_> = numbers.filter_map(|l| l.split(' ').next()).collect();
+            // Models sometimes repeat a number, or name one that isn't there.
+            format!("PICKS [{0}, {0}, 90210]", numbers.join(", "))
+        });
+        self.asked.lock().unwrap().push(asked);
+        Ok(Box::new(
+            [Ok(ouro_core::ModelEvent::TextDelta(answer?))].into_iter(),
+        ))
+    }
+}
+
+/// A diary where 40 lines have a word of the question and one says what matters in other words.
+fn reading(dir: &Path, wanted: Option<&'static str>) -> (Harness, Arc<Reader>) {
+    let (h, model, _) = reading_for(dir, wanted, std::time::Duration::ZERO);
+    (h, model)
+}
+
+/// [`reading`], where the model takes a while to answer, and what is logged of it.
+fn reading_for(
+    dir: &Path,
+    wanted: Option<&'static str>,
+    takes: std::time::Duration,
+) -> (Harness, Arc<Reader>, Arc<ouro_core::telemetry::MemorySink>) {
+    let mut h = Harness::new(dir);
+    let mut diary: Vec<String> = (0..40)
+        .map(|n| format!("- Cedric liked interview {n} on the radio"))
+        .collect();
+    diary.push("- Cedric takes the little one across town and never gets in before ten".into());
+    diary.push(format!(
+        "- Cedric's key is sk-ant-api03-{}",
+        "a1B2".repeat(20)
+    ));
+    write(
+        &h.root,
+        "desk/_record/diary/2026-11-02.md",
+        &diary.join("\n"),
+    );
+    let model = Arc::new(Reader {
+        wanted,
+        takes,
+        asked: Mutex::default(),
+    });
+    let lanes = ouro_daemon::providers::LaneExecutorRegistry::new(Arc::clone(&model) as _);
+    let lanes = Arc::new(Mutex::new(Some(lanes)));
+    let sampler = ouro_daemon::sampling::LaneSampler::new(lanes, "synthetic-1");
+    let sink = Arc::new(ouro_core::telemetry::MemorySink::default());
+    let reader = ouro_daemon::hands::memory_reader::MemoryReader::new(
+        Arc::new(sampler),
+        Arc::clone(&sink) as _,
+    );
+    h.tools = h.tools.with_reader(Some(Arc::new(reader)));
+    (h, model, sink)
+}
+
+#[test]
+fn a_model_reads_past_the_first_hits_and_puts_what_matters_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, model) = reading(dir.path(), Some("before ten"));
+    let search = json!({"query": "Cedric interview", "also": ["late"], "limit": 5});
+    let found = h.ok("recall_memory", search);
+    let hits = found["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 5, "{found}");
+    assert!(
+        hits[0]["snippet"].as_str().unwrap().contains("before ten"),
+        "{found}"
+    );
+    // The newest entry with every word asked for still has its place.
+    assert!(
+        hits.iter().any(|hit| hit["found_as"] == Value::Null),
+        "{found}"
+    );
+    assert_eq!(found["searched"], Value::Null, "{found}");
+    assert!(
+        found["order"]
+            .as_str()
+            .unwrap()
+            .contains("what matters most")
+    );
+
+    let asked = model.asked.lock().unwrap();
+    assert_eq!(asked.len(), 1);
+    assert!(
+        asked[0].contains("\"Cedric interview\". Today is 2026-12-10."),
+        "{}",
+        asked[0]
+    );
+    assert!(!asked[0].contains("sk-ant-api03-a1B2"), "{}", asked[0]);
+}
+
+#[test]
+fn a_search_whose_model_is_away_says_it_is_the_lesser_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _) = reading(dir.path(), None);
+    let search = json!({"query": "Cedric interview", "also": ["late"], "limit": 5});
+    let found = h.ok("recall_memory", search);
+    let why = found["searched"].as_str().unwrap();
+    assert!(
+        why.contains("matching words alone") && why.contains("no network"),
+        "{why}"
+    );
+    assert_eq!(found["hit_count"], 5);
+    assert!(
+        found["order"].as_str().unwrap().starts_with("newest first"),
+        "{found}"
+    );
+}
+
+#[test]
+fn a_model_that_names_nothing_leaves_the_order_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _) = reading(dir.path(), Some("no line says this"));
+    let search = json!({"query": "Cedric interview", "also": ["late"], "limit": 5});
+    let found = h.ok("recall_memory", search);
+    let why = found["searched"].as_str().unwrap();
+    // The number it made up is not a line, and never becomes one.
+    assert!(why.contains("named none of them"), "{why}");
+    assert_eq!(found["hit_count"], 5);
+}
+
+#[test]
+fn a_model_that_says_none_matters_is_quoted_with_the_order_it_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _) = reading(dir.path(), Some(""));
+    write(
+        &h.root,
+        "desk/_record/diary/2026-10-01.md",
+        "- Cedric is allergic to latex",
+    );
+    let search = json!({"query": "Cedric interview", "also": ["late"], "limit": 5});
+    let found = h.ok("recall_memory", search);
+    let why = found["searched"].as_str().unwrap();
+    assert!(why.contains("none that matters"), "{why}");
+    let order = found["order"].as_str().unwrap();
+    assert!(order.contains("then warnings, then the rest"), "{order}");
+    assert_eq!(found["hits"][0]["found_as"], Value::Null, "{found}");
+    // "Allergic", and the "never" of the line about ten.
+    assert_eq!(found["hits"][1]["found_as"], "warning", "{found}");
+    assert_eq!(found["hits"][2]["found_as"], "warning", "{found}");
+    assert_eq!(found["hits"][3]["found_as"], "close", "{found}");
+}
+
+#[test]
+fn a_search_while_the_model_rests_owns_up_only_when_something_was_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    // It rests for five times what it took, longer than the searches after it.
+    let takes = std::time::Duration::from_secs(3);
+    let (h, model, sink) = reading_for(dir.path(), None, takes);
+    for day in 1..=6 {
+        write(
+            &h.root,
+            &format!("desk/_record/diary/2026-10-0{day}.md"),
+            &format!("The dog came back.\nShe is allergic to food number {day}.\n"),
+        );
+    }
+    let search = |limit| {
+        let input = json!({"query": "dog", "also": ["pet"], "limit": limit});
+        h.ok("recall_memory", input)
+    };
+    let skipped = || {
+        let events = sink.events();
+        let skipped = events.iter().filter(|e| e.attrs.contains_key("skipped"));
+        skipped.count()
+    };
+    let asked = || model.asked.lock().unwrap().len();
+    // It fails, and says so.
+    let found = search(10);
+    let why = found["searched"].as_str().unwrap();
+    assert!(
+        why.contains("no network") && !why.contains("not asked"),
+        "{why}"
+    );
+    assert_eq!(skipped(), 0);
+    let once = asked();
+    // Shown whole, there is nothing for a model to choose, so nothing was missed.
+    let whole = search(12);
+    assert_eq!(whole["hit_count"], 12, "{whole}");
+    assert_eq!(whole["searched"], Value::Null, "{whole}");
+    assert_eq!(skipped(), 0);
+    let found = search(10);
+    let why = found["searched"].as_str().unwrap();
+    assert!(
+        why.contains("not asked") && why.contains("no network"),
+        "{why}"
+    );
+    assert_eq!((skipped(), asked()), (1, once));
+}
+
+#[test]
+fn no_model_is_asked_when_every_memory_found_fits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, model) = reading(dir.path(), None);
+    let found = h.ok("recall_memory", json!({"query": "before ten", "limit": 30}));
+    assert!(found["hit_count"].as_u64().unwrap() > 0, "{found}");
+    // Nor does the reply say one chose.
+    assert!(
+        found["order"].as_str().unwrap().starts_with("newest first"),
+        "{found}"
+    );
+    assert!(model.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_stopped_turn_ends_the_search_without_waiting_for_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, model) = reading(dir.path(), Some("before ten"));
+    let stopped = CancelToken::new();
+    stopped.cancel();
+    let search = json!({"query": "Cedric interview", "also": ["late"], "limit": 5});
+    let found = h.call_until("recall_memory", search, &stopped).unwrap();
+    assert!(
+        found["searched"]
+            .as_str()
+            .unwrap()
+            .contains("the turn was stopped"),
+        "{found}"
+    );
+    assert!(model.asked.lock().unwrap().len() <= 1);
+}
+
+#[test]
+fn a_model_reads_only_what_the_filters_let_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, model) = reading(dir.path(), Some("before ten"));
+    write(
+        &h.root,
+        "desk/_record/diary/2026-08-01.md",
+        "- Cedric hides an interview cake before ten",
+    );
+    let found = h.ok(
+        "recall_memory",
+        json!({"query": "Cedric interview", "also": ["late"], "limit": 5, "since": "2026-11-01"}),
+    );
+    assert!(found["order"].as_str().unwrap().contains("reading"));
+    assert!(!found.to_string().contains("cake"), "{found}");
+    let asked = model.asked.lock().unwrap();
+    assert!(asked[0].contains("before ten") && !asked[0].contains("cake"));
+}
+
+#[test]
+fn a_guests_search_never_reaches_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, model) = reading(dir.path(), Some("before ten"));
+    let outcome = h.tools.execute(
+        &ToolCall {
+            id: "call-1".into(),
+            name: "recall_memory".into(),
+            input: json!({"query": "Cedric interview", "also": ["late"], "limit": 5}),
+        },
+        &ToolContext {
+            bundle_id: "continuity-agent".into(),
+            session_id: "imessage:chat-sam".into(),
+            trust: Trust::Friend,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        },
+    );
+    assert!(outcome.is_error, "{}", outcome.content);
+    assert!(model.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_search_with_one_place_says_nothing_was_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, model) = reading(dir.path(), Some("before ten"));
+    let search = json!({"query": "Cedric interview", "also": ["late"], "limit": 1});
+    let found = h.ok("recall_memory", search);
+    assert_eq!(found["hit_count"], 1);
+    let why = found["searched"].as_str().unwrap();
+    assert!(why.contains("matching words alone"), "{why}");
+    // The line about ten warns, and isn't shown.
+    assert!(why.contains("may be warnings were left out"), "{why}");
+    assert!(model.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_daemons_own_turn_has_its_inner_model_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, model) = reading(dir.path(), Some("before ten"));
+    let daemon = Daemon::open(&h.root)
+        .unwrap()
+        .with_clock(Arc::clone(&h.clock) as Arc<dyn Clock>);
+    let lanes = ouro_daemon::providers::LaneExecutorRegistry::new(Arc::new(SyntheticModel));
+    daemon.set_lane_executors(lanes.with_inner(Arc::clone(&model) as _));
+    let mut turn = TurnRequest::new(
+        "cli:owner",
+        r#"/tool recall_memory {"query":"Cedric interview","also":["late"],"limit":5}"#,
+    );
+    turn.trust = Trust::Own;
+    let report = daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    assert_eq!(report.status, "completed");
+    let (raw, is_err) = last_tool_result(&h.root, "cli_owner");
+    assert!(!is_err, "{raw}");
+    let found: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(model.asked.lock().unwrap().len(), 1, "{found}");
+    let first = found["hits"][0]["snippet"].as_str().unwrap();
+    assert!(first.contains("before ten"), "{found}");
 }

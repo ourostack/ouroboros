@@ -119,6 +119,17 @@ it("compares the advisories of a run by hand with main and with where its branch
   expect(runStep("rust-v2.yml", "Detect engine changes", { EVENT_NAME: "workflow_dispatch", COMMIT_SHA: "abc" })).toBe("engine=true\nbase=main...abc")
 })
 
+it("lets a run by hand start, by granting it all that the engine tests' jobs ask for", () => {
+  const asked = (workflow: string): string[] => {
+    const text = readFileSync(join(process.cwd(), ".github", "workflows", workflow), "utf8")
+    const blocks = [...text.matchAll(/^( *)permissions:\n((?:\1  .+\n)+)/gm)]
+    return blocks.flatMap(([, , block]) => block!.trim().split(/\n */))
+  }
+  const granted = asked("rust-v2-by-hand.yml").flatMap((each) => [each, each.replace("write", "read")])
+  expect(asked("rust-v2.yml")).toContain("checks: write")
+  expect(granted).toEqual(expect.arrayContaining(asked("rust-v2.yml")))
+})
+
 describe("waiting for the engine tests ahead", () => {
   // The queue is main <- engine <- docs <- near <- this entry. Each answer is what GitHub gives to one ask, and the last one
   // repeats. "refused" is a failed call, "hangs" one that never ends and "none" no runs. Only the commits the step names are
@@ -197,6 +208,33 @@ else {
 
   it("tests everything when they take too long", () => {
     expect(wait([going], { WAIT_SECONDS: "2", POLL_SECONDS: "1" }).engine).toBe("true")
+  })
+})
+
+describe("the slices of the engine's tests", () => {
+  const text = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2.yml"), "utf8")
+  const match = (pattern: RegExp): string => {
+    const found = pattern.exec(text)
+    if (!found) throw new Error(`rust-v2.yml has no ${pattern}`)
+    return found[1]!
+  }
+
+  // With one missing its tests would never run, and nothing would say so.
+  it.each(["ubuntu-latest", "macos-latest", "windows-latest"])("%s has a job for each one", (os) => {
+    const listed = JSON.parse(match(/\n {8}slice: (\[.*\])\n/)) as number[]
+    const excluded = match(/\n {8}exclude:\n((?: {10}.*\n)+)/)
+      .trimEnd()
+      .split("\n")
+      .map((line) => /^ {10}- \{ os: ((?:ubuntu|macos|windows)-latest), slice: (\d+) \}$/.exec(line) ?? expect.fail(`can't read "${line}"`))
+      .filter((entry) => entry[1] === os)
+      .map((entry) => Number(entry[2]))
+    const count = match(/\n {6}SLICES: \$\{\{ (.*) \}\}\n/).replaceAll("matrix.os", JSON.stringify(os)).replaceAll("==", "===")
+    const slices = new Function(`return ${count}`)() as number
+    expect(listed.filter((slice) => !excluded.includes(slice))).toEqual(Array.from({ length: slices }, (_, at) => at + 1))
+  })
+
+  it("are dealt out by the numbers the jobs have", () => {
+    expect(match(/( cargo nextest run .*)\n/)).toBe(' cargo nextest run --workspace --locked --partition "hash:${{ matrix.slice }}/$SLICES"')
   })
 })
 

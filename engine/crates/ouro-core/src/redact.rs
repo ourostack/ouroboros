@@ -1,8 +1,9 @@
 //! Secret redaction applied to logs, telemetry, hook input, errors, and outbound notices.
 
-use regex::{Captures, Regex};
+use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::{LazyLock, RwLock};
 
 struct Pattern {
@@ -284,31 +285,201 @@ pub fn hide_link_keys(text: &str) -> String {
             false => shown.to_string(),
         };
     }
+    // An escape can also part what would read as one link without it, so the text is read both ways
+    // and what either hides is hidden.
+    let read = Reading::without_escapes(text);
+    let mut keys = match read.parts.is_empty() {
+        true => Vec::new(),
+        false => keys_of(read),
+    };
+    keys.extend(keys_of(Reading::as_written(text)));
+    keys.sort_by_key(|key| (key.start, key.end));
+    let mut shown = String::with_capacity(text.len());
+    let mut at = 0;
+    for key in keys {
+        if key.start >= at {
+            shown.push_str(&text[at..key.start]);
+            shown.push_str(LINK_KEY);
+        }
+        at = at.max(key.end);
+    }
+    shown + &text[at..]
+}
+
+/// Where the text of `read`, as it was written, has the keys of its links.
+fn keys_of(mut read: Reading) -> Vec<Range<usize>> {
     let (Some(link), Some(after), Some(inside)) = (&*LINK, &*AFTER_QUERY, &*LINK_INSIDE) else {
-        return text.to_string();
+        return Vec::new();
     };
     let (Some(slash), Some(slash_inside)) = (&*SLASH, &*SLASH_INSIDE) else {
-        return text.to_string();
+        return Vec::new();
     };
-    let text = inside.replace_all(text, |link: &Captures<'_>| {
-        let shown = hide_in_path(&link[1], &link[2], slash_inside);
-        format!("{}{shown}", &link[1])
-    });
-    let text = after.replace_all(&text, |link: &Captures<'_>| {
-        let shown = hide_in_path(&link[1], &link[3], slash);
-        format!("{}{}{shown}", &link[1], &link[2])
-    });
-    let shown = link.replace_all(&text, |link: &Captures<'_>| {
-        let before = &text[..link.get(0).map_or(0, |all| all.start())];
-        // A folder on this machine can be named like a site: `/Users/sam/notes.app/`, `ada.ouro/`.
-        let folder = !link[1].contains("://")
-            && (before.ends_with('/') && !before.ends_with("//") || link[1].ends_with(".ouro"));
-        if folder {
-            return link[0].to_string();
+    // Which group of a link is its path, and what parts it.
+    for (links, path, slash) in [
+        (inside, 2, slash_inside),
+        (after, 3, slash),
+        (link, 2, slash),
+    ] {
+        let mut keys = Vec::new();
+        for found in links.captures_iter(&read.text) {
+            let (Some(all), Some(path)) = (found.get(0), found.get(path)) else {
+                continue;
+            };
+            let (before, address) = (&read.text[..all.start()], &found[1]);
+            // A folder on this machine can be named like a site: `/Users/sam/notes.app/`,
+            // `ada.ouro/`.
+            let folder = std::ptr::eq(links, link)
+                && !address.contains("://")
+                && (before.ends_with('/') && !before.ends_with("//") || address.ends_with(".ouro"));
+            if !folder {
+                let found = keys_in_path(address, path.as_str(), slash);
+                keys.extend(
+                    found
+                        .into_iter()
+                        .map(|key| path.start() + key.start..path.start() + key.end),
+                );
+            }
         }
-        format!("{}{}", &link[1], hide_in_path(&link[1], &link[2], slash))
-    });
-    shown.into_owned()
+        read.hide(&keys);
+    }
+    let keys = read.parts.into_iter().filter(|part| part.key);
+    keys.map(|part| part.written).collect()
+}
+
+/// A character as text inside other text can write it, however many times it was escaped: `\/`,
+/// `\\/`, `\n` or `\u0026`.
+static ESCAPE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| pattern(r"\\+(?:([/nrt])|u([0-9a-fA-F]{4}))"));
+
+/// A text as it is read, and where each part of it that was written another way came from.
+struct Reading {
+    text: String,
+    parts: Vec<Part>,
+}
+
+/// An escaped character, or a key that [`LINK_KEY`] stands for.
+struct Part {
+    /// Where it is in the text as it is read.
+    read: Range<usize>,
+    /// Where it is in the text as it was written.
+    written: Range<usize>,
+    key: bool,
+}
+
+impl Reading {
+    fn as_written(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            parts: Vec::new(),
+        }
+    }
+
+    fn without_escapes(written: &str) -> Self {
+        let (mut text, mut parts) = (String::with_capacity(written.len()), Vec::new());
+        let mut at = 0;
+        let found = ESCAPE
+            .iter()
+            .flat_map(|escape| escape.captures_iter(written));
+        for escape in found {
+            let Some(all) = escape.get(0) else { continue };
+            let c = match (escape.get(1).map(|c| c.as_str()), escape.get(2)) {
+                (Some("n"), _) => '\n',
+                (Some("r"), _) => '\r',
+                (Some("t"), _) => '\t',
+                (_, Some(code)) => u32::from_str_radix(code.as_str(), 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    // Another alphabet's letter would join the name of the site after it.
+                    .filter(|c| c.is_ascii() || c.is_whitespace())
+                    .unwrap_or(char::REPLACEMENT_CHARACTER),
+                _ => '/',
+            };
+            text.push_str(&written[at..all.start()]);
+            let start = text.len();
+            text.push(c);
+            parts.push(Part {
+                read: start..text.len(),
+                written: all.range(),
+                key: false,
+            });
+            at = all.end();
+        }
+        text.push_str(&written[at..]);
+        Self { text, parts }
+    }
+
+    /// Where `at` in the text as it is read is in the text as it was written.
+    fn written_at(&self, at: usize) -> usize {
+        let before = self.parts.partition_point(|part| part.read.end <= at);
+        match self.parts[..before].last() {
+            Some(last) => last.written.end + at - last.read.end,
+            None => at,
+        }
+    }
+
+    /// Puts [`LINK_KEY`] in place of each of `keys`, which are in order and apart.
+    fn hide(&mut self, keys: &[Range<usize>]) {
+        if keys.is_empty() {
+            return;
+        }
+        // A key that holds one end of a marker takes all of it, or what is left of the marker would
+        // stand for nothing in the text as it was written.
+        let mut whole: Vec<Range<usize>> = Vec::with_capacity(keys.len());
+        for key in keys {
+            let mut key = key.clone();
+            for at in [key.start, key.end] {
+                let around = self.parts.partition_point(|part| part.read.end <= at);
+                if let Some(part) = self.parts.get(around).filter(|part| part.read.start < at) {
+                    key = key.start.min(part.read.start)..key.end.max(part.read.end);
+                }
+            }
+            match whole.last_mut().filter(|last| key.start < last.end) {
+                Some(last) => last.end = last.end.max(key.end),
+                None => whole.push(key),
+            }
+        }
+        let written = whole.into_iter().map(|key| Part {
+            written: self.written_at(key.start)..self.written_at(key.end),
+            read: key,
+            key: true,
+        });
+        let new: Vec<Part> = written.collect();
+        let mut text = String::with_capacity(self.text.len());
+        let mut parts = Vec::with_capacity(self.parts.len() + new.len());
+        let mut left = std::mem::take(&mut self.parts).into_iter().peekable();
+        let mut at = 0;
+        for mut key in new {
+            while let Some(mut part) = left.next_if(|part| part.read.start < key.read.start) {
+                let start = text.len() + part.read.start - at;
+                part.read = start..start + part.read.len();
+                parts.push(part);
+            }
+            while left
+                .next_if(|part| part.read.start < key.read.end)
+                .is_some()
+            {}
+            text.push_str(&self.text[at..key.read.start]);
+            at = key.read.end;
+            let start = text.len();
+            text.push_str(LINK_KEY);
+            key.read = start..text.len();
+            parts.push(key);
+        }
+        for mut part in left {
+            let start = text.len() + part.read.start - at;
+            part.read = start..start + part.read.len();
+            parts.push(part);
+        }
+        text.push_str(&self.text[at..]);
+        (self.text, self.parts) = (text, parts);
+    }
+
+    /// Where the last link that has a scheme starts in the text as it was written.
+    fn last_link(&self) -> Option<usize> {
+        let before = &self.text[..self.text.rfind("://")?];
+        let link = before.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        Some(self.written_at(link.len()))
+    }
 }
 
 /// The first `chars` characters of `text`, or fewer so that no link's key is cut: what is left of
@@ -337,11 +508,7 @@ pub fn cut_before_key(text: &str, chars: usize) -> &str {
     let same = same.map(|(c, _)| c.len_utf8()).sum::<usize>();
     let left = kept.strip_suffix(&shown[same..]).map_or(0, str::len);
     // Links joined by commas read as one, so what follows the cut can change how earlier ones read.
-    let link = kept.rfind("://").map_or(0, |colon| {
-        kept[..colon]
-            .trim_end_matches(|c: char| c.is_ascii_alphabetic())
-            .len()
-    });
+    let link = Reading::without_escapes(kept).last_link().unwrap_or(0);
     let left = left.max(link);
     &text[..at + left]
 }
@@ -360,9 +527,10 @@ pub fn hide_link_keys_in(value: &Value) -> Value {
     }
 }
 
-/// `path` with its keys hidden, its parts parted by `slash`. `address` is what the link has before
+/// Where the keys in `path` are, its parts parted by `slash`. `address` is what the link has before
 /// its path.
-fn hide_in_path(address: &str, path: &str, slash: &Regex) -> String {
+fn keys_in_path(address: &str, path: &str, slash: &Regex) -> Vec<Range<usize>> {
+    let mut keys = Vec::new();
     let address = percent_decoded(address);
     let host = address.rsplit(['/', '@']).next().unwrap_or(&address);
     let host = host.split(':').next().unwrap_or(host).to_lowercase();
@@ -374,30 +542,29 @@ fn hide_in_path(address: &str, path: &str, slash: &Regex) -> String {
         })
     };
     if on(DOCUMENT_HOSTS) {
-        return path.to_string();
+        return keys;
     }
     let is_door = |name: &str| DOORS.contains(&name.to_lowercase().as_str());
     // `share.example/<id>`, `/join/<id>` and `/<id>/feed.ics` all let someone in.
     let door = host.split('.').next().is_some_and(is_door)
         || slash.split(path).any(|part| part.split('.').any(is_door));
     let (mut hashes, mut behind_door) = (on(CODE_HOSTS), false);
-    let mut shown = String::new();
     let mut at = 0;
     let ends = slash.find_iter(path).map(|s| (s.start(), s.end()));
     for (end, next) in ends.chain([(path.len(), path.len())]) {
         let part = &path[at..end];
-        shown.push_str(&hide_in_part(part, hashes, door, behind_door));
-        shown.push_str(&path[end..next]);
+        let found = keys_in_part(part, hashes, door, behind_door);
+        keys.extend(found.into_iter().map(|key| at + key.start..at + key.end));
         hashes |= HASH_PLACES.contains(&part.to_lowercase().as_str());
         behind_door = is_door(part);
         at = next;
     }
-    shown
+    keys
 }
 
 /// `door` is whether the link lets someone in, and `behind_door` whether what says so is right
 /// before `part`, where even a run of letters that could be a name is a key.
-fn hide_in_part(part: &str, hashes: bool, door: bool, behind_door: bool) -> Cow<'_, str> {
+fn keys_in_part(part: &str, hashes: bool, door: bool, behind_door: bool) -> Vec<Range<usize>> {
     let in_key = |c: char| c.is_ascii_alphanumeric() || "-_+/=".contains(c);
     let decoded = percent_decoded(part);
     let is_key = |run: &str| {
@@ -414,7 +581,7 @@ fn hide_in_part(part: &str, hashes: bool, door: bool, behind_door: bool) -> Cow<
         left.len() >= SHORTEST_LINK_KEY && (one_run() || looks_random(&left))
     };
     if !decoded.split(|c| !in_key(c)).any(is_key) {
-        return Cow::Borrowed(part);
+        return Vec::new();
     }
     if decoded != part {
         // Which encoded characters are the key's can't be told apart, so all of it goes, but for
@@ -422,15 +589,17 @@ fn hide_in_part(part: &str, hashes: bool, door: bool, behind_door: bool) -> Cow<
         let end = part
             .trim_end_matches(|c: char| !in_key(c) && c != '%')
             .len();
-        return Cow::Owned(format!("{LINK_KEY}{}", &part[end..]));
+        return std::iter::once(0..end).collect();
     }
-    let mut shown = String::new();
+    let (mut keys, mut at) = (Vec::new(), 0);
     for piece in part.split_inclusive(|c| !in_key(c)) {
         let run = piece.trim_end_matches(|c| !in_key(c));
-        shown.push_str(if is_key(run) { LINK_KEY } else { run });
-        shown.push_str(&piece[run.len()..]);
+        if is_key(run) {
+            keys.push(at..at + run.len());
+        }
+        at += piece.len();
     }
-    Cow::Owned(shown)
+    keys
 }
 
 /// `part` without its percent-encoding, however many times it was encoded: `%252541` is `A`.
@@ -680,6 +849,9 @@ mod link_key_tests {
             format!("Subscribe to {link}/feed.ics today"),
             format!("{link},{link},{link}"),
             format!("{{\"a\":\"{link}\",\"b\":\"{link}\"}}"),
+            format!("{link},{link}").replace('/', r"\/"),
+            format!("Said {{\"a\":\"{link}\"}}").replace('/', r"\\/"),
+            format!(r"See https:\u002F\u002Fplans.example\u002Fa#b\u003D1\u0026{KEY}\u0026c"),
         ] {
             // Read as text, not as JSON, which a cut no longer is.
             let hidden = text.replace(KEY, LINK_KEY);
@@ -758,6 +930,254 @@ mod link_key_tests {
         assert_eq!(hide_link_keys(&row(KEY)), row(LINK_KEY));
         let spaced = format!("{{ \"text\": \"\\n{doc}\" }}");
         assert_eq!(hide_link_keys(&spaced), spaced);
+    }
+
+    /// `text` with each of `chars` escaped `depth` times, as JSON writers do.
+    fn escaped(text: &str, chars: &str, depth: usize, capitals: bool) -> String {
+        let slashes = "\\".repeat(depth);
+        let one = |c: char| match (chars.contains(c), capitals) {
+            (false, _) => c.to_string(),
+            (true, true) => format!("{slashes}u{:04X}", u32::from(c)),
+            (true, false) => format!("{slashes}u{:04x}", u32::from(c)),
+        };
+        text.chars().map(one).collect()
+    }
+
+    /// A tool's reply can quote JSON in a sentence, and JSON can hold more of it as text.
+    #[test]
+    fn a_link_reads_the_same_however_it_was_escaped() {
+        let doc = "docs.google.com/document/d/1q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQd7/edit";
+        let id = "3f2b8c1e-5d47-4a90-b6e2-71c09d8f4a35";
+        let base64 = "q7Zt0VbX3nLr+K9dYwP2mHs5GfTc+J8uEaR4iNoB1xQ=";
+        let hides = [
+            "It said {\"url\":\"https://plans.example/s/KEY\"} and stopped",
+            r#"It said {\"url\":\"https://plans.example/s/KEY\",\"n\":1}"#,
+            r"Two: https://plans.example/s/KEY\nplans.example/s/KEY/week\nand a/b",
+            "webcal://plans.example/KEY.ics, plans.example/s/KEY/week?day=2#top",
+            "See //plans.example/s/KEY",
+            "https://plans.example/a?b=1&c=/d#/invite/KEY",
+            "https://plans.example/#room=a&key=KEY&c=1",
+            "https://plans.example/a?b=1#room=a&key=KEY",
+            "https://plans.example/a&b/s/KEY",
+            "https://plans.example/a+b/s/KEY",
+            "https://plans.example/a?q=a+b#KEY",
+            "https://go.example/?to=https://plans.example/s/KEY&x=1",
+            "https://sam:pw@plans.example:8080/s/KEY",
+        ];
+        let hides = hides.iter().flat_map(|text| {
+            [KEY, base64].map(|key| (text.replace("KEY", key), text.replace("KEY", LINK_KEY)))
+        });
+        let keeps = [
+            format!("Read https://{doc}"),
+            "https://github.com/o/r/commit/852aed40b1c2d3e4f5a60718293a4b5c6d7e8f90".to_string(),
+            "/Users/sam/notes.app/9f3b07c2e85d41a6b07e2c94d1f8365a.json".to_string(),
+            format!("https://notes.example/pages/{id}"),
+        ];
+        let door = format!("https://share.example/{id}");
+        let door = (door.clone(), door.replace(id, LINK_KEY));
+        for (text, shown) in hides.chain(keeps.map(|k| (k.clone(), k))).chain([door]) {
+            // `key=KEY` is one run, so the key's name goes with it.
+            let shown = match hide_link_keys(&text) {
+                plain if plain.contains(LINK_KEY) && shown.contains("key=") => plain,
+                plain => {
+                    assert_eq!(plain, shown);
+                    plain
+                }
+            };
+            assert!(!shown.contains(KEY) && !shown.contains(base64), "{shown}");
+            for some in 1..16 {
+                let chars = "/&=+".chars().enumerate();
+                let chars = chars.filter(|(at, _)| some & (1 << at) != 0);
+                let chars: String = chars.map(|(_, c)| c).collect();
+                for (depth, capitals) in [(1, true), (2, false), (4, true)] {
+                    let write = |text: &str| escaped(text, &chars, depth, capitals);
+                    let hidden = hide_link_keys(&write(&text));
+                    assert_eq!(hidden, write(&shown), "{chars}");
+                    assert_eq!(hide_link_keys(&hidden), hidden);
+                    // `key=` names a secret, so that one is hidden everywhere.
+                    if !text.contains("key=") {
+                        assert_eq!(SecretRedactor::new().redact(&write(&text)), write(&text));
+                    }
+                }
+            }
+            for slash in [r"\/", r"\\/", r"\\\\/"] {
+                let hidden = hide_link_keys(&text.replace('/', slash));
+                assert_eq!(hidden, shown.replace('/', slash));
+            }
+        }
+    }
+
+    /// `text` with every character outside ASCII escaped `depth` times.
+    fn letters_escaped(text: &str, depth: usize) -> String {
+        let slashes = "\\".repeat(depth);
+        let one = |c: char| match c.is_ascii() {
+            true => c.to_string(),
+            false => {
+                let units = c.encode_utf16(&mut [0; 2]).to_vec();
+                let units = units.iter().map(|unit| format!("{slashes}u{unit:04x}"));
+                units.collect()
+            }
+        };
+        text.chars().map(one).collect()
+    }
+
+    #[test]
+    fn a_link_beside_an_escaped_letter_or_sign_loses_its_key() {
+        for text in [
+            "https://plans.example/é/s/KEY",
+            "A/B测试https://plans.example/s/KEY",
+            "A/B测试：plans.example/s/KEY",
+            "😀plans.example/s/KEY",
+            "計画plans.example/s/KEY",
+            "/計画plans.example/s/KEY",
+            "12/31に計画plans.example/s/KEY",
+            "/Users/sam/notes.md、plans.example/s/KEY",
+            "/invite—plans.example/s/KEY",
+            "/start👉plans.example/s/KEY",
+            "/Users/sam/Bücher.app/a.md,https://plans.example/s/KEY",
+            "/Users/sam/Bücher.app/a.md、https://plans.example/s/KEY",
+        ] {
+            for depth in [1, 2] {
+                for slash in ["/", r"\/", r"\u002F"] {
+                    let text = letters_escaped(text, depth).replace('/', slash);
+                    let shown = hide_link_keys(&text.replace("KEY", KEY));
+                    assert_eq!(shown, text.replace("KEY", LINK_KEY));
+                }
+            }
+        }
+        let folder = "/Users/sören/notes.app/9f3b07c2e85d41a6b07e2c94d1f8365a.json";
+        for depth in [1, 2] {
+            for slash in ["/", r"\/", r"\u002F"] {
+                let folder = letters_escaped(folder, depth).replace('/', slash);
+                assert_eq!(hide_link_keys(&folder), folder);
+            }
+        }
+    }
+
+    /// Without its escapes, each of these is one link to a place whose long ids stay.
+    #[test]
+    fn an_escaped_sign_still_parts_two_links() {
+        for first in [
+            "https://docs.google.com/document/d/abc/edit",
+            "https://github.com/o/r/pull/5",
+            "/Users/sam/notes.app/a.md",
+            "ada.ouro/a.md",
+        ] {
+            for sign in [r"\u3001", r"\u2014", r"\u0026", r"\u0026u=", r"\u003D"] {
+                for sign in [sign.to_string(), format!(r"\{sign}")] {
+                    for link in ["https://plans.example/s/", "https://paste.example/raw/"] {
+                        for key in [KEY, HEX_KEY] {
+                            let shown = hide_link_keys(&format!("{first}{sign}{link}{key}"));
+                            assert_eq!(shown, format!("{first}{sign}{link}{LINK_KEY}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Without its escapes, the first link's key runs on into the second link.
+    #[test]
+    fn a_key_hidden_in_one_link_never_shows_the_next_ones() {
+        for first in [
+            format!("https://gitlab.com/cb#state={KEY}%3D"),
+            format!("https://github.com/o/r/pull/5#{KEY}"),
+            format!("https://ci.example/commit/{KEY}"),
+            format!("https://ci.example/commit/{KEY}%20"),
+        ] {
+            for sign in [
+                r"\u0026u=",
+                r"\u003D",
+                r"\\u002B",
+                r"\u002D",
+                r"\\u3001",
+                r"\u2014",
+            ] {
+                for link in [
+                    "https://plans.example/s/",
+                    "plans.example/s/",
+                    "https://paste.example/raw/",
+                ] {
+                    let text = format!("{first}{sign}{link}{HEX_KEY}");
+                    for cut in (0..text.len()).step_by(7).chain([text.len()]) {
+                        let shown = hide_link_keys(&format!("{}…", cut_before_key(&text, cut)));
+                        for key in [KEY, HEX_KEY] {
+                            assert!(!shown.contains(&key[..6]), "{cut}: {shown}");
+                        }
+                    }
+                    let shown = hide_link_keys(&text);
+                    let place = link.split_once("example").unwrap().1;
+                    assert!(shown.ends_with(&format!("{place}{LINK_KEY}")), "{shown}");
+                    assert_eq!(hide_link_keys(&shown), shown);
+                }
+            }
+        }
+    }
+
+    /// The first link's key ends with a link whose own key was hidden before it.
+    #[test]
+    fn a_key_around_a_hidden_one_never_moves_the_ones_after_it() {
+        let inside = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V";
+        let last = "Zx8Wv7Ut6Sr5Qp4On3Ml2Kj1Ih0Gf9Ed8Cb7Az6Yx5W";
+        let link = format!("https%3A%2F%2Fplans.example%2Fs%2F{inside}");
+        let first = format!("https://go.example/?a=1#{KEY},{link}");
+        for first in [
+            format!("https://go.example/cb?a=1#state={KEY}%3D&next={link}"),
+            format!("{first} {first}"),
+            first,
+        ] {
+            for between in [" ", "\n", "、"] {
+                for after in ["", "/week", "。", "\n", " 。 ok"] {
+                    let text = format!("{first}{between}https://plans.example/s/{last}{after}");
+                    let shown = hide_link_keys(&text);
+                    if between != "、" {
+                        let end = format!("{between}https://plans.example/s/{LINK_KEY}{after}");
+                        assert!(shown.ends_with(&end), "{shown}");
+                    }
+                    assert_eq!(hide_link_keys(&shown), shown);
+                    for text in [text.clone(), escaped(&text, "/&=", 1, false)] {
+                        for cut in (0..text.len()).step_by(7).chain([text.len()]) {
+                            let shown = hide_link_keys(&format!("{}…", cut_before_key(&text, cut)));
+                            for key in [KEY, inside, last] {
+                                assert!(!shown.contains(&key[..6]), "{cut}: {shown}");
+                                assert!(!shown.contains(&key[key.len() - 6..]), "{cut}: {shown}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_link_reads_the_same_after_an_escaped_character() {
+        let key = format!("plans.example/s/{KEY}");
+        for link in [
+            "https://figma.com/file/1q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQd7",
+            "https://share.example/3f2b8c1e-5d47-4a90-b6e2-71c09d8f4a35",
+            "share.example/3f2b8c1e-5d47-4a90-b6e2-71c09d8f4a35",
+            "ada.ouro/state/9f3b07c2e85d41a6b07e2c94d1f8365a.json",
+            &format!("https://{key}"),
+            &key,
+        ] {
+            for before in [
+                r"\u0022",
+                r"\u0027",
+                r"\u003c",
+                r"\u003E",
+                r"\u0026",
+                r"\u003d",
+                r"\u000a",
+                r"\n",
+                r"\\t",
+                r"\\u0026",
+                r"\u8a08",
+                r"\ud83d\ude00",
+            ] {
+                let shown = hide_link_keys(&format!("a{before}{link}"));
+                assert_eq!(shown, format!("a{before}{}", hide_link_keys(link)));
+            }
+        }
     }
 
     #[test]

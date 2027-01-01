@@ -1,0 +1,1 @@
+On Windows, `ouro-v2 doctor --bundle <path> --windows-shell install` sets up foreground commands below Family trust. The shell runs system commands without access to bundle files or the network. Doctor shows the profile and folder permission separately. Use `--windows-shell uninstall` to remove both.

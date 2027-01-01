@@ -3,7 +3,7 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { emitNervesEvent } from "../../../nerves/runtime"
-import { commandFailure, installRelease } from "../../../heart/versioning/release-sources"
+import { commandFailure, installRelease, ReleaseTimeout } from "../../../heart/versioning/release-sources"
 
 // Hoisted mocks
 const mocks = vi.hoisted(() => ({
@@ -290,6 +290,34 @@ describe("ouro up: UpProgress integration", () => {
     await runOuroCli(["up"], deps)
 
     expect(mocks.upProgressCompletePhase).toHaveBeenCalledWith("update check", expect.stringContaining(expected))
+  })
+
+  const legacyDenied = new Error("npm ERR! code EACCES\nnpm ERR! path /private/example\nnpm ERR! one\nnpm ERR! two\nnpm ERR! three\nnpm ERR! four")
+  it.each([
+    [new ReleaseTimeout("download deadline"), new Error("npm error code EACCES"), "npm-registry: npm error code EACCES"],
+    [new Error("npm error code EACCES"), new ReleaseTimeout("npm deadline"), "shared install: npm error code EACCES"],
+    [new ReleaseTimeout("download deadline"), legacyDenied, "npm-registry: npm ERR! code EACCES"],
+    [legacyDenied, new ReleaseTimeout("npm deadline"), "shared install: npm ERR! code EACCES"],
+    [new ReleaseTimeout("download deadline"), new ReleaseTimeout("npm deadline"), "shared install: download deadline"],
+  ] as const)("shows the completed failure before timeouts at startup (%#)", async (shared, npm, expected) => {
+    mocks.upProgressCompletePhase.mockClear()
+    const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-install-"))
+    try {
+      await runOuroCli(["up"], makeDeps({
+        checkForCliUpdate: async () => ({ available: true, latestVersion: "0.1.0-alpha.90" }),
+        getCurrentCliVersion: () => "0.1.0-alpha.80",
+        installCliVersion: async version => {
+          await installRelease(version, { latestVersion: version, answers: [] }, cliHome, {
+            fetchJson: async () => ({ dist: { tarball: "https://example.test/cli.tgz", integrity: "sha512-YQ==" } }),
+            download: async () => { throw shared },
+            execFile: async () => { throw npm },
+          })
+        },
+      }))
+      expect(mocks.upProgressCompletePhase).toHaveBeenCalledWith("update check", expect.stringContaining(expected))
+    } finally {
+      fs.rmSync(cliHome, { recursive: true, force: true })
+    }
   })
 
   it("says the check was incomplete when a source did not answer and the others are older", async () => {

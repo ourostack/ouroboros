@@ -427,7 +427,11 @@ fn without_a_media_actuator_calls_are_refused_and_every_voice_effect_is_unavaila
 fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playback_at_once() {
     let audio_dir = tempfile::tempdir().unwrap();
     let cfg = config(audio_dir.path());
-    let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
+    let limits = Limits {
+        heartbeat_interval_ms: 200,
+        ..Limits::default()
+    };
+    let (host, connector) = MockHost::new("tok-voice", limits, true);
     let leg = Arc::new(RecordingCallControl::default());
     let sense = VoiceSense::start(
         cfg.clone(),
@@ -483,6 +487,18 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
     assert_eq!(params["sender_external_id"], "+15550101");
     assert_eq!(params["transport_meta"]["dialed_line"], "+15550199");
     assert_eq!(get_health(listen).1["active_calls"], 1);
+    // And its heartbeat says so, which is what keeps an update from cutting the call off.
+    let told = std::time::Instant::now();
+    loop {
+        let Some(Frame::Notification { params, .. }) = host.recv_method(method::HEALTH, WAIT)
+        else {
+            panic!("the host must hear the call is on");
+        };
+        if params["live"] == 1 {
+            break;
+        }
+        assert!(told.elapsed() < WAIT, "{params}");
+    }
 
     // Synthetic caller speech reaches the model leg byte for byte, in order.
     let question = voiced_frames(10, 9_000.0);

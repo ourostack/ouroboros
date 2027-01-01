@@ -162,14 +162,13 @@ jobs:
             grep -E "$WATCH_PATTERN" "$CHANGED_FILE" | awk 'NR <= 20'
 
             # A push to main brings a commit the merge queue has already passed, so testing it again
-            # only holds up scarce Mac runners. It still runs to save main's cargo cache: when the
-            # cache's key changed, or one of the `rust` jobs' five (Linux, macOS and three on Windows) is
-            # missing. If GitHub can't answer, it runs.
+            # only holds up scarce Mac runners. It still runs to save main's cargo cache: when the cache's key
+            # changed, or one system's of the three is missing. If GitHub can't answer, it runs.
             if [ "$EVENT_NAME" = "push" ] && ! grep -Eq '^engine/(Cargo\.lock|rust-toolchain\.toml)$' "$CHANGED_FILE"; then
               ACTIONS="repos/$GITHUB_REPOSITORY/actions"
               PASSED="$(gh api "$ACTIONS/workflows/rust-v2.yml/runs?head_sha=$COMMIT_SHA&event=merge_group&status=success" --jq .total_count || echo 0)"
-              CACHED="$(gh api "$ACTIONS/caches?ref=refs/heads/main&key=rust-v2-&per_page=100" --jq '[.actions_caches[].key | capture("^rust-v2-(?<os>[a-z]+-latest)-[0-9a-f]{64}(?<part>.*)$") | .os + .part] | unique | length' || echo 0)"
-              if [ "$PASSED" -gt 0 ] && [ "$CACHED" -eq 5 ]; then
+              CACHED="$(gh api "$ACTIONS/caches?ref=refs/heads/main&key=rust-v2-&per_page=100" --jq '[.actions_caches[].key | capture("^rust-v2-(?<os>[a-z]+-latest)-[0-9a-f]{64}$").os] | unique | length' || echo 0)"
+              if [ "$PASSED" -gt 0 ] && [ "$CACHED" -eq 3 ]; then
                 emit "false" "the merge queue passed this exact commit"
               fi
             fi
@@ -257,13 +256,16 @@ jobs:
           decide "true" "the engine tests ahead took too long"
 
   rust:
-    name: rust (${{ matrix.os }}${{ matrix.part && format(', {0}', matrix.part) }})
+    name: rust (${{ matrix.os }}${{ matrix.os != 'macos-latest' && format(', slice {0}', matrix.slice) || '' }})
     needs: changes
     if: needs.changes.outputs.engine == 'true'
     runs-on: ${{ github.event_name == 'merge_group' && matrix.os == 'ubuntu-latest' && 'ubuntu-26.04' || matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 30 }}
+    # A Mac took 41 minutes on 31 December, up from 33 the day before, and 45 stopped builds with no failed test.
+    # 80 min: Claude 12-31, twice the usual time, so it stops only a job that hangs; measured.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 80 || 30 }}
     env:
       RUSTFLAGS: "-C debuginfo=0"
+      SLICES: ${{ matrix.os == 'windows-latest' && 6 || matrix.os == 'ubuntu-latest' && 2 || 1 }}
       # Windows runs every ouro-sim scenario on 4 seeds, not 16: each SQLite commit flushes to
       # disk (`synchronous=FULL`), about 10 ms there, and the notice storm alone took 160 s at
       # 16 seeds (#2523). rust-v2-sim runs the 16-seed sweep (400 on main) on Linux.
@@ -280,21 +282,20 @@ jobs:
         # Mac that the queue is waiting for. gh workflow run rust-v2-by-hand.yml --ref <branch> -f system=macos
         os: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["ubuntu-latest", "windows-latest"]' || inputs.system == 'linux' && '["ubuntu-latest"]' || inputs.system == 'windows' && '["windows-latest"]' || inputs.system == 'macos' && '["macos-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         # ouro-daemon's tests run git thousands of times. On macOS and Windows, where starting a
-        # process is slow, they take longest, so Windows gives them three jobs of their own: the tests named
-        # `copies::a_...`, the other `copies::` tests, and the rest. With those other `copies::` tests in it, the
-        # last took 26 minutes on average and was often stopped at its 30 (#3908). Linux and macOS run
-        # everything in one job, with no part: Macs are scarce, and 12 tests at once fit on one (#3074).
-        part: ['', daemon-copies, daemon-more-copies, daemon, rest]
+        # process is slow, they take longest. So several machines share a system's tests, each with a slice of them, and a new
+        # test falls into one by itself. Slice 1 also runs what isn't an ordinary test. Macs are scarce, so one runs everything
+        # (#3074). SLICES above says how many each system has.
+        slice: [1, 2, 3, 4, 5, 6]
         exclude:
-          - { os: ubuntu-latest, part: daemon-copies }
-          - { os: ubuntu-latest, part: daemon-more-copies }
-          - { os: ubuntu-latest, part: daemon }
-          - { os: ubuntu-latest, part: rest }
-          - { os: macos-latest, part: daemon-copies }
-          - { os: macos-latest, part: daemon-more-copies }
-          - { os: macos-latest, part: daemon }
-          - { os: macos-latest, part: rest }
-          - { os: windows-latest, part: '' }
+          - { os: ubuntu-latest, slice: 3 }
+          - { os: ubuntu-latest, slice: 4 }
+          - { os: ubuntu-latest, slice: 5 }
+          - { os: ubuntu-latest, slice: 6 }
+          - { os: macos-latest, slice: 2 }
+          - { os: macos-latest, slice: 3 }
+          - { os: macos-latest, slice: 4 }
+          - { os: macos-latest, slice: 5 }
+          - { os: macos-latest, slice: 6 }
     steps:
       - &checkout
         name: Checkout
@@ -322,16 +323,42 @@ jobs:
             ~/.cargo/git
             engine/target
           # Other workflows read Linux's by this key.
-          key: rust-v2-${{ matrix.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}${{ matrix.part && format('-{0}', matrix.part) }}
+          key: rust-v2-${{ matrix.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
           restore-keys: rust-v2-${{ matrix.os }}-
 
+      # The tests keep their databases and git folders in the temporary folder, and wait for them to be on disk. Windows puts
+      # it on the system drive, which is the slower one: Ouroboros 12-31, #5909, 283 daemon tests, two runs on each drive of
+      # each of two machines, 270 to 314 s there and 109 to 187 s on this one; measured.
+      - name: Keep the tests' files on the faster drive
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - name: Format
-        if: ${{ !startsWith(matrix.part, 'daemon') }}
+        if: matrix.slice == 1
         run: cargo fmt --all --check
 
+      - name: Run the default-trust shell in a disposable AppContainer
+        if: matrix.os == 'windows-latest' && matrix.part == 'rest'
+        run: cargo test --locked --no-fail-fast -p ouro-sandbox -p ouro-hands -p ouro-cli windows_shell -- --ignored
+
       - name: Clippy
-        if: ${{ !startsWith(matrix.part, 'daemon') }}
+        if: matrix.slice == 1
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Half of the daemon tests' time on Windows went on waiting for the disk to flush SQLite's commits, and in
+      # its slow spells one commit took up to 2 seconds, so tests ran out of time (#5850). A flush only keeps saved
+      # work through a power cut or a system crash, which no daemon test causes. The flag joins those in
+      # engine/.cargo/config.toml, because a variable set here replaces that file's.
+      - name: Don't flush the daemon tests' databases to disk
+        if: matrix.os == 'windows-latest' && startsWith(matrix.part, 'daemon')
+        shell: bash
+        run: |
+          flags=$(sed -n 's/^LIBSQLITE3_FLAGS = "\(.*\)"\r*$/\1/p' .cargo/config.toml)
+          test -n "$flags"
+          echo "LIBSQLITE3_FLAGS=$flags -DSQLITE_NO_SYNC" >> "$GITHUB_ENV"
 
       # Most of the daemon's tests wait for a clock or another process, so a Mac's 3 processors sat idle at the
       # default of 3 at once. 24 at once was no faster than 12 (28 Dec, #3074).
@@ -339,38 +366,53 @@ jobs:
         if: matrix.os == 'macos-latest'
         run: echo RUST_TEST_THREADS=12 >> "$GITHUB_ENV"
 
-      # Windows defaults to 4 at once. 16: Claude 12-28, #3908, three runs of each part passed, on average 10% to 15%
-      # sooner than at 4 on the same machines; measured. 8 at once saved less.
-      - name: Run 16 tests at once
-        if: matrix.os == 'windows-latest'
-        shell: bash
-        run: echo RUST_TEST_THREADS=16 >> "$GITHUB_ENV"
-
       # Tests of what an agent on Linux sees of a phone's photos and videos skip without it.
       - name: Install ffmpeg
         if: matrix.os == 'ubuntu-latest'
         run: ${{ github.workspace }}/engine/tools/ci-install-ffmpeg.sh
 
-      # Each part's tests. They aren't in the matrix's `include`, where a run on one system would turn the
-      # parts of the others into jobs with no machine.
+      # cargo-nextest deals the tests out in slices. Pinned by its SHA-256, as cargo-audit is below.
+      - name: Install cargo-nextest
+        if: matrix.os != 'macos-latest'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.os == 'windows-latest' && 'x86_64-pc-windows-msvc' || 'x86_64-unknown-linux-gnu' }}
+          SHA256: ${{ matrix.os == 'windows-latest' && 'b587e0589dc53fab9054eda963897cebc7f8a185732213a61c6e3cc0bd694328' || '57a03a92e0777006803c182d1008645f63970ee1a6ccba205f06ae9971d3ded3' }}
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --max-time 30 --retry 3 --retry-all-errors -o nextest.tgz \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.155/cargo-nextest-0.9.155-$TARGET.tar.gz"
+          echo "$SHA256  nextest.tgz" | sha256sum -c -
+          tar -xzf nextest.tgz -C ~/.cargo/bin
+
       # Most of these tests wait for a clock, a retry or another process. At one per processor, the
       # default, Linux's 4 processors sat mostly idle and this step took 20 minutes.
       # 16: Claude 12-27, #3998, seven runs of the daemon's tests passed at 4 to 6 minutes, not 13; measured.
-      # macOS and Windows take their own numbers from the steps above.
+      # A Mac takes its own number from the step above.
       - name: Test
+        if: matrix.os != 'macos-latest'
+        shell: bash
+        # The merge keeper takes out a change whose builds fail the same test in the same job each time. So the slices go by a
+        # test's name (`hash`), which keeps each in its job, all failures are shown, and none is indented, as cargo prints them.
+        # On Windows 8 at once was as quick as 16: Ouroboros 12-31, #5909, one run of all the tests at each; measured.
+        # At 16, 18 of 35 queue builds failed there on tests that wait for a clock, and at 4, 1 of 36: Slugger 12-31, #4627; measured.
         run: >-
-          cargo test --locked ${{ fromJSON('{
-            "all": "--workspace",
-            "daemon-copies": "-p ouro-daemon -- copies::a_",
-            "daemon-more-copies": "-p ouro-daemon -- copies:: --skip copies::a_",
-            "daemon": "-p ouro-daemon -- --skip copies::",
-            "rest": "--workspace --exclude ouro-daemon"
-          }')[matrix.part || 'all'] }} ${{ matrix.os == 'ubuntu-latest' && '-- --test-threads=16' || '' }}
+          cargo nextest run --workspace --locked --partition "hash:${{ matrix.slice }}/$SLICES"
+          --test-threads ${{ matrix.os == 'ubuntu-latest' && 16 || env.RUST_TEST_THREADS || 8 }} --no-fail-fast --no-output-indent
 
-      # Only this disposable-database regression uses SQLite's no-sync file layer.
+      # cargo-nextest leaves these out.
+      - name: Test the examples in the documentation
+        if: matrix.os != 'macos-latest' && matrix.slice == 1
+        run: cargo test --workspace --doc --locked
+
+      - name: Test on a Mac
+        if: matrix.os == 'macos-latest'
+        run: cargo test --workspace --locked
+
+      # In the jobs that run this step, only this disposable-database regression uses SQLite's no-sync file layer.
       # A separate target keeps its SQLite object out of ordinary and release builds.
       - name: Concurrent database opening with native locks and no disk syncs
-        if: ${{ !startsWith(matrix.part, 'daemon') }}
+        if: matrix.slice == 1
         shell: bash
         run: >-
           cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"'
@@ -392,7 +434,7 @@ jobs:
         run: cargo test -p ouro-vault --locked -- --ignored
 
       - name: Acyclic layer & public lockfile check
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && matrix.slice == 1
         run: |
           cargo metadata --locked --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json"
           python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
@@ -401,7 +443,7 @@ jobs:
       # The repository's caches share 10 GB. When every pull request and queue build saved its own, they pushed out
       # main's within minutes, and only main's can be read by all of them (#3074).
       - name: Save main's cargo cache
-        if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && matrix.slice == 1 && steps.cargo.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -568,7 +610,8 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           ASK_FROM: main
-        run: python3 engine/tools/queue_macos.py ask
+          COMMIT: ${{ github.event.merge_group.head_sha }}
+        run: python3 engine/tools/queue_macos.py ask --commit "$COMMIT"
 
   # Says `rust-v2` for this build when a Mac has passed the same engine already, or when it failed above. Otherwise the Mac
   # that passes it says so, whichever build asked for that Mac.

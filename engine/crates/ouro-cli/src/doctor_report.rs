@@ -56,10 +56,13 @@ fn add_updates(
         .ok()
         .and_then(|exe| ouro_daemon::installation::Record::read(&exe))
         .and_then(|record| record.tag);
+    let mut state = crate::auto_update::read_state(home);
+    // Only what launchd's job is doing now, not what one that died left there.
+    state.restarting = crate::auto_update::restarting(state.clone(), launchctl);
     let update = crate::auto_update::line(
         daemon.bundle().agent.auto_update,
         installed.as_deref(),
-        &crate::auto_update::read_state(home),
+        &state,
         crate::updater::default_install_dir()
             .ok()
             .and_then(|dir| crate::previous::hold(&dir, daemon.clock().now_ms()))
@@ -2581,6 +2584,31 @@ pub(crate) fn imessage_week(data: &Value) -> Option<String> {
     Some(line)
 }
 
+/// `lines` as the JSON report lists them. An update puts the old build back when a line that was
+/// green before it is no longer there (`auto_update::restart_one`), so `refusals` and `turns` are
+/// here with nothing to say as well. What wasn't read stays out.
+pub(crate) fn listed(data: &Value, lines: &[Line]) -> Value {
+    let lost = |d: &Value| d["code"] == DATABASE_LOCK_LOST;
+    let read = data["diagnostics"]
+        .as_array()
+        .is_some_and(|found| !found.iter().any(lost));
+    let quiet = [
+        (read, "refusals", "the model refused no turn lately"),
+        (
+            read && data["detached_turns"].is_array(),
+            "turns",
+            "none runs on with nobody waiting for its reply",
+        ),
+    ];
+    let mut listed: Vec<Value> = lines.iter().map(Line::to_json).collect();
+    for (read, area, says) in quiet {
+        if read && !lines.iter().any(|l| l.area == area) {
+            listed.push(Line::green(area, says).to_json());
+        }
+    }
+    Value::Array(listed)
+}
+
 /// The report's lines, read from its JSON alone.
 pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let empty = Vec::new();
@@ -2608,6 +2636,57 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         ));
     }
 
+    // A copy with neither piece has not opted in. Plain doctor prints its setup note
+    // separately, so an intentional uninstall never becomes a recurring fleet alert.
+    if let Some(status) = data["sandbox"].get("windows")
+        && (status["profile"] != false || status["entry"] != false)
+    {
+        let native = &data["sandbox"]["native"];
+        let present = |key: &str| {
+            if status[key] == true {
+                "present"
+            } else {
+                "missing"
+            }
+        };
+        let ready = status["profile"] == true
+            && status["entry"] == true
+            && native["guarantees"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|g| g == "network denial"));
+        let mut says = match status["error"].as_str() {
+            Some(e) => {
+                format!("could not check the AppContainer profile and bundle access entry: {e}")
+            }
+            None => format!(
+                "AppContainer profile {}, bundle access entry {}",
+                present("profile"),
+                present("entry")
+            ),
+        };
+        let unread = status["error"].is_string();
+        if !ready
+            && status["profile"] == true
+            && status["entry"] == true
+            && let Some(why) = native["missing"][0].as_str()
+        {
+            says.push_str(&format!("; {why}"));
+        }
+        let fix = if unread || (status["profile"] == true && status["entry"] == true) {
+            "check this account's bundle access and Windows network isolation, then run `ouro-v2 doctor --bundle <path>` again"
+        } else {
+            "run `ouro-v2 doctor --bundle <path> --windows-shell install` in the account that runs this copy"
+        };
+        out.push(Line {
+            area: "shell".into(),
+            says,
+            ok: ready,
+            unread,
+            fix: (!ready).then(|| fix.into()),
+            actor: (!ready).then(|| "agent-runnable".into()),
+            ..Line::default()
+        });
+    }
     for s in data["senses"].as_array().unwrap_or(&empty) {
         let area = text(&s["sense"]);
         out.push(if s["ok"] == json!(true) {
@@ -4567,6 +4646,29 @@ for line in sys.stdin:
                 .unwrap()
                 .contains("--provider github-copilot --second")
         );
+    }
+
+    #[test]
+    fn the_lines_an_update_compares_stay_when_they_have_nothing_to_say() {
+        let areas = |d: &Value| -> Vec<(String, bool)> {
+            let all = listed(d, &lines(d));
+            let named = all.as_array().unwrap().iter();
+            let named = named.filter(|l| l["area"] == "turns" || l["area"] == "refusals");
+            named.map(|l| (text(&l["area"]), l["ok"] == true)).collect()
+        };
+        let both = vec![("refusals".to_string(), true), ("turns".to_string(), true)];
+        let busy = json!({
+            "diagnostics": [{"code": "turn_refused", "severity": "info", "message": "m", "repair": "r"}],
+            "detached_turns": [{"agent": "a", "session": "cli", "state": "running", "running_ms": 1}],
+        });
+        assert_eq!(areas(&busy), both);
+        let quiet = json!({"diagnostics": [], "detached_turns": []});
+        assert_eq!(areas(&quiet), both);
+        // A daemon that couldn't be asked says nothing about its turns.
+        assert_eq!(areas(&json!({"diagnostics": []})), both[..1]);
+        // With the database's lock lost, nothing else was read.
+        let lost = json!({"diagnostics": [{"code": DATABASE_LOCK_LOST}], "detached_turns": []});
+        assert!(areas(&lost).is_empty());
     }
 
     #[test]

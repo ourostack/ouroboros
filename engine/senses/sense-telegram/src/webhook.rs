@@ -1,6 +1,7 @@
 //! Authenticated Telegram webhook server + long-polling `getUpdates` loop.
 
 use crate::api::TelegramApi;
+use crate::files::Files;
 use crate::outbound::{TelegramHandler, lock};
 use crate::update::{ParsedUpdate, parse_update};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -68,6 +69,7 @@ pub struct Webhook {
     secret: String,
     api: Arc<TelegramApi>,
     handler: Arc<TelegramHandler>,
+    files: Files,
     sink: Arc<dyn InboundSink>,
     telemetry: Arc<dyn TelemetrySink>,
     seen: std::sync::Mutex<DedupeRing>,
@@ -78,6 +80,7 @@ impl Webhook {
         secret: String,
         api: Arc<TelegramApi>,
         handler: Arc<TelegramHandler>,
+        files: Files,
         sink: Arc<dyn InboundSink>,
         telemetry: Arc<dyn TelemetrySink>,
     ) -> Self {
@@ -85,6 +88,7 @@ impl Webhook {
             secret,
             api,
             handler,
+            files,
             sink,
             telemetry,
             seen: std::sync::Mutex::new(DedupeRing::new(4096)),
@@ -122,6 +126,7 @@ impl Webhook {
             update_id,
             mut params,
             callback_query_id,
+            file,
         } = parsed
         else {
             return (200, None, "ignored");
@@ -130,6 +135,9 @@ impl Webhook {
             return (200, None, "duplicate");
         }
         resolve_tokenized_callback(&self.handler, &mut params);
+        if file.is_some_and(|file| !self.files.attach(update_id, &file, &mut params)) {
+            return (503, None, "stopping");
+        }
         match self.sink.send_inbound(&params) {
             Ok(_) => {
                 lock(&self.seen).insert(update_id);
@@ -265,6 +273,7 @@ pub fn run_poll_loop(
     store: &OffsetFile<Offset>,
     api: &TelegramApi,
     handler: &TelegramHandler,
+    files: &Files,
     sink: &Arc<dyn InboundSink>,
     telemetry: &Arc<dyn TelemetrySink>,
     timeout_secs: u64,
@@ -310,8 +319,12 @@ pub fn run_poll_loop(
                             update_id,
                             mut params,
                             callback_query_id,
+                            file,
                         } => {
                             resolve_tokenized_callback(handler, &mut params);
+                            if file.is_some_and(|f| !files.attach(update_id, &f, &mut params)) {
+                                return;
+                            }
                             if sink.send_inbound(&params).is_ok() {
                                 if let Some(cq) = callback_query_id.as_deref() {
                                     api.answer_callback_query(cq, Some("Received"));

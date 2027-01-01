@@ -565,6 +565,12 @@ const COMMANDS: &[Command] = &[
         flags: &[
             BUNDLE,
             AGENT,
+            #[cfg(windows)]
+            Flag::enum_opt(
+                "windows-shell",
+                &["install", "uninstall"],
+                "With --bundle only: add or remove this copy's AppContainer profile and folder access entry for foreground commands",
+            ),
             Flag::bool_opt(
                 "probe",
                 "Also call each model in each lane's chain (its own and each providerFallback) once, live, with a one-line request",
@@ -993,7 +999,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "memory search",
         aliases: &[],
-        summary: "Search what the agent remembers as its recall_memory tool does: every word newest first, then warnings and close matches, cited, secrets redacted",
+        summary: "Search what the agent remembers by its words, as its recall_memory tool does before a model reads the closest: every word newest first, then warnings and close matches, cited, secrets redacted",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -1326,7 +1332,7 @@ const COMMANDS: &[Command] = &[
             BUNDLE,
             Flag::bool_opt(
                 "at-lull",
-                "Set by the launchd job a daemon starts while autoUpdate is on: look for a newer release every minute, install it at a lull in every agent this install starts (at once when it is urgent, and after 24 hours anyway), restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
+                "Set by the launchd job a daemon starts while autoUpdate is on: look for a newer release every minute, install it at a lull in every agent this install starts (at once when it is urgent, and after 3 minutes anyway, though never during a phone call), restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
             ),
         ],
         refusals: &["unsupported_target", "rate_limited", "checksum_mismatch", "update_failed"],
@@ -2304,6 +2310,11 @@ pub(crate) fn live_client_for(root: &Path) -> Option<Reach> {
 /// (ourostack/ouroboros#3540), a guess: Slugger asked for an answer straight away, and a health
 /// check takes milliseconds.
 pub(crate) const SOON: Duration = Duration::from_secs(2);
+
+/// How long `status` gives a daemon that has just missed [`SOON`] to take the use, and then to say
+/// it counted it. A request it took stays with it, to be counted once it gets there. Copilot chose
+/// 100 ms on 2026-12-28 (ourostack/ouroboros#4710), a guess: the person has waited long enough.
+const LEFT_WITH_A_SILENT_DAEMON: Duration = Duration::from_millis(100);
 
 /// How long a daemon that runs and doesn't answer is waited for. Lane work-stays-on-its-mac chose a
 /// minute on 2026-12-24 (ourostack/ouroboros#3529), a guess: a Mac with load averages above 100 took
@@ -3536,6 +3547,55 @@ fn spawn_detached_daemon(
     }
 }
 
+/// How long `down` waits for the stopped daemon's process to be gone before it tells the agent's
+/// other machines. 20 s: worker 3590 2026-12-29, a daemon a signal ends is gone in about one, and
+/// `ouro stop` gives `down` 2 minutes in all; a guess.
+const ENDS_WITHIN: Duration = Duration::from_secs(20);
+
+/// Tells the agent's other machines that it stopped here. The daemon does so itself only when it
+/// is asked to stop: the signal launchd and systemd send ends it at once. Gives what to add to
+/// `down`'s answer, and the same as data: `told`, `not_yet`, `not_told`, or null when
+/// there is nothing to tell.
+fn tell_other_machines(
+    daemon: &Daemon,
+    ending: Option<&ouro_daemon::DaemonDescriptor>,
+) -> (String, Value) {
+    let root = daemon.bundle().root();
+    let end = Instant::now() + ENDS_WITHIN;
+    while let Some(desc) = ending.filter(|desc| !process_exited(desc)) {
+        if Instant::now() >= end {
+            return (
+                format!(
+                    " It is still finishing (pid {}), and leaves word for any other machine of its as it ends.",
+                    desc.pid
+                ),
+                json!("not_yet"),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Someone may start it again meanwhile, and then it hasn't stopped.
+    let gone = || {
+        !Startup::in_progress(root)
+            && read_descriptor(root).is_none_or(|desc| process_exited(&desc))
+    };
+    match ouro_daemon::heart::copies::say_stopped(daemon, &gone) {
+        Ok(true) => (
+            " Any other machine of its can see that it stopped.".into(),
+            json!("told"),
+        ),
+        Ok(false) => (String::new(), Value::Null),
+        Err(why) => (
+            format!(
+                " It couldn't leave word for another machine of its ({}), which would wait for it as if it had gone quiet. Run `{TOOL_NAME} down {}` again to leave it.",
+                daemon.redactor().redact(&why),
+                shortest_name(root)
+            ),
+            json!("not_told"),
+        ),
+    }
+}
+
 /// `sentence` after a line that ends without a full stop.
 fn after(sentence: &str) -> String {
     let stop = if sentence.is_empty() { "" } else { "." };
@@ -3596,12 +3656,14 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         String::new()
     };
     let Some(desc) = read_descriptor(root) else {
+        let (heard, other_machines) = tell_other_machines(daemon, None);
+        let stays = stays + &heard;
         let mut out = OutcomeBuilder::done(
             "down",
             format!("Daemon for `{agent}` is not running.{stays}"),
         );
         out.data = Some(
-            json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent, "systemd_unit": systemd_unit}),
+            json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent, "systemd_unit": systemd_unit, "other_machines": other_machines}),
         );
         out.next = vec![next_step(
             format!("{TOOL_NAME} up --bundle {} --json", root.display()),
@@ -3681,6 +3743,10 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     }
     #[cfg(not(windows))]
     ouro_daemon::remove_descriptor(root, desc.pid);
+    // One that was gone before may have left its process id to another program.
+    let ending = (shut_ok || by_service).then_some(&desc);
+    let (heard, other_machines) = tell_other_machines(daemon, ending);
+    let stays = stays + &heard;
     let mut out = OutcomeBuilder::done(
         "down",
         if was_running {
@@ -3711,6 +3777,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         "was_running": was_running,
         "launch_agent": launch_agent,
         "systemd_unit": systemd_unit,
+        "other_machines": other_machines,
     }));
     out.next = vec![next_step(
         format!("{TOOL_NAME} up --bundle {} --json", root.display()),
@@ -4334,7 +4401,13 @@ fn restart_in(
     out: &mut OutcomeBuilder,
     text: &mut String,
 ) {
-    let engine = dir.join(format!("{TOOL_NAME}{}", std::env::consts::EXE_SUFFIX));
+    let engine = match updater::current_main_binary() {
+        Ok(main) => dir.join(main),
+        Err(why) => {
+            text.push_str(&format!(". Agents were not restarted: {why}"));
+            return;
+        }
+    };
     let build = ouro_daemon::installation::Record::read(&engine).map(|r| r.commit);
     let Some(commit) = build.filter(|c| !c.is_empty()) else {
         return;
@@ -5178,7 +5251,17 @@ fn execute(
                     how: "verified archive SHA-256 against SHA256SUMS.txt and atomically swapped binaries".into(),
                 };
                 out.data = Some(ins.to_json());
-                let binary = ins.install_dir.join(target.main_binary_name());
+                let binary = match updater::current_main_binary() {
+                    Ok(name) => ins.install_dir.join(name),
+                    Err(problem) => {
+                        return Ok(refused(Box::new(failure(
+                            "update",
+                            "update_failed",
+                            problem,
+                            "check the running native executable".into(),
+                        ))));
+                    }
+                };
                 let invoke = if cfg!(windows) { "& " } else { "" };
                 out.next = vec![next_step(
                     format!(
@@ -5194,7 +5277,7 @@ fn execute(
                 }
             }
             Ok(updater::UpdateResult::InstalledUnpacked(ins)) => {
-                let binary = ins.install_dir.join(target.main_binary_name());
+                let binary = ins.install_dir.join(&ins.main);
                 let again = runnable_command(&update_command(p, None), &binary);
                 let mut text = format!(
                     "installed ouro-v2 {} in {} ({} programs), the release unpacked in {}. A newer one couldn't be looked for or downloaded: {}. To check later, run `{again}`",
@@ -5291,6 +5374,21 @@ fn execute(
             problem: "`--sense` can't be combined with `--replacing`".into(),
             fix: "leave out `--replacing` to restart only one sense".into(),
             valid: vec!["--sense".into(), "--agent".into(), "--bundle".into()],
+        });
+    }
+    #[cfg(windows)]
+    if p.command == "doctor"
+        && has(p, "windows-shell")
+        && (!has(p, "bundle")
+            || p.flags
+                .keys()
+                .any(|k| !matches!(k.as_str(), "bundle" | "windows-shell")))
+    {
+        return Err(Usage {
+            thing: "--windows-shell".into(),
+            problem: "install or uninstall only for one explicit bundle".into(),
+            fix: "run `ouro-v2 doctor --bundle <path> --windows-shell install` or replace install with uninstall".into(),
+            valid: vec!["--bundle".into(), "--windows-shell".into()],
         });
     }
     if p.command == "doctor"
@@ -5755,6 +5853,37 @@ fn execute_for_bundle(
         "cancel" => cancel_cli::run(p, &daemon),
         "flight" => flight_cli::run(p, &daemon, stdout),
         "peer-board" => peer_board_cli::run(&daemon, agent),
+        #[cfg(windows)]
+        "doctor" if has(p, "windows-shell") => {
+            let root = daemon.bundle().root();
+            let install = flag(p, "windows-shell") == Some("install");
+            let result = if install {
+                ouro_daemon::install_windows_shell(root)
+            } else {
+                ouro_daemon::uninstall_windows_shell(root)
+            };
+            match result {
+                Ok(status) => {
+                    let action = if install { "installed" } else { "removed" };
+                    let text = format!(
+                        "{agent}: {action} the Windows shell profile and bundle access entry"
+                    );
+                    let mut out = OutcomeBuilder::done("doctor", &text);
+                    out.data = Some(json!({"sandbox": {"windows": status}}));
+                    ExecResult::Outcome {
+                        outcome: Box::new(out),
+                        text,
+                    }
+                }
+                Err(e) => refused(Box::new(failure(
+                    "doctor",
+                    "fix_failed",
+                    format!("Windows shell: {e}"),
+                    "check `ouro-v2 doctor --bundle <path>` in the account that runs this copy"
+                        .into(),
+                ))),
+            }
+        }
         "doctor" if has(p, "fix") => {
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
         }
@@ -5767,10 +5896,20 @@ fn execute_for_bundle(
             let lines = doctor_report::lines(&data);
             let red = lines.iter().filter(|l| !l.ok).count();
             data["ok"] = json!(red == 0);
-            data["lines"] = Value::Array(lines.iter().map(doctor_report::Line::to_json).collect());
+            data["lines"] = doctor_report::listed(&data, &lines);
             let ok = red == 0;
             let summary = doctor_report::headline(&lines);
             let text = doctor_report::render(&agent, &lines).join("\n");
+            #[cfg(windows)]
+            let text = if data["sandbox"]["windows"]["profile"] == false
+                && data["sandbox"]["windows"]["entry"] == false
+            {
+                format!(
+                    "{text}\n  shell: AppContainer profile missing, bundle access entry missing. To install both, run `ouro-v2 doctor --bundle <path> --windows-shell install`."
+                )
+            } else {
+                text
+            };
             let text = if repairs > 0 {
                 format!(
                     "{text}\n  {} ready: `{TOOL_NAME} doctor --fix --dry-run` lists them, `{TOOL_NAME} doctor --fix` makes them",
@@ -7565,11 +7704,11 @@ pub fn run_printing(
             if about_default_agent(command, args) {
                 let _ = resolve_bundle_dir(&refused);
             }
-            record_cli_use(&refused, out.exit);
+            record_cli_use(&refused, out.exit, SOON);
             return out;
         }
     };
-    let mut counted = true;
+    let mut count_within = Some(SOON);
     let out = match execute(&parsed, stdin, stdout) {
         Ok(ExecResult::ProtocolDone) => Output {
             stdout: String::new(),
@@ -7591,13 +7730,16 @@ pub fn run_printing(
         },
         Ok(ExecResult::Outcome { mut outcome, text } | ExecResult::Exact { mut outcome, text }) => {
             let text = name_agent_in_follow_ups(&parsed, &mut outcome, text);
-            // Only the daemon that answered can count this use. A stale address
-            // must not delay a startup report or receive a write.
-            counted = parsed.command != "status"
-                || outcome
-                    .data
-                    .as_ref()
-                    .is_some_and(|d| d["daemon_addr"].is_string());
+            if parsed.command == "status" {
+                let data = outcome.data.as_ref();
+                // Only a running daemon can count this use. One that is starting or gone
+                // is not asked. A failed status doesn't say which, so it isn't counted (#5258).
+                if !data.is_some_and(|d| d["daemon_running"] == true) {
+                    count_within = None;
+                } else if data.is_some_and(|d| d["daemon_silent"].is_object()) {
+                    count_within = Some(LEFT_WITH_A_SILENT_DAEMON);
+                }
+            }
             render_outcome(&outcome, text, parsed.json)
         }
         Err(mut u) => {
@@ -7608,8 +7750,8 @@ pub fn run_printing(
         }
     };
     print(&out);
-    if counted {
-        record_cli_use(&parsed, out.exit);
+    if let Some(wait) = count_within {
+        record_cli_use(&parsed, out.exit, wait);
     }
     out
 }
@@ -7781,8 +7923,8 @@ pub(crate) fn name_agent_in_commands(text: &str, who: &str) -> String {
 /// Counts a command about an agent in that agent's usage ledger (`ouro-v2 ax usage`): a refusal or
 /// failure is an error; a command that ran and reported findings worked. The running daemon
 /// is the ledger's one writer, so with no daemon up the use goes uncounted and the CLI never
-/// writes the database itself.
-fn record_cli_use(p: &Parsed, exit: i32) {
+/// writes the database itself. The daemon is given `wait` to say it did.
+fn record_cli_use(p: &Parsed, exit: i32, wait: Duration) {
     if (p.command == "help" && exit == EXIT_DONE)
         || (p.command == "up" && has(p, "foreground") && exit == EXIT_ERROR)
     {
@@ -7802,7 +7944,7 @@ fn record_cli_use(p: &Parsed, exit: i32) {
         return;
     }
     // A slow daemon counts it later; the person has their answer and shouldn't wait for that.
-    let client = ControlClient::from_descriptor(&desc).with_read_timeout(SOON);
+    let client = ControlClient::from_descriptor(&desc).within(wait);
     let _ = client.record_use(
         "cli",
         &p.command,

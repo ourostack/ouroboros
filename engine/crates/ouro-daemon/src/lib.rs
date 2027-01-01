@@ -136,9 +136,9 @@ pub use heart::scheduler::{
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
 };
-#[cfg(windows)]
-pub use ouro_sandbox::observe_foreground_exit;
 pub use ouro_sandbox::{booted_at, holds_lock, stop_foreground, stop_if_told, watch_for_stop};
+#[cfg(windows)]
+pub use ouro_sandbox::{install_windows_shell, observe_foreground_exit, uninstall_windows_shell};
 pub use ouro_sense_sdk::ActionName;
 pub use proprioception::now_board::{SessionWith, who_sessions_are_with};
 pub use providers::{
@@ -1210,6 +1210,8 @@ pub struct Daemon {
     handed_lanes: std::sync::OnceLock<Vec<LaneName>>,
     /// Shared runner slot populated once `SharedState` initializes (uses `Weak` to avoid cycles).
     habit_runner_slot: HabitRunnerSlot,
+    /// What a minder outside goes by when this daemon is slow to answer.
+    progress: heart::progress::Progress,
     /// Whether this process is the agent's daemon. A command that runs one turn itself isn't.
     serves: AtomicBool,
     foreground: Option<Arc<interruptions::Foreground>>,
@@ -2690,17 +2692,21 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
     }
 }
 
-/// Answers sampling for bundle MCP servers configured with `"sampling": true`, on the inner lane's
-/// model (the outward lane's when the inner lane names none).
+/// Answers sampling for bundle MCP servers configured with `"sampling": true`, and reads memories
+/// for a search, on the model the inner lane has now (the outward lane's when it names none).
 fn lane_sampler(
-    bundle: &Bundle,
+    live: &Arc<Mutex<Arc<providers::LiveLanes>>>,
     lanes: &Arc<Mutex<Option<LaneExecutorRegistry>>>,
-) -> Arc<dyn ouro_mcp::ClientHandler> {
-    let model = [LaneName::Inner, LaneName::Outward]
-        .into_iter()
-        .find_map(|lane| bundle.agent.lane(lane).model.clone())
-        .unwrap_or_default();
-    Arc::new(sampling::LaneSampler::new(Arc::clone(lanes), model))
+) -> Arc<sampling::LaneSampler> {
+    let live = Arc::clone(live);
+    let model = move || {
+        let live = Arc::clone(&live.lock().unwrap_or_else(PoisonError::into_inner));
+        [LaneName::Inner, LaneName::Outward]
+            .into_iter()
+            .find_map(|lane| live.agent.lane(lane).model.clone())
+            .unwrap_or_default()
+    };
+    Arc::new(sampling::LaneSampler::following(Arc::clone(lanes), model))
 }
 
 impl Daemon {
@@ -2717,6 +2723,8 @@ impl Daemon {
         };
         let credentials = Arc::new(credentials);
         let lanes = Arc::new(Mutex::new(None));
+        let live_lanes = providers::LiveLanes::new(bundle.agent.clone());
+        let live_lanes = Arc::new(Mutex::new(Arc::new(live_lanes)));
         let sink = Arc::new(surface_usage::LedgerSink::new(Arc::clone(&redactor)));
         let mcp_tools = Arc::new(
             McpClientTools::from_bundle(
@@ -2724,12 +2732,10 @@ impl Daemon {
                 Arc::clone(&credentials),
                 Arc::clone(&redactor),
             )
-            .with_sampler(lane_sampler(&bundle, &lanes))
+            .with_sampler(lane_sampler(&live_lanes, &lanes))
             .with_startup_log(Arc::new(EchoSink::stderr(sink.clone(), Level::Info))),
         );
         let sense_host = Arc::new(Mutex::new(None));
-        let live_lanes = providers::LiveLanes::new(bundle.agent.clone());
-        let live_lanes = Arc::new(Mutex::new(Arc::new(live_lanes)));
         Ok(Self {
             live_lanes,
             watcher: Arc::new(Mutex::new(BundleWatcher::new(bundle.clone()))),
@@ -2764,6 +2770,7 @@ impl Daemon {
             lane_lookup: Mutex::new(None),
             handed_lanes: std::sync::OnceLock::new(),
             habit_runner_slot: HabitRunnerSlot::new(),
+            progress: heart::progress::Progress::default(),
             serves: AtomicBool::new(false),
             foreground: None,
             stopping: CancelToken::new(),
@@ -3003,7 +3010,7 @@ impl Daemon {
             Arc::clone(&self.credentials),
             Arc::clone(&self.redactor),
         )
-        .with_sampler(lane_sampler(self.bundle(), &lanes))
+        .with_sampler(lane_sampler(&self.live_lanes, &lanes))
         .with_before_start(self.desk_restorer())
         .without_stderr_files()
     }
@@ -3045,7 +3052,7 @@ impl Daemon {
                 Arc::clone(&self.credentials),
                 Arc::clone(&self.redactor),
             )
-            .with_sampler(lane_sampler(self.bundle(), &self.lanes))
+            .with_sampler(lane_sampler(&self.live_lanes, &self.lanes))
             .with_before_start(self.desk_restorer())
             .with_startup_log(Arc::new(EchoSink::stderr(
                 self.telemetry_sink(),
@@ -3097,7 +3104,8 @@ impl Daemon {
     }
 
     pub fn sandbox(&self) -> &Arc<Sandbox> {
-        self.sandbox.get_or_init(|| Arc::new(Sandbox::detect()))
+        self.sandbox
+            .get_or_init(|| Arc::new(Sandbox::for_bundle(self.bundle().root())))
     }
 
     pub fn telemetry_sink(&self) -> Arc<dyn TelemetrySink> {
@@ -3210,6 +3218,10 @@ impl Daemon {
                 skills: Arc::new(extensions.skills.clone()),
                 mcp_tools: Arc::clone(&self.mcp_tools),
                 event_relay: senses::events::Relay::of(self),
+                reader: Some(Arc::new(hands::memory_reader::MemoryReader::new(
+                    lane_sampler(&self.live_lanes, &self.lanes),
+                    self.telemetry_sink(),
+                ))),
                 runtime_info: self.runtime_introspection(),
                 session_locks: Arc::clone(&self.session_locks),
                 steering: Some(Arc::clone(&self.steering)),
@@ -4005,10 +4017,18 @@ impl Daemon {
             "plugin_diagnostics": plugin_problems,
             "skill_notes": self.extensions().skill_notes,
             "mcp_diagnostics": self.mcp_tools.diagnostics(),
-            "sandbox": self.sandbox().capabilities().to_json(),
+            "sandbox": self.sandbox().current_capabilities().to_json(),
             "summary": counts(&diagnostics),
             "hooks": hooks,
         });
+        #[cfg(windows)]
+        {
+            out["sandbox"]["windows"] =
+                match ouro_sandbox::windows_shell_status(self.bundle().root()) {
+                    Ok(status) => json!(status),
+                    Err(e) => json!({"error": e.to_string()}),
+                };
+        }
         if let Some(health) = imessage_health_json {
             out["imessage_health"] = health;
         }
@@ -7689,8 +7709,10 @@ impl Daemon {
                 Some(provider),
                 self.clock.now_ms(),
                 desk.as_ref(),
+                Some(key),
+                &self.redactor,
             ) {
-                push_line(&mut evidence, &self.redactor.redact_elsewhere(&text));
+                push_line(&mut evidence, &text);
             }
             preparation.next(Phase::Context);
         }
@@ -10804,6 +10826,36 @@ mod waiting_tests {
         assert!(waiting(&stranger, 0).unwrap().who.is_none());
         assert!(waiting(&TurnRequest::new("s", "hi"), 0).is_none());
         assert!(!seen_as_written(&group) && !seen_as_written(&stranger));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod lane_sampler_tests {
+    use super::*;
+
+    #[test]
+    fn a_model_the_owner_changes_is_the_next_one_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("synthetic.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            r#"{"name":"synthetic","outward":{"provider":"synthetic","model":"outward-1"},"inner":{"provider":"synthetic","model":"inner-1"}}"#,
+        )
+        .unwrap();
+        let mut agent = Bundle::load(&root).unwrap().agent;
+        let live =
+            |agent: &ouro_mind::AgentConfig| Arc::new(providers::LiveLanes::new(agent.clone()));
+        let lanes = Arc::new(Mutex::new(live(&agent)));
+        let sampler = lane_sampler(&lanes, &Arc::new(Mutex::new(None)));
+        assert_eq!(sampler.model(), "inner-1");
+        agent.inner.model = Some("inner-2".into());
+        *lanes.lock().unwrap() = live(&agent);
+        assert_eq!(sampler.model(), "inner-2");
+        agent.inner.model = None;
+        *lanes.lock().unwrap() = live(&agent);
+        assert_eq!(sampler.model(), "outward-1");
     }
 }
 

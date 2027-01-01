@@ -1,13 +1,24 @@
-//! Windows. A Job Object gives process-tree termination; this build sets no memory limit on it,
-//! and it is not network isolation. Filesystem and network confinement need an AppContainer
-//! launch (and, for the network, a firewall rule scoped to the container SID). This build ships
-//! no native AppContainer launcher, so the probe reports those guarantees as missing and a
-//! profile that needs them fails closed (or falls back to a verified container).
+//! Windows. A Job Object ends the process tree. It sets no memory limit here and grants no
+//! network isolation. Only a bundle-bound shell can launch in an AppContainer without
+//! network capabilities.
 
+#[cfg(windows)]
 use crate::exec::Launch;
 use crate::probe::WindowsProbe;
-use crate::spec::{CommandSpec, SandboxError, SandboxSpec};
+use crate::spec::SandboxError;
+#[cfg(windows)]
+use crate::spec::{CommandSpec, SandboxSpec};
 
+#[cfg(windows)]
+use crate::{BackendKind, winlaunch};
+#[cfg(windows)]
+use ouro_core::CancelToken;
+#[cfg(windows)]
+use std::os::windows::io::{AsHandle, BorrowedHandle};
+#[cfg(windows)]
+use std::time::Instant;
+#[cfg(windows)]
+use std::{io, process::ExitStatus};
 #[cfg(windows)]
 use windows_spawn::{Command, Job, SpawnOptions, Stdio, SuspendedChild};
 
@@ -23,6 +34,85 @@ pub(crate) fn unconfined_command(cmd: &CommandSpec) -> std::process::Command {
         command.args(&cmd.args);
     }
     command
+}
+
+#[cfg(windows)]
+pub(crate) enum Prepared {
+    Ordinary(SuspendedChild),
+    Confined(winlaunch::Suspended),
+}
+
+#[cfg(windows)]
+impl AsHandle for Prepared {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        match self {
+            Self::Ordinary(child) => child.as_handle(),
+            Self::Confined(child) => child.as_handle(),
+        }
+    }
+}
+
+#[cfg(windows)]
+enum Process {
+    Ordinary(windows_spawn::Child),
+    Confined(winlaunch::Process),
+}
+
+#[cfg(windows)]
+pub(crate) struct Child {
+    process: Process,
+    pub stdout: Option<Box<dyn io::Read + Send>>,
+    pub stderr: Option<Box<dyn io::Read + Send>>,
+}
+
+#[cfg(windows)]
+impl Prepared {
+    pub fn resume(self) -> io::Result<Child> {
+        match self {
+            Self::Ordinary(child) => {
+                let mut child = child.resume()?;
+                Ok(Child {
+                    stdout: child.stdout.take().map(|s| Box::new(s) as _),
+                    stderr: child.stderr.take().map(|s| Box::new(s) as _),
+                    process: Process::Ordinary(child),
+                })
+            }
+            Self::Confined(child) => {
+                let (process, stdout, stderr) = child.resume()?;
+                Ok(Child {
+                    process: Process::Confined(process),
+                    stdout: Some(Box::new(stdout)),
+                    stderr: Some(Box::new(stderr)),
+                })
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Child {
+    pub fn id(&self) -> u32 {
+        match &self.process {
+            Process::Ordinary(p) => p.id(),
+            Process::Confined(p) => p.pid,
+        }
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        match &mut self.process {
+            Process::Ordinary(p) => p.try_wait(),
+            Process::Confined(p) => p.wait(0),
+        }
+    }
+
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        match &mut self.process {
+            Process::Ordinary(p) => p.wait(),
+            Process::Confined(p) => p
+                .wait(windows_sys::Win32::System::Threading::INFINITE)?
+                .ok_or_else(|| io::Error::other("could not confirm command exit")),
+        }
+    }
 }
 
 /// PROC_THREAD_ATTRIBUTE_JOB_LIST puts the child in the job as part of CreateProcess.
@@ -68,14 +158,22 @@ pub(crate) fn prepare_foreground(
     launch: &Launch,
     cancel: &ouro_core::CancelToken,
     deadline: std::time::Instant,
-) -> std::io::Result<(SuspendedChild, Job, Option<crate::winjob::Observer>)> {
+) -> std::io::Result<(Prepared, Job, Option<crate::winjob::Observer>)> {
     let scope = cancel.foreground_scope();
     let observation = scope.map(|_| Job::create()).transpose()?;
-    let (child, job) = create_suspended(
-        &launch.command,
-        launch.windows_shell_source.as_deref(),
-        observation.as_ref(),
-    )?;
+    let (child, job) = if launch.backend == BackendKind::Windows {
+        let job = Job::create()?;
+        job.set_kill_on_close(true)?;
+        let child = winlaunch::create(launch, &job, observation.as_ref())?;
+        (Prepared::Confined(child), job)
+    } else {
+        let (child, job) = create_suspended(
+            &launch.command,
+            launch.windows_shell_source.as_deref(),
+            observation.as_ref(),
+        )?;
+        (Prepared::Ordinary(child), job)
+    };
     let observer = scope
         .zip(observation)
         .map(|(scope, outer)| crate::winjob::Observer::start(scope, outer, cancel, deadline))
@@ -83,7 +181,7 @@ pub(crate) fn prepare_foreground(
     Ok((child, job, observer))
 }
 
-pub struct RealWindowsProbe;
+pub struct RealWindowsProbe(pub bool);
 
 impl WindowsProbe for RealWindowsProbe {
     fn process_tree_kill(&self) -> bool {
@@ -91,15 +189,15 @@ impl WindowsProbe for RealWindowsProbe {
     }
 
     fn app_container(&self) -> bool {
-        false
+        self.0
     }
 
     fn restricted_token(&self) -> bool {
-        false
+        self.0
     }
 
     fn firewall_rule(&self) -> bool {
-        false
+        self.0
     }
 
     fn job_memory_limit(&self) -> bool {
@@ -107,13 +205,171 @@ impl WindowsProbe for RealWindowsProbe {
     }
 }
 
-pub fn prepare(_spec: &SandboxSpec, _cmd: &CommandSpec) -> Result<Launch, SandboxError> {
-    Err(SandboxError::Unavailable {
-        missing: vec![
-            "windows: this build has no native AppContainer launcher; use the container backend"
-                .into(),
-        ],
+#[cfg(windows)]
+pub(crate) struct Root {
+    pinned: Result<(std::path::PathBuf, crate::WindowsFile), SandboxError>,
+    checked: std::sync::OnceLock<()>,
+}
+
+#[cfg(windows)]
+impl Root {
+    pub fn new(root: &std::path::Path) -> Self {
+        let pinned = crate::appcontainer::real_directory(root)
+            .map_err(|e| unavailable(&e.to_string()))
+            .and_then(|path| {
+                let id = crate::windows_file(&path).map_err(|e| unavailable(&e.to_string()))?;
+                Ok((path, id))
+            });
+        Self {
+            pinned,
+            checked: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub fn path(&self) -> Result<&std::path::Path, SandboxError> {
+        let (path, id) = self.pinned.as_ref().map_err(Clone::clone)?;
+        if crate::windows_file(path).ok().as_ref() != Some(id) {
+            return Err(unavailable("bundle directory changed or is unavailable"));
+        }
+        Ok(path)
+    }
+
+    fn check(&self, admission: Option<(&CancelToken, Instant)>) -> Result<(), SandboxError> {
+        let root = self.path()?;
+        crate::appcontainer::Bundle::open(root, false)
+            .and_then(|bundle| bundle.verify())
+            .map_err(|e| unavailable(&e.to_string()))?;
+        if self.checked.get().is_none() {
+            canary(root, admission)?;
+            let _ = self.checked.set(());
+        }
+        Ok(())
+    }
+
+    pub fn report(&self, admission: Option<(&CancelToken, Instant)>) -> crate::BackendReport {
+        let check = self.check(admission);
+        let mut report = crate::windows_report(&RealWindowsProbe(check.is_ok()));
+        if let Err(e) = check {
+            let detail = match e {
+                SandboxError::Unavailable { missing } => missing.join("; "),
+                other => other.to_string(),
+            };
+            for g in [
+                crate::Guarantee::FilesystemScope,
+                crate::Guarantee::NetworkScope,
+            ] {
+                report.missing.insert(g, detail.clone());
+            }
+        } else {
+            report.notes.push("LPAC without network capabilities; loopback connection denied. Foreground only, no access to bundle contents.".into());
+        }
+        report
+    }
+}
+
+#[cfg(windows)]
+fn canary(
+    root: &std::path::Path,
+    admission: Option<(&CancelToken, Instant)>,
+) -> Result<(), SandboxError> {
+    use std::net::TcpListener;
+    // This change, 2026-12-27: loopback should fail immediately. Allow 3 s for curl and
+    // 10 s overall for a cold process start; a timeout is not proof of denial.
+    let spec = SandboxSpec::locked_down("Windows isolation check").timeout_ms(10_000);
+    let cancel = admission
+        .map(|(token, _)| token.clone())
+        .unwrap_or_default();
+    let deadline = admission.map(|(_, end)| end);
+    let run = |text: &str| {
+        let launch = prepare(root, &spec, &CommandSpec::windows_shell(text, root))?;
+        let out = crate::exec::run_until(launch, false, &spec.limits, &cancel, None, deadline)?;
+        if out.cancelled
+            || cancel.is_cancelled()
+            || deadline.is_some_and(|end| Instant::now() >= end)
+        {
+            return Err(unavailable("isolation check cancelled or out of time"));
+        }
+        Ok(out)
+    };
+    // Compare as Unicode inside cmd. Its redirected stdout uses the system code page.
+    let here = run(r#"if /i "%CD%"=="%PWD%" (echo here) else (exit /b 1)"#)?;
+    if here.exit_code != Some(0) || here.timed_out || here.stdout.trim() != "here" {
+        return Err(unavailable(&format!(
+            "cmd could not confirm the bundle working directory (exit {:?}): {}",
+            here.exit_code,
+            here.stderr.trim()
+        )));
+    }
+    // `ver` never consumes stdin. Redirection must not be able to open even the known
+    // existing bundle manifest, and no file contents are printed or copied.
+    let read = run("ver <agent.json")?;
+    if read.exit_code != Some(1) || read.timed_out {
+        return Err(unavailable(
+            "could not confirm denial of bundle file access",
+        ));
+    }
+    let error = |e: io::Error| unavailable(&format!("cannot check network isolation: {e}"));
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(error)?;
+    listener.set_nonblocking(true).map_err(error)?;
+    let addr = listener.local_addr().map_err(error)?;
+    let command = format!("curl.exe -q --max-time 3 http://{addr}/");
+    let result = run(&command)?;
+    if result.exit_code != Some(7)
+        || result.timed_out
+        || !matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    {
+        return Err(unavailable(&format!(
+            "could not confirm network denial (curl exit {:?}): {}",
+            result.exit_code,
+            result.stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn prepare(
+    root: &std::path::Path,
+    spec: &SandboxSpec,
+    cmd: &CommandSpec,
+) -> Result<Launch, SandboxError> {
+    let cwd =
+        crate::appcontainer::real_directory(&cmd.cwd).map_err(|e| unavailable(&e.to_string()))?;
+    let ([flag, text], Some(source)) = (cmd.args.as_slice(), &cmd.windows_shell_source) else {
+        return Err(unavailable(
+            "expected explicit CommandSpec::windows_shell source",
+        ));
+    };
+    if cwd != root
+        || cmd.program != "cmd"
+        || flag != "/C"
+        || text != source
+        || source.contains('\0')
+        || cmd.env.iter().any(|(_, value)| value.contains('\0'))
+        || spec.network != crate::NetworkScope::Deny
+        || spec.limits.memory_bytes.is_some()
+    {
+        return Err(unavailable(
+            "only foreground cmd commands at the bundle root without network access are supported",
+        ));
+    }
+    let mut command = std::process::Command::new("cmd");
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .envs(cmd.env.iter().map(|(k, v)| (k, v)));
+    Ok(Launch {
+        command,
+        windows_shell_source: Some(source.clone()),
+        backend: BackendKind::Windows,
+        container: None,
     })
+}
+
+pub(crate) fn unavailable(reason: &str) -> SandboxError {
+    SandboxError::Unavailable {
+        missing: vec![format!("windows: {reason}")],
+    }
 }
 
 #[cfg(all(windows, test))]
@@ -153,6 +409,60 @@ mod tests {
                 WaitForSingleObject(process.as_raw_handle(), 5000),
                 WAIT_OBJECT_0
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "changes a disposable AppContainer profile on the Windows CI runner"]
+    fn windows_shell_cold_probes_share_the_commands_deadline_and_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cold.ouro");
+        fs::create_dir_all(root.join("state")).unwrap();
+        fs::write(root.join("agent.json"), "{}").unwrap();
+        crate::install_windows_shell(&root).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let sandbox = Sandbox::for_bundle(&root);
+            let checked = &sandbox.bundle.as_ref().unwrap().checked;
+            let source = r#"echo "two words""#;
+            let cmd = CommandSpec::windows_shell(source, &root);
+            let spec = SandboxSpec::locked_down("workspace");
+            let cancel = CancelToken::new();
+            cancel.cancel();
+            assert!(sandbox.run(&spec, &cmd, &cancel, None).is_err());
+            assert!(checked.get().is_none(), "cancelled probes were cached");
+            let live = CancelToken::new();
+            let expired = spec.clone().timeout_ms(0);
+            assert!(sandbox.run(&expired, &cmd, &live, None).is_err());
+            assert!(checked.get().is_none(), "expired probes were cached");
+            let mut late = cmd.clone();
+            late.deadline = Some(Instant::now());
+            assert!(sandbox.run(&spec, &late, &live, None).is_err());
+            assert!(checked.get().is_none(), "the turn expired before admission");
+            assert_eq!(
+                sandbox.run(&spec, &cmd, &live, None).unwrap().stdout.trim(),
+                r#""two words""#
+            );
+            assert!(checked.get().is_some());
+            let generic = CommandSpec::new("cmd", &["/C", source], &root);
+            let mut changed = cmd.clone();
+            changed.args[1] = "echo different".into();
+            for request in [&generic, &changed] {
+                assert!(matches!(
+                    sandbox.run(&spec, request, &live, None),
+                    Err(crate::SandboxError::Unavailable { .. })
+                ));
+            }
+            assert!(sandbox.run(&expired, &cmd, &live, None).is_err());
+            assert!(sandbox.run(&spec, &late, &live, None).is_err());
+            assert!(sandbox.run(&spec, &cmd, &cancel, None).is_err());
+            assert_eq!(
+                sandbox.run(&spec, &cmd, &live, None).unwrap().stdout.trim(),
+                r#""two words""#
+            );
+        });
+        crate::uninstall_windows_shell(&root).unwrap();
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
         }
     }
 

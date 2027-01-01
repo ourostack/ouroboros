@@ -9,6 +9,8 @@
 //! in-process sub-agent spawning (`DaemonSubagentSpawner`), whose children every turn of the
 //! bundle shares through one registry (`child_registry`).
 
+#[path = "child_calls.rs"]
+mod child_calls;
 #[path = "child_registry.rs"]
 pub(crate) mod child_registry;
 #[path = "family_request.rs"]
@@ -36,6 +38,7 @@ use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
 use crate::sense_bridge::voice_note_transcriber;
 use crate::signed_in::SignedIn;
+use child_calls::ChildCalls;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
     ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_EPISODES,
@@ -3210,6 +3213,8 @@ pub struct BaseToolsSpec<'a> {
     pub skills: Arc<SkillRegistry>,
     pub mcp_tools: Arc<McpClientTools>,
     pub event_relay: Option<crate::senses::events::Relay>,
+    /// The agent's own model, which reads what a memory search finds and picks what matters.
+    pub reader: Option<Arc<crate::hands::memory_reader::MemoryReader>>,
     pub runtime_info: RuntimeIntrospection,
     /// The daemon's per-session turn locks, so `send_message` records sends without racing turns.
     pub session_locks: SessionLocks,
@@ -3395,7 +3400,8 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.clock),
         Arc::clone(&spec.redactor),
     )
-    .with_sessions(spec.steering, Arc::clone(&spec.copies));
+    .with_sessions(spec.steering, Arc::clone(&spec.copies))
+    .with_reader(spec.reader);
     let skill_tools = SkillTools::new(spec.skills);
     let cards = cards_of(Arc::clone(&spec.store), spec.bundle_root.to_path_buf());
     let store = Arc::clone(&spec.store);
@@ -3553,6 +3559,7 @@ fn run_child(
     spec: &SubagentSpec,
     cfg: TurnConfig,
     cancel: &CancelToken,
+    save_calls: &dyn Fn(&Value),
 ) -> SubagentResult {
     let approvals = MemoryApprovalStore::default();
     let child_tools = NarrowedTools::new(Arc::clone(&rt.tools), spec.allowed_tools.clone());
@@ -3576,12 +3583,19 @@ fn run_child(
     };
     let mut history: Vec<Message> = spec.context_slice.clone();
     let own_jobs = OwnJobs::of_turn(&rt.store, &rt.redactor, &cfg.session_id, rt.clock.now_ms());
+    let mut calls = ChildCalls::new(&child_tools.descriptors(), &rt.redactor);
+    let mut note = |history: &[Message]| {
+        if let Some(calls) = calls.note(history) {
+            save_calls(&calls);
+        }
+    };
     let result = run_turn_observed(
         &deps,
         &cfg,
         &mut history,
         Message::user_text(spec.task.clone()),
         TurnObserver {
+            on_step_complete: Some(&mut note),
             news: Some(&mut |history| Ok(own_jobs.news(history))),
             ..TurnObserver::default()
         },
@@ -3699,7 +3713,21 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         let started = std::thread::Builder::new()
             .name(format!("ouro-{id}"))
             .spawn(move || {
-                let ran = ouro_core::panics::catch(|| run_child(&rt, &spec, cfg, &cancel));
+                let save_calls = |calls: &Value| {
+                    if !children.note_calls(&child_id, calls) {
+                        rt.telemetry.emit(
+                            TelemetryEvent::new(
+                                "subagents",
+                                "subagent_calls_not_saved",
+                                Level::Warn,
+                                rt.clock.now_ms(),
+                            )
+                            .attr("subagent_id", child_id.as_str()),
+                        );
+                    }
+                };
+                let ran =
+                    ouro_core::panics::catch(|| run_child(&rt, &spec, cfg, &cancel, &save_calls));
                 let result = ran.unwrap_or_else(|said| {
                     let why = format!("the sub-agent hit a bug and stopped: {said}");
                     ended(SubagentStatus::Interrupted, why)

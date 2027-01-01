@@ -54,6 +54,97 @@ fn json_of(out: &Output) -> Value {
     serde_json::from_str(text.trim()).unwrap()
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "changes a disposable AppContainer profile on the Windows CI runner"]
+fn windows_shell_doctor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let path = root.to_str().unwrap();
+    let change = |verb: &str| {
+        call(&[
+            "doctor",
+            "--bundle",
+            path,
+            "--windows-shell",
+            verb,
+            "--json",
+        ])
+    };
+    assert_eq!(
+        call(&["doctor", "--windows-shell", "install"]).exit,
+        EXIT_USAGE
+    );
+    let installed = change("install");
+    let during = call(&["doctor", "--bundle", path, "--json"]);
+    let turn = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args([
+            "run-turn",
+            "--synthetic",
+            "--bundle",
+            path,
+            "--session",
+            "confined",
+            "--message",
+            r#"/tool shell {"command":"echo default-turn"}"#,
+            "--json",
+        ])
+        .output();
+    let removed = change("uninstall");
+    let after = call(&["doctor", "--bundle", path, "--json"]);
+    let plain = call(&["doctor", "--bundle", path]);
+    assert!(
+        plain
+            .stdout
+            .contains("AppContainer profile missing, bundle access entry missing"),
+        "{}",
+        plain.stdout
+    );
+    assert_eq!(installed.exit, EXIT_DONE, "{}", installed.stderr);
+    assert_eq!(removed.exit, EXIT_DONE, "{}", removed.stderr);
+    let turn = turn.unwrap();
+    assert!(turn.status.success(), "{turn:?}");
+    let history: Vec<Value> = serde_json::from_slice(
+        &std::fs::read(root.join("state/sessions/confined.history.json")).unwrap(),
+    )
+    .unwrap();
+    let result = history
+        .iter()
+        .flat_map(|msg| msg["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_result")
+        .unwrap();
+    let body: Value = serde_json::from_str(result["content"].as_str().unwrap())
+        .unwrap_or_else(|_| panic!("{result}"));
+    assert_eq!(body["stdout"].as_str().unwrap().trim(), "default-turn");
+    assert!(
+        body["sandbox"].as_str().unwrap().starts_with("windows:"),
+        "{body}"
+    );
+    for (out, expected) in [(during, true), (after, false)] {
+        let data = &json_of(&out)["data"];
+        let status = &data["sandbox"]["windows"];
+        assert_eq!(status["entry"], expected, "{status}");
+        assert_eq!(status["profile"], expected, "{status}");
+        let line = data["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["area"] == "shell");
+        if !expected {
+            assert!(line.is_none(), "{line:?}");
+            continue;
+        }
+        let line = line.unwrap();
+        let says = line["says"].as_str().unwrap();
+        assert_eq!(line["ok"], expected, "{line}");
+        assert_eq!(line["unread"], false, "{line}");
+        assert!(
+            says.contains("profile present") && says.contains("entry present"),
+            "{line}"
+        );
+    }
+}
+
 #[test]
 fn help_json_describes_every_command_with_flags_effects_and_refusals() {
     let out = call(&["help", "--json"]);
@@ -3498,4 +3589,126 @@ fn the_undo_runs_with_the_daemon_dead() {
     assert!(!out.status.success(), "{said}");
     assert!(said.contains("only an agent kept in"), "{said}");
     assert!(!elsewhere.join("state/undo.json").exists());
+}
+
+/// ourostack/ouroboros#5106: a Mac short of processor time and memory kept a working daemon from
+/// answering, and its minder stopped it. This one runs only between the looks, on a machine whose
+/// processors are all taken, so no look is ever answered in time. The one beside it never runs.
+#[cfg(unix)]
+#[test]
+fn on_a_loaded_machine_a_starved_daemon_is_left_running_and_a_frozen_one_is_not() {
+    struct Load(Vec<std::process::Child>);
+    impl Drop for Load {
+        fn drop(&mut self) {
+            for busy in &mut self.0 {
+                let _ = busy.kill();
+                let _ = busy.wait();
+            }
+        }
+    }
+    struct Throwaway(PathBuf, ouro_daemon::DaemonDescriptor);
+    impl Drop for Throwaway {
+        fn drop(&mut self) {
+            let _ = Command::new("kill")
+                .args(["-KILL", &self.1.pid.to_string()])
+                .status();
+            let _ = ouro(&["down", "--bundle", self.0.to_str().unwrap()]);
+        }
+    }
+    fn ouro(args: &[&str]) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+    impl Throwaway {
+        fn new(dir: &Path) -> Self {
+            let root = bundle(dir, "synthetic");
+            let b = root.to_str().unwrap();
+            assert_eq!(call(&["migrate-arc", "--bundle", b]).exit, EXIT_DONE);
+            let up: Value = serde_json::from_str(&ouro(&["up", "--bundle", b, "--json"])).unwrap();
+            assert_eq!(up["ok"], true, "{up}");
+            let desc = ouro_daemon::read_descriptor(&root).unwrap();
+            Self(root, desc)
+        }
+        fn signal(&self, signal: &str) {
+            let sent = Command::new("kill")
+                .args([signal, &self.1.pid.to_string()])
+                .status();
+            assert!(sent.unwrap().success());
+        }
+        /// One look, which the minder takes for a minute after the last, however long this
+        /// machine took between them.
+        fn look(&self, wait: &str) -> String {
+            let path = self.0.join("state/minder.json");
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let mut state: Value = serde_json::from_str(&text).unwrap();
+                state["looked_ms"] =
+                    (ouro_core::Clock::now_ms(&ouro_core::SystemClock) - 60_000).into();
+                std::fs::write(&path, state.to_string()).unwrap();
+            }
+            ouro(&["mind", "--bundle", self.0.to_str().unwrap(), "--wait", wait])
+        }
+        /// Lets it run until it has written of its progress twice: the first may be of a moment
+        /// before it was held.
+        fn some_time(&self) {
+            let wrote =
+                || std::fs::read_to_string(self.0.join("state/progress.json")).unwrap_or_default();
+            self.signal("-CONT");
+            for _ in 0..2 {
+                let (before, began) = (wrote(), Instant::now());
+                while wrote() == before && began.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            self.signal("-STOP");
+        }
+        fn pid_now(&self) -> u32 {
+            ouro_daemon::read_descriptor(&self.0).map_or(0, |desc| desc.pid)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let starved = Throwaway::new(&dir.path().join("starved"));
+    let frozen = Throwaway::new(&dir.path().join("frozen"));
+    let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let load = Load(
+        (0..processors)
+            .map(|_| {
+                Command::new("sh")
+                    .args(["-c", "while :; do :; done"])
+                    .spawn()
+                    .unwrap()
+            })
+            .collect(),
+    );
+    starved.signal("-STOP");
+    frozen.signal("-STOP");
+    // Work a person waits for, which a stop would cut off.
+    let client = ouro_daemon::ControlClient::from_descriptor(&starved.1);
+    let asked = std::thread::spawn(move || client.post_message("desk", &json!({"message": "hi"})));
+    let mut said = Vec::new();
+    for look in 1..=4 {
+        said.push(starved.look("1"));
+        if look <= 3 {
+            said.push(frozen.look("1"));
+        }
+        assert_eq!(
+            starved.pid_now(),
+            starved.1.pid,
+            "it was stopped: {said:#?}"
+        );
+        starved.some_time();
+    }
+    assert!(said[2].contains("slow, not frozen"), "{said:#?}");
+    assert!(said[5].contains("a new daemon answers"), "{said:#?}");
+    assert_ne!(frozen.pid_now(), frozen.1.pid);
+    drop(load);
+    starved.signal("-CONT");
+    let answer = asked.join().unwrap();
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(starved.look("30"), "", "it answers again");
+    assert_eq!(starved.pid_now(), starved.1.pid);
 }

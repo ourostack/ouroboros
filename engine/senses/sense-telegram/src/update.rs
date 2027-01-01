@@ -13,11 +13,65 @@ pub enum ParsedUpdate {
         update_id: u64,
         params: Box<InboundParams>,
         callback_query_id: Option<String>,
+        /// The file it came with, still to be fetched. A Telegram message holds at most one.
+        file: Option<IncomingFile>,
     },
     Ignored {
         update_id: u64,
         reason: &'static str,
     },
+}
+
+/// A file as a message names it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IncomingFile {
+    /// What `getFile` takes.
+    pub id: String,
+    /// The same for the same file, whoever asks.
+    pub unique_id: String,
+    /// What a person would call it, for one without a name.
+    pub what: &'static str,
+    pub name: Option<String>,
+    pub mime: Option<String>,
+    pub bytes: Option<u64>,
+}
+
+/// Each field that can hold a message's file, and what to call it. An animation comes as a
+/// document too, so it is looked for first.
+const FILES: [(&str, &str); 8] = [
+    ("photo", "photo"),
+    ("animation", "animation"),
+    ("voice", "voice note"),
+    ("video_note", "video note"),
+    ("video", "video"),
+    ("audio", "audio"),
+    ("sticker", "sticker"),
+    ("document", "document"),
+];
+
+fn file_in(msg: &serde_json::Map<String, Value>) -> Option<IncomingFile> {
+    FILES.iter().find_map(|(field, what)| {
+        let sent = msg.get(*field)?;
+        // A photo comes in several sizes.
+        let file = match sent.as_array() {
+            Some(sizes) => sizes.iter().max_by_key(|size| {
+                let side = |of: &str| size[of].as_u64().unwrap_or(0);
+                side("width").saturating_mul(side("height"))
+            })?,
+            None => sent,
+        };
+        let text = |of: &str| file[of].as_str().map(str::to_string);
+        let id = text("file_id")?;
+        let moving = file["is_animated"] == true;
+        Some(IncomingFile {
+            unique_id: text("file_unique_id").unwrap_or_default(),
+            id,
+            what,
+            name: text("file_name").or_else(|| moving.then(|| "sticker.tgs".into())),
+            mime: text("mime_type").or_else(|| moving.then(|| "application/x-tgsticker".into())),
+            bytes: file["file_size"].as_u64(),
+        })
+    })
 }
 
 /// Encodes an approval button callback (`ouro:g:<req_id>:<digest>` or `ouro:d:<req_id>:<digest>`).
@@ -111,14 +165,20 @@ fn parse_message(
         .get("message_id")
         .and_then(Value::as_i64)
         .ok_or_else(|| "telegram message missing message_id".to_string())?;
-    let text = msg
+    let file = file_in(msg);
+    let mut text = msg
         .get("text")
         .or_else(|| msg.get("caption"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_string();
-    if text.is_empty() {
+    if text.is_empty()
+        && let Some(emoji) = msg.get("sticker").and_then(|s| s["emoji"].as_str())
+    {
+        text = format!("[sticker {emoji}]");
+    }
+    if text.is_empty() && file.is_none() {
         return Ok(ParsedUpdate::Ignored {
             update_id,
             reason: "empty_message",
@@ -154,6 +214,7 @@ fn parse_message(
     Ok(ParsedUpdate::Inbound {
         update_id,
         callback_query_id: None,
+        file,
         params: Box::new(InboundParams {
             idempotency_key: format!("tg:{update_id}:{kind_tag}:{message_id}"),
             transport: TRANSPORT.into(),
@@ -161,7 +222,11 @@ fn parse_message(
             thread_id: thread_id.map(|id| id.to_string()),
             sender_external_id: sender_id.to_string(),
             sent_at,
-            content_blocks: vec![ContentBlock::Text { text }],
+            content_blocks: Some(text)
+                .filter(|text| !text.is_empty())
+                .map(|text| ContentBlock::Text { text })
+                .into_iter()
+                .collect(),
             attachments: vec![],
             transport_meta,
         }),
@@ -203,6 +268,7 @@ fn parse_reaction(
     Ok(ParsedUpdate::Inbound {
         update_id,
         callback_query_id: None,
+        file: None,
         params: Box::new(InboundParams {
             idempotency_key: format!("tg:{update_id}:react:{message_id}"),
             transport: TRANSPORT.into(),
@@ -264,6 +330,7 @@ fn parse_callback_query(
     Ok(ParsedUpdate::Inbound {
         update_id,
         callback_query_id: Some(cq_id.into()),
+        file: None,
         params: Box::new(InboundParams {
             idempotency_key: format!("tg:{update_id}:cb:{cq_id}"),
             transport: TRANSPORT.into(),

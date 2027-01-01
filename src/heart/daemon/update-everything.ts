@@ -62,7 +62,7 @@ async function updateOuro(deps: OuroCliDeps, version?: string): Promise<Part> {
     let ran = false
     try {
       result = await deps.runSelfUpdate()
-      ran = !["unreachable", "install-failed", "busy"].includes(result.outcome)
+      ran = !["unreachable", "install-failed", "install-timed-out", "busy"].includes(result.outcome)
     } finally {
       if (!ran) writeVersionIntentWithRecoveryLauncher(deps, pin)
     }
