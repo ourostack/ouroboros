@@ -83,6 +83,7 @@ jobs:
         with:
           sparse-checkout: |
             engine/tools
+            engine/crates/ouro-core
             .github/workflows
       - run: python3 engine/tools/test_queue_macos.py
 

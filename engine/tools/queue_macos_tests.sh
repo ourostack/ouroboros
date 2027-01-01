@@ -41,6 +41,19 @@ fi
 # Only this test uses SQLite's file layer that doesn't sync. A target of its own keeps that SQLite out of the other builds.
 cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"' test --locked -p ouro-arc --target-dir target/arc-opening-no-sync \
   --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked -- --ignored --exact
+# The lived-in gate, as a release Mac runs it (release_ahead_macos.sh), but on the programs of a debug build, which take far less
+# time to make. A change that fails only here would land, and then no release could be made until it's put right (#6164).
+read -ra BINS < crates/ouro-core/release-binaries.txt
+# Whether it's on main isn't known yet. Left unknown, the gate's doctor doesn't call it red.
+if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then git update-ref -d refs/remotes/origin/main; fi
+cargo build --locked "${BINS[@]/#/--bin=}"
+# With nobody's name, but under a release's rules, so the gate meets what macOS refuses a hardened program.
+for b in "${BINS[@]}"; do
+  entitlements=()
+  if [ "$b" = ouro-v2 ]; then entitlements=(--entitlements crates/ouro-cli/ouro-v2.entitlements); fi
+  codesign --force --options runtime ${entitlements[@]+"${entitlements[@]}"} --identifier "bot.ouro.$b" --sign - "target/debug/$b"
+done
+python3 tools/lived-in/run_lived_in.py --mode strict --bin-dir target/debug
 # A daemon that starts after its login keychain was set aside. These replace the login keychain, so they go last.
 cargo test -p ouro-daemon --locked sign_ins -- --ignored
 cargo test -p ouro-vault --locked -- --ignored
