@@ -3802,22 +3802,21 @@ fn a_file_going_up_holds_up_no_other_chat() {
     let (host, connector) = MockHost::new("beside", Limits::default(), true);
     let sense =
         IMessageSense::start(cfg, "beside", Arc::new(connector), Arc::new(NullSink)).unwrap();
-    let wait = Duration::from_secs(10);
-    assert!(sense.client().wait_connected(wait));
+    assert!(sense.client().wait_connected(PATIENCE));
 
     let mut upload = garden_reply("upload", Some(&file));
     upload.in_reply_to = None;
     upload.text.clear();
     assert!(host.push(method::OUTBOUND, &upload, Some(1)));
-    is_going.recv_timeout(wait).unwrap();
+    is_going.recv_timeout(PATIENCE).unwrap();
     let mut text = garden_reply("text", None);
     text.in_reply_to = None;
     text.conversation_id = "meadow".into();
     assert!(host.push(method::OUTBOUND, &text, Some(2)));
-    let meanwhile = host.recv_response(2, wait);
+    let meanwhile = host.next_response(2);
     release.send(()).unwrap();
     assert!(matches!(meanwhile, Some(Ok(_))), "{meanwhile:?}");
-    let uploaded = host.recv_response(1, wait);
+    let uploaded = host.next_response(1);
     assert!(matches!(uploaded, Some(Ok(_))), "{uploaded:?}");
     sense.stop();
 }

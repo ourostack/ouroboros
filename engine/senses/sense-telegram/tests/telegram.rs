@@ -775,7 +775,7 @@ fn a_file_going_up_holds_up_no_other_message() {
     send(901, "1", true);
     send(902, "1", false);
     send(903, "2", false);
-    is_going.recv_timeout(Duration::from_secs(10)).unwrap();
+    is_going.recv_timeout(PATIENCE).unwrap();
     send(904, "2", true);
     for id in [903, 904] {
         let answer = host.next_response(id);
