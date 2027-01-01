@@ -38,10 +38,10 @@ use crate::heart::copies::{CHAT_READ_LIMIT, Copies, For, SessionMachine, There, 
 use crate::heart::hand_off::{sub_agent_heeds, sub_agent_heeds_again};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
-use crate::proprioception::moments;
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part, told_by};
 use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
+use crate::proprioception::{drawer, moments};
 use crate::resume::Found as Before;
 use crate::sense_bridge::voice_note_transcriber;
 use crate::signed_in::SignedIn;
@@ -3204,6 +3204,7 @@ impl ToolExecutor for DaemonTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         vec![
             moments::descriptor(),
+            drawer::descriptor(),
             ToolDescriptor::new(
                 "desk_record_write",
                 "Append a dated entry to today's diary under `desk/_record/diary/` and return the file path. Earlier lines are kept.",
@@ -3509,6 +3510,13 @@ impl ToolExecutor for DaemonTools {
             "record_feedback" => moments::record(
                 &self.bundle_root,
                 self.store.as_deref(),
+                &self.redactor,
+                self.clock.now_ms(),
+                &call.input,
+                ctx,
+            ),
+            "lesson_drawer" => drawer::open(
+                &self.bundle_root,
                 &self.redactor,
                 self.clock.now_ms(),
                 &call.input,

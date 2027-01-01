@@ -6,6 +6,7 @@
 //! reads the list and picks, with the two prompts that did best when this was tested (#4130). It is
 //! asked only when there is something to pick from.
 
+use super::drawer::Reviewed;
 use crate::hands::memory_reader::MemoryReader;
 use crate::{format_utc_iso8601, spoken_text};
 use ouro_arc::{ArcStore, HabitOrigin, KIND_HABITS};
@@ -90,6 +91,9 @@ struct Kept {
     /// From the file's name.
     #[serde(skip)]
     id: String,
+    /// What it says of itself when its mistake keeps coming back.
+    #[serde(skip)]
+    not_working: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -269,6 +273,7 @@ impl Applies {
             return Vec::new();
         };
         let now_ms = self.clock.now_ms();
+        let reviewed = Reviewed::of(&self.root);
         let mut kept: Vec<Kept> = files
             .filter_map(|file| {
                 let path = file.ok()?.path();
@@ -280,7 +285,12 @@ impl Applies {
                 let kept: Kept = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
                 // `once` was about that one occasion, which is over.
                 let holds = kept.lasts != "once" && kept.until_ms.is_none_or(|end| now_ms < end);
-                (holds && self.audience.may_be_shown(&kept)).then_some(Kept { id, ..kept })
+                let holds = holds && reviewed.shown(&id) && self.audience.may_be_shown(&kept);
+                holds.then(|| Kept {
+                    not_working: reviewed.not_working(&id),
+                    id,
+                    ..kept
+                })
             })
             .collect();
         kept.sort_by(|a, b| (a.at_ms, &a.id).cmp(&(b.at_ms, &b.id)));
@@ -488,7 +498,7 @@ impl Applies {
         };
         // Redacted first: half a secret can be too short to know.
         let clean = |text: &str| self.redactor.redact(&one_line(text));
-        let text = format!(
+        let mut text = format!(
             "- {} {}, {who} {did}, about {}. Their words: “{}”. You had: {}",
             kept.mark(),
             day(kept.at_ms),
@@ -496,6 +506,9 @@ impl Applies {
             cut(&clean(&kept.said), SHOWN),
             cut(&clean(&kept.did), REMARK),
         );
+        if let Some(says) = &kept.not_working {
+            let _ = write!(text, " {says}");
+        }
         neutralize_turn_context_tags(&text).into_owned()
     }
 
@@ -627,7 +640,7 @@ fn step_text(message: &Message) -> String {
 }
 
 /// Where `name` stands in lowercase `text` as words of its own.
-fn turned_up(text: &str, name: &str) -> Option<usize> {
+pub(super) fn turned_up(text: &str, name: &str) -> Option<usize> {
     let name = name.trim().to_lowercase();
     if name.is_empty() {
         return None;

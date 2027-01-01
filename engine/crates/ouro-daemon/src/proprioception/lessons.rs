@@ -28,14 +28,14 @@ struct Lesson {
 }
 
 /// The lines of `text` long enough to hold a lesson.
-fn lines(text: &str) -> impl Iterator<Item = &str> {
+pub(super) fn lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines()
         .map(str::trim)
         .filter(|l| !l.starts_with(['#', '|']) && l.split_whitespace().count() > 5)
 }
 
 /// Whether a line of a diary, which holds everything else too, is about a lesson.
-fn corrects(line: &str) -> bool {
+pub(super) fn corrects(line: &str) -> bool {
     split(line).any(|w| {
         matches!(
             w.as_str(),

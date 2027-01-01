@@ -70,7 +70,7 @@ const PAUSE_GITHUB_INTERVAL_MS: u64 = 5 * 60_000;
 const DEFAULT_MAX_RUNS_PER_TICK: usize = 8;
 /// How long after the host took up a person's turn new background turns still wait for it to get
 /// ready. Turns on one very busy Mac took 38 s at the median and 101 s at most, 30 December 2026.
-const PERSON_FIRST_MS: u64 = 2 * 60 * 1000;
+pub(crate) const PERSON_FIRST_MS: u64 = 2 * 60 * 1000;
 /// Once background turns have been held back this long they start all the same, so a day full of
 /// chats never stops them. A reminder this late has no time left to keep. The five minutes are from
 /// 62624ec21f; ourostack/ouroboros#5891 made them count from the first wait, not from when it was due.
@@ -3317,6 +3317,7 @@ impl BackgroundScheduler {
         crate::senses::events::spawn_tailscale(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
         crate::senses::peers::spawn(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
         crate::hands::friction_issue::spawn(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
+        crate::proprioception::drawer::spawn(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
         let interval = self.config.tick_interval.max(Duration::from_millis(1));
         self.daemon.scheduler_tick_ms.store(
             u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),

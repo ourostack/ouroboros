@@ -22,7 +22,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, heard-once, wait]
+        options: [moments, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, lesson-drawer, room, heard-once, wait]
         default: moments
       release:
         description: "follow-up-read: published v2 tag to test; empty tests this branch"
@@ -45,6 +45,9 @@ on:
       - engine/crates/ouro-daemon/examples/shown_lessons.rs
       - engine/crates/ouro-daemon/examples/heard_once.rs
       - engine/crates/ouro-daemon/src/proprioception/applies.rs
+      - engine/crates/ouro-daemon/examples/lesson_drawer.rs
+      - engine/crates/ouro-daemon/src/proprioception/drawer.rs
+      - engine/crates/ouro-daemon/src/proprioception/drawer/**
       - engine/crates/ouro-daemon/examples/moments/**
       - engine/crates/ouro-daemon/examples/tool_gap.rs
       - engine/crates/ouro-daemon/examples/on_a_call.rs
@@ -458,6 +461,35 @@ jobs:
           set -o pipefail
           printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" |
             env -u OURO_REAL_SMOKE_SECRETS_JSON engine/target/debug/examples/heard_once unseen "$ROUNDS" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+
+  lesson-drawer:
+    if: github.event_name == 'pull_request' || inputs.play == 'lesson-drawer'
+    name: which lessons a model still needs
+    runs-on: ubuntu-latest
+    # Chosen 1 January 2027 by the agent building #4132: a cold build and up to 200 short calls a
+    # model and round. A guess.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check it with a stand-in
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p ouro-daemon --lib proprioception::drawer
+          cargo test --locked -p ouro-daemon --example lesson_drawer
+          cargo build --locked -p ouro-daemon --example lesson_drawer
+      - name: Try ten lessons with each model
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -o pipefail
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" |
+            env -u OURO_REAL_SMOKE_SECRETS_JSON engine/target/debug/examples/lesson_drawer "$ROUNDS" |
             tee -a "$GITHUB_STEP_SUMMARY"
 
   lookup:

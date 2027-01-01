@@ -109,6 +109,11 @@ struct Note {
     file: Option<std::path::PathBuf>,
 }
 
+/// Whether `text` waits for something, and so goes when that is over.
+pub(crate) fn waits(text: &str) -> bool {
+    [&ON_REFS, &ON_DAY, &DROPS].iter().any(|p| p.is_match(text))
+}
+
 fn notes(root: &Path) -> Vec<Note> {
     let mut notes = Vec::new();
     let entries = |dir: &Path| {
