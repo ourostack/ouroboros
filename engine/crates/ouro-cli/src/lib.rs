@@ -3003,7 +3003,8 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         {
             host.get_ready_for_files();
         }
-        // Before anything can arrive or fall due, so the first turn sees them.
+        // Before anything can arrive or fall due, so the first turn sees what is still to do. The
+        // scheduler's first look sees to the rest.
         daemon.put_old_asks_on_cards();
         ouro_arc::close_state(&root);
         let beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());

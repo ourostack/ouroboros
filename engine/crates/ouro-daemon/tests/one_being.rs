@@ -769,6 +769,61 @@ fn what_an_older_version_kept_open_is_on_the_first_turn_as_a_card() {
     assert!(!seen.contains("boat"), "{seen}");
 }
 
+/// The start commits nothing, and the rest goes on by itself, once however often it's asked for.
+#[cfg(unix)]
+#[test]
+fn old_asks_that_are_over_go_on_cards_once_while_the_engine_is_at_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Arc::new(Daemon::open(&root).unwrap());
+    let arc = d.arc_store().unwrap();
+    let kind = ouro_arc::KIND_OBLIGATIONS;
+    let open = json!({"status": "asked", "words": "book the boat"});
+    arc.put_record(kind, "1764579600001-aa", &open).unwrap();
+    let over = json!({"status": "kept", "words": "send the boat photos"});
+    arc.put_record(kind, "1764579600002-bb", &over).unwrap();
+    let desk = root.join("desk");
+    std::fs::create_dir_all(&desk).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .args([desk.as_os_str()])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    // Long enough for the others to come while the first is at it.
+    git(&["config", "filter.slow.clean", "sleep 2; cat"]);
+    std::fs::create_dir_all(desk.join(".git/info")).unwrap();
+    std::fs::write(desk.join(".git/info/attributes"), "track.md filter=slow\n").unwrap();
+    let cards = |archive: &str| {
+        let found = std::fs::read_dir(desk.join("earlier-asks").join(archive));
+        let found = found.into_iter().flatten().flatten();
+        let found: Vec<_> = found
+            .filter(|dir| dir.path().join("task.md").exists())
+            .collect();
+        found.len()
+    };
+
+    d.put_old_asks_on_cards();
+    assert_eq!((cards(""), cards("_archive")), (1, 0));
+    assert!(git(&["log", "--all", "--oneline"]).is_empty());
+
+    let going = d.finish_old_asks().unwrap();
+    assert!(d.finish_old_asks().is_none());
+    d.put_old_asks_on_cards();
+    assert!(!going.is_finished());
+    going.join().unwrap();
+    assert_eq!((cards(""), cards("_archive")), (1, 1));
+    assert_eq!(git(&["log", "--oneline"]).lines().count(), 1);
+    assert_eq!(git(&["status", "--porcelain"]), "");
+    d.finish_old_asks().unwrap().join().unwrap();
+    assert_eq!(git(&["log", "--oneline"]).lines().count(), 1);
+}
+
 #[test]
 fn a_standing_watch_is_said_to_name_no_card_only_when_it_names_none() {
     for (prompt, names_one) in [
