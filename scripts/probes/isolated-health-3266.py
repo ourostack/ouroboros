@@ -109,7 +109,7 @@ class Copy:
 
     def spawn(self, name: str, args: list[str]) -> subprocess.Popen[Any]:
         command = [str(self.bins / name), *args]
-        log = (self.output / f"{name}.log").open("w", encoding="utf-8")
+        log = (self.output / f"{name}.log").open("a", encoding="utf-8")
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log,
                                  stderr=subprocess.STDOUT, env=self.env, cwd=self.root)
         self.processes.append((child, log, command))
@@ -148,6 +148,9 @@ class Copy:
         self.teams.server.start()
         self.credential = self.root / "fictional-credential.json"
         save(self.credential, {"token": "fictional-model-token", "base_url": self.model.url})
+        self.start_processes()
+
+    def start_processes(self) -> None:
         self.daemon = self.spawn("ouro-v2", [
             "up", "--foreground", "--bundle", str(self.bundle),
             "--credential-file", str(self.credential),
@@ -169,6 +172,16 @@ class Copy:
             "--allow-loopback-http",
         ])
         wait_for(f"{self.label} Teams sense connected", self.connected)
+
+    def restart_fixture(self) -> None:
+        stopped = []
+        for child in (self.sense, self.daemon):
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=20)
+            stopped.append({"pid": child.pid, "exit_code": child.returncode})
+        save(self.output / "recovery-restart.json", stopped)
+        self.start_processes()
 
     def connected(self) -> bool:
         if self.sense.poll() is not None:
@@ -309,12 +322,19 @@ def main() -> int:
         observations["neighbor_doctor"] = neighbor.doctor("during-refusal")
         observations["refused_after_neighbor"] = refused.health()
         refused.model.default = li.Reply(text="Fictional refused copy recovered.")
-        report["reload"] = refused.control("POST", "/v1/actions/reload_credential",
-                                           {"provider": "github-copilot"})
+        report["recovery_control"] = (
+            "Restart only this disposable daemon and sense with the same fictional inline "
+            "credential and unchanged bundle; replay the original inbound key. This is not "
+            "real account renewal. reload_credential requires a stored credential, which "
+            "this no-vault fixture deliberately does not have."
+        )
+        refused.restart_fixture()
         if not fault.wait_closed(OBSERVE_SECONDS):
-            raise RuntimeError("The original refused turn did not finish after synthetic renewal.")
-        refused.save_turn("refused-fault-recovered", fault)
-        report["original_recovery_answer"] = fault.text()
+            raise RuntimeError("The old control stream did not close after its owned daemon exited.")
+        refused.save_turn("refused-fault-before-restart", fault)
+        resumed = refused.turn("refused-fault")
+        refused.save_turn("refused-fault-recovered", resumed)
+        report["original_recovery_answer"] = resumed.text()
         report["recovered_journal"] = refused.journal("refused-fault")
         recovered = refused.turn("refused-recovered")
         report["recovery_answer"] = recovered.text()
@@ -324,7 +344,7 @@ def main() -> int:
         report["config_unchanged"] = [c.config_hash() == c.agent_hash for c in copies]
         report["actual_stream_done_counts"] = {
             "neighbor": len(answer.named("done")), "recovered": len(recovered.named("done")),
-            "original_waiting": len(fault.named("done")),
+            "original_waiting": len(resumed.named("done")),
         }
         report["finished_at_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         report["elapsed_seconds"] = time.monotonic() - START
