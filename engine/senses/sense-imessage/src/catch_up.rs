@@ -9,6 +9,7 @@
 //! its date says. Passes have a thread of their own, so a slow one never holds up a webhook; a
 //! message both bring at once is one message to the host, which knows it by its key.
 
+use crate::api::ROWS_PER_READ;
 use crate::webhook::Webhook;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
 use ouro_sense_sdk::{OffsetFile, RpcError, now_ms};
@@ -40,13 +41,23 @@ struct Place {
     since_ms: u64,
 }
 
+#[derive(Clone, Copy)]
+struct Sighting {
+    first_ms: u64,
+    /// The last look that would have shown the row and didn't. None after a restart, or when
+    /// more rows were waiting than one look reads.
+    absent_ms: Option<u64>,
+}
+
 pub struct CatchUp {
     webhook: Arc<Webhook>,
     created_ms: u64,
     file: OffsetFile<Place>,
     place: Option<Place>,
     /// When each row was first seen, so faster discovery doesn't shorten its settling time.
-    noted: HashMap<u64, u64>,
+    noted: HashMap<u64, Sighting>,
+    /// When the last complete look was, and the last row it would have shown.
+    looked: Option<(u64, u64)>,
     handled: HashSet<u64>,
     problem: Option<String>,
     retry_since: Option<u64>,
@@ -60,6 +71,7 @@ impl CatchUp {
             created_ms: now_ms(),
             place: None,
             noted: HashMap::new(),
+            looked: None,
             handled: HashSet::new(),
             problem: None,
             retry_since: None,
@@ -121,12 +133,15 @@ impl CatchUp {
                 .message_window(from, place.next_row - 1)
                 .map_err(Self::api_problem)?
         };
-        rows.extend(
-            self.webhook
-                .api
-                .messages_from(place.next_row)
-                .map_err(Self::api_problem)?,
-        );
+        let ahead = self
+            .webhook
+            .api
+            .messages_from(place.next_row)
+            .map_err(Self::api_problem)?;
+        let looked_through = ahead.first().map_or(u64::MAX, |(id, _)| {
+            id.saturating_add(ROWS_PER_READ as u64 - 1)
+        });
+        rows.extend(ahead);
         self.handled.retain(|id| *id >= from);
         let mut refused = false;
         let mut confirm_soon = false;
@@ -134,11 +149,10 @@ impl CatchUp {
             if self.handled.contains(id) {
                 continue;
             }
-            if self
-                .noted
-                .get(id)
-                .is_none_or(|seen| Duration::from_millis(now.saturating_sub(*seen)) < CONFIRM_AFTER)
-            {
+            let seen = self.noted.get(id).copied();
+            if seen.is_none_or(|seen| {
+                Duration::from_millis(now.saturating_sub(seen.first_ms)) < CONFIRM_AFTER
+            }) {
                 confirm_soon |= message["isFromMe"] == false
                     && message["dateCreated"].as_u64().is_some_and(|sent| {
                         sent >= place.since_ms && now.saturating_sub(sent) > POST_WINDOW_MS
@@ -152,7 +166,19 @@ impl CatchUp {
                     .accept(json!({"type": "new-message", "data": message}));
                 match reply.status {
                     200 if reply.body == "ok" => {
-                        self.log("inbound_caught_up", Level::Warn, "guid", guid);
+                        // From `absent_ms` to this line is the longest the message can have
+                        // waited here. The rest of its delay came before BlueBubbles had it.
+                        self.webhook.telemetry.emit(
+                            TelemetryEvent::new(
+                                "sense_imessage",
+                                "inbound_caught_up",
+                                Level::Warn,
+                                now_ms(),
+                            )
+                            .attr("guid", guid)
+                            .attr("sent_ms", message["dateCreated"].clone())
+                            .attr("absent_ms", json!(seen.and_then(|seen| seen.absent_ms))),
+                        );
                     }
                     200 | 400 => {}
                     // The host can't take it now: this row and those after it wait their turn.
@@ -166,8 +192,17 @@ impl CatchUp {
         }
         self.noted = rows
             .iter()
-            .map(|(id, _)| (*id, self.noted.get(id).copied().unwrap_or(now)))
+            .map(|(id, _)| {
+                let first = || Sighting {
+                    first_ms: now,
+                    absent_ms: self
+                        .looked
+                        .and_then(|(at, through)| (*id <= through).then_some(at)),
+                };
+                (*id, self.noted.get(id).copied().unwrap_or_else(first))
+            })
             .collect();
+        self.looked = Some((now, looked_through));
         // The rows looked at again are behind the place, and never move it back.
         let waiting = rows
             .iter()
