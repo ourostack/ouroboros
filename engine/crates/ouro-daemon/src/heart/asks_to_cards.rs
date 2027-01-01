@@ -278,7 +278,9 @@ impl Import<'_> {
                 let had = records.iter().filter(|(_, _, r)| !since(&r.body));
                 had.map(|(asked, ..)| asked.clone()).collect()
             }
-            None if receipt["files"].is_array() => self.left_on_cards(&files, &records)?,
+            None if receipt["files"].is_array() => {
+                self.left_on_cards(&files, asks.is_some(), &records)?
+            }
             None => BTreeMap::new(),
         };
         let had = |(asked, ..): &(Asked, _, _)| on.get(&asked.0) == Some(&asked.1);
@@ -294,24 +296,30 @@ impl Import<'_> {
         }))
     }
 
-    /// The open records that 2.0.775 had put on cards when it was stopped before it said when: a card
-    /// says so, or the one it wrote in `files` has gone since. What became of those is their owner's.
+    /// The records that 2.0.775 had put on cards when it was stopped before it said when: a card says
+    /// so of an open one, or, once all of `files` were written, the record's own has gone since. What
+    /// became of those is their owner's.
     fn left_on_cards(
         &self,
         files: &Written,
+        all_written: bool,
         records: &[(Asked, &'static str, Record)],
     ) -> Result<BTreeMap<String, u64>, String> {
         let cards = cards_on(&self.desks()?);
         let texts = cards.iter().flat_map(|seen| [&seen.card.text, &seen.log]);
         let lines = texts.flat_map(|text| text.lines());
         let named: HashSet<&str> = lines.filter_map(old_record).collect();
-        let gone = files.iter().filter(|file| !file.0.join(&file.1).exists());
+        let gone = files.iter().filter(|_| all_written);
+        let gone = gone.filter(|file| !file.0.join(&file.1).exists());
         let gone = gone.filter_map(|file| file.1.parent()?.file_name()?.to_str());
         let gone: HashSet<&str> = gone.filter_map(|name| name.rsplit('-').next()).collect();
-        let on = records.iter().filter(|((key, _), kind, record)| {
-            lifecycle_open(kind, &record.body) != Some(false)
-                && (named.contains(&*record.id) || gone.contains(&*mark(key)))
-        });
+        let on =
+            records.iter().filter(
+                |((key, _), kind, record)| match named.contains(&*record.id) {
+                    true => lifecycle_open(kind, &record.body) != Some(false),
+                    false => gone.contains(&*mark(key)),
+                },
+            );
         Ok(on.map(|(asked, ..)| asked.clone()).collect())
     }
 
@@ -1491,6 +1499,8 @@ fn commit(desk: &Path, files: &[&Item], agent: &str, limit: Duration) -> Result<
             ));
         }
     }
+    // A rebase has none checked out, and giving it up would take the cards away with the commit.
+    git(&["symbolic-ref", "HEAD"], None)?;
     let paths = |files: &[&Item]| {
         let paths: Vec<String> = files.iter().map(|file| slashed(&file.1)).collect();
         paths.join("\0")
@@ -1499,10 +1509,11 @@ fn commit(desk: &Path, files: &[&Item], agent: &str, limit: Duration) -> Result<
     let stdin = ["--pathspec-from-file=-", "--pathspec-file-nul"];
     // Forced, for a file Git had where it was moved from but ignores.
     git(&[&["add", "-f"], &stdin[..]].concat(), Some(&paths(&files)))?;
-    // First which commit this goes on and then whether the files are as they were written, so a
-    // change to one is seen here, or its commit is when this one is put in place.
+    // First which commit this goes on and what Git read, and then whether the files are as they were
+    // written, so a change to one is seen here, or its commit is when this one is put in place.
     let head = git(&["rev-parse", "--revs-only", "HEAD"], None)?;
     let head = head.trim();
+    let staged = git(&["ls-files", "-s", "-z", "--full-name"], None)?;
     let (kept, theirs): (Vec<&Item>, Vec<&Item>) = files.iter().partition(|file| as_written(file));
     if !theirs.is_empty() {
         git(
@@ -1515,7 +1526,6 @@ fn commit(desk: &Path, files: &[&Item], agent: &str, limit: Duration) -> Result<
     }
     // What Git read of each, and nothing for where it was.
     let ours: HashSet<String> = kept.iter().map(|f| slashed(&f.1)).collect();
-    let staged = git(&["ls-files", "-s", "-z", "--full-name"], None)?;
     let staged = staged.split('\0').filter(|entry| {
         let path = entry.split_once('\t').map(|(_, path)| path);
         path.and_then(|path| path.strip_prefix(prefix))
@@ -1561,13 +1571,17 @@ fn commit(desk: &Path, files: &[&Item], agent: &str, limit: Duration) -> Result<
         let args = ["update-index", "-z", "--force-remove", "--stdin"];
         git(&args, Some(&gone.join("\0")))?;
     }
-    let was = if head.is_empty() { &none } else { head };
     let log = format!("commit: {message}");
-    git(
-        &["update-ref", "-m", &log, "HEAD", commit.trim(), was],
-        None,
-    )
-    .map(drop)
+    // With no commit yet, the empty one says that there still is none.
+    let put = ["update-ref", "-m", &log, "HEAD", commit.trim(), head];
+    let put = git(&put, None).map(drop);
+    if put.is_err() {
+        // Left staged, they would undo what somebody else has committed of them.
+        let all = [paths(&kept), gone.join("\0")].join("\0");
+        let all = all.trim_end_matches('\0');
+        _ = git(&[&["reset", "-q"], &stdin[..]].concat(), Some(all));
+    }
+    put
 }
 
 #[cfg(test)]
@@ -2965,6 +2979,91 @@ mod tests {
         std::fs::remove_file(&merge).unwrap();
         assert_eq!(agent.run(), Ok(Some(1)));
         assert_eq!(agent.git(&["status", "--porcelain"]), "");
+    }
+
+    /// What is committed in a rebase goes when the rebase is given up, and the cards with it.
+    #[test]
+    fn nothing_is_committed_while_no_branch_is_checked_out() {
+        let agent = Agent::with_desk(true);
+        agent.ask("1764579600001-aa", open_ask());
+        agent.git(&["checkout", "-q", "--detach"]);
+        assert!(agent.run().is_err());
+        assert_eq!(agent.git(&["diff", "--cached", "--name-only"]), "");
+        agent.git(&["checkout", "-q", "-"]);
+        assert_eq!(agent.run(), Ok(Some(1)));
+        assert_eq!(
+            agent
+                .card("1764579600001-aa")
+                .1
+                .matches("Old record")
+                .count(),
+            1
+        );
+        assert_eq!(agent.git(&["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn a_desk_with_no_commit_yet_gets_its_first() {
+        for format in ["sha1", "sha256"] {
+            let agent = Agent::with_desk(false);
+            agent.git(&["init", "-q", "--object-format", format]);
+            agent.ask("1764579600001-aa", open_ask());
+            assert_eq!(agent.run(), Ok(Some(1)), "{format}");
+            assert_eq!(agent.git(&["status", "--porcelain"]), "");
+        }
+    }
+
+    /// Left staged, they would undo what someone else commits of them in the meantime.
+    #[test]
+    fn a_commit_that_cant_be_put_in_place_leaves_nothing_staged() {
+        let agent = Agent::with_desk(true);
+        agent.ask("1764579600001-aa", open_ask());
+        let lock = agent.desk().join(".git/HEAD.lock");
+        std::fs::write(&lock, "").unwrap();
+        let why = agent.run().unwrap_err();
+        assert!(why.starts_with("git update-ref: "), "{why}");
+        assert_eq!(agent.git(&["diff", "--cached", "--name-only"]), "");
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(agent.run(), Ok(Some(1)));
+        assert_eq!(agent.git(&["status", "--porcelain"]), "");
+    }
+
+    /// 2.0.775 says which cards it will write before it writes them.
+    #[test]
+    fn a_card_an_older_version_was_stopped_before_writing_is_written() {
+        let agent = Agent::with_desk(true);
+        let id = "1764579600001-aa";
+        agent.ask(id, open_ask());
+        agent.import(NOW).start().unwrap();
+        let receipt = agent.arc.migration_receipt(RECEIPT).unwrap().unwrap();
+        let (at, _) = agent.card(id);
+        std::fs::remove_dir_all(agent.desk().join(at).parent().unwrap()).unwrap();
+        keep(
+            &agent.arc,
+            json!({"done": false, "files": receipt["files"]}),
+        )
+        .unwrap();
+        agent.run().unwrap();
+        assert!(agent.card(id).1.contains("Old record"));
+    }
+
+    #[test]
+    fn a_finished_card_removed_since_an_older_version_wrote_it_stays_removed() {
+        let agent = Agent::with_desk(true);
+        let id = "1764579600001-aa";
+        let mut ask = open_ask();
+        ask["status"] = "kept".into();
+        ask["told"] = false.into();
+        agent.ask(id, ask);
+        agent.import(NOW).start().unwrap();
+        let receipt = agent.arc.migration_receipt(RECEIPT).unwrap().unwrap();
+        let (at, _) = agent.card(id);
+        std::fs::remove_dir_all(agent.desk().join(at).parent().unwrap()).unwrap();
+        let before = card_files(&agent.desk()).len();
+        let placed = json!({"done": false, "files": receipt["files"], "placed": 1});
+        keep(&agent.arc, placed).unwrap();
+        agent.run().unwrap();
+        assert_eq!(card_files(&agent.desk()).len(), before);
     }
 
     /// 2.0.775 wrote the cards and was stopped before it committed them.
