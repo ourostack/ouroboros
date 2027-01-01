@@ -1,0 +1,1 @@
+An update no longer cuts off a phone call that begins while the agent is restarting. The call goes on, and the phone line moves to the new version once it's over. Before, a call answered in the half minute after an update began could end in the middle of a sentence.

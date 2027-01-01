@@ -22,6 +22,7 @@ use crate::doctor_report::Line;
 use crate::launchd_check::UpdateJob;
 use crate::passing_reds::{Cause, cause};
 use crate::previous::{self, Hold};
+use crate::restart_cli::LONGEST_CALL;
 use crate::{ExecResult, TOOL_NAME, failure, updater};
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::ControlClient;
@@ -723,21 +724,32 @@ fn restart_one(
         }
         // The last look at which every red had a cause other than this build, and those causes.
         let mut passing: Option<(u32, String)> = None;
-        let mut looked = 0;
         // When the daemon started, by the first look that says, and whether it did so again since.
         let mut started = None;
         let mut came_back = false;
         // A push that failed still counts when the next one is cut off.
         let mut sync_counts = false;
-        for look in 0..SETTLE_LOOKS {
-            looked = look;
-            if look > 0 {
+        let mut look = 0;
+        let mut finishing = Duration::ZERO;
+        while look < SETTLE_LOOKS {
+            if look > 0 || !finishing.is_zero() {
                 host.pause(SETTLE_EVERY);
             }
             if !host.runs(agent, commit) {
                 if !again && on_another() {
                     continue 'restart;
                 }
+                // The voice sense finishes a call on the build before, which takes none of the time
+                // to settle.
+                let on_call = matches!(host.live(agent), Live::Up(status)
+                    if calls(&status).is_some_and(|live| live > 0));
+                if on_call && finishing < LONGEST_CALL {
+                    finishing += SETTLE_EVERY;
+                    look = 0;
+                    passing = None;
+                    continue;
+                }
+                look += 1;
                 let build = commit.get(..12).unwrap_or(commit);
                 why = format!("{} does not run build {build}", agent.name);
                 // One that runs and is only too busy to answer may still be well.
@@ -746,6 +758,7 @@ fn restart_one(
                 }
                 continue;
             }
+            look += 1;
             let now = host.lines(agent);
             let mut lost = lost(before, now.as_ref().map(|d| d.lines.as_slice()));
             // A turn this restart cut off can leave `work` red for a while.
@@ -788,7 +801,7 @@ fn restart_one(
                 agent.name
             );
         }
-        passed = passing.filter(|(look, _)| looked - look <= MISSED_LOOKS);
+        passed = passing.filter(|(at, _)| look - at <= MISSED_LOOKS);
         break;
     }
     if stopped() {
@@ -2551,6 +2564,9 @@ mod tests {
         work_turns_red: bool,
         /// How long the first agent is on a call that starts with the install.
         call_after_install: u64,
+        /// How long it is on a call that starts during the restart. Its voice sense runs the old
+        /// build until then.
+        call_during_restart: u64,
         /// Whether a second agent starts a turn once the new build is installed, and the first
         /// one when the old build is back.
         busy_neighbour: bool,
@@ -2651,6 +2667,7 @@ mod tests {
                 no_voice: 0..0,
                 work_turns_red: false,
                 call_after_install: 0,
+                call_during_restart: 0,
                 busy_neighbour: false,
                 on_call: false,
                 then: None,
@@ -2913,6 +2930,10 @@ mod tests {
             }
             self.stopped.set(false);
             self.back_at.set(0);
+            if self.call_during_restart > 0 {
+                self.call_until
+                    .set(self.now.get() + self.call_during_restart);
+            }
             if agent.name == "twin" {
                 self.twin_on.set(tag);
             } else {
@@ -2950,7 +2971,8 @@ mod tests {
                 }
                 return false;
             }
-            commit == self.on(agent)
+            let old_voice = self.call_during_restart > 0 && self.now.get() < self.call_until.get();
+            commit == self.on(agent) && !old_voice
         }
         fn senses_back(&self, _: &Agent) -> bool {
             !self.unheard
@@ -4104,6 +4126,14 @@ mod tests {
             assert_eq!(run(&world), onto(NEW), "{urgent:?}");
             assert_eq!(world.minute(), 20, "{urgent:?}");
         }
+    }
+
+    #[test]
+    fn a_call_that_starts_during_the_restart_does_not_fail_the_release() {
+        let mut world = World::new(true);
+        world.call_during_restart = 30 * MIN;
+        assert_eq!(run(&world), onto(NEW));
+        assert_eq!(world.minute(), 30);
     }
 
     #[test]
