@@ -490,7 +490,7 @@ impl Remind for Applies {
     fn before(&self, call: &ToolCall, seen: &[&ContentBlock]) -> Option<String> {
         let mut kept = self.kept();
         // Its words narrow it: a remark about one use of a shell isn't about them all.
-        let input = call.input.to_string().to_lowercase();
+        let input = words_in(&call.input).to_lowercase();
         kept.retain(|k| {
             let words = &k.applies.words;
             k.is_about(&call.name)
@@ -561,6 +561,20 @@ fn last(text: &str, most: usize) -> &str {
     from.map_or("", |(start, _)| &text[start..])
 }
 
+/// What a call was given, as plain text: in JSON a new line is `\n`, whose `n` would stand against
+/// the word after it.
+fn words_in(input: &Value) -> String {
+    match input {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items.iter().map(words_in).collect::<Vec<_>>().join("\n"),
+        Value::Object(fields) => (fields.iter())
+            .map(|(name, value)| format!("{name}: {}", words_in(value)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string(),
+    }
+}
+
 /// What a message of a step said, called and got back.
 fn step_text(message: &Message) -> String {
     let mut text = String::new();
@@ -570,7 +584,7 @@ fn step_text(message: &Message) -> String {
                 let _ = writeln!(text, "{said}");
             }
             ContentBlock::ToolUse { name, input, .. } => {
-                let _ = writeln!(text, "{name} {input}");
+                let _ = writeln!(text, "{name} {}", words_in(input));
             }
             ContentBlock::ToolResult { content, .. } => {
                 let _ = writeln!(text, "{content}");
