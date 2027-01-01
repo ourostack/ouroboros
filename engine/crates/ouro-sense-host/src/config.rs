@@ -108,6 +108,8 @@ pub struct HostConfig {
     /// How long someone typing must have been quiet before their message starts a turn, so a
     /// quick burst runs as one. Mid-turn messages don't wait.
     pub settle_ms: u64,
+    /// Numbers requests for a yes in order, as older versions did, so a test knows each number.
+    pub numbers_in_order: bool,
     /// The build this host runs: its release version and commit. A chat's owed messages are
     /// tried at once on a new build (often the one with the fix), and at growing waits after.
     pub build: String,
@@ -140,6 +142,7 @@ impl HostConfig {
             // 3 s: this lane 12-22, Ari's "**4" fix came 2.6 s after its typo; one sample measured,
             // the margin a guess.
             settle_ms: 3_000,
+            numbers_in_order: false,
             build: format!(
                 "{}+{}",
                 ouro_core::build::VERSION,
