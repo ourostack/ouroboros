@@ -598,6 +598,8 @@ enum Answer {
     Says(Vec<ModelEvent>),
     /// The same, while they send another message.
     SaysAsTheyWrite(Vec<ModelEvent>),
+    /// The same, while they write one once the turn goes on with it.
+    TakenAsTheyWrite(Vec<ModelEvent>),
     /// The same, once it has thought for twice as long as they wait for a word.
     SaysSlowly(Duration, Vec<ModelEvent>),
     Fails(ModelError),
@@ -610,6 +612,7 @@ enum Answer {
 }
 use Answer::{
     Fails, IsStopped, OnceAsked, OnceWordBegan, Says, SaysAsTheyWrite, SaysSlowly, Silence,
+    TakenAsTheyWrite,
 };
 
 /// A model on real time, which answers the request for a first word apart from the turn's others.
@@ -643,8 +646,9 @@ impl Thinker {
             Ok(())
         };
         let begun = |enough: usize| self.words_begun.load(Ordering::SeqCst) >= enough;
+        let written_once_taken = matches!(answer, TakenAsTheyWrite(_));
         let events = match answer {
-            Says(events) => events,
+            Says(events) | TakenAsTheyWrite(events) => events,
             SaysAsTheyWrite(events) => {
                 token.steer_said("and this", Vec::new(), 1);
                 events
@@ -677,6 +681,12 @@ impl Thinker {
             move |(i, event)| {
                 // The turn has its first event by now, so nothing may cut the rest off.
                 assert!(i == 0 || !token.is_cancelled(), "cut off once it had begun");
+                if written_once_taken && i == 1 {
+                    while token.was_let_go().is_none() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    token.steer_said("and this", Vec::new(), 1);
+                }
                 if asked && i == 1 {
                     begun.fetch_add(1, Ordering::SeqCst);
                 }
@@ -1401,7 +1411,7 @@ fn a_second_word_beside_its_work_is_not_sent() {
 #[test]
 fn what_they_write_after_the_word_is_answered_after_the_promised_answer() {
     let word = Says(words_with_more(false).remove(0));
-    let late = OnceWordBegan(Box::new(SaysAsTheyWrite(says("At 4."))));
+    let late = OnceWordBegan(Box::new(TakenAsTheyWrite(says("At 4."))));
     let again = calls("", &[self::word("again", false), ("r1", "rest", json!({}))]);
     let ran = speak(ari(false), SOON, vec![word], vec![late, Says(again)]);
     assert!(format!("{:?}", ran.history).contains("and this"));
