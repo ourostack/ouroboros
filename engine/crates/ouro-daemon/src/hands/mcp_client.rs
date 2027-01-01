@@ -2325,7 +2325,7 @@ fn open_connection(
         client_version: ENGINE_VERSION.into(),
         request_timeout: startup.timeout,
         call_timeout,
-        roots: Vec::new(),
+        ..ClientOptions::default()
     };
     let client = Client::connect(transport, handler, options)
         .map_err(|e| start_failure("initialize", &e, stdio.as_deref()))?;

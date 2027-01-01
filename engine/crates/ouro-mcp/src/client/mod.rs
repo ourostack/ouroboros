@@ -48,6 +48,9 @@ pub struct ClientOptions {
     /// question to the agent's model or its person, which stops the clock until it is answered.
     /// As long as a silent shell command may run, unless set.
     pub call_timeout: Duration,
+    /// How long a server may be silent and still count as working on a tool call nobody waits for
+    /// any more. One that stops when asked never answers, so there is no other sign.
+    pub given_up_counts: Duration,
     pub roots: Vec<Root>,
 }
 
@@ -58,6 +61,9 @@ impl Default for ClientOptions {
             client_version: env!("CARGO_PKG_VERSION").into(),
             request_timeout: Duration::from_secs(30),
             call_timeout: Duration::from_millis(MAX_SHELL_TIMEOUT_MS),
+            // 10 min: Copilot for #6366 2027-01-01, the longest Friends waits for one answer from
+            // a model (`samplingTimeoutMs` in its server); derived, and a guess for other servers.
+            given_up_counts: Duration::from_secs(600),
             roots: Vec::new(),
         }
     }
@@ -133,6 +139,10 @@ impl Drop for Answering {
         } else {
             None
         };
+        // A question is a sign that the server still works on what we gave up on.
+        for silent_since in lock(&self.0.given_up).values_mut() {
+            *silent_since = Instant::now();
+        }
         for call in lock(&self.0.pending).values_mut() {
             if let Some(since) = paused {
                 call.heard += since.max(call.heard).elapsed();
@@ -148,6 +158,9 @@ struct Inner {
     options: ClientOptions,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, Pending>>,
+    /// The tool calls we stopped waiting for that the server hasn't answered, and since when
+    /// it has been silent.
+    given_up: Mutex<HashMap<u64, Instant>>,
     asked: Mutex<Asked>,
     server: Mutex<ServerState>,
     roots: Mutex<Vec<Root>>,
@@ -181,6 +194,7 @@ impl Client {
             options,
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
+            given_up: Mutex::default(),
             asked: Mutex::default(),
             server: Mutex::new(ServerState::default()),
             subscribers: Mutex::new(Vec::new()),
@@ -243,6 +257,16 @@ impl Client {
         cancel: &CancelToken,
     ) -> Result<Value> {
         self.inner.request(method, params, Some(cancel), None)
+    }
+
+    /// Whether the server may still be working on a tool call that was cancelled or timed out: many
+    /// carry on, and answer all the same.
+    pub fn works_on_given_up(&self) -> bool {
+        let asks = lock(&self.inner.asked).open > 0;
+        let counts = self.inner.options.given_up_counts;
+        let mut given_up = lock(&self.inner.given_up);
+        given_up.retain(|_, silent_since| asks || silent_since.elapsed() < counts);
+        !given_up.is_empty()
     }
 
     pub fn notify(&self, method: &str, params: Value) -> Result<()> {
@@ -428,7 +452,11 @@ impl Inner {
     fn route(self: &Arc<Self>, value: Value) {
         match classify(value) {
             Ok(Incoming::Response { id, outcome }) => {
-                let waiter = id.as_u64().and_then(|n| lock(&self.pending).remove(&n));
+                let waiter = id.as_u64().and_then(|n| {
+                    let waiter = lock(&self.pending).remove(&n);
+                    lock(&self.given_up).remove(&n);
+                    waiter
+                });
                 if let Some(waiter) = waiter {
                     let _ = waiter.answer.send(outcome.map_err(McpError::Rpc));
                 }
@@ -669,7 +697,13 @@ impl Inner {
             } else {
                 continue;
             };
-            lock(&self.pending).remove(&id);
+            {
+                // Under one lock, so an answer that comes now is either waited for or given up on.
+                let mut pending = lock(&self.pending);
+                if pending.remove(&id).is_some() && method == "tools/call" {
+                    lock(&self.given_up).insert(id, Instant::now());
+                }
+            }
             // `initialize` must never be cancelled (spec).
             if method != "initialize" {
                 let params = json!({"requestId": id, "reason": reason});

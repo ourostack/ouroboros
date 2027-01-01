@@ -3,7 +3,7 @@ use crate::patience::PATIENCE;
 use ouro_core::{CancelToken, Effect, ToolCall, ToolContext, ToolExecutor, Trust};
 use ouro_mcp::{
     ChangeKind, ChannelTransport, Client, ClientEvent, ClientHandler, ClientOptions,
-    DefaultHandler, McpError, Root, ToolSpec, serve_in_memory,
+    DefaultHandler, McpError, Root, RpcError, ToolSpec, serve_in_memory,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -211,6 +211,81 @@ fn a_call_outlives_its_limit_while_it_gets_on_or_waits_for_our_answer_and_no_lon
     let fixed = Some(Duration::from_millis(500));
     let ended = client.call_tool_keyed("reflect", json!({}), None, None, fixed);
     assert!(matches!(ended, Err(McpError::Timeout { .. })), "{ended:?}");
+}
+
+/// Friends, for one, goes on with a call it was told is cancelled, and answers it.
+#[test]
+fn a_call_given_up_on_counts_until_it_is_answered_or_the_server_falls_silent() {
+    struct Thinks(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+    impl ClientHandler for Thinks {
+        fn supports_sampling(&self) -> bool {
+            true
+        }
+        fn create_message(&self, _: &Value) -> Result<Value, RpcError> {
+            let _ = self.0.lock().unwrap().recv();
+            Ok(json!({}))
+        }
+    }
+    let (transport, peer) = ChannelTransport::pair();
+    let tell = move |message| peer.to_client.send(message).unwrap();
+    let hears = move || peer.from_client.recv_timeout(PATIENCE).unwrap();
+    let (done_thinking, thinks) = std::sync::mpsc::channel();
+    let silence = Duration::from_millis(300);
+    let options = ClientOptions {
+        given_up_counts: silence,
+        ..ClientOptions::default()
+    };
+    let client = std::thread::scope(|threads| {
+        let handler = Arc::new(Thinks(std::sync::Mutex::new(thinks)));
+        let client = threads.spawn(|| Client::connect(Box::new(transport), handler, options));
+        tell(crate::common::init_result(&hears()["id"]));
+        client.join().unwrap().unwrap()
+    });
+    let hears_method = |method: &str| {
+        loop {
+            let message = hears();
+            if message["method"] == method {
+                return message;
+            }
+        }
+    };
+    let gives_up = |timed_out: bool| {
+        let stop = CancelToken::new();
+        let limit = timed_out.then_some(Duration::from_millis(20));
+        if !timed_out {
+            stop.cancel();
+        }
+        let ended = client.call_tool_keyed("save", json!({}), None, Some(&stop), limit);
+        assert!(ended.is_err());
+        hears_method("tools/call")["id"].clone()
+    };
+
+    assert!(!client.works_on_given_up());
+    for timed_out in [true, false] {
+        let id = gives_up(timed_out);
+        assert!(client.works_on_given_up());
+        tell(json!({"jsonrpc": "2.0", "id": id, "result": {"content": []}}));
+        let asked = std::time::Instant::now();
+        while client.works_on_given_up() {
+            assert!(asked.elapsed() < PATIENCE);
+        }
+    }
+
+    // It asks for the model, so it is still at it however long the answer takes.
+    gives_up(false);
+    tell(json!({"jsonrpc": "2.0", "id": 7, "method": "sampling/createMessage", "params": {}}));
+    tell(json!({"jsonrpc": "2.0", "id": 8, "method": "ping"}));
+    while hears()["id"] != 8 {}
+    std::thread::sleep(silence * 2);
+    assert!(client.works_on_given_up());
+    done_thinking.send(()).unwrap();
+    while hears()["id"] != 7 {}
+    // Then it may write, until it has been silent for as long as counts.
+    let asked = std::time::Instant::now();
+    while client.works_on_given_up() {
+        assert!(asked.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 struct Scripted {
