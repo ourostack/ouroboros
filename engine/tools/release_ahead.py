@@ -37,7 +37,7 @@ OTHER_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_6
 MADE_OF = (
     "engine/Cargo.toml", "engine/Cargo.lock", "engine/rust-toolchain.toml", "engine/build-commit.rs", "engine/crates", "engine/senses",
     "engine/.cargo", ".cargo", "engine/Dockerfile.v2", "engine/.dockerignore", "engine/tools/package-release.py", "engine/tools/test_release_binaries.py", "engine/tools/release_mac.py",
-    "engine/tools/release_ahead.py", "engine/tools/release_ahead_macos.sh", "engine/tools/Register-OuroStartup.ps1", "engine/tools/lived-in",
+    "engine/tools/release_ahead.py", "engine/tools/release_ahead_macos.sh", "engine/tools/release_changes.py", "engine/tools/Register-OuroStartup.ps1", "engine/tools/lived-in",
     ".github/workflows/rust-v2-release.yml", ".github/workflows/rust-v2-release-macos.yml",
 )
 # How far back it looks for a commit that landed and isn't released, as release_mac.py does for pushes.

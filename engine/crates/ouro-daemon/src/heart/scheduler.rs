@@ -3434,6 +3434,7 @@ impl HabitRunner for LiveHabitRunner {
             &to_save(history),
             &session,
             history_gen.get(),
+            None,
             self.sink.as_ref(),
             self.clock.as_ref(),
         ) {
@@ -3478,14 +3479,31 @@ impl HabitRunner for LiveHabitRunner {
         crate::push_line(&mut evidence, &said.unwrap_or_default());
         let about_tools = (applies.as_ref()).and_then(|a| a.about_tools(&history, &offered_names));
         crate::push_line(&mut evidence, &about_tools.unwrap_or_default());
-        let mut news = |history: &[Message]| {
+        let mut opening = ouro_mind::prompt::attach_turn_context(&prompt, &evidence);
+        opening.turn_clock = Some(ouro_core::TurnClock {
+            shown_ms: now_ms,
+            friend_id: None,
+            approval_id: None,
+        });
+        let mut first = true;
+        let mut news = |history: &[Message], step: &mut ouro_core::turn::NewsStep| {
             let news = view.news(self.clock.now_ms());
             let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));
+            let jobs = handed_off.news(history);
+            if !std::mem::take(&mut first) {
+                news.extend(crate::local_time::news_clock(
+                    bundle.root(),
+                    &self.redactor,
+                    self.clock.as_ref(),
+                    step,
+                    !news.is_empty() || !jobs.is_empty(),
+                ));
+            }
             news.extend(applies.as_ref().and_then(|applies| {
                 applies.after_step(&self.picker, history, &offered_names, &cancel)
             }));
             news.extend(own_jobs.news(history));
-            news.extend(handed_off.news(history));
+            news.extend(jobs);
             Ok(news)
         };
         let observer = TurnObserver {
@@ -3493,13 +3511,7 @@ impl HabitRunner for LiveHabitRunner {
             news: Some(&mut news),
             ..TurnObserver::default()
         };
-        let outcome = run_turn_observed(
-            &deps,
-            &cfg,
-            &mut history,
-            ouro_mind::prompt::attach_turn_context(&prompt, &evidence),
-            observer,
-        );
+        let outcome = run_turn_observed(&deps, &cfg, &mut history, opening, observer);
         own_jobs.end(&history);
         handed_off.end(
             &history,
@@ -3515,6 +3527,7 @@ impl HabitRunner for LiveHabitRunner {
             &to_save(&history),
             &session,
             history_gen.get(),
+            None,
             self.sink.as_ref(),
             self.clock.as_ref(),
         )

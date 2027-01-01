@@ -37,6 +37,7 @@ mod signed_in;
 mod slow_git;
 mod startup;
 pub mod synthetic;
+mod version_notice;
 mod waiting;
 
 #[cfg(test)]
@@ -71,7 +72,7 @@ use ouro_arc::{
     ArcError, ArcStore, DebouncedSnapshotExporter, ExportOptions, ExportReceipt,
     FencedHistoryCommit, HabitInput, ImportReceipt, InboundEvent, KIND_HABITS, KIND_OBLIGATIONS,
     KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart, bundle_db_path, export_snapshots_with_options,
-    import_v1_arc, update_bundle_runtime_version,
+    import_v1_arc,
 };
 use ouro_core::exec::Answering;
 use ouro_core::hooks::Hooks;
@@ -83,8 +84,8 @@ use ouro_core::telemetry::{
     EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink, Turn, TurnScope,
 };
 use ouro_core::turn::{
-    ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, Remind, TurnConfig, TurnDeps,
-    TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
+    ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, NewsStep, Remind, TurnConfig,
+    TurnDeps, TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
 };
 use ouro_core::{
     Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent,
@@ -538,6 +539,10 @@ pub struct TurnRequest {
 }
 
 impl TurnRequest {
+    fn hears_release_news(&self) -> bool {
+        self.trust == Trust::Family && self.transport.as_deref() != Some("subagent")
+    }
+
     fn inner_habit(&self) -> bool {
         self.lane == LaneName::Inner && self.transport.as_deref() == Some("habit")
     }
@@ -1522,6 +1527,7 @@ pub struct Daemon {
     /// since when.
     habits_after_person: Mutex<BTreeMap<String, u64>>,
     scheduler_tick_ms: AtomicU64,
+    version_holder: version_notice::Holder,
     /// The turns running now, and how to steer one: [`Daemon::steer_turn`] and the
     /// `steer_session` tool share it.
     steering: Arc<Steering>,
@@ -2102,6 +2108,7 @@ pub(crate) fn persist_session_history_cas(
     history: &[Message],
     session: &str,
     expected_generation: u64,
+    told_version: Option<&str>,
     sink: &dyn TelemetrySink,
     clock: &dyn Clock,
 ) -> std::result::Result<u64, String> {
@@ -2113,7 +2120,12 @@ pub(crate) fn persist_session_history_cas(
     }
     #[cfg(test)]
     run_test_before_ordinary_history_save(session, expected_generation);
-    let Some(new_gen) = arc.put_session_history_blob_cas(session, &text, expected_generation)?
+    let Some(new_gen) = arc.put_session_history_with_version_cas(
+        session,
+        &text,
+        expected_generation,
+        told_version,
+    )?
     else {
         sink.emit(
             TelemetryEvent::new(
@@ -3202,6 +3214,7 @@ impl Daemon {
             habit_runs: Mutex::default(),
             habits_after_person: Mutex::default(),
             scheduler_tick_ms: AtomicU64::new(DEFAULT_SCHEDULER_TICK.as_millis() as u64),
+            version_holder: version_notice::Holder::default(),
             steering: Arc::new(Steering::new(sense_host, sink)),
             lanes,
             lane_lookup: Mutex::new(None),
@@ -3650,8 +3663,21 @@ impl Daemon {
         self.mcp_tools.set_store(&arc);
         self.sink
             .attach(surface_usage::UsageLedger::new(Arc::clone(&arc)));
-        // Refresh `bundle-meta.json` `runtimeVersion` non-destructively.
-        let _ = update_bundle_runtime_version(self.bundle().root(), ENGINE_VERSION);
+        if let Err(error) = arc.observe_runtime_version(
+            self.bundle().root(),
+            ENGINE_VERSION,
+            &ouro_core::build::identity(),
+        ) {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "runtime_version_unsaved",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("error", error.to_string()),
+            );
+        }
 
         let exporter = Arc::new(DebouncedSnapshotExporter::new(
             (*arc).clone(),
@@ -4754,7 +4780,7 @@ impl Daemon {
     /// For a Family turn: a later release of a lane's model that the agent hasn't been told
     /// of, once per model (kept in `state/models-told.json`), with the command that moves it.
     fn newer_model_notice(&self, req: &TurnRequest) -> Option<String> {
-        if req.trust != Trust::Family || req.transport.as_deref() == Some("subagent") {
+        if !req.hears_release_news() {
             return None;
         }
         let newer = self.newer_models();
@@ -6157,10 +6183,21 @@ impl Daemon {
         let hooks = Arc::new(self.hooks()?);
         let base = self.lane_turn_config(&req, &model_name);
         let AskedBy { habit, friend } = steps.asked.clone();
-        let tools = self.tools_with_subagents(habit, friend, shared, &hooks, base.clone(), None);
+        req.friend_id.clone_from(&friend);
+        // Steps it saved hold their own clock. One with none, and those it starts, were last given a
+        // time nobody knows, or none, so they get it at once.
+        let clock = self.turn_clock(&req, 0);
+        let tools = self.tools_with_subagents(
+            habit,
+            friend,
+            shared,
+            &hooks,
+            (base.clone(), clock.clone()),
+            None,
+        );
         if let Some(model) = model {
             let asked = steps.asked.clone();
-            let spawner = self.spawner(shared, hooks, base, model, tools, asked);
+            let spawner = self.spawner(shared, hooks, (base, clock), model, tools, asked);
             spawner.go_on(left, steps);
         }
         Ok(())
@@ -6190,7 +6227,8 @@ impl Daemon {
         req.trust = trust;
         req.transport = Some("subagent".into());
         // A sub-agent works on its parent's task; the parent's turn carries the board.
-        let evidence = self.turn_evidence(&req);
+        let turn_clock = self.turn_clock(&req, self.clock.now_ms());
+        let evidence = self.turn_evidence_at(&req, turn_clock.shown_ms);
         let turn = self.lane_turn_config(&req, &model_name);
         let cfg = self.subagent_turn_config(&req, &turn, &evidence);
         let allowed_tools: Vec<String> = shared
@@ -6207,7 +6245,7 @@ impl Daemon {
             .collect();
         let asked = AskedBy::default();
         let tools = self.live_tools(shared);
-        let spawner = self.spawner(shared, hooks, cfg, model, tools, asked);
+        let spawner = self.spawner(shared, hooks, (cfg, turn_clock), model, tools, asked);
         let parent_ctx = ToolContext {
             bundle_id: self.bundle().agent.name.clone(),
             session_id: parent_session.into(),
@@ -6315,7 +6353,7 @@ impl Daemon {
         // It loses to a step the old turn saves meanwhile, which then counts as its last.
         let shut_out = || {
             let saved = self.load_history_with_generation(&session)?;
-            self.save_history_cas(&session, &saved.messages, saved.generation)
+            self.save_history_cas(&session, &saved.messages, saved.generation, None)
         };
         let shut = shut_out().or_else(|_| shut_out()).or_else(|_| shut_out());
         if let Err(error) = shut {
@@ -6637,6 +6675,7 @@ impl Daemon {
         session: &str,
         history: &[Message],
         expected_generation: u64,
+        told_version: Option<&str>,
     ) -> Result<u64> {
         let path = self.history_path(session);
         let shared = self.ensure_state()?;
@@ -6647,6 +6686,7 @@ impl Daemon {
             history,
             session,
             expected_generation,
+            told_version,
             self.sink.as_ref(),
             self.clock.as_ref(),
         )
@@ -6734,8 +6774,9 @@ impl Daemon {
         session: &str,
         history: &[Message],
         history_gen: &Cell<u64>,
+        told_version: Option<&str>,
     ) -> bool {
-        match self.save_history_cas(session, history, history_gen.get()) {
+        match self.save_history_cas(session, history, history_gen.get(), told_version) {
             Ok(new_gen) => {
                 history_gen.set(new_gen);
                 true
@@ -7146,25 +7187,9 @@ impl Daemon {
         (measured, by, self.budget(cfg).with_fixed(scaled(fixed)))
     }
 
-    fn volatile_context(&self, req: &TurnRequest) -> String {
+    fn volatile_context(&self, req: &TurnRequest, now_ms: u64) -> String {
         let sense = turn_sense(req);
-        let mut lines = vec![format!(
-            "time_utc: {}",
-            format_utc_iso8601(self.clock.now_ms())
-        )];
-        let arc = self.state.get().map(|s| s.arc.as_ref());
-        for line in local_time::sender_lines(
-            arc,
-            self.bundle().root(),
-            req.friend_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            req.inbound_key.as_deref(),
-            self.clock.now_ms(),
-        ) {
-            lines.push(self.redactor.redact(&neutralize_turn_context_tags(&line)));
-        }
+        let mut lines = self.clock_lines(req.friend_id.as_deref(), now_ms, Some(req));
         lines.push(format!("sense: {sense}"));
         if let Some(line) = req.habit_evidence(&self.redactor) {
             lines.push(line);
@@ -7303,8 +7328,8 @@ impl Daemon {
     /// sender's continuity: who they are ([`build_friend_context`]). Nothing is added for a turn
     /// with no bound friend or when nothing is known about them. It rides on the turn's user
     /// message, never in `system`.
-    fn turn_evidence(&self, req: &TurnRequest) -> String {
-        let mut evidence = self.volatile_context(req);
+    fn turn_evidence_at(&self, req: &TurnRequest, now_ms: u64) -> String {
+        let mut evidence = self.volatile_context(req, now_ms);
         let opened_arc;
         let arc_ref = match self.state.get() {
             Some(s) => Some(s.arc.as_ref()),
@@ -8663,7 +8688,7 @@ impl Daemon {
                     let tools = receipts::ran(resume::own(&history, key));
                     self.steering.note_ran(&req.session, cancel, tools);
                 }
-                self.save_history_cas(&req.session, &history, loaded.generation)?;
+                self.save_history_cas(&req.session, &history, loaded.generation, None)?;
                 preparation.discard();
                 let mut done = report(key, "completed", &text);
                 done.delivered = resume::delivered(&history, key);
@@ -8710,10 +8735,11 @@ impl Daemon {
             .whole;
         let quotes = self.quotes(req, &history, whole);
         mailbox.beat();
+        let shown_ms = self.clock.now_ms();
         let mut evidence = if private_notice {
-            self.volatile_context(req)
+            self.volatile_context(req, shown_ms)
         } else {
-            self.turn_evidence(req)
+            self.turn_evidence_at(req, shown_ms)
         };
         mailbox.beat();
         // The trust the stored history is read at, for what the model is sent and what it was told.
@@ -8847,7 +8873,10 @@ impl Daemon {
                             req.friend_id.clone(),
                             shared,
                             &hooks,
-                            self.subagent_turn_config(req, &cfg, &evidence),
+                            (
+                                self.subagent_turn_config(req, &cfg, &evidence),
+                                self.turn_clock(req, shown_ms),
+                            ),
                             child_model,
                         ),
                     ))),
@@ -8913,6 +8942,7 @@ impl Daemon {
         let mut user_message = resume::mark(user_message, key);
         user_message.group_all_family = req.group.as_ref().map(|_| view.whole);
         preparation.next(Phase::TurnStartHooks);
+        user_message.turn_clock = Some(self.turn_clock(req, shown_ms));
         let started = ouro_core::turn::turn_start(&opening, &cfg, sense, &user_message);
         if cancel.overtaken() {
             return Ok(report(key, "cancelled", ""));
@@ -8968,6 +8998,11 @@ impl Daemon {
             }
             preparation.next(Phase::Context);
         }
+        let mut version_claim = if !private_notice && req.hears_release_news() {
+            self.version_notice(&shared.arc, &mut evidence, &cancel)
+        } else {
+            None
+        };
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
         if show_failed {
@@ -9181,8 +9216,13 @@ impl Daemon {
             note_ran(history);
             let dropped = trim.messages_dropped + looped.dropped();
             let mut saved = stored(looped.saved(history), dropped);
+            let since = history.get(turn_start..).unwrap_or_default();
+            let answered = since.iter().any(|m| m.role == Role::Assistant);
+            let told = version_claim
+                .as_ref()
+                .and_then(|claim| claim.for_save(&mut saved, key, answered));
             looped.keep_untold(history, turn_opening(&mut saved, key));
-            if self.checkpoint_history(&req.session, &saved, &history_gen) {
+            if self.checkpoint_history(&req.session, &saved, &history_gen, told) {
                 on_disk.set(chat_history::OnDisk {
                     dropped,
                     end: before + history.len(),
@@ -9192,10 +9232,11 @@ impl Daemon {
                     // At each step, so a turn that dies leaves the latest measure.
                     self.save_measure(&req.session, looped.measure());
                 }
+                if answered {
+                    version_claim = None;
+                }
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
-                let since = history.get(turn_start..).unwrap_or_default();
-                let stepped = since.iter().any(|m| m.role == Role::Assistant)
-                    && !since.last().is_some_and(Message::has_tool_use);
+                let stepped = answered && !since.last().is_some_and(Message::has_tool_use);
                 if stepped {
                     // Their results are saved with it.
                     for (command, _) in self.left_commands(key) {
@@ -9252,14 +9293,21 @@ impl Daemon {
             req.trust,
             &cancel,
         );
-        let mut news = |history: &[Message]| {
+        let mut opening = true;
+        let mut news = |history: &[Message], step: &mut NewsStep| {
             if private_notice {
                 return Ok(Vec::new());
             }
             let mut news = waiting(history)?;
             news.extend(self.news(req, &shared.arc));
+            let jobs = handed_off.news(history);
+            // A blank reply can be retried with new guidance on the very same message.
+            if !std::mem::take(&mut opening) {
+                let from_peer = !news.is_empty() || !jobs.is_empty();
+                news.extend(self.news_clock(step, from_peer));
+            }
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
-            news.extend(handed_off.news(history));
+            news.extend(jobs);
             news.extend(related.into_iter().flatten());
             news.extend(own_jobs.news(history));
             news.extend(picks.as_ref().and_then(|applies| {
@@ -9383,8 +9431,16 @@ impl Daemon {
         let dropped = trim.messages_dropped + looped.dropped();
         let mut saved = stored(looped.saved(&history), dropped);
         looped.keep_untold(&history, turn_opening(&mut saved, key));
+        let told = version_claim.as_ref().and_then(|claim| {
+            let since = history.get(turn_start..).unwrap_or_default();
+            claim.for_save(
+                &mut saved,
+                key,
+                since.iter().any(|m| m.role == Role::Assistant),
+            )
+        });
         let new_gen = self
-            .save_history_cas(&req.session, &saved, history_gen.get())
+            .save_history_cas(&req.session, &saved, history_gen.get(), told)
             .inspect_err(|_| {
                 let turn = history.get(own - trim.messages_dropped..);
                 self.keep_unsaved(&shared.arc, req, turn.unwrap_or_default());
@@ -9657,7 +9713,7 @@ impl Daemon {
         friend: Option<String>,
         shared: &Arc<SharedState>,
         hooks: &Arc<Hooks>,
-        cfg_preview: TurnConfig,
+        (cfg_preview, turn_clock): (TurnConfig, ouro_core::TurnClock),
         child_model: Option<Arc<dyn ModelExecutor>>,
     ) -> Arc<dyn ToolExecutor> {
         if self.custom_tools.is_some() {
@@ -9687,7 +9743,14 @@ impl Daemon {
             return base;
         };
         let hooks = Arc::clone(hooks);
-        let spawner = self.spawner(shared, hooks, cfg_preview, model, Arc::clone(&base), asked);
+        let spawner = self.spawner(
+            shared,
+            hooks,
+            (cfg_preview, turn_clock),
+            model,
+            Arc::clone(&base),
+            asked,
+        );
         with_subagents(base, Arc::new(spawner))
     }
 
@@ -9696,7 +9759,7 @@ impl Daemon {
         &self,
         shared: &SharedState,
         hooks: Arc<Hooks>,
-        cfg: TurnConfig,
+        (cfg, turn_clock): (TurnConfig, ouro_core::TurnClock),
         model: Arc<dyn ModelExecutor>,
         tools: Arc<dyn ToolExecutor>,
         asked: AskedBy,
@@ -9716,6 +9779,7 @@ impl Daemon {
             bundle_root: self.bundle().root().to_path_buf(),
             context_budget: self.budget(&cfg),
             base: cfg,
+            turn_clock,
             max_depth: 2,
             asked,
             leaving: self.leaving.clone(),
@@ -9968,10 +10032,12 @@ impl Daemon {
         } else {
             req.trust
         };
+        // The turn goes on under the board it started with; what came since is its news.
+        let evidence_ms = self.clock.now_ms();
         let mut evidence = if history_trust < req.trust {
-            self.volatile_context(req)
+            self.volatile_context(req, evidence_ms)
         } else {
-            self.turn_evidence(req)
+            self.turn_evidence_at(req, evidence_ms)
         };
         let rest = Arc::new(rest::Rest::new(
             self,
@@ -10008,7 +10074,10 @@ impl Daemon {
             friend,
             shared,
             &hooks,
-            self.subagent_turn_config(req, &cfg, &evidence),
+            (
+                self.subagent_turn_config(req, &cfg, &evidence),
+                self.turn_clock(req, evidence_ms),
+            ),
             child_model.filter(|_| !in_chat),
         );
         if in_chat {
@@ -10241,21 +10310,24 @@ impl Daemon {
         let offered_names: Vec<String> = (offered_tools(active_tools.as_ref(), cfg.trust).iter())
             .map(|tool| tool.name.clone())
             .collect();
-        let mut news = |history: &[Message]| {
+        let mut news = |history: &[Message], step: &mut NewsStep| {
             let mut news = waiting(history)?;
+            let said = view.news(self.clock.now_ms());
+            let jobs = handed_off.news(history);
+            let from_peer = !news.is_empty() || said.is_some() || !jobs.is_empty();
             news.extend(picks.as_ref().and_then(|applies| {
                 applies.after_step(&shared.picker, history, &offered_names, &cancel)
             }));
             news.extend(own_jobs.news(history));
-            let said = view.news(self.clock.now_ms());
             news.extend(said.map(|text| self.redactor.redact(&text)));
+            news.extend(self.news_clock(step, from_peer));
             news.extend(
                 desk.as_ref()
                     .map(|desk| desk.news(history, &self.redactor))
                     .into_iter()
                     .flatten(),
             );
-            news.extend(handed_off.news(history));
+            news.extend(jobs);
             Ok(news)
         };
         let answering = self
@@ -11994,7 +12066,7 @@ mod approval_durability_tests {
         let mut h_committed = loaded_committed.messages;
         h_committed.push(Message::user(tool_results));
         daemon
-            .save_history_cas(session, &h_committed, loaded_committed.generation)
+            .save_history_cas(session, &h_committed, loaded_committed.generation, None)
             .unwrap();
 
         // Overwrite the on-disk JSON mirror with a divergent UNCOMMITTED history containing a
@@ -12166,7 +12238,7 @@ mod approval_durability_tests {
         // mutating SQLite or disk JSON.
         let stale_pending = vec![Message::user_text("stale-overwrite")];
         let direct_err = daemon_a
-            .save_history_cas(session, &stale_pending, 1)
+            .save_history_cas(session, &stale_pending, 1, None)
             .expect_err("direct stale save_history_cas must fail");
         assert!(matches!(direct_err, DaemonError::History { .. }));
         assert_eq!(
@@ -12501,7 +12573,7 @@ mod approval_durability_tests {
         let mut tool_result_history = loaded.messages;
         tool_result_history.push(Message::user(vec![tool_res]));
         let tool_res_gen = daemon_a
-            .save_history_cas(session, &tool_result_history, loaded.generation)
+            .save_history_cas(session, &tool_result_history, loaded.generation, None)
             .unwrap();
         assert_eq!(tool_res_gen, loaded.generation + 1);
 
