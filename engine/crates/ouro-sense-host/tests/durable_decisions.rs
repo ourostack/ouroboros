@@ -7792,6 +7792,82 @@ fn the_agent_is_never_told_the_number_that_answers_a_request() {
 }
 
 #[test]
+fn a_quote_the_hosts_own_reply_and_the_journal_keep_the_number_from_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_numbering(false, dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    let said = |message: InboundParams| {
+        client.send_inbound(&message).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        rec.texts().last().unwrap().clone()
+    };
+    let first = number_in(&said(dm("m1", "/ask deploy")));
+    let second = number_in(&said(dm("m2", "/ask ship")));
+    let which = said(dm("m3", "approve"));
+    assert!(which.contains(&format!("{first} to approve")), "{which}");
+
+    let mut read = Vec::new();
+    for (n, text) in [rec.texts()[0].clone(), which].into_iter().enumerate() {
+        let sql = "SELECT json_extract(j.receipt, '$.external_message_id') AS it \
+                   FROM side_effect_journal j JOIN side_effect_payloads p \
+                   ON p.idempotency_key = j.idempotency_key \
+                   WHERE json_extract(p.payload, '$.text') = ?1";
+        let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(dir.path())).unwrap();
+        let id: String = db.query_row(sql, [&text], |r| r.get(0)).unwrap();
+        // Found by its id, then as the sense quotes it.
+        for (how, reply_to) in [
+            json!({"message_id": id}),
+            json!({"message_id": id, "from_me": true, "text": text}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut reply = dm(&format!("q{n}{how}"), "what is this?");
+            reply.transport_meta["reply_to"] = reply_to;
+            let told = said(reply);
+            assert!(told.contains("replying to"), "{told}");
+            read.push(told);
+        }
+    }
+    let moments = rig.store.timeline(&ouro_arc::Span::default()).unwrap();
+    assert!(moments.iter().any(|m| m.text.starts_with("I can't tell")));
+    read.extend(moments.into_iter().map(|m| m.text));
+    for sql in [
+        "SELECT payload AS it FROM inbound_journal",
+        "SELECT text AS it FROM side_effect_journal",
+    ] {
+        let rows = rig.store.query_readonly(sql, Default::default()).unwrap();
+        read.push(format!("{:?}", rows.rows));
+    }
+    for number in [first, first + 1, second, second + 1] {
+        let told = read.iter().find(|t| t.contains(&number.to_string()));
+        assert_eq!(told, None, "{number}");
+    }
+    stop(rig, client);
+}
+
+#[test]
+fn a_part_that_went_out_outside_its_thread_still_counts_as_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let release: String = (0..900).map(|n| format!("step{n} ")).collect();
+    let mut asks = dm("a1", "deploy it");
+    asks.transport_meta["message_id"] = "m2".into();
+    asks.transport_meta["reply_to"] = json!({"message_id": "m1"});
+    let gone = RpcError {
+        data: Some(json!({"not_sent": true, "nothing_sent": true})),
+        ..RpcError::new(code::TERMINAL, "that message is gone")
+    };
+    let (rig, client, rec) = asks_to_deploy(dir.path(), &release, &asks, Some(gone));
+    let card = rec.texts().pop().unwrap();
+    assert!(card.contains("Reply 1 to Approve"), "{card}");
+    client.send_inbound(&dm("a2", "1")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(rec.texts().pop().unwrap(), "approved=true");
+    stop(rig, client);
+}
+
+#[test]
 fn only_the_person_who_asked_answers_a_card_in_a_group() {
     let dir = tempfile::tempdir().unwrap();
     let says = |who: &str, key: &str, text: &str| {

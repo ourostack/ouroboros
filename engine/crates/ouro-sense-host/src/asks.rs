@@ -22,6 +22,8 @@ pub(super) const NUMBERED_AFTER: u64 = 100;
 /// From here up a number is random, so whoever sends it has seen its message. Four digits are quick
 /// to type and not met by chance; this lane chose them on 2027-01-01, a guess.
 pub(super) const SEEN_FROM: u64 = 1000;
+/// Past every number given out, for a card whose number isn't to be read.
+pub(super) const NO_NUMBER: u64 = 10 * SEEN_FROM;
 
 fn ask_key(checkpoint_id: &str) -> String {
     format!("decisions:ask:{checkpoint_id}")
@@ -432,7 +434,7 @@ impl Host {
         } else {
             let mut random = [0; 8];
             OsRng.fill(&mut random);
-            SEEN_FROM + u64::from_le_bytes(random) % (10 * SEEN_FROM - SEEN_FROM)
+            SEEN_FROM + u64::from_le_bytes(random) % (NO_NUMBER - SEEN_FROM)
         };
         (start..).find(|n| !taken(*n)).unwrap_or(start)
     }

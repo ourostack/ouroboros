@@ -628,7 +628,9 @@ fn lines_joined(text: &str, with: &str) -> String {
 fn words(m: &Value) -> String {
     match text(m, "unsent_at") {
         Some(_) => "[unsent]".into(),
-        None => text(m, "text").unwrap_or_default().replace('\u{fffc}', ""),
+        None => {
+            ouro_arc::hide_numbers(&text(m, "text").unwrap_or_default().replace('\u{fffc}', ""))
+        }
     }
 }
 

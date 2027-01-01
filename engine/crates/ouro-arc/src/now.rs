@@ -200,7 +200,9 @@ CASE WHEN p.approval_digest IS NOT NULL
      THEN substr(json_extract(p.payload, '$.text'), 1,
                  instr(json_extract(p.payload, '$.text') || char(10, 10) || 'Send \"approve ',
                        char(10, 10) || 'Send \"approve ') - 1)
-     ELSE json_extract(p.payload, '$.text') END";
+     ELSE substr(json_extract(p.payload, '$.text'), 1,
+                 instr(json_extract(p.payload, '$.text') || 'so I did nothing. Still waiting:',
+                       'so I did nothing. Still waiting:') - 1) END";
 
 /// [`SAID_SQL`] for a job's request that is not sent yet.
 pub fn without_number(request: &str) -> &str {
@@ -208,6 +210,27 @@ pub fn without_number(request: &str) -> &str {
         .split("\n\nSend \"approve ")
         .next()
         .unwrap_or(request)
+}
+
+/// `text` without the numbers that answer a request for a yes, where it has the host's own words for
+/// one: a quote of it, or what an app kept of it. See [`SAID_SQL`].
+pub fn hide_numbers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(|c: char| c.is_ascii_digit()) {
+        let end = rest[at..]
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(rest.len(), |n| at + n);
+        out.push_str(&rest[..at]);
+        let asks = ["\"approve ", "\"deny "].iter().any(|w| out.ends_with(w))
+            || [" to approve", " to deny"].iter().any(|w| {
+                let next = rest[end..].get(..w.len());
+                next.is_some_and(|next| next.eq_ignore_ascii_case(w))
+            });
+        out.push_str(if asks { "\u{2026}" } else { &rest[at..end] });
+        rest = &rest[end..];
+    }
+    out + rest
 }
 
 fn moments_sql() -> String {
@@ -718,6 +741,26 @@ const PREVIOUS_MESSAGE_SQL: &str = "SELECT received_at_ms, transport,
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_numbers_that_answer_a_request_are_hidden() {
+        for (text, read) in [
+            (
+                "Send \"approve 4821\" or \"deny 4821\" within 15 min.",
+                "Send \"approve \u{2026}\" or \"deny \u{2026}\" within 15 min.",
+            ),
+            (
+                "Reply 4821 to Approve\nReply 4822 to Deny",
+                "Reply \u{2026} to Approve\nReply \u{2026} to Deny",
+            ),
+            (
+                "é 4821 to é, room 12 at 19:30",
+                "é 4821 to é, room 12 at 19:30",
+            ),
+        ] {
+            assert_eq!(hide_numbers(text), read);
+        }
+    }
 
     #[test]
     fn a_chats_newest_message_is_found_by_an_index_that_an_older_database_gets_too() {

@@ -83,11 +83,12 @@ const MESSAGE: &str = "main.inbound_journal WHERE idempotency_key = inbound_key"
 const SENT: &str = "main.side_effect_payloads AS sent \
      WHERE sent.idempotency_key = side_effect_journal.idempotency_key";
 
-/// [`SENT`] without requests for a yes: an agent isn't told the number that answers one
-/// ([`crate::SAID_SQL`]).
+/// [`SENT`] without requests for a yes, or a question which of them was meant: an agent isn't told
+/// the number that answers one ([`crate::SAID_SQL`]).
 const SENT_WORDS: &str = "main.side_effect_payloads AS sent \
      WHERE sent.idempotency_key = side_effect_journal.idempotency_key \
-     AND sent.approval_digest IS NULL AND sent.idempotency_key NOT GLOB 'ask:*'";
+     AND sent.approval_digest IS NULL AND sent.idempotency_key NOT GLOB 'ask:*' \
+     AND coalesce(sent.payload->>'$.text', '') NOT GLOB '*so I did nothing. Still waiting:*'";
 
 /// Names agents used for what a table does hold, taken from lookups that failed: the table, the
 /// names, the SQL that reads it, and the row that SQL reads when it isn't the table's own. A name
