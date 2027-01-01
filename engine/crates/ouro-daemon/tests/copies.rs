@@ -86,6 +86,8 @@ struct Model {
     /// Its provider refuses this copy's sign-in.
     refused: AtomicBool,
     unready: AtomicBool,
+    /// It refuses the next turn for what was written to it.
+    refuses_words: AtomicBool,
 }
 
 /// Counts its calls on every copy.
@@ -153,6 +155,9 @@ impl ModelExecutor for Model {
                 provider: None,
                 why,
             });
+        }
+        if self.refuses_words.swap(false, SeqCst) {
+            return Err(ModelError::Refused("not this".into()));
         }
         let hang = self.hang.lock().unwrap().take();
         if let (Some(key), Some(hang)) = (key, &hang) {
@@ -480,6 +485,7 @@ impl World {
             says: Arc::clone(&self.says),
             refused: AtomicBool::new(false),
             unready: AtomicBool::new(false),
+            refuses_words: AtomicBool::new(false),
         });
         let executor: Arc<dyn ModelExecutor> = model.clone();
         let host = if self.one_turn == Some(machine) {
@@ -2973,6 +2979,76 @@ fn a_message_both_copies_hear_is_answered_once_whichever_is_up() {
     b.hear(w.message("three"));
     w.pass_for_chats(4 * MINUTE, &[&b, &a]);
     assert_eq!((b.asked("question three"), b.sent()), (0, sent));
+}
+
+/// Its words would have that turn refused too. Only the machine where it was refused knew of it
+/// (ouroboros#6429).
+#[test]
+fn a_message_refused_on_one_machine_is_not_quoted_to_the_chats_next_turn_on_another() {
+    let message = |w: &World, id: &str, words: &str| {
+        let text = words.into();
+        InboundParams {
+            content_blocks: vec![ContentBlock::Text { text }],
+            transport_meta: json!({"message_id": id}),
+            ..w.message(id)
+        }
+    };
+    // The other machine hears the refused message late, or never.
+    for heard_there_too in [false, true] {
+        let w = World::new();
+        for machine in ["mini", "studio"] {
+            let root = w.root(machine);
+            let path = root.join("agent.json");
+            let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            agent["mcpServers"] = json!({"friends": {
+                "command": std::env::current_exe().unwrap(),
+                "args": ["--ignored", "--exact", "restart_resumes_turns::serve_friends", "--nocapture"],
+            }});
+            std::fs::write(&path, agent.to_string()).unwrap();
+            std::fs::write(root.join("quotes"), "").unwrap();
+            // friends' picture is only for a turn that may see it.
+            let asker = root.join("friends/asker.json");
+            let known = std::fs::read_to_string(&asker).unwrap();
+            std::fs::write(&asker, known.replace("acquaintance", "family")).unwrap();
+        }
+        // The mini is first in line for this chat, so it takes the next message as soon as it comes.
+        // The friends server here counts ages from that message.
+        let (a, b) = (w.start("studio"), w.start("mini"));
+        w.pass(3 * MINUTE, &[&a, &b]);
+        let refused = message(&w, "one", "SECRET");
+        a.model.refuses_words.store(true, SeqCst);
+        a.hear(refused.clone());
+        w.pass_for_chats(3 * MINUTE, &[&a, &b]);
+        let chat = w.message("one").conversation_id;
+        assert!(a.store.last_refusal("imessage", &chat).unwrap().is_some());
+        if heard_there_too {
+            b.hear(refused);
+            w.pass_for_chats(2 * MINUTE, &[&a, &b]);
+        }
+        // The machines share what friends knows.
+        let heard = "heard.jsonl";
+        std::fs::copy(w.root("studio").join(heard), w.root("mini").join(heard)).unwrap();
+        // A reply to it, for which the sense has its words.
+        let mut next = message(&w, "two", "what about lunch");
+        next.transport_meta["reply_to"] = json!({"message_id": "one", "text": "SECRET"});
+        if !heard_there_too {
+            // As another machine may write the same chat.
+            next.conversation_id = "any;-;+15550199".into();
+        }
+        b.hear(next);
+        w.pass_for_chats(3 * MINUTE, &[&b, &a]);
+        assert_eq!(b.asked("what about lunch"), 1, "{heard_there_too}");
+        let told = b.last_asked();
+        assert!(!told.contains("SECRET"), "{heard_there_too}: {told}");
+        let reply_says = "[words left out: the model refused the turn on this message]";
+        assert!(told.contains(reply_says), "{heard_there_too}: {told}");
+        let left_out = "ago (words left out: the model refused a turn here)";
+        assert!(told.contains(left_out), "{heard_there_too}: {told}");
+        assert!(
+            told.contains("180s ago (words") || told.contains("300s ago (words"),
+            "{told}"
+        );
+    }
 }
 
 #[test]

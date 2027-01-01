@@ -331,7 +331,7 @@ impl Host {
             if self
                 .inner
                 .store
-                .turn_refused(&told.inbound_key)
+                .words_refused(&told.inbound_key)
                 .unwrap_or(true)
             {
                 told.text = WORDS_LEFT_OUT.into();

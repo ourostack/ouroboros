@@ -5,6 +5,7 @@
 use super::*;
 use crate::hands::{outbound_record, tools};
 use crate::{TurnRequest, resume};
+use ouro_arc::chat_id;
 use ouro_core::{Message, Role, Trust};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use ouro_sense_host::runner::ReplyTo;
@@ -100,14 +101,6 @@ fn session(p: &InboundParams) -> String {
     match thread(p) {
         Some(id) => format!("{chat}#{id}"),
         _ => chat,
-    }
-}
-
-/// Only the two spellings of an iMessage DM. Other transports and groups must match exactly.
-fn chat_id(id: &str) -> std::borrow::Cow<'_, str> {
-    match id.strip_prefix("imessage:any;-;") {
-        Some(to) => format!("imessage:iMessage;-;{to}").into(),
-        None => id.into(),
     }
 }
 

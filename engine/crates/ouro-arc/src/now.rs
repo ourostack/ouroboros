@@ -170,7 +170,8 @@ WITH moments AS (
          coalesce(json_extract(payload, '$.params.transport_meta.relay.from'),
                   json_extract(payload, '$.params.sender_external_id')),
          CASE WHEN NOT ?9 AND EXISTS (SELECT 1 FROM control_flags f
-                  WHERE f.name = 'turn-refused:' || inbound_journal.idempotency_key AND f.value = 1)
+                  WHERE f.name IN ('turn-refused:' || inbound_journal.idempotency_key,
+                                 'peer-refused:' || inbound_journal.idempotency_key) AND f.value = 1)
               THEN '[model refused this turn]'
               ELSE coalesce((SELECT group_concat(json_extract(b.value, '$.text'), char(10))
                    FROM json_each(payload, '$.params.content_blocks') b
@@ -719,7 +720,8 @@ const PREVIOUS_MESSAGE_SQL: &str = "SELECT received_at_ms, transport,
         coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'),
                  json_extract(payload, '$.params.transport_meta.tenantId')),
         CASE WHEN EXISTS (SELECT 1 FROM control_flags f
-                          WHERE f.name = 'turn-refused:' || inbound_journal.idempotency_key AND f.value = 1)
+                          WHERE f.name IN ('turn-refused:' || inbound_journal.idempotency_key,
+                                 'peer-refused:' || inbound_journal.idempotency_key) AND f.value = 1)
              THEN json_object('transport', transport, 'refused', json('true'), 'params', json_object(
                  'sent_at', json_extract(payload, '$.params.sent_at'),
                  'conversation_id', json_extract(payload, '$.params.conversation_id')))

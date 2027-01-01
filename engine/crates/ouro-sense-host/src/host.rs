@@ -7907,9 +7907,14 @@ impl Host {
              AND NOT EXISTS (SELECT 1 FROM turn_attempts t \
              WHERE t.inbound_key = i.idempotency_key || ?4 AND t.status = 'completed') \
              LIMIT 1";
-        match self.recall_payload(sql, &[&p.transport, &p.conversation_id, id, ALONE]) {
-            Some(_) => WORDS_LEFT_OUT.into(),
-            None => format!("\"{}\"", q.text),
+        let here = self.recall_payload(sql, &[&p.transport, &p.conversation_id, id, ALONE]);
+        // A sense can quote a message that only the other machine heard.
+        let store = &self.inner.store;
+        let elsewhere = || store.refused_elsewhere(&p.transport, &p.conversation_id, id);
+        if here.is_some() || elsewhere().unwrap_or(true) {
+            WORDS_LEFT_OUT.into()
+        } else {
+            format!("\"{}\"", q.text)
         }
     }
 
