@@ -55,11 +55,12 @@ pub fn is_brought(text: &str) -> bool {
 /// Who asked for something and where, as `p` says it: its sender, chat and thread, without what
 /// they wrote.
 pub fn asked(p: &InboundParams) -> InboundParams {
-    const KEPT: [&str; 11] = [
+    const KEPT: [&str; 12] = [
         "tenant_id",
         "tenantId",
         "is_group",
         "participants",
+        "participant_count",
         "chat_name",
         "peer",
         "admitted",
