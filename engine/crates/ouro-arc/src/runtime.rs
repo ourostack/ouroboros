@@ -1515,6 +1515,27 @@ impl ArcStore {
         })
     }
 
+    /// Adds each of `adds` to its counter and raises each of `raises` to its value, all at once.
+    pub fn tally(&self, adds: &[(String, u64)], raises: &[(String, u64)]) -> Result<()> {
+        self.transaction(|tx| {
+            for (rows, merge) in [
+                (adds, "MIN(counters.value + ?2, 9223372036854775807)"),
+                (raises, "MAX(counters.value, ?2)"),
+            ] {
+                for (name, by) in rows {
+                    tx.conn().execute(
+                        &format!(
+                            "INSERT INTO counters (name, value) VALUES (?1, ?2) \
+                             ON CONFLICT(name) DO UPDATE SET value = {merge}"
+                        ),
+                        params![name, to_i64(*by, "counter value")?],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn counter(&self, name: &str) -> Result<u64> {
         self.read_transaction(|tx| {
             let v: Option<i64> = tx

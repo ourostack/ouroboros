@@ -310,6 +310,11 @@ fn parse_callback_query(
         .and_then(|c| c.get("id"))
         .and_then(Value::as_i64)
         .ok_or_else(|| "callback_query missing message.chat.id".to_string())?;
+    let thread_id = cq.get("message").and_then(|msg| {
+        msg.get("message_thread_id")
+            .and_then(Value::as_i64)
+            .filter(|_| msg.get("is_topic_message").and_then(Value::as_bool) == Some(true))
+    });
     let data = cq.get("data").and_then(Value::as_str).unwrap_or("");
     let block = if let Some((decision, request_id, digest)) = decode_approval_callback(data) {
         ContentBlock::ApprovalAnswer {
@@ -335,7 +340,7 @@ fn parse_callback_query(
             idempotency_key: format!("tg:{update_id}:cb:{cq_id}"),
             transport: TRANSPORT.into(),
             conversation_id: chat_id.to_string(),
-            thread_id: None,
+            thread_id: thread_id.map(|id| id.to_string()),
             sender_external_id: sender_id.to_string(),
             sent_at: now_ms,
             content_blocks: vec![block],

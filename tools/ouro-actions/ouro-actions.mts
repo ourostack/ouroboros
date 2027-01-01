@@ -18,7 +18,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** The generator's version, written into every generated file; it is core's version. */
-export const ACTIONS_VERSION = "1.17.26";
+export const ACTIONS_VERSION = "1.18.28";
 const GENERATOR = `ouro-actions ${ACTIONS_VERSION}`;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -178,6 +178,37 @@ export const field = Object.freeze({
 });
 const KINDS = Object.freeze(["string", "number", "integer", "boolean", "enum", "list", "group", "one-of"]);
 const STRUCTURED = Object.freeze(["list", "group", "one-of"]);
+/** The options only some kinds take; `checkField` says where the rest belong, with a reason of their own. */
+const KIND_OPTIONS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  maxLength: ["string"], pattern: ["string"], format: ["string"], min: ["number", "integer"], max: ["number", "integer"], const: ["boolean"], values: ["enum"],
+  of: ["list"], minItems: ["list"], maxItems: ["list"], fields: ["group"], options: ["one-of"], combinator: ["one-of"],
+});
+const FIELD_OPTIONS = ["kind", "label", "description", "optional", "ask", "protocolOnly", "returned", "flag", "nullable", "wire", "arg", "entity", "multiline", "shownAs", "default", "exclusiveMinimum", ...Object.keys(KIND_OPTIONS)];
+const ACTION_OPTIONS = ["id", "consent", "label", "description", "agent", "when", "errors", "confirm", "input", "output", "personOnly", "reaches", "source", "cli", "opensApp", "destructive", "idempotent", "openInput", "names", "cliWords"];
+
+function optionDistance(a: string, b: string): number {
+  const rows = Array.from({ length: a.length + 1 }, (_, i) => Array<number>(b.length + 1).fill(0));
+  for (let i = 0; i <= a.length; i++) rows[i]![0] = i;
+  for (let j = 0; j <= b.length; j++) rows[0]![j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      rows[i]![j] = Math.min(rows[i - 1]![j]! + 1, rows[i]![j - 1]! + 1, rows[i - 1]![j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) rows[i]![j] = Math.min(rows[i]![j]!, rows[i - 2]![j - 2]! + 1);
+    }
+  }
+  return rows[a.length]![b.length]!;
+}
+
+/** Refuses an option nothing reads, naming the one it looks like: a misspelled `confirm` would ask the person something else. */
+function checkOptions(at: string, value: object, options: readonly string[]): void {
+  for (const key of Object.keys(value)) {
+    if (options.includes(key)) continue;
+    const nearest = options.map((option) => ({ option, distance: optionDistance(key, option) })).reduce((best, next) => (next.distance < best.distance ? next : best));
+    // A longer word for an option, such as maximum for max, is too far to count as a misspelling.
+    const near = nearest.distance <= key.length / 2 ? nearest.option : options.find((option) => key.startsWith(option));
+    throw new Error(`${at}: ${key} is not an option. Fix: ${near ? `did you mean ${near}?` : `drop ${key}, or use one of ${options.join(", ")}.`}`);
+  }
+}
 const isStructured = (f: Field) => STRUCTURED.includes(f.kind);
 /** A positional CLI word: a string or enum input field declared `arg: true`. */
 const isArg = (f: Field) => "arg" in f && Boolean(f.arg);
@@ -210,7 +241,10 @@ export interface ActionError {
   fix: string;
 }
 
-/** Why only the person does it, said to the agent, and how the person does it. One line each. */
+/**
+ * Why only the person does it, said to the agent, and how the person does it. One line each. `how` finishes the words
+ * "Ask the person, who does it", so it starts in lower case: `with Pay in Account`.
+ */
 export interface PersonOnly {
   reason: string;
   how: string;
@@ -351,7 +385,7 @@ export function isGateSource(value: unknown): value is string {
 }
 
 // ---- Ouro HX's accessible-name rule (standard/hx/accessible-names.md). src/accessible-name.mts is its source, and
-// ---- pnpm hx:names copies it into src/actions.mts, src/composed.mts and src/chat-choice.mts byte for byte. Begin.
+// ---- pnpm hx:names copies it into src/actions.mts, src/composed.mts, src/chat-choice.mts and src/ideas.mts byte for byte. Begin.
 
 /** What can be wrong with an accessible name, in the order the rule checks it. */
 export type NameProblem = "empty" | "not-one-line" | "no-letter-or-number" | "machine-id" | "visible-words-missing";
@@ -503,6 +537,10 @@ function checkDefault(at: string, f: Field, input: boolean): void {
 /** Checks one field, wherever it sits: `top` is an action's input or output field; otherwise it is inside a list, group or one-of. */
 function checkField(at: string, f: Field, input: boolean, top: boolean): void {
   if (!KINDS.includes(f?.kind)) throw new Error(`${at}: has no kind. Fix: build it with field.string, field.number, field.integer, field.boolean, field.enum, field.list, field.group or field.oneOf.`);
+  checkOptions(at, f, FIELD_OPTIONS);
+  for (const [key, kinds] of Object.entries(KIND_OPTIONS)) {
+    if ((f as unknown as Record<string, unknown>)[key] !== undefined && !kinds.includes(f.kind)) throw new Error(`${at}: ${key} is only for a ${kinds.join(" or ")} field, and this is ${f.kind === "integer" || f.kind === "enum" ? "an" : "a"} ${f.kind}. Fix: drop ${key}.`);
+  }
   if (!oneLine(f.label)) throw new Error(`${at}: label is empty or more than one line. Fix: the person's word for it, such as "Quantity".`);
   // A field's label names its input on every door a person meets: the form, the App Intent's parameter, the confirm sheet.
   const fieldNameFault = nameFault(f.label);
@@ -668,6 +706,7 @@ function checkErrors(at: string, errors: unknown): void {
     if (code === "person-only") throw new Error(`${at}: error code "person-only" is the person-only refusal's own, which core writes. Fix: another code, or consent "person-only".`);
     if (seen.has(code)) throw new Error(`${at}: error code "${code}" is listed twice. Fix: list each code once.`);
     seen.add(code);
+    checkOptions(`${at}: error "${code}"`, e, ["code", "means", "fix"]);
     for (const key of ["means", "fix"]) if (!oneLine(e[key])) throw new Error(`${at}: error "${code}": ${key} is empty or more than one line. Fix: write it in one line.`);
   }
 }
@@ -677,6 +716,7 @@ export function defineAction<const I extends Fields, const O extends Fields>(def
   const id = typeof def.id === "string" ? def.id : String(def.id);
   if (!ID.test(id)) throw new Error(`action ${JSON.stringify(id)}: the id is not snake_case. Fix: lowercase words joined by _, such as "add_shopping_list_item".`);
   const at = `action "${id}"`;
+  checkOptions(at, def, ACTION_OPTIONS);
   if (!(CONSENTS as readonly string[]).includes(def.consent)) throw new Error(`${at}: consent is ${JSON.stringify(def.consent)}. Fix: one of ${CONSENTS.join(", ")}.`);
   for (const key of ["label", "description", "agent"] as const) {
     if (!oneLine(def[key])) throw new Error(`${at}: ${key} is empty or more than one line. Fix: write it in one line.`);
@@ -691,8 +731,10 @@ export function defineAction<const I extends Fields, const O extends Fields>(def
   }
   if (def.consent === "person-only") {
     if (!def.personOnly || !oneLine(def.personOnly.reason) || !oneLine(def.personOnly.how)) {
-      throw new Error(`${at}: a person-only action needs personOnly, its reason and how, one line each. Fix: personOnly: { reason: "You can't <do it> for the person; only they can.", how: "<where the person does it>" }.`);
+      throw new Error(`${at}: a person-only action needs personOnly, its reason and how, one line each. Fix: how completes "who does it", such as "with Pay in Account".`);
     }
+    checkOptions(`${at} personOnly`, def.personOnly, ["reason", "how"]);
+    if (/^\p{Lu}/u.test(def.personOnly.how.trim())) throw new Error(`${at}: personOnly's how starts a new sentence, and the agent is told "Ask the person, who does it ${sentence(def.personOnly.how)}". Fix: finish those words, such as "with Pay in Account".`);
   } else {
     if (def.personOnly !== undefined) throw new Error(`${at}: personOnly is only for consent "person-only". Fix: drop personOnly, or make the consent "person-only".`);
     if (def.reaches !== undefined && def.consent !== "write") throw new Error(`${at}: reaches is only for consent "write" or "person-only"; a consequential action reaches others already and a read reaches nobody. Fix: drop reaches.`);
@@ -723,6 +765,7 @@ export function defineAction<const I extends Fields, const O extends Fields>(def
 /** The set an app generates from. Ids, CLI words and derived names must be unique, so no two surfaces collide. */
 export function defineActions(name: string, actions: readonly Action[], options: { tool?: string } = {}): ActionSet {
   if (!/^[a-z][a-z0-9-]*$/.test(name)) throw new Error(`action set ${JSON.stringify(name)}: the set name is lowercase words joined by -. Fix: such as "shopping".`);
+  checkOptions(`action set "${name}"`, options, ["tool"]);
   const tool = options.tool ?? name;
   if (!/^[a-z][a-z0-9-]*$/.test(tool)) throw new Error(`action set "${name}": tool is ${JSON.stringify(tool)}. Fix: the CLI's name, such as "shop".`);
   const seen = new Map<string, string>();

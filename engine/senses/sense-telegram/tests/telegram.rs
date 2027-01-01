@@ -153,6 +153,121 @@ fn a_forum_topic_places_a_message_and_a_reply_only_names_what_it_answers() {
 }
 
 #[test]
+fn a_button_answer_goes_to_the_cards_topic_or_main_chat() {
+    let (tg_addr, tg_calls) = start_mock_tg().unwrap();
+    let (host, connector) = MockHost::new("tok-tg", Limits::default(), true);
+    let mut cfg = TelegramConfig::webhook("123:BOTTOKEN", "127.0.0.1:0", "tg-hook-secret");
+    cfg.api_root = format!("http://{tg_addr}");
+    cfg.allow_loopback_http = true;
+    let sense =
+        TelegramSense::start(cfg, "tok-tg", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(3)));
+    let listen = sense.local_addr().unwrap();
+
+    for (index, topic_flag, expected_thread) in [
+        (0, Some(true), Some("42")),
+        (1, Some(false), None),
+        (2, None, None),
+    ] {
+        let card = OutboundParams {
+            meta: host.meta(),
+            idempotency_key: format!("card-{index}"),
+            transport: "telegram".into(),
+            conversation_id: "-100".into(),
+            thread_id: expected_thread.map(str::to_string),
+            in_reply_to: None,
+            kind: OutboundKind::Message,
+            stream_id: None,
+            text: String::new(),
+            composed_ui: Some(ComposedUi {
+                title: "Approve?".into(),
+                body: "Confirm action".into(),
+                facts: vec![],
+                actions: vec![UiAction {
+                    id: "request".into(),
+                    label: "Approve".into(),
+                    style: UiStyle::Primary,
+                    approval_digest: Some("digest".into()),
+                }],
+            }),
+            attachments: vec![],
+        };
+        assert!(host.push(method::OUTBOUND, &card, Some(60 + index)));
+        assert!(matches!(
+            host.recv(Duration::from_secs(2)),
+            Some(Frame::Response { outcome: Ok(_), .. })
+        ));
+        let callback = {
+            let calls = tg_calls.lock().unwrap();
+            let (_, body) = calls
+                .iter()
+                .rev()
+                .find(|(url, body)| {
+                    url.ends_with("/sendMessage") && body["reply_markup"].is_object()
+                })
+                .unwrap();
+            body["reply_markup"]["inline_keyboard"][0][0]["callback_data"].clone()
+        };
+        let mut message = json!({
+            "message_id": 777 + index,
+            "chat": {"id": -100, "type": "supergroup"},
+            "message_thread_id": 42
+        });
+        if let Some(flag) = topic_flag {
+            message["is_topic_message"] = json!(flag);
+        }
+        let update = json!({
+            "update_id": 1000 + index,
+            "callback_query": {
+                "id": format!("cq-{index}"),
+                "from": {"id": 99},
+                "data": callback,
+                "message": message
+            }
+        });
+        let response = ureq::post(&format!("http://{listen}/webhook"))
+            .set("X-Telegram-Bot-Api-Secret-Token", "tg-hook-secret")
+            .send_string(&update.to_string())
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let Frame::Request { params, .. } = host
+            .recv_method(method::INBOUND, Duration::from_secs(2))
+            .unwrap()
+        else {
+            panic!("expected inbound button press");
+        };
+        assert_eq!(params["content_blocks"][0]["kind"], "approval_answer");
+        assert_eq!(params["thread_id"].as_str(), expected_thread);
+
+        let answer = OutboundParams {
+            idempotency_key: format!("answer-{index}"),
+            thread_id: params["thread_id"].as_str().map(str::to_string),
+            text: format!("Answer {index}"),
+            composed_ui: None,
+            ..card
+        };
+        assert!(host.push(method::OUTBOUND, &answer, Some(70 + index)));
+        assert!(matches!(
+            host.recv(Duration::from_secs(2)),
+            Some(Frame::Response { outcome: Ok(_), .. })
+        ));
+        let calls = tg_calls.lock().unwrap();
+        let (_, body) = calls
+            .iter()
+            .find(|(url, body)| {
+                url.ends_with("/sendMessage") && body["text"] == format!("Answer {index}")
+            })
+            .unwrap();
+        assert_eq!(body["chat_id"], -100);
+        assert_eq!(
+            body.get("message_thread_id").and_then(Value::as_i64),
+            expected_thread.map(|_| 42)
+        );
+    }
+    sense.stop();
+}
+
+#[test]
 fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete() {
     let (tg_addr, tg_calls) = start_mock_tg().unwrap();
     let (host, connector) = MockHost::new("tok-tg", Limits::default(), true);
