@@ -20,6 +20,7 @@ use patience::until;
 type CallLog = Arc<Mutex<Vec<(String, Value)>>>;
 
 #[path = "../../../test-support/patience.rs"]
+#[allow(clippy::panic)]
 mod patience;
 #[path = "../../paused-tests.rs"]
 mod paused_tests;
