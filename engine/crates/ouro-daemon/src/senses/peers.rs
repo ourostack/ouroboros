@@ -36,7 +36,10 @@
 //! it is in hand ([`doctor_owners`]). When that time passes, the next read says it again. A line
 //! that clears and is red again for the same problem is the same news until it has stayed green for
 //! [`STAYS_GREEN`], except for messages, deliveries and sends, which are news each time. Copies
-//! share the time each warning was given only after its turn finishes. A machine this one can't ssh
+//! share the time each warning was given only after its turn finishes. A daemon that has just started
+//! is red for a few minutes for things that only need time, such as a sense that is still
+//! connecting. Its doctor marks those lines `settles`, and they wake nobody until the daemon has been
+//! up for [`SETTLES`], when it is read again. All its other red lines are told at once. A machine this one can't ssh
 //! into is only not read, which doctor's `peers` line says.
 //!
 //! The agent's own doctor on this machine is run too, peers or none ([`watch_own`]).
@@ -88,6 +91,11 @@ pub const SAY_AGAIN: Duration = Duration::from_secs(6 * 60 * 60);
 /// ourostack/ouroboros#4566 chose 3 hours on 2026-12-29, a guess from one line that came back
 /// between 25 minutes and 2 hours after it cleared. One seen on 2027-01-01 was back within 1.5.
 pub const STAYS_GREEN: Duration = Duration::from_secs(3 * 60 * 60);
+/// How long after its daemon started a peer's `settles` lines are left alone, and the longest they
+/// are for a daemon that keeps restarting. The agent fixing ourostack/ouroboros#5888 chose 10
+/// minutes on 2027-01-01: in the three restarts timed there the last such line was green after 4.5,
+/// 6.5 and 3.5 minutes, and a busier machine takes longer. Three cases, so the room above is a guess.
+pub const SETTLES: Duration = Duration::from_secs(10 * 60);
 /// Checks in a row that must find the agent's own doctor due before the daemon runs it. Lane
 /// harness-small-fixes chose ten, so ten minutes, on 2026-12-24: after a boot, a wake from sleep
 /// or an update, senses have connected and a scheduled `doctor --tell`, which runs at those
@@ -404,6 +412,56 @@ pub struct Doctor {
     /// longer is gets said.
     #[serde(default)]
     in_hand: BTreeMap<String, u64>,
+    /// When lines were first left to settle, until a read finds the daemon up for [`SETTLES`]. It
+    /// outlasts a restart of that daemon, so one that keeps restarting gets no new wait each time.
+    #[serde(default)]
+    settling_since: Option<u64>,
+    /// When to read it again for them, sooner than [`READ_EVERY`].
+    #[serde(default)]
+    again_ms: Option<u64>,
+}
+
+impl Doctor {
+    /// What of `read` can be told at `now_ms`, and the areas of the red lines left to settle. Such a
+    /// line stands there as one that couldn't be read, so what was told of it before, whether it is
+    /// in hand and since when it can have been red all stay as they were.
+    fn leave_to_settle(&mut self, read: DoctorRead, now_ms: u64) -> (Vec<Value>, Vec<String>) {
+        let most = SETTLES.as_millis() as u64;
+        // A daemon that keeps restarting is read at least this often, so after a longer gap (the
+        // peer was dark, or this machine asleep) the last wait was about an earlier start.
+        let long_ago = 2 * READ_EVERY.as_millis() as u64;
+        let another_start = (self.read_ms).is_none_or(|at| now_ms.saturating_sub(at) > long_ago);
+        let young = read.up_ms.filter(|up| *up < most);
+        if another_start || young.is_none() {
+            self.settling_since = None;
+        }
+        self.again_ms = None;
+        let waited = (self.settling_since).map_or(0, |at| now_ms.saturating_sub(at));
+        let left = young.map_or(0, |up| most - up.max(waited.min(most)));
+        let mut settling = Vec::new();
+        let mut lines = read.lines;
+        if left == 0 {
+            return (lines, settling);
+        }
+        for line in &mut lines {
+            let area = line["area"].as_str().unwrap_or_default().to_string();
+            let says = line["says"].as_str().unwrap_or_default();
+            if line["ok"] == false
+                && line["settles"] == true
+                && !each_is_new(&problem(&area, line["problem"].as_str(), says))
+            {
+                *line = serde_json::json!({"area": area, "ok": true, "unread": true});
+                if !settling.contains(&area) {
+                    settling.push(area);
+                }
+            }
+        }
+        if !settling.is_empty() {
+            self.settling_since.get_or_insert(now_ms);
+            self.again_ms = Some(now_ms + left);
+        }
+        (lines, settling)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -817,8 +875,23 @@ pub fn told(root: &Path, peers: &[&str], now_ms: u64) -> std::io::Result<()> {
     remember(root, TOLD, &known)
 }
 
-/// Reads the doctor of an agent, given its machine and its name, as its lines.
-pub type ReadDoctor<'a> = &'a dyn Fn(&str, &str) -> Result<Vec<Value>, String>;
+/// What a peer's doctor said.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DoctorRead {
+    pub lines: Vec<Value>,
+    /// How long its daemon had been up, by its own machine's clock. `None` when it doesn't say, as
+    /// an older build doesn't.
+    pub up_ms: Option<u64>,
+}
+
+impl From<Vec<Value>> for DoctorRead {
+    fn from(lines: Vec<Value>) -> Self {
+        Self { lines, up_ms: None }
+    }
+}
+
+/// Reads the doctor of an agent, given its machine and its name.
+pub type ReadDoctor<'a> = &'a dyn Fn(&str, &str) -> Result<DoctorRead, String>;
 
 /// The command lines running on `host`, one a line, asked over ssh. `None` when it can't be
 /// asked.
@@ -928,13 +1001,16 @@ pub fn daemon_answers(report: &Value, agent: &str) -> Option<bool> {
     (same && data["daemon_silent"].is_null()).then_some(runs)
 }
 
-/// Runs `agent`'s own doctor on `host` over ssh and answers its lines.
-pub fn read_doctor(host: &str, agent: &str) -> Result<Vec<Value>, String> {
+/// Runs `agent`'s own doctor on `host` over ssh and answers what it said.
+pub fn read_doctor(host: &str, agent: &str) -> Result<DoctorRead, String> {
     let report = ask_there(host, agent, "doctor", READ_TIMEOUT)?;
     let lines = report["data"]["lines"].as_array();
-    lines
-        .cloned()
-        .ok_or_else(|| format!("the doctor on {host} listed no lines"))
+    Ok(DoctorRead {
+        lines: lines
+            .cloned()
+            .ok_or_else(|| format!("the doctor on {host} listed no lines"))?,
+        up_ms: report["data"]["up_ms"].as_u64(),
+    })
 }
 
 /// Whether what was said `at` and is still red is to be said again.
@@ -1657,10 +1733,12 @@ pub fn check(
                     at.is_none_or(|at| now_ms.saturating_sub(at) >= READ_EVERY.as_millis() as u64)
                 };
                 if let Some((host, agent)) = seen.machine.clone().zip(agent)
-                    && due(seen.doctor.tried_ms)
+                    && (due(seen.doctor.tried_ms)
+                        || seen.doctor.again_ms.is_some_and(|at| now_ms >= at))
                     && due(told.get(&peer.name.to_lowercase()).copied())
                 {
                     seen.doctor.tried_ms = Some(now_ms);
+                    seen.doctor.again_ms = None;
                     let read = doctor(&host, agent);
                     seen.doctor.error = read.as_ref().err().map(|e| daemon.redactor().redact(e));
                     if read.is_err() {
@@ -1668,7 +1746,7 @@ pub fn check(
                             *at = now_ms;
                         }
                     }
-                    if let Ok(lines) = read {
+                    if let Ok(read) = read {
                         if seen
                             .doctor
                             .notices
@@ -1681,6 +1759,7 @@ pub fn check(
                         }
                         let heard = warnings::known_warnings(daemon);
                         let owners = doctor_owners::declared(fleet, agent, &host);
+                        let (lines, settling) = seen.doctor.leave_to_settle(read, now_ms);
                         let pending = std::cell::RefCell::new(BTreeMap::new());
                         let result = tell_notices(
                             root,
@@ -1701,6 +1780,7 @@ pub fn check(
                                     host: daemon.redactor().redact(&host),
                                     agent: daemon.redactor().redact(agent),
                                     lines: fresh,
+                                    settling: settling.clone(),
                                 };
                                 let id = wake_id.map(str::to_string).unwrap_or_else(|| {
                                     format!(
@@ -1811,13 +1891,23 @@ fn red_prompt(wake: &PeerDoctorWake) -> String {
         host,
         agent,
         lines,
+        settling,
     } = wake;
     let look = format!(
         "~/.local/bin/ouro-v2 doctor --bundle ~/AgentBundles/{}.ouro",
         ouro_core::ouro_cli::posix_word(agent)
     );
+    let settling = match settling.as_slice() {
+        [] => String::new(),
+        areas => format!(
+            "Its daemon had only just started, so red lines that the start explains aren't in this \
+             list: {}. Leave those alone; you are told of any that don't clear within {} minutes. ",
+            areas.join(", "),
+            SETTLES.as_secs() / 60
+        ),
+    };
     format!(
-        "{name}'s own doctor on {host} has {} line(s) that turned red:\n{}\n{name} may not have \
+        "{name}'s own doctor on {host} has {} line(s) that turned red:\n{}\n{settling}{name} may not have \
          noticed. Ask it whether it is on this, and help where you can. Reminders after {} \
          hours skip fixes that need a person. A line that clears and is red again for the same \
          problem within {} hours doesn't wake you again, except for a message without a reply, \
@@ -2150,6 +2240,7 @@ mod tests {
                 "peer",
                 &BTreeMap::new(),
             ),
+            settling: vec![],
         });
         assert!(prompt.contains("need a person"), "{prompt}");
 

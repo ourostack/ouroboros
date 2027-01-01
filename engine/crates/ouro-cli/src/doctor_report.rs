@@ -326,6 +326,8 @@ pub(super) fn report_with(
         && let Some(desc) = crate::read_descriptor(daemon.bundle().root())
     {
         data["started_ms"] = json!(desc.started_at_ms);
+        // For a reader on another machine, whose clock can be off.
+        data["up_ms"] = json!(daemon.clock().now_ms().saturating_sub(desc.started_at_ms));
         if (bot_red || !copies_line(&copies).ok)
             && let Some(place) = ouro_daemon::heart::copies::Place::of(daemon.bundle().root())
         {
@@ -824,6 +826,9 @@ pub(crate) struct Line {
     pub probed: bool,
     /// Each red is about messages of its own, so perhaps about another person than the last one.
     pub about_messages: bool,
+    /// A daemon that has just started can be red here with nothing wrong, until it has settled
+    /// ([`crate::passing_reds::settles`]). Whoever reads it judges by `up_ms` how long to allow.
+    pub settles: bool,
 }
 
 /// Whether the finding `code`, which says `says`, is about messages left without a reply or sends
@@ -896,6 +901,9 @@ impl Line {
         }
         if let Some(ends) = self.ends_ms {
             line["ends_ms"] = json!(ends);
+        }
+        if self.settles {
+            line["settles"] = json!(true);
         }
         line
     }
@@ -3389,6 +3397,9 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         && let Some(last) = out.iter().rposition(|l| !l.ok)
     {
         out[copies..=last].rotate_left(1);
+    }
+    for line in out.iter_mut().filter(|l| !l.ok) {
+        line.settles = crate::passing_reds::settles(line, data);
     }
     out
 }

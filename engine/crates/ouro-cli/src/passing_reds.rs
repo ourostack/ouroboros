@@ -7,6 +7,9 @@
 //! counts against the build.
 
 use crate::auto_update::Doctor;
+use crate::doctor_report::{HABITS, Line};
+use ouro_daemon::heart::copies::{COPIES_TOO_FEW, COPY_NOT_HEARD, NOTES_OUT_OF_REACH};
+use ouro_daemon::nerves::sense_checks::codes::{DAEMON_NOT_ANSWERING, SENSE_DISCONNECTED};
 use serde_json::Value;
 
 /// What a red line says about the build.
@@ -37,6 +40,52 @@ pub(crate) fn cause(area: &str, seen: &Doctor) -> Cause {
         _ => None,
     };
     passes.map_or(Cause::Counts, Cause::NotYet)
+}
+
+/// Whether the red `line` of the report `data` can be red only because the daemon has just started,
+/// so that it clears once the daemon has been up for a while. [`cause`] asks more: that the facts
+/// show the new build at work. Here the reader gives the line a few minutes and then counts it, so
+/// it is enough that a start alone explains it. A line not named here counts at once.
+pub(crate) fn settles(line: &Line, data: &Value) -> bool {
+    let problem = line.problem.as_deref();
+    let agents = line.actor.as_deref() == Some("agent-runnable");
+    match line.area.as_str() {
+        "sync" => sync(data).is_some(),
+        // `off` is a fault of this machine's setup.
+        "copies" => {
+            agents
+                && data["copies"]["off"].is_null()
+                && matches!(problem, Some(COPY_NOT_HEARD | COPIES_TOO_FEW))
+        }
+        "waiting" => problem == Some(NOTES_OUT_OF_REACH),
+        "teams bot" => agents && bot_settles(&data["copies"]),
+        // Never one that can't run: its file is wrong.
+        HABITS => problem.is_some_and(|p| p.ends_with(" late")),
+        sense => data["senses"].as_array().is_some_and(|senses| {
+            senses.iter().any(|s| {
+                let code = s["code"].as_str();
+                s["sense"] == sense
+                    && s["says"] == line.says.as_str()
+                    && matches!(code, Some(SENSE_DISCONNECTED | DAEMON_NOT_ANSWERING))
+            })
+        }),
+    }
+}
+
+/// Whether nothing the copies say of Teams needs more than time: each can read the others, no
+/// model refuses a sign-in, and no setup is refused or waits for somebody.
+fn bot_settles(copies: &Value) -> bool {
+    copies.as_array().is_some_and(|copies| {
+        copies.iter().all(|c| {
+            let why = c["teams"]["why"].as_str();
+            c["unreadable"] != true
+                && c["teams"]["model_login_rejected"] != true
+                && !matches!(
+                    why,
+                    Some("setup_refused" | "other_controller" | "other_bot")
+                )
+        })
+    })
 }
 
 fn sync(data: &Value) -> Option<&'static str> {
@@ -115,4 +164,105 @@ fn teams_bot(data: &Value) -> Option<&'static str> {
     }
     let another = copies.iter().any(|c| late(c) && c["teams"].is_object());
     another.then_some(OTHER_LATE)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The areas of the lines of `data` that a start explains, and of its other red ones.
+    fn split(data: Value) -> (Vec<String>, Vec<String>) {
+        let lines = crate::doctor_report::lines(&data);
+        for line in &lines {
+            assert_eq!(line.to_json()["settles"] == true, line.settles);
+            assert!(!line.settles || !line.ok, "{line:?}");
+        }
+        let red = lines.into_iter().filter(|l| !l.ok);
+        let (settles, other): (Vec<_>, Vec<_>) = red.partition(|l| l.settles);
+        let areas = |lines: Vec<Line>| lines.into_iter().map(|l| l.area).collect();
+        (areas(settles), areas(other))
+    }
+
+    fn sense(code: &str, says: &str) -> Value {
+        json!({"senses": [{"sense": "teams", "ok": false, "code": code, "says": says,
+            "fix": "look", "actor": "agent-runnable"}]})
+    }
+
+    fn copy(name: &str, teams: Value) -> Value {
+        json!({"name": name, "machine": name, "host": name, "here": name == "mini",
+            "alive": name == "mini", "seen_s_ago": 5, "teams": teams})
+    }
+
+    fn holds(areas: &[String], area: &str) -> bool {
+        areas.iter().any(|a| a == area)
+    }
+
+    #[test]
+    fn a_sense_that_has_yet_to_connect_settles_and_one_that_names_a_fault_does_not() {
+        let gone = sense(SENSE_DISCONNECTED, "sense-teams isn't connected");
+        assert!(holds(&split(gone).0, "teams"));
+        for code in [
+            "sense_model_rejected",
+            "sense_reports_error",
+            "sense_message_unanswered",
+            "sense_sends_unconfirmed",
+        ] {
+            assert!(holds(&split(sense(code, "a fault")).1, "teams"), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_late_habit_settles_and_one_that_cannot_run_does_not() {
+        let habit = |code: &str| {
+            json!({"diagnostics": [{"severity": "error", "code": code,
+                "actor": "agent-runnable", "repair": "look",
+                "message": "the habit `heartbeat` has `cadence: soon`"}]})
+        };
+        assert!(holds(&split(habit(ouro_daemon::HABIT_LATE)).0, HABITS));
+        assert!(holds(
+            &split(habit(ouro_daemon::HABIT_CANNOT_RUN)).1,
+            HABITS
+        ));
+    }
+
+    #[test]
+    fn a_push_settles_until_the_remote_refuses_one_of_this_daemons() {
+        let sync = |at: u64, refused: bool| {
+            json!({"started_ms": 1_000, "sync": {"problem": "no", "at_ms": at,
+                "push_failed": refused}})
+        };
+        assert!(holds(&split(sync(900, true)).0, "sync"));
+        assert!(holds(&split(sync(1_100, false)).0, "sync"));
+        assert!(holds(&split(sync(1_100, true)).1, "sync"));
+    }
+
+    #[test]
+    fn copies_not_heard_yet_settle_and_notes_that_cannot_be_read_do_not() {
+        let late = json!({"copies": [copy("mini", Value::Null), copy("studio", Value::Null)]});
+        assert!(holds(&split(late.clone()).0, "copies"));
+        let mut unreadable = late;
+        unreadable["copies"][1]["unreadable"] = json!(true);
+        assert!(holds(&split(unreadable).1, "copies"));
+        let off = json!({"copies": {"off": "no_remote"}});
+        assert!(holds(&split(off).1, "copies"));
+        let waiting = |why: &str| json!({"waiting": [{"what": "task", "title": "Bins", "home": "studio", "why": why}]});
+        assert!(holds(&split(waiting(NOTES_OUT_OF_REACH)).0, "waiting"));
+        let unreadable = ouro_daemon::heart::copies::COPY_UNREADABLE;
+        assert!(holds(&split(waiting(unreadable)).1, "waiting"));
+    }
+
+    #[test]
+    fn the_teams_bot_settles_unless_a_sign_in_is_refused() {
+        let bot = |mut word: Value| {
+            word["offers"] = json!("https://a");
+            json!({"copies": [copy("mini", word), copy("studio", json!({"offers": "https://b"}))]})
+        };
+        let linking = json!({"why": "sense_unhealthy"});
+        let (settles, other) = split(bot(linking));
+        assert!(holds(&settles, "teams bot"), "{other:?}");
+        let refused = json!({"why": "sense_unhealthy", "model_login_rejected": true});
+        assert!(holds(&split(bot(refused)).1, "teams bot"));
+    }
 }
