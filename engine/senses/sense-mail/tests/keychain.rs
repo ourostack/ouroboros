@@ -1,4 +1,4 @@
-//! What the sense reads from the login keychain, through stand-ins for the programs that open it.
+//! What the sense reads on Linux, through stand-ins that never open a real keychain.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
