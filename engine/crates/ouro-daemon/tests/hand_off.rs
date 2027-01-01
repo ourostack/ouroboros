@@ -4996,14 +4996,14 @@ fn a_coding_tools_question_and_result_reach_the_chats_own_turn() {
             } else {
                 "Every fare is in the table."
             })
-        } else if prompt.contains("Please use 2027.") {
-            if has_result(request) {
-                say("I told it.")
-            } else {
-                call("answer", "hand_off", reply.get().unwrap().clone())
-            }
         } else if has_result(request) {
-            say("On it.")
+            say(if reply.get().is_some() {
+                "I told it."
+            } else {
+                "On it."
+            })
+        } else if prompt.contains("Please use 2027.") {
+            call("answer", "hand_off", reply.get().unwrap().clone())
         } else {
             call("off", "hand_off", given.get().unwrap().clone())
         })
