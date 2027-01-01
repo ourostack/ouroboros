@@ -32,6 +32,8 @@ pub struct Recorder {
     pub during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub outbound: Mutex<Vec<OutboundParams>>,
     pub refusal: Mutex<Option<RpcError>>,
+    /// Refuses what a paused sense holds, while it is set.
+    pub holding: Mutex<bool>,
     pub typing: Mutex<Vec<TypingState>>,
     pub paused: Mutex<Vec<bool>>,
     pub executed: Mutex<Vec<String>>,
@@ -52,6 +54,9 @@ impl SenseHandler for Recorder {
         let during = self.during.lock().unwrap().take();
         if let Some(during) = during {
             during();
+        }
+        if *self.holding.lock().unwrap() && p.waits_for_resume() {
+            return Err(RpcError::paused("sense is paused"));
         }
         self.outbound.lock().unwrap().push(p);
         if let Some(error) = self.refusal.lock().unwrap().clone() {

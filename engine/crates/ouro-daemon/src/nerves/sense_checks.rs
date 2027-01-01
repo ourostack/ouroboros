@@ -607,12 +607,14 @@ fn verdict(
                 "the latest message came in {} ago and has no reply; {turn}{running}{}{}",
                 age(late),
                 // A try that failed is made again only after the resume.
-                if paused { "; the agent is paused" } else { "" },
+                if paused { "; it is paused" } else { "" },
                 (full.or(crowded).map(|why| format!("; {why}"))).unwrap_or_default()
             ),
             codes::SENSE_MESSAGE_UNANSWERED,
             if activity.latest_turn.as_deref() == Some("running") {
                 running_fix(read, progress)
+            } else if paused {
+                "read the turn in the daemon's log and fix what stopped it. The pause holds a new try and a message the agent starts, so its answer comes once they write again, or after `ouro-v2 senses --resume`, which is for a person to decide".into()
             } else {
                 MEND.into()
             },
@@ -632,7 +634,11 @@ fn verdict(
     }
     if paused {
         return red(
-            "paused: whoever writes is answered, and what the agent starts itself, such as check-ins and reminders, waits".into(),
+            if id == "ahp" {
+                "paused: the Copilot app's messages are refused until the resume".into()
+            } else {
+                "paused: whoever writes is answered, and what the agent starts itself, such as check-ins and reminders, waits".into()
+            },
             codes::SENSE_PAUSED,
             "run `ouro-v2 senses --resume` when the pause should end".into(),
             RepairActor::HumanChoice,
@@ -1618,7 +1624,7 @@ mod tests {
         let unanswered = run(&b, &db, Some(&on_hold)).remove(0);
         assert_eq!(
             unanswered.says,
-            "the latest message came in 11 min ago and has no reply; its turn is still running; the agent is paused"
+            "the latest message came in 11 min ago and has no reply; its turn is still running; it is paused"
         );
         assert_eq!(
             unanswered.problem.unwrap().code,

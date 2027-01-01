@@ -612,6 +612,9 @@ struct Turn {
     waits: bool,
     /// The person stopped it by its message (see [`Conv::stop`]).
     stopped: bool,
+    /// It answers owed messages and a pause holds that answer, so a message that comes now gets a
+    /// turn of its own, whose answer goes out.
+    held: bool,
 }
 
 /// One message a turn was given or wrote, in its sender's own words.
@@ -701,6 +704,7 @@ impl Turn {
             talked_over: false,
             waits: false,
             stopped: false,
+            held: false,
             notes: Default::default(),
             mixed: false,
             opening: job.clone(),
@@ -925,7 +929,7 @@ impl Conv {
     /// bare reaction stays waiting, and is passed.
     /// Returns how many joined.
     fn join(&mut self, ck: &str) -> usize {
-        if self.turn.open_mailbox().is_none() {
+        if self.turn.held || self.turn.open_mailbox().is_none() {
             return 0;
         }
         let (mut blocked, mut joined) = (false, 0);
@@ -3588,6 +3592,8 @@ impl Host {
                 running, waiting, ..
             } = &mut *convs;
             if let Some(conv) = running.get_mut(&ck) {
+                conv.turn.held |=
+                    owed::is_owed_replay(&conv.turn.key) && self.holds_replays(&conv.turn.sense_id);
                 (None, conv.admit(job, &ck), true)
             } else if let Some(conv) = waiting.get_mut(&ck) {
                 self.let_go([&mut job]);
@@ -5689,7 +5695,11 @@ impl Host {
         ctx.notices += 1;
         let params = OutboundParams {
             meta: SenseLink::blank_meta(),
-            idempotency_key: notice_key(&ctx.job.key, ctx.attempt, ctx.notices),
+            idempotency_key: if answering {
+                notice_key(&ctx.job.key, ctx.attempt, ctx.notices)
+            } else {
+                owner_notice_key(&ctx.job.key, ctx.attempt, ctx.notices)
+            },
             transport: p.transport.clone(),
             conversation_id: owner_conversation,
             // Where an ordinary answer to the message would go.
@@ -5969,9 +5979,11 @@ impl Host {
         (1..attempt).any(|earlier| {
             (1u32..)
                 .map_while(|n| {
-                    let key = notice_key(turn_key, earlier, n);
-                    let rec = store.get_side_effect(&key).ok().flatten()?;
-                    Some((key, rec))
+                    [notice_key, owner_notice_key].iter().find_map(|name| {
+                        let key = name(turn_key, earlier, n);
+                        let rec = store.get_side_effect(&key).ok().flatten()?;
+                        Some((key, rec))
+                    })
                 })
                 .any(|(key, rec)| {
                     rec.receipt.is_some()
@@ -9158,8 +9170,13 @@ impl Host {
         }
         for job in replays {
             let key = job.key.clone();
-            let unasked = owed::is_owed_replay(&key) || job.is_news();
-            if !unasked || !self.held_by_pause(&key, &job.sense_id) {
+            // One that failed is tried again unprompted, as in [`Self::poll_outage_replays`]. One
+            // that only the lost connection or a restart cut off is still being answered.
+            let tried = store.turn_attempt(&key).ok().flatten();
+            let unprompted = owed::is_owed_replay(&key)
+                || self.inner.replays.booking(&key).is_some()
+                || tried.is_some_and(|turn| turn.last_error.is_some());
+            if !unprompted || !self.held_by_pause(&key, &job.sense_id) {
                 self.replay(job);
             }
             lock(&self.inner.returning).settled(&key);
@@ -9884,6 +9901,13 @@ fn answer_key(turn_key: &str, n: u32) -> String {
 /// The idempotency key of the `n`th notice a turn's `attempt` sent.
 fn notice_key(turn_key: &str, attempt: u32, n: u32) -> String {
     format!("notice:{turn_key}:{attempt}:{n}")
+}
+
+/// [`notice_key`] for one that answers nobody, such as word to the owner of another chat's
+/// failure. Its own name makes the senses hold every try of it during a pause
+/// ([`OutboundParams::waits_for_resume`]).
+fn owner_notice_key(turn_key: &str, attempt: u32, n: u32) -> String {
+    format!("owner-notice:{turn_key}:{attempt}:{n}")
 }
 
 /// The flag that pauses everything the agent sends unprompted through one sense.

@@ -514,7 +514,8 @@ pub struct OutboundParams {
 impl OutboundParams {
     /// Whether a pause holds this. A paused agent still answers whoever writes to it, so its
     /// turns' answers, notices and streamed text go out. What it starts itself waits for the
-    /// resume, and so does its answer to messages owed from before (`owed:`), which nobody is
+    /// resume (word to its owner of another chat's failure too, `owner-notice:`), and so does its
+    /// answer to messages owed from before (`owed:`), which nobody is
     /// waiting at the keyboard for.
     pub fn waits_for_resume(&self) -> bool {
         !["out:", "notice:", "stream:"]

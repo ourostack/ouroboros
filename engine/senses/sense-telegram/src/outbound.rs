@@ -670,7 +670,7 @@ impl SenseHandler for TelegramHandler {
             return Ok(r);
         }
         let opens_new = matches!(p.kind, OutboundKind::Message | OutboundKind::StreamStart);
-        if opens_new && self.holds(p) {
+        if opens_new && self.holds(&p) {
             return Err(RpcError::paused("sense is paused"));
         }
         match p.kind {
