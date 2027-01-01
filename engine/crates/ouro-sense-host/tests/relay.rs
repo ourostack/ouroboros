@@ -167,7 +167,9 @@ impl Chat {
             then(&r.get().unwrap().upgrade().unwrap(), &read)
         };
         let runner = FnRunner::new(run);
-        let rig = Arc::new(rig_on(clock, runner.clone(), |_| {}));
+        let rig = Arc::new(rig_on(clock, runner.clone(), |c| {
+            c.senses[0].remembers_sends = true;
+        }));
         assert!(seen.set(Arc::downgrade(&rig)).is_ok());
         let (client, rec) = chat_with_alice(&rig);
         client.send_inbound(&dm("k2", "is it done?")).unwrap();
@@ -1186,6 +1188,7 @@ impl Clock for LostReceipt {
 /// sends no second copy.
 #[test]
 fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
+    let key = "tool:send_message:chat-dm:home:7:d";
     let refused = [code::INTERNAL_ERROR, code::TERMINAL, code::UNCONFIRMED].map(Some);
     for code in refused.into_iter().chain([None]) {
         for in_doubt in [false, true] {
@@ -1217,7 +1220,7 @@ fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
                 chat
             };
             let from = format!("scheduled:{IN_DOUBT}1");
-            let mut item = handed(LINK, "h7");
+            let mut item = handed(LINK, key);
             if in_doubt {
                 item.from = &from;
             }
@@ -1225,7 +1228,7 @@ fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
             assert_eq!(relayed, Ok(Relayed::Handed));
             let (rig, runner) = (chat.rig.clone(), chat.runner.clone());
             assert_eq!(chat.end(), [LINK], "{code:?}");
-            let send = rig.store.get_side_effect("h7").unwrap().unwrap();
+            let send = rig.store.get_side_effect(key).unwrap().unwrap();
             if code.is_none() {
                 let ((client, rec), swept) = replaced.recv_timeout(T).unwrap();
                 assert!(rec.texts().is_empty(), "{:?}", rec.texts());
@@ -1242,7 +1245,10 @@ fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
                 }
             );
             assert!(send.receipt.is_none());
-            let line = rig.store.turn_attempt("chat:chat-dm:relay:h7").unwrap();
+            let line = rig
+                .store
+                .turn_attempt(&format!("chat:chat-dm:relay:{key}"))
+                .unwrap();
             assert_eq!(line.map(|l| l.status), Some(TurnStatus::Completed));
             // The sense comes back: nothing is sent or told again.
             let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());

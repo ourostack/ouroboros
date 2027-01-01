@@ -26,6 +26,10 @@ pub struct SenseBinding {
     /// idempotency key (so a crashed send may be retried with the same key).
     #[serde(default)]
     pub idempotent_outbound: bool,
+    /// The host's own knowledge that this plugin still knows after a restart which parts of a
+    /// message it sent, so one that a dropped connection cut off may be asked for again.
+    #[serde(default)]
+    pub remembers_sends: bool,
 }
 
 impl SenseBinding {
@@ -40,6 +44,7 @@ impl SenseBinding {
             token_sha256: token_digest(token),
             transports,
             idempotent_outbound,
+            remembers_sends: false,
         }
     }
 

@@ -141,6 +141,9 @@ const RINGS_BACK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// What comes between a message to another agent and the tools its turn ran before it wrote. The
 /// agent's harness adds it, so the same words are a repeat whatever ran.
 pub const RAN_MARK: &str = "\n\n[harness: before this, its turn ran ";
+/// How the keys of an agent's own `send_message` calls begin. The sending session follows, then
+/// the call and a digest, neither with a colon.
+const OWN_SEND: &str = "tool:send_message:";
 const ACTION_ACTION_TTL_MS: u64 = 60_000;
 
 /// Most characters of a replied-to message the turn text quotes.
@@ -1513,6 +1516,26 @@ fn failure_detail(redactor: &SecretRedactor, detail: &str) -> String {
     cut
 }
 
+/// How a message begins, for telling the agent which one is meant: its words, its card's title or
+/// its files' names.
+fn start_of(params: &OutboundParams) -> String {
+    let files = || {
+        let names = params.attachments.iter().filter_map(|a| a.name.as_deref());
+        names.collect::<Vec<_>>().join(", ")
+    };
+    let words = match &params.composed_ui {
+        _ if !params.text.trim().is_empty() => params.text.clone(),
+        Some(ui) => ui.title.clone(),
+        None => files(),
+    };
+    let start = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    // told: the ellipsis, after "It began"
+    if start.chars().count() > 80 {
+        return start.chars().take(79).collect::<String>() + "\u{2026}";
+    }
+    start
+}
+
 /// How many recent 1:1 chats are checked for the owner's.
 const OWNER_CHAT_CANDIDATES: usize = 50;
 
@@ -1582,6 +1605,14 @@ fn hides_number(from: &str) -> bool {
     }
     let digits = from.trim_start_matches('+');
     digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || STAND_INS.contains(&digits)
+}
+
+/// The chat a session is in: a thread with a session of its own reads its chat's notes.
+fn chat_session(session: &str) -> &str {
+    match session.split_once(':') {
+        Some((transport, _)) if unified_threads(transport) => session,
+        _ => session.split_once('#').map_or(session, |(chat, _)| chat),
+    }
 }
 
 /// The session an inbound message belongs to: its conversation, or the thread it was sent in on
@@ -7996,7 +8027,10 @@ impl Host {
         let mut earlier_unknown = retry.is_some() && params.kind == OutboundKind::StreamFinal;
         loop {
             let error = match self.send_journaled(link, key, params, approval.clone(), retry) {
-                Ok(()) => return true,
+                Ok(()) => {
+                    self.tell_it_arrived(params);
+                    return true;
+                }
                 Err(e) => e,
             };
             if self.settle_ended_call(link, key, turn, &error, approval.is_some()) {
@@ -8351,7 +8385,7 @@ impl Host {
             };
             return self.deliver_params(link, &whole, None, key.starts_with(OWNER_NOTICE));
         }
-        if says_something {
+        if says_something || !params.attachments.is_empty() {
             let sure = refusal.code != code::UNCONFIRMED;
             self.tell_how_far(params, &refusal.message, partial, sure);
         }
@@ -8362,8 +8396,9 @@ impl Host {
     /// answer of its there may not have arrived. When nothing else reached that chat either, the
     /// store owes its message again (`ouro_arc::REPLY_UNCONFIRMED`), which wakes the agent and
     /// replaces the note ([`Self::take_notes`]). Only what a turn wrote, its answer or its
-    /// words before a tool call: the agent already hears of a send of its own that failed, and a
-    /// notice is the host's.
+    /// words before a tool call, and a send of its own that comes here: that one was cut off by a
+    /// restart or a dropped connection, so its call never said how it ended. A notice is the
+    /// host's.
     fn tell_agent(&self, params: &OutboundParams, reason: &str) {
         self.tell_how_far(params, reason, false, false);
     }
@@ -8374,6 +8409,7 @@ impl Host {
     fn tell_how_far(&self, params: &OutboundParams, reason: &str, partial: bool, sure: bool) {
         let key = params.idempotency_key.as_str();
         self.alert("outbound_failed", key, reason);
+        let own = key.starts_with(OWN_SEND);
         let wrote = key.starts_with("out:")
             || params.kind == OutboundKind::StreamFinal
             || key
@@ -8383,21 +8419,11 @@ impl Host {
         let empty = params.text.trim().is_empty()
             && params.composed_ui.is_none()
             && params.attachments.is_empty();
-        if !wrote || empty {
+        // An iMessage keeps its own warning ([`Self::park_imessage`]).
+        if empty || !(wrote || own && params.transport != "imessage") {
             return;
         }
-        let words = if params.text.trim().is_empty() {
-            params
-                .composed_ui
-                .as_ref()
-                .map_or("", |ui| ui.title.as_str())
-        } else {
-            params.text.as_str()
-        };
-        let mut start: String = words.split_whitespace().collect::<Vec<_>>().join(" ");
-        if start.chars().count() > 80 {
-            start = start.chars().take(79).collect::<String>() + "\u{2026}";
-        }
+        let start = start_of(params);
         let reason = failure_detail(&self.inner.config.redactor, reason);
         let next = if params.transport == "imessage" {
             owed::CHECK_IMESSAGE
@@ -8405,6 +8431,8 @@ impl Host {
             "Check the chat, then send only what isn't there."
         } else if partial {
             "If it still matters, send only what didn't arrive."
+        } else if own {
+            "Check the chat before you send it again."
         } else {
             "If it still matters, say it again."
         };
@@ -8415,6 +8443,10 @@ impl Host {
         } else {
             format!("may not have fully arrived ({reason}). They may have seen part of it or none.")
         };
+        if own {
+            self.tell_of_own_send(params, &format!("{came} It began: \"{start}\". {next}"));
+            return;
+        }
         let note = format!("[Ouro: your earlier reply here {came} It began: \"{start}\". {next}]");
         let chat = conv_key(&params.transport, &params.conversation_id);
         let kept_apart = format!("partial:{key}");
@@ -8430,6 +8462,58 @@ impl Host {
         };
         serde_json::from_value::<OutboundParams>(stored)
             .is_ok_and(|p| p.kind == OutboundKind::StreamFinal)
+    }
+
+    /// Tells the agent what its receipt says of a send of its own that a restart or a dropped
+    /// connection had cut off.
+    fn tell_it_arrived(&self, params: &OutboundParams) {
+        if params.idempotency_key.starts_with(OWN_SEND) {
+            let start = start_of(params);
+            let sent = self.inner.store.get_side_effect(&params.idempotency_key);
+            let receipt = sent.ok().flatten().and_then(|sent| sent.receipt);
+            let receipt = receipt.unwrap_or(Value::Null);
+            let id = receipt["external_message_id"].as_str().unwrap_or_default();
+            let what = if receipt["delivered_at"] == ouro_sense_sdk::DELIVERY_UNCONFIRMED {
+                "It went out, but nobody has said it arrived."
+            } else if id.starts_with(ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX) {
+                "Only its text arrived: its files were not sent."
+            } else {
+                "All of it arrived."
+            };
+            self.tell_of_own_send(
+                params,
+                &format!(
+                    "was cut off before you heard how it ended. {what} It began: \"{start}\". \
+                     Don't send it again."
+                ),
+            );
+        }
+    }
+
+    /// Leaves a note on how a send of the agent's own ended, in the chat it went to and, when that
+    /// is another chat, the one it was sent from.
+    fn tell_of_own_send(&self, params: &OutboundParams, how: &str) {
+        let key = params.idempotency_key.as_str();
+        let to = conv_key(&params.transport, &params.conversation_id);
+        let note = format!("[Ouro: a message you sent here with `send_message` {how}]");
+        self.leave_note(&to, key, &note);
+        let from = key
+            .strip_prefix(OWN_SEND)
+            .and_then(|rest| rest.rsplitn(3, ':').nth(2))
+            .map(chat_session)
+            .filter(|from| *from != to && self.is_chat(from));
+        if let Some(from) = from {
+            let note = format!("[Ouro: a message you sent to {to} with `send_message` {how}]");
+            self.leave_note(from, &format!("from:{key}"), &note);
+        }
+    }
+
+    /// Whether `session` is a chat of one of the senses, whose turns read notes.
+    fn is_chat(&self, session: &str) -> bool {
+        let mut transports = (self.inner.config.senses.iter()).flat_map(|s| &s.transports);
+        session
+            .split_once(':')
+            .is_some_and(|(transport, _)| transports.any(|t| t.transport == transport))
     }
 
     fn leave_note(&self, ck: &str, key: &str, note: &str) {
@@ -8863,11 +8947,9 @@ impl Host {
         let sense_id = link.sense_id.as_str();
         let idempotency_key = params.idempotency_key.as_str();
         let conversation_id = params.conversation_id.as_str();
-        let supports_idempotency = self
-            .inner
-            .config
-            .binding(sense_id)
-            .is_some_and(|b| b.idempotent_outbound);
+        let binding = self.inner.config.binding(sense_id);
+        let supports_idempotency = binding.is_some_and(|b| b.idempotent_outbound);
+        let remembers = supports_idempotency && binding.is_some_and(|b| b.remembers_sends);
         let payload = serde_json::to_value(params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
         let store = &self.inner.store;
@@ -8886,7 +8968,7 @@ impl Host {
         // the wait for a receipt: the other caller must see the in-flight attempt.
         let booking = imessage.then(|| lock(&self.inner.idle.0));
         if imessage
-            && idempotency_key.starts_with("tool:send_message:")
+            && idempotency_key.starts_with(OWN_SEND)
             && let Some(why) = self.imessage_repeat(
                 conversation_id,
                 params.in_reply_to.as_deref(),
@@ -8898,7 +8980,7 @@ impl Host {
             return Err(why);
         }
         if imessage
-            && idempotency_key.starts_with("tool:send_message:")
+            && idempotency_key.starts_with(OWN_SEND)
             && store
                 .sent_by_another_try(
                     idempotency_key,
@@ -9065,6 +9147,30 @@ impl Host {
             Err(e) => {
                 if self.settle_ended_call(link, idempotency_key, None, &e, false) {
                     return Err(format!("sense `{sense_id}` failed to deliver: {e}"));
+                }
+                // Still open, so the reconnect asks the sense under the same key, which sends
+                // only what isn't there yet, and the agent is told how it ended. A hand-off's
+                // sender wakes the agent about it instead.
+                if !imessage
+                    && remembers
+                    && !self.handing_off(sense_id, params)
+                    && matches!(e, LinkError::Disconnected)
+                    && idempotency_key.starts_with(OWN_SEND)
+                {
+                    self.emit(
+                        "outbound_uncertain",
+                        Level::Warn,
+                        &[
+                            ("sense_id", json!(sense_id)),
+                            ("key", json!(idempotency_key)),
+                            ("error", json!(e.to_string())),
+                        ],
+                    );
+                    self.inner.replays.request_sweep();
+                    self.start_replay_thread();
+                    return Err(format!(
+                        "Delivery unconfirmed: the connection to `{sense_id}` dropped, so part or all of the message may have arrived. When it is back, Ouro sends what didn't arrive and leaves a note in that chat on how it ended. Don't send it again."
+                    ));
                 }
                 let why = match &e {
                     LinkError::Rejected(r) => r.message.clone(),
