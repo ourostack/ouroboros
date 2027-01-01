@@ -693,6 +693,87 @@ fn when_the_telling_turn_fails_for_good_the_fixed_line_goes_out() {
     }
 }
 
+/// Nobody waits for an answer to group talk that wasn't for the agent, so only the agent hears of it.
+#[test]
+fn a_group_hears_of_a_refusal_only_when_the_message_was_for_the_agent() {
+    for (mentioned, both, says) in [
+        (false, false, None),
+        (false, true, None),
+        (true, false, Some("told")),
+        (true, true, Some(ouro_sense_host::runner::REFUSAL_REPLY)),
+    ] {
+        let (runner, seen) = refusing("", both);
+        let rig = rig_with(runner, |_| {});
+        let (client, rec) = connected(&rig);
+        let mut message = in_group("room", "b1", "PRIVATE_REQUEST");
+        message.transport_meta["bot_mentioned"] = mentioned.into();
+        client.send_inbound(&message).unwrap();
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(rec.texts(), Vec::from_iter(says), "{mentioned} {both}");
+        let turns = if mentioned { 2 } else { 1 };
+        assert_eq!(seen.lock().unwrap().len(), turns, "{mentioned} {both}");
+        let hears = rig.store.list_scheduled_tasks().unwrap();
+        assert_eq!(hears.len(), usize::from(!mentioned || both), "{hears:?}");
+        client.shutdown();
+    }
+}
+
+/// The group saw it begin, so somebody waits for the rest.
+#[test]
+fn a_group_that_saw_the_agent_begin_hears_that_it_was_refused() {
+    let runner = FnRunner::new(|req, on_delta| {
+        if !req.text.contains("PRIVATE_REQUEST") {
+            return TurnReply::Text("told".into());
+        }
+        on_delta("I'll check.");
+        on_delta(ouro_core::turn::STEP_END);
+        TurnReply::Refused {
+            reason: ouro_core::Refusal::from("cyber"),
+            already_sent: false,
+        }
+    });
+    let rig = rig_with(runner, |_| {});
+    let caps = Capabilities {
+        typing: true,
+        streaming_edits: true,
+        ..text_caps()
+    };
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
+    assert!(client.wait_connected(T));
+    let message = in_group("room", "b1", "PRIVATE_REQUEST");
+    client.send_inbound(&message).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let finals = rec.outbound.lock().unwrap();
+    let finals = finals
+        .iter()
+        .filter(|o| o.kind != OutboundKind::StreamStart);
+    let finals: Vec<_> = finals.map(|o| o.text.clone()).collect();
+    assert_eq!(finals, ["I'll check.", "told"]);
+    client.shutdown();
+}
+
+/// Teams quotes a message without always saying whose it was. The store knows the agent's own.
+#[test]
+fn a_reply_to_the_agent_is_for_it_when_the_quote_names_nobody() {
+    let (runner, _) = refusing("", false);
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig);
+    let mut first = in_group("room", "b0", "hello");
+    first.transport_meta["bot_mentioned"] = true.into();
+    client.send_inbound(&first).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["told"]);
+    let mut reply = in_group("room", "b1", "PRIVATE_REQUEST");
+    let receipts = rig.store.list_side_effects(None).unwrap();
+    let receipt = receipts.iter().find_map(|r| r.receipt.as_ref()).unwrap();
+    reply.transport_meta["reply_to"] =
+        json!({"message_id": receipt["external_message_id"], "text": "told"});
+    client.send_inbound(&reply).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["told", "told"]);
+    client.shutdown();
+}
+
 /// What they wrote meanwhile is answered first, so the facts name the refused one by its time. They
 /// don't join that turn, whose answer would then pass for the telling.
 #[test]

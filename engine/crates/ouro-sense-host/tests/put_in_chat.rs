@@ -6,7 +6,7 @@ use ouro_arc::TurnStatus;
 use ouro_core::exec::{ManualClock, Trust};
 use ouro_sense_host::relay::About;
 use ouro_sense_host::runner::{TurnReply, TurnRequest};
-use ouro_sense_sdk::{InboundParams, SenseClient};
+use ouro_sense_sdk::{Capabilities, InboundParams, SenseClient};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
@@ -352,6 +352,52 @@ fn what_was_refused_together_with_news_is_read_again_alone_and_once() {
     assert!(ran[4].asked.contains(facts) && !ran[4].asked.contains(news));
     let said = rec.texts();
     assert_eq!(said, ["ok", "ok", "ok"], "the refusal is said once");
+    client.shutdown();
+}
+
+/// The group saw it begin to answer, which the turn that reads the message alone didn't do.
+#[test]
+fn a_group_that_saw_it_begin_hears_when_the_message_read_alone_is_refused_too() {
+    let gate = Arc::<Gate>::default();
+    let (log, held) = (Arc::new(Mutex::new(Vec::new())), gate.clone());
+    let kept = log.clone();
+    let run = FnRunner::new(move |req: &TurnRequest, on_delta| {
+        kept.lock().unwrap().push(req.text.clone());
+        let first = kept.lock().unwrap().len() == 1;
+        if first {
+            on_delta("I'll check.");
+            on_delta(ouro_core::turn::STEP_END);
+            held.pass();
+            assert_eq!(req.cancel.take_steering().len(), 1);
+        }
+        match req.text.contains("a question") {
+            true => TurnReply::Refused {
+                reason: "cyber".into(),
+                already_sent: false,
+            },
+            false if req.text.contains("news") => TurnReply::Silent,
+            false => TurnReply::Text("told".into()),
+        }
+    });
+    let rig = rig_with(run, |_| {});
+    let caps = Capabilities {
+        typing: true,
+        streaming_edits: true,
+        ..text_caps()
+    };
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
+    assert!(client.wait_connected(T));
+    let mut message = dm("k1", "a question");
+    message.transport_meta = json!({"is_group": true});
+    client.send_inbound(&message).unwrap();
+    gate.wait_reached(1);
+    put(&rig, &message, Trust::Family, "job:1:1", "news");
+    gate.release();
+    idle(&rig);
+    let asked = log.lock().unwrap();
+    let alone = asked.iter().filter(|text| text.contains("a question"));
+    assert_eq!(alone.count(), 2, "{asked:?}");
+    assert_eq!(rec.texts().last().unwrap(), "told", "{asked:?}");
     client.shutdown();
 }
 

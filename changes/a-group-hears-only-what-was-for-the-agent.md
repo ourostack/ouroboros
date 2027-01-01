@@ -1,0 +1,1 @@
+- When a model provider's safety check blocks group talk that wasn't meant for the agent, the group no longer hears about it. Only the agent does. A message that mentions, names or answers the agent is still told of.
