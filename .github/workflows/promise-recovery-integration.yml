@@ -1,0 +1,55 @@
+name: Promise recovery integration
+on:
+  push:
+    branches: [probe/promise-recovery-4112-preflight]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the unmodified publication commit
+        run: |
+          git switch --detach HEAD^1
+          git rev-parse HEAD
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run check:cards && npm run release:preflight
+      - name: Pinned Rust
+        working-directory: engine
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - name: Synthetic carry regressions
+        working-directory: engine
+        env:
+          RUSTFLAGS: "-C debuginfo=0"
+        run: |
+          python3 tools/check-dag.py
+          cargo test -p ouro-arc --locked approval -- --test-threads=4
+          cargo test -p ouro-daemon --locked --lib -- heart::obligations::carry heart::copies:: a_text_not_known_to_have_arrived --test-threads=4 --nocapture
+          cargo test -p ouro-daemon --locked --test ouro-daemon -- hand_off:: personal_continuity:: copies::two_copies_start_one_follow_up boot::a_consequential_tool_waits_for_a_digest_bound_approval_then_resumes one_being::an_ask_says_what_is_live one_being::a_part_whose_wait_is_over one_being::a_promise_closed_without_the_message one_being::a_step_they_were_told_about_stays_open proactive_send::a_send_message_delivery proactive_send::a_retried_send_message lanes_reminders_checkpoints::a_reminder_answered_only_in_prose lanes_reminders_checkpoints::a_reminder_whose_turn_fails --test-threads=4 --nocapture
+          cargo test -p ouro-mind --locked --lib -- now:: --test-threads=4
+          cargo test -p ouro-daemon --locked --test ouro-daemon -- many_asks:: one_being::a_busy_board_keeps_every_gap one_being::a_standing_watch_is_said copies::the_board_counts_a_watch_on_the_other_machine --test-threads=4
+          cargo test -p ouro-daemon --locked --test ouro-daemon -- copies::a_task_held_back_here_lets_the_next_one_run scheduler::background_turns_let_a_persons_turn_get_ready_first --test-threads=2
+          cargo test -p ouro-daemon --locked --test ouro-daemon -- copies::a_copied_database_leaves_what_a_job_waits_for_to_its_machine copies::what_a_handed_off_job_waits_for_stays_on_its_machine --test-threads=2
+          cargo test -p ouro-daemon --locked --test ouro-daemon -- copies::a_text_that_waits_for_a_place copies::a_retried_text_that_waits_for_a_place copies::a_copy_with_room_answers copies::a_text_only_one_copy_heard copies::a_text_taken_from_a_full_copy --test-threads=4
+          cargo test -p ouro-sense-host --locked --test ouro-sense-host -- relay:: live_steering::a_chat_that_waits_for_a_place --test-threads=4
+          cargo clippy -p ouro-arc -p ouro-daemon -p ouro-sense-host -p ouro-core -p ouro-mind --all-targets --locked -- -D warnings
+      - name: Check formatting
+        if: always()
+        working-directory: engine
+        run: cargo fmt --all --check
