@@ -8216,7 +8216,7 @@ fn lines_of_a_wake_cut_off(by: &str) -> Value {
     cut_off_in(&gone.store, &format!("scheduled:{id}"), &run, now);
     match by {
         "an update" => gone.store.note_update_cuts_turns().unwrap(),
-        "a crash after a step" => gone.store.note_turn_step(&run).unwrap(),
+        "a crash after a step" => gone.store.note_turn_step(&run, "v2-0.0.1").unwrap(),
         _ => {}
     }
     drop(gone);

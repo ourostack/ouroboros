@@ -1185,7 +1185,7 @@ impl ArcStore {
                 format!(
                     "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
                      '$.stepped', '$.stalls', '$.spared', '$.unstepped', '$.alive_ms', \
-                     '$.read_failed', '$.shown_to', '$.let_go')"
+                     '$.read_failed', '$.shown_to', '$.let_go', '$.ran_on')"
                 )
             };
             let sql = format!(
@@ -1493,15 +1493,40 @@ impl ArcStore {
         })
     }
 
-    /// Notes that a turn's running attempt finished a step, as `stepped` in its inbound payload.
-    pub fn note_turn_step(&self, inbound_key: &str) -> Result<()> {
+    /// Notes that a turn's running attempt finished a step, as `stepped` in its inbound payload,
+    /// and that it did so on `version` ([`Self::turn_ran_on`]).
+    pub fn note_turn_step(&self, inbound_key: &str, version: &str) -> Result<()> {
         self.transaction(|tx| {
             tx.conn().execute(
                 "UPDATE inbound_journal SET payload = \
-                 json_set(json_remove(payload, '$.spared', '$.unstepped'), '$.stepped', t.attempts) \
+                 json_set(json_remove(payload, '$.spared', '$.unstepped'), '$.stepped', t.attempts, \
+                 '$.ran_on', json_object('version', ?2, 'attempt', t.attempts)) \
                  FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1 \
                  AND (json_extract(payload, '$.stepped') IS NOT t.attempts \
-                 OR json_extract(payload, '$.unstepped') IS NOT NULL)",
+                 OR json_extract(payload, '$.unstepped') IS NOT NULL \
+                 OR json_extract(payload, '$.ran_on.version') IS NOT ?2 \
+                 OR json_extract(payload, '$.ran_on.attempt') IS NOT t.attempts)",
+                params![inbound_key, version],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Notes that a turn's running attempt waits for something outside it, so that restarts
+    /// meanwhile aren't attempts that failed. It counts as `stepped`, and leaves which version the
+    /// turn ran on as it was: a wait is nothing the agent did on this one.
+    pub fn note_turn_waits(&self, inbound_key: &str) -> Result<()> {
+        let ran_on = ran_on_kept("t.attempts");
+        self.transaction(|tx| {
+            tx.conn().execute(
+                &format!(
+                    "UPDATE inbound_journal SET payload = \
+                     json_set(json_remove(payload, '$.spared', '$.unstepped'), \
+                     '$.stepped', t.attempts, {ran_on}) \
+                     FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1 \
+                     AND (json_extract(payload, '$.stepped') IS NOT t.attempts \
+                     OR json_extract(payload, '$.unstepped') IS NOT NULL)"
+                ),
                 params![inbound_key],
             )?;
             Ok(())
@@ -1532,6 +1557,42 @@ impl ArcStore {
         let ours =
             "t.status = 'running' AND (t.machine_id IS NULL OR ?1 IS NULL OR t.machine_id = ?1)";
         self.transaction(|tx| spare_attempts(tx, ours, here.as_deref()))
+    }
+
+    /// Notes that the running attempt of turn `inbound_key` runs on `version`, without counting a
+    /// step: when it starts from its message, and once what it was told or asked for is saved. A
+    /// call cut off after that ran on this version.
+    pub fn note_turn_runs(&self, inbound_key: &str, version: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, \
+                 '$.ran_on', json_object('version', ?2, 'attempt', t.attempts)) \
+                 FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1 \
+                 AND (json_extract(payload, '$.ran_on.version') IS NOT ?2 \
+                 OR json_extract(payload, '$.ran_on.attempt') IS NOT t.attempts)",
+                params![inbound_key, version],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The version turn `inbound_key` last ran on, as far as its saved history shows
+    /// ([`Self::note_turn_step`], [`Self::note_turn_runs`]). `None` when that isn't known, as when
+    /// a version that doesn't note it finished a step since.
+    pub fn turn_ran_on(&self, inbound_key: &str) -> Result<Option<String>> {
+        self.read_transaction(|tx| {
+            let version = tx
+                .conn()
+                .query_row(
+                    "SELECT json_extract(payload, '$.ran_on.version') FROM inbound_journal \
+                     WHERE idempotency_key = ?1 AND json_extract(payload, '$.ran_on.attempt') \
+                     >= coalesce(json_extract(payload, '$.stepped'), 0)",
+                    params![inbound_key],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            Ok(version.flatten())
+        })
     }
 
     /// Notes that the running attempt of turn `inbound_key` left between two steps, so that the
@@ -2794,12 +2855,13 @@ fn refused_in(tx: &Tx<'_>, key: &str) -> Result<bool> {
 /// reads, and `spared` names the attempt, so doing it twice changes nothing. `unstepped` keeps
 /// whether the turn had yet to finish a step. An attempt that finished one doesn't count anyway.
 fn spare_attempts(tx: &Tx<'_>, which: &str, arg: Option<&str>) -> Result<()> {
+    let ran_on = ran_on_kept("coalesce(json_extract(payload, '$.stepped'), 0) + 1");
     tx.conn().execute(
         &format!(
             "UPDATE inbound_journal SET payload = json_set(payload, '$.spared', t.attempts, \
              '$.stepped', coalesce(json_extract(payload, '$.stepped'), 0) + 1, \
              '$.unstepped', coalesce(json_extract(payload, '$.unstepped'), \
-                 coalesce(json_extract(payload, '$.stepped'), 0) = 0)) \
+                 coalesce(json_extract(payload, '$.stepped'), 0) = 0), {ran_on}) \
              FROM turn_attempts t WHERE t.inbound_key = idempotency_key AND {which} \
              AND json_extract(payload, '$.spared') IS NOT t.attempts \
              AND json_extract(payload, '$.stepped') IS NOT t.attempts"
@@ -2807,6 +2869,17 @@ fn spare_attempts(tx: &Tx<'_>, which: &str, arg: Option<&str>) -> Result<()> {
         [arg],
     )?;
     Ok(())
+}
+
+/// The `json_set` pair that goes with moving `stepped` to the SQL value `stepped` for anything but
+/// a finished step. [`ArcStore::turn_ran_on`] goes by `ran_on` only while `stepped` isn't past it,
+/// so this moves a note that still holds along, and keeps one that doesn't from holding again.
+pub(crate) fn ran_on_kept(stepped: &str) -> String {
+    format!(
+        "'$.ran_on.attempt', iif(json_extract(payload, '$.ran_on.attempt') \
+         >= coalesce(json_extract(payload, '$.stepped'), 0), \
+         max(json_extract(payload, '$.ran_on.attempt'), {stepped}), -1)"
+    )
 }
 
 fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {

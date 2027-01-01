@@ -295,6 +295,46 @@ fn recover_incomplete_replays_under_bound_and_abandons_at_bound() {
 }
 
 #[test]
+fn a_turn_knows_the_version_it_last_acted_on() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.record_inbound(&inbound("k", &json!({"k": "k"})), 1)
+        .unwrap();
+    let ran_on = || s.turn_ran_on("k").unwrap();
+    let ran = |version: &str| Some(version.to_string());
+    let next = || {
+        s.recover_incomplete(9).unwrap();
+        s.begin_turn("k", 9, 10).unwrap();
+    };
+    assert_eq!(ran_on(), None);
+    next();
+    s.note_turn_runs("k", "v2-0.0.1").unwrap();
+    assert_eq!(ran_on(), ran("v2-0.0.1"), "before its first step ends");
+    // It goes on in another version, and is cut off or waits there before it does anything.
+    next();
+    assert_eq!(ran_on(), ran("v2-0.0.1"));
+    s.note_turn_waits("k").unwrap();
+    next();
+    assert_eq!(ran_on(), ran("v2-0.0.1"), "a wait is no step");
+    s.note_turn_step("k", "v2-0.0.2").unwrap();
+    assert_eq!(ran_on(), ran("v2-0.0.2"));
+    // A version from before this was noted finishes a step, and says only that.
+    next();
+    let old = "UPDATE inbound_journal SET payload = json_set(payload, '$.stepped', 4)";
+    rusqlite::Connection::open(bundle_db_path(b.path()))
+        .unwrap()
+        .execute(old, [])
+        .unwrap();
+    assert_eq!(ran_on(), None);
+    // Nor does a wait after that bring back what was noted before it.
+    next();
+    s.note_turn_waits("k").unwrap();
+    assert_eq!(ran_on(), None);
+    s.note_turn_runs("k", "v2-0.0.2").unwrap();
+    assert_eq!(ran_on(), ran("v2-0.0.2"));
+}
+
+#[test]
 fn only_starts_since_the_last_finished_step_count_toward_the_bound() {
     let b = bundle();
     let s = store_in(b.path());
@@ -303,7 +343,7 @@ fn only_starts_since_the_last_finished_step_count_toward_the_bound() {
     for start in 1..=5 {
         let started = TurnStart::Started { attempt: start };
         assert_eq!(s.begin_turn("k", 2, 10).unwrap(), started);
-        s.note_turn_step("k").unwrap();
+        s.note_turn_step("k", "v2-0.0.1").unwrap();
         assert_eq!(s.recover_incomplete(2).unwrap().replay.len(), 1);
     }
     for start in 6..=7 {
@@ -402,6 +442,34 @@ fn starts_on_a_build_that_is_on_trial_do_not_count() {
     assert_eq!(status, TurnStatus::Abandoned);
 }
 
+/// An update that cuts a turn off moves `stepped` without a step.
+#[test]
+fn a_turn_cut_off_by_several_updates_still_knows_the_version_it_last_acted_on() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.record_inbound(&inbound("k", &json!({})), 1).unwrap();
+    s.begin_turn("k", 9, 10).unwrap();
+    s.note_turn_step("k", "v2-0.0.1").unwrap();
+    for _ in 0..3 {
+        s.note_update_cuts_turns().unwrap();
+        s.recover_incomplete(9).unwrap();
+        s.begin_turn("k", 9, 10).unwrap();
+        assert_eq!(s.turn_ran_on("k").unwrap().as_deref(), Some("v2-0.0.1"));
+    }
+    // A version from before this was noted finishes a step, and the next update cuts it off.
+    rusqlite::Connection::open(bundle_db_path(b.path()))
+        .unwrap()
+        .execute(
+            "UPDATE inbound_journal SET payload = json_set(payload, '$.stepped', 4)",
+            [],
+        )
+        .unwrap();
+    s.recover_incomplete(9).unwrap();
+    s.begin_turn("k", 9, 10).unwrap();
+    s.note_update_cuts_turns().unwrap();
+    assert_eq!(s.turn_ran_on("k").unwrap(), None);
+}
+
 /// The next start gets the number of one that was put back.
 #[test]
 fn a_spared_start_that_is_put_back_spares_no_other() {
@@ -445,7 +513,7 @@ fn a_spared_start_that_is_put_back_spares_no_other() {
     s.defer_waiting_turn("k", 3).unwrap();
     assert_eq!((counted(), has_stepped()), ((2, 1), false));
     start(3, false);
-    s.note_turn_step("k").unwrap();
+    s.note_turn_step("k", "v2-0.0.1").unwrap();
     assert!(has_stepped());
     start(4, true);
     assert_eq!((counted(), has_stepped()), ((4, 0), true));
@@ -458,7 +526,7 @@ fn a_start_that_finished_a_step_is_not_put_back() {
     let s = store_in(b.path()).with_trial(Arc::new(|| true));
     s.record_inbound(&inbound("k", &json!({})), 1).unwrap();
     s.begin_turn("k", 3, 10).unwrap();
-    s.note_turn_step("k").unwrap();
+    s.note_turn_step("k", "v2-0.0.1").unwrap();
     s.note_update_cuts_turns().unwrap();
     s.defer_waiting_turn("k", 1).unwrap();
     let turn = s.turn_attempt("k").unwrap().unwrap();
