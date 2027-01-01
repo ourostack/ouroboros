@@ -868,7 +868,8 @@ mod related_alarms {
         let exit = run(
             json!({"command":"echo finished", "wake_on":"exit", "prompt":"Check boats/dock#4"}),
         );
-        assert_eq!(exit.as_object().unwrap().len(), 4);
+        assert_eq!(exit.as_object().unwrap().len(), 5);
+        assert_eq!(exit["portable"], false);
         assert!(exit.get("related_alarms").is_none());
     }
 

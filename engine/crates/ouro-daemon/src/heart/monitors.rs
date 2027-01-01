@@ -148,7 +148,7 @@ fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
 }
 
 /// Ends a job, if it is one of this machine's. One that couldn't be ended is tried again.
-fn end_job(jobs: &JobManager, id: &str) -> Result<(), String> {
+pub(super) fn end_job(jobs: &JobManager, id: &str) -> Result<(), String> {
     match jobs.kill(id) {
         Ok(_) | Err(JobError::Unknown(_) | JobError::Elsewhere(..)) => Ok(()),
         Err(e) => Err(e.to_string()),
@@ -338,6 +338,10 @@ pub(super) fn pause(
     task: &mut ScheduledTask,
     watch: &mut JobMonitor,
 ) -> Result<(), String> {
+    let control_epoch = watch
+        .control_epoch
+        .checked_add(1)
+        .ok_or("The watch's pause/resume counter overflowed; check list_scheduled_tasks.")?;
     if task.status == "running"
         || (task.status == TASK_WATCHING
             && watch.wake.is_some()
@@ -386,6 +390,7 @@ pub(super) fn pause(
         next_run_ms: task.next_run_ms.take(),
     });
     task.enabled = false;
+    watch.control_epoch = control_epoch;
     Ok(())
 }
 
@@ -394,12 +399,17 @@ pub(super) fn resume(
     watch: &mut JobMonitor,
     now_ms: u64,
 ) -> Result<(), String> {
+    let control_epoch = watch
+        .control_epoch
+        .checked_add(1)
+        .ok_or("The watch's pause/resume counter overflowed; check list_scheduled_tasks.")?;
     let position = watch.paused_from.take().ok_or(
         "The watch's saved position is missing. Check list_scheduled_tasks before replacing it.",
     )?;
     task.status = position.status;
     task.next_run_ms = position.next_run_ms;
     task.enabled = matches!(task.status.as_str(), TASK_WATCHING | "active");
+    watch.control_epoch = control_epoch;
     // Ordinary event lines have no timestamp. After expiry only previously confirmed matches
     // can be attributed to this watch, not a backlog that may have arrived after the deadline.
     if watch.wake_on == WakeOn::Event && now_ms >= watch.expires_at_ms {
@@ -875,6 +885,9 @@ fn read_lines(
         return true;
     };
     for line in read.lines {
+        if monitor.copy_epoch > 0 && monitor.copy_seen.contains(&line_hash(&line)) {
+            continue;
+        }
         let hash = (!monitor.to_repeat.is_empty()).then(|| line_hash(&line));
         let printed_before = monitor
             .to_repeat
@@ -964,7 +977,7 @@ fn read_from(path: &std::path::Path, offset: u64) -> Option<Vec<u8>> {
 /// has passed since the first (at once when the job has ended); otherwise the job's end wakes,
 /// unless it was stopped by hand. Lines an earlier run had printed too wake the same way, but use
 /// up none of the wakes asked for.
-fn next_wake(monitor: &mut JobMonitor, now_ms: u64) -> Option<MonitorWake> {
+pub(super) fn next_wake(monitor: &mut JobMonitor, now_ms: u64) -> Option<MonitorWake> {
     let settled = monitor
         .matched_since_ms
         .is_some_and(|since| now_ms >= since.saturating_add(monitor.debounce_ms));
@@ -983,6 +996,12 @@ fn next_wake(monitor: &mut JobMonitor, now_ms: u64) -> Option<MonitorWake> {
         monitor.wakes += 1;
     }
     monitor.matched_since_ms = None;
+    for line in &monitor.matched {
+        let hash = line_hash(line);
+        if !monitor.copy_seen.contains(&hash) {
+            monitor.copy_seen.push(hash);
+        }
+    }
     Some(MonitorWake {
         reason,
         lines: std::mem::take(&mut monitor.matched),
@@ -1543,6 +1562,11 @@ pub(crate) fn watch_look(
         job_id: job.into(),
         command: again.name.clone(),
         cwd: String::new(),
+        portable: false,
+        copy_epoch: 0,
+        control_epoch: 0,
+        copy_seen: Vec::new(),
+        copy_reason: None,
         start_again: false,
         wake_on: WakeOn::Exit,
         pattern: None,
@@ -1594,6 +1618,7 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         return event_lines(monitor, wake, task_id);
     }
     let why = match wake.reason.as_str() {
+        "cannot_move" => monitor.copy_reason.clone().unwrap_or_else(|| "its computer stopped answering; the command was not declared portable, so it was not run again. Check the original condition before setting a new watch".into()),
         "matched" => "a line matched".to_string(),
         "exited" => {
             let code = wake.exit_code.map(|c| format!(" with code {c}"));
@@ -1630,6 +1655,11 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         "Watch: background job `{}` running `{}` woke you: {why}.\n",
         monitor.job_id, monitor.command
     ));
+    if wake.reason != "cannot_move"
+        && let Some(reason) = &monitor.copy_reason
+    {
+        text.push_str(&format!("This watch will not continue here: {reason}.\n"));
+    }
     if !wake.lines.is_empty() {
         text.push_str(&format!("Matched lines:\n{}\n", wake.lines.join("\n")));
     }
