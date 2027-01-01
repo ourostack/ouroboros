@@ -38,7 +38,11 @@ impl ToolExecutor for Catalog {
 }
 
 fn find(input: Value) -> ToolOutcome {
-    Hidden::new(Arc::new(Catalog), None).execute(
+    find_in(Arc::new(Catalog), input)
+}
+
+fn find_in(tools: Arc<dyn ToolExecutor>, input: Value) -> ToolOutcome {
+    Hidden::new(tools, None).execute(
         &ToolCall {
             id: "f".into(),
             name: "find_tools".into(),
@@ -135,6 +139,49 @@ fn the_list_groups_names_by_server_and_each_one_is_found() {
         found(json!({"names":["mcp__west__reserve", "task_focus"]})),
         ["mcp__west__reserve", "mcp__desk__task_focus"]
     );
+}
+
+/// A server with many tools is listed by the words in their names, without the verbs most share.
+#[test]
+fn a_big_server_is_listed_by_the_words_in_its_names() {
+    struct Kitchen(usize);
+    impl ToolExecutor for Kitchen {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            let odd = ["get_recipe", "add_recipe_note", "delete_tv-list"];
+            let rest = (odd.len()..self.0).map(|n| format!("set_menu_{n}"));
+            let names = odd.into_iter().map(str::to_owned).chain(rest);
+            let named = names.map(|n| format!("mcp__kitchen__{n}"));
+            named
+                .map(|n| ToolDescriptor::new(n, "Cooking.", json!({"type":"object"})))
+                .collect()
+        }
+        fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+            panic!("search must not execute a result")
+        }
+    }
+    let list = |n| {
+        let tools = offered_tools(&Hidden::new(Arc::new(Kitchen(n)), None), Trust::Own);
+        tools.last().unwrap().description.clone()
+    };
+    let find = |need: &str| -> Value {
+        let out = find_in(Arc::new(Kitchen(50)), json!({"need": need}));
+        serde_json::from_str(&out.content).unwrap()
+    };
+    let (tv, menus) = (find("tv"), find("menu"));
+    assert_eq!(tv["matches"][0]["name"], "mcp__kitchen__delete_tv-list");
+    assert_eq!(tv["more"], Value::Null);
+    assert_eq!(
+        menus["more"],
+        "39 fit as well as the last one; say more in need"
+    );
+    let big = list(50);
+    assert!(
+        big.ends_with(
+            "\nkitchen (50 tools, names not shown; say what you need): about menu recipe note tv"
+        ),
+        "{big}"
+    );
+    assert!(list(49).contains("\nkitchen: add_recipe_note delete_tv-list get_recipe set_"));
 }
 
 #[test]

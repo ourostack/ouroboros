@@ -225,10 +225,8 @@ impl Hidden {
         let mut matches = Vec::new();
         let mut references = Vec::new();
         let mut returned: Vec<(&str, &ToolDescriptor)> = Vec::new();
+        let (mut last, mut more) = (0, 0);
         for (weight, entry, tool) in hits {
-            if matches.len() >= RESULTS && !asked(weight) {
-                break;
-            }
             if let Some(d) = tool {
                 // Keep different contracts (and exact names) distinct, even for two
                 // servers that both call their tool "search".
@@ -247,11 +245,18 @@ impl Hidden {
                     }
                     returned.push((local, d));
                 }
-                if d.defer_loading && !references.iter().any(|part| matches!(part, ContentBlock::ToolReference {tool_name} if tool_name == &d.name)) {
-                    references.push(ContentBlock::ToolReference {
-                        tool_name: d.name.clone(),
-                    });
-                }
+            }
+            if matches.len() >= RESULTS && !asked(weight) {
+                more += usize::from(weight == last);
+                continue;
+            }
+            last = weight;
+            if let Some(d) = tool.filter(|d| d.defer_loading)
+                && !references.iter().any(|part| matches!(part, ContentBlock::ToolReference {tool_name} if tool_name == &d.name))
+            {
+                references.push(ContentBlock::ToolReference {
+                    tool_name: d.name.clone(),
+                });
             }
             matches.push(entry);
         }
@@ -263,6 +268,9 @@ impl Hidden {
         let mut found = json!({"matches":matches});
         if !missing.is_empty() {
             found["not_found"] = json!(missing);
+        }
+        if more > 0 {
+            found["more"] = format!("{more} fit as well as the last one; say more in need").into();
         }
         ToolOutcome::ok_with_media(found.to_string(), references)
     }
@@ -327,8 +335,34 @@ impl ToolExecutor for Hidden {
     }
 }
 
-/// The names of the tools that aren't loaded, a line for each server's. Servers with the same tools
-/// share a line.
+// 50 tools: Slugger 2027-01-01, from a trial on made-up jobs; fairly sure. With words for servers of
+// 30 or more, as many jobs came out right as with every name. But a 39-tool server's line was only
+// about 30 tokens shorter, and its jobs took 3.3 steps instead of 2.8.
+const BIG_SERVER: usize = 50;
+
+/// What `names` are about: the words in them, the most used first, without the verbs most tools
+/// share.
+fn about(names: &BTreeSet<&str>) -> String {
+    const COMMON: &str = "add and clear create delete export find for fork from get import invite \
+        join leave list make merge off organize plan poll print regenerate remove rename revoke \
+        save search set start the turn update upload";
+    let common = Vec::from_iter(COMMON.split(' '));
+    let mut uses: BTreeMap<&str, usize> = BTreeMap::new();
+    for word in names
+        .iter()
+        .flat_map(|n| n.split(|c: char| !c.is_alphanumeric()))
+    {
+        if says_something(word) && !common.contains(&word) {
+            *uses.entry(word).or_default() += 1;
+        }
+    }
+    let mut words = Vec::from_iter(uses);
+    words.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    Vec::from_iter(words.into_iter().map(|(word, _)| word)).join(" ")
+}
+
+/// The tools that aren't loaded, a line for each server: their names, or what they're about when it
+/// has [`BIG_SERVER`] or more. Servers with the same tools share a line.
 fn list(tools: &[ToolDescriptor]) -> String {
     let mut servers: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
     for tool in tools.iter().filter(|t| t.defer_loading) {
@@ -350,8 +384,15 @@ fn list(tools: &[ToolDescriptor]) -> String {
         out.push_str("\nFrom MCP servers, each called mcp__<server>__<tool>:");
     }
     for (servers, names) in lines {
-        let names = Vec::from_iter(names).join(" ");
-        out.push_str(&format!("\n{}: {names}", servers.join(", ")));
+        out.push_str(&format!("\n{}", servers.join(", ")));
+        out.push_str(&match names.len() {
+            BIG_SERVER.. => format!(
+                " ({} tools, names not shown; say what you need): about {}",
+                names.len(),
+                about(&names)
+            ),
+            _ => format!(": {}", Vec::from_iter(names).join(" ")),
+        });
     }
     out
 }
@@ -374,6 +415,15 @@ fn description(tool: &ToolDescriptor) -> &str {
         .map_or(tool.description.as_str(), |(job, _)| job)
 }
 
+/// Words of two letters that say nothing about a tool, ends of `you'll` among them. `tv` does.
+const SMALL: &str =
+    "am an as at be by do go he id if in is it ll me my no of on or re so to up us ve we";
+
+fn says_something(word: &str) -> bool {
+    let two = word.len() == 2 && word.chars().all(char::is_alphabetic);
+    word.len() > 2 || (two && !SMALL.split(' ').any(|small| small == word))
+}
+
 // As in the v1 catalog, match plurals and common verb forms, without counting
 // repeated words or giving a long description more votes.
 fn words(text: &str) -> HashSet<String> {
@@ -384,7 +434,7 @@ fn words(text: &str) -> HashSet<String> {
     ];
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| s.len() > 2 && !STOP.contains(s))
+        .filter(|s| says_something(s) && !STOP.contains(s))
         .map(|s| {
             match s.len() {
                 6.. if s.ends_with("ing") => &s[..s.len() - 3],
