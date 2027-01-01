@@ -156,6 +156,7 @@ impl View<'_> {
         let mut board = NowBoard {
             working,
             waiting: self.waiting(&labels, now_ms),
+            with_people: labels.with_people(self.session),
             people: people_times(
                 arc,
                 bundle_root,

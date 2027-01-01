@@ -10,6 +10,7 @@
 //! A chat that has worked with a card also hears when another session changes its plan or closes
 //! it, so a person isn't left with a plan that was dropped.
 
+use crate::nerves::opening::prose_tokens;
 use crate::proprioception::lessons;
 use crate::proprioception::now_board::View;
 use crate::proprioception::peer_board::{Row, boards, is_agent};
@@ -44,6 +45,16 @@ const PASSAGE: f64 = 0.45;
 /// What comes before the cards of the agent's own that a chat has worked with.
 const HERE: &str = "cards named in this chat, as they read now (each next step's first sentence; its \
                     task.md has the rest); if you told anyone something else, tell them:";
+
+/// What comes before the ids of the cards that had no room, the agent's own and a peer's.
+const MORE_HERE: &str = "changed too; before you go by what this chat says of one, or if you told \
+                         anyone about it, read its desk/<id>/task.md";
+const MORE_THERE: &str = "more on it, which your next turns here show";
+
+/// The most tokens that the open card and the cards named in a chat take in a turn together.
+/// 600: Ari 2026-12-31: about 20k tokens before a person's first word; this is the cards' share;
+/// guess
+const CARD_TOKENS: f64 = 600.0;
 
 /// How [`Desk::related`] names the card a turn is about.
 const OPEN_CARD: &str = " open card ";
@@ -112,6 +123,8 @@ pub(crate) struct Desk {
     /// Each peer's name and the lessons it keeps.
     pub(super) taught: Vec<(String, Vec<String>)>,
     pub(super) bundle_root: PathBuf,
+    /// What this turn had no room for: news of cards it was given by id, and an excerpt's lines.
+    named: Mutex<HashSet<String>>,
 }
 
 /// Every card's folder by its id, finished ones too.
@@ -254,6 +267,100 @@ struct Theirs {
     /// The peer is who this chat is with, so its whole board is shown here.
     here: bool,
     row: Row,
+}
+
+/// What [`Desk::cards`] puts in front of a turn.
+pub(crate) struct Cards {
+    /// The open card the turn is about.
+    pub related: Option<String>,
+    /// The cards named in this chat that changed.
+    pub changed: Option<String>,
+}
+
+impl Cards {
+    fn tokens(&self) -> f64 {
+        let both = self.related.iter().chain(&self.changed);
+        prose_tokens(both.map(String::len).sum())
+    }
+}
+
+/// What the open card says about a turn's topic.
+struct Excerpt {
+    head: String,
+    lines: Vec<Line>,
+}
+
+struct Line {
+    rank: Rank,
+    start: String,
+    /// What comes under `start`.
+    under: Option<String>,
+    /// The file it is from, unless a peer has it.
+    file: Option<String>,
+    shown: bool,
+}
+
+impl Line {
+    fn text(&self) -> String {
+        format!(
+            "{}\n{}",
+            self.start,
+            self.under.as_deref().unwrap_or_default()
+        )
+    }
+}
+
+/// Which of an open card's lines get room first.
+#[derive(Clone, Copy, PartialEq)]
+enum Rank {
+    /// A person said it, and it fits the topic.
+    Said,
+    Next,
+    Rest,
+}
+
+impl Excerpt {
+    fn render(&self) -> Option<String> {
+        // Each line that starts something, with what comes under it.
+        let mut parts: Vec<(&str, Vec<&str>)> = Vec::new();
+        for line in self.lines.iter().filter(|l| l.shown) {
+            let under = line.under.as_deref();
+            match parts.iter_mut().find(|(known, _)| *known == line.start) {
+                Some((_, lines)) => lines.extend(under),
+                None => parts.push((&line.start, under.into_iter().collect())),
+            }
+        }
+        let mut text = self.head.clone();
+        for (start, under) in parts {
+            text += &format!("\n- {start}");
+            text.extend(under.iter().map(|line| format!("\n  - {line}")));
+        }
+        let left: Vec<&Line> = self.lines.iter().filter(|l| !l.shown).collect();
+        if !left.is_empty() {
+            let files: BTreeSet<&str> = left.iter().filter_map(|l| l.file.as_deref()).collect();
+            let files = files.into_iter().collect::<Vec<_>>().join(" and ");
+            let read = match files.as_str() {
+                "" => "its owner can tell you".to_string(),
+                files => format!("read {files}"),
+            };
+            text += &format!("\n- [cut; {} more on this: {read}]", left.len());
+        }
+        (!self.lines.is_empty()).then_some(text)
+    }
+}
+
+/// A card named in this chat whose plan reads differently from what the chat holds.
+struct Change {
+    heading: String,
+    /// It is on the agent's own desk.
+    own: bool,
+    /// Where the chat last named it.
+    at: Option<usize>,
+    id: String,
+    /// How its line starts, and the part that is news.
+    start: String,
+    news: String,
+    shown: bool,
 }
 
 /// What a lookup is about: each word, and how much it counts. Ordered, so that sums over it come
@@ -874,6 +981,7 @@ impl Desk {
                 peers,
                 taught,
                 bundle_root: view.bundle_root.to_path_buf(),
+                named: Mutex::default(),
             }
         })
     }
@@ -932,28 +1040,87 @@ impl Desk {
         shared / (10.0 + passage.words.len() as f64).sqrt()
     }
 
-    /// The lines of the best card that a turn about `topic` should have in front of it: what people
-    /// said on it, newest first, then the passage that fits best. Nothing that `history` already
-    /// holds comes again, and a topic no card is about gets nothing. Every line is redacted
-    /// first, so what was shown is recognised.
-    pub(crate) fn related(
+    /// What the cards say that a turn should have in front of it, within [`CARD_TOKENS`]: first the
+    /// open card's lines a person said that fit `topic`, then its next step, then the cards named
+    /// in this chat whose plan changed, the one talked about last first, then the open card's other
+    /// lines. What there is no room for is named with where to read it, and counts as not shown.
+    pub(crate) fn cards(
+        &self,
+        topic: &Topic,
+        history: &[Message],
+        asked: Option<&Message>,
+        redactor: &SecretRedactor,
+    ) -> Cards {
+        let mut excerpt = self.related(topic, history, redactor);
+        let mut changed = self.changed(history.iter().chain(asked), redactor);
+        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
+        // A turn is told once of what had no room. The next one starts without this and hears again.
+        changed.retain(|c| !named.contains(&c.news));
+        if let Some(excerpt) = &mut excerpt {
+            let lines = &mut excerpt.lines;
+            lines.retain(|l| l.rank == Rank::Said || !named.contains(&l.text()));
+        }
+        let render = |excerpt: &Option<Excerpt>, changed: &[Change]| Cards {
+            related: excerpt.as_ref().and_then(Excerpt::render),
+            changed: self.list(changed),
+        };
+        let lines = excerpt.as_ref().map_or(0, |e| e.lines.len());
+        let turn = |excerpt: &Option<Excerpt>, rank: Rank| {
+            let lines = excerpt.iter().flat_map(|e| e.lines.iter().enumerate());
+            let lines = lines.filter(|(_, l)| l.rank == rank);
+            lines.map(|(at, _)| at).collect::<Vec<_>>()
+        };
+        // The cards are numbered after the lines.
+        let mut order = turn(&excerpt, Rank::Said);
+        let first = order.first().copied();
+        order.extend(turn(&excerpt, Rank::Next));
+        order.extend((0..changed.len()).map(|at| lines + at));
+        order.extend(turn(&excerpt, Rank::Rest));
+        let mut show = |at: usize, shown: bool| {
+            match &mut excerpt {
+                Some(excerpt) if at < lines => excerpt.lines[at].shown = shown,
+                _ => changed[at - lines].shown = shown,
+            }
+            render(&excerpt, &changed).tokens()
+        };
+        for at in order {
+            // The newest words of a person that fit are shown however long they are.
+            if show(at, true) > CARD_TOKENS && Some(at) != first {
+                show(at, false);
+            }
+        }
+        let lines = excerpt.iter().flat_map(|e| &e.lines);
+        named.extend(lines.filter(|l| !l.shown).map(Line::text));
+        named.extend(changed.iter().filter(|c| !c.shown).map(|c| c.news.clone()));
+        render(&excerpt, &changed)
+    }
+
+    /// The lines of the best card for a turn about `topic`: what people said on it, what fits
+    /// before what doesn't and then the newest first, and the passage that fits best. Nothing that
+    /// `history` already holds comes again, and a topic no card is about gets nothing. Every line
+    /// is redacted first, so what was shown is recognised.
+    fn related(
         &self,
         topic: &Topic,
         history: &[Message],
         redactor: &SecretRedactor,
-    ) -> Option<String> {
+    ) -> Option<Excerpt> {
         let card = self.best(topic)?;
         let clean = |text: &str| neutralize_turn_context_tags(&redactor.redact(text)).into_owned();
         let mut heard: Vec<&str> = Vec::new();
-        let mut shown: Vec<&Passage> = Vec::new();
-        for p in &card.passages {
+        let mut shown: Vec<(usize, &Passage)> = Vec::new();
+        for (at, p) in card.passages.iter().enumerate() {
             let Some(said) = &p.said else { continue };
             // The log and the card often quote the same words.
-            if shown.len() < RULINGS && !heard.iter().any(|h| h.contains(said.as_str())) {
+            if !heard.iter().any(|h| h.contains(said.as_str())) {
                 heard.push(said);
-                shown.push(p);
+                shown.push((at, p));
             }
         }
+        shown.sort_by_key(|(_, p)| self.fits(p, topic) <= 0.0);
+        shown.truncate(RULINGS);
+        shown.sort_by_key(|(at, _)| *at);
+        let mut shown: Vec<&Passage> = shown.into_iter().map(|(_, p)| p).collect();
         let seen_line = |line: &str| {
             history
                 .iter()
@@ -965,16 +1132,17 @@ impl Desk {
                 })
         };
         let text_of = |p: &Passage| clean(p.text.trim_start_matches("- "));
+        let file_of = |p: &Passage| {
+            // Nobody here can open a peer's card, so its lines come whole.
+            let dir = self.folders.get(&card.id).filter(|_| !p.file.is_empty())?;
+            let dir = dir.strip_prefix(&self.bundle_root).unwrap_or(dir).display();
+            Some(format!("{dir}/{}", p.file).replace('\\', "/"))
+        };
         // How a passage's line starts, and what comes under that.
         let show = |p: &Passage| {
-            let dir = self.folders.get(&card.id).filter(|_| !p.file.is_empty());
-            // Nobody here can open a peer's card, so its lines come whole.
-            let brief = |text: &str| match dir {
-                Some(dir) => {
-                    let dir = dir.strip_prefix(&self.bundle_root).unwrap_or(dir).display();
-                    let file = format!("{dir}/{}", p.file).replace('\\', "/");
-                    brief(text, &file, p.more).replace('\n', " ")
-                }
+            let file = file_of(p);
+            let brief = |text: &str| match &file {
+                Some(file) => brief(text, file, p.more).replace('\n', " "),
                 None => text.replace('\n', " "),
             };
             let text = text_of(p);
@@ -1005,44 +1173,41 @@ impl Desk {
             }
         }
         shown.extend(best);
-        // Each line that starts something, with what comes under it.
-        let mut parts: Vec<(String, Vec<String>)> = Vec::new();
-        for p in shown {
-            if seen(p) {
-                continue;
-            }
+        let lines = shown.into_iter().filter(|p| !seen(p)).map(|p| {
             let (start, under) = show(p);
-            match parts.iter_mut().find(|(known, _)| *known == start) {
-                Some((_, lines)) => lines.extend(under),
-                None => parts.push((start, under.into_iter().collect())),
+            Line {
+                rank: match p {
+                    p if p.said.is_some() && self.fits(p, topic) > 0.0 => Rank::Said,
+                    p if p.next => Rank::Next,
+                    _ => Rank::Rest,
+                },
+                start,
+                under,
+                file: file_of(p),
+                shown: false,
             }
-        }
-        let lines: Vec<String> = parts
-            .into_iter()
-            .map(|(start, under)| {
-                let under = under.iter().map(|line| format!("\n  - {line}"));
-                format!("- {start}{}", under.collect::<String>())
-            })
-            .collect();
-        (!lines.is_empty()).then(|| {
-            format!(
+        });
+        let lines: Vec<Line> = lines.collect();
+        (!lines.is_empty()).then(|| Excerpt {
+            head: format!(
                 "{}{OPEN_CARD}{} ({}) already says this about it; what a person said there \
-                 stands until they change it:\n{}",
+                 stands until they change it:",
                 clean(&card.whose),
                 card.id,
-                clean(&card.title),
-                lines.join("\n")
-            )
+                clean(&card.title)
+            ),
+            lines,
         })
     }
 
     /// The cards named in this chat whose plan now reads differently from anything in
-    /// `history`, each read again from its file: another session may just have changed it.
-    pub(crate) fn changed<'a>(
+    /// `history`, each read again from its file: another session may just have changed it. The
+    /// one talked about last comes first.
+    fn changed<'a>(
         &self,
         history: impl IntoIterator<Item = &'a Message>,
         redactor: &SecretRedactor,
-    ) -> Option<String> {
+    ) -> Vec<Change> {
         // What a person or the agent wrote names a card; what the harness or a tool showed doesn't.
         let mut named = String::new();
         let mut held = String::new();
@@ -1064,32 +1229,50 @@ impl Desk {
             let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
             neutralize_turn_context_tags(&line).into_owned()
         };
-        // Each with its heading, how its line starts, and the part that is news.
         let own = self.folders.iter().filter_map(|(id, dir)| {
-            let page = named.contains(id.as_str()).then(|| Page::read(dir))??;
-            Some(match page.closed() {
-                Some(now) => (
-                    HERE.to_string(),
-                    String::new(),
-                    format!("{id} is now {now}"),
-                ),
+            let at = named.rfind(id.as_str())?;
+            let page = Page::read(dir)?;
+            let (start, news) = match page.closed() {
+                Some(now) => (String::new(), format!("{id} is now {now}")),
                 None => {
                     let next = clean(first_sentence(&page.next_step()?.0));
-                    (HERE.to_string(), format!("{id}, next: "), next)
+                    (format!("{id}, next: "), next)
                 }
+            };
+            let usual = self.bundle_root.join("desk").join(id) == *dir;
+            let id = match usual {
+                true => id.clone(),
+                false => format!("{id} (in {})", dir.display()),
+            };
+            Some(Change {
+                heading: HERE.to_string(),
+                own: true,
+                at: Some(at),
+                id,
+                start,
+                news,
+                shown: false,
             })
         });
         let theirs = self.peers.iter().filter_map(|t| {
             let row = &t.row;
-            let worked_with = named.contains(&row.id);
-            let heading = format!(
-                "{}'s board {}; look, and say so if you see something:",
-                clean(&t.who),
-                t.age
-            );
+            let at = named.rfind(&row.id);
+            let change = |start: String, news: String| Change {
+                heading: format!(
+                    "{}'s board {}; look, and say so if you see something:",
+                    clean(&t.who),
+                    t.age
+                ),
+                own: false,
+                at,
+                id: clean(&row.id),
+                start,
+                news,
+                shown: false,
+            };
             if closed(&row.status) {
                 let now = clean(&format!("{} is now {}", row.id, row.status));
-                return worked_with.then_some((heading, String::new(), now));
+                return at.map(|_| change(String::new(), now));
             }
             let waiting: Vec<String> = row.waiting.iter().map(|w| clean(w)).collect();
             let mut next = first_sentence(&row.next).to_string();
@@ -1097,33 +1280,49 @@ impl Desk {
                 next.push_str(MORE);
             }
             let news = clean(&format!("{next} {}", waiting.join(" ")));
-            let shown = (t.here || worked_with) && !news.is_empty();
-            shown.then(|| (heading, format!("{}: ", clean(&row.id)), news))
+            let shown = (t.here || at.is_some()) && !news.is_empty();
+            shown.then(|| change(format!("{}: ", clean(&row.id)), news))
         });
-        let news: Vec<_> = own.chain(theirs).collect();
+        let mut news: Vec<Change> = own.chain(theirs).collect();
         if news.is_empty() {
-            return None;
+            return news;
         }
         let had = plain(&format!("{named}{held}"));
+        news.retain(|c| !had.contains(&plain(&c.news)));
+        news.sort_by_key(|c| std::cmp::Reverse(c.at));
+        news
+    }
+
+    /// `changed` under their headings: the lines of those shown, then the others by id.
+    fn list(&self, changed: &[Change]) -> Option<String> {
+        let mut headings: Vec<&str> = Vec::new();
+        for change in changed {
+            if !headings.contains(&change.heading.as_str()) {
+                headings.push(&change.heading);
+            }
+        }
         let mut lines: Vec<String> = Vec::new();
-        for (heading, start, news) in news {
-            if had.contains(&plain(&news)) {
-                continue;
+        for heading in headings {
+            lines.push(heading.to_string());
+            let (shown, left): (Vec<_>, Vec<_>) = changed
+                .iter()
+                .filter(|c| c.heading == heading)
+                .partition(|c| c.shown);
+            lines.extend(shown.iter().map(|c| format!("- {}{}", c.start, c.news)));
+            if let Some(first) = left.first() {
+                let ids: Vec<&str> = left.iter().map(|c| c.id.as_str()).collect();
+                let read = if first.own { MORE_HERE } else { MORE_THERE };
+                lines.push(format!("- {}: {}", read, ids.join(", ")));
             }
-            if !lines.contains(&heading) {
-                lines.push(heading);
-            }
-            lines.push(format!("- {start}{news}"));
         }
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
-    /// [`Self::changed`], [`Self::related`] and [`lessons::again`] for a turn already running, as its news.
+    /// [`Self::cards`] and [`lessons::again`] for a turn already running, as its news.
     pub(crate) fn news(&self, history: &[Message], redactor: &SecretRedactor) -> Vec<String> {
-        let changed = self.changed(history, redactor);
-        let related = self.related(&Topic::step(history), history, redactor);
+        let cards = self.cards(&Topic::step(history), history, None, redactor);
         let again = lessons::again(self, history, redactor);
-        let news = changed.into_iter().chain(related).chain(again);
+        let news = cards.changed.into_iter().chain(cards.related).chain(again);
         news.map(|text| format!("{NEWS_PREFIX} {text}")).collect()
     }
 }
@@ -1184,11 +1383,9 @@ mod tests {
 
     fn shown(desk: &Desk, about: &str) -> Option<String> {
         let message = Message::user_text(about);
-        desk.related(
-            &Topic::opening(&message, &[]),
-            &[],
-            &SecretRedactor::default(),
-        )
+        let topic = Topic::opening(&message, &[]);
+        desk.cards(&topic, &[], None, &SecretRedactor::default())
+            .related
     }
 
     #[test]
@@ -1332,7 +1529,8 @@ mod tests {
         let ask = Message::user_text("Should I book the harbour ferry crew?");
         let related = |history: &[Message]| {
             let topic = Topic::opening(&ask, &[]);
-            desk.related(&topic, history, &SecretRedactor::default())
+            desk.cards(&topic, history, None, &SecretRedactor::default())
+                .related
         };
         let text = related(&[]).unwrap();
         let tide = "The tide table was copied out again.";
@@ -1349,6 +1547,35 @@ mod tests {
         }
         // What was shown cut is known again.
         assert_eq!(related(&[Message::user_text(&text)]), None);
+    }
+
+    /// Each step of a turn looks again, and would otherwise pour out what its opening left.
+    #[test]
+    fn what_had_no_room_waits_for_the_next_turn() {
+        let temp = desk_of(0);
+        let root = temp.path();
+        let long = "a coil of rope and a spare oar and ".repeat(40);
+        let ids: Vec<String> = (0..4).map(|n| format!("site/crate-{n}")).collect();
+        for id in &ids {
+            let dir = root.join("desk").join(id);
+            fs::create_dir_all(&dir).unwrap();
+            let task =
+                format!("---\nstatus: processing\n---\n**Next step:** Pack {id} with {long}.\n");
+            fs::write(dir.join("task.md"), task).unwrap();
+        }
+        let shelf = Shelf::default();
+        let ask = Message::user_text(ids.join(", "));
+        let redactor = SecretRedactor::default();
+        let desk = seen(root, &shelf);
+        let opening = desk.cards(&Topic::default(), &[], Some(&ask), &redactor);
+        let opening = opening.changed.unwrap();
+        assert!(opening.contains("site/crate-3, next: Pack"), "{opening}");
+        assert!(opening.contains("site/crate-1, site/crate-0"), "{opening}");
+        let history = [ask, Message::user_text(&opening)];
+        assert_eq!(desk.news(&history, &redactor), Vec::<String>::new());
+        let next = seen(root, &shelf).news(&history, &redactor).join("\n");
+        assert!(next.contains(", next: Pack site/crate-"), "{next}");
+        assert!(!next.contains("site/crate-3"), "{next}");
     }
 
     /// Words somebody said, and who said them, outlast any cut.
