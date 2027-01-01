@@ -1,0 +1,1 @@
+A job's news now reaches a busy group chat. The agent used to start its answer again each time somebody wrote while it was writing, so in a room where people never paused the news was never said. It now starts again once, then sends the answer, and what was written in the meantime gets an answer of its own.

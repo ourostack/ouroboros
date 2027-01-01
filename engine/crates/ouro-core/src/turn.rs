@@ -6111,6 +6111,8 @@ fn drive_on(
     // Whether nobody has been shown the start of a reply the output limit cut: one that has read
     // news is shown whole.
     let mut kept_back = deps.cancel.read_news();
+    // Whether the last answer was held back because somebody wrote while it was written.
+    let mut overtaken = false;
     // A resumed reply is streamed again from its start.
     if let (false, Some(so_far), Some(cb)) = (
         wrote || kept_back,
@@ -6225,8 +6227,10 @@ fn drive_on(
         deps.cancel.set_ready(true);
         // A continuation streams straight on from the cut-off text, with no step separator.
         let mut separate = emitted_prior_step && (!continuing || kept_back);
-        // What a turn says once it has read news is shown when nobody has written meanwhile.
-        let held = deps.cancel.read_news() && steps_left;
+        // What a turn says once it has read news is shown when nobody has written meanwhile. Only
+        // once in a row: where somebody always has, the news would never be said. Words that come
+        // during the second answer get a turn of their own.
+        let held = deps.cancel.read_news() && steps_left && !overtaken;
         // The start of a reply is kept until the rest of it is there, unless its readers have some
         // of it already, or it won't be gone on with.
         let keeps = |resp: &crate::ModelResponse| {
@@ -6238,7 +6242,6 @@ fn drive_on(
                 && (continuing || text.trim().is_empty() || !crate::is_silent_reply(&text))
                 && !breaker.is_last_cut(&text)
         };
-        let mut overtaken;
         let mut response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             // A tool's own model, such as a memory search, may have left its list there.

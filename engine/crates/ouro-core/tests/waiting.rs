@@ -35,7 +35,7 @@ impl ModelExecutor for Steps {
     }
 }
 
-/// `send_message` (fails when its input says `fail`) and `shell`; logs every call that ran.
+/// `send_message` (fails when its input says `fail`), `shell` and `book`; logs every call that ran.
 #[derive(Default)]
 struct Tools {
     ran: Mutex<Vec<String>>,
@@ -47,6 +47,8 @@ impl ToolExecutor for Tools {
             ToolDescriptor::new("send_message", "send", json!({}))
                 .with_effect(Effect::Write, false),
             ToolDescriptor::new("shell", "run", json!({})).with_effect(Effect::Write, false),
+            ToolDescriptor::new("book", "book", json!({}))
+                .with_effect(Effect::Consequential, false),
             ToolDescriptor::new("rest", "stay quiet", json!({})),
         ]
     }
@@ -551,21 +553,48 @@ fn a_rest_ends_the_turn_at_once_when_its_words_are_not_lost() {
 fn an_answer_to_news_waits_for_what_a_person_wrote_meanwhile() {
     for streaming in [false, true] {
         for before in [says("Shall I book it?"), calls("Booking.", &[shell("s1")])] {
-            // The first answer to their words is overtaken too: they wrote again.
-            let steps = vec![
-                (10, before),
-                (20, says("Not booking it.")),
-                (30, says("Nor the other.")),
-            ];
-            let (history, ran, shown) = run_opened(true, None, streaming, steps, &[5, 15]);
+            let steps = vec![(10, before), (20, says("Not booking it."))];
+            let (history, ran, shown) = run_opened(true, None, streaming, steps, &[5]);
             assert!(ran.is_empty(), "{ran:?}");
             let said: Vec<_> = history.iter().map(Message::text).collect();
-            assert_eq!(said, ["goand thisand this", "Nor the other."]);
-            assert_eq!(shown, if streaming { "Nor the other." } else { "" });
+            assert_eq!(said, ["goand this", "Not booking it."]);
+            assert_eq!(shown, if streaming { "Not booking it." } else { "" });
         }
     }
     let (history, ..) = run_opened(false, None, false, vec![(10, says("Yes."))], &[5]);
     assert_eq!(history.last().unwrap().text(), "Yes.");
+}
+
+/// In a room where somebody writes during every answer, news was never said.
+#[test]
+fn an_answer_to_news_written_again_goes_out_though_somebody_wrote_once_more() {
+    for streaming in [false, true] {
+        let steps = vec![
+            (10, says("The bridge is closed.")),
+            (20, says("Don't drive: the bridge is closed.")),
+        ];
+        let (history, _, shown) = run_opened(true, None, streaming, steps, &[5, 15]);
+        let told = "Don't drive: the bridge is closed.";
+        let said: Vec<_> = history.iter().map(Message::text).collect();
+        assert_eq!(
+            said,
+            ["goand this", told],
+            "the newest words wait for a turn"
+        );
+        assert_eq!(shown, if streaming { told } else { "" });
+
+        // A booking it was about to make still gives way to them, and the next answer waits again.
+        let steps = vec![
+            (10, says("Shall I book it?")),
+            (20, calls("Booking.", &[("b1", "book", json!({}))])),
+            (30, says("Booked.")),
+            (40, says("Not booking it.")),
+        ];
+        let (history, ran, shown) = run_opened(true, None, streaming, steps, &[5, 15, 25]);
+        assert!(ran.is_empty(), "{ran:?}");
+        assert_eq!(history.last().unwrap().text(), "Not booking it.");
+        assert!(!shown.contains("Booked."), "{shown}");
+    }
 }
 
 fn cut(text: &str) -> Vec<ModelEvent> {
