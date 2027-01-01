@@ -1087,7 +1087,7 @@ fn descriptors_offer_the_new_options_and_keep_the_old_ones() {
     };
     let read = schema("read_file");
     assert_eq!(read["required"], json!(["path"]));
-    for key in ["path", "start_line", "end_line", "offset", "limit"] {
+    for key in ["path", "start_line", "end_line", "limit"] {
         assert!(
             read["properties"].get(key).is_some(),
             "read_file lacks {key}"

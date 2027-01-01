@@ -25,6 +25,7 @@ mod doctor_custody;
 mod doctor_fix;
 mod doctor_fleet;
 mod doctor_infra;
+mod doctor_opening;
 mod doctor_report;
 mod doctor_tell;
 mod doctor_tools;
@@ -3109,6 +3110,12 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         let syncing = sync::start(daemon.bundle().root());
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
+            if server.is_left_over() {
+                crate::printing::say_err!(
+                    "{TOOL_NAME}: a restart let the turns go and never came back; ending so launchd starts the next daemon"
+                );
+                ouro_daemon::stop_self();
+            }
             ouro_daemon::stop_if_told(|| {
                 daemon.finish_run();
                 drop(daemon.flush_snapshots_now());

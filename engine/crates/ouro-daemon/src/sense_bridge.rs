@@ -292,7 +292,8 @@ fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnRep
             reason: report
                 .refusal_code
                 .clone()
-                .unwrap_or_else(|| "refusal".into()),
+                .map_or("refusal".into(), ouro_core::Refusal::from)
+                .of_all(&report.models_tried),
             already_sent: wrote_to(&report, to),
         },
         "cancelled" => TurnReply::Silent,
@@ -626,6 +627,10 @@ impl TurnRunner for DaemonTurnRunner {
             &history.map_err(|e| e.to_string())?,
             key,
         ))
+    }
+
+    fn model_refused(&self) -> bool {
+        self.daemon.sign_in_refused(self.lane)
     }
 
     fn already_sent(&self, session: &str, key: &str, to: &ReplyTo) -> Result<bool, String> {
@@ -1570,6 +1575,7 @@ pub(crate) fn senses_with_pauses(
     paused: bool,
     is_sense_paused: impl Fn(&str) -> bool,
 ) -> Value {
+    let refused = host.is_some_and(Host::model_refused);
     let mut entries = Vec::new();
     for (name, sc) in &daemon.bundle().agent.senses {
         let connected = host.is_some_and(|h| h.is_connected(name));
@@ -1612,6 +1618,7 @@ pub(crate) fn senses_with_pauses(
             "enabled": sc.enabled,
             "connected": connected,
             "health": health,
+            "model_login_rejected": refused,
         }));
     }
     let mut snapshot = json!({

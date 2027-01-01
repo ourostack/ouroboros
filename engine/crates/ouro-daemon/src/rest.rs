@@ -4,6 +4,7 @@ use crate::{
     Daemon, Delivered, TurnRequest, hands::tools, push_line, recent_exchange, resume, send_results,
 };
 use ouro_arc::{ArcStore, REPLY_UNCONFIRMED, SideEffectStatus};
+use ouro_core::cut::cut;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, Effect, Message, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
@@ -86,11 +87,7 @@ impl Owed {
     fn excerpt(&self, redactor: &SecretRedactor) -> String {
         let text = redactor.redact(&self.text);
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        redactor
-            .redact(&neutralize_turn_context_tags(&flat))
-            .chars()
-            .take(180)
-            .collect()
+        cut(&redactor.redact(&neutralize_turn_context_tags(&flat)), 180)
     }
 }
 
@@ -113,10 +110,15 @@ fn reminders(owed: &[Owed], redactor: &SecretRedactor, opening: bool) -> Vec<(Re
             .iter()
             .rev()
             .filter(|m| status(m) == reply)
+            // told: the count in its label, or how many more after the last
             .take(shown)
             .map(|m| m.excerpt(redactor))
             .collect::<Vec<_>>()
             .join("; ");
+        let more = match count - shown {
+            n if n > 0 && reply != Reply::None => format!("; and {n} more"),
+            _ => String::new(),
+        };
         let label = match reply {
             Reply::None => format!("still owed ({count})"),
             Reply::Sent => {
@@ -127,7 +129,7 @@ fn reminders(owed: &[Owed], redactor: &SecretRedactor, opening: bool) -> Vec<(Re
                 "Delivery unconfirmed. Check the chat before sending again".into()
             }
         };
-        lines.push((reply, format!("{label}: {flat}")));
+        lines.push((reply, format!("{label}: {flat}{more}")));
     }
     lines
 }
@@ -461,12 +463,12 @@ impl ToolExecutor for Rest {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let mut args = json!({"type":"object","additionalProperties":false,
         "properties":{
-            "reason":{"type":"string","description":"Why stay quiet, in a few words your other sessions see. For example: already answered, or they're off to bed."},
-            "react":{"type":"string","description":"Optional tapback, such as heart, thumbs_up or laugh. No text fallback."},
-            "react_to":{"type":"string","description":"The message the tapback goes on, by its id. Left out, it is the turn's `message_id`, not one that arrived later."}
+            "reason":{"type":"string","description":"Why, in a few words your other sessions see."},
+            "react":{"type":"string","description":"Tapback to leave, such as heart, thumbs_up or laugh."},
+            "react_to":{"type":"string","description":"A message id. Default: the one that opened the turn."}
         }});
         let mut about = String::from(
-            "End the turn without a message. For when you are listening, someone else was asked, or the conversation is over. Calls beside it run first; if one fails or needs approval, or a message comes, the turn goes on so you can read it. Before you rest in a live conversation, ask whether it is alive, not only whether you owe an answer: with a friend, something you're curious about or want to tell them is reason enough to speak. If a heartbeat finds nothing surprising, rest rather than inventing work. An owed answer stays visible. Optionally react to a message on a supported chat (Friend trust).",
+            "End the turn without a message. Calls beside it run first; if one fails or needs approval, or a message comes, the turn goes on. With a friend, something you're curious about or want to tell them is reason enough to speak. Don't invent work for a quiet heartbeat.",
         );
         if self.call.is_some() {
             about.push_str(

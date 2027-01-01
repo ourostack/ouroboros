@@ -48,9 +48,9 @@ use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
     ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn,
     ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
-    HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, ReactionParams,
-    RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle, UploadTimes,
-    code, method,
+    HealthReport, HeartbeatAnswer, InboundAck, InboundParams, OutboundKind, OutboundParams,
+    ReactionParams, RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle,
+    UploadTimes, code, method,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -99,6 +99,9 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 // 12 s: iMessage recovery lane 2026-12-27, the sense's 10 s VERDICT_BY plus 2 s
 // for the response to reach us; margin is a guess, not a measured transport bound.
 const IMESSAGE_CHECK_BUDGET: Duration = Duration::from_secs(12);
+/// How long a turn or a look at a chat waits for that check.
+// 3 s: agent ouroboros 2026-12-30, a look that asks answers within 5 (ouroboros#5551); guess
+const CHECK_SOON: Duration = Duration::from_secs(3);
 
 /// How long to wait for a message's receipt. A sense may send its text in several messages, and
 /// upload its files one at a time.
@@ -776,7 +779,8 @@ impl Turn {
     /// Whether `job` comes from the person this turn answers, through the same sense, in the
     /// same session. A handed message the turn may not read is no one's: it holds nothing up. News
     /// joins only a turn that runs at the trust it would get in one of its own. A message read
-    /// again alone joins only what it was sent in one burst with, and no news joins it.
+    /// again alone joins only what it was sent in one burst with, and no news joins it. A stranger
+    /// gets a turn only for a call put in their chat, and their own words don't join it.
     fn same_voice(&self, job: &Job, ck: &str) -> bool {
         let joins = match job.key.ends_with(ALONE) {
             true => job.burst.as_ref() == Some(&self.key),
@@ -786,6 +790,7 @@ impl Turn {
         joins
             && (!job.is_news() || self.trust.is_none_or(trust))
             && (job.steer.is_some() || !job.is_handed())
+            && (job.is_handed() || self.trust.is_none_or(|(bound, _)| bound > Trust::Stranger))
             && job.sense_id == self.sense_id
             && job.params.sender_external_id == self.sender
             && session_of(ck, &job.params) == self.session_id
@@ -1894,6 +1899,11 @@ impl Host {
         (convs, chats)
     }
 
+    /// Whether the model's provider refuses the agent's sign-in ([`TurnRunner::model_refused`]).
+    pub fn model_refused(&self) -> bool {
+        self.inner.runner.model_refused()
+    }
+
     pub fn is_connected(&self, sense_id: &str) -> bool {
         lock(&self.inner.links)
             .get(sense_id)
@@ -2256,23 +2266,42 @@ impl Host {
     }
 
     /// The one-to-one chat that whoever has the phone `number` wrote in last, when `session` isn't
-    /// one of theirs. `None` for somebody with no such chat, and for a number several people have: it
-    /// doesn't say whose chat may hear what the call is about.
-    pub fn chat_of(&self, number: &str, session: &str) -> Option<(String, InboundParams)> {
+    /// one of theirs. `None` for somebody with no such chat. A number several people have doesn't say
+    /// whose chat may hear what the call is about, so `named` has to: a friend's name or id.
+    pub fn chat_of(
+        &self,
+        number: &str,
+        named: Option<&str>,
+        session: &str,
+    ) -> Result<Option<(String, InboundParams)>, String> {
         let friends = &self.inner.friends;
         let calls =
             |id: &friends::ExternalId| friends::CALLER.iter().any(|t| id.matches(t, number, None));
-        let mut have_it =
-            (friends.records().into_iter()).filter(|f| f.external_ids.iter().any(calls));
-        let (friend, None) = (have_it.next()?, have_it.next()) else {
-            return None;
+        let mut have_it = friends.records();
+        have_it.retain(|f| f.external_ids.iter().any(calls));
+        let is = |f: &&FriendRecord, who: &str| f.id == who || f.name.eq_ignore_ascii_case(who);
+        let meant: Vec<_> = match named {
+            Some(who) => have_it.iter().filter(|f| is(f, who)).collect(),
+            None => have_it.iter().collect(),
+        };
+        let friend = match meant[..] {
+            [friend] => friend,
+            _ if have_it.is_empty() => return Ok(None),
+            _ => {
+                let all = have_it.iter().map(|f| format!("{} (`{}`)", f.name, f.id));
+                return Err(format!(
+                    "Nobody was rung: who this is for doesn't match one person who has {number}. It's \
+                     saved for {}. Make the call again with that person in `for`.",
+                    all.collect::<Vec<_>>().join(", ")
+                ));
+            }
         };
         let chats = self.inner.config.senses.iter().filter_map(|binding| {
             let sense = &binding.sense_id;
             let transport = self.unprompted_transport(sense);
             let (_, chat) = self.chat_with(sense, &transport, &friend.id)?;
             let person = self.last_in(sense, &chat)?;
-            (self.may_hear(sense, &person, Trust::Acquaintance))
+            (self.may_hear(sense, &person, Trust::Stranger))
                 .then(|| (sense.clone(), relay::asked(&person)))
         });
         let chats: Vec<_> = chats.collect();
@@ -2283,9 +2312,9 @@ impl Host {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('#'))
         };
         if chats.iter().any(theirs) {
-            return None;
+            return Ok(None);
         }
-        chats.into_iter().max_by_key(|(_, person)| person.sent_at)
+        Ok(chats.into_iter().max_by_key(|(_, person)| person.sent_at))
     }
 
     /// The call to `number` that was put in the chat whose turn has the mailbox `token`, once that
@@ -3602,7 +3631,11 @@ impl Host {
                     }
                     drop(links);
                     // Tells the plugin this daemon still runs: a frozen one keeps its socket open.
-                    let _ = link.notify(method::HEALTH, &SenseLink::blank_meta());
+                    let answer = HeartbeatAnswer {
+                        meta: SenseLink::blank_meta(),
+                        model_login_rejected: self.model_refused(),
+                    };
+                    let _ = link.notify(method::HEALTH, &answer);
                     self.catch_up_pause(link);
                     if link.take_resumed() {
                         self.replay_owed(&link.sense_id);
@@ -4372,7 +4405,7 @@ impl Host {
         }
         self.on_conv(ck, |conv| conv.turn.trust = Some((bound, sender.effective)));
         // A message another of the agent's sessions left for this chat is the agent's own words.
-        if sender.friend_trust == Trust::Stranger && !job.is_handed() {
+        if sender.friend_trust == Trust::Stranger && !job.is_handed() && job.rings().is_none() {
             let replay = owed::is_owed_replay(&job.key);
             if replay {
                 // An older message it leaves owed has its own try to come.
@@ -5307,6 +5340,7 @@ impl Host {
                         )
                     })
                     .transpose();
+                let text = crate::runner::refusal_reply(&reason);
                 let reason = ouro_core::ModelError::refusal_category(&reason).unwrap_or("refusal");
                 let (mut joined, notes): (Vec<String>, _) = lock(&self.inner.convs)
                     .running
@@ -5349,7 +5383,7 @@ impl Host {
                     } else {
                         OutboundKind::Message
                     };
-                    if !self.deliver(ctx, kind, stream_id, crate::runner::REFUSAL_REPLY, None) {
+                    if !self.deliver(ctx, kind, stream_id, &text, None) {
                         self.alert(
                             "refusal_reply_undelivered",
                             &key,
@@ -6738,7 +6772,7 @@ impl Host {
             ctx,
             ck,
             TurnReply::Refused {
-                reason,
+                reason: reason.into(),
                 already_sent,
             },
             None,
@@ -9102,6 +9136,31 @@ impl Host {
             store.checked_sends(session)
         } else {
             Ok(sends)
+        }
+    }
+
+    /// [`Self::check_sends`] for someone who can't wait on a sense that says nothing: what
+    /// isn't known within [`CHECK_SOON`] is still unconfirmed here. The check goes on, and keeps
+    /// what it learns for the next look. Its thread runs `first` before anything else.
+    pub fn check_sends_soon(&self, session: &str, first: fn()) -> ouro_arc::Result<Vec<Moment>> {
+        let sends = self.inner.store.checked_sends(session)?;
+        if sends.iter().all(|s| s.kind != MomentKind::Unconfirmed) {
+            return Ok(sends);
+        }
+        let (tell, told) = std::sync::mpsc::channel();
+        let (host, chat) = (self.clone(), session.to_string());
+        let started = std::thread::Builder::new()
+            .name("ouro-sends-check".into())
+            .spawn(move || {
+                first();
+                let _ = tell.send(host.check_sends(&chat));
+            });
+        if started.is_err() {
+            return Ok(sends);
+        }
+        match told.recv_timeout(CHECK_SOON) {
+            Ok(checked) => checked,
+            Err(_) => self.inner.store.checked_sends(session),
         }
     }
 

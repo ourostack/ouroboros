@@ -6,8 +6,9 @@
 use crate::sampling::LaneSampler;
 use ouro_arc::{
     Candidates, FoundAs, KIND_DIARY, KIND_NOTES, MemoryHit, MemorySearchOptions, day_from_ms,
-    warning_places,
+    hide_secrets, warning_places,
 };
+use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::{Alive, CancelToken, Effort, Message, ModelExecutor, ModelRequest, ModelResponse};
 use ouro_mind::bundle::LaneName;
@@ -245,12 +246,14 @@ impl MemoryReader {
     /// a place, and to make room, the last pick that isn't a warning goes, but never the first pick.
     /// Places the model leaves empty go first to warnings, until they have the third the
     /// word search gives them, then to the next hits in the order they came. No model is asked
-    /// when that leaves it nothing to choose.
+    /// when that leaves it nothing to choose. The model never sees a secret `redactor` knows, and the
+    /// hits come back as they were found, so one saved while it read can still be hidden whole.
     pub fn pick(
         &self,
         asked: &str,
         found: Candidates,
         options: &MemorySearchOptions,
+        redactor: &SecretRedactor,
         limit: Duration,
         cancel: &CancelToken,
     ) -> Result<Picked, String> {
@@ -272,7 +275,9 @@ impl MemoryReader {
             hits.truncate(most);
             return Ok(picked(hits, Chosen::OnePlace));
         }
-        let (text, read) = prompt(asked, &hits, most, options.now_ms);
+        let mut shown = hits.clone();
+        hide_secrets(&mut shown, redactor);
+        let (text, read) = prompt(asked, &shown, most, options.now_ms);
         let named = self.read(text, read.len(), options.now_ms, limit, cancel)?;
         let chosen = if named.is_empty() {
             Chosen::NoneMatters
@@ -488,6 +493,7 @@ mod tests {
             people: Vec::new(),
             newer_entry: None,
             found_as: None,
+            source: ouro_arc::HitSource::default(),
         };
         Candidates {
             hits: snippets.iter().map(hit).collect(),
@@ -507,7 +513,14 @@ mod tests {
             limit: most,
             ..MemorySearchOptions::default()
         };
-        let picked = reader.pick("who", found, &options, limit, cancel)?;
+        let picked = reader.pick(
+            "who",
+            found,
+            &options,
+            &SecretRedactor::new(),
+            limit,
+            cancel,
+        )?;
         Ok(picked.hits.into_iter().map(|hit| hit.snippet).collect())
     }
 
@@ -748,7 +761,14 @@ mod tests {
                 limit: 4,
                 ..MemorySearchOptions::default()
             };
-            let picked = reader.pick("who", crowd(50, 5, ""), &options, LONG, &turn);
+            let picked = reader.pick(
+                "who",
+                crowd(50, 5, ""),
+                &options,
+                &SecretRedactor::new(),
+                LONG,
+                &turn,
+            );
             assert_eq!(picked.unwrap().warnings_left_out, left_out, "{answer}");
         }
     }
@@ -763,7 +783,9 @@ mod tests {
         };
         for asked in 1..=2 {
             let found = found(None, &["a", "b"]);
-            let picked = reader.pick("who", found, &options, LONG, &turn).unwrap();
+            let picked = reader
+                .pick("who", found, &options, &SecretRedactor::new(), LONG, &turn)
+                .unwrap();
             assert_eq!(picked.chosen, Chosen::NoneMatters);
             assert_eq!(picked.hits[0].snippet, "a");
             assert_eq!(model.asked.load(Ordering::SeqCst), asked);

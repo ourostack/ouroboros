@@ -6,6 +6,7 @@ use super::{
     spoken_text,
 };
 use ouro_arc::{ArcError, ArcStore, bundle_db_path};
+use ouro_core::cut::cut;
 use ouro_core::policy::ApprovalStage;
 use ouro_core::{Message, Role, Trust};
 use serde_json::{Value, json};
@@ -265,14 +266,8 @@ impl Daemon {
     }
 
     fn conversation_preview(&self, last: Option<&Message>) -> String {
-        last.map(|m| {
-            self.redactor
-                .redact_elsewhere(&spoken_text(m))
-                .chars()
-                .take(120)
-                .collect()
-        })
-        .unwrap_or_default()
+        last.map(|m| cut(&self.redactor.redact_elsewhere(&spoken_text(m)), 120))
+            .unwrap_or_default()
     }
 
     /// Most recent first. Fetch message counts and previews only for the requested page.

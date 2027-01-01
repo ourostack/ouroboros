@@ -35,6 +35,8 @@ const MS_PER_MINUTE: u64 = 60_000;
 const UNSENT_LINES: &str = "unsent_lines";
 /// The same for those an earlier run of the command had printed too.
 const UNSENT_REPEATS: &str = "unsent_repeats";
+/// How many lines matched before those the answer has room for.
+const UNSENT_LEFT_OUT: &str = "unsent_left_out";
 
 /// How the agent gets a link that another session put in a task.
 const WHOLE_TASK: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
@@ -1074,7 +1076,7 @@ impl ScheduleTools {
                     let watch = copies.watch(&by, id, task.body.created_at_ms);
                     match copies.cancel_watch(&watch, id, &ctx.session_id, ctx.trust, cancel) {
                         Ok(done) => {
-                            for key in [UNSENT_LINES, UNSENT_REPEATS] {
+                            for key in [UNSENT_LINES, UNSENT_REPEATS, UNSENT_LEFT_OUT] {
                                 if let Some(lines) = done.get(key) {
                                     unsent.insert(key.into(), lines.clone());
                                 }
@@ -1126,7 +1128,8 @@ impl ScheduleTools {
             let now_ms = self.clock.now_ms();
             let found = monitors::end_cancelled(jobs, &self.redactor, root, &was, now_ms);
             let runs_with = resolve_task_trust(&was);
-            let count = found.lines.len() + found.repeats.len();
+            let left_out = found.left_out.total();
+            let count = found.lines.len() + found.repeats.len() + left_out;
             if ctx.trust.is_guest() && runs_with > ctx.trust {
                 if count > 0 {
                     let why = format!(
@@ -1143,6 +1146,9 @@ impl ScheduleTools {
                     if !lines.is_empty() {
                         unsent.insert(key.into(), json!(lines));
                     }
+                }
+                if left_out > 0 {
+                    unsent.insert(UNSENT_LEFT_OUT.into(), json!(left_out));
                 }
             }
         }
@@ -1610,7 +1616,7 @@ impl ToolExecutor for ScheduleTools {
         vec![
             ToolDescriptor::new(
                 "schedule_task",
-                "Wake with a model turn later, on repeat or on an event. Use when every wake needs judgement; to check, filter or route, run a `shell` wake_on: line script, which costs a turn only when it prints. Needs title, prompt and one of run_at, in_minutes, every_minutes, cron (UTC unless time_zone says) or on_event. Needs Friend, Own or Family trust; on_event needs Own or Family trust. An on_event watch hears only events sent to you; read its `warning` or `note`. target_sense and target_conversation_id say where to report. Runs day or night. Hold a message only when asked: a one-shot at the time given.",
+                "Wake with a model turn later, on repeat or on an event. Use when every wake needs judgement; to check, filter or route, run a `shell` wake_on: line script (a flight: `ouro-v2 flight XY123 2027-03-04`), which costs a turn only when it prints. Needs title, prompt and one of run_at, in_minutes, every_minutes, cron (UTC unless time_zone says) or on_event. Needs Friend, Own or Family trust; on_event needs Own or Family trust. An on_event watch hears only events sent to you; read its `warning` or `note`. Runs day or night. Hold a message only when asked: a one-shot at the time given.",
                 json!({
                     "type": "object",
                     "required": ["title", "prompt"],
@@ -1624,7 +1630,7 @@ impl ToolExecutor for ScheduleTools {
                         "time_zone": {"type": "string", "description": "Optional: read `run_at` and `cron` as local time here: an IANA zone (`Europe/London`) or a friend's id or name for their time (\"9am Sam's time\" is `run_at: \"9am\", time_zone: \"Sam\"`). `run_at` is then `HH:MM` or `9am` (next occurrence) or `2026-12-21T09:00`."},
                         "target_sense": {"type": "string", "description": "Optional connected sense id (for example `teams`, `imessage`, `mail`) paired with `target_conversation_id` for proactive delivery."},
                         "target_conversation_id": {"type": "string", "description": "Optional destination conversation, chat, or peer id paired with `target_sense`."},
-                        "on_event": {"type": "string", "description": "Wake with a model turn on each event that matches this regex, for events that each need a decision. To filter further or pass events on, have a `shell` wake_on: line script follow the same lines (`tail -n0 -F state/events/events.log`) and print only what needs you. Each event is one line, `<source> <subject> <what happened>`: `github ourostack/ouroboros#2857 check_suite completed success`, `github ourostack/ouroboros#2857 pull_request closed merged`, `appstore Anyhoo appStoreVersionAppVersionStateUpdated IN_REVIEW -> READY_FOR_DISTRIBUTION`, `tailscale aris-mac-mini online`, `a2a Ouroboros dark aris-mac-mini` (an A2A peer stopped answering), `a2a Ouroboros link-broken aris-mac-mini` (it runs, but this machine can't reach it; you are woken for both anyway). An event this machine heard late, as after sleep, ends in `(late, from <time>)`; your regex isn't matched against that, and events from before you set this don't wake you. Wakes once unless max_wakes says more; expires_in_minutes defaults to a day, and you hear if nothing matched by then."},
+                        "on_event": {"type": "string", "description": "Wake with a model turn on each event that matches this regex, for events that each need a decision. To filter further or pass events on, have a `shell` wake_on: line script follow the same lines (`tail -n0 -F state/events/events.log`) and print only what needs you. Each event is one line, `<source> <subject> <what happened>`: `github ourostack/ouroboros#2857 check_suite completed success`, `github ourostack/ouroboros#2857 pull_request closed merged`, `appstore Anyhoo appStoreVersionAppVersionStateUpdated IN_REVIEW -> READY_FOR_DISTRIBUTION`, `tailscale aris-mac-mini online`, `a2a Ouroboros dark aris-mac-mini` (an A2A peer stopped answering), `a2a Ouroboros link-broken aris-mac-mini` (it runs, but this machine can't reach it), `a2a Ouroboros program-gone aris-mac-mini` (its `ouro-v2` file is gone there) or `program-back` (the file is there again, the agent isn't; you are woken for all four anyway). An event this machine heard late, as after sleep, ends in `(late, from <time>)`; your regex isn't matched against that, and events from before you set this don't wake you. Wakes once unless max_wakes says more; expires_in_minutes defaults to a day, and you hear if nothing matched by then."},
                         "max_wakes": {"type": "integer", "minimum": 1, "description": "With on_event: how many matching events wake you before it stops (default 1)."},
                         "expires_in_minutes": {"type": "integer", "minimum": 1, "description": "With on_event: when to stop watching (default 1440)."},
                         "debounce_seconds": {"type": "integer", "minimum": 0, "description": "With on_event: gather events this close together into one wake."}
@@ -1635,20 +1641,20 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "hand_off",
-                "Move a job out of this chat so you can keep answering here. It runs on its own with your tools and this turn's trust, and survives a restart. You are woken once each when it ends, asks something or goes quiet, with the person's words and where to answer, so never wait for it. For a part you need before you reply, use a sub-agent instead if you have one. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on; `ask` is for inside a job that can't go on without an answer. `cancel_scheduled_task` stops one.",
+                "Move a job of more than a few minutes out of this chat, tell them you're on it and keep answering here. It has your tools and this turn's trust. You are woken when it ends, asks something or goes quiet, so never wait for it; for a part you need before you reply, use a sub-agent. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on; `cancel_scheduled_task` stops one.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat: what to do, and the files, links and facts it needs. Write a limit as what mustn't happen, such as new spending, or a step the person kept for themselves. Don't tell it to stop and ask them just because a site may want a code or a sign-in: it tries the ways it's allowed first, and asks only for what's really missing."},
-                        "done_when": {"type": "string", "description": "With job: what is true when it is done, so the result can be checked."},
-                        "words": {"type": "string", "description": "With job: what the person wrote, copied letter for letter. Needed with answer_to."},
-                        "part_of": {"type": "string", "description": "With job: the plan this belongs to, so it's done as part of that and not beside it. Always give it. Look before you hand off: an open card, or a bigger ask of theirs, that this helps finish or would change. Give its `track/slug` and which part, once you've opened it. If nothing covers it, say where you looked."},
-                        "answer_to": {"type": "object", "description": "With job: your turn context's `reply_to`, copied as it is, so the answer reaches the chat and thread they asked in. Leave it out only when there is none.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
-                        "by": {"type": "string", "description": "With job: when they want it, if they said."},
-                        "tries": {"type": "integer", "minimum": 1, "description": "With job: how many copies do the same job side by side, each its own way. You are woken once, with all the results together. Default 1."},
-                        "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on, and `wrote` is what you were shown of its words with a link's key hidden, whole."},
-                        "say": {"type": "string", "description": "With id: what to tell the job. Pass on a person's answer in their words."},
-                        "ask": {"type": "string", "description": "From inside a job: the one question it needs answered, with the choices if there are any. End your turn after it."}
+                        "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat, with the files, links and facts it needs. Write a limit as what mustn't happen, such as new spending, never as a stop to ask because a site may want a sign-in."},
+                        "done_when": {"type": "string", "description": "What is true when it is done."},
+                        "words": {"type": "string", "description": "What the person wrote, letter for letter."},
+                        "part_of": {"type": "string", "description": "Always give it with job: the open card or bigger ask of theirs this helps finish, as `track/slug` and which part, or else where you looked."},
+                        "answer_to": {"type": "object", "description": "Your turn context's `reply_to` as it is, if it has one.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
+                        "by": {"type": "string", "description": "When they want it, if they said."},
+                        "tries": {"type": "integer", "minimum": 1, "description": "Copies doing the same job side by side, each its own way."},
+                        "id": {"type": "string", "description": "The job. `list_scheduled_tasks` shows what it asks."},
+                        "say": {"type": "string", "description": "Pass on a person's answer in their words."},
+                        "ask": {"type": "string", "description": "Inside a job: the one question it can't go on without. End your turn after it."}
                     }
                 }),
             )
@@ -1682,7 +1688,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "cancel_scheduled_task",
-                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. `unsent_lines` in the answer has the matched lines (the latest 1,000, or 100 KB) no turn has had: act on them, because nothing will wake you for them. `unsent_repeats` has those an earlier run of its command printed too, so maybe old news. If that machine can't be heard, the cancel is saved for it and `job` says so; cancel again later for its lines. To pause a watch, use tune_watch. Habit files under `habits/` are not touched.",
+                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. `unsent_lines` in the answer has matched lines (the latest 1,000, or 100 KB) no turn has had: act on them, because nothing will wake you for them. `unsent_repeats` has those an earlier run printed too, so maybe old news. `unsent_left_out` counts others, before or among these. If that machine can't be heard, the cancel is saved for it and `job` says so; cancel again later for its lines. To pause one, use tune_watch. Habit files under `habits/` are not touched.",
                 json!({
                     "type": "object",
                     "required": ["id"],

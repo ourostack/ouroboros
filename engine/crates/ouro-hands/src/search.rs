@@ -634,24 +634,23 @@ impl ToolExecutor for WebSearchTools {
         vec![
             ToolDescriptor::new(
                 "web_search",
-                "Search the public web. Returns JSON hits (title, url, snippet), the backend that answered and notes on any that failed. It tries GitHub Copilot search, then Brave and Tavily when their keys are saved with `ouro connect search`, then Wikipedia. With site amazon.com it searches Amazon's products, not its help pages, and gives each one's /dp/ link, price and rating. Optional max_results (default 5, at most 10) and site.",
+                "Search the public web.",
                 json!({
                     "type": "object",
                     "required": ["query"],
                     "properties": {
                         "query": {
-                            "type": "string",
-                            "description": "Search query string."
+                            "type": "string"
                         },
                         "max_results": {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": MAX_RESULTS_CAP,
-                            "description": "Maximum number of results to return (default 5, capped at 10)."
+                            "description": "Default 5."
                         },
                         "site": {
                             "type": "string",
-                            "description": "Optional domain or path prefix filter (for example `docs.rs` or `rust-lang.org`). Wikipedia is skipped unless the filter is wikipedia.org."
+                            "description": "Only this domain. `amazon.com` gives products with price and rating, not help pages."
                         }
                     }
                 }),

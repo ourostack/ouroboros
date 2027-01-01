@@ -2089,7 +2089,7 @@ impl BackgroundScheduler {
         let mut wrote = None;
         let mut failed = None;
         let mut no_result = false;
-        let mut category = None;
+        let (mut category, mut tried) = (None, Vec::new());
         let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
             .daemon
             .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
@@ -2098,6 +2098,7 @@ impl BackgroundScheduler {
                 let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
                 let paid = report_is_paid_turn(&r);
                 category.clone_from(&r.refusal_code);
+                tried = hand_off::redacted(r.models_tried.clone(), &self.daemon.redactor());
                 if job.is_some() && r.status != "duplicate" {
                     wrote = Some(self.daemon.redactor().redact(&r.text));
                 }
@@ -2479,6 +2480,7 @@ impl BackgroundScheduler {
                             .clone()
                             .unwrap_or_default(),
                         category,
+                        tried,
                     };
                     let went = Went {
                         key: &key,
@@ -2736,6 +2738,7 @@ impl BackgroundScheduler {
     ) -> usize {
         if self.daemon.is_paused()
             || self.daemon.stopping.is_cancelled()
+            || self.daemon.leaving.is_cancelled()
             || !self.habit_unchanged_since_listed(arc, rec)
             || arc
                 .habit_due(rec, self.daemon.clock().now_ms())
@@ -2986,14 +2989,16 @@ pub struct SchedulerHandle {
 }
 
 impl SchedulerHandle {
+    /// Has the scheduler start nothing more, without waiting for the turns it started.
+    pub fn ask_to_stop(&self) {
+        let (lock, cvar) = &*self.stop_pair;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cvar.notify_all();
+    }
+
     /// Signals the background scheduler thread to stop immediately and joins it.
     pub fn stop(&self) {
-        let (lock, cvar) = &*self.stop_pair;
-        {
-            let mut stopped = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            *stopped = true;
-            cvar.notify_all();
-        }
+        self.ask_to_stop();
         let handle = self
             .thread
             .lock()
@@ -3319,7 +3324,12 @@ impl HabitRunner for LiveHabitRunner {
             observer,
         );
         own_jobs.end(&history);
-        handed_off.end(&history, outcome.as_ref(), &cfg.model, self.clock.now_ms());
+        handed_off.end(
+            &history,
+            outcome.as_ref(),
+            (&cfg.model, deps.cancel),
+            self.clock.now_ms(),
+        );
         let outcome = outcome.map_err(|e| e.to_string())?;
         let new_gen = persist_session_history_cas(
             &self.store,

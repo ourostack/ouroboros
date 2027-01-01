@@ -1334,11 +1334,15 @@ const MODELS: [&str; 4] = [
     "grok-4.7",
 ];
 
+/// Why the second model refused, in its own words.
+const REASON: &str = "I can't tell whose sign-in this is.";
+
 /// The `n`th model's block, which names the one after it.
 fn blocked_at(n: usize) -> Reply {
     let tried = |model: &&str| ouro_core::TriedModel {
         model: (*model).into(),
         outcome: "cyber".into(),
+        said: (*model == MODELS[1]).then(|| REASON.into()),
     };
     Err(ModelError::RefusedForNow {
         category: "cyber".into(),
@@ -1382,7 +1386,8 @@ fn a_blocked_turn_goes_whole_to_the_next_model_which_is_told_what_happened() {
     let mut history = Vec::new();
     let user = Message::user_text("go");
     let out = run_turn_observed(&rig.deps(), &cfg(), &mut history, user, observer).unwrap();
-    let whole = "Both read.\n\n[Answered by Gpt 6.3 Astra, because a safety check stopped Claude Opus 5.6.]";
+    let whole = "Both read.\n\n[Answered by Gpt 6.3 Astra, because a safety check stopped Claude Opus 5.6. \
+        Also asked: Claude Opus 5: blocked, category cyber, in its own words: “I can't tell whose sign-in this is.”.]";
     assert!(
         matches!(&out, TurnOutcome::Completed { text, .. } if text == whole),
         "{out:?}"
@@ -1426,7 +1431,9 @@ fn a_blocked_turn_goes_whole_to_the_next_model_which_is_told_what_happened() {
         "{third}"
     );
     assert!(
-        third.contains("Claude Opus 5: blocked, category cyber"),
+        third.contains(&format!(
+            "Claude Opus 5: blocked, category cyber, in its own words: “{REASON}”"
+        )),
         "{third}"
     );
     assert!(told(&seen[4]).contains("You are Gpt 6.3 Astra"));

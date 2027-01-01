@@ -291,7 +291,7 @@ fn a_replayed_schema_counts_against_the_window_but_an_unused_one_does_not() {
         "library_queue",
         "Check progress.",
         json!({
-            "type":"object", "description":"x".repeat(60_000),
+            "type":"object", "description":"x".repeat(70_000),
         }),
     );
     let d = daemon(&root)
@@ -1477,4 +1477,118 @@ fn a_hundred_jobs_reach_the_same_tools_under_thirty_thousand_initial_tokens() {
     }
     assert_eq!(counts[0].0, 100);
     assert!(counts[1].0 >= counts[0].0 && counts[1].1 < 30_000);
+}
+
+/// 250 tools as an agent with many connectors has them: two servers share the same ones.
+fn an_agent_with_250_tools(dir: &Path) -> Daemon {
+    let root = bundle(dir, json!({"desk":false}));
+    let native = daemon(&root).0.tool_descriptors().unwrap().len();
+    let servers = [
+        "library",
+        "library_archive",
+        "travel",
+        "house",
+        "garden",
+        "studio",
+    ];
+    let per_server = (250 - native).div_ceil(servers.len());
+    let all: Vec<_> = jobs().collect();
+    let tools = servers.iter().enumerate().flat_map(|(i, server)| {
+        let first = i.saturating_sub(1) * per_server;
+        let all = &all;
+        (first..first + per_server).map(move |n| {
+            let (name, about, _) = all[n % all.len()];
+            let name = format!("mcp__{server}__{name}");
+            ToolDescriptor::new(name, about, json!({"type":"object"}))
+        })
+    });
+    let tools = Fictional(tools.collect());
+    daemon(&root).0.with_extra_tools(Arc::new(tools))
+}
+
+// 8.9k: Slugger, 2027-01-01, what the instructions and the short tools need plus about 10 percent.
+// claude-opus-5.6 counted 8,062 that day, and this test's estimate was 8,108. Fairly sure: it
+// leaves the agent over half of the 20,000 its whole opening may take.
+const ENGINE_TOKENS_LIMIT: u64 = 8_900;
+/// What claude-opus-5.6 counts for having any tools at all, on 2026-12-31.
+const TOOLS_AT_ALL: u64 = 285;
+
+#[test]
+fn the_engines_share_of_an_opening_stays_under_its_limit() {
+    use ouro_daemon::nerves::opening::{prose_tokens, tool_tokens};
+    let dir = tempfile::tempdir().unwrap();
+    let d = an_agent_with_250_tools(dir.path());
+    let model = Scripted::new(|_, _| reply("finished", Usage::default()));
+    assert_completed(
+        &d.run_turn(&turn("a", "hello", "one"), model.as_ref())
+            .unwrap(),
+    );
+    let first = model.requests(Call::Loop).remove(0);
+    assert!(first.tools.len() >= 250, "{}", first.tools.len());
+    let text: usize = d
+        .prompt_sections(Trust::Family)
+        .into_iter()
+        .filter(|(name, _)| matches!(name.as_str(), "instructions" | "turn-context"))
+        .map(|(_, bytes)| bytes)
+        .sum();
+    let mut parts = vec![("engine text".to_owned(), prose_tokens(text) as u64)];
+    let loaded = first.tools.iter().filter(|t| !t.defer_loading);
+    parts.extend(loaded.map(|t| (t.name.clone(), tool_tokens(t) as u64)));
+    let total = TOOLS_AT_ALL + parts.iter().map(|p| p.1).sum::<u64>();
+    assert!(
+        total < ENGINE_TOKENS_LIMIT,
+        "Every agent pays the engine's {total} tokens before a person's first word. Say it in \
+         fewer words, or leave a tool to be found: {parts:?}"
+    );
+}
+
+#[test]
+fn a_chats_opening_is_counted_by_part_as_the_provider_counted_it() {
+    use ouro_daemon::nerves::opening::{Kind, Opening};
+    let dir = tempfile::tempdir().unwrap();
+    let d = an_agent_with_250_tools(dir.path());
+    let counted = |input| Scripted::new(move |_, _| reply("finished", usage(input, 1, 0, 0)));
+    let root = dir.path().join("synthetic.ouro");
+    assert_completed(
+        &d.run_turn(&turn("a", "hi", "one"), counted(9_000).as_ref())
+            .unwrap(),
+    );
+    let opening = Opening::read(&root).unwrap();
+    assert_eq!(opening.model, "synthetic-1");
+    // All but the person's two letters.
+    assert!((8_900..=9_010).contains(&opening.total()), "{opening:?}");
+    let of = |kind| opening.parts.iter().filter(move |p| p.kind == kind);
+    let soul = of(Kind::Own).next().unwrap();
+    assert_eq!(soul.name, "psyche/SOUL.md");
+    assert!(soul.tokens > 0);
+    assert!(of(Kind::Tools).any(|p| p.name == "find_tools"));
+    assert!(
+        !of(Kind::Tools).any(|p| p.name.starts_with("mcp__")),
+        "none of these is loaded"
+    );
+    assert!(!opening.own_front);
+
+    // Nobody's chat: a guest gets a different one, and a clean turn carries no history.
+    let mut guest = turn("b", "hi", "two");
+    guest.trust = Trust::Friend;
+    let mut clean = turn("c", "hi", "three");
+    clean.clean_context = true;
+    for req in [guest, clean] {
+        assert_completed(&d.run_turn(&req, counted(50_000).as_ref()).unwrap());
+    }
+    assert_eq!(Opening::read(&root).as_ref(), Some(&opening));
+
+    // A long chat's count is mostly its history's, so it keeps the short one's scale.
+    let long = "x".repeat(400_000);
+    let run = |id: &str, model: &Arc<Scripted>| {
+        assert_completed(&d.run_turn(&turn(id, &long, id), model.as_ref()).unwrap());
+        Opening::read(&root).unwrap()
+    };
+    let after = run("d", &counted(150_000));
+    assert_eq!(after.scale, opening.scale);
+    assert!(after.total().abs_diff(opening.total()) < 50, "{after:?}");
+
+    // With no short chat counted, the parts are estimates and say so.
+    std::fs::remove_file(root.join("state/opening.json")).unwrap();
+    assert_eq!(run("e", &counted(150_000)).scale, None);
 }

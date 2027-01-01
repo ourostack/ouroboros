@@ -63,7 +63,7 @@ pub use paths::{
 };
 #[cfg(unix)]
 pub use peer::peer_uid;
-pub use priority::run_ahead;
+pub use priority::{alike, run_ahead, runs_ahead};
 pub use probe::{
     CanaryResult, Capabilities, ContainerObservation, ContainerProbe, HostOs, LandlockProbe,
     SeatbeltProbe, Selection, WindowsProbe, container_report, landlock_report, seatbelt_report,
@@ -78,7 +78,10 @@ pub use seccomp::{
     FilterSpec, Insn, build as build_seccomp_filter, evaluate as evaluate_seccomp_filter,
 };
 pub use spec::*;
-pub use stop::{note_foreground, stop_foreground, stop_if_told, stop_left_behind, watch_for_stop};
+pub use stop::{
+    note_foreground, stop_foreground, stop_if_told, stop_left_behind, stop_self, told_to_stop,
+    watch_for_stop,
+};
 #[cfg(windows)]
 pub use winfile::{
     WindowsFile, WindowsProcess, WindowsProcessIdentity, inspect_job_process,

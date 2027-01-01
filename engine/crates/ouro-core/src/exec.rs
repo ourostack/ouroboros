@@ -485,6 +485,10 @@ struct TurnSignals {
     steering: Mutex<Steering>,
     /// Whether what its next model request needs has been gathered.
     ready: AtomicBool,
+    /// Whether somebody waits on the turn and it hasn't written to them yet.
+    unheard: AtomicBool,
+    /// [`CancelToken::is_look`]
+    look: bool,
     beats: AtomicU64,
     /// How many times something came back from a model's provider.
     heard: AtomicU64,
@@ -754,6 +758,27 @@ impl CancelToken {
         handle
     }
 
+    /// A handle of its own for a call that may go on without its turn, because its tool was listed
+    /// as one that only looks. `granted` is as for [`CancelToken::for_call`].
+    pub fn for_look(granted: bool) -> Self {
+        let turn = TurnSignals {
+            look: true,
+            ..TurnSignals::default()
+        };
+        Self(
+            Arc::new(turn),
+            granted,
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    /// Whether the call may only look. It can outlive its turn and be made twice, so an executor
+    /// whose tool changes something by now must not run it.
+    pub fn is_look(&self) -> bool {
+        self.0.root().look
+    }
+
     /// Whether a standing grant covers the call this handle was made for. When it doesn't, and
     /// [`ToolContext::approved`] is false too, the policy saw a tool that needs no approval, so
     /// an executor whose tool needs it by now must not run the call.
@@ -824,6 +849,16 @@ impl CancelToken {
     /// Whether the turn is getting ready, step by step, to ask its model.
     pub fn getting_ready(&self) -> bool {
         !self.0.root().ready.load(Ordering::SeqCst)
+    }
+
+    /// Says whether somebody waits on the turn and has had no word since they wrote.
+    pub(crate) fn set_unheard(&self, unheard: bool) {
+        self.0.root().unheard.store(unheard, Ordering::SeqCst);
+    }
+
+    /// Whether somebody waits on the turn and has had no word since they wrote.
+    pub fn is_unheard(&self) -> bool {
+        self.0.root().unheard.load(Ordering::SeqCst)
     }
 
     /// Marks progress: the turn beats as each step of getting ready ends, the turn loop as each
@@ -1388,6 +1423,7 @@ mod cancelled_model_tests {
             let one = |model: &&str| TriedModel {
                 model: (*model).into(),
                 outcome: "cyber".into(),
+                said: None,
             };
             models.iter().map(one).collect()
         };
@@ -1690,6 +1726,9 @@ pub struct TriedModel {
     /// The category its provider gave ([`ModelError::refusal_category`]), [`Self::NOT_ASKED`] or
     /// [`Self::NOT_LISTED`].
     pub outcome: String,
+    /// Why, in the words that came with its refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 impl TriedModel {
@@ -1702,10 +1741,10 @@ impl TriedModel {
         self.outcome != Self::NOT_LISTED
     }
 
-    /// What became of it, as the agent is told.
+    /// What became of it, as the agent and whoever it writes to are told.
     pub fn describe(&self) -> String {
         let name = model_name(&self.model);
-        match self.outcome.as_str() {
+        let mut what = match self.outcome.as_str() {
             Self::NOT_ASKED => format!("{name}: couldn't take the request"),
             ModelError::NO_CATEGORY => {
                 format!("{name}: blocked, and the provider gave no category")
@@ -1714,7 +1753,11 @@ impl TriedModel {
                 format!("{name}: blocked, category not passed on")
             }
             category => format!("{name}: blocked, category {category}"),
+        };
+        if let Some(said) = &self.said {
+            what.push_str(&format!(", in its own words: “{said}”"));
         }
+        what
     }
 }
 
@@ -1725,6 +1768,7 @@ impl ModelFallback {
         self.tried.push(TriedModel {
             model: std::mem::take(&mut self.to),
             outcome: TriedModel::NOT_ASKED.into(),
+            said: None,
         });
         let tried = self.tried.clone();
         if self.then.is_empty() {
@@ -1734,13 +1778,24 @@ impl ModelFallback {
         (tried, Some(self))
     }
 
-    /// What whoever reads the answer is told, so that no model speaks for another in silence.
+    /// What whoever reads the answer is told, so that no model speaks for another in silence and
+    /// one answer isn't taken for everyone's.
     pub fn label(&self) -> String {
-        format!(
-            "[Answered by {}, because a safety check stopped {}.]",
+        let mut label = format!(
+            "[Answered by {}, because a safety check stopped {}.",
             model_name(&self.to),
             model_name(&self.from)
-        )
+        );
+        let mut asked = self.tried.iter().filter(|t| t.was_listed());
+        if let Some(said) = asked.next().and_then(|first| first.said.as_ref()) {
+            label.push_str(&format!(" It said, in its own words: “{said}”."));
+        }
+        let others: Vec<_> = asked.map(TriedModel::describe).collect();
+        if !others.is_empty() {
+            label.push_str(&format!(" Also asked: {}.", others.join("; ")));
+        }
+        label.push(']');
+        label
     }
 
     /// What the model that stands in is told.
@@ -1918,11 +1973,87 @@ pub enum ModelEvent {
     Stop(StopReason),
 }
 
+/// Why a model refused: its provider's category or code, which it reads as, and what came with it
+/// in words.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Refusal {
+    category: String,
+    said: Option<String>,
+}
+
+// 600: the split of #5653, 2027-01-01, room for a few sentences; a guess, not measured.
+const REASON_LIMIT: usize = 600;
+
+impl Refusal {
+    /// With the provider's or the model's own words, on one line. None leaves it as it is.
+    pub fn saying(mut self, words: &str) -> Self {
+        let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !words.is_empty() {
+            self.said = Some(words.chars().take(REASON_LIMIT).collect());
+        }
+        self
+    }
+
+    /// Every model that was asked with what it answered, in place of this one's own words.
+    pub fn of_all(mut self, tried: &[TriedModel]) -> Self {
+        let asked = || tried.iter().filter(|t| t.was_listed());
+        if asked().any(|t| t.said.is_some()) {
+            let all: Vec<_> = asked().map(TriedModel::describe).collect();
+            self.said = Some(format!("Asked: {}.", all.join("; ")));
+        }
+        self
+    }
+
+    pub fn said(&self) -> Option<&str> {
+        self.said.as_deref()
+    }
+}
+
+impl<S: Into<String>> From<S> for Refusal {
+    fn from(category: S) -> Self {
+        Self {
+            category: category.into(),
+            said: None,
+        }
+    }
+}
+
+impl std::ops::Deref for Refusal {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.category
+    }
+}
+
+impl PartialEq<str> for Refusal {
+    fn eq(&self, category: &str) -> bool {
+        self.category == category
+    }
+}
+
+impl PartialEq<&str> for Refusal {
+    fn eq(&self, category: &&str) -> bool {
+        self.category == *category
+    }
+}
+
+/// Errors are logged this way, and the words are only for those who are told of the refusal.
+impl std::fmt::Debug for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.category)?;
+        match self.said {
+            Some(_) => f.write_str(" with a reason"),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ModelError {
     /// A terminal content decision. The private reason is never part of a public error.
     #[error("the model refused the turn")]
-    Refused(String),
+    Refused(Refusal),
     /// Refused, and there is another model that may take the same request over. Each is asked once.
     /// To everyone further out it is [`Self::Refused`].
     #[error("the model refused the turn")]
@@ -2023,7 +2154,7 @@ impl ModelError {
             code,
             "refusal" | "content_filter" | "content_policy_violation"
         )
-        .then(|| Self::Refused(code.to_string()))
+        .then(|| Self::Refused(code.into()))
     }
 
     /// Outage-class errors where a deterministic non-LLM fallback beats failing the turn.

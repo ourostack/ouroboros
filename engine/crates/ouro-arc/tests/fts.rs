@@ -636,3 +636,317 @@ fn a_friend_two_copies_changed_is_found_by_what_either_noted() {
         assert_eq!(hits[0].id, "pat");
     }
 }
+
+// Made up: these open nothing.
+const PASSPHRASE: &str = "zebra quartz 77-kelp";
+const PIECES: &[&str] = &["zeb", "bra", "qua", "rtz", "77", "kel", "elp"];
+
+fn knows_the_passphrase() -> ouro_core::redact::SecretRedactor {
+    let redactor = ouro_core::redact::SecretRedactor::new();
+    redactor.add_vault_value(PASSPHRASE);
+    redactor
+}
+
+/// `length` characters of short words, which no cut leaves out.
+fn words(length: usize) -> String {
+    let at = |n| {
+        if n % 5 == 4 && n + 1 < length {
+            ' '
+        } else {
+            'x'
+        }
+    };
+    (0..length).map(at).collect()
+}
+
+/// Every text a hit shows.
+fn texts(hit: &ouro_arc::MemoryHit) -> Vec<&String> {
+    let one = [&hit.title, &hit.snippet];
+    let links = hit.friend_ids.iter().chain(&hit.people);
+    let some = hit.status.iter().chain(&hit.due);
+    one.into_iter().chain(some).chain(links).collect()
+}
+
+/// Each text is cut in every place a secret has, and the secret is saved only after the search.
+#[test]
+fn no_cut_shows_part_of_a_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+    let redactor = knows_the_passphrase();
+    // A long word is shown as `[...]`, so what is shown around it is not in the text as it stands.
+    let long = "y".repeat(200) + " ";
+    for (at, (spaced, long)) in [
+        (PASSPHRASE, ""),
+        ("zebra\n   quartz\t77-kelp", ""),
+        (PASSPHRASE, long.as_str()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut cut_inside = 0;
+        for early in 0..=PASSPHRASE.len() + 4 {
+            // A text that is cut at `limit` with `early` characters of the secret before it.
+            let cut = |limit: usize| {
+                let before = words(limit - early - 6 * usize::from(!long.is_empty()));
+                format!("{long}{before} {spaced} and more")
+            };
+            let id = format!("cut-{at}-{early}");
+            let body = json!({
+                "title": cut(180),
+                "status": cut(120),
+                "dueAt": cut(64),
+                "friendId": cut(120),
+                "person": cut(120),
+                "zz": format!("lantern {} and more", cut(290)),
+            });
+            store.put_record(KIND_OBLIGATIONS, &id, &body).unwrap();
+            store.sync_memory_index(None, 0).unwrap();
+            for query in [Some("lantern"), Some("lantern absent words"), None] {
+                let only = |hit: &ouro_arc::MemoryHit| hit.id == id;
+                let options = MemorySearchOptions::default();
+                let mut hits = store.look_up(query, &options, &only).unwrap();
+                assert_eq!(hits.len(), 1, "{query:?}");
+                let raw = hits[0].clone();
+                ouro_arc::hide_secrets(&mut hits, &redactor);
+                assert_eq!((&hits[0].id, hits[0].open), (&raw.id, raw.open));
+                assert_eq!(texts(&hits[0]).len(), texts(&raw).len());
+                cut_inside += texts(&raw)
+                    .iter()
+                    .filter(|t| t.contains("zebra") && !t.contains("77-kelp"))
+                    .filter(|t| long.is_empty() || t.contains("[...]"))
+                    .count();
+                for text in texts(&hits[0]) {
+                    let text = text.replace("[REDACTED:vault]", "*");
+                    let shown = PIECES.iter().find(|piece| text.contains(**piece));
+                    assert_eq!(shown, None, "{query:?} {early}: {text}");
+                }
+            }
+        }
+        assert!(cut_inside >= 6, "{at}: {cut_inside}");
+    }
+}
+
+#[test]
+fn a_secret_wrapped_over_a_notes_lines_is_hidden_and_the_rest_reads_as_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("desk/_record/notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(
+        notes.join("attic.md"),
+        "# The zebra quartz\n77-kelp attic\n\
+         - 2026-12-01: the lantern code is zebra\n  quartz 77-kelp, Jordan says\n\
+         - 2026-12-02: Sam is the lantern bearer\n\
+         umbrellas stay by the lantern [REDACTED:vault]\n",
+    )
+    .unwrap();
+    let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+    store.sync_memory_index(Some(dir.path()), 0).unwrap();
+    let options = MemorySearchOptions::default();
+    let recalled = |query: &str| store.search_memory(query, &options).unwrap();
+    let hidden = |query: &str| {
+        let mut hits = recalled(query);
+        ouro_arc::hide_secrets(&mut hits, &knows_the_passphrase());
+        hits
+    };
+
+    for query in [
+        "lantern code",
+        "Jordan says",
+        "umbrellas lantern",
+        "REDACTED vault",
+    ] {
+        let (raw, hits) = (recalled(query), hidden(query));
+        assert_eq!(raw.len(), hits.len());
+        assert!(!hits.is_empty(), "{query}");
+        for (raw, hit) in raw.iter().zip(&hits) {
+            assert_eq!(hit.title, "The [REDACTED:vault]");
+            assert_eq!(hit.updated_at_ms, raw.updated_at_ms);
+            for piece in PIECES {
+                assert!(!hit.snippet.contains(piece), "{query}: {}", hit.snippet);
+            }
+            if !PIECES.iter().any(|piece| raw.snippet.contains(piece)) {
+                assert_eq!(hit.snippet, raw.snippet);
+            }
+        }
+    }
+    let code = hidden("lantern code");
+    let line = "- 2026-12-01: the lantern code is [REDACTED:vault]";
+    assert!(code.iter().any(|hit| hit.snippet == line), "{code:?}");
+
+    // Nothing changes for whoever has no such secret.
+    let mut hits = recalled("lantern code");
+    ouro_arc::hide_secrets(&mut hits, &ouro_core::redact::SecretRedactor::new());
+    for (hit, raw) in hits.iter().zip(recalled("lantern code")) {
+        assert_eq!((&hit.title, &hit.snippet), (&raw.title, &raw.snippet));
+    }
+}
+
+/// What a listing or search shows of the bundle in `root`, before and after its secrets are hidden.
+fn before_and_after(
+    root: &Path,
+    kind: &str,
+    query: Option<&str>,
+    redactor: &ouro_core::redact::SecretRedactor,
+) -> (ouro_arc::MemoryHit, ouro_arc::MemoryHit) {
+    let store = ArcStore::open(&root.join("ouro.db")).unwrap();
+    store.sync_memory_index(Some(root), 0).unwrap();
+    let options = MemorySearchOptions {
+        kinds: vec![kind.into()],
+        ..MemorySearchOptions::default()
+    };
+    let mut hits = store.look_up(query, &options, &|_| true).unwrap();
+    let raw = hits[0].clone();
+    ouro_arc::hide_secrets(&mut hits, redactor);
+    (raw, hits.swap_remove(0))
+}
+
+#[test]
+fn no_cut_of_a_notes_text_shows_part_of_a_secret() {
+    let key = format!("aws_secret_access_key =\n{}", "Zq7".repeat(13) + "Z");
+    let redactor = knows_the_passphrase();
+    redactor.add_vault_value("kettle-77");
+    for (secret, query) in [
+        (PASSPHRASE, None),
+        (PASSPHRASE, Some("lantern")),
+        // One that only shows once the lines are joined, and one that only shows on its line.
+        (key.as_str(), None),
+        ("Bearer\nAuthorization=Bearer Zq7Zq7Zq7Zq7Zq7", None),
+        // A token over a line's end that starts with a saved secret.
+        ("Bearer\nkettle-77.Zq7Zq7Zq7Zq7Zq7", None),
+    ] {
+        let (mut shown, mut cut_inside) = (0, 0);
+        for length in (225..320).step_by(3) {
+            let dir = tempfile::tempdir().unwrap();
+            let text = format!("lantern {} {secret} and more\n", words(length));
+            write(dir.path(), "desk/_record/notes/attic.md", &text);
+            let (raw, hit) = before_and_after(dir.path(), KIND_NOTES, query, &redactor);
+            let shows = |text| raw.snippet.contains(text);
+            shown += usize::from(shows("zebra") || shows("Zq7"));
+            cut_inside += usize::from(shows("zebra") && !shows("77-kelp"));
+            for piece in PIECES.iter().chain(&["Zq7", "q7Z"]) {
+                assert!(!hit.snippet.contains(piece), "{length}: {}", hit.snippet);
+            }
+        }
+        assert!(shown > 0, "{secret} {query:?}");
+        // The others are one word, which is shown whole or not at all.
+        assert_eq!(cut_inside > 0, secret == PASSPHRASE, "{secret} {query:?}");
+    }
+}
+
+#[test]
+fn a_title_shows_no_part_of_a_secret() {
+    let redactor = knows_the_passphrase();
+    redactor.add_vault_value("#Kelp-quartz-77");
+    redactor.add_vault_value("copper #kettle 31-moss");
+    redactor.add_vault_value("Jordan-kettle-77");
+    let long = format!("{} {PASSPHRASE}", words(165));
+    let titled = |file: &str, text: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), file, text);
+        let kind = match file.starts_with("friends/") {
+            true => KIND_FRIENDS,
+            false => KIND_NOTES,
+        };
+        // A word that only the title has makes the title the snippet.
+        if file.contains("lantern") {
+            let hit = before_and_after(dir.path(), kind, Some("lantern"), &redactor).1;
+            let shown = PIECES.iter().find(|piece| hit.snippet.contains(**piece));
+            assert_eq!(shown, None, "{}", hit.snippet);
+        }
+        before_and_after(dir.path(), kind, None, &redactor).1.title
+    };
+    let note = |text: &str| titled("desk/_record/notes/attic.md", text);
+    assert_eq!(note("#Kelp-quartz-77\nlantern"), "[REDACTED:vault]");
+    assert_eq!(note("copper\n#kettle 31-moss\nhi"), "[REDACTED:vault]");
+    assert_eq!(note("# Attic\n#Kelp-quartz-77"), "Attic");
+    assert_eq!(note("no heading: zebra quartz 77-kelp"), "attic");
+    let file = titled(&format!("desk/_record/notes/{long}.md"), "lantern");
+    assert_eq!(file, format!("{} [REDACTED:vault]...", words(165)));
+    let (link, before) = ("y".repeat(100), words(160));
+    let title = note(&format!("# {link} {before} {PASSPHRASE}"));
+    assert_eq!(title, format!("[...] {before} [REDACTED:vault]..."));
+    let named = format!("lantern {} {PASSPHRASE}", words(157));
+    let file = titled(&format!("desk/_record/notes/{named}.md"), "the door sticks");
+    let shown = format!("lantern {} [REDACTED:vault]...", words(157));
+    assert_eq!(file, shown);
+    // What a title says can be in a secret elsewhere.
+    assert_eq!(note("# Kelp\n#Kelp-quartz-77"), "Kelp");
+    let file = titled("desk/_record/notes/quartz.md", PASSPHRASE);
+    assert_eq!(file, "quartz");
+    for (name, title) in [
+        (named.as_str(), shown.as_str()),
+        ("zebra quartz 77-kelp\nJordan", "[REDACTED:vault] Jordan"),
+        ("Jordan", "Jordan"),
+    ] {
+        let friend = json!({"id": "f-1", "name": name, "notes": "Jordan-kettle-77"}).to_string();
+        assert_eq!(titled("friends/f-1.json", &friend), title);
+    }
+}
+
+/// A name is cut again with its secret masked, and can come out shorter than it was.
+/// The `、` ends a word without a space, and unlike a quote it can be in a Windows file name.
+#[test]
+fn a_name_that_is_cut_elsewhere_once_masked_shows_no_part_of_a_secret() {
+    let shown = |file: &str, text: &str, secrets: &[&str]| {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), &format!("desk/_record/notes/{file}.md"), text);
+        let redactor = ouro_core::redact::SecretRedactor::new();
+        secrets.iter().for_each(|s| redactor.add_vault_value(s));
+        before_and_after(dir.path(), KIND_NOTES, None, &redactor).1
+    };
+    let piece = |letter: &str| letter.repeat(32);
+    let (a, b, c, d) = (piece("a"), piece("b"), piece("c"), piece("d"));
+    let secret = format!("{a}、{b}、{c}、tailpiece{d}");
+    let file = format!("{secret} {} vaulttoy", "y".repeat(90));
+    let hit = shown(&file, "tailpiece", &[&secret, "vaulttoy"]);
+    assert!(!hit.title.contains("aaa"), "{}", hit.title);
+
+    let secret = format!(
+        "{}{}",
+        format!("{}、", "a".repeat(40)).repeat(4),
+        "b".repeat(20)
+    );
+    let hit = shown(&secret, "the door sticks", &[&secret]);
+    assert!(!hit.title.contains("aaa"), "{}", hit.title);
+}
+
+/// The dots on the first line were written there; on the second they stand for a long word.
+#[test]
+fn a_line_that_reads_like_a_cut_one_does_not_show_its_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let (long, rest) = ("y".repeat(200), " xxxx".repeat(25));
+    let line = |middle: &str| format!("lantern zebra {middle} quartz{rest}\n");
+    let text = line("[...]") + &line(&long);
+    write(dir.path(), "desk/_record/notes/attic.md", &text);
+    let redactor = ouro_core::redact::SecretRedactor::new();
+    redactor.add_vault_value(&format!("zebra {long} quartz"));
+    let (raw, hit) = before_and_after(dir.path(), KIND_NOTES, Some("lantern"), &redactor);
+    assert!(
+        raw.snippet.contains("zebra [...] quartz"),
+        "{}",
+        raw.snippet
+    );
+    for piece in ["zebra", "quartz"] {
+        assert!(!hit.snippet.contains(piece), "{}", hit.snippet);
+    }
+}
+
+/// Joined into one line, the scheme's name hides the header's instead of the token.
+#[test]
+fn a_records_fields_hide_a_token_that_only_shows_on_its_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+    let text = "lantern Bearer\nAuthorization=Bearer Zq7Zq7Zq7Zq7Zq7";
+    let body = json!({"title": text, "status": text, "person": text});
+    store.put_record(KIND_OBLIGATIONS, "lamp", &body).unwrap();
+    store.sync_memory_index(None, 0).unwrap();
+    for query in [Some("lantern"), None] {
+        let options = MemorySearchOptions::default();
+        let mut hits = store.look_up(query, &options, &|_| true).unwrap();
+        assert!(texts(&hits[0]).iter().any(|text| text.contains("Zq7")));
+        ouro_arc::hide_secrets(&mut hits, &knows_the_passphrase());
+        for text in texts(&hits[0]) {
+            assert!(!text.contains("Zq7"), "{text}");
+        }
+    }
+}

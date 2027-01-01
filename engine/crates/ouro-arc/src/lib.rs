@@ -60,10 +60,10 @@ pub use family_requests::{
     family_review_task,
 };
 pub use fts::{
-    Candidates, DEFAULT_MEMORY_LIMIT, FoundAs, KIND_DIARY, KIND_FRIENDS, KIND_NOTES,
+    Candidates, DEFAULT_MEMORY_LIMIT, FoundAs, HitSource, KIND_DIARY, KIND_FRIENDS, KIND_NOTES,
     MAX_MEMORY_LIMIT, MEMORY_INDEXED_SQLITE_KINDS, MEMORY_KINDS, MemoryHit, MemorySearchOptions,
-    MemorySyncReceipt, build_fts_query_candidates, dated_lines, lifecycle_open, record_due_ms,
-    record_file_ms, record_time_ms, warning_places, without_forgotten,
+    MemorySyncReceipt, build_fts_query_candidates, dated_lines, hide_secrets, lifecycle_open,
+    record_due_ms, record_file_ms, record_time_ms, warning_places, without_forgotten,
 };
 pub use habits::{
     HabitInput, HabitOrigin, HabitSyncReceipt, cuts_habit_header, is_operational_habit_file,
@@ -73,8 +73,8 @@ pub use import::{
     Diagnostic, IMPORTER_VERSION, ImportReceipt, RECEIPT_NAME, find_v1_locks, import_v1_arc,
 };
 pub use jobs::{
-    JobMonitor, JobRecord, JobStatus, KIND_HAND_OFFS, KIND_JOB_MONITORS, MonitorEnd, MonitorWake,
-    NewJob, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
+    JobMonitor, JobRecord, JobStatus, KIND_HAND_OFFS, KIND_JOB_MONITORS, LeftOut, MonitorEnd,
+    MonitorWake, NewJob, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
 };
 pub use journals::{
     ApprovalStop, AttemptOutcome, CallMade, ForwardedReminder, HAS_STEPPED, InboundEvent,

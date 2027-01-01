@@ -79,12 +79,14 @@ fn find_in<T>(path: &Path, read: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
     if !file.metadata().ok()?.is_file() {
         return None;
     }
+    // unseen: a program's own bytes, searched for the source it was built from
     let mut reader = BufReader::new(file.take(128 * 1024 * 1024));
     let mut record = vec![0x1e];
     while reader.read_until(0x1e, &mut record).ok()? > 0 {
         if let Some(found) = read(&record) {
             return Some(found);
         }
+        // unseen: empties the buffer for the next record
         record.truncate(1);
     }
     None

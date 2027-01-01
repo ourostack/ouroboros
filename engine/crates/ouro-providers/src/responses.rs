@@ -303,6 +303,8 @@ pub struct ResponsesDecoder {
     held: Vec<Held>,
     /// A function call has started: what the response sends from here on is held with it.
     holding: bool,
+    /// What the model has written of its refusal so far.
+    refusing: Option<String>,
     done: bool,
 }
 
@@ -372,16 +374,31 @@ impl ResponsesDecoder {
 }
 
 impl Decoder for ResponsesDecoder {
+    fn refusing(&self) -> Option<ModelError> {
+        self.refusing.as_deref().map(crate::wire::refused)
+    }
+
     fn on_event(&mut self, ev: &SseEvent) -> Result<Vec<ModelEvent>, ModelError> {
         if ev.is_done() {
             return Ok(Vec::new());
         }
         let v = parse_json(&ev.data)?;
         let kind = v["type"].as_str().or(ev.event.as_deref()).unwrap_or("");
-        if matches!(kind, "response.refusal.delta" | "response.refusal.done")
-            || v["part"]["type"] == "refusal"
-        {
-            return Err(ModelError::Refused("refusal".into()));
+        let part = (v["part"]["type"] == "refusal").then(|| &v["part"]["refusal"]);
+        if kind == "response.refusal.delta" || part.is_some() && !kind.ends_with(".done") {
+            let words = part.unwrap_or(&v["delta"]).as_str().unwrap_or_default();
+            self.refusing.get_or_insert_default().push_str(words);
+            return Ok(Vec::new());
+        }
+        if kind == "response.refusal.done" || part.is_some() {
+            let whole = part.unwrap_or(&v["refusal"]).as_str();
+            return Err(crate::wire::refused(
+                whole.or(self.refusing.as_deref()).unwrap_or_default(),
+            ));
+        }
+        if let Some(refusal) = self.refusing() {
+            let category = crate::wire::policy_error(&v["error"]);
+            return Err(category.unwrap_or(refusal));
         }
         if let Some(error) = crate::wire::json_refusal(&v["response"])
             .or_else(|| crate::wire::json_refusal(&v["item"]))

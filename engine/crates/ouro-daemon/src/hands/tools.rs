@@ -81,7 +81,7 @@ use ouro_sense_sdk::protocol::HealthReport;
 use ouro_sense_sdk::{ActionName, ActionResult, ActionStatus, code};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -1248,7 +1248,8 @@ impl DaemonTools {
         if let Some(session) = session.as_deref()
             && let Some(host) = self.host()
         {
-            host.check_sends(session).map_err(|e| e.to_string())?;
+            host.check_sends_soon(session, ouro_sandbox::alike())
+                .map_err(|e| e.to_string())?;
         }
         let one = match &input["message"] {
             Value::Null => None,
@@ -1354,6 +1355,15 @@ impl DaemonTools {
         // The chat itself keeps its working links.
         for (entry, _) in shown.zip(own).filter(|(_, own)| !own) {
             entry["text"] = ouro_core::redact::hide_link_keys_in(&entry["text"]);
+        }
+        let shown = out["newest_first"].as_array().into_iter().flatten();
+        let kinds: BTreeSet<&str> = shown.filter_map(|m| m["kind"].as_str()).collect();
+        let kinds: serde_json::Map<_, _> = kinds
+            .into_iter()
+            .filter_map(|kind| Some((kind.to_owned(), json!(kind_means(kind)?))))
+            .collect();
+        if !kinds.is_empty() {
+            out["kinds"] = json!(kinds);
         }
         if out.to_string().contains(ouro_core::redact::LINK_KEY) {
             out["hidden"] = json!(crate::recent_exchange::WHOLE_LINK);
@@ -1788,7 +1798,13 @@ impl DaemonTools {
         }
         let to = required_str(input, "to")?.trim();
         let to = (put.as_ref()).map_or(to, |(_, call)| call["to"].as_str().unwrap_or(to));
-        let purpose = input["purpose"].as_str().map(str::trim).unwrap_or("");
+        let purpose = match &put {
+            Some((_, call)) if ctx.trust < Trust::Family || filled("purpose").is_none() => {
+                call["purpose"].as_str().unwrap_or_default()
+            }
+            _ => filled("purpose").unwrap_or_default(),
+        };
+        let named = filled("for");
         // Who was called and why, for the turn that hears them ring back. A call put here keeps
         // what it was put here for, so that it is the same call however the turn words it.
         let call = (put.as_ref()).map_or_else(
@@ -1823,8 +1839,8 @@ impl DaemonTools {
             return Ok(handed_over(&sense, &chat, ALREADY_HANDED));
         }
         if let Some(host) = host.filter(|_| put.is_none())
-            && let Some((sense, asked)) = host.chat_of(to, &ctx.session_id)
             && !begun(&host).map_err(|e| e.to_string())?
+            && let Some((sense, asked)) = host.chat_of(to, named, &ctx.session_id)?
         {
             let why = match purpose {
                 "" => String::new(),
@@ -1834,7 +1850,7 @@ impl DaemonTools {
             let text = format!(
                 "It wants to ring the person here, at {}. Nobody was rung. This was so at {}.\n\
                  First words: {opening}{why}\n\nWhether they're rung is decided here: ring them with \
-                 `voice_call`, write to them instead, or leave it. If that session needs to know \
+                 `voice_call` in first words of your own, write to them instead, or leave it. If that session needs to know \
                  what came of it, tell it.",
                 to_dial(to),
                 ouro_arc::format_iso8601_utc(self.clock.now_ms()),
@@ -2565,13 +2581,20 @@ impl DaemonTools {
     }
 
     /// Searches `desk/_record/diary`, `desk/_record/notes`, and live `arc` records, newest first.
+    /// `could_not_read` names those that couldn't be read, so the matches have nothing of theirs.
     pub fn search(&self, query: &str) -> Value {
         let needle = query.trim().to_ascii_lowercase();
         let hit = |text: &str| !needle.is_empty() && text.to_ascii_lowercase().contains(&needle);
         // (day, source, line, text): sorting backwards puts the last line of the last day first.
         let mut found: Vec<(String, String, usize, String)> = Vec::new();
+        // What can't be read must not look like nothing found.
+        let mut unread: Vec<String> = Vec::new();
         for (kind, label) in [(DeskKind::Diary, "diary"), (DeskKind::Notes, "notes")] {
-            for entry in self.desk.entries(kind).unwrap_or_default() {
+            let entries = self.desk.entries(kind).unwrap_or_else(|_| {
+                unread.push(format!("desk/{label}"));
+                Vec::new()
+            });
+            for entry in entries {
                 let file_ms = record_file_ms(&entry.name, &entry.path).unwrap_or(0);
                 let lines = dated_lines(&entry.name, &entry.content, file_ms).enumerate();
                 for (idx, (at_ms, line)) in lines.filter(|(_, (_, line))| hit(line)) {
@@ -2585,12 +2608,20 @@ impl DaemonTools {
             Some(s) => Some(s.as_ref()),
             None if ouro_arc::bundle_db_path(&self.bundle_root).exists() => {
                 opened = ArcStore::open_bundle(&self.bundle_root).ok();
+                if opened.is_none() {
+                    unread.push("arc".into());
+                }
                 opened.as_ref()
             }
             None => None,
         };
         for kind in [KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_EPISODES] {
-            for r in store.and_then(|s| s.list(kind).ok()).unwrap_or_default() {
+            let records = store.map_or_else(|| Ok(Vec::new()), |s| s.list(kind));
+            let records = records.unwrap_or_else(|_| {
+                unread.push(format!("arc/{kind}"));
+                Vec::new()
+            });
+            for r in records {
                 let body = r.body.to_string();
                 if hit(&r.id) || hit(&body) {
                     let day = record_time_ms(&r.body).map_or_else(String::new, day_from_ms);
@@ -2602,6 +2633,7 @@ impl DaemonTools {
         let truncated = found.len() > MAX_SEARCH_MATCHES;
         let matches: Vec<Value> = found
             .into_iter()
+            // told: `truncated` in the answer
             .take(MAX_SEARCH_MATCHES)
             .map(|(day, source, line, text)| {
                 // A record can quote what another session said; the desk is the agent's own words.
@@ -2609,7 +2641,7 @@ impl DaemonTools {
                     true => self.redactor.redact_elsewhere(&text),
                     false => self.redactor.redact(&text),
                 };
-                let snippet: String = text.chars().take(240).collect();
+                let snippet = ouro_core::cut::cut(&text, 240);
                 let mut found = json!({"date": day, "source": source, "snippet": snippet});
                 if line > 0 {
                     found["line"] = json!(line);
@@ -2626,6 +2658,9 @@ impl DaemonTools {
         if hidden {
             out["hidden"] = json!(crate::recent_exchange::WHOLE_LINK_IN_RECORD);
         }
+        if !unread.is_empty() {
+            out["could_not_read"] = json!(unread);
+        }
         out
     }
 }
@@ -2634,6 +2669,19 @@ impl DaemonTools {
 /// the agent on the same message gets too, else the call's own id.
 pub(crate) fn action_id<'a>(ctx: &'a ToolContext, call_id: &'a str) -> &'a str {
     ctx.action_key.as_deref().unwrap_or(call_id)
+}
+
+/// What `peek_session` says beside its entries about a `kind` that doesn't explain itself.
+fn kind_means(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "sent" => "yours, from the session in `by`",
+        "handed" => "yours, for that chat's turn to say",
+        "unconfirmed" => "yours, and may have arrived",
+        "not_sent" => "yours, and reached nobody",
+        "rested" => "why you stayed silent",
+        "steer_delivered" => "a note of yours its turn read",
+        _ => return None,
+    })
 }
 
 impl ToolExecutor for DaemonTools {
@@ -2748,27 +2796,27 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. An unconfirmed send may have arrived: check before resending. `peek_session` rechecks iMessage and A2A; never resend an unconfirmed iMessage. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`).",
+                "Send a message through a sense of any of your machines. Check an unconfirmed one by its chat in `peek_session` before resending; never resend an iMessage.",
                 json!({
                     "type": "object",
                     "required": [AS_SAID, "sense", "conversation_id"],
                     "properties": {
-                        AS_SAID: {"type": "string", "description": "One line: how this fits what people here have said about it, and what they'd want now, as things are. If they asked how everything or the rest is, write that list here first; each one on it is in the text, if only by name."},
-                        "sense": {"type": "string", "description": "Target sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
-                        "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier (for a2a, the peer's did:key; an agent in Family also gets your board, which `ouro-v2 peer-board` shows). A session id (`<sense>:<conversation_id>`) works too."},
-                        "in_reply_to": {"type": "string", "description": IN_REPLY_TO},
-                        "text": {"type": "string", "description": "Outbound message text to deliver; a caption when files are attached. Required unless `attachments` names a file. Before you say something they asked for is ready, read what they asked where they said it and open the finished thing as they will. Where the two differ, fix it, or say so plainly here."},
+                        AS_SAID: {"type": "string", "description": "One line: how this fits what people here have said about it and want now. Asked how everything is, the whole list first."},
+                        "sense": {"type": "string", "description": "Such as `teams`, `imessage`, `mail`, `a2a` or `ahp`."},
+                        "conversation_id": {"type": "string", "description": "The chat, or a session id (`<sense>:<conversation_id>`). For a2a, the peer's did:key; an agent in Family also gets your board."},
+                        "in_reply_to": {"type": "string", "description": "For a message headed `[message <id>, replying to ...]`, that first id. Any other was in the main chat: leave this out, or it starts a thread. When two wait on you, answer each in its own."},
+                        "text": {"type": "string", "description": "The message, or the files' caption. Before you say something is ready, reread what they asked and open the finished thing as they will; fix what differs, or say so."},
                         "attachments": {
                             "type": "array",
-                            "description": "Any file by absolute path (Family trust), up to 25 MiB each. Teams takes only pictures. A2A takes up to 10 files totaling 512 KiB with the caption. Older peers get just the text; check `attachment_error`.",
+                            "description": "Up to 25 MiB each (Family trust), and much less over A2A.",
                             "items": {
                                 "type": "object",
                                 "required": [AS_SEEN, "path"],
                                 "properties": {
-                                    AS_SEEN: {"type": "string", "description": "Before this call, open the file as they will. Write what stands out in it as different from the rest of it, from the other files or from what `text` says, and the question they'd ask on seeing that, in their words. Answer the question in `text`, even if only to say you don't know yet, or put the file right first. If nothing stands out, write \"none\" and leave `text` as it was. If you can't open the file, write what you checked instead."},
-                                    "path": {"type": "string", "description": "Absolute path of the file, for example a photo you received or an image you saved in the workspace."},
-                                    "name": {"type": "string", "description": "Optional file name the recipient sees; the file's own name by default."},
-                                    "mime": {"type": "string", "description": "Optional type, used only when the file's bytes don't show it."}
+                                    AS_SEEN: {"type": "string", "description": "Open the file as they will first. What in it stands out from the rest, the other files or `text`, and what they'd ask on seeing that. Answer it in `text`, even if only to say you don't know yet, or put the file right. If nothing does, \"none\"; if you can't open it, what you checked instead."},
+                                    "path": {"type": "string"},
+                                    "name": {"type": "string"},
+                                    "mime": {"type": "string", "description": "If its bytes don't show it."}
                                 }
                             }
                         }
@@ -2784,8 +2832,9 @@ impl ToolExecutor for DaemonTools {
                     "type": "object",
                     "properties": {
                         "to": {"type": "string", "description": "To call someone (with `opening`): the number, in E.164 form, for example `+15551234567`."},
+                        "for": {"type": "string", "description": "Who it's for, by name or friend id, when several people have the number."},
                         "opening": {"type": "string", "description": "Your first words, exactly as they'll hear them: who you are and what you'd like, in one or two short sentences. Whoever picks up hangs up on silence, so it's said for you, with no turn first."},
-                        "purpose": {"type": "string", "description": "Why you're calling: what to find out or settle, every fact they may ask for, and what may be agreed to without asking you. Your voice knows nothing else about it."},
+                        "purpose": {"type": "string", "description": "Why you're calling: what to find out or settle, every fact they may ask for, and what may be agreed to without asking you. Your voice knows nothing else about it. Below Family, a call put here keeps its own."},
                         "call_id": {"type": "string", "description": "Instead of `to`: the call to answer a question on, or to stay with."},
                         "answer": {"type": "string", "description": "With `call_id`: what you'd have the voice tell them, in a sentence. It answers the question it asked you. If it asked none, it still hears this at once and acts on it, for example `Wrong number: apologise and hang up`."}
                     }
@@ -2868,16 +2917,16 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "Read a session newest first; shows running turns. `on`, `also_on`: machines. `kind`: `sent` is yours (`by`: session); `handed` is yours for its turn to say; `unconfirmed` may have arrived. Name a chat to check iMessage/A2A sends up to 10m old without resending; A2A reads saved peer acks, absent stays unconfirmed. `not_sent` reached nobody; `received` is inbound (`by`: sender); `rested`: why silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit`: unbounded; `older` pages back. Verbatim: `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read sessions newest first, with running turns. To pass one on exactly, pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "session": {"type": "string", "description": "The session, by its name or its id on the now board. A name several share means the one newest on your board; the result lists the rest in `same_name`. Leave it out to read every session together, with each other turn in flight under `running`."},
-                        "since": {"type": "string", "description": "From here on: a time (`2026-12-22T00:13:00Z`) or a message id. From the beginning by default."},
-                        "until": {"type": "string", "description": "Before here: a time or a message id. Now by default."},
-                        "limit": {"type": "integer", "minimum": 1, "description": "How many; 20 by default."},
+                        "session": {"type": "string", "description": "Its name, or its id on the now board. Leave it out to read them all together."},
+                        "since": {"type": "string", "description": "From this UTC date-time or message id on."},
+                        "until": {"type": "string", "description": "Before this one."},
+                        "limit": {"type": "integer", "minimum": 1, "description": "Default 20, no maximum."},
                         "message": {"type": "string", "description": "Just this one, by its `id`. It also opens one a model refused (`refused`), whose words are left out everywhere else. That may get this turn refused too, and later turns here don't see the words unless you open it again."},
-                        "on": {"type": "string", "description": "The machine whose session you mean, when several have one with this name. A chat is always read where its sense is."}
+                        "on": {"type": "string", "description": "The machine, when several share the name."}
                     }
                 }),
             )
@@ -3089,9 +3138,6 @@ impl BundleExtensions {
         self.skills.list().collect()
     }
 }
-
-/// What `in_reply_to` does and when to use it, for every tool that sends into a chat.
-const IN_REPLY_TO: &str = "Id of a message to answer in its reply thread (iMessage, Telegram and Teams chats; other senses ignore it). Answer where they wrote. A message headed `[message <id>, replying to ...]` was written in a thread: give its own id, the one right after `[message`, so that topic stays there. Any other was written in the main chat: leave this out, since its id would start a new thread under it. When two threads wait on you, or a thread and the main chat, send each its own message about its own topic.";
 
 /// Where a send goes: its non-empty `sense` and `conversation_id`, trimmed, and the message it
 /// answers inline, if `in_reply_to` names one.

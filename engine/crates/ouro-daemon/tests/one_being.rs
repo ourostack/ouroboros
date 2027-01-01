@@ -2600,6 +2600,9 @@ fn peek_shows_a_chats_recent_sends_and_who_sent_them() {
             "Sam"
         ]
     );
+    // What a kind means comes with the entries that have it, and no others.
+    let sent = json!({"sent": "yours, from the session in `by`"});
+    assert_eq!(peeked["kinds"], sent, "{out}");
 }
 
 /// What the board's `track_promise` call returns: every open ask and promise, in full.
@@ -3886,7 +3889,11 @@ fn notes_left_during_a_call_a_restart_cut_off_reach_the_turn_once_when_it_goes_o
         .unwrap();
     read_once(&model.0.lock().unwrap());
     let seen = call(&d, "cli", "peek_session", json!({"session": "a2a:peer"})).to_string();
-    assert_eq!(seen.matches("steer_delivered").count(), 2, "{seen}");
+    assert_eq!(
+        seen.matches(r#""kind":"steer_delivered""#).count(),
+        2,
+        "{seen}"
+    );
 }
 
 #[test]
