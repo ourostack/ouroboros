@@ -24,6 +24,7 @@ pub mod providers;
 pub mod recent_exchange;
 mod rest;
 mod resume;
+mod room;
 pub mod sampling;
 pub mod sense_bridge;
 pub mod senses;
@@ -8573,6 +8574,10 @@ impl Daemon {
             let _ = told.recv();
         }
         preparation.next(Phase::Evidence);
+        // Asked first, so most of its wait passes while the turn is made ready.
+        let asked = (cut_off.is_none())
+            .then(|| self.ask_the_room(&history, req))
+            .flatten();
         // First, because it reads the other copies' notes, and the rest of the evidence tells what
         // they hold too.
         let whole = self
@@ -8853,6 +8858,8 @@ impl Daemon {
             shared.arc.note_failed_turns(key, &keys)?;
         }
         self.append_caller_claims(req, &mut evidence);
+        let read = asked.and_then(|asked| self.hear_the_room(&asked, &req.session));
+        push_line(&mut evidence, &read.unwrap_or_default());
         let turn_evidence = evidence;
         let with_late_skills = |history: &[Message]| {
             let mut evidence = turn_evidence.clone();
