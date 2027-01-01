@@ -42,6 +42,7 @@ mod scheduler;
 mod scheduler_config_wiring;
 mod scheduler_hot_reload;
 mod search_memory_friend;
+mod second_look;
 mod send_message_attachments;
 mod set_effort;
 #[cfg(target_os = "macos")]

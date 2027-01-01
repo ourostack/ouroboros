@@ -265,9 +265,12 @@ impl Daemon {
             .collect())
     }
 
-    fn conversation_preview(&self, last: Option<&Message>) -> String {
-        last.map(|m| cut(&self.redactor.redact_elsewhere(&spoken_text(m)), 120))
-            .unwrap_or_default()
+    /// Who spoke last and what they said, past the tool calls and second looks after it.
+    fn last_spoken(&self, history: &[Message]) -> Option<(Role, String)> {
+        let spoken = (history.iter().rev())
+            .map(|m| (m.role, spoken_text(m)))
+            .find(|(_, text)| !text.trim().is_empty());
+        spoken.map(|(role, text)| (role, cut(&self.redactor.redact_elsewhere(&text), 120)))
     }
 
     /// Most recent first. Fetch message counts and previews only for the requested page.
@@ -293,18 +296,21 @@ impl Daemon {
             let (message_count, last) = if let Some(store) = &store
                 && let Some(tail) = store.session_history_tail(&id)?
                 && !resume::needs_projection(store, &tail.ids)?
+                && let last = self.last_spoken(&tail.last)
+                && (last.is_some() || tail.count == tail.last.len())
             {
-                (tail.count, tail.last)
+                (tail.count, last)
             } else {
-                let mut history = self.inspect_history(store.as_ref(), &id, &path)?;
-                (history.len(), history.pop())
+                let history = self.inspect_history(store.as_ref(), &id, &path)?;
+                (history.len(), self.last_spoken(&history))
             };
+            let (last_role, last_preview) = last.unzip();
             sessions.push(ConversationSummary {
                 id,
                 updated_at_ms,
                 message_count,
-                last_role: last.as_ref().map(|m| m.role),
-                last_preview: self.conversation_preview(last.as_ref()),
+                last_role,
+                last_preview: last_preview.unwrap_or_default(),
             });
         }
         Ok(ConversationPage {
@@ -327,8 +333,8 @@ impl Daemon {
         } in saved
         {
             let history = self.inspect_history(store.as_ref(), &id, &path)?;
-            let last_preview = self.conversation_preview(history.last());
-            let last_role = history.last().map(|m| m.role);
+            let (last_role, last_preview) = self.last_spoken(&history).unzip();
+            let last_preview = last_preview.unwrap_or_default();
             let messages: Vec<Value> = history
                 .iter()
                 .enumerate()

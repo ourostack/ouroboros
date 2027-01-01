@@ -53,6 +53,12 @@ fn script(request: &ModelRequest) -> Vec<ModelEvent> {
                     .collect::<String>()
             })
             .unwrap_or_default();
+        if ouro_core::waiting::is_look(&user) {
+            events.push(ModelEvent::TextDelta(ouro_core::SILENT_REPLY.into()));
+            events.push(ModelEvent::Usage(usage));
+            events.push(ModelEvent::Stop(StopReason::EndTurn));
+            return events;
+        }
         if let Some(rest) = user.strip_prefix("/tool ") {
             let (name, raw) = rest.split_once(' ').unwrap_or((rest, "{}"));
             let input = serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({}));

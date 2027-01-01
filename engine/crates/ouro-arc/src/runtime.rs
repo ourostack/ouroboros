@@ -81,11 +81,16 @@ pub struct StoredSessionHistory {
     pub authoritative: bool,
 }
 
+/// How many messages a [`SessionHistoryTail`] holds.
+/// 8: #4111 2027-01-01, a second look that says nothing leaves 3 after the last words; guess, not measured
+const TAIL: i64 = 8;
+
 /// A candidate preview. The reader must check the message ids against the refusal journal
-/// before it can use either the count or the last message.
+/// before it can use either the count or the messages.
 pub struct SessionHistoryTail {
     pub count: usize,
-    pub last: Option<ouro_core::Message>,
+    /// The last messages, oldest first.
+    pub last: Vec<ouro_core::Message>,
     pub ids: Vec<String>,
 }
 
@@ -755,19 +760,22 @@ impl ArcStore {
         })
     }
 
-    /// The count and last message of an authoritative history, without loading earlier
+    /// The count and last few messages of an authoritative history, without loading earlier
     /// messages. Legacy rows and histories containing removals need a full read.
     pub fn session_history_tail(&self, session_id: &str) -> Result<Option<SessionHistoryTail>> {
         let key = session_history_blob_key(session_id);
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare_cached(
-                "SELECT json_type(body), json_array_length(body), body -> '$[#-1]',
+                "SELECT json_type(body), json_array_length(body),
+                        (SELECT json_group_array(m.value)
+                                FILTER (WHERE m.key >= json_array_length(body) - ?2)
+                         FROM json_each(body) m),
                         (SELECT json_group_array(m.value ->> '$.id')
                                 FILTER (WHERE m.value ->> '$.id' IS NOT NULL)
                          FROM json_each(body) m HAVING count(m.value ->> '$.removed') = 0)
                  FROM runtime_blobs WHERE key = ?1 AND authoritative = 1 AND generation > 0",
             )?;
-            let mut rows = stmt.query([&key])?;
+            let mut rows = stmt.query(params![key, TAIL])?;
             let Some(row) = rows.next()? else {
                 return Ok(None);
             };
@@ -782,15 +790,14 @@ impl ArcStore {
             let Some(ids) = row.get::<_, Option<String>>(3)? else {
                 return Ok(None);
             };
-            let last = row.get::<_, Option<String>>(2)?;
-            let message = last
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
+            let last: Vec<String> = serde_json::from_str(&row.get::<_, String>(2)?)
+                .map_err(|e| corrupt(e.to_string()))?;
+            let last = (last.iter().map(|m| serde_json::from_str(m)))
+                .collect::<serde_json::Result<_>>()
                 .map_err(|e| corrupt(e.to_string()))?;
             Ok(Some(SessionHistoryTail {
                 count: row.get(1)?,
-                last: message,
+                last,
                 ids: serde_json::from_str(&ids).map_err(|e| corrupt(e.to_string()))?,
             }))
         })

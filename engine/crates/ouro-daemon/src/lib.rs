@@ -1846,8 +1846,8 @@ fn answered_or_waits(outcome: &TurnOutcome) -> bool {
     )
 }
 
-/// What a message says, without the `<turn_context>` evidence and the news the harness put in a
-/// user turn.
+/// What a message says, without the `<turn_context>` evidence, the news and the second look the
+/// harness put in a user turn.
 fn spoken_text(message: &Message) -> String {
     let skip = usize::from(turn_context_of(message).is_some());
     message
@@ -1858,7 +1858,9 @@ fn spoken_text(message: &Message) -> String {
             ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
-        .filter(|text| !text.starts_with(ouro_mind::now::NEWS_PREFIX))
+        .filter(|text| {
+            !text.starts_with(ouro_mind::now::NEWS_PREFIX) && !ouro_core::waiting::is_look(text)
+        })
         .collect::<Vec<_>>()
         // Each of a user turn's blocks is a message of its own.
         .join(if message.role == Role::User { "\n" } else { "" })

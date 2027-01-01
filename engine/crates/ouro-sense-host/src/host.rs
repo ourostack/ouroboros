@@ -367,10 +367,23 @@ impl Job {
     }
 
     /// Whether nobody here just asked for it, so a pause holds it. Telling somebody that their own
-    /// message was refused still answers them.
+    /// message was refused still answers them, and so does a second look at what they wrote.
     fn is_unasked(&self) -> bool {
         let refused = &self.params.transport_meta[relay::RELAY_META]["refused"];
-        self.is_news() && refused["asked"] != true
+        self.is_news() && refused["asked"] != true && !self.is_look()
+    }
+
+    /// Whether it has the agent read once more what the person here wrote ([`Host::look_again`]).
+    fn is_look(&self) -> bool {
+        self.params.transport_meta[relay::RELAY_META][LOOK].is_string()
+    }
+
+    /// Whether the person here wrote it for the agent to read: no reaction, and no `/pause`.
+    fn is_their_words(&self) -> bool {
+        !relay::is_relay(&self.params.transport_meta)
+            && !owed::is_owed_replay(&self.key)
+            && !self.is_control()
+            && !self.is_bare_reaction()
     }
 
     /// The call it was put in this chat to make ([`Host::put_call_in_chat`]).
@@ -880,11 +893,16 @@ impl Turn {
     /// joins only a turn that runs at the trust it would get in one of its own. A message read
     /// again alone joins only what it was sent in one burst with, and no news joins it. A stranger
     /// gets a turn only for a call put in their chat, and their own words don't join it. What tells
-    /// of a refusal joins none, since an answer about something else would pass for the telling.
+    /// of a refusal joins none, since an answer about something else would pass for the telling. Nor
+    /// does a second look: read before the turn's own answer, it would miss what that passes over.
     fn same_voice(&self, job: &Job, ck: &str) -> bool {
         let joins = match job.key.ends_with(ALONE) {
             true => job.burst.as_ref() == Some(&self.key),
-            false => !job.is_news() || !(job.tells_refused() || self.key.ends_with(ALONE)),
+            false => {
+                !job.is_news() || {
+                    !(job.tells_refused() || job.is_look() || self.key.ends_with(ALONE))
+                }
+            }
         };
         let trust = |(bound, effective)| Handed::trust_of(&job.params).min(bound) == effective;
         joins
@@ -1727,6 +1745,12 @@ pub const WORDS_LEFT_OUT: &str = "[words left out: the model refused the turn on
 
 /// Ends the key of the turn that tells a chat a model refused what was there ([`Host::tell_refused`]).
 const TELLS: &str = "#refused";
+
+/// Ends the key of a second look ([`Host::look_again`]).
+const LOOKS: &str = "#look";
+
+/// Where a second look's relay mark keeps the key of the message it follows.
+const LOOK: &str = "look";
 
 fn inbound_key(sense_id: &str, p: &InboundParams) -> String {
     format!("{sense_id}:{}:{}", p.transport, p.idempotency_key)
@@ -2823,9 +2847,14 @@ impl Host {
         params.content_blocks = vec![ContentBlock::Text {
             text: relay::refused(why, said.as_deref(), &on),
         }];
-        let key = inbound_key(&job.sense_id, &params);
+        self.journal_own(&job.sense_id, params)
+    }
+
+    /// Journals what the harness itself has for a chat's next turn.
+    fn journal_own(&self, sense_id: &str, params: InboundParams) -> Result<Job, String> {
+        let key = inbound_key(sense_id, &params);
         let payload = json!({
-            "sense_id": job.sense_id,
+            "sense_id": sense_id,
             "key": key,
             "params": params,
             "bound_approval": Option::<InboundApprovalBinding>::None,
@@ -2837,7 +2866,7 @@ impl Host {
         };
         let recorded = self.inner.store.record_inbound(&event, self.now());
         recorded.map_err(|e| e.to_string())?;
-        Ok(self.news(&job.sense_id, key, params))
+        Ok(self.news(sense_id, key, params))
     }
 
     fn puts_a_call(&self, key: &str) -> bool {
@@ -5067,6 +5096,7 @@ impl Host {
             telling: None,
             tells: false,
             flagged: false,
+            ended: false,
         };
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
@@ -5119,7 +5149,58 @@ impl Host {
             }
             self.inner.friends.save_later(people, self.now());
         }
+        if settled && ctx.ended {
+            self.look_again(&ctx, ck);
+        }
         settled
+    }
+
+    /// Queues one more turn for a chat with one person, in which the agent reads once more what
+    /// they wrote and sees to anything the turn of `ctx` passed over: a question in a burst, or an
+    /// ask in passing (ouroboros#4111). Their answer has gone out by then, so nobody waits for it.
+    fn look_again(&self, ctx: &Ctx<'_>, ck: &str) {
+        let job = ctx.job;
+        if self.group_of(job).is_some() {
+            return;
+        }
+        let due = self.on_conv(ck, |conv| {
+            let mut read = std::iter::once(&conv.turn.opening).chain(&conv.turn.absorbed);
+            // A newer message gets its own look, which covers these words too.
+            read.any(Job::is_their_words)
+                && !(conv.queue.iter()).any(|j| j.is_look() || j.is_their_words())
+        });
+        if due != Some(true) || lock(&self.inner.approvals).contains_key(ck) {
+            return;
+        }
+        let Some(text) = self.second_look(ctx, &ctx.origin.key) else {
+            return;
+        };
+        let mut params = relay::asked(&job.params);
+        params.idempotency_key = job.params.idempotency_key.clone() + LOOKS;
+        params.sent_at = self.now();
+        params.transport_meta[relay::RELAY_META] = json!({
+            "from": ctx.session_id,
+            "trust": ctx.sender.effective.as_str(),
+            LOOK: ctx.origin.key,
+        });
+        params.content_blocks = vec![ContentBlock::Text { text }];
+        match self.journal_own(&job.sense_id, params) {
+            Ok(look) => self.queue_first(ck, vec![look]),
+            Err(e) => self.alert("second_look_not_queued", &job.key, &e),
+        }
+    }
+
+    /// What the agent reads in a second look at what was written since the message `after`.
+    fn second_look(&self, ctx: &Ctx<'_>, after: &str) -> Option<String> {
+        let (session, sense) = (&ctx.session_id, &ctx.job.sense_id);
+        (self.inner.runner).second_look(session, sense, &ctx.sender, after)
+    }
+
+    /// Whether the turn of `ctx` is a second look that no message of theirs joined, so nobody waits
+    /// for what it comes to.
+    fn only_looks(&self, ctx: &Ctx<'_>, ck: &str) -> bool {
+        let joined = |conv: &mut Conv| conv.turn.absorbed.iter().any(Job::is_their_words);
+        ctx.job.is_look() && self.on_conv(ck, joined) == Some(false)
     }
 
     /// Reads who people in iMessage chats are from `contacts`. A message nobody can be found for
@@ -5455,6 +5536,15 @@ impl Host {
                 } => answer = Some((request_id.clone(), digest.clone(), *decision)),
             }
         }
+        if let Some(after) = p.transport_meta[relay::RELAY_META][LOOK].as_str()
+            && ctx.afresh
+        {
+            // They may have written more, and had it answered, since this was queued.
+            match self.second_look(ctx, after) {
+                Some(now) => text = now,
+                None => return true,
+            }
+        }
         let has_words = p
             .content_blocks
             .iter()
@@ -5679,8 +5769,9 @@ impl Host {
         };
         let mut stream = StreamState::default();
         let link = ctx.link;
-        // A direct chat sees the whole turn. A group sees only the time spent writing a reply.
-        let direct = req.group.is_none();
+        // A direct chat sees the whole turn. A group sees only the time spent writing a reply, and so
+        // does somebody who has their answer while the agent takes a second look.
+        let direct = req.group.is_none() && !job.is_look();
         let typing = Mutex::new(direct);
         if direct {
             self.typing(link, &job.params, TypingState::Start);
@@ -5960,6 +6051,28 @@ impl Host {
             reply
         };
         let (sent, chose) = (reply == TurnReply::Sent, reply == TurnReply::Rested);
+        ctx.ended = (sent || chose || matches!(reply, TurnReply::Text(_)))
+            && !(ctx.cut_off || ctx.recovering);
+        if self.only_looks(ctx, ck) {
+            let outcome = match &reply {
+                TurnReply::Text(_) | TurnReply::Sent => "wrote",
+                TurnReply::Silent | TurnReply::Rested => "quiet",
+                TurnReply::Failed { .. } | TurnReply::Refused { .. } => "failed",
+                _ => "waits",
+            };
+            self.emit(
+                "second_look",
+                Level::Info,
+                &[("key", json!(ctx.job.key)), ("outcome", json!(outcome))],
+            );
+            // They have their answer, so a look that came to nothing is no news to them.
+            if matches!(outcome, "quiet" | "failed") {
+                if let Some(id) = stream_id {
+                    self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
+                }
+                return true;
+            }
+        }
         match reply {
             TurnReply::Deferred => {
                 if let Err(error) = self
@@ -11606,6 +11719,8 @@ struct Ctx<'a> {
     tells: bool,
     /// Whether the owner was told that this chat keeps failing, which covers this failure too.
     flagged: bool,
+    /// Whether its last run ended by itself, with an answer or with none due.
+    ended: bool,
 }
 
 impl Ctx<'_> {

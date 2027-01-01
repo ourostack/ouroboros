@@ -19,7 +19,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room]
+        options: [moments, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room]
         default: moments
       release:
         description: "follow-up-read: published v2 tag to test; empty tests this branch"
@@ -48,11 +48,63 @@ on:
       - engine/crates/ouro-daemon/examples/two_products.rs
       - engine/crates/ouro-daemon/examples/followup_read.rs
       - engine/crates/ouro-daemon/examples/room.*
+      - engine/crates/ouro-daemon/examples/passing_asks.rs
+      - engine/crates/ouro-daemon/examples/asks/**
 
 permissions:
   contents: read
 
 jobs:
+  # Made-up messages, 40 holding an ask and 60 holding none: what comes of them (#4111).
+  passing-asks:
+    name: passing asks
+    if: github.event_name == 'pull_request' || inputs.play == 'passing-asks'
+    runs-on: ubuntu-latest
+    # Chosen 2026-12-27 by the #4111 trial: a cold engine build plus 100 live turns a round, two at
+    # a time for each model. A guess, not measured.
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build the engine
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example passing_asks
+
+      - name: Play them with a stand-in model
+        run: |
+          set -o pipefail
+          engine/target/debug/examples/passing_asks --workers 8 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Same secret and pattern as provider-contract.yml. The file is deleted once it has been read.
+      - name: Play them with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          engine/target/debug/examples/passing_asks --secrets-file "$file" --rounds "$ROUNDS" --out "$RUNNER_TEMP/passing-asks.jsonl" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Made-up people and messages, and what the models did with them.
+      - name: Keep what each model did
+        if: always() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: passing-asks
+          path: ${{ runner.temp }}/passing-asks.jsonl
+
   follow-up-read:
     if: github.event_name == 'pull_request' || inputs.play == 'follow-up-read'
     name: "Trial: follow-up during a 90-second read"

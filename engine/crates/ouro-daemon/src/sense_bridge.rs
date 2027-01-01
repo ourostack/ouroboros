@@ -721,6 +721,24 @@ impl TurnRunner for DaemonTurnRunner {
         self.answer(self.turn(req), key, req, on_delta)
     }
 
+    fn second_look(
+        &self,
+        session: &str,
+        sense: &str,
+        sender: &BoundSender,
+        after: &str,
+    ) -> Option<String> {
+        if !crate::HANDS_OFF_IN.contains(&sense) || sender.effective < Trust::Friend {
+            return None;
+        }
+        // Only a look is lost when the chat can't be read, and its next turn says so.
+        let history = self.daemon.load_history(session).ok()?;
+        let words = crate::recent_exchange::their_words(&history, after);
+        let who = sender.display_name.as_deref().map(str::trim);
+        let who = who.filter(|w| !w.is_empty()).unwrap_or("the person here");
+        (!words.is_empty()).then(|| ouro_core::waiting::look_again(who, &words))
+    }
+
     fn did_beside(&self, session: &str, key: &str) -> Option<Vec<String>> {
         calls_of(&self.daemon, &self.daemon.canonical_session(session), key)
     }

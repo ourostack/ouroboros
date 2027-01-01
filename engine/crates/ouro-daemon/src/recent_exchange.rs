@@ -8,12 +8,14 @@
 //! result goes through the secret redactor. It is orientation, not a gate: nothing is held back.
 
 use crate::outbound_record::{TakenSends, hide_sessions};
+use crate::resume::turn_key;
 use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
 use ouro_core::cut::cut;
 use ouro_core::turn::{
     CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, LET_GO, THOUGHT_ONLY_PROMPT, WROTE_CALL_PROMPT,
 };
+use ouro_core::waiting::is_look;
 use ouro_core::{ContentBlock, Message, Role, Trust};
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
 use ouro_sense_host::host::{HANDED_BACK, split_headings};
@@ -414,6 +416,51 @@ pub(crate) fn recorded_trust(history: &[Message]) -> Option<Trust> {
     let notes = history.iter().filter_map(|m| m.id.as_deref());
     let notes = notes.filter_map(crate::outbound_record::note_trust);
     turns.filter_map(trust_of).chain(notes.flatten()).max()
+}
+
+/// What the person wrote in `history` since the agent last looked at it again
+/// ([`ouro_core::waiting::look_again`]), or from the turn `after` on when it never has: each message
+/// on one line, whole, in order.
+pub(crate) fn their_words(history: &[Message], after: &str) -> Vec<String> {
+    let looks = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if is_look(text));
+    let looked = history
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, m)| Some((at, m.content.iter().rposition(looks)? + 1)));
+    let opened = || {
+        let at = history.iter().position(|m| turn_key(m) == Some(after));
+        at.map(|at| (at, 0))
+    };
+    let Some((start, seen)) = looked.or_else(opened) else {
+        return Vec::new();
+    };
+    let sends = TakenSends::of(history);
+    let mut words = Vec::new();
+    for (at, m) in history.iter().enumerate().skip(start) {
+        if m.role != Role::User || m.removed.is_some() {
+            continue;
+        }
+        let skip = if at == start { seen } else { 0 };
+        let skip = skip.max(usize::from(turn_context_of(m).is_some()));
+        for block in m.content.iter().skip(skip) {
+            let ContentBlock::Text { text, .. } = block else {
+                continue;
+            };
+            if harness_wrote(text) || sends.holds(text) {
+                continue;
+            }
+            let said = ouro_core::waiting::after_unsent(text).unwrap_or(text);
+            let said = split_headings(&without_notes(spoken(said))).1;
+            let said = said.lines().filter(|l| !l.starts_with("[reaction :"));
+            let said = said.flat_map(str::split_whitespace);
+            let said = said.collect::<Vec<_>>().join(" ");
+            if !said.is_empty() {
+                words.push(neutralize_turn_context_tags(&said).into_owned());
+            }
+        }
+    }
+    words
 }
 
 /// Whether the harness, not a person, put `text` on the user side.
@@ -1777,6 +1824,42 @@ mod tests {
                 "{sent}"
             );
         }
+    }
+
+    #[test]
+    fn their_words_are_every_message_since_the_last_look_and_only_theirs() {
+        let look = ouro_core::waiting::look_again("Robin", &["old".into()]);
+        let result = |more: &[&str]| {
+            let mut blocks = vec![ContentBlock::tool_result("a", "a file says hi", false)];
+            blocks.extend(more.iter().copied().map(ContentBlock::text));
+            Message::user(blocks)
+        };
+        let asked = "[message m1]\nIs the van\nback?\n[message m2]\nand milk?";
+        let mut history = turn("Family (saved)", asked, None);
+        history[0].id = Some("turn:k".into());
+        history.push(result(&["Kit is here too"]));
+        history.push(Message::user_text(CONTINUE_PROMPT));
+        let all = [
+            "Is the van back? and milk?",
+            "and pears?",
+            "Kit is here too",
+        ];
+        assert_eq!(their_words(&history, "k"), all);
+        assert!(their_words(&history, "unknown").is_empty());
+
+        // Beside a look, only what came after it is new, whichever turn it came in.
+        history.push(result(&["before", &look, "and Marek?"]));
+        assert_eq!(their_words(&history, "k"), ["and Marek?"]);
+        history.push(Message::user(vec![
+            ContentBlock::text(ouro_core::waiting::NOT_SENT),
+            ContentBlock::text(&look),
+        ]));
+        assert!(their_words(&history, "k").is_empty());
+        // A heart asks nothing.
+        history.push(Message::user_text("[reaction :heart: to message m1]"));
+        assert!(their_words(&history, "k").is_empty());
+        history.push(Message::user_text("You there?"));
+        assert_eq!(their_words(&history, "k"), ["You there?"]);
     }
 
     #[test]
