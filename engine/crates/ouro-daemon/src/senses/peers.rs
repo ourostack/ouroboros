@@ -62,7 +62,9 @@ use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+mod settling;
 mod warnings;
+pub use settling::{Waits, settling_note, told_but_settling};
 pub use warnings::{FleetReads, heard_warnings, include_local, warning_id};
 pub(crate) use warnings::{
     already_heard, completed_warnings, fleet_finished, remember_warnings, wake_finished,
@@ -91,7 +93,7 @@ pub const SAY_AGAIN: Duration = Duration::from_secs(6 * 60 * 60);
 /// ourostack/ouroboros#4566 chose 3 hours on 2026-12-29, a guess from one line that came back
 /// between 25 minutes and 2 hours after it cleared. One seen on 2027-01-01 was back within 1.5.
 pub const STAYS_GREEN: Duration = Duration::from_secs(3 * 60 * 60);
-/// How long after its daemon started a peer's `settles` lines are left alone, and the longest they
+/// How long after its daemon started an agent's `settles` lines are left alone, and the longest they
 /// are for a daemon that keeps restarting. The agent fixing ourostack/ouroboros#5888 chose 10
 /// minutes on 2027-01-01: in the three restarts timed there the last such line was green after 4.5,
 /// 6.5 and 3.5 minutes, and a busier machine takes longer. Three cases, so the room above is a guess.
@@ -426,18 +428,8 @@ impl Doctor {
     /// line stands there as `settling`, with its key, so that what was told of it before and whether
     /// it is in hand stay as they were. The rest of its area is read as ever, or unread if it says so.
     fn leave_to_settle(&mut self, read: DoctorRead, now_ms: u64) -> (Vec<Value>, Vec<String>) {
-        let most = SETTLES.as_millis() as u64;
-        // A daemon that keeps restarting is read at least this often, so after a longer gap (the
-        // peer was dark, or this machine asleep) the last wait was about an earlier start.
-        let long_ago = 2 * READ_EVERY.as_millis() as u64;
-        let another_start = (self.read_ms).is_none_or(|at| now_ms.saturating_sub(at) > long_ago);
-        let young = read.up_ms.filter(|up| *up < most);
-        if another_start || young.is_none() {
-            self.settling_since = None;
-        }
         self.again_ms = None;
-        let waited = (self.settling_since).map_or(0, |at| now_ms.saturating_sub(at));
-        let left = young.map_or(0, |up| most - up.max(waited.min(most)));
+        let left = settling::left(&mut self.settling_since, self.read_ms, read.up_ms, now_ms);
         let mut settling = Vec::new();
         let mut lines = read.lines;
         if left == 0 {
@@ -1019,7 +1011,7 @@ pub fn say_again(at: u64, now_ms: u64) -> bool {
 
 /// Whether each red of the problem `key` is news, however soon it returns, because it can be
 /// another person's message or send. A sense's line may carry only its words.
-fn each_is_new(key: &str) -> bool {
+pub fn each_is_new(key: &str) -> bool {
     use crate::nerves::{imessage_health, sense_checks};
     [
         sense_checks::codes::SENSE_MESSAGE_UNANSWERED,
@@ -1907,12 +1899,7 @@ fn red_prompt(wake: &PeerDoctorWake) -> String {
     );
     let settling = match settling.as_slice() {
         [] => String::new(),
-        areas => format!(
-            "Its daemon had only just started, so red lines that the start explains aren't in this \
-             list: {}. Leave those alone; you are told of any that don't clear within {} minutes. ",
-            areas.join(", "),
-            SETTLES.as_secs() / 60
-        ),
+        areas => format!("{} ", settling_note("Its", areas)),
     };
     format!(
         "{name}'s own doctor on {host} has {} line(s) that turned red:\n{}\n{settling}{name} may not have \

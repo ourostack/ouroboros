@@ -22,6 +22,14 @@
 //! The first run after this Mac restarted finds services that haven't started yet. It names them
 //! in one line, and the next run sends the ones still red. A restart is one since that file was
 //! last written, which every run that told what it had does.
+//!
+//! A restart of one daemon is settled line by line. A red line that its start alone explains
+//! ([`Line::settles`]) starts no turn until that daemon has been up for [`peers::SETTLES`], once for
+//! one that keeps restarting ([`peers::Waits`]). Until then it counts as a line that couldn't be
+//! read ([`left_alone`]), and a message about something else names it. The next run tells it if it
+//! is still red: with `--all` the next scheduled one, or the peer watch if none comes
+//! ([`peers::told_but_settling`]), and for the agent's own doctor also the daemon's, which comes
+//! about ten minutes later because [`peers::doctor_probed`] is removed.
 
 use crate::doctor_fleet::{INFRA, Member, Owner, REPAIRED};
 use crate::doctor_report::{HABITS, LOGIN_AT_BOOT, Line, PEER_DARK, TURN_FAILED_AT, answers_area};
@@ -127,8 +135,51 @@ fn no_report(m: &Member, area: &str) -> bool {
     m.agent != INFRA && area == "doctor"
 }
 
+/// Whether `line` is red, but left alone for now because its daemon has just started.
+fn left_alone(line: &Line) -> bool {
+    line.ok && line.settles
+}
+
+/// What of `results` is told at `now`: lines a daemon's start explains are [`left_alone`] while
+/// `waits` gives that daemon time.
+fn settle(results: &Read, waits: &mut peers::Waits, now: u64) -> Read {
+    let mut told = results.clone();
+    for (m, lines) in &mut told {
+        // Without a report nothing says how long the daemon has been up.
+        if m.agent == INFRA || !lines.iter().any(|l| l.area == "lanes") {
+            continue;
+        }
+        let can_wait =
+            |l: &Line| !l.ok && l.settles && !l.about_messages && !peers::each_is_new(&key("", l));
+        let up_ms = lines.iter().find_map(|l| l.up_ms);
+        let name = format!("{} {}", m.agent, m.ssh.as_deref().unwrap_or_default());
+        if waits.leaves(&name, up_ms, lines.iter().any(can_wait), now) {
+            for line in lines.iter_mut().filter(|l| can_wait(l)) {
+                line.ok = true;
+            }
+        }
+    }
+    told
+}
+
+/// Each member with lines [`left_alone`], and their areas.
+fn settling(results: &Read) -> Vec<(&Member, Vec<String>)> {
+    let areas = |lines: &[Line]| {
+        let mut areas: Vec<String> = Vec::new();
+        for line in lines.iter().filter(|l| left_alone(l)) {
+            if !areas.contains(&line.area) {
+                areas.push(line.area.clone());
+            }
+        }
+        areas
+    };
+    let each = results.iter().map(|(m, lines)| (m, areas(lines)));
+    each.filter(|(_, areas)| !areas.is_empty()).collect()
+}
+
 /// Whether this run could not read the line told as `key`: it didn't look at that agent, the
-/// agent's doctor gave no report, or that area says part of it went unread. Nor has an infra
+/// agent's doctor gave no report, or that area says part of it went unread. Nor has one cleared
+/// that is [`left_alone`], nor an infra
 /// service cleared while its one line is red for another reason.
 fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
     let of = |m: &Member| key.strip_prefix(&format!("{} ", m.agent));
@@ -153,17 +204,23 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
                 .iter()
                 .filter(|l| l.unread || (m.agent == INFRA && !l.ok))
                 .any(|l| match &l.problem {
-                    Some(p) if l.ok => line == peers::problem(&l.area, Some(p), ""),
+                    Some(p) if l.ok && !l.settles => {
+                        line == peers::problem(&l.area, Some(p), "")
+                    }
                     _ => line.starts_with(&format!("{}:", l.area)),
                 })
+            || lines.iter().filter(|l| left_alone(l)).any(|l| {
+                line == peers::problem(&l.area, l.problem.as_deref(), &l.says)
+            })
             || lines
                 .iter()
                 .any(|l| (l.untried.iter()).any(|p| line == peers::problem(&l.area, Some(p), "")))
             // A sense red for something else says nothing about how long people wait.
             || lines
                 .iter()
-                .any(|l| !l.ok && line.starts_with(&format!("{}:", answers_area(&l.area))))
-            || lines.iter().filter(|l| l.unread || !l.ok).any(|l| {
+                .filter(|l| !l.ok || left_alone(l))
+                .any(|l| line.starts_with(&format!("{}:", answers_area(&l.area))))
+            || lines.iter().filter(|l| l.unread || !l.ok || left_alone(l)).any(|l| {
                 let told = line.strip_prefix(&format!("{}: ", l.area));
                 l.problem
                     .as_deref()
@@ -268,6 +325,7 @@ type Read = Vec<(Member, Vec<Line>)>;
 fn receipt_failed(
     target: &str,
     fresh: &[(String, &Member, &Line)],
+    left: &[String],
     error: &str,
     send: &dyn Fn(&str, &str) -> Result<(), String>,
 ) -> Value {
@@ -286,6 +344,7 @@ fn receipt_failed(
                 &[],
                 &BTreeMap::new(),
                 None,
+                left,
                 "`ouro-v2 doctor --all`",
             ),
             &format!("doctor:{}", now_ms()),
@@ -355,13 +414,15 @@ fn cleared_line(
 
 /// The message the agent gets: each newly red line with its fix, what `cleared` (each a
 /// [`cleared_line`]), then what doctor `repaired`, since a repair can change the agent's own files.
-/// `earlier` has what goes before a line the agent was told of before.
+/// `earlier` has what goes before a line the agent was told of before, and `left` says which red
+/// lines aren't here ([`peers::settling_note`]).
 pub(crate) fn message(
     fresh: &[(String, &Member, &Line)],
     cleared: &[String],
     repaired: &[String],
     earlier: &BTreeMap<String, String>,
     restart: Option<(u64, Vec<String>)>,
+    left: &[String],
     whole: &str,
 ) -> String {
     let mut out = Vec::new();
@@ -411,6 +472,7 @@ pub(crate) fn message(
         out.push("Doctor repaired this by itself:".into());
         out.extend(repaired.iter().map(|r| format!("- {r}")));
     }
+    out.extend(left.iter().cloned());
     out.push(format!("The whole picture: {whole}."));
     out.join("\n")
 }
@@ -503,6 +565,18 @@ pub(crate) fn tell(
         }
     }
     let now = now_ms();
+    let waits_before = peers::Waits::load(&own);
+    let mut waits = waits_before.clone();
+    // The wait has to be on disk before a line gets it, or each run would start it again.
+    let mut told_from = |results: &Read| {
+        let told = settle(results, &mut waits, now);
+        if waits == waits_before || waits.save(&own).is_ok() {
+            told
+        } else {
+            results.clone()
+        }
+    };
+    let first = told_from(results);
     // Only a run that probes clears what one told. Older versions kept only what it said, so that
     // may be one of those.
     let mut probed: BTreeMap<String, bool> = kept
@@ -517,7 +591,7 @@ pub(crate) fn tell(
         .filter_map(|(k, v)| Some((k.clone(), v["says"].as_str().or(v.as_str())?.to_string())))
         .collect();
     // Adopt a pre-gap-identity receipt without announcing the same historical loss again.
-    for (m, lines) in results.iter() {
+    for (m, lines) in &first {
         for line in lines
             .iter()
             .filter(|line| ouro_daemon::senses::events::is_gap(&line.area, line.problem.as_deref()))
@@ -552,7 +626,7 @@ pub(crate) fn tell(
         }
     }
     // Only the first look repairs. An agent elsewhere hears of its own.
-    let repaired: Vec<String> = results
+    let repaired: Vec<String> = first
         .iter()
         .filter(|(m, _)| m.agent == target)
         .flat_map(|(_, lines)| lines.iter().filter(|l| l.area == REPAIRED))
@@ -577,7 +651,7 @@ pub(crate) fn tell(
     let mut back = count("back_ms");
     let over = |since: u64| now.saturating_sub(since) >= STAYS_GREEN.as_millis() as u64;
     // The agent's daemon woke it for a dark peer itself, so that line is only said again later.
-    for (k, _, l) in news(results, &told).0 {
+    for (k, _, l) in news(&first, &told).0 {
         if l.problem.as_deref() == Some(PEER_DARK) && k.starts_with(&format!("{target} ")) {
             at.insert(k.clone(), now);
             probed.insert(k.clone(), run.probe);
@@ -592,7 +666,7 @@ pub(crate) fn tell(
             Some((k.clone(), (v["ends_ms"].as_u64()?, quiet)))
         })
         .collect();
-    for (k, m, l) in news(results, &BTreeMap::new()).0 {
+    for (k, m, l) in news(&first, &BTreeMap::new()).0 {
         let Some(date) = l.ends_ms else { continue };
         let was = ends
             .get(&k)
@@ -643,12 +717,16 @@ pub(crate) fn tell(
             say_at.insert(key.clone(), now);
         }
     }
-    let was_red: Vec<(Member, String)> = to_say(results, &say_at, now)
+    let mut was_red: Vec<(Member, String)> = to_say(&first, &say_at, now)
         .into_iter()
         .map(|(_, m, l)| (m.clone(), l.area.clone()))
         .collect();
     let mut doubted: Vec<Member> = was_red.iter().map(|(m, _)| m.clone()).collect();
     doubted.dedup();
+    // One left alone at the first look may be past its time at the second.
+    for (m, areas) in settling(&first) {
+        was_red.extend(areas.into_iter().map(|area| (m.clone(), area)));
+    }
     if !doubted.is_empty() {
         // A second look that got no report says nothing about what the first one read.
         // Nor does a service it couldn't check.
@@ -669,7 +747,31 @@ pub(crate) fn tell(
             }
         }
     }
-    let results = &*results;
+    let results = &told_from(results);
+    let settling = settling(results);
+    let left: Vec<String> = settling
+        .iter()
+        .map(|(m, areas)| {
+            let whose = if *m == own_member {
+                "Your".into()
+            } else {
+                format!("{}'s", m.agent)
+            };
+            peers::settling_note(&whose, areas)
+        })
+        .collect();
+    let waiting_to_settle: Vec<String> = settling
+        .iter()
+        .flat_map(|(m, areas)| areas.iter().map(|area| format!("{} {area}", m.agent)))
+        .collect();
+    // Time in which a line is left alone isn't time it was green.
+    for (m, lines) in results {
+        for line in lines.iter().filter(|l| left_alone(l)) {
+            if let Some(since) = green.get_mut(&key(&m.agent, line)) {
+                *since = now;
+            }
+        }
+    }
     let mut fresh = to_say(results, &say_at, now);
     fresh.retain(|(key, _, _)| !unresolved.contains_key(key));
     let mut cleared = news(results, &told).1;
@@ -838,29 +940,44 @@ pub(crate) fn tell(
         let read = results
             .iter()
             .filter(|(m, lines)| m.ssh.is_some() && lines.iter().any(|l| l.area == "lanes"));
-        let mut agents = Vec::new();
+        let (mut agents, mut unsettled) = (Vec::new(), Vec::new());
         for (m, lines) in read {
-            agents.push(m.agent.as_str());
+            if lines.iter().any(left_alone) {
+                unsettled.push(m.agent.as_str());
+            } else {
+                agents.push(m.agent.as_str());
+            }
             if m.agent != target {
                 let login = login_clearance(&m.agent);
                 let red = lines
                     .iter()
-                    .filter(|l| !l.ok || l.unread && l.problem.is_some())
+                    .filter(|l| !l.ok || left_alone(l) || l.unread && l.problem.is_some())
                     .filter(|l| !l.problem.as_deref().is_some_and(at_login))
                     .map(|l| key(&m.agent, l))
                     .chain(unread(&login, results).then_some(login));
                 let missing = lines
                     .iter()
-                    .filter(|l| l.unread && (!l.ok || l.problem.is_none()))
+                    .filter(|l| l.unread && (!l.ok || left_alone(l) || l.problem.is_none()))
                     .map(|l| l.area.clone());
                 reads.observe(&m.agent, run.read_ms, red, missing, |k| unread(k, results));
             }
         }
-        agents.is_empty()
-            || (reads.save(&own).is_ok() && peers::told(&own, &agents, now_ms()).is_ok())
+        if agents.is_empty() && unsettled.is_empty() {
+            return true;
+        }
+        let now = now_ms();
+        reads.save(&own).is_ok()
+            && peers::told(&own, &agents, now).is_ok()
+            && peers::told_but_settling(&own, &unsettled, now).is_ok()
     };
     let record_probe = || {
-        if run.probe
+        if settling.iter().any(|(m, _)| *m == own_member) {
+            // So the daemon's own run comes soon, and tells what is still red.
+            match std::fs::remove_file(peers::doctor_probed(&own)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            }
+        } else if run.probe
             && results
                 .iter()
                 .any(|(m, lines)| m == own_member && lines.iter().any(|l| l.probed))
@@ -880,6 +997,7 @@ pub(crate) fn tell(
             return receipt_failed(
                 target,
                 &fresh,
+                &left,
                 &format!("cannot lock doctor notice state: {error}"),
                 send,
             );
@@ -900,7 +1018,7 @@ pub(crate) fn tell(
             "cleared": cleared.len(), "told_meanwhile": true});
     }
     if let Some(error) = receipt_error {
-        return receipt_failed(target, &fresh, &error, send);
+        return receipt_failed(target, &fresh, &left, &error, send);
     }
     if fresh.is_empty()
         && cleared.is_empty()
@@ -927,7 +1045,7 @@ pub(crate) fn tell(
             gap_error = Some(error);
         }
         return json!({"agent": target, "sent": false, "new_red": 0, "cleared": 0,
-            "recorded": recorded.is_ok() && gap_error.is_none(), "error":gap_error});
+            "settling": waiting_to_settle, "recorded": recorded.is_ok() && gap_error.is_none(), "error":gap_error});
     }
     let waiting = starting.len();
     let restart = restarted.filter(|_| waiting > 0).map(|at| (at, starting));
@@ -1050,6 +1168,7 @@ pub(crate) fn tell(
                     batch_repaired,
                     &earlier,
                     if has_gap { None } else { restart.clone() },
+                    &left,
                     &whole,
                 )
             });
@@ -1200,7 +1319,7 @@ pub(crate) fn tell(
     errors.dedup();
     let complete = errors.is_empty();
     json!({"agent": target, "sent": sent > 0, "new_red": fresh.len(), "cleared": cleared.len(),
-        "starting": waiting, "recorded": complete && saved.is_ok(),
+        "starting": waiting, "settling": waiting_to_settle, "recorded": complete && saved.is_ok(),
         "error":(!complete).then(||if sent == 0 { errors.join("; ") }
             else {format!("{sent} notice deliveries accepted; {}", errors.join("; "))})})
 }
@@ -1370,7 +1489,15 @@ mod tests {
         assert_eq!(fresh.len(), 1);
         assert!(cleared.is_empty());
         assert_eq!(
-            message(&fresh, &cleared, &[], &told, None, "`ouro-v2 doctor --all`"),
+            message(
+                &fresh,
+                &cleared,
+                &[],
+                &told,
+                None,
+                &[],
+                "`ouro-v2 doctor --all`"
+            ),
             "Doctor: 1 red line(s) for you. Reminders after 6 hours skip fixes that need a person or have an open owner. You'll hear once a line has stayed green for 3 hours. One that is red again sooner for the same problem is counted until the next reminder, unless it is about messages.\n\
              - slugger imessage: latest message 12 min ago, no reply. Fix (agent-runnable): answer the person\n\
              The whole picture: `ouro-v2 doctor --all`."
@@ -4677,5 +4804,268 @@ mod tests {
             assert_eq!(now["slugger mail: off"]["since_ms"], at);
             assert_eq!(turns(&runs, 3 * HOUR, found), later);
         }
+    }
+
+    /// The agent itself, and a peer that `--all` reads over ssh.
+    fn own_and_peer() -> [Member; 2] {
+        let mut peer = member("far");
+        peer.ssh = Some("box".into());
+        [member("slugger"), peer]
+    }
+
+    /// A report of `m`, whose daemon has been up for `up` minutes.
+    fn up(m: &Member, up: u64, mut lines: Vec<Line>) -> Read {
+        lines.insert(0, line("lanes", true, "ok"));
+        lines[0].up_ms = Some(up * MINUTE);
+        vec![(m.clone(), lines)]
+    }
+
+    fn connecting() -> Line {
+        let mut line = line("teams", false, "sense-teams isn't connected");
+        line.settles = true;
+        line
+    }
+
+    fn refused() -> Line {
+        line("mail", false, "the sign-in was refused")
+    }
+
+    /// The times in `state/events/<name>.json`, each `by` minutes earlier from now on.
+    fn age_events(runs: &Runs, name: &str, by: u64) {
+        let root = member("slugger").local_root(Some(runs.home.path()));
+        let path = root.join("state/events").join(format!("{name}.json"));
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let mut kept: BTreeMap<String, Value> = serde_json::from_slice(&bytes).unwrap();
+        for value in kept.values_mut() {
+            let earlier = |at: &Value| json!(at.as_u64().unwrap() - by * MINUTE);
+            match value.as_object_mut() {
+                Some(times) => times.values_mut().for_each(|at| *at = earlier(at)),
+                None => *value = earlier(value),
+            }
+        }
+        std::fs::write(&path, serde_json::to_string(&kept).unwrap()).unwrap();
+    }
+
+    /// Runs over `found`, `minutes` after the run before, and answers what that sent.
+    fn sent(runs: &Runs, minutes: u64, found: &Read) -> Vec<String> {
+        age_events(runs, "doctor-settling", minutes);
+        let before = runs.sent.borrow().len();
+        turns(runs, minutes * MINUTE, found);
+        runs.sent.borrow()[before..].to_vec()
+    }
+
+    #[test]
+    fn a_line_that_clears_once_its_daemon_has_settled_starts_no_turn() {
+        for m in own_and_peer() {
+            let runs = runs();
+            assert_eq!(sent(&runs, 0, &up(&m, 1, vec![connecting()])), [""; 0]);
+            assert_eq!(sent(&runs, 15, &up(&m, 16, vec![])), [""; 0]);
+            assert_eq!(sent(&runs, 300, &up(&m, 316, vec![])), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn a_line_still_red_once_its_daemon_has_settled_is_told_by_the_next_run() {
+        for m in own_and_peer() {
+            let runs = runs();
+            let found = up(&m, 9, vec![connecting()]);
+            let did = runs.run(None, &found, &found);
+            assert_eq!(did["settling"], json!([format!("{} teams", m.agent)]));
+            assert_eq!((&did["sent"], &did["new_red"]), (&json!(false), &json!(0)));
+            let told = sent(&runs, 1, &up(&m, 10, vec![connecting()]));
+            assert_eq!(told.len(), 1, "{}", m.agent);
+            assert!(told[0].contains("teams: sense-teams isn't connected"));
+            assert!(!told[0].contains("only just started"), "{}", told[0]);
+        }
+    }
+
+    /// Whichever run leaves a line of its own alone, the daemon's own comes ten looks later.
+    #[test]
+    fn the_daemon_reads_its_own_doctor_again_soon_after_a_line_was_left_alone() {
+        let looks = |lines: Vec<Line>, probe: bool| {
+            let runs = runs();
+            let m = member("slugger");
+            let root = m.local_root(Some(runs.home.path()));
+            let mut found = up(&m, 1, lines);
+            found[0].1[0].probed = true;
+            runs.probe.set(true);
+            sent(&runs, 0, &up(&m, 600, vec![]));
+            std::fs::write(peers::doctor_probed(&root), "").unwrap();
+            runs.probe.set(probe);
+            sent(&runs, 0, &found);
+            let mut watch = peers::OwnDoctorWatch::default();
+            let now = SystemTime::now();
+            (1..=60).find(|n| watch.check(&root, now + Duration::from_secs(60 * n)))
+        };
+        for probe in [false, true] {
+            assert_eq!(looks(vec![connecting()], probe), Some(10));
+            assert!(looks(vec![], probe) > Some(30));
+        }
+    }
+
+    /// The scheduled `--all` comes every 15 minutes and keeps the peer watch away. Should it stop
+    /// coming, the watch soon reads the peer itself.
+    #[test]
+    fn a_peer_with_a_line_left_alone_is_kept_from_the_watch_for_20_minutes() {
+        let [_, peer] = own_and_peer();
+        let kept_for = |lines: Vec<Line>| {
+            let runs = runs();
+            let before = now_ms();
+            sent(&runs, 0, &up(&peer, 1, lines));
+            let root = member("slugger").local_root(Some(runs.home.path()));
+            let told = std::fs::read(root.join("state/events/doctor-told.json")).unwrap();
+            let told: Value = serde_json::from_slice(&told).unwrap();
+            let until = told["far"].as_u64().unwrap() + peers::READ_EVERY.as_millis() as u64;
+            let left = until - before;
+            left / MINUTE
+        };
+        assert_eq!(kept_for(vec![connecting()]), 20);
+        assert_eq!(kept_for(vec![refused()]), 30);
+    }
+
+    #[test]
+    fn a_fault_the_start_does_not_explain_is_told_at_once_and_says_what_was_left_out() {
+        for m in own_and_peer() {
+            let runs = runs();
+            let whose = if m.ssh.is_none() { "Your" } else { "far's" };
+            let mut unanswered = connecting();
+            unanswered.area = "telegram".into();
+            unanswered.says = "a message has no reply".into();
+            let mut failed = connecting();
+            failed.area = "imessage".into();
+            failed.about_messages = true;
+            let found = vec![connecting(), refused(), unanswered, failed];
+            let told = sent(&runs, 0, &up(&m, 1, found));
+            assert_eq!(told.len(), 1);
+            assert!(told[0].contains("3 red line(s)"), "{}", told[0]);
+            for area in ["mail", "telegram", "imessage"] {
+                let red = format!("- {} {area}: ", m.agent);
+                assert!(told[0].contains(&red), "{}", told[0]);
+            }
+            assert!(!told[0].contains("- teams"), "{}", told[0]);
+            let note = format!(
+                "{whose} daemon had only just started, so red lines that the start explains \
+                 aren't in this list: teams."
+            );
+            assert!(told[0].contains(&note), "{}", told[0]);
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_keeps_restarting_gets_the_wait_once() {
+        for m in own_and_peer() {
+            let runs = runs();
+            let young = up(&m, 2, vec![connecting()]);
+            assert_eq!(sent(&runs, 0, &young), [""; 0]);
+            assert_eq!(sent(&runs, 5, &young), [""; 0]);
+            // Nothing is red at one of the looks, and the wait still counts from the first.
+            assert_eq!(sent(&runs, 2, &up(&m, 1, vec![])), [""; 0]);
+            assert_eq!(sent(&runs, 4, &young).len(), 1, "{}", m.agent);
+
+            // Once it has stayed up, another restart gets a wait of its own.
+            assert_eq!(sent(&runs, 15, &up(&m, 17, vec![])), [""; 0]);
+            let mut other = connecting();
+            other.area = "voice".into();
+            assert_eq!(sent(&runs, 15, &up(&m, 1, vec![other])), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn a_line_told_before_the_restart_is_neither_told_again_nor_called_cleared() {
+        for m in own_and_peer() {
+            let runs = runs();
+            let day = 24 * 60;
+            assert_eq!(sent(&runs, 0, &up(&m, day, vec![connecting()])).len(), 1);
+            assert_eq!(sent(&runs, 15, &up(&m, 1, vec![connecting()])), [""; 0]);
+            let kept: Value =
+                serde_json::from_slice(&std::fs::read(said(runs.home.path())).unwrap()).unwrap();
+            let kept = kept.as_object().unwrap().values().next().unwrap();
+            assert!(kept["green_ms"].is_null(), "{kept}");
+            assert_eq!(sent(&runs, 15, &up(&m, 16, vec![connecting()])), [""; 0]);
+
+            // Time left alone isn't time green, so what was green before doesn't add up.
+            assert_eq!(sent(&runs, 15, &up(&m, 31, vec![])), [""; 0]);
+            assert_eq!(sent(&runs, 170, &up(&m, 1, vec![connecting()])), [""; 0]);
+            assert_eq!(sent(&runs, 15, &up(&m, 16, vec![connecting()])), [""; 0]);
+            assert_eq!(sent(&runs, 15, &up(&m, 31, vec![])), [""; 0]);
+            let cleared = sent(&runs, 180, &up(&m, 211, vec![]));
+            assert_eq!(cleared.len(), 1);
+            assert!(
+                cleared[0].contains("teams: no longer listed"),
+                "{}",
+                cleared[0]
+            );
+        }
+    }
+
+    /// Another problem told of the same area isn't called green while this one is left alone.
+    #[test]
+    fn an_area_with_a_line_left_alone_is_not_called_green() {
+        for m in own_and_peer() {
+            let runs = runs();
+            let mut other = connecting();
+            (other.says, other.settles) = ("its token was refused".into(), false);
+            assert_eq!(sent(&runs, 0, &up(&m, 600, vec![other])).len(), 1);
+            assert_eq!(sent(&runs, 15, &up(&m, 1, vec![connecting()])), [""; 0]);
+            let young = up(&m, 2, vec![connecting()]);
+            let told = sent(&runs, 300, &young);
+            assert_eq!(told.len(), 1);
+            assert!(told[0].contains("not proven green"), "{}", told[0]);
+        }
+    }
+
+    /// The daemon's ten minutes can end, or it can restart, between the two looks.
+    #[test]
+    fn the_second_look_judges_the_wait_anew() {
+        for m in own_and_peer() {
+            let both = vec![connecting(), refused()];
+            let (young, old) = (up(&m, 9, both.clone()), up(&m, 10, both));
+            for (first, then, lines) in [(&young, &old, 2), (&old, &young, 1)] {
+                let runs = runs();
+                runs.run(None, first, then);
+                let told = runs.sent.borrow()[0].clone();
+                assert!(told.contains(&format!("{lines} red line(s)")), "{told}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wait_that_cannot_be_saved_is_not_given() {
+        for m in own_and_peer() {
+            let runs = runs();
+            let root = member("slugger").local_root(Some(runs.home.path()));
+            std::fs::create_dir_all(root.join("state/events/doctor-settling.json")).unwrap();
+            let young = up(&m, 1, vec![connecting()]);
+            assert_eq!(sent(&runs, 0, &young).len(), 1, "{}", m.agent);
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_say_how_long_it_is_up_gets_no_wait() {
+        for m in own_and_peer() {
+            let runs = runs();
+            let mut found = up(&m, 1, vec![connecting()]);
+            found[0].1[0].up_ms = None;
+            assert_eq!(sent(&runs, 0, &found).len(), 1);
+        }
+    }
+
+    /// After a reboot the services still starting are named as before.
+    #[test]
+    fn after_a_reboot_only_what_the_daemons_start_explains_is_left_out() {
+        let m = member("slugger");
+        let runs = runs();
+        sent(&runs, 0, &up(&m, 600, vec![]));
+        let young = up(&m, 1, vec![connecting(), refused()]);
+        let did = runs.run(Some(now_ms() + MINUTE), &young, &young);
+        assert_eq!(did["starting"], 1, "{did}");
+        let told = runs.sent.borrow()[0].clone();
+        assert!(
+            told.contains("maybe still starting: slugger mail."),
+            "{told}"
+        );
+        assert!(told.contains("aren't in this list: teams."), "{told}");
     }
 }
