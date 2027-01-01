@@ -52,6 +52,22 @@ esac
 }
 
 describe("edge benchmark workflow", () => {
+  it("lets main ask for one Mac at a time, and never drops a run that has started there", () => {
+    const concurrency = workflow.split("\nconcurrency:\n")[1].split("\n\n")[0]
+    const read = (key: string) => concurrency.match(new RegExp(`^  ${key}: (.+)$`, "m"))![1]
+    const group = read("group").replace("${{ github.workflow }}-", "").replace(/^\$\{\{ | \}\}$/g, "")
+    const inGroup = (event: string, number: string, run: string) => group.split(" || ").map((choice) => {
+      const [value, when] = choice.split(" && ").reverse()
+      if (when && !enabled(`if: ${when}`, { "github.event_name": event })) return ""
+      return value.startsWith("'") ? value.slice(1, -1) : { "github.event.pull_request.number": number, "github.run_id": run }[value]!
+    }).find(Boolean)
+    expect(inGroup("push", "", "1")).toBe(inGroup("push", "", "2"))
+    expect(inGroup("pull_request", "7", "1")).toBe(inGroup("pull_request", "7", "2"))
+    expect(new Set([inGroup("push", "", "1"), inGroup("pull_request", "7", "1"), inGroup("pull_request", "8", "1"),
+      inGroup("workflow_dispatch", "", "1"), inGroup("workflow_dispatch", "", "2")]).size).toBe(5)
+    expect(read("cancel-in-progress")).toBe("${{ github.event_name == 'pull_request' }}")
+  })
+
   it("only skips for matching packages of a pull request that changes nothing packed with both outputs", () => {
     expect(bench).toMatch(/^    needs: pack$/m)
     expect(pack).not.toContain("continue-on-error:")
