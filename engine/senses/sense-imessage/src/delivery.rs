@@ -1,7 +1,7 @@
 //! The host owns the logical send. This book owns the individual BlueBubbles posts.
 //! Never hold a SQLite transaction across HTTP: the reservation must survive a kill.
 
-use crate::api::{BlueBubblesApi, ReplyTarget};
+use crate::api::{BlueBubblesApi, ReplyTarget, post_budget, safe_name};
 use crate::format::Bubble;
 use crate::outbound::lock;
 use crate::sent_row::{Content, Sought};
@@ -127,6 +127,16 @@ impl Part {
             .ok_or_else(|| uncertain(&format!("could not identify {label} in the chat")))
     }
 
+    /// How long after a post is reserved its message can still be made. Files sent with their
+    /// text are first given to BlueBubbles, which can take as long as the send itself may.
+    fn window(&self, timeout: Duration) -> Duration {
+        match self {
+            Self::File { .. } | Self::Text { .. } => timeout,
+            Self::Together { files, .. } => timeout + post_budget(files.len()),
+        }
+    }
+
+    /// What the message holds in Messages, with each file under the name BlueBubbles gives it.
     pub(super) fn content(&self) -> Content {
         match self {
             Self::File {
@@ -135,7 +145,7 @@ impl Part {
                 digest,
                 ..
             } => Content::File {
-                name: name.clone(),
+                name: safe_name(name),
                 bytes: *bytes,
                 digest: digest.clone(),
             },
@@ -147,7 +157,7 @@ impl Part {
                         bytes,
                         digest,
                         ..
-                    } => Some((name.clone(), *bytes, digest.clone())),
+                    } => Some((safe_name(name), *bytes, digest.clone())),
                     _ => None,
                 });
                 Content::together(files.collect(), &bubble.text)
@@ -533,7 +543,7 @@ impl Delivery<'_> {
             };
             // A later identical message on another device is not evidence for this request.
             let since = now_ms();
-            let until = since.saturating_add(self.api.timeout().as_millis() as u64);
+            let until = since.saturating_add(part.window(self.api.timeout()).as_millis() as u64);
             let reserved = lock(self.db)
                 .execute(
                     "UPDATE parts SET since=?3,until_ms=?4 WHERE key=?1 AND slot=?2 AND since IS NULL AND guid IS NULL",
@@ -618,7 +628,31 @@ impl Delivery<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::Book;
+    use super::{Book, Part};
+    use crate::format::Bubble;
+    use std::time::Duration;
+
+    #[test]
+    fn files_sent_with_their_text_can_arrive_after_the_time_it_takes_to_hand_them_over() {
+        let file = |index| Part::File {
+            index,
+            name: "map.png".into(),
+            bytes: 1,
+            digest: String::new(),
+        };
+        let bubble = Bubble {
+            text: "Both maps".into(),
+            formatting: vec![],
+        };
+        let apart = [file(0), file(1), Part::Text { index: 0, bubble }];
+        let timeout = Duration::from_secs(15);
+        for part in &apart {
+            assert_eq!(part.window(timeout), timeout);
+        }
+        // Each file adds the 10 s it may take to post.
+        let one = Part::together(&apart).unwrap();
+        assert_eq!(one[0].window(timeout), Duration::from_secs(35));
+    }
 
     #[test]
     fn a_dropped_book_opens_again_while_a_starting_program_still_has_its_files() {

@@ -1804,8 +1804,12 @@ fn a_slow_send_of_files_and_text_together_is_found_by_all_it_held() {
     let folder = tempfile::tempdir().unwrap();
     let mut out = stream_frame(OutboundKind::Message, "trip", "Here are both maps");
     out.stream_id = None;
-    for (name, inside) in [("a.png", "\"north\""), ("b.png", "\"south\"")] {
-        let path = folder.path().join(name);
+    // BlueBubbles leaves the quotes out of the name.
+    for (name, saved, inside) in [
+        ("\"a\".png", "a.png", "\"north\""),
+        ("b.png", "b.png", "\"south\""),
+    ] {
+        let path = folder.path().join(saved);
         std::fs::write(&path, inside).unwrap();
         out.attachments.push(ouro_sense_sdk::AttachmentRef {
             handle: name.into(),

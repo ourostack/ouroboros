@@ -175,6 +175,10 @@ struct BlueBubbles {
     fails_later: Arc<AtomicBool>,
     /// While set, a file isn't answered, and nothing sent after it is taken.
     frozen: Arc<AtomicBool>,
+    /// Whether its Messages helper is gone, so it refuses a combined message before sending it.
+    helper_down: Arc<AtomicBool>,
+    /// How long it takes, the first time, to find the message a reply is for.
+    target_takes: Arc<Mutex<Duration>>,
 }
 
 impl BlueBubbles {
@@ -199,6 +203,9 @@ impl BlueBubbles {
         let (runs, fails) = (Arc::clone(&version), Arc::clone(&fails_later));
         let frozen = Arc::new(AtomicBool::new(false));
         let stuck = Arc::clone(&frozen);
+        let helper_down = Arc::new(AtomicBool::new(false));
+        let target_takes = Arc::new(Mutex::new(Duration::ZERO));
+        let (no_helper, slow) = (Arc::clone(&helper_down), Arc::clone(&target_takes));
         std::thread::spawn(move || {
             let (mut files, mut texts) = (0, 0);
             for mut req in server.incoming_requests() {
@@ -229,6 +236,37 @@ impl BlueBubbles {
                 let file = ["/api/v1/message/multipart", "/api/v1/message/attachment"];
                 while file.contains(&path.as_str()) && stuck.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(5));
+                }
+                let whole = match path.as_str() {
+                    "/api/v1/message/multipart" if no_helper.load(Ordering::SeqCst) => Some((
+                        500,
+                        json!({"status": 500, "message": "Message Send Error", "error": {
+                            "type": "iMessage Error",
+                            "message": "iMessage Private API Helper is not connected!"
+                        }}),
+                    )),
+                    "/api/v1/message/query" => {
+                        let takes = std::mem::take(&mut *slow.lock().unwrap());
+                        std::thread::sleep(takes);
+                        let asked: Value =
+                            serde_json::from_str(&seen.lock().unwrap().last().unwrap().1).unwrap();
+                        Some((
+                            200,
+                            json!({"status": 200, "metadata": {
+                                "offset": 0, "count": 1, "total": 1, "limit": asked["limit"]
+                            }, "data": [
+                                {"guid": "asked-1", "originalROWID": 1, "chats": [{"guid": CHAT}]}
+                            ]}),
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some((status, reply)) = whole {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(reply.to_string())
+                            .with_status_code(tiny_http::StatusCode(status)),
+                    );
+                    continue;
                 }
                 if let Some((status, data)) = answer {
                     let reply = json!({"status": status, "data": data}).to_string();
@@ -274,6 +312,8 @@ impl BlueBubbles {
             version,
             fails_later,
             frozen,
+            helper_down,
+            target_takes,
         }
     }
 
@@ -518,7 +558,10 @@ fn a_combined_message_that_may_have_gone_is_never_sent_again_apart() {
         bb.together.store(status, Ordering::SeqCst);
         let handler = bb.handler();
         let message = message_with("k-cap", "Your package came", &[("box.png", &photo)]);
-        assert!(handler.outbound(message.clone()).is_err());
+        let first = handler.outbound(message.clone()).unwrap_err();
+        if status == 502 {
+            assert_eq!(first.code, code::UNCONFIRMED, "{first:?}");
+        }
         assert_eq!(
             handler.recover_outbound(message).unwrap_err().code,
             code::UNCONFIRMED
@@ -527,6 +570,39 @@ fn a_combined_message_that_may_have_gone_is_never_sent_again_apart() {
         let tries = |end: &str| calls.iter().filter(|(p, _)| p.ends_with(end)).count();
         assert_eq!(tries("/message/multipart"), 1);
         assert_eq!(tries("/message/attachment") + tries("/message/text"), 0);
+    }
+}
+
+#[test]
+fn a_combined_message_refused_without_the_messages_helper_goes_once_it_is_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("staged.png");
+    std::fs::write(&photo, PNG).unwrap();
+    let bb = BlueBubbles::start();
+    bb.helper_down.store(true, Ordering::SeqCst);
+    let handler = bb.handler();
+    let message = message_with("k-cap", "Your package came", &[("box.png", &photo)]);
+    let refused = handler.outbound(message.clone()).unwrap_err();
+    assert_eq!(refused.data, Some(json!({"nothing_sent": true})));
+
+    bb.helper_down.store(false, Ordering::SeqCst);
+    let receipt = handler.outbound(message).unwrap();
+    assert_eq!(receipt.external_message_id, "bb-both-1");
+}
+
+/// Asking whether they can go as one would leave too little of the send's time to post.
+#[test]
+fn a_photo_and_caption_go_apart_when_finding_the_message_they_answer_took_long() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("staged.png");
+    std::fs::write(&photo, PNG).unwrap();
+    for (takes, primary) in [(0, "bb-both-1"), (1_800, "bb-text-1")] {
+        let bb = BlueBubbles::start();
+        *bb.target_takes.lock().unwrap() = Duration::from_millis(takes);
+        let mut message = message_with("k-cap", "Your package came", &[("box.png", &photo)]);
+        message.in_reply_to = Some("asked-1".into());
+        let receipt = bb.handler().outbound(message).unwrap();
+        assert_eq!(receipt.external_message_id, primary);
     }
 }
 
