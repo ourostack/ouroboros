@@ -72,7 +72,7 @@ const REMINDED_SKIP: &str =
     "the call before it was held for you to read something. Make this one again if it still fits";
 
 /// Result text for a change skipped because the job was told something its turn hasn't read.
-const TOLD_SKIP: &str = "this did not run: the conversation this job came from said something new. \
+const TOLD_SKIP: &str = "this did not run: something new came for this job, or it was cancelled. \
     Read it when it comes, then re-plan. If you are a sub-agent it won't come to you: change \
     nothing more, and end with what is done and what is left";
 
