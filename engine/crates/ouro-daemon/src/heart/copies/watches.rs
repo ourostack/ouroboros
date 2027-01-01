@@ -160,10 +160,12 @@ impl Copies {
             if cancelled.contains(&id) {
                 continue;
             }
-            if task
-                .as_ref()
-                .is_some_and(|t| matches!(t.body.status.as_str(), "running" | "interrupted"))
-            {
+            if task.as_ref().is_some_and(|t| {
+                matches!(
+                    t.body.status.as_str(),
+                    "running" | "interrupted" | "cancelled"
+                )
+            }) {
                 continue;
             }
             let local = known
@@ -180,11 +182,6 @@ impl Copies {
                         task: task.body.clone(),
                         source: None,
                     });
-            if task.as_ref().is_some_and(|t| t.body.status == "cancelled")
-                && watch.task.status != "cancelled"
-            {
-                continue;
-            }
             let mine = task.as_ref().and_then(|t| t.body.machine_id.as_deref())
                 == Some(self.place.machine.as_str());
             let new_owner = local_watch
