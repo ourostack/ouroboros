@@ -18,6 +18,7 @@ const { parseChangeNote } = require("./release-version.cjs")
 const { validatePackageAssets } = require("./package-assets.cjs")
 const { validateTrustedPublisherLocalContract } = require("./npm-trusted-publishers.cjs")
 const { validateIntentionalDebtFile, validDateOnly } = require("./intentional-debt-gate.cjs")
+const { runQuickGates } = require("./quick-gates.cjs")
 
 function splitLines(output) {
   return output
@@ -37,6 +38,11 @@ function parseArgs(argv) {
       }
       options.baseRef = next
       index += 1
+      continue
+    }
+    // For CI, whose `static-checks` job runs the quick gates: a failed preflight there cancels the tests too.
+    if (arg === "--static-checked") {
+      options.staticChecked = true
       continue
     }
     throw new Error(`unknown argument: ${arg}`)
@@ -669,6 +675,12 @@ function runReleasePreflight(options = {}, deps = {}) {
     errors.push(...trustedPublisherResult.errors)
   } else {
     messages.push(...trustedPublisherResult.messages)
+  }
+
+  if (!options.staticChecked) {
+    const quickGates = (deps.runQuickGatesImpl ?? runQuickGates)()
+    messages.push(...quickGates.messages)
+    errors.push(...quickGates.errors)
   }
 
   return {

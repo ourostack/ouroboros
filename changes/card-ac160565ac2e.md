@@ -1,0 +1,1 @@
+Internal: `npm run release:preflight` now also runs the two source gates that a pull request most often failed in CI (a limit with no origin, and text cut short with nothing said), so a change is fixed before the push instead of two minutes after it. Nothing changes for people who use Ouro.

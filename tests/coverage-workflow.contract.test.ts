@@ -296,8 +296,11 @@ describe("coverage workflow contract", () => {
     )
 
     expect(workflow).toContain("Release preflight (PRs only)")
-    expect(workflow).toContain('npm run release:preflight -- --base-ref "origin/${{ github.base_ref }}"')
+    expect(workflow).toContain('npm run release:preflight -- --base-ref "origin/${{ github.base_ref }}" --static-checked')
     expect(packageJson).toContain('"release:preflight": "node scripts/release-preflight.cjs"')
+    // What --static-checked leaves out, the static-checks job has to run.
+    expect(workflow).toContain("run: node .github/scripts/coverage-gate-sharded.cjs static")
+    expect(JSON.parse(packageJson).scripts.lint).toContain("node scripts/quick-gates.cjs")
   })
 
   it("releases for packaged skill changes, and says when a change publishes nothing", () => {
