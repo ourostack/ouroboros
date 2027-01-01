@@ -50,8 +50,8 @@ pub fn made_here(store: &ArcStore, task: &ScheduledTask, ctx: &ToolContext) -> b
 /// Says whom an alarm wakes, for the turn that asks, when it only wakes the job that set it.
 pub type Wakes = dyn Fn(&ScheduledTask, &ToolContext) -> Option<String> + Send + Sync;
 
-/// Reads which work an alarm is for, and whom it wakes. Whether a `track/slug` is a card is for the caller to say,
-/// because `and/or`, `src/main.rs` and a repository's name look the same.
+/// Reads which work an alarm is for, and whom it wakes. Whether a `track/slug` is a card is for the
+/// caller to say, because `and/or`, `src/main.rs` and a repository's name look the same.
 pub struct Names<'a> {
     pub redactor: &'a SecretRedactor,
     pub is_card: &'a dyn Fn(&str) -> bool,

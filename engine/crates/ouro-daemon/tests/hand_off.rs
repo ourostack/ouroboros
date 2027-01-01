@@ -1265,9 +1265,18 @@ fn a_task_that_only_wakes_its_job_says_so_in_every_list() {
         assert!(said.as_str().is_some_and(|s| s.contains(&job)), "{said}");
     }
     // Another machine has the tasks and no record of the job.
-    w.arc().set_machine("laptop").unwrap();
+    let arc = w.arc();
+    arc.set_machine("laptop").unwrap();
+    let kind = ouro_arc::KIND_HAND_OFFS;
+    let record = arc.get_record(kind, &id).unwrap().unwrap();
+    arc.delete_record(kind, &id, record.generation).unwrap();
     for said in said_to_wake(&w, Trust::Family) {
         assert!(said.as_str().is_some_and(|s| s.contains(&job)), "{said}");
+    }
+    arc.cancel_scheduled_task(&id).unwrap();
+    let nobody = format!("nobody: handed-off job `{id}` was cancelled");
+    for said in said_to_wake(&w, Trust::Family) {
+        assert!(said.as_str().is_some_and(|s| s.contains(&nobody)), "{said}");
     }
 
     let mut repeats = once.clone();
@@ -1313,6 +1322,7 @@ fn a_task_whose_job_stopped_early_is_not_said_to_wake_it() {
 fn a_guest_is_told_which_job_a_task_wakes_only_when_it_may_see_the_job() {
     let once = json!({"title": "Look", "prompt": "Fix boats/dock#7.", "in_minutes": 60});
     let w = world(waiter("schedule_task", once, "nothing says this"));
+    w.arc().set_machine("mini").unwrap();
     let (made, is_error) = w.hand_off_as(Trust::Friend, &comparison());
     assert!(!is_error, "{made}");
     let made: Value = serde_json::from_str(&made).unwrap();
@@ -1325,6 +1335,11 @@ fn a_guest_is_told_which_job_a_task_wakes_only_when_it_may_see_the_job() {
         let said = said.as_str().unwrap();
         assert!(said.starts_with("only the handed-off job that set it"));
         assert!(!said.contains("handoff-"), "{said}");
+    }
+    // A copied database has the job's record, and a guest's task doesn't name the job's session.
+    w.arc().set_machine("laptop").unwrap();
+    for said in said_to_wake(&w, Trust::Family) {
+        assert!(said.as_str().is_some_and(|s| s.contains(id)), "{said}");
     }
 }
 

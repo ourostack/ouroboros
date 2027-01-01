@@ -389,12 +389,18 @@ pub(crate) fn woke(
     })
 }
 
-/// The job that goes on when each of `tasks` is due, by the task's id, as [`woke`] decides it.
-/// Another machine's job has no record here, so its session and its own task say it instead.
+/// The job that waits for a task, or that was cancelled while it did.
+pub(crate) struct Waiting {
+    job: String,
+    cancelled: bool,
+}
+
+/// The job that each of `tasks` is for and nothing else, by the task's id, as [`woke`] decides it.
+/// Another machine's job may have no record here, or an old one, so its own task is asked too.
 pub(crate) fn woken(
     arc: &ArcStore,
     tasks: &[ScheduledTask],
-) -> ouro_arc::Result<HashMap<String, String>> {
+) -> ouro_arc::Result<HashMap<String, Waiting>> {
     let jobs = arc.list(KIND_HAND_OFFS)?.into_iter();
     let jobs: Vec<(String, HandOff)> = jobs
         .filter_map(|rec| Some((rec.id, serde_json::from_value(rec.body).ok()?)))
@@ -402,31 +408,36 @@ pub(crate) fn woken(
     let elsewhere = arc.elsewhere();
     let mut woken = HashMap::new();
     for task in tasks {
-        let job = if elsewhere(task.machine_id.as_deref()) {
-            let made_in = task.created_by_session.as_deref().and_then(job_in);
-            let Some(id) = made_in.filter(|id| is_job(id)) else {
-                continue;
-            };
-            let going = ["active", "running", TASK_WATCHING, TASK_PAUSED, "cancelled"];
-            let goes_on = is_own(id, &HandOff::default(), task)
-                && arc
-                    .get_scheduled_task(id)?
-                    .is_some_and(|t| going.contains(&t.body.status.as_str()));
-            goes_on.then_some(id)
-        } else {
-            let own = jobs.iter().find(|(id, job)| is_own(id, job, task));
-            own.filter(|(_, job)| !job.is_over())
-                .map(|(id, _)| id.as_str())
+        let away = elsewhere(task.machine_id.as_deref());
+        let made_in = || {
+            let id = task.created_by_session.as_deref().and_then(job_in)?;
+            (away && is_job(id) && is_own(id, &HandOff::default(), task)).then_some(id)
         };
-        if let Some(id) = job {
-            woken.insert(task.id.clone(), id.to_string());
+        let kept = jobs.iter().find(|(id, job)| is_own(id, job, task));
+        let Some(id) = kept.map(|(id, _)| id.as_str()).or_else(made_in) else {
+            continue;
+        };
+        let Some(job) = arc.get_scheduled_task(id)?.map(|t| t.body) else {
+            continue;
+        };
+        let cancelled = job.status == "cancelled";
+        let goes_on = !kept.is_some_and(|(_, job)| job.is_over())
+            && if away {
+                ["active", "running", TASK_WATCHING, TASK_PAUSED].contains(&job.status.as_str())
+            } else {
+                !elsewhere(job.machine_id.as_deref())
+            };
+        if cancelled || goes_on {
+            let job = id.to_string();
+            woken.insert(task.id.clone(), Waiting { job, cancelled });
         }
     }
     Ok(woken)
 }
 
-/// How a list says that a task only wakes `job`, which it names to a turn that may see that job.
-pub(crate) fn wakes_only(arc: &ArcStore, job: &str, ctx: &ToolContext) -> String {
+/// How a list says that a task is only for a job, which it names to a turn that may see that job.
+pub(crate) fn wakes_only(arc: &ArcStore, waiting: &Waiting, ctx: &ToolContext) -> String {
+    let job = waiting.job.as_str();
     let seen = || {
         let task = arc.get_scheduled_task(job).ok().flatten()?.body;
         let here = ouro_hands::alarms::visible_chat(arc, ctx)
@@ -440,6 +451,9 @@ pub(crate) fn wakes_only(arc: &ArcStore, job: &str, ctx: &ToolContext) -> String
     } else {
         "the handed-off job that set it".into()
     };
+    if waiting.cancelled {
+        return format!("nobody: {who} was cancelled, so this starts nothing");
+    }
     format!("only {who}, which goes on with the prompt; no separate work starts")
 }
 
