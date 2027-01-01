@@ -1066,8 +1066,11 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
         let calls = bb_calls.lock().unwrap();
         calls
             .iter()
-            .filter(|(u, _)| u.starts_with("/api/v1/message/"))
-            .filter(|(_, b)| b["chatGuid"].is_string())
+            .filter(|(u, _)| {
+                ["text", "attachment", "react"]
+                    .iter()
+                    .any(|send| u.starts_with(&format!("/api/v1/message/{send}")))
+            })
             .count()
     };
     let before = sends();
