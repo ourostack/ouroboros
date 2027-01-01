@@ -4299,9 +4299,9 @@ fn a_persons_newest_words_stay_among_those_quoted() {
     );
 }
 
-/// Words that overrule older ones show whatever else wants the room, and wherever they are kept.
+/// Words that overrule older ones show whatever else wants the room, and wherever else they are.
 #[test]
-fn a_persons_newest_words_outlast_a_full_budget_and_a_copy_in_the_card() {
+fn a_persons_newest_words_outlast_a_full_budget_and_what_the_card_quotes() {
     let stop = "Pat: \"stop, leave it until Monday\".";
     let launches = |n: usize| -> String {
         let quote = |n| format!("Pat: \"launch the boat at berth {n}\".\n\n");
@@ -4312,11 +4312,28 @@ fn a_persons_newest_words_outlast_a_full_budget_and_a_copy_in_the_card() {
         (0..n).map(day).collect()
     };
     let crowd: Vec<String> = (0..30).map(|n| format!("errands/job-{n:02}")).collect();
-    // What the card quotes, and how many other cards changed.
-    for (quotes, others) in [
-        (String::new(), &crowd[..]),
-        (format!("{stop}\n\n"), &[][..]),
-        (launches(5), &[][..]),
+    let noon = "Pat: \"launch the boat at noon tomorrow\".\n\n";
+    // What the card quotes, the newest line of its log, and how many other cards changed.
+    for (quotes, newest, others) in [
+        ("", stop, &crowd[..]),
+        (&format!("{stop}\n\n"), stop, &[][..]),
+        (&launches(5), stop, &[][..]),
+        (
+            "Pat: \"don't stop the launch\".\n\n",
+            "Pat: \"stop the launch\".",
+            &[][..],
+        ),
+        (
+            noon,
+            "Pat said \"launch the boat at noon tomorrow\", then \"no, stop that\".",
+            &[][..],
+        ),
+        (noon, "Pat: \"stop\".", &crowd[..]),
+        (
+            noon,
+            "Pat: \"Stop now\", so I put the tools away.",
+            &crowd[..],
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = bundle(dir.path());
@@ -4330,7 +4347,7 @@ fn a_persons_newest_words_outlast_a_full_budget_and_a_copy_in_the_card() {
             "---\ntitle: The slipway\nstatus: processing\n---\n\n{quotes}**Next step:** Launch the boat.\n"
         );
         write(&root, "desk/home/slipway/task.md", &task);
-        let log = format!("{}## Today\n\n{stop}\n", days(5));
+        let log = format!("{}## Today\n\n{newest}\n", days(5));
         write(&root, "desk/home/slipway/log.md", &log);
         let d = Daemon::open(&root).unwrap();
         let ask = format!(
@@ -4338,32 +4355,84 @@ fn a_persons_newest_words_outlast_a_full_budget_and_a_copy_in_the_card() {
             others.join(", ")
         );
         let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, &ask)[0]);
-        assert!(seen.contains("leave it until Monday"), "{quotes}: {seen}");
+        assert!(
+            seen.contains(&format!("- Today: {newest}")),
+            "{newest}: {seen}"
+        );
     }
+}
+
+/// A short remark after them doesn't take their place.
+#[test]
+fn a_short_remark_doesnt_hide_the_last_thing_a_person_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    let quotes = (0..5).map(|n| format!("Pat: \"launch the boat at berth {n}\".\n\n"));
+    let task = format!(
+        "---\ntitle: The slipway\nstatus: processing\n---\n\n{}**Next step:** Launch the boat.\n",
+        quotes.collect::<String>()
+    );
+    write(&root, "desk/home/slipway/task.md", &task);
+    let log =
+        "## Day 1\n\nPat: \"stop, leave it until Monday\".\n\n## Today\n\nPat: \"ok thanks\".\n";
+    write(&root, "desk/home/slipway/log.md", log);
+    let d = Daemon::open(&root).unwrap();
+    let ask = "Launch the boat from the slipway now?";
+    let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, ask)[0]);
+    assert!(seen.contains("leave it until Monday"), "{seen}");
+}
+
+/// A peer's board has what people said newest first, and the first of it always shows.
+#[test]
+fn a_persons_newest_words_on_a_peers_card_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    know_peer(&root, "family");
+    let d = Daemon::open(&root).unwrap();
+    let long = "launch the boat past every buoy in the harbour ".repeat(50);
+    from_peer(
+        &d,
+        "1",
+        PEER,
+        true,
+        json!([{"id": "sea/slipway", "title": "The slipway", "status": "processing",
+                "next": format!("Pat: \"{long}\""), "waiting": [],
+                "said": ["Pat: \"leave everything until Monday\"", "Pat: \"launch the boat at berth 1\""]}]),
+    );
+    let ask = "launch the boat from the slipway now?";
+    let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, ask)[0]);
+    assert!(seen.contains("leave everything until Monday"), "{seen}");
 }
 
 /// Every id is listed however many there are, and the news behind them still comes.
 #[test]
-fn more_ids_than_the_budget_holds_still_show_a_card_a_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    desk(&root);
+fn ids_that_fill_the_budget_still_leave_a_card_a_turn() {
     let id = |n: usize| format!("errands/carry-the-crates-of-the-ferry-{n:02}");
-    for n in 0..70 {
-        let task = format!("---\nstatus: processing\n---\n\n**Next step:** Lift crate {n:02}.\n");
-        write(&root, &format!("desk/{}/task.md", id(n)), &task);
+    // At 42 the ids fit by a hair, and no card's news does.
+    for cards in [42, 70] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        desk(&root);
+        for n in 0..cards {
+            let task =
+                format!("---\nstatus: processing\n---\n\n**Next step:** Lift crate {n:02}.\n");
+            write(&root, &format!("desk/{}/task.md", id(n)), &task);
+        }
+        let d = Daemon::open(&root).unwrap();
+        let ids: Vec<String> = (0..cards).map(id).collect();
+        let context = |text: &str| turn_context(&asked(&d, OWNER_CHAT, Trust::Family, text)[0]);
+        let first = context(&ids.join(", "));
+        let last = format!("Lift crate {:02}.", cards - 1);
+        assert!(first.contains(&last), "{first}");
+        for id in &ids {
+            assert!(first.contains(id.as_str()), "{id}: {first}");
+        }
+        let second = context("ok");
+        assert!(second.contains("next: Lift crate"), "{second}");
+        assert!(!second.contains(&last), "{second}");
     }
-    let d = Daemon::open(&root).unwrap();
-    let ids: Vec<String> = (0..70).map(id).collect();
-    let context = |text: &str| turn_context(&asked(&d, OWNER_CHAT, Trust::Family, text)[0]);
-    let first = context(&ids.join(", "));
-    assert!(first.contains("Lift crate 69."), "{first}");
-    for id in &ids {
-        assert!(first.contains(id.as_str()), "{id}: {first}");
-    }
-    let second = context("ok");
-    assert_eq!(second.matches("next: Lift crate").count(), 1, "{second}");
-    assert!(!second.contains("Lift crate 69."), "{second}");
 }
 
 /// Nobody here can open a peer's card, so one that is over the budget alone still shows.

@@ -105,6 +105,10 @@ struct Passage {
     words: Vec<Arc<str>>,
     /// The longest thing it quotes a person saying.
     said: Option<String>,
+    /// It is from the log, or from what a peer's board says people said: the newest comes first.
+    dated: bool,
+    /// It is the last a person said there, which may have changed what they said before.
+    newest: bool,
 }
 
 impl Passage {
@@ -315,7 +319,6 @@ impl Line {
 /// Which of an open card's lines get room first.
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 enum Rank {
-    /// The last a person said on it, which may have changed what they said before.
     Newest,
     /// A person said it, and it fits the topic.
     Said,
@@ -553,9 +556,9 @@ impl OpenCards {
     }
 }
 
-/// The longest thing `line` quotes one of `people` saying: their name, then, in the same
-/// sentence, their words in quotation marks.
-pub(super) fn quote(line: &str, people: &[String]) -> Option<String> {
+/// The longest thing `line` quotes one of `people` saying, of `least` words or more: their name,
+/// then, in the same sentence, their words in quotation marks.
+fn quote(line: &str, people: &[String], least: usize) -> Option<String> {
     let mut sentences = Vec::new();
     let mut named = false;
     // Every second piece is inside quotation marks.
@@ -575,7 +578,7 @@ pub(super) fn quote(line: &str, people: &[String]) -> Option<String> {
     }
     sentences
         .into_iter()
-        .filter(|said| said.split_whitespace().count() > 2)
+        .filter(|said| said.split_whitespace().count() >= least)
         .max_by_key(|said| said.len())
         .map(str::to_string)
 }
@@ -883,6 +886,7 @@ impl Card {
                 text: line.trim_start_matches("## ").to_string(),
                 entry: entry.clone(),
                 file: "log.md",
+                dated: true,
                 ..Passage::default()
             })
         }));
@@ -892,9 +896,12 @@ impl Card {
     /// A peer's card, by what its board says of it.
     fn theirs(theirs: &Theirs, people: &[String]) -> Self {
         let row = &theirs.row;
-        let lines = [&row.next].into_iter().chain(&row.waiting).chain(&row.said);
-        let lines = lines.map(|line| Passage {
+        let lines = [&row.next].into_iter().chain(&row.waiting);
+        let lines = lines.map(|line| (line, false));
+        let lines = lines.chain(row.said.iter().map(|line| (line, true)));
+        let lines = lines.map(|(line, dated)| Passage {
             text: line.trim().to_string(),
+            dated,
             ..Passage::default()
         });
         let whose = format!("{}'s", theirs.who);
@@ -908,7 +915,22 @@ impl Card {
         mut passages: Vec<Passage>,
         people: &[String],
     ) -> Self {
-        passages.retain(|p| p.text.split_whitespace().count() > 3);
+        // Two words in quotes are seldom an instruction, but the last ones may be "stop": they count
+        // beside the last that are longer.
+        let (mut short, mut long) = (false, false);
+        for p in &mut passages {
+            p.said = quote(&p.text, people, 3);
+            if !p.dated || long {
+                continue;
+            }
+            long = p.said.is_some();
+            if !long && !short {
+                p.said = quote(&p.text, people, 1);
+                short = p.said.is_some();
+            }
+            p.newest = p.said.is_some();
+        }
+        passages.retain(|p| p.newest || p.text.split_whitespace().count() > 3);
         // The card's passages share one copy of each word.
         let mut uses: HashMap<Arc<str>, usize> = HashMap::new();
         for p in &mut passages {
@@ -923,7 +945,6 @@ impl Card {
             p.words.sort_unstable();
             p.words.dedup();
             p.words.shrink_to_fit();
-            p.said = quote(&p.text, people);
         }
         Self {
             named: split(&format!("{id} {title}")).collect(),
@@ -1091,10 +1112,7 @@ impl Desk {
         order.extend(turn(&excerpt, Rank::Next));
         order.extend((0..changed.len()).map(|at| lines + at));
         order.extend(turn(&excerpt, Rank::Rest));
-        // The ids alone can take it all, and then a card a turn still shows.
-        let crowded = self
-            .list(&changed)
-            .is_some_and(|ids| prose_tokens(ids.len()) > CARD_TOKENS);
+        let own = changed.iter().position(|c| c.own);
         let mut show = |at: usize, shown: bool| {
             match &mut excerpt {
                 Some(excerpt) if at < lines => excerpt.lines[at].shown = shown,
@@ -1102,6 +1120,12 @@ impl Desk {
             }
             render(&excerpt, &changed).tokens()
         };
+        // The ids can leave no room for any card's news, and then one a turn still shows.
+        let crowded = own.is_some_and(|own| {
+            let over = show(lines + own, true) > CARD_TOKENS;
+            show(lines + own, false);
+            over
+        });
         for at in order {
             if show(at, true) > CARD_TOKENS && !always.contains(&at) {
                 show(at, false);
@@ -1113,8 +1137,11 @@ impl Desk {
         {
             peers.shown = true;
         }
-        if crowded && let Some(own) = changed.iter_mut().find(|c| c.own) {
-            own.shown = true;
+        if crowded
+            && let Some(own) = own
+            && !changed.iter().any(|c| c.own && c.shown)
+        {
+            changed[own].shown = true;
         }
         let lines = excerpt.iter().flat_map(|e| &e.lines);
         named.extend(lines.filter(|l| !l.shown).map(Line::text));
@@ -1134,25 +1161,20 @@ impl Desk {
     ) -> Option<Excerpt> {
         let card = self.best(topic)?;
         let clean = |text: &str| neutralize_turn_context_tags(&redactor.redact(text)).into_owned();
-        // The log's newest words stay among them, whichever copy is kept: they may have changed the
-        // others.
-        let newest = card.passages.iter().filter(|p| p.file != "task.md");
-        let newest = newest.filter_map(|p| p.said.as_deref()).next();
-        let newest = |p: &Passage| {
-            let said = p.said.as_deref();
-            newest.is_some_and(|newest| said.is_some_and(|said| said.contains(newest)))
-        };
-        let mut heard: Vec<&str> = Vec::new();
+        // The newest words always stay, in the line they came in. An older line that quotes them too
+        // may say something else.
+        let newest = card.passages.iter().filter(|p| p.newest);
+        let mut heard: Vec<&str> = newest.filter_map(|p| p.said.as_deref()).collect();
         let mut shown: Vec<(usize, &Passage)> = Vec::new();
         for (at, p) in card.passages.iter().enumerate() {
             let Some(said) = &p.said else { continue };
             // The log and the card often quote the same words.
-            if !heard.iter().any(|h| h.contains(said.as_str())) {
+            if p.newest || !heard.iter().any(|h| h.contains(said.as_str())) {
                 heard.push(said);
                 shown.push((at, p));
             }
         }
-        shown.sort_by_key(|(_, p)| (!newest(p), self.fits(p, topic) <= 0.0));
+        shown.sort_by_key(|(_, p)| (!p.newest, self.fits(p, topic) <= 0.0));
         let past = shown.split_off(shown.len().min(RULINGS));
         shown.sort_by_key(|(at, _)| *at);
         let mut shown: Vec<&Passage> = shown.into_iter().map(|(_, p)| p).collect();
@@ -1215,7 +1237,7 @@ impl Desk {
             let (start, under) = show(p);
             Line {
                 rank: match p {
-                    p if newest(p) => Rank::Newest,
+                    p if p.newest => Rank::Newest,
                     p if p.said.is_some() && self.fits(p, topic) > 0.0 => Rank::Said,
                     p if p.next => Rank::Next,
                     _ => Rank::Rest,
