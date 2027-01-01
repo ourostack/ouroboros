@@ -125,7 +125,7 @@ impl Kept {
 /// Who a turn's words reach, which decides whose remarks it may be shown.
 #[derive(Debug, Clone)]
 pub(crate) enum Audience {
-    /// The agent alone, in a run it set up itself.
+    /// The agent alone, in its heartbeat, whose now board already spans every chat.
     Own,
     /// `who` wrote, or asked for the job, and `present` are all who read along.
     Chat {
@@ -174,16 +174,11 @@ impl Audience {
         })
     }
 
-    /// Of a run nobody wrote to: the agent's own, when `origin` says so and `whole` that it may see
-    /// everything, or the chat it was asked for in, which hears what it did.
-    pub(crate) fn of_run(
-        arc: &ArcStore,
-        root: &Path,
-        whole: bool,
-        origin: &HabitOrigin,
-    ) -> Option<Self> {
+    /// Of a run nobody wrote to: the chat it was asked for in, which hears what it did. `SelfMade`
+    /// shows nothing, since work that a person's own task started is noted as that too.
+    pub(crate) fn of_run(arc: &ArcStore, root: &Path, origin: &HabitOrigin) -> Option<Self> {
         match origin {
-            HabitOrigin::SelfMade => whole.then_some(Self::Own),
+            HabitOrigin::SelfMade => None,
             HabitOrigin::Requested { by, chat, .. } => {
                 // `by` names a friend as `Nora (friend_id: nora)`, or is the id alone.
                 let id = by
@@ -194,8 +189,8 @@ impl Audience {
         }
     }
 
-    /// Of a run of the habit `id`. `origin` is what the run says of who asked for it, which a turn
-    /// that goes on from an approval doesn't know.
+    /// Of a run of the habit `id`, `whole` being whether it may see everything. `origin` is what the
+    /// run says of who asked for it, which a turn that goes on from an approval doesn't know.
     pub(crate) fn of_habit(
         arc: &ArcStore,
         root: &Path,
@@ -203,14 +198,14 @@ impl Audience {
         id: &str,
         origin: Option<&HabitOrigin>,
     ) -> Option<Self> {
+        if id == "heartbeat" {
+            return whole.then_some(Self::Own);
+        }
         let kept = || {
             let habit = arc.get_record(KIND_HABITS, id).ok()??;
             HabitOrigin::from_record(&habit.body)
         };
-        // Every agent has a heartbeat, which nobody asked for.
-        let heartbeat = || (id == "heartbeat").then_some(HabitOrigin::SelfMade);
-        let origin = origin.cloned().or_else(kept).or_else(heartbeat)?;
-        Self::of_run(arc, root, whole, &origin)
+        Self::of_run(arc, root, &origin.cloned().or_else(kept)?)
     }
 
     fn may_be_shown(&self, kept: &Kept) -> bool {

@@ -316,7 +316,7 @@ fn a_run_is_shown_only_what_the_chat_it_was_asked_for_in_may_see() {
         (asked("kit", "team"), [false; 3]),
         (asked("kit", "somewhere"), [false; 3]),
         (json!({}), [false; 3]),
-        (json!({"origin": HabitOrigin::SelfMade}), [true; 3]),
+        (json!({"origin": HabitOrigin::SelfMade}), [false; 3]),
     ]
     .into_iter()
     .enumerate()
@@ -330,6 +330,25 @@ fn a_run_is_shown_only_what_the_chat_it_was_asked_for_in_may_see() {
         });
         let words = ["never order me fish", "“order me fish", "we eat at noon"];
         assert_eq!(words.map(|w| steps[0].contains(w)), shown, "{job}");
+    }
+    // Nor is one that reports to a chat it wasn't asked for in.
+    for (n, (to, shown)) in [("kit", true), ("nora", false)].into_iter().enumerate() {
+        let id = format!("lunch-{n}");
+        let task = json!({"id": id, "target_sense": "imessage", "target_conversation_id": to});
+        arc.put_record("scheduled_tasks", &id, &task).unwrap();
+        let source = json!({"place": {"chat": "imessage:kit"}, "said_by": "kit"});
+        arc.put_record(
+            "record_sources",
+            &format!("15-scheduled_tasks/{id}"),
+            &source,
+        )
+        .unwrap();
+        let steps = pip.turn("kit", "Order lunch.", |req| {
+            req.session = format!("scheduled:{id}");
+            req.transport = Some("scheduler".into());
+            (req.friend_id, req.sender_name) = (None, None);
+        });
+        assert_eq!(steps[0].contains("we eat at noon"), shown, "{to}");
     }
     // A habit whose maker nobody noted is shown nothing, and the heartbeat is the agent's own.
     let root = pip.daemon.bundle().root();

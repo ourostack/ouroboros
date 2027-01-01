@@ -50,7 +50,7 @@ pub(crate) struct HandOff {
     asker: String,
     /// The `send_message` arguments that reach the person where they asked.
     #[serde(skip_serializing_if = "Option::is_none")]
-    answer_to: Option<Value>,
+    pub(crate) answer_to: Option<Value>,
     /// Who asked for it and where, with the sense they wrote through. `None` when no chat did, and
     /// for a job an older version handed off.
     #[serde(skip_serializing_if = "Option::is_none")]
