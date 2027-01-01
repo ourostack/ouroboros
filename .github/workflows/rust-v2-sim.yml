@@ -123,7 +123,9 @@ jobs:
               fi
               # Once the queue merges a pull request on a later one's pass, a pass must cover every engine change that isn't
               # on main yet, and not only this pull request's own (#3074).
-              if ! git fetch --no-tags --filter=blob:none --depth=1 origin "$MG_BASE_REF"; then
+              # --refmap= keeps it from making origin/main here: the engine's build would read that and call itself not on main,
+              # which the lived-in gate fails.
+              if ! git fetch --refmap= --no-tags --filter=blob:none --depth=1 origin "$MG_BASE_REF"; then
                 emit "true" "git fetch failed for ${MG_BASE_REF}; failing safe"
               fi
               BASE="$(git rev-parse FETCH_HEAD)"
