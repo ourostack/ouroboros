@@ -11,7 +11,7 @@ mod grep;
 pub mod hackamore;
 pub mod jobs;
 mod monitor;
-pub use monitor::Request as MonitorRequest;
+pub use monitor::{Request as MonitorRequest, Settings as WatchSettings};
 pub mod patch;
 mod plain;
 pub mod plugins;

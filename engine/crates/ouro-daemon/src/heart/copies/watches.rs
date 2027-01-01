@@ -73,6 +73,23 @@ fn apply_control(watch: &mut CommandWatch, control: &CommandWatch) {
     }
 }
 
+fn apply_settings(watch: &mut CommandWatch, set: &CommandWatch) {
+    let (from, to) = (&set.monitor, &mut watch.monitor);
+    if from.settings_epoch <= to.settings_epoch {
+        return;
+    }
+    to.settings_epoch = from.settings_epoch;
+    let ending = to.done || to.wake.as_ref().is_some_and(|w| w.last);
+    // It may have woken here since, so the other machine's count can be one it has passed.
+    let least = to.wakes.saturating_add(u32::from(!ending));
+    to.max_wakes = from.max_wakes.max(least);
+    to.expires_at_ms = from.expires_at_ms;
+    to.debounce_ms = from.debounce_ms;
+    to.portable = from.portable;
+    watch.task.target_sense = set.task.target_sense.clone();
+    watch.task.target_conversation_id = set.task.target_conversation_id.clone();
+}
+
 impl Copies {
     /// The command watches this copy's note tells: those that are going, and its own that are over
     /// only while another machine may still have them going, since that machine would run them again.
@@ -115,6 +132,7 @@ impl Copies {
             };
             let changed = watch.monitor.copy_epoch > 0
                 || watch.monitor.control_epoch > 0
+                || watch.monitor.settings_epoch > 0
                 || watch.monitor.paused_from.is_some();
             let owner = watch.task.machine_id.as_deref();
             let theirs = elsewhere(owner);
@@ -148,11 +166,12 @@ impl Copies {
         self.watch_ready.store(ready, Ordering::SeqCst);
         let now = self.clock.now_ms();
         let mut cancelled = cancels::ids(&self.store)?;
-        let (mut theirs, controls) = {
+        let (mut theirs, controls, settings) = {
             let state = lock(&self.state);
             let can_take = ready && !state.unsure(now) && state.hears_all(now);
             let mut theirs = BTreeMap::<String, (CommandWatch, bool)>::new();
             let mut controls = BTreeMap::<String, CommandWatch>::new();
+            let mut settings = BTreeMap::<String, CommandWatch>::new();
             for peer in state.peers.values() {
                 cancelled.extend(peer.note.cancels.iter().cloned());
                 for watch in &peer.note.command_watches {
@@ -161,6 +180,12 @@ impl Copies {
                         .or_insert_with(|| watch.clone());
                     if control_rank(watch) > control_rank(control) {
                         *control = watch.clone();
+                    }
+                    let set = settings
+                        .entry(watch.task.id.clone())
+                        .or_insert_with(|| watch.clone());
+                    if watch.monitor.settings_epoch > set.monitor.settings_epoch {
+                        *set = watch.clone();
                     }
                     if watch.task.machine_id.as_deref() != Some(peer.note.machine.as_str()) {
                         continue;
@@ -187,7 +212,7 @@ impl Copies {
                     }
                 }
             }
-            (theirs, controls)
+            (theirs, controls, settings)
         };
         for id in controls
             .keys()
@@ -254,10 +279,14 @@ impl Copies {
                     take = false;
                 } else {
                     apply_control(&mut watch, local);
+                    apply_settings(&mut watch, local);
                 }
             }
             if let Some(control) = controls.get(&id) {
                 apply_control(&mut watch, control);
+            }
+            if let Some(set) = settings.get(&id) {
+                apply_settings(&mut watch, set);
             }
             let can_take = take
                 && !daemon.is_paused()

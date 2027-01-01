@@ -43,14 +43,110 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn number(input: &Value, key: &str, default: u64, min: u64) -> Result<u64, String> {
+fn number(input: &Value, key: &str, min: u64) -> Result<Option<u64>, String> {
     match input.get(key) {
-        None | Some(Value::Null) => Ok(default),
+        None | Some(Value::Null) => Ok(None),
         Some(v) => v
             .as_u64()
             .filter(|n| *n >= min)
+            .map(Some)
             .ok_or_else(|| format!("`{key}` must be a whole number, {min} or more")),
     }
+}
+
+/// What a watch is set to. `shell` and `schedule_task` take these when it is set, and `tune_watch`
+/// changes them afterwards.
+#[derive(Default, PartialEq)]
+pub struct Settings {
+    expires_ms: Option<u64>,
+    max_wakes: Option<u32>,
+    debounce_ms: Option<u64>,
+    target: Option<(String, String)>,
+    portable: Option<bool>,
+}
+
+impl Settings {
+    /// Those `input` gives.
+    pub fn parse(input: &Value) -> Result<Self, String> {
+        let target = match (
+            text(input, "target_sense"),
+            text(input, "target_conversation_id"),
+        ) {
+            (Some(s), Some(c)) => Some((s.to_string(), c.to_string())),
+            (None, None) => None,
+            _ => {
+                return Err("`target_sense` and `target_conversation_id` go together".into());
+            }
+        };
+        let portable = match input.get("portable") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(portable)) => Some(*portable),
+            Some(_) => return Err("`portable` must be true or false".into()),
+        };
+        Ok(Self {
+            expires_ms: number(input, "expires_in_minutes", 1)?.map(|n| n.saturating_mul(60_000)),
+            max_wakes: number(input, "max_wakes", 1)?.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+            debounce_ms: number(input, "debounce_seconds", 0)?.map(|n| n.saturating_mul(1_000)),
+            target,
+            portable,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Changes a watch and its task to these. `waking` is whether a wake of it is on its way now.
+    pub fn apply(
+        self,
+        task: &mut ScheduledTask,
+        watch: &mut JobMonitor,
+        waking: bool,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        if let Some(n) = self.max_wakes {
+            if n <= watch.wakes {
+                return Err(format!(
+                    "it has used {} of its wakes, and `max_wakes` counts those too: give {} or \
+                     more, or stop it with cancel_scheduled_task",
+                    watch.wakes,
+                    watch.wakes.saturating_add(1)
+                ));
+            }
+            watch.max_wakes = n;
+        }
+        if self.target.is_some() && waking {
+            return Err(
+                "it is waking a chat now, so which chat it wakes can change after this wake's turn: give \
+                 the other settings now, and if no later turn can do it, cancel this watch and set \
+                 one for that chat"
+                    .into(),
+            );
+        }
+        if let Some((sense, conversation)) = self.target {
+            task.target_sense = Some(sense);
+            task.target_conversation_id = Some(conversation);
+        }
+        watch.portable = self.portable.unwrap_or(watch.portable);
+        watch.debounce_ms = self.debounce_ms.unwrap_or(watch.debounce_ms);
+        if let Some(ms) = self.expires_ms {
+            watch.expires_at_ms = now_ms.saturating_add(ms);
+        }
+        Ok(())
+    }
+}
+
+/// How to change what a new watch is set to, for the reply that sets it.
+fn how_to_change(id: &str, event: bool) -> String {
+    let portable = if event {
+        ""
+    } else {
+        ", or portable, which lets another of your machines run it if this one goes quiet"
+    };
+    format!(
+        "To change that, call tune_watch {{\"id\":\"{id}\",\"expires_in_minutes\":<from now>}}; it \
+         also takes max_wakes, debounce_seconds, target_sense with target_conversation_id{portable}."
+    )
 }
 
 impl Request {
@@ -100,32 +196,17 @@ impl Request {
         pattern: Option<String>,
         default_prompt: &str,
     ) -> Result<Self, String> {
-        let target = match (
-            text(input, "target_sense"),
-            text(input, "target_conversation_id"),
-        ) {
-            (Some(s), Some(c)) => Some((s.to_string(), c.to_string())),
-            (None, None) => None,
-            _ => {
-                return Err("`target_sense` and `target_conversation_id` go together".into());
-            }
-        };
-        let portable = match input.get("portable") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(portable)) => *portable,
-            Some(_) => return Err("`portable` must be true or false".into()),
-        };
+        let set = Settings::parse(input)?;
         Ok(Self {
             wake_on,
             pattern,
             prompt: text(input, "prompt").unwrap_or(default_prompt).to_string(),
-            expires_ms: number(input, "expires_in_minutes", DEFAULT_EXPIRES_MINUTES, 1)?
-                .saturating_mul(60_000),
-            max_wakes: u32::try_from(number(input, "max_wakes", 1, 1)?).unwrap_or(u32::MAX),
-            debounce_ms: number(input, "debounce_seconds", 0, 0)?.saturating_mul(1_000),
-            target,
+            expires_ms: set.expires_ms.unwrap_or(DEFAULT_EXPIRES_MINUTES * 60_000),
+            max_wakes: set.max_wakes.unwrap_or(1),
+            debounce_ms: set.debounce_ms.unwrap_or(0),
+            target: set.target,
             title: None,
-            portable,
+            portable: set.portable.unwrap_or(false),
         })
     }
 
@@ -210,6 +291,7 @@ impl Request {
             portable: self.portable,
             copy_epoch: 0,
             control_epoch: 0,
+            settings_epoch: 0,
             copy_seen: Vec::new(),
             copy_reason: None,
             wake_on: self.wake_on,
@@ -245,18 +327,25 @@ impl Request {
                 Ok(())
             })
             .map_err(|e| e.to_string())?;
-        let times = match (self.max_wakes, event) {
+        let mut times = match (self.max_wakes, event) {
             (1, true) => "once".to_string(),
             (1, false) => "once, then stops the job".to_string(),
             (n, _) => format!("up to {n} times"),
         };
+        if self.debounce_ms > 0 {
+            times += &format!(", each gathering {} seconds", self.debounce_ms / 1_000);
+        }
+        if let Some((sense, conversation)) = &self.target {
+            times += &format!(", in {sense} chat {conversation}");
+        }
+        let change = how_to_change(&id, event);
         let expires = format_iso8601_utc(expires_at_ms);
         let mut reply = if event {
             json!({
                 "watch_id": id,
                 "note": format!(
                     "watching events with no model turn; wakes you when {until} ({times}), \
-                     until {expires}. list_scheduled_tasks shows it; tune_watch pauses or resumes it; cancel_scheduled_task \
+                     until {expires}. {change} list_scheduled_tasks shows it; tune_watch pauses or resumes it; cancel_scheduled_task \
                      `{id}` stops it."
                 ),
             })
@@ -267,7 +356,7 @@ impl Request {
                 "portable": self.portable,
                 "note": format!(
                     "running in the background with no model turn; wakes you when {until} ({times}), \
-                     or at {expires} when it expires. list_scheduled_tasks shows it; tune_watch pauses or resumes it, \
+                     or at {expires} when it expires. {change} list_scheduled_tasks shows it; tune_watch pauses or resumes it, \
                      or restarts its command after you change its script; \
                      cancel_scheduled_task `{id}` stops it and the job."
                 ),

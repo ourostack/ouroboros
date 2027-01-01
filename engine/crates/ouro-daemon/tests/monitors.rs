@@ -1757,9 +1757,10 @@ fn cancelling_an_event_watch_gives_its_unread_events_to_a_turn_with_its_trust() 
     assert_eq!(cancel(Trust::Own)["unsent_lines"], both);
 }
 
-/// Starts a watch whose line matches while its turn runs, then cancels it: at once, or after a
-/// step that showed it the wake.
+/// Starts a watch whose line matches while its turn runs, then makes `call` on it: at once, or
+/// after a step that showed it the wake.
 struct CancelsItsWatch {
+    call: (&'static str, Value),
     daemon: Arc<Daemon>,
     reads_first: bool,
     steps: Mutex<Vec<String>>,
@@ -1772,7 +1773,9 @@ impl ModelExecutor for CancelsItsWatch {
         let arc = self.daemon.arc_store().unwrap();
         let cancel = || {
             let id = arc.list(KIND_JOB_MONITORS).unwrap()[0].id.clone();
-            ("cancel_scheduled_task", json!({"id": id}))
+            let (name, mut input) = self.call.clone();
+            input["id"] = json!(id);
+            (name, input)
         };
         let (name, input) = match steps.len() {
             1 => (
@@ -1814,6 +1817,7 @@ fn a_turn_that_cancels_its_own_watch_gets_only_the_lines_it_has_not_been_shown()
     for reads_first in [false, true] {
         let w = world();
         let model = Arc::new(CancelsItsWatch {
+            call: ("cancel_scheduled_task", json!({})),
             daemon: Arc::clone(&w.daemon),
             reads_first,
             steps: Mutex::default(),
@@ -4325,4 +4329,309 @@ fn the_end_of_an_unsaved_start_is_told_though_a_restart_was_asked_for() {
     assert_eq!(watch.ended.unwrap().exit_code, Some(3));
     let running = w.arc().list_jobs(Some(JobStatus::Running)).unwrap();
     assert!(running.is_empty(), "{running:?}");
+}
+
+const SETTINGS: [&str; 6] = [
+    "portable",
+    "max_wakes",
+    "debounce_seconds",
+    "expires_in_minutes",
+    "target_sense",
+    "target_conversation_id",
+];
+
+#[test]
+fn shell_says_briefly_what_a_watch_can_be_set_to_and_tune_watch_says_it_whole() {
+    let w = world();
+    let tools = w.daemon.tool_descriptors().unwrap();
+    let tool = |name: &str| tools.iter().find(|t| t.name == name).unwrap();
+    let (shell, tune) = (tool("shell"), tool("tune_watch"));
+    let of = |t: &ouro_core::ToolDescriptor, key: &str| t.input_schema["properties"][key].clone();
+    for key in ["wake_on", "match", "prompt", "repeatable"] {
+        assert!(of(shell, key).is_object(), "{key}");
+    }
+    let wake_on = of(shell, "wake_on")["description"].to_string();
+    for key in SETTINGS {
+        assert!(of(tune, key).is_object(), "{key}");
+        // A reader of `shell` alone meets every one, as a field or by name.
+        assert_ne!(of(shell, key).is_object(), wake_on.contains(key), "{key}");
+    }
+    assert_eq!(tune.input_schema["required"], json!(["id"]));
+    let brief = of(shell, "portable")["description"].to_string();
+    for condition in [
+        "just reads",
+        "needs nothing of this machine's",
+        "still finds what it missed",
+        "each event as its own distinct line",
+    ] {
+        assert!(brief.contains(condition), "{condition}");
+    }
+    // Each is a promise the takeover in `heart/copies/watches.rs` relies on or keeps.
+    let portable = of(tune, "portable")["description"].to_string();
+    for promise in [
+        "only if the command only reads a durable condition or history",
+        "can find changes since this watch was set when restarted from the top",
+        "needs no files, directory or sign-in belonging to this machine",
+        "a stable, distinct matching line so replayed history is not new news",
+        "Another answer-capable, unpaused copy can then restart it after this copy has been silent for three minutes",
+        "Otherwise no command runs elsewhere: you wake once to decide",
+        "repeatable alone does not make a watch portable",
+    ] {
+        assert!(portable.contains(promise), "{promise}");
+    }
+}
+
+#[test]
+fn shell_still_takes_each_setting_and_its_reply_says_how_to_change_them() {
+    let w = world();
+    let Some(id) = w.monitor(
+        "sleep 60",
+        json!({"wake_on": "line", "match": "READY", "max_wakes": 4, "debounce_seconds": 9,
+               "expires_in_minutes": 30, "portable": true,
+               "target_sense": "teams", "target_conversation_id": "19:abc"}),
+    ) else {
+        return;
+    };
+    let (kept, task) = (
+        w.record(&id),
+        w.arc().get_scheduled_task(&id).unwrap().unwrap(),
+    );
+    assert_eq!(
+        (kept.max_wakes, kept.debounce_ms, kept.portable),
+        (4, 9_000, true)
+    );
+    assert_eq!(
+        kept.expires_at_ms,
+        task.body.created_at_ms.unwrap() + 30 * 60_000
+    );
+    assert_eq!(task.body.target_sense.as_deref(), Some("teams"));
+    assert_eq!(task.body.target_conversation_id.as_deref(), Some("19:abc"));
+
+    let (reply, _) = w.call("shell", json!({"command": "sleep 60", "wake_on": "exit"}));
+    let note = reply["note"].as_str().unwrap();
+    let call = format!(
+        "tune_watch {{\"id\":\"{}\",\"expires_in_minutes\":",
+        reply["watch_id"].as_str().unwrap()
+    );
+    assert!(note.contains(&call), "{note}");
+    for key in SETTINGS {
+        assert!(note.contains(key), "{key}: {note}");
+    }
+}
+
+#[test]
+fn tune_watch_changes_only_the_settings_it_is_given() {
+    let w = world();
+    let Some(id) = w.monitor("sleep 60", json!({"wake_on": "line", "match": "READY"})) else {
+        return;
+    };
+    let tune = |mut input: Value| {
+        input["id"] = json!(id);
+        w.call("tune_watch", input)
+    };
+    let before = w.record(&id);
+    let (reply, failed) = tune(json!({"max_wakes": 7}));
+    assert!(!failed && reply["changed"] == true, "{reply}");
+    assert_eq!(reply["status"], TASK_WATCHING);
+    assert_eq!(reply["max_wakes"], 7);
+    let mut want = before.clone();
+    want.max_wakes = 7;
+    want.settings_epoch = 1;
+    assert_eq!(w.record(&id), want);
+
+    let (reply, failed) = tune(json!({
+        "debounce_seconds": 5, "expires_in_minutes": 20_160, "portable": true,
+        "target_sense": "teams", "target_conversation_id": "19:abc", "status": "paused"
+    }));
+    assert!(!failed, "{reply}");
+    let (kept, task) = (
+        w.record(&id),
+        w.arc().get_scheduled_task(&id).unwrap().unwrap(),
+    );
+    assert_eq!(
+        (kept.max_wakes, kept.debounce_ms, kept.portable),
+        (7, 5_000, true)
+    );
+    assert_eq!(
+        kept.expires_at_ms,
+        w.daemon.clock().now_ms() + 20_160 * 60_000
+    );
+    assert_eq!(task.body.target_sense.as_deref(), Some("teams"));
+    assert_eq!(task.body.target_conversation_id.as_deref(), Some("19:abc"));
+    assert_eq!(task.body.status, "paused");
+
+    // While it is held, a setting changes without letting it go.
+    let (reply, failed) = tune(json!({"max_wakes": 8}));
+    assert!(!failed && reply["status"] == "paused", "{reply}");
+    assert_eq!(w.status(&id), "paused");
+    let same = w.record(&id);
+    for (input, says) in [
+        (json!({}), "max_wakes"),
+        (json!({"status": "off"}), "restart"),
+        (json!({"max_wakes": 0}), "max_wakes"),
+        (json!({"portable": "yes"}), "portable"),
+        (json!({"target_sense": "teams"}), "go together"),
+    ] {
+        let (reply, failed) = tune(input.clone());
+        assert!(
+            failed && reply.to_string().contains(says),
+            "{input}: {reply}"
+        );
+    }
+    assert_eq!(w.record(&id), same);
+}
+
+#[test]
+fn a_watch_that_used_its_one_wake_before_it_was_tuned_goes_on_with_a_restart() {
+    let w = Arc::new(world());
+    let Some(id) = w.monitor(
+        "echo start >> starts; echo READY; sleep 60",
+        json!({"wake_on": "line", "match": "READY"}),
+    ) else {
+        return;
+    };
+    w.wait_output(&id, "READY");
+    assert_eq!(
+        scan(&w.daemon, w.daemon.clock().now_ms()).fired,
+        [id.as_str()]
+    );
+    assert!(w.record(&id).wake.unwrap().last);
+    let same = w.record(&id);
+    let (reply, failed) = w.call("tune_watch", json!({"id": id, "max_wakes": 5}));
+    assert!(
+        failed && reply.to_string().contains("`status` `restart`"),
+        "{reply}"
+    );
+    let (reply, failed) = w.call(
+        "tune_watch",
+        json!({"id": id, "max_wakes": 1, "status": "restart"}),
+    );
+    assert!(failed && reply.to_string().contains("2 or more"), "{reply}");
+    assert_eq!(w.record(&id), same);
+
+    let (reply, failed) = w.call(
+        "tune_watch",
+        json!({"id": id, "max_wakes": 5, "status": "restart"}),
+    );
+    assert!(!failed, "{reply}");
+    let kept = w.record(&id);
+    assert_eq!((kept.max_wakes, kept.wakes), (5, 1));
+    assert!(!kept.wake.unwrap().last);
+    assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
+    assert!(wait_for(|| {
+        w.clock.advance(1_000);
+        w.scheduler.tick();
+        w.starts() == "start\nstart\n"
+    }));
+    assert!(!w.record(&id).done);
+}
+
+#[test]
+fn what_cannot_change_now_is_refused_with_the_next_step() {
+    let w = world();
+    let (reply, failed) = w.call(
+        "schedule_task",
+        json!({"title": "Build", "prompt": "Check site/build", "on_event": "^build", "max_wakes": 3}),
+    );
+    assert!(!failed, "{reply}");
+    let note = reply["note"].as_str().unwrap();
+    assert!(
+        note.contains("max_wakes") && !note.contains("portable"),
+        "{note}"
+    );
+    let id = reply["watch_id"].as_str().unwrap();
+    let chat = json!({"id": id, "target_sense": "teams", "target_conversation_id": "19:abc"});
+    let (reply, failed) = w.call("tune_watch", json!({"id": id, "portable": true}));
+    assert!(
+        failed && reply.to_string().contains("runs no command"),
+        "{reply}"
+    );
+    ouro_daemon::senses::events::append(&w.root, &["build one".into()]).unwrap();
+    assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()).fired, [id]);
+    // The wake already on its way belongs to the chat it was set for.
+    let (reply, failed) = w.call("tune_watch", chat.clone());
+    assert!(
+        failed && reply.to_string().contains("after this wake"),
+        "{reply}"
+    );
+    assert_eq!(w.scheduler.tick().tasks_ran, [id]);
+    let (reply, failed) = w.call("tune_watch", chat);
+    assert!(!failed, "{reply}");
+}
+
+#[test]
+fn a_new_expiry_on_a_watch_that_ran_out_of_time_says_it_needs_a_restart() {
+    let w = Arc::new(world());
+    let Some(id) = w.monitor(
+        "echo start >> starts; echo READY; sleep 60",
+        json!({"wake_on": "line", "match": "READY", "max_wakes": 5, "expires_in_minutes": 1}),
+    ) else {
+        return;
+    };
+    w.wait_output(&id, "READY");
+    let fired = scan(&w.daemon, w.daemon.clock().now_ms()).fired;
+    assert_eq!(fired, [id.as_str()]);
+    w.clock.advance(60_000);
+    scan(&w.daemon, w.daemon.clock().now_ms());
+    let kept = w.record(&id);
+    assert!(kept.ended.is_some() && !kept.wake.unwrap().last);
+    let longer = json!({"id": id, "expires_in_minutes": 60});
+    let (reply, failed) = w.call("tune_watch", longer.clone());
+    assert!(
+        failed && reply.to_string().contains("`status` `restart`"),
+        "{reply}"
+    );
+    let mut again = longer;
+    again["status"] = json!("restart");
+    let (reply, failed) = w.call("tune_watch", again);
+    assert!(!failed, "{reply}");
+    assert!(wait_for(|| {
+        w.clock.advance(1_000);
+        w.scheduler.tick();
+        w.starts() == "start\nstart\n"
+    }));
+    assert!(!w.record(&id).done);
+
+    let (reply, _) = w.call(
+        "schedule_task",
+        json!({"title": "Build", "prompt": "Check it", "on_event": "^build", "max_wakes": 3, "expires_in_minutes": 1}),
+    );
+    let id = reply["watch_id"].as_str().unwrap();
+    ouro_daemon::senses::events::append(&w.root, &["build one".into()]).unwrap();
+    scan(&w.daemon, w.daemon.clock().now_ms());
+    w.clock.advance(60_000);
+    scan(&w.daemon, w.daemon.clock().now_ms());
+    let (reply, failed) = w.call("tune_watch", json!({"id": id, "expires_in_minutes": 60}));
+    assert!(
+        failed && reply.to_string().contains("set a new one"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn a_turn_shown_its_own_watchs_wake_cannot_send_that_wake_to_another_chat() {
+    if cfg!(windows) {
+        return;
+    }
+    let w = world();
+    let chat = json!({"target_sense": "teams", "target_conversation_id": "19:abc"});
+    let model = Arc::new(CancelsItsWatch {
+        call: ("tune_watch", chat),
+        daemon: Arc::clone(&w.daemon),
+        reads_first: true,
+        steps: Mutex::default(),
+    });
+    let mut req = TurnRequest::new("cli:chat", "Watch it.");
+    req.trust = Trust::Family;
+    w.daemon
+        .run_turn_arc(&req, Arc::clone(&model) as _)
+        .unwrap();
+    let steps = model.steps.lock().unwrap();
+    assert!(
+        steps.last().unwrap().contains("after this wake"),
+        "{steps:?}"
+    );
+    let id = w.arc().list(KIND_JOB_MONITORS).unwrap()[0].id.clone();
+    assert!(w.record(&id).wake.is_none());
+    w.call("cancel_scheduled_task", json!({"id": id}));
 }

@@ -887,13 +887,17 @@ impl ScheduleTools {
     fn tune_watch(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         ctx.needs_friend("tune_watch")?;
         let id = text(input, "id").ok_or("pass a watch `id` from list_scheduled_tasks")?;
+        let settings = ouro_hands::WatchSettings::parse(input)?;
         let (pause, restart) = match text(input, "status") {
-            Some(TASK_PAUSED) => (true, false),
-            Some(TASK_WATCHING) => (false, false),
-            Some("restart") => (false, true),
+            Some(TASK_PAUSED) => (Some(true), false),
+            Some(TASK_WATCHING) => (Some(false), false),
+            Some("restart") => (Some(false), true),
+            None if !settings.is_empty() => (None, false),
             _ => {
                 return Err(
-                    "set `status` to `restart` to load a changed script, `paused`, or `watching` to resume"
+                    "set `status` to `restart` to load a changed script, `paused`, or `watching` to resume, \
+                     or give a setting to change: `max_wakes`, `expires_in_minutes`, `debounce_seconds`, \
+                     `portable`, or `target_sense` with `target_conversation_id`"
                         .into(),
                 );
             }
@@ -940,6 +944,8 @@ impl ScheduleTools {
             ));
         }
         let paused = task.status == TASK_PAUSED;
+        let pause = pause.unwrap_or(paused);
+        let tuned = !settings.is_empty();
         let last = watch.wake.as_ref().is_some_and(|w| w.last);
         let over = format!("Watch `{id}` has ended. Set a new watch instead.");
         if watch.done
@@ -954,10 +960,43 @@ impl ScheduleTools {
             .jobs
             .as_deref()
             .ok_or("Run tune_watch in the daemon that keeps this watch.")?;
-        if restart || pause != paused {
-            if pause {
+        if tuned {
+            let no_command = watch.wake_on == WakeOn::Event
+                || crate::hands::carry_on::behind(&watch.job_id, "").is_some();
+            if (last || watch.ended.is_some()) && !restart {
+                // One taken over undeclared needs what its first machine has.
+                let next = if no_command || watch.copy_reason.is_some() {
+                    "To go on, set a new one.".to_string()
+                } else {
+                    format!(
+                        "To go on, give the settings again with `status` `restart` and `max_wakes` \
+                         {} or more, and `expires_in_minutes` if it ran out of time; that runs its \
+                         command from the top.",
+                        watch.wakes.saturating_add(1)
+                    )
+                };
+                return Err(format!(
+                    "Watch `{id}` wasn't changed: it has stopped watching, and only its last \
+                     wake is left. {next}"
+                ));
+            }
+            if no_command && input["portable"] == json!(true) {
+                return Err(format!(
+                    "Watch `{id}` wasn't changed: it runs no command, so `portable` doesn't apply \
+                     to it. Give the other settings without it."
+                ));
+            }
+            let waking = monitors::wake_is_out(&self.store, &watch, &task);
+            settings
+                .apply(&mut task, &mut watch, waking, self.clock.now_ms())
+                .map_err(|e| format!("Watch `{id}` wasn't changed: {e}."))?;
+            // So a machine that took the watch over meanwhile hears of it, as of a pause.
+            watch.settings_epoch = watch.settings_epoch.saturating_add(1);
+        }
+        if restart || pause != paused || tuned {
+            if pause && !paused {
                 monitors::pause(jobs, &mut task, &mut watch)?;
-            } else if paused {
+            } else if paused && !pause {
                 monitors::resume(&mut task, &mut watch, self.clock.now_ms())?;
             }
             if restart {
@@ -991,6 +1030,8 @@ impl ScheduleTools {
                 monitors::MAX_MATCHED
             );
             restarts.as_str()
+        } else if pause == paused && tuned {
+            "Saved. The rest stays as it was."
         } else if pause {
             monitors::stop_paused_job(jobs, id, &watch)
                 .map_err(|e| format!("Pause saved, but the job may still be running: {e}. Retry tune_watch with status `paused`."))?;
@@ -1002,11 +1043,20 @@ impl ScheduleTools {
         } else {
             "The scheduler will continue from the saved position."
         };
-        Ok(self.scrub(&json!({
+        let mut reply = json!({
             "id": id, "status": if pause { TASK_PAUSED } else { TASK_WATCHING },
-            "changed": restart || pause != paused, "expires": format_iso8601_utc(watch.expires_at_ms),
+            "changed": restart || pause != paused || tuned,
+            "expires": format_iso8601_utc(watch.expires_at_ms),
             "note": note,
-        })))
+        });
+        if tuned {
+            reply["max_wakes"] = json!(watch.max_wakes);
+            reply["debounce_seconds"] = json!(watch.debounce_ms / 1_000);
+            reply["portable"] = json!(watch.portable);
+            reply["target_sense"] = json!(task.target_sense);
+            reply["target_conversation_id"] = json!(task.target_conversation_id);
+        }
+        Ok(self.scrub(&reply))
     }
 
     fn cancel_scheduled_task(
@@ -1676,12 +1726,18 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "tune_watch",
-                "Restart, pause or resume one watch on its own machine. After you change the script a watch runs, `restart` loads it in one call, also from the turn the watch woke: same id, expiry, wakes used and prompt, so don't set a new watch. Pausing stops its job and holds wakes across restarts. Resume keeps the watch's place and expiry, starting the command afresh if needed. Use list_scheduled_tasks for the id and machine.",
+                "Change one watch's settings, or restart, pause or resume it, on its own machine. Give only what should change. After you change the script a watch runs, `restart` loads it in one call, also from the turn the watch woke: same id, expiry, wakes used and prompt, so don't set a new watch. Pausing stops its job and holds wakes across restarts. Resume keeps the watch's place and expiry, starting the command afresh if needed. Use list_scheduled_tasks for the id and machine.",
                 json!({
                     "type": "object",
-                    "required": ["id", "status"],
+                    "required": ["id"],
                     "properties": {
                         "id": {"type": "string", "description": "Watch id, not the job id."},
+                        "max_wakes": {"type": "integer", "minimum": 1, "description": "How many times it wakes you, those it has used included. Default 1; then the job is stopped."},
+                        "expires_in_minutes": {"type": "integer", "minimum": 1, "description": "Counted from now. A new watch gets 1440."},
+                        "debounce_seconds": {"type": "integer", "minimum": 0, "description": "Gather a burst into one wake."},
+                        "target_sense": {"type": "string", "description": "Wake another chat."},
+                        "target_conversation_id": {"type": "string"},
+                        "portable": {"type": "boolean", "description": "Set true only if the command only reads a durable condition or history, can find changes since this watch was set when restarted from the top, and needs no files, directory or sign-in belonging to this machine. Give each event a stable, distinct matching line so replayed history is not new news. Another answer-capable, unpaused copy can then restart it after this copy has been silent for three minutes. Otherwise no command runs elsewhere: you wake once to decide. repeatable alone does not make a watch portable."},
                         "status": {"type": "string", "enum": ["restart", "paused", "watching"], "description": "`restart` stops the watch's command and runs the same command again from the top, so it loads a changed script. Matching lines the old copy printed that haven't woken you still do, the latest 20 of them. `paused` holds the watch; `watching` resumes it."}
                     }
                 }),
