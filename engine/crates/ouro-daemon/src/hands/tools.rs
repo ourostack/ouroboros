@@ -1796,13 +1796,17 @@ impl DaemonTools {
                 }
                 Some("over") => {
                     questions().remove(id);
-                    let over = json!({
+                    let mut over = json!({
                         "call_id": id,
                         "outcome": "over",
                         "said": news["said"],
                         "seconds": news["seconds"],
                         "ended_by": news["ended_by"],
                     });
+                    if let Some(unheard) = news["unheard"].as_str().filter(|what| !what.is_empty())
+                    {
+                        over["note"] = json!(format!("they may not have heard {unheard}"));
+                    }
                     if let Some(key) = news["key"].as_str() {
                         let _ = host.store().record_receipt(key, &over, self.clock.now_ms());
                     }
