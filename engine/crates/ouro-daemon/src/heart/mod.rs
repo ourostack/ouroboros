@@ -4,6 +4,7 @@
 
 pub(crate) mod asks;
 mod asks_to_cards;
+pub(crate) mod backup_model;
 pub(crate) mod cards;
 mod cares;
 pub mod copies;

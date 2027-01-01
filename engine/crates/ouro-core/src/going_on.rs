@@ -2,7 +2,8 @@
 //! nothing yet when a first word became due ([`crate::waiting`]).
 
 use crate::exec::{
-    CancelToken, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream, StopReason,
+    BackupTeller, CancelToken, Credit, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason,
 };
 use crate::message::ContentBlock;
 use crate::telemetry::Turn;
@@ -79,6 +80,8 @@ pub(crate) struct Running {
     held: Vec<Event>,
     /// Whether the word they got meanwhile said that the answer is still to come.
     pub(crate) promised: bool,
+    /// Which model answered it, told once the turn takes that answer: a word may go out before.
+    credit: Option<Arc<Credit>>,
 }
 
 /// What it still says. Dropped, it ends.
@@ -106,7 +109,10 @@ impl Running {
         until: Instant,
     ) -> Heard {
         let (out, events) = channel();
-        let (asks, token) = (request.clone(), cancel.clone());
+        let (mut asks, token) = (request.clone(), cancel.clone());
+        let credit = asks.on_backup.take();
+        let credit = credit.map(|turn| Credit::held(turn, cancel.clone()));
+        asks.on_backup = credit.clone().map(|credit| BackupTeller(credit));
         let turn = Turn::current();
         let became = Arc::new(Became {
             asked: Instant::now(),
@@ -161,6 +167,7 @@ impl Running {
             },
             held: Vec::new(),
             promised: false,
+            credit,
         };
         running.hear(Some(until))
     }
@@ -184,6 +191,14 @@ impl Running {
         self
     }
 
+    /// The turn goes on with its answer.
+    fn taken(&self) {
+        self.rest.cancel.take();
+        if let Some(credit) = &self.credit {
+            credit.picked();
+        }
+    }
+
     /// Its answer once that begins, or silence when there is none by `until`.
     pub(crate) fn hear(mut self, until: Option<Instant>) -> Heard {
         loop {
@@ -203,7 +218,7 @@ impl Running {
             };
             match event {
                 Some(Err(error)) if self.held.is_empty() => {
-                    self.rest.cancel.take();
+                    self.taken();
                     return Heard::Answer(Err(error));
                 }
                 Some(event) => {
@@ -215,7 +230,7 @@ impl Running {
                 }
                 None => {}
             }
-            self.rest.cancel.take();
+            self.taken();
             return Heard::Answer(Ok(Box::new(self.held.into_iter().chain(self.rest))));
         }
     }

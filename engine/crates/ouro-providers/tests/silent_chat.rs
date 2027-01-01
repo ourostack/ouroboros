@@ -1641,6 +1641,16 @@ fn ask_by(
     sink: &Arc<Sink>,
     cancel: &CancelToken,
 ) -> ModelStream {
+    ask_telling(rig, model, sink, cancel, None)
+}
+
+fn ask_telling(
+    rig: &Rig,
+    model: impl ModelExecutor + 'static,
+    sink: &Arc<Sink>,
+    cancel: &CancelToken,
+    on_backup: Option<BackupTeller>,
+) -> ModelStream {
     let model = RetryingExecutor::new(
         Arc::new(model),
         RetryPolicy::default(),
@@ -1651,6 +1661,7 @@ fn ask_by(
     );
     let mut request = ModelRequest::new("outward", "synthetic", vec![]);
     request.silent_chat = Some("synthetic-chat".into());
+    request.on_backup = on_backup;
     ask(&model, request, cancel)
 }
 
@@ -1819,5 +1830,92 @@ fn moving_to_a_fallback_ends_the_silence_only_when_the_first_provider_answered()
         rig.end(2);
         assert_eq!(collect_response(stream).unwrap().text(), "answer");
         rig.end(1);
+    }
+}
+
+/// Out for one of the requests it gets, counted from 0, and asks `model` for the others.
+struct OutFor {
+    nth: u64,
+    asked: AtomicU64,
+    model: Arc<Controlled>,
+}
+
+impl ModelExecutor for OutFor {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        if self.asked.fetch_add(1, Ordering::SeqCst) == self.nth {
+            return Err(outage());
+        }
+        self.model.complete(request, cancel)
+    }
+}
+
+#[derive(Default)]
+struct Teller(Mutex<Vec<AnsweredBy>>);
+
+impl OnBackup for Teller {
+    fn standing_in(&self, stand_in: &StandIn) -> Option<String> {
+        Some(format!("{} stands in", stand_in.backup))
+    }
+
+    fn answered(&self, _: &str, by: AnsweredBy) {
+        self.0.lock().unwrap().push(by);
+    }
+
+    fn answer_ended(&self, _: Reached) {}
+}
+
+#[test]
+fn only_the_request_whose_answer_is_used_says_which_model_answered() {
+    for (out_for, by) in [(1, AnsweredBy::BackupText), (0, AnsweredBy::Main)] {
+        let rig = Rig::new(None);
+        let main = OutFor {
+            nth: out_for,
+            asked: AtomicU64::new(0),
+            model: rig.model.clone(),
+        };
+        let entry = |model: &str, executor: Arc<dyn ModelExecutor>| {
+            ouro_providers::FailoverEntry::new("outward", "synthetic", model, executor)
+        };
+        let chain = ouro_providers::FailoverChain::new(
+            "outward",
+            vec![
+                entry("main", Arc::new(main)),
+                entry("backup", rig.model.clone()),
+            ],
+            Arc::new(MemorySink::default()),
+            rig.clock.clone(),
+        )
+        .unwrap();
+        let teller = Arc::new(Teller::default());
+        let on_backup = Some(BackupTeller(teller.clone()));
+        let stream = ask_telling(&rig, chain, &rig.sink, &rig.cancel, on_backup);
+        let first = rig.start().0;
+        rig.clock.set(30_000);
+        let second = rig.start().0;
+        for request in [&first, &second] {
+            let told = request
+                .messages
+                .iter()
+                .map(Message::text)
+                .collect::<String>();
+            assert_eq!(told.contains("stands in"), request.model == "backup");
+        }
+        assert_ne!(first.model, second.model);
+
+        rig.send(2, ModelEvent::TextDelta("the answer".into()));
+        rig.end(2);
+        assert_eq!(collect_response(stream).unwrap().text(), "the answer");
+        rig.send(
+            1,
+            ModelEvent::TextDelta("a whole answer nobody gets".into()),
+        );
+        rig.usage(1);
+        rig.end(1);
+        rig.discarded.recv_timeout(WATCHDOG).unwrap();
+        assert_eq!(*teller.0.lock().unwrap(), [by]);
     }
 }

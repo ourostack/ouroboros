@@ -9,7 +9,8 @@
 use crate::retry::{RetryingExecutor, Tries};
 use ouro_core::telemetry::{Level, TelemetryEvent, Turn};
 use ouro_core::{
-    CancelToken, ContentBlock, ModelError, ModelEvent, ModelRequest, ModelStream, StopReason, Usage,
+    BackupTeller, CancelToken, ContentBlock, Credit, ModelError, ModelEvent, ModelRequest,
+    ModelStream, StopReason, Usage,
 };
 use std::sync::{Arc, mpsc};
 use std::thread::{Builder, Scope, ScopedJoinHandle};
@@ -35,6 +36,7 @@ struct Ended {
 
 struct Asked<'scope> {
     cancel: CancelToken,
+    credit: Option<Arc<Credit>>,
     tries: Arc<Tries>,
     worker: ScopedJoinHandle<'scope, Ended>,
     /// What came before any of the answer did, such as thinking.
@@ -118,6 +120,9 @@ impl Race {
                         request.cancel.cancel();
                     }
                 }
+                if let Some(credit) = &asked[winner].credit {
+                    credit.picked();
+                }
                 self.relay(winner, &mut asked[winner], &incoming, &out);
             }
             // The turn goes on at once; only this thread waits for a dropped request to end.
@@ -177,6 +182,9 @@ impl Race {
         let tries = Arc::new(Tries::default());
         let mut request = self.request.clone();
         request.beside_another |= id > 0;
+        let credit = request.on_backup.take();
+        let credit = credit.map(|turn| Credit::held(turn, cancel.clone()));
+        request.on_backup = credit.clone().map(|credit| BackupTeller(credit));
         let worker = {
             let (cancel, tries, replies) = (cancel.clone(), Arc::clone(&tries), replies.clone());
             let turn = Turn::current();
@@ -223,6 +231,7 @@ impl Race {
         };
         Ok(Asked {
             cancel,
+            credit,
             tries,
             worker,
             held: Vec::new(),

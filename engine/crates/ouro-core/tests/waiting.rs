@@ -62,7 +62,7 @@ impl ModelExecutor for Steps {
     }
 }
 
-/// `send_message` (fails when its input says `fail`), `shell` and `book`; logs every call that ran.
+/// `send_message` (fails when its input says `fail`), `shell`, `book` and `rest`; logs every call that ran.
 #[derive(Default)]
 struct Tools {
     ran: Mutex<Vec<String>>,
@@ -147,6 +147,19 @@ fn run_asked(
 ) -> (Vec<Message>, Vec<String>, String, Vec<String>) {
     let rests = |event: &ModelEvent| matches!(event, ModelEvent::Block(ContentBlock::ToolUse { name, .. }) if name == "rest");
     let rest_enabled = steps.iter().any(|(_, events)| events.iter().any(rests));
+    let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+    cfg.waiting = waiting;
+    cfg.rest_enabled = rest_enabled;
+    run_with(&cfg, news, streaming, steps, heard)
+}
+
+fn run_with(
+    cfg: &TurnConfig,
+    news: bool,
+    streaming: bool,
+    steps: Vec<(u64, Vec<ModelEvent>)>,
+    heard: &[u64],
+) -> (Vec<Message>, Vec<String>, String, Vec<String>) {
     let clock = Arc::new(ManualClock::new(0));
     let model = Steps {
         clock: Arc::clone(&clock),
@@ -154,49 +167,69 @@ fn run_asked(
         steps: Mutex::new(steps.into()),
         asked: Mutex::default(),
     };
-    let tools = Tools::default();
-    let (hooks, policy, approvals, sink) = (
-        Hooks::empty(),
-        PolicyEngine::default(),
-        MemoryApprovalStore::default(),
-        MemorySink::default(),
-    );
-    let (redactor, rng, cancel) = (SecretRedactor::new(), SeqRng::default(), CancelToken::new());
+    let (history, ran, shown) = run_model(cfg, news, streaming, &clock, &model);
+    (history, ran, shown, model.asked.into_inner().unwrap())
+}
+
+fn run_model(
+    cfg: &TurnConfig,
+    news: bool,
+    streaming: bool,
+    clock: &ManualClock,
+    model: &dyn ModelExecutor,
+) -> (Vec<Message>, Vec<String>, String) {
+    let cancel = CancelToken::new();
     if news {
         cancel.opens_with_news();
     }
+    let sink = MemorySink::default();
+    run_recorded(cfg, cancel, streaming, clock, model, &sink)
+}
+
+fn run_recorded(
+    cfg: &TurnConfig,
+    cancel: CancelToken,
+    streaming: bool,
+    clock: &ManualClock,
+    model: &dyn ModelExecutor,
+    sink: &dyn TelemetrySink,
+) -> (Vec<Message>, Vec<String>, String) {
+    let tools = Tools::default();
+    let (hooks, policy, approvals) = (
+        Hooks::empty(),
+        PolicyEngine::default(),
+        MemoryApprovalStore::default(),
+    );
+    let (redactor, rng) = (SecretRedactor::new(), SeqRng::default());
     let mut shown = String::new();
     let deps = TurnDeps {
-        model: &model,
+        model,
         tools: &tools,
         hooks: &hooks,
         policy: &policy,
         approvals: &approvals,
-        telemetry: &sink,
+        telemetry: sink,
         redactor: &redactor,
-        clock: clock.as_ref(),
+        clock,
         rng: &rng,
         cancel: &cancel,
     };
-    let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
-    cfg.waiting = waiting;
-    cfg.rest_enabled = rest_enabled;
     let mut history = Vec::new();
     let out = if streaming {
         run_turn_streaming(
             &deps,
-            &cfg,
+            cfg,
             &mut history,
             Message::user_text("go"),
             &mut |words| shown.push_str(words),
         )
     } else {
-        run_turn(&deps, &cfg, &mut history, Message::user_text("go"))
+        run_turn(&deps, cfg, &mut history, Message::user_text("go"))
     }
     .unwrap();
     assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
     let ran = tools.ran.lock().unwrap().clone();
-    (history, ran, shown, model.asked.into_inner().unwrap())
+    (history, ran, shown)
 }
 
 fn calls(text: &str, list: &[(&str, &str, Value)]) -> Vec<ModelEvent> {
@@ -607,7 +640,7 @@ enum Answer {
     IsStopped,
     /// Thinks until that many words were asked for.
     OnceAsked(usize, Box<Answer>),
-    /// Thinks until a word has begun.
+    /// Thinks until every word asked for has begun, and one at least.
     OnceWordBegan(Box<Answer>),
 }
 use Answer::{
@@ -675,7 +708,7 @@ impl Thinker {
                 return self.answer(*then, asked, req, token);
             }
             OnceWordBegan(then) => {
-                think_until(&|| begun(1))?;
+                think_until(&|| begun(self.words_asked.load(Ordering::SeqCst).max(1)))?;
                 return self.answer(*then, asked, req, token);
             }
         };
@@ -717,6 +750,15 @@ impl ModelExecutor for Thinker {
             while !came(&self.stepped.lock().unwrap()) {
                 std::thread::sleep(Duration::from_millis(1));
             }
+        }
+        if let Some(BackupTeller(teller)) = &req.on_backup {
+            // As if a backup answered it at once, whatever the turn does with that.
+            teller.standing_in(&StandIn {
+                backup: "second/small",
+                out: &[],
+                beside_answer: false,
+            });
+            teller.answered("first/big", AnsweredBy::BackupText);
         }
         let answers = if asked { &self.words } else { &self.steps };
         let answer = answers.lock().unwrap().pop_front();
@@ -794,6 +836,10 @@ struct Ran {
     /// What they say of the request that went on beside it, and when that was.
     beside: Vec<(String, u64)>,
     got: Vec<(String, usize)>,
+    /// What each of its answers came to.
+    ended: Vec<Reached>,
+    /// What was said of the backup model and its answers, in order.
+    credited: Vec<&'static str>,
 }
 
 /// Runs a turn whose first word is due after `within`.
@@ -858,6 +904,8 @@ fn speak_on(
         cancel: &cancel,
     };
     let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+    let ended = Arc::new(Ended::default());
+    cfg.on_backup = Some(BackupTeller(ended.clone()));
     cfg.effort = Some(Effort::High);
     cfg.rest_enabled = true;
     cfg.waiting = Some(Waiting {
@@ -906,6 +954,8 @@ fn speak_on(
         got: tools.got.into_inner().unwrap(),
         answered: model.answered.into_inner().unwrap(),
         shown,
+        ended: ended.0.lock().unwrap().clone(),
+        credited: ended.1.lock().unwrap().clone(),
     }
 }
 
@@ -2145,4 +2195,322 @@ fn a_second_look_is_known_by_how_it_starts() {
     assert!(!is_look(&format!("{owed}\n\nis it on yet?")));
     assert!(!is_look(&format!("she sent me this: {look}")));
     assert!(!is_look(&format!("what's this?\n{look}")));
+}
+
+/// What each answer came to, and all that was said of a backup model.
+#[derive(Default)]
+struct Ended(Mutex<Vec<Reached>>, Mutex<Vec<&'static str>>);
+
+impl OnBackup for Ended {
+    fn standing_in(&self, stand_in: &StandIn) -> Option<String> {
+        let told = match stand_in.beside_answer {
+            true => "told beside",
+            false => "told",
+        };
+        self.1.lock().unwrap().push(told);
+        None
+    }
+
+    fn answered(&self, _: &str, _: AnsweredBy) {
+        self.1.lock().unwrap().push("answered");
+    }
+
+    fn answer_ended(&self, reached: Reached) {
+        self.1.lock().unwrap().push("ended");
+        self.0.lock().unwrap().push(reached);
+    }
+}
+
+/// An answer somebody wrote over has ended only once the turn says whether it still goes. Until
+/// then a backup's words in it still count as its own, whichever model is asked that.
+#[test]
+fn a_news_reply_keeps_its_backup_credit_only_while_it_may_still_go_out() {
+    use Reached::{Nothing, Text};
+    let code = "I'm on my backup. The code is 4711.";
+    // When somebody writes, what the turn answers after the code, what goes out and what ended.
+    type Case<'a> = (&'a [u64], &'a [&'a str], &'a str, &'a [Reached]);
+    let cases: [Case; 4] = [
+        (&[5], &["SEND"], code, &[Text]),
+        (&[5, 15], &["SEND", "SEND"], code, &[Text]),
+        (&[5], &["AGAIN", "Not here."], "Not here.", &[Nothing, Text]),
+        (&[5], &["NO_REPLY"], "NO_REPLY", &[Nothing]),
+    ];
+    for live in [false, true] {
+        for (heard, answers, out, ended) in cases {
+            let teller = Arc::new(Ended::default());
+            let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+            cfg.on_backup = Some(BackupTeller(teller.clone()));
+            let said = [&[code], answers].concat();
+            let steps = (1..)
+                .map(|n| n * 10)
+                .zip(said.iter().map(|text| says(text)));
+            let (history, ..) = run_with(&cfg, true, live, steps.collect(), heard);
+            assert_eq!(history.last().unwrap().text(), out);
+            let mut expected = ended.to_vec();
+            if live && expected.ends_with(&[Text]) {
+                // Once as they read it, once as the turn ends.
+                expected.push(Text);
+            }
+            assert_eq!(
+                *teller.0.lock().unwrap(),
+                expected,
+                "{answers:?}, live: {live}"
+            );
+        }
+    }
+}
+
+/// Only whether the step in question goes out is asked then, and that answer reaches nobody.
+#[test]
+fn a_backup_is_told_nothing_when_it_is_asked_whether_news_still_goes() {
+    struct Told(Steps, Mutex<Vec<bool>>);
+    impl ModelExecutor for Told {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            turn: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            self.1.lock().unwrap().push(req.on_backup.is_some());
+            self.0.complete(req, turn)
+        }
+    }
+    let clock = Arc::new(ManualClock::new(0));
+    let steps = [
+        (10, says("The code is 4711.")),
+        (20, says("AGAIN")),
+        (30, says("Not here.")),
+    ];
+    let model = Told(
+        Steps {
+            clock: Arc::clone(&clock),
+            heard: Mutex::new([5].into()),
+            steps: Mutex::new(steps.into()),
+            asked: Mutex::default(),
+        },
+        Mutex::default(),
+    );
+    let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+    cfg.on_backup = Some(BackupTeller(Arc::new(Ended::default())));
+    run_model(&cfg, true, false, &clock, &model);
+    assert_eq!(*model.1.lock().unwrap(), [true, false, true]);
+}
+
+/// An answer the output limit cut ends with what finishes it, and its start may reach them with a
+/// step that adds no words, or not at all.
+#[test]
+fn a_cut_answer_to_news_keeps_its_backup_credit_as_long_as_its_start_may_reach_them() {
+    use Reached::{Nothing, Text};
+    /// They write as soon as the cut is on record, before the turn asks for the rest.
+    struct Writes(CancelToken);
+    impl TelemetrySink for Writes {
+        fn emit(&self, event: TelemetryEvent) {
+            if event.name == "max_tokens_continuation" {
+                self.0.steer_said("and this", Vec::new(), 12);
+            }
+        }
+    }
+    /// News comes in during the first step, and somebody writes during the second.
+    struct NewsThenThem(Steps);
+    impl ModelExecutor for NewsThenThem {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            turn: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            if self.0.asked.lock().unwrap().is_empty() {
+                turn.steer_news("The door opened.", Vec::new());
+            }
+            self.0.complete(req, turn)
+        }
+    }
+    let clock = Arc::new(ManualClock::new(0));
+    let model = |steps: Vec<(u64, Vec<ModelEvent>)>, heard: &[u64]| Steps {
+        clock: Arc::clone(&clock),
+        heard: Mutex::new(heard.iter().copied().collect()),
+        steps: Mutex::new(steps.into()),
+        asked: Mutex::default(),
+    };
+    let told = || {
+        let teller = Arc::new(Ended::default());
+        let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+        cfg.on_backup = Some(BackupTeller(teller.clone()));
+        cfg.rest_enabled = true;
+        (cfg, teller)
+    };
+
+    let (cfg, teller) = told();
+    let steps = model(vec![(10, cut("Booked.")), (20, rest())], &[]);
+    let (_, _, shown) = run_model(&cfg, true, true, &clock, &steps);
+    assert!(shown.starts_with("Booked."));
+    assert_eq!(*teller.0.lock().unwrap(), [Text, Nothing]);
+
+    let (cfg, teller) = told();
+    let steps = vec![
+        (30, cut("Booked ")),
+        (40, says("at nine.")),
+        (50, says("at ten.")),
+    ];
+    let steps = NewsThenThem(model(steps, &[35]));
+    let (history, ..) = run_model(&cfg, false, false, &clock, &steps);
+    assert_eq!(finished_reply(&history).unwrap(), "Booked at ten.");
+    assert_eq!(*teller.0.lock().unwrap(), [Text]);
+
+    let (cfg, teller) = told();
+    let turn = CancelToken::new();
+    turn.opens_with_news();
+    let steps = model(
+        vec![(60, cut("Booked ")), (70, says("Not booking it."))],
+        &[],
+    );
+    let (history, ..) = run_recorded(&cfg, turn.clone(), false, &clock, &steps, &Writes(turn));
+    assert_eq!(finished_reply(&history).unwrap(), "Not booking it.");
+    assert_eq!(*teller.0.lock().unwrap(), [Nothing, Text]);
+}
+
+/// A first word ends like any other answer, also one that somebody wrote over.
+#[test]
+fn a_first_word_says_whether_it_reached_them() {
+    use Reached::{Message, Nothing, Text};
+    for streams in [false, true] {
+        let word = || says("Checking the timetable.");
+        let went = if streams { vec![Text] } else { vec![Message] };
+        let steps = || vec![Says(rest())];
+        let ran = speak(ari(streams), Duration::ZERO, vec![Says(word())], steps());
+        assert_eq!(ran.ended, [went.clone(), vec![Nothing]].concat());
+
+        let words = vec![SaysAsTheyWrite(word()), Says(word())];
+        let news = news_for_who_waits();
+        let ran = speak_on(news, ari(streams), Duration::ZERO, words, steps());
+        assert_eq!(ran.ended, [vec![Nothing], went, vec![Nothing]].concat());
+    }
+}
+
+/// The request a word is asked for beside may end first. Its backup gets credit only for what the
+/// turn takes from it, after the word, and the word gets none: the answer may hold the mention.
+#[test]
+fn a_backup_gets_credit_for_an_answer_once_the_turn_takes_it() {
+    for streams in [false, true] {
+        let more = Says(words_with_more(streams).remove(0));
+        let late = || OnceWordBegan(Box::new(Says(says("At 4."))));
+        let ran = speak(ari(streams), SOON, vec![more], vec![late()]);
+        let taken = ["told", "told beside", "ended", "answered", "ended"];
+        assert_eq!(ran.credited[..5], taken);
+        assert!(!ran.credited[5..].contains(&"answered"));
+
+        let whole = Says(says("At 4."));
+        let ran = speak(ari(streams), SOON, vec![whole], vec![late(), Says(rest())]);
+        let asked_anew = ["told", "told beside", "ended", "told", "answered", "ended"];
+        assert_eq!(ran.credited, asked_anew);
+    }
+}
+
+/// Nobody reads a word that says only that more is to come, a promised answer that says nothing, or
+/// what a model wrote beside a tool call it only wrote out, unless they saw it as it was written.
+#[test]
+fn an_answer_that_comes_to_nothing_ends_before_the_next() {
+    use Reached::{Message, Nothing, Text};
+    for streams in [false, true] {
+        let word = if streams { Text } else { Message };
+        let more = Says(words_with_more(streams).remove(0));
+        let silent = OnceWordBegan(Box::new(Says(says("NO_REPLY"))));
+        let steps = vec![silent, Says(rest())];
+        let ran = speak(ari(streams), SOON, vec![more], steps);
+        assert_eq!(ran.ended, [word, Nothing, Nothing]);
+
+        let only_more = || Says(says("MORE:"));
+        let late = OnceWordBegan(Box::new(Says(says("At 4."))));
+        let late = OnceAsked(2, Box::new(late));
+        let words = vec![only_more(), only_more()];
+        let ran = speak(ari(streams), SOON, words, vec![late]);
+        assert_eq!(ran.ended[..3], [Nothing, Nothing, Text]);
+
+        let mut wrote_call = says("Checking.");
+        wrote_call.pop();
+        wrote_call.push(ModelEvent::Stop(StopReason::WroteCall));
+        let steps = vec![Says(wrote_call), Says(says("At 4."))];
+        let ran = speak(ari(streams), Duration::from_secs(600), vec![], steps);
+        let shown = if streams { vec![Text] } else { vec![] };
+        assert_eq!(
+            ran.ended,
+            [shown.clone(), vec![Nothing], shown, vec![Text]].concat()
+        );
+    }
+}
+
+/// Each answer says whether it reached them, as soon as it did: text beside a tool call only
+/// where they see it as it is written, and none once `send_message` is the turn's voice.
+#[test]
+fn an_answer_that_ends_says_whether_it_reached_them() {
+    use Reached::{Message, Nothing, Text};
+    let rest = || calls("", &[("r", "rest", json!({"reason": "done"}))]);
+    let cut = || {
+        vec![
+            ModelEvent::TextDelta("The bus ".into()),
+            ModelEvent::Stop(StopReason::MaxTokens),
+        ]
+    };
+    type Case = (Vec<Vec<ModelEvent>>, bool, &'static [Reached]);
+    let cases: [Case; 8] = [
+        (vec![done()], false, &[Text]),
+        (vec![says("NO_REPLY")], false, &[Nothing]),
+        (
+            vec![calls("", &[word("w", false)]), rest()],
+            false,
+            &[Message, Nothing],
+        ),
+        (
+            vec![calls("", &[word("w", false)]), says("")],
+            false,
+            &[Message, Nothing],
+        ),
+        (
+            vec![calls("", &[word("w", true)]), rest()],
+            false,
+            &[Nothing, Nothing],
+        ),
+        (
+            vec![calls("On it.", &[shell("s")]), rest()],
+            false,
+            &[Nothing, Nothing],
+        ),
+        (
+            vec![calls("On it.", &[shell("s")]), rest()],
+            true,
+            &[Text, Nothing, Nothing],
+        ),
+        (vec![cut(), says("is at 4.")], false, &[Text]),
+    ];
+    for (steps, live, ended) in cases {
+        let what = format!("{steps:?}, live: {live}");
+        let teller = Arc::new(Ended::default());
+        let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+        cfg.waiting = Some(ari(live));
+        cfg.rest_enabled = true;
+        cfg.on_backup = Some(BackupTeller(teller.clone()));
+        let steps = steps.into_iter().map(|s| (0, s)).collect();
+        run_with(&cfg, false, live, steps, &[]);
+        assert_eq!(*teller.0.lock().unwrap(), ended, "{what}");
+    }
+}
+
+/// Its turn is left behind while it answers.
+struct LeftBehind;
+
+impl ModelExecutor for LeftBehind {
+    fn complete(&self, _: &ModelRequest, turn: &CancelToken) -> Result<ModelStream, ModelError> {
+        turn.abandon();
+        Ok(Box::new(done().into_iter().map(Ok)))
+    }
+}
+
+#[test]
+fn a_turn_left_behind_never_says_that_its_answer_reached_them() {
+    for live in [false, true] {
+        let teller = Arc::new(Ended::default());
+        let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+        cfg.waiting = Some(ari(live));
+        cfg.on_backup = Some(BackupTeller(teller.clone()));
+        run_model(&cfg, false, live, &ManualClock::new(0), &LeftBehind);
+        assert!(teller.0.lock().unwrap().is_empty(), "live: {live}");
+    }
 }

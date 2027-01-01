@@ -98,6 +98,48 @@ pub fn parse_lane_fallbacks(agent: &AgentConfig, lane: LaneName) -> Vec<Fallback
         .collect()
 }
 
+/// A lane whose every backup model signs in to the same provider as its own model.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SharedSignIn {
+    pub lane: &'static str,
+    pub provider: String,
+}
+
+impl SharedSignIn {
+    pub fn says(&self) -> String {
+        format!(
+            "Every backup model of the {} lane signs in to {}, as its own model does, so none of them can answer if {} turns the agent away",
+            self.lane, self.provider, self.provider
+        )
+    }
+}
+
+/// The lanes whose backups all go down with their own model's sign-in. A lane with no backup
+/// isn't one.
+pub fn backups_on_the_same_sign_in(agent: &AgentConfig) -> Vec<SharedSignIn> {
+    let signs_in_as = |provider: &str| {
+        if credentials::is_copilot(provider) {
+            "github-copilot".to_string()
+        } else {
+            provider.to_string()
+        }
+    };
+    [LaneName::Outward, LaneName::Inner]
+        .into_iter()
+        .filter_map(|lane| {
+            let provider = signs_in_as(agent.lane(lane).provider.as_deref()?);
+            let backups = parse_lane_fallbacks(agent, lane);
+            let all_share = provider != SYNTHETIC_PROVIDER
+                && !backups.is_empty()
+                && backups.iter().all(|b| signs_in_as(&b.provider) == provider);
+            all_share.then(|| SharedSignIn {
+                lane: lane.as_str(),
+                provider,
+            })
+        })
+        .collect()
+}
+
 fn build_one(
     provider: &str,
     creds: &Arc<CredentialManager>,
