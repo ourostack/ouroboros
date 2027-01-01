@@ -30,6 +30,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 // 30 s: Slugger 12-31, so that a release runs within two minutes of being published: at most half a
@@ -57,7 +58,7 @@ const FIRST_GAP_MS: u64 = 60 * 1000;
 // 30 min: butler-sanctuary for #5583 12-31, the longest gap between tries of an install that keeps
 // failing. A release is about 26 MB, so two tries an hour are about 1.3 GB a day; guess, not
 // measured.
-const LONGEST_GAP_MS: u64 = 30 * 60 * 1000;
+pub(crate) const LONGEST_GAP_MS: u64 = 30 * 60 * 1000;
 // 1 h: butler-sanctuary for #5583 12-31, before a release put back because an agent was busy is
 // tried again, as when the job ran hourly; derived from that hour.
 const PUT_BACK_GAP_MS: u64 = 60 * 60 * 1000;
@@ -65,7 +66,7 @@ const PUT_BACK_GAP_MS: u64 = 60 * 60 * 1000;
 // that failed is tried again. A signed-in account has 5,000 points an hour and a query of ten
 // commits took 12 (measured 12-31), so 30 repeats of the one batch that fails are about 360, or
 // twice that when each is asked twice; derived from the issue.
-const ASK_AGAIN_MS: u64 = 2 * 60 * 1000;
+pub(crate) const ASK_AGAIN_MS: u64 = 2 * 60 * 1000;
 // 20 looks: butler-sanctuary for #5583 12-31, a release missing for ten minutes has been withdrawn,
 // and a shorter gap is one wrong answer, which must not start its wait again; guess, not
 // measured.
@@ -410,6 +411,24 @@ impl Seen {
     }
 }
 
+/// Whether `agent` is on its way back from a restart, unless it couldn't be asked.
+fn comes_back(host: &dyn Host, agent: &Agent, live: &Live) -> Option<bool> {
+    match live {
+        Live::Down => Some(!host.stopped(agent)),
+        Live::Up(_) => Some(host.restarting(agent)),
+        Live::Unsure(_) => None,
+    }
+}
+
+/// Drops from `back` each agent whose restart has ended, so that its next one is waited for too.
+/// Every look needs it, since not every look gets as far as [`at_lull`].
+fn forget_those_back(host: &dyn Host, agents: &[Agent], back: &mut BTreeMap<String, Lasting>) {
+    back.retain(|name, _| {
+        let agent = agents.iter().find(|a| a.name == *name);
+        agent.is_some_and(|a| comes_back(host, a, &host.live(a)) != Some(false))
+    });
+}
+
 /// The agents that run and those still not back after [`BACK_MS`], when all can update now; or
 /// everything that holds them. Once the wait is `overdue`, only an agent that is on a live call,
 /// doesn't answer or is on its way back holds it.
@@ -425,24 +444,20 @@ fn at_lull(
     for agent in agents {
         let name = &agent.name;
         let live = host.live(agent);
-        let coming_back = match live {
-            Live::Down => !host.stopped(agent),
-            Live::Up(_) => host.restarting(agent),
-            Live::Unsure(_) => false,
-        };
-        if coming_back {
+        let coming_back = comes_back(host, agent, &live);
+        if coming_back == Some(true) {
             let back = Lasting::again(seen.back.get(name).copied(), now);
             seen.back.insert(name.clone(), back);
             if !back.lasted(now, BACK_MS) {
                 holds.push(format!("{name} is restarting or not answering yet"));
                 continue;
             }
-        } else if !matches!(live, Live::Unsure(_)) {
+        } else if coming_back == Some(false) {
             seen.back.remove(name);
         }
         let status = match live {
             Live::Down => {
-                if coming_back {
+                if coming_back == Some(true) {
                     late.push(agent.clone());
                 }
                 continue;
@@ -840,6 +855,7 @@ impl Watch {
     /// place nothing changes, so a failure leaves the wait as it was.
     fn look(&mut self, host: &dyn Host) -> Option<Box<Move>> {
         let agents = host.agents();
+        forget_those_back(host, &agents, &mut self.seen.back);
         if holds(host, &agents).is_some() {
             return None;
         }
@@ -931,6 +947,7 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
         }
         // Whether a release is here and waits for running turns to end.
         let mut waits = false;
+        forget_those_back(host, &agents, &mut seen.back);
         let done = 'look: {
             if let Some(done) = holds(host, &agents) {
                 if matches!(done, Done::Held(_)) {
@@ -1031,11 +1048,17 @@ fn update(host: &dyn Host, over: &dyn Fn() -> bool) -> Done {
                     break 'look Done::Waiting(format!("{tag} waits for a lull: {why}"));
                 }
             };
-            let watch = Watch::new(state.failed.clone(), seen.clone(), state.seen_ms);
+            let mut watch = Watch::new(
+                state.failed.clone(),
+                std::mem::take(&mut seen),
+                state.seen_ms,
+            );
             let done = match begin(host, &tag, priority_commit, &agents, ready, cut) {
-                Ok(next) => move_onto(host, state, next, watch),
+                Ok(next) => move_onto(host, state, next, &mut watch),
                 Err(done) => done,
             };
+            // An agent that came back while it watched is waited for again.
+            seen = watch.seen;
             if matches!(
                 done,
                 Done::Installed { .. } | Done::RolledBack { .. } | Done::Stuck { .. }
@@ -1102,22 +1125,22 @@ fn until_next_look(host: &dyn Host, agents: &[Agent], state: &State, waits: bool
 /// Restarts the agents that are running or late onto the build `next` installed and checks them,
 /// and puts the old build back when one fails. An urgent release that appears while it waits for a
 /// turn is installed over that build, and every agent is moved onto that one instead.
-fn move_onto(host: &dyn Host, mut state: State, mut next: Move, mut watch: Watch) -> Done {
+fn move_onto(host: &dyn Host, mut state: State, mut next: Move, watch: &mut Watch) -> Done {
     loop {
-        match finish(host, state, &next, &mut watch) {
+        match finish(host, state, &next, watch) {
             Ok(done) => return done,
             Err(over) => {
                 let last = std::mem::replace(&mut next, *over);
                 // What was green before the first install, for an agent not seen running well since:
-                // the build that waited may be at fault for what is red now.
+                // the build that waited may be at fault for what is red now. With nothing from then,
+                // what is green now is all there is to go by.
                 for (agent, before) in &mut next.running {
                     let seen = (agent.name.clone(), next.from.1.clone());
                     if watch.well.contains(&seen) {
                         continue;
                     }
-                    if let Some((_, first)) =
-                        last.running.iter().find(|(a, _)| a.name == agent.name)
-                    {
+                    let first = last.running.iter().find(|(a, _)| a.name == agent.name);
+                    if let Some((_, first)) = first.filter(|(_, first)| !first.is_empty()) {
                         before.clone_from(first);
                         before.remove("work");
                     }
@@ -1599,6 +1622,7 @@ pub(crate) fn read_state(home: Option<&Path>) -> State {
 }
 
 /// This Mac, with the install the job's own program is in.
+#[derive(Clone)]
 struct Mac {
     dir: PathBuf,
     main: String,
@@ -1923,6 +1947,84 @@ fn goes_on(host: &dyn Host, done: &Done, starter: Option<&Path>) -> bool {
         && agents.iter().any(|a| !host.stopped(a))
 }
 
+/// Keeps the job from ending under one of `ouro`'s own update passes, and a pass from starting once
+/// the job ends.
+#[derive(Default)]
+struct Passes {
+    running: bool,
+    ending: bool,
+}
+
+impl Passes {
+    fn begin(&mut self) -> bool {
+        // The first one is running from the moment the job starts it.
+        self.running |= !self.ending;
+        self.running
+    }
+
+    /// Whether the job may end now. No pass starts after this is asked.
+    fn over(&mut self) -> bool {
+        self.ending = true;
+        !self.running
+    }
+}
+
+/// `ouro`'s side of the job, in a thread of its own.
+struct OuroJob<L> {
+    home: PathBuf,
+    mac: Mac,
+    passes: Arc<Mutex<Passes>>,
+    log: L,
+}
+
+impl<L: Fn(&str)> crate::ouro_update::Job for OuroJob<L> {
+    fn now_ms(&self) -> u64 {
+        self.mac.now_ms()
+    }
+
+    fn pause(&self, time: Duration) {
+        self.mac.pause(time);
+    }
+
+    fn begin(&self) -> bool {
+        lock(&self.passes).begin()
+    }
+
+    fn pass(&self) -> Option<crate::ouro_update::Kept> {
+        let (agents, now) = (self.mac.agents(), self.mac.now_ms());
+        let did = crate::ouro_update::run(&self.home, &agents, &launchd::system, now);
+        if let Some(did) = &did {
+            (self.log)(&format!("ouro: {}", did.says));
+        }
+        did
+    }
+
+    fn newer(&self) -> Result<(String, Vec<updater::OuroRelease>), String> {
+        let installed = crate::ouro_update::installed(&self.home);
+        updater::newer_ouro(&installed.ok_or("no `ouro` version is selected here")?)
+    }
+
+    fn urgent(&self, base: &str, commit: &str) -> Result<bool, String> {
+        self.mac.priority(base, commit).map(|fix| fix.is_some())
+    }
+
+    fn retry(&self) -> crate::ouro_update::Retry {
+        crate::ouro_update::retry(&self.home)
+    }
+
+    fn keep_retry(&self, retry: &crate::ouro_update::Retry) {
+        crate::ouro_update::keep_retry(&self.home, retry);
+        // Only now, or the job could end before the gap is kept.
+        lock(&self.passes).running = false;
+    }
+}
+
+fn lock(passes: &Mutex<Passes>) -> std::sync::MutexGuard<'_, Passes> {
+    passes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Runs the job until `ouro`'s own update pass is over too, so that neither holds up the other and
 /// the job never ends under that pass. After the first hour or install it ends as soon as the pass
 /// does, for launchd to start the build that is installed by then.
@@ -1968,20 +2070,25 @@ fn job(starter: Option<PathBuf>) -> Result<Done, String> {
             let _ = writeln!(stdout, "{now} {text}");
             let _ = stdout.flush();
         };
-        // It needs no lull and can take 45 minutes, in which a release may come out.
-        let (agents, now) = (mac.agents(), mac.now_ms());
+        // A pass needs no lull and can take 45 minutes, in which a release may come out.
+        let passes = Arc::new(Mutex::new(Passes::default()));
         let pass = crate::user_home_dir().map(|home| {
-            std::thread::spawn(move || {
-                let did = crate::ouro_update::run(&home, &agents, &launchd::system, now);
-                if let Some(did) = did {
-                    log(&format!("ouro: {did}"));
-                }
-            })
+            // Before the thread starts, so that the job can't end ahead of the first pass.
+            lock(&passes).running = true;
+            let ouro = OuroJob {
+                home,
+                mac: mac.clone(),
+                passes: Arc::clone(&passes),
+                log,
+            };
+            std::thread::spawn(move || crate::ouro_update::watch(&ouro))
         });
         let again = |done: &Done| goes_on(&mac, done, mac.starter.as_deref());
         let over = || {
-            pass.as_ref()
-                .is_none_or(std::thread::JoinHandle::is_finished)
+            lock(&passes).over()
+                || pass
+                    .as_ref()
+                    .is_none_or(std::thread::JoinHandle::is_finished)
         };
         let done = beside(&mac, &again, &over, &log);
         if !again(&done) {
@@ -2078,6 +2185,41 @@ mod tests {
     const MIN: u64 = 60_000;
     const HOUR: u64 = 60 * MIN;
 
+    #[test]
+    fn the_job_ends_between_ouro_passes_and_never_under_one() {
+        let mut first = Passes {
+            running: true,
+            ending: false,
+        };
+        assert!(!first.over());
+        assert!(first.begin(), "the pass it was started for still runs");
+        first.running = false;
+        assert!(first.over() && !first.begin() && first.over());
+    }
+
+    #[test]
+    fn the_job_may_end_once_an_ouro_pass_has_kept_what_to_do_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let passes = Arc::new(Mutex::new(Passes::default()));
+        let ouro = OuroJob {
+            home: dir.path().into(),
+            mac: Mac {
+                dir: dir.path().into(),
+                main: updater::current_main_binary().unwrap(),
+                starter: None,
+                state: dir.path().into(),
+                target: updater::current_target().unwrap(),
+                ordinary: RefCell::default(),
+                fetched: RefCell::default(),
+            },
+            passes: passes.clone(),
+            log: |_: &str| {},
+        };
+        assert!(crate::ouro_update::Job::begin(&ouro));
+        crate::ouro_update::Job::keep_retry(&ouro, &Default::default());
+        assert!(lock(&passes).over());
+    }
+
     /// `tag` installed, and checked on the one agent.
     fn onto(tag: &str) -> Done {
         Done::Installed {
@@ -2128,8 +2270,12 @@ mod tests {
         no_download_of: Option<&'static str>,
         /// The minute of the last install.
         installed_at: Cell<u64>,
-        /// Whether the twin never starts, whatever is installed.
+        /// Whether an install leaves the twin down until `twin_at`.
         twin_stays_down: bool,
+        /// The minutes between which the twin restarts a second time.
+        twin_again: Option<(u64, u64)>,
+        /// The first minute doctor can be read for the first agent.
+        doctor_from: u64,
         /// What doctor could read at the first pause from this minute on.
         peek_at: u64,
         peeked: RefCell<Option<State>>,
@@ -2227,6 +2373,8 @@ mod tests {
                 no_download_of: None,
                 installed_at: Cell::new(0),
                 twin_stays_down: false,
+                twin_again: None,
+                doctor_from: 0,
                 peek_at: u64::MAX,
                 peeked: RefCell::default(),
                 may_cut: false,
@@ -2354,7 +2502,10 @@ mod tests {
                         "health": {"commit": commit(stays || then == Some("sense")), "live": live}}]}}));
             }
             let twin_at = self.twin_at.get().filter(|_| agent.name == "twin");
-            if twin_at.is_some_and(|at| self.now.get() < at) {
+            let again = self
+                .twin_again
+                .is_some_and(|(from, to)| (from..to).contains(&self.minute()));
+            if twin_at.is_some_and(|at| self.now.get() < at || again) {
                 return Live::Down;
             }
             if self.stopped.get() && self.down != Some("by hand")
@@ -2525,6 +2676,9 @@ mod tests {
                 } else {
                     after.clone()
                 });
+            }
+            if agent.name == "slugger" && self.minute() < self.doctor_from {
+                return None;
             }
             let new = *self.installed.borrow() != OLD;
             let unwell = self.unwell_neighbour && agent.name == "neighbour";
@@ -2942,6 +3096,114 @@ mod tests {
         let gaps: Vec<u64> = tries.windows(2).map(|t| t[1] - t[0]).collect();
         assert!(gaps.len() > 5, "{tries:?}");
         assert!(gaps.is_sorted(), "{tries:?}");
+    }
+
+    #[test]
+    fn an_agent_already_waited_out_does_not_hold_an_urgent_release_again() {
+        for down in [true, false] {
+            let mut world = World::new(true);
+            world.busy_neighbour = true;
+            world.may_cut = true;
+            if down {
+                world.twin_at.set(Some(u64::MAX));
+                world.twin_stays_down = true;
+            } else {
+                // Up, with a restart that never ends.
+                world.job_done_at.set(u64::MAX);
+            }
+            world.looks = vec![(0, Ok(Some(NEW))), (17 * MIN, Ok(Some(NEWER)))];
+            world.urgent = Some(NEWER);
+            *world.installed.borrow_mut() = NEW;
+            let mut seen = Seen::default();
+            for minute in 0..=12 {
+                world.now.set(world.began + minute * MIN);
+                let _ = at_lull(&world, &world.agents(), true, &mut seen);
+            }
+            let mut watch = Watch::new(None, seen, world.began);
+            world.now.set(world.began + 17 * MIN);
+            assert_eq!(watch.look(&world).unwrap().tag, NEWER);
+            assert_eq!(world.installed_at.get(), 17);
+        }
+        // One that came back at minute 14 is waited for when it restarts again at 40.
+        let mut world = World::new(true);
+        world.busy_neighbour = true;
+        world.may_cut = true;
+        world.twin_at.set(Some(world.began + 14 * MIN));
+        world.twin_stays_down = true;
+        world.twin_again = Some((40, 45));
+        world.looks = vec![(0, Ok(Some(NEW))), (41 * MIN, Ok(Some(NEWER)))];
+        world.urgent = Some(NEWER);
+        *world.installed.borrow_mut() = NEW;
+        let mut seen = Seen::default();
+        for minute in 0..=12 {
+            world.now.set(world.began + minute * MIN);
+            let _ = at_lull(&world, &world.agents(), true, &mut seen);
+        }
+        let mut watch = Watch::new(None, seen, world.began);
+        for minute in 13..45 {
+            world.now.set(world.began + minute * MIN);
+            assert!(watch.look(&world).is_none(), "{minute}");
+        }
+        world.now.set(world.began + 45 * MIN);
+        let next = watch.look(&world).unwrap();
+        assert_eq!((next.tag.as_str(), next.running.len()), (NEWER, 3));
+        assert_eq!(world.installed_at.get(), 45);
+    }
+
+    #[test]
+    fn an_agent_that_came_back_while_the_watch_waited_is_waited_for_again() {
+        let mut world = World::new(true);
+        world.twin_at.set(Some(world.began + 14 * MIN));
+        world.twin_stays_down = true;
+        world.twin_again = Some((40, 45));
+        *world.installed.borrow_mut() = NEW;
+        let mut seen = Seen::default();
+        for minute in 0..=12 {
+            world.now.set(world.began + minute * MIN);
+            let _ = at_lull(&world, &world.agents(), true, &mut seen);
+        }
+        let mut watch = Watch::new(None, seen, world.began);
+        world.now.set(world.began + 14 * MIN);
+        assert!(watch.look(&world).is_none());
+        seen = watch.seen;
+        world.now.set(world.began + 41 * MIN);
+        assert!(
+            at_lull(&world, &world.agents(), true, &mut seen)
+                .unwrap_err()
+                .contains("twin is restarting")
+        );
+        world.now.set(world.began + 45 * MIN);
+        let (running, late) = at_lull(&world, &world.agents(), true, &mut seen).unwrap();
+        assert_eq!((running.len(), late.len()), (2, 0));
+    }
+
+    #[test]
+    fn a_second_restart_is_waited_for_after_failed_downloads_too() {
+        let mut world = World::new(true);
+        world.no_download = true;
+        // The tries fall at minutes 12, 13, 15, 19, 27 and 43.
+        world.twin_at.set(Some(world.began + 30 * MIN));
+        world.twin_again = Some((40, 48));
+        run(&world);
+        let tries = world.downloads.borrow();
+        assert!(tries.contains(&27) && tries.contains(&48), "{tries:?}");
+        assert!(!tries.iter().any(|at| (40..48).contains(at)), "{tries:?}");
+    }
+
+    #[test]
+    fn an_agent_doctor_could_not_read_before_is_judged_by_what_it_says_before_the_urgent_one() {
+        let mut world = World::new(true);
+        world.busy_neighbour = true;
+        world.on_call = true;
+        world.may_cut = true;
+        world.doctor_from = 30;
+        world.mail = |_, on| on != NEWER;
+        world.looks = vec![(0, Ok(Some(NEW))), (40 * MIN, Ok(Some(NEWER)))];
+        world.urgent = Some(NEWER);
+        let done = run(&world);
+        assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
+        let why = world.state().failed.unwrap().why;
+        assert!(why.contains("doctor's mail line(s) for slugger"), "{why}");
     }
 
     #[test]
