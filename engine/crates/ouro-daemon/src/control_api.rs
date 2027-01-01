@@ -1937,6 +1937,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The turn a request body asks for: `message` (or `text`), and optional `lane`, `trust`,
 /// `inbound_key`, and who it came from and how: `transport` (such as `mcp`; `cli` when absent),
 /// `friend_id` and `sender_name`. `claimed_name` and `caller_why` are unverified text only.
+/// `boot_id` is for a caller that gives the message to somebody else when this machine goes down:
+/// the system's own id of the start the message is for, the same one each time it is sent. Once the
+/// machine has started again, the turn answers `cancelled` instead of starting or going on.
 /// `POST /v1/conversations/{id}/messages` and `POST /v1/turns/stream` share it.
 fn turn_request(
     state: &ServerState,
@@ -1974,6 +1977,7 @@ fn turn_request(
         let id = ouro_core::random_hex(&ouro_core::OsRng, 6);
         Some(format!("cli:{}:{id}", crate::sanitize(&turn_req.session)))
     });
+    turn_req.boot_id = text("boot_id");
     turn_req.transport = text("transport");
     turn_req.friend_id = text("friend_id");
     turn_req.sender_name = text("sender_name");
