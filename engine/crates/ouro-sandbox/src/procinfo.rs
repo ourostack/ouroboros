@@ -540,11 +540,22 @@ pub(crate) fn try_kill_group(pid: u32) -> std::io::Result<bool> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()?;
+    was_stopped(pid, status)
+}
+
+/// What a `taskkill` of `pid` that returned `status` did. Having nothing left to stop is fine, as it
+/// is for a signal, but only when Windows says too that the process is gone.
+#[cfg(windows)]
+fn was_stopped(pid: u32, status: std::process::ExitStatus) -> std::io::Result<bool> {
+    use crate::winfile::{WindowsProcess, windows_process};
+    const NOT_FOUND: i32 = 128;
     if status.success() {
-        Ok(true)
-    } else {
-        Err(std::io::Error::other(format!("taskkill returned {status}")))
+        return Ok(true);
     }
+    if status.code() == Some(NOT_FOUND) && windows_process(pid) == WindowsProcess::Gone {
+        return Ok(false);
+    }
+    Err(std::io::Error::other(format!("taskkill returned {status}")))
 }
 
 pub fn kill_group(pid: u32) {
@@ -623,6 +634,29 @@ mod tests {
         assert!(ended.is_ok());
         let asked = [-i32::MAX, i32::MAX].map(|to| (to, libc::SIGTERM));
         assert_eq!(sent.into_inner(), asked);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_command_that_just_ended_leaves_nothing_to_stop_and_a_running_one_does() {
+        use std::os::windows::process::ExitStatusExt;
+        use std::process::{Command, ExitStatus};
+        // `Child` keeps its handle, so Windows gives its id to no other process.
+        let mut over = Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap();
+        over.wait().unwrap();
+        assert!(!try_kill_group(over.id()).unwrap());
+
+        let mut runs = Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let not_found = ExitStatus::from_raw(128);
+        assert!(was_stopped(runs.id(), not_found).is_err(), "it still runs");
+        assert!(try_kill_group(runs.id()).unwrap());
+        runs.wait().unwrap();
+        assert!(!is_alive(runs.id()));
     }
 
     #[test]
