@@ -416,7 +416,7 @@ fn teams_comes_with_its_organisations_and_says_what_azure_needs() {
 }
 
 #[test]
-fn a_machine_gone_quiet_says_since_when_and_how_long_to_wait() {
+fn a_machine_gone_quiet_keeps_its_channel_until_it_is_known_to_have_stopped() {
     let old = Mac::new();
     old.connect(TOKEN);
     let kept = [old.record(&TELEGRAM_BOT)];
@@ -436,10 +436,10 @@ fn a_machine_gone_quiet_says_since_when_and_how_long_to_wait() {
     let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
     assert_eq!(states, ["telegram elsewhere"], "{said}");
     assert!(
-        said.contains("Old Mac had it and may still: it was last heard from 7 minutes ago"),
+        said.contains("stays on Old Mac, which was last heard from 7 minutes ago"),
         "{said}"
     );
-    assert!(said.contains("again in 14 minutes."), "{said}");
+    assert!(said.contains("--stopped-there"), "{said}");
     assert!(!said.contains("has it now"), "{said}");
     new.untouched();
 
@@ -458,10 +458,38 @@ fn a_machine_gone_quiet_says_since_when_and_how_long_to_wait() {
         "{said}"
     );
 
-    // Long enough: it comes here.
+    // However long it sleeps, it stays there until someone says that it doesn't run there.
     let mut new = Mac::new().alone();
     new.needs_a_restart(2);
-    new.copies = json!([quiet("Old Mac", 1200), new.copies[0]]);
+    let copies = json!([quiet("Old Mac", 200_000), new.copies[0]]);
+    new.copies = copies.clone();
+    let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
+    assert_eq!(states, ["telegram elsewhere"], "{said}");
+    new.untouched();
+
+    new.copies = without_gone(copies, true, &BTreeMap::new(), 0);
+    new.needs_a_restart(2);
     let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
     assert_eq!(states, ["telegram here"], "{said}");
+    assert!(said.contains("remove `ada` from Old Mac"), "{said}");
+}
+
+#[test]
+fn only_a_quiet_machine_or_one_declared_lost_since_it_was_heard_is_gone() {
+    let now = 10_000_000;
+    let copies = json!([
+        {"machine": "here", "here": true, "seen_s_ago": 900},
+        {"machine": "runs", "here": false, "seen_s_ago": 20},
+        {"machine": "quiet", "here": false, "seen_s_ago": 900},
+        {"machine": "lost", "here": false, "seen_s_ago": 900},
+        {"machine": "back", "here": false, "seen_s_ago": 20},
+    ]);
+    let lost = BTreeMap::from(["lost", "back"].map(|id| (id.to_string(), now - 600_000)));
+    let gone = |stopped_there| -> Vec<String> {
+        let all = without_gone(copies.clone(), stopped_there, &lost, now);
+        let all = all.as_array().unwrap().iter().filter(|c| c["gone"] == true);
+        all.map(|c| c["machine"].as_str().unwrap().into()).collect()
+    };
+    assert_eq!(gone(false), ["lost"]);
+    assert_eq!(gone(true), ["quiet", "lost"]);
 }

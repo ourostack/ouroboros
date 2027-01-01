@@ -4,7 +4,7 @@
 use super::*;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_vault::AgentVault;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use zeroize::Zeroizing;
 
@@ -30,6 +30,30 @@ pub(super) type On<'a> = &'a dyn Fn(&'static Channel, &mut dyn FnMut(&Connect));
 /// How a person starts [`bring`].
 pub(super) fn command(bundle: &Path) -> String {
     format!("ouro-v2 senses --bring --agent {}", agent_word(bundle))
+}
+
+/// The copies of [`copies::report`], where `gone` marks each that no longer has its channels: one
+/// declared lost since it was last heard from, and with `stopped_there`, a person's word that no
+/// other computer runs the agent, each that has gone quiet.
+pub(super) fn without_gone(
+    mut copies: Value,
+    stopped_there: bool,
+    lost: &BTreeMap<String, u64>,
+    now: u64,
+) -> Value {
+    for copy in copies.as_array_mut().into_iter().flatten() {
+        let Some(seen_s) = copy["seen_s_ago"].as_u64() else {
+            continue;
+        };
+        let lost_at = copy["machine"].as_str().and_then(|id| lost.get(id));
+        // One heard from again has come back. Its age is in whole seconds.
+        let lost = lost_at.is_some_and(|at| now.saturating_sub(seen_s * 1000) <= at + 1000);
+        let quiet = seen_s >= copies::SILENT / 1000;
+        if copy["here"] != true && (lost || stopped_there && quiet) {
+            copy["gone"] = json!(true);
+        }
+    }
+    copies
 }
 
 /// The channels that aren't set up on this computer, each with the command that brings it here,
@@ -135,6 +159,8 @@ pub(super) struct Brought {
     state: &'static str,
     text: String,
     fix: Option<String>,
+    /// The other computers that had it.
+    was_on: Vec<String>,
 }
 
 impl Brought {
@@ -144,6 +170,7 @@ impl Brought {
             state,
             text,
             fix: None,
+            was_on: Vec::new(),
         }
     }
 
@@ -182,7 +209,8 @@ impl Brought {
 }
 
 /// Sets up on this computer every channel the agent has on, from what its vault keeps.
-pub(crate) fn bring(daemon: &Daemon) -> ExecResult {
+/// `stopped_there` is a person's word that no other computer runs the agent any more.
+pub(crate) fn bring(daemon: &Daemon, stopped_there: bool) -> ExecResult {
     if !cfg!(target_os = "macos") {
         let problem = "this sets up launchd jobs, so it only works on a Mac";
         let fix = "docs/migrations/v1-to-v2-cutover.md in ourostack/ouroboros says how to run a channel under this system's own service manager";
@@ -223,7 +251,21 @@ pub(crate) fn bring(daemon: &Daemon) -> ExecResult {
         Ok(readable(read))
     };
     let on = |channel: &'static Channel, what: &mut dyn FnMut(&Connect)| {
-        on_this(daemon, channel, String::new(), |here| what(here));
+        on_this(daemon, channel, String::new(), |here| {
+            let copies = || {
+                let now = daemon.clock().now_ms();
+                // Without the list, a channel only stays where it may still be.
+                let lost = daemon.arc_store().ok();
+                let lost = lost.and_then(|store| store.machine_losses().ok());
+                let lost = lost.unwrap_or_default();
+                without_gone((here.copies)(), stopped_there, &lost, now)
+            };
+            what(&Connect {
+                asked: String::new(),
+                copies: &copies,
+                ..*here
+            });
+        });
     };
     told(
         &daemon.bundle().agent.name,
@@ -239,8 +281,28 @@ fn readable(read: Vec<(&'static str, Zeroizing<String>)>) -> Records {
         .collect()
 }
 
-/// Sets each channel up, then restarts the agent once for all of them, then sees each one work.
+/// Sets up each channel that isn't yet, and says which other computers had the ones here now.
 pub(super) fn bring_to(
+    on: On,
+    wanted: &[&'static Channel],
+    records: &dyn Fn(Vec<&'static str>) -> Result<Records, Stop>,
+) -> Result<Vec<Brought>, Stop> {
+    let mut all = set_up_all(on, wanted, records)?;
+    for now in &mut all {
+        let Some(channel) = wanted.iter().find(|c| c.id == now.sense) else {
+            continue;
+        };
+        on(channel, &mut |here| {
+            if now.state != "elsewhere" && here.plist().exists() {
+                now.was_on = here.was_on();
+            }
+        });
+    }
+    Ok(all)
+}
+
+/// Sets each channel up, then restarts the agent once for all of them, then sees each one work.
+fn set_up_all(
     on: On,
     wanted: &[&'static Channel],
     records: &dyn Fn(Vec<&'static str>) -> Result<Records, Stop>,
@@ -323,6 +385,17 @@ pub(super) fn told(agent: &str, bundle: &Path, brought: Result<Vec<Brought>, Sto
     if brought.is_empty() {
         text = format!("`{agent}` has no channels to bring.");
     }
+    let had = brought.iter().flat_map(|b| &b.was_on).map(String::as_str);
+    let had: Vec<&str> = had.collect::<BTreeSet<_>>().into_iter().collect();
+    let warning = (!had.is_empty()).then(|| {
+        let had = had.join(" and ");
+        format!(
+            "{had} had channels that are set up here now. `ouro-v2 down` stops `{agent}` there only until the next login, and then both would answer, so remove `{agent}` from {had}."
+        )
+    });
+    if let Some(warning) = &warning {
+        text += &format!("\n{warning}");
+    }
     let is = |state: &str| brought.iter().any(|b| b.state == state);
     let mut out = OutcomeBuilder::done("senses", &text);
     out.target = Some(AxRef {
@@ -345,7 +418,7 @@ pub(super) fn told(agent: &str, bundle: &Path, brought: Result<Vec<Brought>, Sto
     let channels = brought
         .iter()
         .map(|b| json!({"sense": b.sense, "state": b.state, "text": b.text, "fix": b.fix}));
-    out.data = Some(json!({"channels": channels.collect::<Vec<_>>()}));
+    out.data = Some(json!({"channels": channels.collect::<Vec<_>>(), "warning": warning}));
     reply(out, text)
 }
 
@@ -452,6 +525,18 @@ impl Connect<'_> {
         Brought::new(self.channel, "here", text.into())
     }
 
+    /// The other computers whose last note says they have this channel or stopped with it.
+    fn was_on(&self) -> Vec<String> {
+        let copies = (self.copies)();
+        let others = copies.as_array().into_iter().flatten().filter(|c| {
+            let mut senses = c["senses"].as_array().into_iter().flatten();
+            c["here"] == false && senses.any(|s| s == self.channel.id)
+        });
+        others
+            .filter_map(|c| c["name"].as_str().map(String::from))
+            .collect()
+    }
+
     /// Sets this channel up from `record`, unless another computer has it.
     fn bring(&self, record: Option<&Value>) -> Brought {
         let channel = self.channel;
@@ -462,10 +547,10 @@ impl Connect<'_> {
                 let Holder { machine, seen_s } = holder;
                 let ago = minutes(seen_s);
                 let (agent, again) = (self.agent, command(self.bundle));
+                let word = agent_word(self.bundle);
                 let text = if silent {
                     format!(
-                        "{machine} had it and may still: it was last heard from {ago} ago and never said it stopped. If `{agent}` no longer runs there, run `{again}` again in {}.",
-                        minutes_left(seen_s)
+                        "it stays on {machine}, which was last heard from {ago} ago and never said it stopped, so it may only be asleep. Run `ouro-v2 down --agent {word}` there and `{again}` here 3 minutes later. If no other computer runs `{agent}` any more, run `{again} --stopped-there`."
                     )
                 } else {
                     // Within a minute is what a machine that runs always is.

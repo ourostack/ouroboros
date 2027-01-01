@@ -1124,7 +1124,12 @@ impl Connect<'_> {
         }
         let recent = |copies: &Value| -> Vec<Value> {
             let mut all = copies.as_array().cloned().unwrap_or_default();
-            all.retain(|c| c["seen_s_ago"].as_u64().is_some_and(|s| s < LATELY_S));
+            // Whoever asks for one channel by name knows where it was. Bringing them all goes by
+            // what each machine said, and one that only sleeps is quiet too.
+            all.retain(|c| {
+                let lately = || c["seen_s_ago"].as_u64().is_some_and(|s| s < LATELY_S);
+                c["gone"] != true && (self.bringing.is_some() || lately())
+            });
             all
         };
         // One that stopped just now may only be restarting, and then has it again.
@@ -1166,6 +1171,14 @@ impl Connect<'_> {
             return unknown("can't hear its copies on other machines", doctor);
         }
         if last.iter().any(|c| c["unreadable"] == true) {
+            let mut doctor = doctor;
+            if self.bringing.is_some() {
+                doctor += &format!(
+                    "; or, if no other computer runs `{}` any more, run `{} --stopped-there`",
+                    self.agent,
+                    carry::command(self.bundle)
+                );
+            }
             return unknown("can't read what another copy of it says", doctor);
         }
         Ok(None)

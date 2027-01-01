@@ -24,11 +24,20 @@ const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub trait InboundSink: Send + Sync {
     fn send_inbound(&self, params: &InboundParams) -> Result<InboundAck, ClientError>;
+
+    /// Whether the agent is there to take a message, waiting up to `limit` for it.
+    fn ready(&self, _limit: Duration) -> bool {
+        true
+    }
 }
 
 impl InboundSink for SenseClient {
     fn send_inbound(&self, params: &InboundParams) -> Result<InboundAck, ClientError> {
         SenseClient::send_inbound(self, params)
+    }
+
+    fn ready(&self, limit: Duration) -> bool {
+        self.wait_connected(limit)
     }
 }
 
@@ -298,6 +307,11 @@ pub fn run_poll_loop(
         }
     };
     while !stop.load(Ordering::SeqCst) {
+        // Telegram gives a bot's messages to one program, so one whose agent stopped leaves them
+        // to the agent's next computer. 1 s: Claude 12-28, soon enough to notice `stop`; a guess.
+        if !sink.ready(Duration::from_secs(1)) {
+            continue;
+        }
         match api.get_updates(offset, timeout_secs) {
             Ok(updates) => {
                 health(None);
