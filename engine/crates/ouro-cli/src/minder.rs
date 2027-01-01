@@ -370,7 +370,7 @@ pub(crate) fn command(bundle: &Path, wait: Option<&str>) -> ExecResult {
         let what = format!("`{TOOL_NAME} mind` works only on macOS and Linux; nothing was checked");
         let fix = format!(
             "`{TOOL_NAME} status --bundle {}` says whether the daemon answers",
-            bundle.display()
+            ouro_core::ouro_cli::path_word(bundle)
         );
         return reply(
             failure("mind", "unsupported_target", what, fix),
@@ -396,7 +396,7 @@ pub(crate) fn command(bundle: &Path, wait: Option<&str>) -> ExecResult {
         Some(Did { said, failed: true }) => {
             let fix = format!(
                 "`{TOOL_NAME} status --bundle {0}` says whether it runs; stop it with what started it, then `{TOOL_NAME} up --bundle {0}`",
-                bundle.display()
+                ouro_core::ouro_cli::path_word(bundle)
             );
             let out = failure("mind", "restart_failed", format!("{when} {said}"), fix);
             reply(out, String::new())

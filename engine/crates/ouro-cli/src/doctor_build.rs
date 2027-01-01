@@ -323,7 +323,9 @@ pub(crate) fn report(
         out["actor"] = json!("agent-runnable");
         let restart = format!(
             "run `ouro-v2 restart --agent {}`, which restarts the daemon and senses on the installed build",
-            status["agent"].as_str().unwrap_or("<agent>")
+            status["agent"]
+                .as_str()
+                .map_or("<agent>".into(), ouro_core::ouro_cli::shell_word)
         );
         out["fix"] = json!(
             if unknown && !off_main && !unverified && installed["commit"].is_string() {

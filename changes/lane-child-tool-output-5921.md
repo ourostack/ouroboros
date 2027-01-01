@@ -1,0 +1,1 @@
+Sub-agents can keep working when their own tool output fills the model's context window. They now give up older output and retry, using the bundle's context settings, while keeping their task, their own words and every result from the newest step whole. If those alone cannot fit, the child still reports the failure instead of silently cutting them.

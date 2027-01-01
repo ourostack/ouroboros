@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""What counts as a release built ahead, what is written in it, and which queued build a Mac makes one for."""
+
+import os
+import re
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+import release_ahead as r
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+QUEUE_RUN, MAC_RUN = 700, 800
+VERSION = "v2-2.0.99"
+
+
+def record(name, commit, version=VERSION, dirty="false", room=84, history=None):
+    named = "" if name == "ouro-v2" else name + ":"
+    return f"\x1eouro-v2-build:{named}{commit}|||{dirty}|{version}||{history or commit}|{',' * room}\x1e".encode()
+
+
+class Git(unittest.TestCase):
+    """A clone of a main with four commits, the first released. Each changes a program but the last, which changes a document."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.origin, clone = os.path.join(self.dir.name, "origin"), os.path.join(self.dir.name, "clone")
+        subprocess.run(["git", "init", "-q", "-b", "main", self.origin], check=True)
+        self.commits = [self.commit(f"engine/crates/{n}.rs") for n in "abc"] + [self.commit("docs/d.md")]
+        self.git("tag", r.numbers.COUNTS_FROM, self.commits[0])
+        subprocess.run(["git", "clone", "-q", self.origin, clone], check=True, capture_output=True)
+        before = os.getcwd()
+        self.addCleanup(os.chdir, before)
+        os.chdir(clone)
+
+    def git(self, *command):
+        return subprocess.run(["git", "-C", self.origin, "-c", "user.name=t", "-c", "user.email=t@t", *command], check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, path):
+        os.makedirs(os.path.dirname(os.path.join(self.origin, path)), exist_ok=True)
+        with open(os.path.join(self.origin, path), "a") as file:
+            file.write("a change\n")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", path)
+        return self.git("rev-parse", "HEAD")
+
+
+class Find(Git):
+    def setUp(self):
+        super().setUp()
+        self.queue = {}  # commit: how the queue's own run of it ended, None while it's going
+        self.macs = {}  # commit: the same for both Macs
+        self.mac_run = {"id": MAC_RUN, "path": f".github/workflows/{r.MACS}", "event": "workflow_dispatch", "head_branch": "main",
+                        "head_sha": self.commits[0], "repository": {"id": 1}, "head_repository": {"id": 1}}
+        self.passed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.sleeps = 0
+
+    def api(self, path):
+        if path.startswith("actions/workflows/"):
+            commit = re.search(r"head_sha=(\w+)", path)[1]
+            if commit not in self.queue:
+                return {"workflow_runs": []}
+            ended = self.queue[commit]
+            return {"workflow_runs": [{"id": QUEUE_RUN, "head_sha": commit, "event": "merge_group", "conclusion": ended, "status": "completed" if ended else "in_progress"}]}
+        if path.startswith("actions/artifacts"):
+            name, commit = re.search(r"name=(ahead-\S+)-(\w{40})&", path).groups()
+            there = self.macs.get(commit) == "success"
+            return {"artifacts": [{"name": name, "expired": False, "workflow_run": {"id": MAC_RUN}}] if there else []}
+        if path.startswith("actions/runs/"):
+            return self.mac_run
+        commit = path.split("/")[1]
+        ended = self.macs.get(commit, "none")
+        return {"check_runs": [] if ended == "none" else [{"details_url": "https://github.com/o/r/actions/runs/4/job/5", "conclusion": ended and "success", "completed_at": self.passed_at}]}
+
+    def find(self, alive=True, then=lambda: None):
+        fetched = []
+
+        def sleep(_):
+            self.sleeps += 1
+            self.assertLess(self.sleeps, 5, "it waits for nothing")
+            then()
+        with mock.patch.object(r, "api", self.api), mock.patch.object(r, "fetch", lambda run, name, folder: fetched.append((run, name))), \
+                mock.patch.object(r, "alive", lambda check: alive), mock.patch.object(r.time, "sleep", sleep):
+            commit, whole = r.find("HEAD", "to")
+        if commit:
+            macs = [(MAC_RUN, f"ahead-{t}-{commit}") for t in r.MAC_TARGETS]
+            self.assertEqual(sorted(fetched), sorted([(QUEUE_RUN, f"ahead-{t}-{commit}") for t in r.OTHER_TARGETS] + macs))
+        else:
+            self.assertEqual(fetched, [])
+        return commit and self.commits.index(commit), whole
+
+    def built(self, *places):
+        for place in places:
+            self.queue[self.commits[place]] = self.macs[self.commits[place]] = "success"
+
+    def test_a_landed_commit_after_the_last_change_to_the_programs_has_the_same_release(self):
+        self.built(2)
+        self.assertEqual(self.find(), (2, True))
+
+    def test_the_newest_goes(self):
+        self.built(1, 2)
+        self.assertEqual(self.find(), (2, True))
+
+    def test_one_with_other_programs_isnt_this_pushs_to_release(self):
+        self.built(1)  # it may have failed the tests that the next one, its fix, passed
+        self.assertEqual(self.find(), (None, False))
+
+    def test_nothing_was_built_ahead(self):
+        self.assertEqual(self.find(), (None, False))
+        self.queue[self.commits[2]] = "success"
+        self.assertEqual(self.find(), (None, False))  # no Mac
+
+    def test_a_queue_run_that_failed_counts_for_nothing(self):
+        self.built(2)
+        self.queue[self.commits[2]] = "failure"
+        self.assertEqual(self.find(), (None, False))
+
+    def test_everything_is_released_already(self):
+        self.git("tag", "v2-2.0.68", self.commits[2])
+        self.assertEqual(self.find(), (None, True))
+        self.git("tag", "v2-2.0.69", self.commits[3])
+        self.assertEqual(self.find(), (None, True))
+
+    def test_a_change_since_the_last_release_isnt_called_released(self):
+        self.git("tag", "v2-2.0.67", self.commits[1])
+        self.assertEqual(self.find(), (None, False))
+
+    def test_it_waits_for_what_is_still_going(self):
+        for going in self.queue, self.macs:
+            with self.subTest("the queue" if going is self.queue else "the Macs"):
+                self.sleeps = 0
+                self.built(2)
+                going[self.commits[2]] = None
+                self.assertEqual(self.find(then=lambda: self.built(2)), (2, True))
+                self.assertEqual(self.sleeps, 1)
+
+    def test_it_doesnt_wait_for_a_mac_that_died_or_never_handed_over(self):
+        self.built(2)
+        self.macs[self.commits[2]] = None
+        self.assertEqual(self.find(alive=False), (None, False))
+        real, self.passed_at = self.api, "2026-12-30T00:00:00Z"
+        self.macs[self.commits[2]] = "success"
+        self.api = lambda path: {"artifacts": []} if path.startswith("actions/artifacts") else real(path)
+        self.assertEqual(self.find(), (None, False))
+
+    def test_it_doesnt_wait_for_ever(self):
+        self.built(2)
+        self.macs[self.commits[2]] = None
+        clock = iter(range(0, 10**6, r.PATIENCE * 60 // 2))
+        with mock.patch.object(r.time, "monotonic", lambda: next(clock)):
+            self.assertEqual(self.find(), (None, False))
+        self.assertGreater(self.sleeps, 0)
+
+    def test_a_mac_that_built_it_without_a_check_it_adds_doesnt_count(self):
+        self.commits.append(self.commit("engine/tools/release_ahead_macos.sh"))
+        subprocess.run(["git", "pull", "-q"], check=True)
+        self.built(4)
+        self.passed_at = "2026-12-30T00:00:00Z"
+        self.assertEqual(self.find(), (None, False))
+        self.mac_run["head_sha"] = self.commits[4]
+        self.assertEqual(self.find(), (4, True))
+
+    def test_only_mains_own_workflow_can_hand_over_a_mac_build(self):
+        self.git("checkout", "-q", "-b", "branch")
+        elsewhere = self.commit("engine/crates/x.rs")
+        subprocess.run(["git", "fetch", "-q"], check=True)
+        for what, value in {"path": ".github/workflows/mine.yml", "event": "push", "head_branch": "branch", "head_sha": elsewhere, "head_repository": {"id": 2}}.items():
+            with self.subTest(what):
+                self.built(2)
+                self.passed_at = "2026-12-30T00:00:00Z"
+                was, self.mac_run[what] = self.mac_run[what], value
+                self.assertEqual(self.find(), (None, False))
+                self.mac_run[what] = was
+
+    def test_a_mac_without_the_current_startup_verifier_is_not_reused(self):
+        self.commits.append(self.commit("engine/tools/package-release.py"))
+        subprocess.run(["git", "pull", "-q"], check=True)
+        self.built(4)
+        self.passed_at = "2026-12-30T00:00:00Z"
+        self.assertEqual(self.find(), (None, False))
+        self.mac_run["head_sha"] = self.commits[4]
+        self.assertEqual(self.find(), (4, True))
+
+
+class Stamp(Git):
+    def setUp(self):
+        super().setUp()
+        self.commit_, self.main = self.commits[2], self.commits[3]
+
+    def stamped(self, name, *records):
+        with open("program", "wb") as file:
+            file.write(b"before" + b"middle".join(records) + b"after")
+        r.stamp("program", name, self.commit_, self.main, VERSION)
+        with open("program", "rb") as file:
+            return file.read()
+
+    def test_it_says_the_commit_is_on_main_and_moves_nothing(self):
+        for name, named in ("ouro-v2", ""), ("sense-ahp", "sense-ahp:"):
+            before = record(name, self.commit_, history=f"{self.commit_},{self.commits[1]}")
+            after = self.stamped(name, before)
+            said = f"\x1eouro-v2-build:{named}{self.commit_}|{self.main}|true|false|{VERSION}|{self.commit_}|{self.commit_},{self.commits[1]}|\x1e"
+            self.assertEqual(after, b"before" + said.encode() + b"after")
+            self.assertEqual(len(after), len(b"before" + before + b"after"))
+
+    def test_anything_but_one_clean_build_of_this_commit_is_refused(self):
+        right = record("ouro-v2", self.commit_)
+        for why, records in {
+            "another commit": [record("ouro-v2", self.commits[1])],
+            "another version": [record("ouro-v2", self.commit_, version="v2-2.0.98")],
+            "changed files": [record("ouro-v2", self.commit_, dirty="true")],
+            "another program": [record("sense-ahp", self.commit_)],
+            "no room": [record("ouro-v2", self.commit_, room=0)],
+            "none": [b""],
+            "two": [right, right],
+            "a second place that says it": [right, f"|||false|{VERSION}||".encode()],
+        }.items():
+            with self.subTest(why), self.assertRaises(SystemExit):
+                self.stamped("ouro-v2", *records)
+
+    def folder(self):
+        os.makedirs("engine/crates/ouro-core", exist_ok=True)
+        with open("engine/crates/ouro-core/release-binaries.txt", "w") as file:
+            file.write("ouro-v2 sense-ahp\n")
+        for target in (*r.OTHER_TARGETS, *r.MAC_TARGETS):
+            os.makedirs(os.path.join("to", target), exist_ok=True)
+            for name in "ouro-v2", "sense-ahp":
+                with open(os.path.join("to", target, name + (".exe" if "windows" in target else "")), "wb") as file:
+                    file.write(record(name, self.commit_))
+        return "to"
+
+    def test_every_program_of_every_target(self):
+        r.stamp_all(self.folder(), self.commit_, self.main, VERSION)
+        for folder, _, names in os.walk("to"):
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as file:
+                    self.assertIn(b"|true|", file.read())
+
+    def test_a_program_too_many_or_too_few_is_refused(self):
+        with open(os.path.join(self.folder(), r.MAC_TARGETS[0], "extra"), "w"):
+            pass
+        with self.assertRaises(SystemExit):
+            r.stamp_all("to", self.commit_, self.main, VERSION)
+
+    def test_nothing_says_main_has_a_commit_it_doesnt(self):
+        self.git("checkout", "-q", "-b", "branch")
+        elsewhere = self.commit("engine/crates/x.rs")
+        subprocess.run(["git", "fetch", "-q"], check=True)
+        with self.assertRaises(SystemExit):
+            r.stamp_all(self.folder(), elsewhere, self.main, VERSION)
+
+
+class Order(unittest.TestCase):
+    def order(self, text):
+        """main, and then a queue from its front. `.` new programs, `=` the same as ahead, `t` new and a Mac tests it, `T` the same and a Mac tests it, `x` can't land."""
+        with mock.patch.object(r.queue, "LANDS", 5):
+            return r.order([{"new": False, "tested": True, "out": False}] + [{"new": c in ".tx", "tested": c in "tT", "out": c == "x"} for c in text])
+
+    def test_what_a_mac_tests_goes_first(self):
+        self.assertEqual(self.order("..t...."), [3, 5, 1, 2, 4, 6, 7])
+        self.assertEqual(self.order(".=T.")[0], 1)  # the third lands with the first's programs
+
+    def test_without_one_the_furthest_that_can_land_at_once_does(self):
+        self.assertEqual(self.order("......."), [5, 1, 2, 3, 4, 6, 7])
+
+    def test_what_cant_land_or_brings_nothing_is_left(self):
+        self.assertEqual(self.order("..=x="), [2, 1])
+        self.assertEqual(self.order("==="), [])
+        self.assertEqual(self.order(""), [])
+
+
+class Round(unittest.TestCase):
+    """One Mac's next commit, with the queue and the build made up."""
+
+    def round(self, builds, results, tried=(), elsewhere=(), otherwise=(), idle=0):
+        self.said, self.asked, self.tried = [], [], set(tried)
+
+        def build(commit, *_):
+            self.asked.append(commit)
+            result = results[commit]
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        def post(commit, name, status, conclusion=None, title="", summary="", job=None, check=None):
+            self.said.append((commit, conclusion or status))
+            return 1
+        queued = [{"commit": "main", "new": False, "tested": False, "out": False}] + [{"commit": c, "new": True, "tested": False, "out": False} for c in builds]
+        with mock.patch.multiple(r, read=lambda: queued, build=build, from_a_mac=lambda commit, _: (1, True) if commit in elsewhere else None), \
+                mock.patch.multiple(r.queue, post=post, this_job=lambda: 5), mock.patch.object(r.numbers, "version", lambda commit: "v2-2.0.99"), \
+                mock.patch.object(r, "same_way", lambda one, other: other not in otherwise), mock.patch.dict(os.environ, GITHUB_SHA="mine"), \
+                tempfile.TemporaryDirectory() as folder:
+            return r.round_("aarch64-apple-darwin", os.path.join(folder, "to"), idle, self.tried)
+
+    def test_it_builds_until_one_passes(self):
+        self.assertEqual(self.round("abc", {"c": False, "a": None, "b": True}), "b")
+        self.assertEqual(self.asked, ["c", "a", "b"])
+        self.assertEqual(self.said, [("c", "in_progress"), ("c", "neutral"), ("a", "in_progress"), ("a", "cancelled"), ("b", "in_progress"), ("b", "success")])
+
+    def test_it_leaves_what_was_tried_here_or_built_elsewhere(self):
+        self.assertEqual(self.round("abc", {"b": True}, tried="c", elsewhere="a"), "b")
+        self.assertIsNone(self.round("abc", {}, tried="cb", elsewhere="a"))
+        self.assertEqual(self.said, [])
+
+    def test_what_is_built_in_another_way_is_left_to_a_mac_that_knows_it(self):
+        self.assertEqual(self.round("ab", {"a": True}, otherwise="b"), "a")
+        self.assertIsNone(self.round("ab", {}, otherwise=["main"]))
+        self.assertEqual(self.asked, [])
+
+    def test_a_build_that_breaks_the_tool_isnt_left_looking_as_if_it_still_goes(self):
+        with self.assertRaises(OSError):
+            self.round("a", {"a": OSError()})
+        self.assertEqual(self.said, [("a", "in_progress"), ("a", "neutral")])
+        self.assertIn("a", self.tried)
+
+
+class Workflow(unittest.TestCase):
+    def test_what_a_release_is_made_of_is_what_starts_one(self):
+        with open(os.path.join(HERE, "../../.github/workflows", r.RELEASE)) as file:
+            on_push = file.read().split("  push:\n")[1].split("  workflow_dispatch:")[0]
+        self.assertEqual({p.removesuffix("/**") for p in re.findall(r'^ +- "(.+)"$', on_push, re.M)}, set(r.MADE_OF))
+
+    def test_the_build_script_leaves_the_room_that_is_written_over(self):
+        with open(os.path.join(HERE, "../build-commit.rs")) as file:
+            room = re.search(r"let room = if tip.is_empty\(\) \{ ([\d +]+) \}", file.read())[1]
+        self.assertEqual(sum(map(int, room.split("+"))), 84)
+
+
+if __name__ == "__main__":
+    unittest.main()

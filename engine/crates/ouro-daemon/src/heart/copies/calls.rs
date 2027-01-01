@@ -2059,10 +2059,12 @@ impl Copies {
         let to = format!("+{commit}:{at}");
         // A pause can take the request back immediately after another copy sends it.
         // Publish its non-dispatchable route in the same push, without the message.
+        // The marker says its route, so that no two are the same commit: calls left in one second would all
+        // push the same object, and on Windows git refuses a push that loses that race (#5660).
         if let Some(route) = route {
             let empty = self.git_at(
                 repo,
-                &["commit-tree", &tree, "-m", "unconfirmed"],
+                &["commit-tree", &tree, "-m", route],
                 None,
                 &self.calls.stop,
             )?;

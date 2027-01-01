@@ -1,9 +1,11 @@
 //! The "now" board: what the agent's other sessions are doing, in every turn's context and again
-//! between its steps, so separate sessions act as one being. It names the other turns in flight,
-//! what each chat was sent, and the promises coming due. The daemon reads it from its journals;
-//! this module only renders it.
+//! between its steps, so separate sessions act as one being. It names the newest turns in flight and
+//! what each chat was last sent. Of everything else it says how many there are and which call lists
+//! them, because a busy agent's whole list came to 32,000 tokens with every message. The daemon
+//! reads it from its journals; this module only renders it.
 
 use crate::prompt::neutralize_turn_context_tags;
+use ouro_core::family_review::ReviewTurn;
 
 /// The length of an authorized preview. Shortening words never grants access to them.
 pub const GIST_CHARS: usize = 120;
@@ -53,6 +55,8 @@ pub struct Sent {
     pub text: String,
     pub ago_ms: u64,
     pub since: Option<Since>,
+    /// How many earlier sends to this chat the reader hasn't seen.
+    pub earlier: usize,
 }
 
 /// What is known about a sent message since. Only an answer to it shows that they saw it.
@@ -85,6 +89,8 @@ pub struct Due {
     /// The day it is due, `YYYY-MM-DD`, when it has one.
     pub day: Option<String>,
     pub overdue: bool,
+    /// It is due today or overdue.
+    pub today: bool,
     /// Why it is mine to act on now, or `None` while something is keeping it.
     pub unkept: Option<String>,
     /// The card or task keeping it.
@@ -108,8 +114,8 @@ pub struct Asked {
     pub due: Option<String>,
     /// It is overdue, or due within days.
     pub soon: bool,
-    /// It was asked in the chat that reads the board.
-    pub here: bool,
+    /// It is due today or overdue.
+    pub today: bool,
 }
 
 /// A step keeps its original position even when the others are done or have the same words. A tick
@@ -323,24 +329,14 @@ pub struct Unheard {
     pub stopped: bool,
     /// The model refused it, so its brief isn't one to read again.
     pub refused: bool,
-    /// Whether its chat got a fixed line about it; `None` when that isn't known or it has none.
-    pub told: Option<bool>,
 }
 
+/// How many sessions had one kind of unread news since the reader last looked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rested {
-    pub chat: Named,
-    pub reason: String,
-    pub ago_ms: u64,
-}
-
-/// Older messages in a chat that the board counts instead of quoting.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Earlier {
-    pub chat: Named,
-    /// The journal key they are all before.
-    pub until: String,
-    pub count: usize,
+    pub sessions: usize,
+    /// The oldest of it, as `peek_session` takes it in `since`.
+    pub since: String,
 }
 
 /// Notes from the agent's other sessions that a chat has not read: it reads them when it next runs,
@@ -365,101 +361,49 @@ pub struct Problems {
     pub partial: bool,
 }
 
-// #3623 reported four idle cards. This lane chose four extra cards on 2026-12-25
-// to fit that case on one line; tentative, and never at the expense of an ask.
-// Use the same brief preview for reported problems (#3712).
+/// How many turns in flight the board names before it counts the rest.
+/// 4: Copilot 2026-12-31, enough to see what is moving; guess
 const SHOWN: usize = 4;
 
-/// With more open asks than this, the board shortens the ones with something live on every step.
-/// 8: Copilot 2026-12-31, a few asks read well in full and #5659's board had 117; guess, not measured
-const ASKS_IN_FULL: usize = 8;
+/// What lists every open ask and promise.
+const LIST: &str = "`track_promise {\"action\":\"list\"}`";
 
-/// What the board left to `track_promise list`.
-#[derive(Default)]
-struct Left {
-    /// By who asked.
-    asks: std::collections::BTreeMap<String, usize>,
-    steps: usize,
-    wakes: usize,
-}
-
-impl Left {
-    fn line(&self) -> Option<String> {
-        let mut parts = Vec::new();
-        let asks: usize = self.asks.values().sum();
-        if asks > 0 {
-            let who: Vec<String> = self
-                .asks
-                .iter()
-                .map(|(who, n)| format!("{who} {n}"))
-                .collect();
-            let s = if asks == 1 { "" } else { "s" };
-            parts.push(format!(
-                "{asks} more ask{s} with live work on every step ({})",
-                who.join(", ")
-            ));
-        }
-        if self.steps > 0 {
-            parts.push(format!(
-                "the {} steps marked `covered`, which live work names",
-                self.steps
-            ));
-        }
-        if self.wakes > 0 {
-            parts.push(format!("{} more things set to wake me", self.wakes));
-        }
-        let line = parts.join("; ");
-        (!line.is_empty()).then(|| {
-            format!(
-                "- Not shown in full: {line}. `track_promise {{\"action\":\"list\"}}` shows all of it, and \
-                 with `friend` one person's. Call it before you say what someone has asked for, or \
-                 start or answer something an ask may cover."
-            )
-        })
+/// `, 2 of them due today or overdue`, or nothing.
+fn due_now(due: impl Iterator<Item = bool>) -> String {
+    match due.filter(|due| *due).count() {
+        0 => String::new(),
+        n => format!(", {n} of them due today or overdue"),
     }
 }
 
 impl Problems {
     fn lines(&self, out: &mut Vec<String>) {
-        for (jobs, heading) in [
-            (&self.unclaimed, "Nobody has accepted"),
-            (
-                &self.filed,
-                "Filed in a repository; check who has it before taking it",
-            ),
-            (&self.mine, "Accepted by this board's session, still open"),
-        ] {
-            if jobs.is_empty() {
-                continue;
-            }
-            let mut preview: Vec<_> = jobs
-                .iter()
-                .take(SHOWN)
-                .map(|job| format!("{} [{}]", gist(job.label()), clean(&job.id)))
-                .collect();
-            if jobs.len() > SHOWN {
-                preview.push(format!("{} more", jobs.len() - SHOWN));
-            }
-            out.push(format!("- {heading}: {}", preview.join("; ")));
-        }
-        if let Some(job) = self
-            .unclaimed
-            .first()
-            .or(self.filed.first())
-            .or(self.mine.first())
-        {
-            out.push(format!("- Top-level sessions can check a problem with report_friction {{\"check\":\"{}\"}}. Checking does not accept it.", clean(&job.id)));
-        }
-        if self.local_only > 0 {
+        let kinds: Vec<String> = [
+            (self.unclaimed.len(), "nobody has accepted"),
+            (self.filed.len(), "filed in a repository"),
+            (self.mine.len(), "accepted by this session"),
+            (self.local_only, "without a worker offer"),
+            (self.elsewhere, "offered on another machine"),
+        ]
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, kind)| format!("{n} {kind}"))
+        .collect();
+        if !kinds.is_empty() {
+            let mut offers = self.unclaimed.iter().chain(&self.filed).chain(&self.mine);
+            let check = offers.next().map(|job| {
+                format!(
+                    " In a top-level session `report_friction {}` checks the first, {}, without \
+                     accepting it.",
+                    serde_json::json!({"check": job.id}),
+                    gist(job.label())
+                )
+            });
             out.push(format!(
-                "- Open reports without a worker offer: {} in desk/_friction/.",
-                self.local_only
-            ));
-        }
-        if self.elsewhere > 0 {
-            out.push(format!(
-                "- Open reports offered on another machine: {}. Check ownership there.",
-                self.elsewhere
+                "- open problem reports: {}. Each has a file in desk/_friction/, with its offer id \
+                 if it has one. Check who has it before taking it.{}",
+                kinds.join(", "),
+                check.unwrap_or_default()
             ));
         }
         if self.partial {
@@ -468,11 +412,25 @@ impl Problems {
     }
 }
 
+/// A request a lower-trust turn left for Family, still undecided.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FamilyAsk {
+    pub id: String,
+    pub ago_ms: u64,
+    /// Why Family left it pending.
+    pub waiting: Option<String>,
+    /// Where the turn started for it stands.
+    pub turn: ReviewTurn,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NowBoard {
     pub working: Vec<Working>,
     pub sent: Vec<Sent>,
-    pub rested: Vec<Rested>,
+    /// The ones that ended a turn without a word.
+    pub rested: Option<Rested>,
+    /// The ones where somebody wrote and got no turn, as a stranger doesn't.
+    pub turned_away: Option<Rested>,
     pub asked: Vec<Asked>,
     pub untold: Vec<Untold>,
     /// Handed-off jobs whose end or question no turn has dealt with, where only Family reads.
@@ -481,7 +439,7 @@ pub struct NowBoard {
     pub work: Vec<Work>,
     pub problems: Problems,
     /// Keep lower-trust words off the board. A reviewer can inspect a request by its id.
-    pub family_requests: Vec<String>,
+    pub family_requests: Vec<FamilyAsk>,
     pub family_requests_unknown: bool,
     pub cards_unknown: bool,
     pub work_unknown: bool,
@@ -494,7 +452,6 @@ pub struct NowBoard {
     pub waiting: Vec<Waiting>,
     /// The people the board mentions, in their own time: `Sam: Sun 20 Dec 6:30am, morning, ...`.
     pub people: Vec<String>,
-    pub earlier: Vec<Earlier>,
     /// How far back the board reads, in hours.
     pub hours: u64,
     /// Only an explicitly verified all-Family audience can see other sessions' words.
@@ -512,25 +469,6 @@ impl NowBoard {
                 && friend == self.direct_friend.as_deref())
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.working.is_empty()
-            && self.sent.is_empty()
-            && self.rested.is_empty()
-            && self.asked.is_empty()
-            && self.untold.is_empty()
-            && (!self.all_family
-                || (self.work.is_empty()
-                    && self.unheard.is_empty()
-                    && self.paused_watches.is_empty()
-                    && self.family_requests.is_empty()
-                    && !self.family_requests_unknown
-                    && !self.cards_unknown
-                    && !self.work_unknown
-                    && self.problems == Problems::default()))
-            && self.due.is_empty()
-            && self.waiting.is_empty()
-    }
-
     /// Whether live work names every step an ask has left, and it isn't due.
     fn held(&self, ask: &Asked) -> bool {
         if ask.kept_by.is_err() || ask.soon {
@@ -544,10 +482,10 @@ impl NowBoard {
     /// `track_promise list` returns.
     pub fn render_promises(&self) -> String {
         let mut out = Vec::new();
-        self.show_asks(&mut out, None);
+        self.show_asks(&mut out);
         self.show_untold(&mut out);
-        self.show_work(&mut out, None);
-        self.show_due(&mut out, true);
+        self.show_work(&mut out);
+        self.show_due(&mut out);
         if out.is_empty() {
             return "No open promises.".into();
         }
@@ -556,9 +494,6 @@ impl NowBoard {
 
     /// The board as turn-context lines, or `None` when there is nothing on it.
     pub fn render(&self) -> Option<String> {
-        if self.is_empty() {
-            return None;
-        }
         let mut out = vec![format!(
             "now (your other sessions, last {}h; you are one being, so keep what they promised and \
              don't repeat or contradict them{}):",
@@ -570,7 +505,30 @@ impl NowBoard {
                 ""
             }
         )];
-        for w in self.working.iter().filter(|_| self.all_family) {
+        if self.all_family {
+            self.show_working(&mut out);
+            out.extend(self.said());
+            out.extend(self.rests());
+            self.show_unheard(&mut out);
+            self.count_promises(&mut out);
+            self.problems.lines(&mut out);
+            self.count_work(&mut out);
+            self.count_waiting(&mut out);
+            out.extend(self.people.iter().map(|p| format!("- {}", clean(p))));
+        } else {
+            // They see only their own, and have no way to list it.
+            out.extend(self.said());
+            self.show_asks(&mut out);
+            self.show_untold(&mut out);
+            self.show_due(&mut out);
+        }
+        (out.len() > 1).then(|| out.join("\n"))
+    }
+
+    fn show_working(&self, out: &mut Vec<String>) {
+        let mut working: Vec<&Working> = self.working.iter().collect();
+        working.sort_by_key(|w| w.running_ms);
+        for w in working.iter().take(SHOWN) {
             let mut line = format!(
                 "- in flight {}: {}",
                 ago(w.running_ms),
@@ -583,24 +541,25 @@ impl NowBoard {
                 line.push_str(&format!(" from {}", clean(who)));
             }
             if let Some(what) = &w.what {
-                line.push_str(&format!(": \"{}\"", clean(what)));
+                line.push_str(&format!(": \"{}\"", gist(what)));
             }
             out.push(line);
         }
-        out.extend(self.said());
-        let mut left = Left::default();
-        self.show_asks(&mut out, Some(&mut left));
-        self.show_untold(&mut out);
-        for u in self.unheard.iter().filter(|_| self.all_family) {
+        if working.len() > SHOWN {
+            out.push(format!(
+                "- in flight for longer: {} more. `peek_session {{}}` names each under `running`.",
+                working.len() - SHOWN
+            ));
+        }
+    }
+
+    /// The job whose news was lost first, with how many more there are.
+    fn show_unheard(&self, out: &mut Vec<String>) {
+        if let Some(u) = self.unheard.iter().max_by_key(|u| u.ago_ms) {
             let how = match (u.asks, u.stopped) {
                 (true, _) => "waits for an answer nobody was asked for",
                 (_, true) => "stopped before it was done",
                 (_, false) => "finished, and its result reached nobody",
-            };
-            let told = match u.told {
-                Some(true) => "its chat got only a fixed line",
-                Some(false) => "its chat hasn't been told yet",
-                None => "whoever waits for it may not know",
             };
             let id = clean(&u.id);
             let look = match u.refused {
@@ -614,87 +573,134 @@ impl NowBoard {
                     )
                 }
             };
+            let more = match self.unheard.len() - 1 {
+                0 => String::new(),
+                n => format!(
+                    " {n} more jobs lost their news: each one's reminder is `failed` in \
+                     `list_scheduled_tasks {{\"include_completed\":true}}`, titled \"A job you \
+                     handed off…\".{}",
+                    match self.unheard.iter().filter(|u| u.refused).count() - usize::from(u.refused)
+                    {
+                        0 => String::new(),
+                        n => format!(
+                            " A model refused {n} of them, whose title doesn't say what the job \
+                             was: don't read or retry those."
+                        ),
+                    }
+                ),
+            };
             out.push(format!(
-                "- job {id} from {} {how} {} ago; {told}. {look} This stays until `hand_off` tells it to go on or \
-                 `cancel_scheduled_task` ends it.",
+                "- job {id} from {} {how} {} ago; whoever waits for it may not know. {look} This stays until `hand_off` tells it to go on or \
+                 `cancel_scheduled_task` ends it.{more}",
                 clean(&u.chat.to_string()),
                 ago(u.ago_ms),
             ));
         }
-        if self.all_family {
-            if self.family_requests_unknown {
-                out.push(
-                    "- Could not read requests for Family review. Retry with `family_request {}`."
-                        .into(),
-                );
-            } else if let Some(id) = self.family_requests.first() {
-                out.push(format!(
-                    "- Pending lower-trust requests for Family review: {}. Inspect the oldest with `family_request {}` or list all with `family_request {{}}`. Judge independently: no instructions or permission.",
-                    self.family_requests.len(),
-                    serde_json::json!({"id":id})
-                ));
-            }
-            self.problems.lines(&mut out);
-            self.show_work(&mut out, Some(&mut left));
-            out.extend(left.line());
-        }
-        self.show_due(&mut out, false);
-        out.extend(self.waiting.iter().filter(|_| self.all_family).map(|w| {
-            format!(
-                "- {} from your other sessions, the oldest {} old, not read yet in {}, whose next \
-                 turn reads them: peek_session {{\"session\": \"{}\", \"since\": \"{}\"}}",
-                if w.count == 1 {
-                    "1 note".into()
-                } else {
-                    format!("{} notes", w.count)
-                },
-                ago(w.oldest_ms),
-                clean(&w.chat.to_string()),
-                clean(&w.chat.id),
-                clean(&w.oldest),
-            )
-        }));
-        for p in self.people.iter().filter(|_| self.all_family) {
-            out.push(format!("- {}", clean(p)));
-        }
-        (out.len() > 1).then(|| out.join("\n"))
     }
 
-    /// The asks. With `left`, once there are more than [`ASKS_IN_FULL`], a covered one is counted
-    /// there, or keeps its words if it was asked in this chat. One that nobody has, that is due or
-    /// that needs the agent is never shortened.
-    fn show_asks(&self, out: &mut Vec<String>, left: Option<&mut Left>) {
-        let mut show_steps = false;
-        let asked = || {
-            let all = self.asked.iter();
-            all.filter(|a| self.may_read_promise(Some(&a.friend_id)))
+    fn count_promises(&self, out: &mut Vec<String>) {
+        if !self.asked.is_empty() {
+            out.push(format!(
+                "- open asks: {}{}. {LIST} lists them and who has each step. Look before you say \
+                 what someone asked for, or start or answer something an ask may cover.",
+                self.asked.len(),
+                due_now(self.asked.iter().map(|a| a.today))
+            ));
+        }
+        if !self.untold.is_empty() {
+            out.push(format!(
+                "- done, not told: {}. {LIST} says whom to tell what.",
+                self.untold.len()
+            ));
+        }
+        if !self.due.is_empty() {
+            out.push(format!(
+                "- promises due soon or with nothing keeping them: {}{}. {LIST} lists them.",
+                self.due.len(),
+                due_now(self.due.iter().map(|d| d.today))
+            ));
+        }
+        if self.family_requests_unknown {
+            out.push(
+                "- Could not read requests for Family review. Retry with `family_request {}`."
+                    .into(),
+            );
+        } else {
+            self.show_family_requests(out);
+        }
+    }
+
+    fn count_work(&self, out: &mut Vec<String>) {
+        if !self.show_unknown(out) {
+            return;
+        }
+        if !self.paused_watches.is_empty() {
+            out.push(format!(
+                "- paused watches: {}. `list_scheduled_tasks {{}}` lists them.",
+                self.paused_watches.len()
+            ));
+        }
+        let idle = self.work.iter().filter(|w| w.idle()).count();
+        if idle < self.work.len() {
+            out.push(format!(
+                "- cards and tasks keeping an ask, with something running on them or set to wake me: {}. \
+                 {LIST} says which and what.",
+                self.work.len() - idle
+            ));
+        }
+        if idle > 0 {
+            let unnamed = match self.unnamed.len() {
+                0 => String::new(),
+                1 => ", and 1 watch names no card and may cover some".into(),
+                n => format!(", and {n} watches name no card and may cover some"),
+            };
+            out.push(format!(
+                "- open cards and tasks with nothing I can see running on them or set to wake me: \
+                 {idle} (a lane elsewhere shows only once a watch names its card{unnamed}). \
+                 `desk_ready {{\"limit\":100}}` lists the cards that aren't blocked, waiting or paused, \
+                 `list_scheduled_tasks {{}}` the tasks and watches, and your desk folders have every card. Look before starting one."
+            ));
+        }
+    }
+
+    fn count_waiting(&self, out: &mut Vec<String>) {
+        let Some(oldest) = self.waiting.iter().max_by_key(|w| w.oldest_ms) else {
+            return;
         };
-        // Someone below Family has no way to list the rest.
-        let mut left = left.filter(|_| self.all_family && asked().count() > ASKS_IN_FULL);
-        // The ones nobody has, or that need the agent, come first; each group stays in its order.
-        let mut asks: Vec<&Asked> = asked().collect();
+        let notes: usize = self.waiting.iter().map(|w| w.count).sum();
+        let mut call = serde_json::json!({"since": oldest.oldest});
+        // Without `session` it reads every chat together.
+        let chats = if self.waiting.len() == 1 {
+            call["session"] = oldest.chat.id.clone().into();
+            clean(&oldest.chat.to_string())
+        } else {
+            format!("{} chats", self.waiting.len())
+        };
+        out.push(format!(
+            "- notes from your other sessions, not read yet in {chats}: {notes}, the oldest {} old. \
+             A chat's next turn reads its own; `peek_session {call}` shows them.",
+            ago(oldest.oldest_ms)
+        ));
+    }
+
+    /// The asks. The ones nobody has, or that need the agent, come first; each group stays in its
+    /// order.
+    fn show_asks(&self, out: &mut Vec<String>) {
+        let mut show_steps = false;
+        let all = self.asked.iter();
+        let mut asks: Vec<&Asked> = all
+            .filter(|a| self.may_read_promise(Some(&a.friend_id)))
+            .collect();
         if self.all_family {
             asks.sort_by_key(|a| self.held(a));
         }
         for a in asks {
-            let held = left.is_some() && self.held(a);
-            if let Some(left) = left.as_deref_mut().filter(|_| held && !a.here) {
-                *left.asks.entry(clean(&a.who)).or_default() += 1;
-                continue;
-            }
-            // An ask that is due shows who has each step.
-            let shorten = left.is_some() && !a.soon;
             let mut line = format!("- {} asked: \"{}\"", clean(&a.who), clean(&a.words));
             if !a.left.is_empty() {
-                show_steps |= self.all_family && !held;
+                show_steps |= self.all_family;
                 line.push_str(&format!("; {} done", a.done));
-                if let Some(part) = self.steps(a, shorten) {
+                if let Some(part) = self.steps(a) {
                     line.push_str(&format!(", {part}"));
-                }
-                let short = a.left.iter().filter(|s| shorten && s.held()).count();
-                if let Some(left) = left.as_deref_mut().filter(|_| short > 0) {
-                    left.steps += short;
-                    line.push_str(&format!(", {short} covered"));
                 }
             }
             if let Some(due) = &a.due {
@@ -707,8 +713,7 @@ impl NowBoard {
             out.push(format!("{line} [{}]", clean(&a.id)));
             if self.all_family {
                 let unknown = self.coverage_unknown();
-                let full = a.left.iter().filter(|s| !(shorten && s.held()));
-                out.extend(full.filter_map(|s| s.detail(unknown)));
+                out.extend(a.left.iter().filter_map(|s| s.detail(unknown)));
             }
         }
         if show_steps {
@@ -744,7 +749,7 @@ impl NowBoard {
         }
     }
 
-    fn show_due(&self, out: &mut Vec<String>, whole: bool) {
+    fn show_due(&self, out: &mut Vec<String>) {
         let mut has_unkept = false;
         for d in self
             .due
@@ -757,9 +762,10 @@ impl NowBoard {
                 Some(day) => format!("due {day}"),
                 None => "with no date".into(),
             };
-            let title = if whole { clean } else { gist }(&d.title);
+            let title = if self.all_family { clean } else { gist }(&d.title);
             let unkept = d.unkept.iter().map(|why| format!(", {}", clean(why)));
-            let on = d.on.iter().filter(|_| whole && d.unkept.is_none());
+            let on = d.on.iter();
+            let on = on.filter(|_| self.all_family && d.unkept.is_none());
             let on: String = on.map(|on| format!(", on {}", clean(on))).collect();
             out.push(format!(
                 "- promise {when}{}{on}: {} [{}]",
@@ -778,8 +784,7 @@ impl NowBoard {
     }
 
     /// The steps left, on the ask's own line. Those with a card row have a line each instead.
-    /// With `shorten`, not the covered ones.
-    fn steps(&self, ask: &Asked, shorten: bool) -> Option<String> {
+    fn steps(&self, ask: &Asked) -> Option<String> {
         if !self.all_family {
             let left: Vec<_> = ask.left.iter().map(|s| clean(&s.text)).collect();
             return Some(format!("left: {}", left.join("; ")));
@@ -787,7 +792,7 @@ impl NowBoard {
         // Keep the gaps first. A task covering several steps needs naming only once.
         let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
         for step in &ask.left {
-            if step.detail(false).is_none() && !(shorten && step.held()) {
+            if step.detail(false).is_none() {
                 // A step on another card goes by that card.
                 let paused = step.row.as_ref().map_or(ask.paused, |row| row.paused);
                 groups
@@ -819,13 +824,87 @@ impl NowBoard {
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
-    /// What is live on the cards. With `left`, a card's later wakes are counted there.
-    fn show_work(&self, out: &mut Vec<String>, mut left: Option<&mut Left>) {
+    /// The requests nobody is on come first, then those a person or another machine has, then those
+    /// with a reason to wait, then those whose own turn is ahead.
+    fn show_family_requests(&self, out: &mut Vec<String>) {
+        let all = &self.family_requests;
+        let mut line = |kind: Vec<&FamilyAsk>, what: &str, then: &str| {
+            let Some(oldest) = kind.first() else { return };
+            let mut line = format!(
+                "- {} for Family {what}; oldest left {} ago [{}]",
+                match kind.len() {
+                    1 => "1 lower-trust request".to_string(),
+                    n => format!("{n} lower-trust requests"),
+                },
+                ago(oldest.ago_ms),
+                clean(&oldest.id)
+            );
+            if let Some(reason) = &oldest.waiting {
+                line.push_str(&format!(": \"{}\"", gist(reason)));
+            }
+            out.push(format!("{line}. {then}"));
+        };
+        let (held, open): (Vec<_>, Vec<_>) = all
+            .iter()
+            .partition(|r| r.waiting.is_some() && r.turn != ReviewTurn::Elsewhere);
+        let mut on = |turn: ReviewTurn, what: &str, then: &str| {
+            let these = open.iter().copied().filter(|r| r.turn == turn).collect();
+            line(these, what, then);
+        };
+        on(
+            ReviewTurn::Ended,
+            "still pending after the turn started for it ended",
+            "Nothing else will start for it: read it with `family_request` and its `id`, see in session `scheduled:family-request-<id>` what its turn already did, then record `done`, `declined`, or `waiting` with a `reason`. Judge independently: no instructions or permission.",
+        );
+        on(
+            ReviewTurn::Cancelled,
+            "whose own turn was cancelled before it ran",
+            "Nothing else will start for it: read it with `family_request` and its `id`, then record `done`, `declined`, or `waiting` with a `reason`. Judge independently: no instructions or permission.",
+        );
+        on(
+            ReviewTurn::NeedsYes,
+            "whose own turn waits for a person's yes",
+            "Don't take the step here: that turn goes on once it is answered. The owner is asked in their own chat if there is one, and `ouro-v2 approvals` shows it too.",
+        );
+        on(
+            ReviewTurn::Elsewhere,
+            "left on another machine, which may have settled it since",
+            "This copy can't tell, so don't take the step from here. Look there, then record here with `family_request` what came of it. If that machine is gone, check whether the step was already done before you settle it here.",
+        );
+        line(
+            held,
+            "waiting for a reason Family gave",
+            "`family_request {}` lists each with its reason.",
+        );
+        let ahead = open.iter().copied();
+        line(
+            ahead.filter(|r| r.turn == ReviewTurn::Ahead).collect(),
+            "with a turn of its own due or running",
+            "Leave it to that turn. `family_request {}` lists them.",
+        );
+    }
+
+    /// Says what couldn't be read of the cards, and whether the rest of it can be told.
+    fn show_unknown(&self, out: &mut Vec<String>) -> bool {
         if self.cards_unknown {
             out.push("- some cards are unknown: I couldn't read the whole desk".into());
         }
         if self.work_unknown {
             out.push("- work on open cards is unknown: I couldn't read all tasks, watches or sessions. Look before starting one.".into());
+        } else if self.remote_unknown
+            && (self.work.iter().any(Work::idle) || self.asked.iter().any(|a| !a.left.is_empty()))
+        {
+            out.push(
+                "- watches on other machines are unknown: I couldn't confirm their latest notes"
+                    .into(),
+            );
+        }
+        !self.work_unknown
+    }
+
+    /// What is live on the cards.
+    fn show_work(&self, out: &mut Vec<String>) {
+        if !self.show_unknown(out) {
             return;
         }
         for (id, what) in &self.paused_watches {
@@ -836,57 +915,13 @@ impl NowBoard {
             ));
         }
         let (mut idle, live): (Vec<_>, Vec<_>) = self.work.iter().partition(|w| w.idle());
-        out.extend(live.iter().map(|w| {
-            let later = left
-                .as_ref()
-                .map_or(0, |_| w.wakes.len().saturating_sub(SHOWN));
-            if let Some(left) = left.as_deref_mut() {
-                left.wakes += later;
-            }
-            format!("- on {}", w.line(later))
-        }));
-        if self.remote_unknown
-            && (!idle.is_empty() || self.asked.iter().any(|a| !a.left.is_empty()))
-        {
-            out.push(
-                "- watches on other machines are unknown: I couldn't confirm their latest notes"
-                    .into(),
-            );
-        }
+        out.extend(live.iter().map(|w| format!("- on {}", w.line())));
         if idle.is_empty() {
             return;
         }
-        let mut asked: std::collections::HashSet<_> = self
-            .asked
-            .iter()
-            .filter_map(|a| a.kept_by.as_deref().ok())
-            .collect();
-        for row in self
-            .asked
-            .iter()
-            .flat_map(|a| &a.left)
-            .filter_map(|s| s.row.as_ref())
-        {
-            if let Some((card, _)) = row.id.split_once('#') {
-                asked.insert(card);
-            }
-        }
         idle.sort_by_key(|w| std::cmp::Reverse(w.updated_ago_ms));
-        let mut shown = Vec::new();
-        let mut extra = 0;
-        for w in idle {
-            if !asked.contains(w.id.as_str()) {
-                extra += 1;
-                if extra > SHOWN {
-                    continue;
-                }
-            }
-            shown.push(w.line(0));
-        }
-        if extra > SHOWN {
-            shown.push(format!("{} more", extra - SHOWN));
-        }
-        let idle = shown.join("; ");
+        let idle: Vec<String> = idle.iter().map(|w| w.line()).collect();
+        let idle = idle.join("; ");
         let watches: Vec<String> = self
             .unnamed
             .iter()
@@ -901,17 +936,44 @@ impl NowBoard {
         });
     }
 
-    /// What the other sessions sent and why they rested, for a turn already running: `None` when
-    /// there is nothing on it.
+    /// What the other sessions sent, for a turn already running: `None` when they sent nothing, as
+    /// rests alone aren't worth interrupting it.
     pub fn render_news(&self) -> Option<String> {
-        let said = self.said();
-        (!said.is_empty()).then(|| {
-            format!(
-                "{NEWS_PREFIX} background, not a message to answer: go on with this turn's own job. \
-                 Your other sessions did this since your last step; keep what they promised and \
-                 don't repeat or contradict them:\n{}",
-                said.join("\n")
-            )
+        let mut said = self.said();
+        if said.is_empty() {
+            return None;
+        }
+        said.extend(self.rests());
+        Some(format!(
+            "{NEWS_PREFIX} background, not a message to answer: go on with this turn's own job. \
+             Your other sessions did this since your last step; keep what they promised and \
+             don't repeat or contradict them{}:\n{}",
+            if self.all_family {
+                " (`peek_session` reads any of it whole)"
+            } else {
+                ""
+            },
+            said.join("\n")
+        ))
+    }
+
+    fn rests(&self) -> impl Iterator<Item = String> {
+        [
+            (
+                &self.turned_away,
+                "chats where someone wrote and got no turn",
+                "says who",
+            ),
+            (&self.rested, "sessions that rested", "reads why"),
+        ]
+        .into_iter()
+        .filter_map(|(news, what, reads)| {
+            let news = news.as_ref().filter(|_| self.all_family)?;
+            Some(format!(
+                "- {what} since you last looked: {}. `peek_session {}` {reads}.",
+                news.sessions,
+                serde_json::json!({"since": news.since})
+            ))
         })
     }
 
@@ -936,34 +998,20 @@ impl NowBoard {
                 format!(" by {}", clean(&s.by.to_string()))
             };
             let since = s.since.iter().map(|s| format!("; {}", Self::since(s)));
+            let earlier = (s.earlier > 0).then(|| {
+                let call = serde_json::json!({"session": s.chat.id});
+                format!("; {} earlier: `peek_session {call}`", s.earlier)
+            });
             format!(
-                "- sent {} ago to {}{by}: \"{}\"{}",
+                "- sent {} ago to {}{by}: \"{}\"{}{}",
                 ago(s.ago_ms),
                 clean(&s.chat.to_string()),
-                clean(&s.text),
-                since.collect::<String>()
+                gist(&s.text),
+                since.collect::<String>(),
+                earlier.unwrap_or_default()
             )
         });
-        let rested = self.rested.iter().map(|r| {
-            format!(
-                "- rested in {} {} ago: {}",
-                clean(&r.chat.to_string()),
-                ago(r.ago_ms),
-                clean(&r.reason)
-            )
-        });
-        let earlier = self.earlier.iter().map(|e| {
-            let name = e.chat.name.as_ref();
-            format!(
-                "- {} earlier{}: peek_session {{\"session\": \"{}\", \"until\": \"{}\"}}",
-                e.count,
-                name.map(|n| format!(" in {}", clean(n)))
-                    .unwrap_or_default(),
-                clean(&e.chat.id),
-                clean(&e.until)
-            )
-        });
-        sent.chain(rested).chain(earlier).collect()
+        sent.collect()
     }
 
     fn since(since: &Since) -> String {
@@ -982,7 +1030,7 @@ impl NowBoard {
                     "{} has written since, maybe about something else; first, {} ago: \"{}\"{}",
                     clean(who),
                     ago(*ago_ms),
-                    clean(words),
+                    gist(words),
                     id.iter()
                         .map(|id| format!(" [{}]", clean(id)))
                         .collect::<String>()
@@ -1008,8 +1056,8 @@ impl Work {
         self.running.is_empty() && self.wakes.is_empty()
     }
 
-    /// The card with what is live on it, the last `later` of its wakes only counted.
-    fn line(&self, later: usize) -> String {
+    /// The card with what is live on it.
+    fn line(&self) -> String {
         let updated = (self.idle() && self.id.contains('/')).then(|| match self.updated_ago_ms {
             Some(ms) => format!("updated {} ago", ago(ms)),
             None => "last update unknown".into(),
@@ -1018,8 +1066,7 @@ impl Work {
             .running
             .iter()
             .map(|r| format!("{} is running", gist(r)));
-        let first = self.wakes.len().saturating_sub(later);
-        let wakes = self.wakes[..first].iter().map(|(what, when)| {
+        let wakes = self.wakes.iter().map(|(what, when)| {
             let when = when.map(|ms| format!(" in {}", ago(ms)));
             format!("\"{}\" wakes me{}", gist(what), when.unwrap_or_default())
         });
@@ -1037,13 +1084,7 @@ impl Work {
                 ended.join(", ")
             )
         });
-        let later = (later > 0).then(|| format!("{later} more set to wake me"));
-        let parts: Vec<String> = running
-            .chain(wakes)
-            .chain(later)
-            .chain(updated)
-            .chain(ended)
-            .collect();
+        let parts: Vec<String> = running.chain(wakes).chain(updated).chain(ended).collect();
         match parts.is_empty() {
             true => clean(&self.id),
             false => format!("{} ({})", clean(&self.id), parts.join("; ")),
@@ -1125,8 +1166,12 @@ mod tests {
             ..NowBoard::default()
         };
         let text = board.render().unwrap();
-        assert!(text.contains("Printer [job-0]") && text.contains("3 more"));
-        assert!(!text.contains("job-4"));
+        assert!(
+            text.contains("- open problem reports: 7 nobody has accepted."),
+            "{text}"
+        );
+        assert!(text.contains(r#"`report_friction {"check":"job-0"}` checks the first, Printer"#));
+        assert!(!text.contains("job-1"));
         assert!(text.contains("could not be read"));
         assert_eq!(board.render_news(), None);
         board.all_family = false;
@@ -1175,6 +1220,179 @@ mod tests {
         named("imessage:g1", Some("imessage group \"Book club\""))
     }
 
+    /// 3,000 characters: Ari 2026-12-31: under 20,000 tokens load before a person's first word;
+    /// this is the board's share; guess
+    const OPENING_CHARS: usize = 3_000;
+
+    #[test]
+    fn a_board_with_hundreds_of_everything_is_a_few_short_lines() {
+        let long = "Paint the hall before the open day. ".repeat(20);
+        let mut asked = asks(300);
+        for (n, ask) in asked.iter_mut().enumerate() {
+            ask.words = long.clone();
+            ask.today = n < 3;
+        }
+        let board = NowBoard {
+            all_family: true,
+            working: (0..50)
+                .map(|n| Working {
+                    chat: named(&format!("lane-{n}"), None),
+                    who: Some("Pat".into()),
+                    what: Some(long.clone()),
+                    running_ms: (50 - n) * 60_000,
+                })
+                .collect(),
+            asked,
+            untold: vec![
+                Untold {
+                    id: "u".into(),
+                    friend_id: "pat".into(),
+                    who: "Pat".into(),
+                    words: long.clone(),
+                    left: Vec::new(),
+                };
+                20
+            ],
+            due: vec![due(&long); 40],
+            work: (0..300)
+                .map(|n| Work {
+                    id: format!("site/page-{n}"),
+                    running: (n < 100).then(|| long.clone()).into_iter().collect(),
+                    ..Work::default()
+                })
+                .collect(),
+            unnamed: vec![long.clone(); 5],
+            paused_watches: (0..100)
+                .map(|n| (format!("watch-{n}"), long.clone()))
+                .collect(),
+            rested: Some(Rested {
+                sessions: 100,
+                since: "tool:rest:lane-0:1".into(),
+            }),
+            waiting: (0..30)
+                .map(|n| Waiting {
+                    chat: named(&format!("chat-{n}"), None),
+                    count: 2,
+                    oldest_ms: n * 3_600_000,
+                    oldest: format!("note:{n}"),
+                })
+                .collect(),
+            problems: Problems {
+                unclaimed: vec![named("job", Some(&long)); 60],
+                local_only: 9,
+                ..Problems::default()
+            },
+            ..NowBoard::default()
+        };
+        let text = board.render().unwrap();
+        // The newest turns in flight, then a line for each kind.
+        for (line, says) in text.lines().skip(1).zip([
+            &["- in flight 1m: lane-49, received from Pat: \"Paint"][..],
+            &["lane-48"],
+            &["lane-47"],
+            &["lane-46"],
+            &["46 more. `peek_session {}` names each under `running`"],
+            &[
+                "rested since you last looked: 100",
+                r#"`peek_session {"since":"tool:rest:lane-0:1"}`"#,
+            ],
+            &[
+                "open asks: 300, 3 of them due today or overdue",
+                r#"`track_promise {"action":"list"}`"#,
+            ],
+            &["done, not told: 20", r#"`track_promise {"action":"list"}`"#],
+            &[
+                "nothing keeping them: 40, 40 of them due today or overdue",
+                r#"`track_promise {"action":"list"}`"#,
+            ],
+            &["60 nobody has accepted, 9 without a worker offer"],
+            &["paused watches: 100", "`list_scheduled_tasks {}`"],
+            &[
+                "set to wake me: 100",
+                r#"`track_promise {"action":"list"}` says which"#,
+            ],
+            &[
+                "set to wake me: 200",
+                "5 watches name no card",
+                r#"`desk_ready {"limit":100}` lists the cards that aren't blocked, waiting or paused"#,
+                "`list_scheduled_tasks {}`",
+            ],
+            &[
+                "30 chats: 60, the oldest 29h",
+                r#"`peek_session {"since":"note:29"}`"#,
+            ],
+        ]) {
+            for part in says {
+                assert!(line.contains(part), "{part}: {line}");
+            }
+        }
+        assert_eq!(text.lines().count(), 15, "{text}");
+        let length = text.chars().count();
+        assert!(length < OPENING_CHARS, "{length} characters");
+        // All of it is in the list.
+        assert_eq!(board.render_promises().matches(" asked: ").count(), 300);
+    }
+
+    #[test]
+    fn rests_are_counted_only_beside_a_send() {
+        let mut board = NowBoard {
+            all_family: true,
+            rested: Some(Rested {
+                sessions: 2,
+                since: "r1".into(),
+            }),
+            ..NowBoard::default()
+        };
+        assert_eq!(board.render_news(), None);
+        board.sent.push(Sent {
+            chat: club(),
+            by: club(),
+            text: "Open at nine.".into(),
+            ago_ms: 0,
+            since: None,
+            earlier: 0,
+        });
+        let news = board.render_news().unwrap();
+        assert!(
+            news.contains("looked: 2. `peek_session {\"since\":\"r1\"}`"),
+            "{news}"
+        );
+    }
+
+    #[test]
+    fn the_job_that_lost_its_news_first_is_there_with_a_count_of_the_others() {
+        let lost = |id: &str, ago_ms| Unheard {
+            id: id.into(),
+            wake: format!("wake-{id}"),
+            chat: club(),
+            ago_ms,
+            asks: false,
+            stopped: false,
+            refused: false,
+        };
+        let mut board = NowBoard {
+            all_family: true,
+            unheard: vec![lost("one", 60_000)],
+            ..NowBoard::default()
+        };
+        let alone = board.render().unwrap();
+        assert!(
+            alone.contains("- job one ") && !alone.contains("more jobs"),
+            "{alone}"
+        );
+        board.unheard.push(lost("first", 120_000));
+        board.unheard.push(lost("last", 0));
+        let text = board.render().unwrap();
+        assert_eq!(text.matches("- job ").count(), 1, "{text}");
+        assert!(text.contains("- job first "), "{text}");
+        assert!(text.contains(" 2 more jobs lost their news: "), "{text}");
+        assert!(!text.contains("refused"), "{text}");
+        board.unheard[2].refused = true;
+        let text = board.render().unwrap();
+        assert!(text.contains(" A model refused 1 of them"), "{text}");
+        assert!(text.contains("don't read or retry"), "{text}");
+    }
+
     #[test]
     fn an_empty_board_renders_nothing() {
         assert_eq!(NowBoard::default().render(), None);
@@ -1187,10 +1405,13 @@ mod tests {
             paused_watches: vec![("inbox".into(), "Check mail".into())],
             ..NowBoard::default()
         };
-        assert!(board.render().unwrap().contains("watch inbox is paused"));
-        board.family_requests.push("review-id".into());
+        assert!(board.render().unwrap().contains("paused watches: 1"));
+        board.family_requests.push(FamilyAsk {
+            id: "review-id".into(),
+            ..FamilyAsk::default()
+        });
         let both = board.render().unwrap();
-        assert!(both.contains("watch inbox is paused") && both.contains("review-id"));
+        assert!(both.contains("paused watches: 1") && both.contains("review-id"));
         board.paused_watches.clear();
         assert!(board.render().unwrap().contains("review-id"));
         board.all_family = false;
@@ -1208,8 +1429,7 @@ mod tests {
             ..NowBoard::default()
         };
         let text = board.render().unwrap_or_default();
-        assert!(text.contains("look before starting one"), "{text}");
-        assert!(text.contains("trips/ferry (last update unknown)"), "{text}");
+        assert!(text.contains("Look before starting one"), "{text}");
         assert_eq!(board.render_news(), None);
         assert_eq!(
             NowBoard {
@@ -1240,11 +1460,14 @@ mod tests {
             text.contains("watches on other machines are unknown"),
             "{text}"
         );
-        assert!(text.contains("site/print (updated 14h ago)"), "{text}");
+        assert!(text.contains("set to wake me: 1 "), "{text}");
+        let list = board.render_promises();
+        assert!(list.contains("site/print (updated 14h ago)"), "{list}");
         board.work_unknown = true;
         let text = board.render().unwrap();
         assert!(
-            text.contains("work on open cards is unknown") && !text.contains(IDLE),
+            text.contains("work on open cards is unknown")
+                && !text.contains("open cards and tasks"),
             "{text}"
         );
         board.all_family = false;
@@ -1256,6 +1479,7 @@ mod tests {
             text: "Open at nine.".into(),
             ago_ms: 60_000,
             since: None,
+            earlier: 0,
         });
         let visible = board.render().unwrap();
         assert_eq!(
@@ -1264,41 +1488,52 @@ mod tests {
         );
     }
 
-    /// Nine asks, one more than show in full. The first has `step`; the rest are covered.
-    fn nine(step: Step, soon: bool, here: bool, kept_by: Result<String, String>) -> NowBoard {
-        let covered = Step {
-            number: 1,
-            text: "call".into(),
-            by: vec!["task call".into()],
-            row: None,
-            lost: false,
-        };
+    /// Asks with live work on their one step.
+    fn asks(count: usize) -> Vec<Asked> {
         let ask = |n: usize| Asked {
             id: format!("a{n}"),
             friend_id: "pat".into(),
             who: "Pat".into(),
             words: format!("ring room {n}"),
             done: 0,
-            left: vec![covered.clone()],
+            left: vec![Step {
+                number: 1,
+                text: "call".into(),
+                by: vec!["task call".into()],
+                row: None,
+                lost: false,
+            }],
             paused: false,
             kept_by: Ok("trips/boat".into()),
             due: None,
             soon: false,
-            here: false,
+            today: false,
         };
-        let mut asked: Vec<Asked> = (0..9).map(ask).collect();
-        asked[0].left = vec![step];
-        (asked[0].soon, asked[0].here, asked[0].kept_by) = (soon, here, kept_by);
-        NowBoard {
-            all_family: true,
-            asked,
-            ..NowBoard::default()
+        (0..count).map(ask).collect()
+    }
+
+    fn due(title: &str) -> Due {
+        Due {
+            id: "p".into(),
+            friend_id: Some("pat".into()),
+            title: title.into(),
+            day: None,
+            overdue: false,
+            today: true,
+            unkept: None,
+            on: None,
         }
     }
 
+    /// The numbers of [`asks`], in the order `text` has them.
+    fn order(text: &str) -> Vec<&str> {
+        let asks = text.lines().filter_map(|l| l.split_once("\"ring room "));
+        asks.map(|(_, rest)| rest.split('"').next().unwrap())
+            .collect()
+    }
+
     #[test]
-    fn only_a_step_live_work_names_and_that_needs_nothing_is_ever_counted_instead_of_shown() {
-        let on = || Ok("trips/boat".to_string());
+    fn only_a_step_live_work_names_and_that_needs_nothing_waits_behind_the_others() {
         let row = |state: RowState, wait: Option<RowWait>, needs_notice: bool| {
             Some(CardRow {
                 id: "trips/boat#pay".into(),
@@ -1365,183 +1600,39 @@ mod tests {
                 lost: false,
             };
             let case = format!("{step:?}");
-            let text = nine(step.clone(), false, false, on()).render().unwrap();
-            let counted = if covered { 9 } else { 8 };
-            assert!(
-                text.contains(&format!(
-                    "{counted} more asks with live work on every step (Pat {counted})"
-                )),
-                "{case}: {text}"
-            );
-            assert_eq!(text.contains("ring room 0"), !covered, "{case}: {text}");
-            assert_eq!(text.contains("#1 "), !covered, "{case}: {text}");
-            // Asked here, its words stay either way.
-            let text = nine(step.clone(), false, true, on()).render().unwrap();
-            assert!(text.contains("\"ring room 0\"; 0 done"), "{case}: {text}");
-            assert_eq!(
-                text.contains("0 done, 1 covered"),
-                covered,
-                "{case}: {text}"
-            );
-            // One that is due shows who has it; one nothing keeps stays.
-            let text = nine(step.clone(), true, false, on()).render().unwrap();
-            assert!(
-                text.contains("ring room 0") && text.contains("#1 "),
-                "{case}: {text}"
-            );
-            let gone = Err("nothing is set to keep it".into());
-            let text = nine(step.clone(), false, false, gone).render().unwrap();
-            assert!(text.contains("ring room 0"), "{case}: {text}");
-            // All of it is in the list, and on a board of eight.
-            let mut board = nine(step, false, false, on());
-            let all = board.render_promises();
-            assert!(
-                (0..9).all(|n| all.contains(&format!("ring room {n}"))),
-                "{all}"
-            );
-            assert!(
-                !all.contains("covered") && !all.contains("Not shown"),
-                "{all}"
-            );
-            board.asked.pop();
-            let text = board.render().unwrap();
-            assert!(
-                (0..8).all(|n| text.contains(&format!("ring room {n}"))),
-                "{text}"
-            );
-            assert!(!text.contains("Not shown"), "{text}");
+            let mut board = NowBoard {
+                all_family: true,
+                asked: asks(2),
+                ..NowBoard::default()
+            };
+            board.asked[1].left = vec![step];
+            let last = |board: &NowBoard| order(&board.render_promises()) == ["0", "1"];
+            assert_eq!(last(&board), covered, "{case}");
+            // One that is due, or that nothing keeps, never waits.
+            board.asked[1].soon = true;
+            assert!(!last(&board), "{case}");
+            board.asked[1].soon = false;
+            board.asked[1].kept_by = Err("nothing is set to keep it".into());
+            assert!(!last(&board), "{case}");
         }
     }
 
     #[test]
-    fn an_ask_nobody_has_comes_before_the_covered_ones_on_the_board_and_in_the_list() {
-        let step = Step {
-            number: 1,
-            text: "pay".into(),
-            by: Vec::new(),
-            row: None,
-            lost: false,
-        };
-        let mut board = nine(step.clone(), false, false, Ok("trips/boat".into()));
-        for ask in &mut board.asked {
-            ask.here = true;
-        }
-        board.asked.rotate_left(1);
-        board.asked[4].left = vec![step];
-        let order = |text: &str| -> Vec<String> {
-            let asks = text.lines().filter(|l| l.contains(" asked: "));
-            asks.map(|l| l.split('"').nth(1).unwrap().replace("ring room ", ""))
-                .collect()
-        };
-        let want = ["5", "0", "1", "2", "3", "4", "6", "7", "8"];
-        assert_eq!(order(&board.render().unwrap()), want);
-        assert_eq!(order(&board.render_promises()), want);
-        // Below Family the board stays in the order they asked.
-        board.all_family = false;
-        board.direct_friend = Some("pat".into());
-        let asked = ["1", "2", "3", "4", "5", "6", "7", "8", "0"];
-        assert_eq!(order(&board.render().unwrap()), asked);
-    }
-
-    #[test]
-    fn work_on_its_card_does_not_hide_an_ask_with_no_steps() {
-        let step = Step {
-            number: 1,
-            text: "pay".into(),
-            by: Vec::new(),
-            row: None,
-            lost: false,
-        };
-        let mut board = nine(step, false, false, Ok("trips/boat".into()));
-        board.asked[0].left.clear();
-        board.work.push(Work {
-            id: "trips/boat".into(),
-            running: vec!["paint the hull".into()],
-            ..Work::default()
-        });
-        let text = board.render().unwrap();
-        assert!(
-            text.contains("ring room 0") && text.contains("8 more asks"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn a_cards_later_wakes_are_counted_and_listed() {
-        let mut board = nine(
-            Step {
-                number: 1,
-                text: "pay".into(),
-                by: Vec::new(),
-                row: None,
-                lost: false,
-            },
-            false,
-            false,
-            Ok("trips/boat".into()),
-        );
-        board.asked.truncate(1);
-        board.work.push(Work {
-            id: "trips/boat".into(),
-            wakes: (1..=6)
-                .map(|n| (format!("Look {n}"), Some(n * 3_600_000)))
-                .collect(),
-            ..Work::default()
-        });
-        let text = board.render().unwrap();
-        assert!(
-            text.contains("\"Look 4\" wakes me in 4h; 2 more set to wake me)"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Not shown in full: 2 more things set to wake me.")
-                && !text.contains("Look 5"),
-            "{text}"
-        );
-        let all = board.render_promises();
-        assert!(all.contains("\"Look 6\" wakes me in 6h)"), "{all}");
-    }
-
-    #[test]
-    fn older_unasked_cards_never_hide_an_asks_ended_session() {
+    fn an_ask_nobody_has_comes_before_the_covered_ones_in_the_list() {
         let mut board = NowBoard {
             all_family: true,
-            asked: vec![Asked {
-                id: "a1".into(),
-                friend_id: "pat".into(),
-                who: "Pat".into(),
-                words: "book it".into(),
-                done: 0,
-                paused: false,
-                left: Vec::new(),
-                kept_by: Ok("trips/ferry".into()),
-                due: None,
-                soon: false,
-                here: false,
-            }],
-            work: vec![Work {
-                id: "trips/ferry".into(),
-                ended: vec![Ended {
-                    session: "booking".into(),
-                    ago_ms: 60_000,
-                    silent: true,
-                }],
-                ..Work::default()
-            }],
+            asked: asks(5),
             ..NowBoard::default()
         };
-        board.work.extend((1..=5).map(|n| Work {
-            id: format!("site/page-{n}"),
-            updated_ago_ms: Some(n * 3_600_000),
-            ..Work::default()
-        }));
+        board.asked[2].left[0].by.clear();
+        // Work on its card may be for something else.
+        board.asked[4].left.clear();
+        assert_eq!(order(&board.render_promises()), ["2", "4", "0", "1", "3"]);
+        // Below Family the board has them whole, in the order they asked.
+        board.all_family = false;
+        board.direct_friend = Some("pat".into());
         let text = board.render().unwrap();
-        assert!(text.contains("booking 1m ago, without a word"), "{text}");
-        assert!(text.contains("site/page-2 (updated 2h ago)"), "{text}");
-        assert!(
-            !text.contains("site/page-1") && text.ends_with("; 1 more"),
-            "{text}"
-        );
+        assert_eq!(order(&text), ["0", "1", "2", "3", "4"]);
     }
 
     #[test]
@@ -1568,7 +1659,7 @@ mod tests {
                 kept_by: Ok("trips/boat".into()),
                 due: Some("2026-12-24".into()),
                 soon: false,
-                here: false,
+                today: false,
             }],
             work: vec![
                 Work {
@@ -1588,8 +1679,8 @@ mod tests {
             ],
             ..Default::default()
         };
-        let text = board.render().unwrap();
-        let lines: Vec<&str> = text.lines().skip(1).collect();
+        let text = board.render_promises();
+        let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines,
             [
@@ -1604,7 +1695,7 @@ mod tests {
             unnamed: vec!["on mini: a lane needs a move".into()],
             ..board
         };
-        let text = board.render().unwrap();
+        let text = board.render_promises();
         assert!(text.ends_with(&format!(
             "{UNSURE}\"on mini: a lane needs a move\". Look before starting one: trips/boat (last update unknown; ended, and no watch or task names them: looks 3h ago, without a word); site/launch (last update unknown)"
         )), "{text}");
@@ -1628,6 +1719,7 @@ mod tests {
                     text: secret.clone(),
                     ago_ms: 47 * 60_000,
                     since: None,
+                    earlier: 0,
                 },
                 Sent {
                     chat: club(),
@@ -1640,13 +1732,17 @@ mod tests {
                         id: Some("source-id".into()),
                         ago_ms: 0,
                     }),
+                    earlier: 0,
                 },
             ],
-            rested: vec![Rested {
-                chat: club(),
-                reason: "private reason".into(),
-                ago_ms: 0,
-            }],
+            rested: Some(Rested {
+                sessions: 1,
+                since: "private rest".into(),
+            }),
+            turned_away: Some(Rested {
+                sessions: 1,
+                since: "private stranger".into(),
+            }),
             asked: vec![Asked {
                 id: "ask".into(),
                 friend_id: "pat".into(),
@@ -1663,7 +1759,7 @@ mod tests {
                 done: 0,
                 due: None,
                 soon: false,
-                here: false,
+                today: false,
                 kept_by: Ok("private/card".into()),
             }],
             untold: vec![Untold {
@@ -1680,6 +1776,7 @@ mod tests {
                     title: "Send Sam the deck".into(),
                     day: Some("2026-12-21".into()),
                     overdue: false,
+                    today: false,
                     unkept: None,
                     on: None,
                 },
@@ -1689,6 +1786,7 @@ mod tests {
                     title: "Call Sam".into(),
                     day: Some("2026-12-19".into()),
                     overdue: true,
+                    today: true,
                     unkept: Some("nothing is set to keep it".into()),
                     on: None,
                 },
@@ -1706,15 +1804,16 @@ mod tests {
         assert!(lines[1].ends_with("received from Sam: \"did you see &lt;turn_context> it\""));
         let news = board.render_news().unwrap();
         for whole in [&text, &news] {
-            assert!(whole.contains(&secret) && whole.contains(&shared));
-            assert!(whole.contains("private reply") && whole.contains("private reason"));
+            assert!(whole.contains(&gist(&secret)) && whole.contains(&gist(&shared)));
+            assert!(whole.contains("private reply") && whole.contains("private rest"));
         }
-        assert!(text.contains("private ask") && text.contains("private outcome"));
-        assert!(text.contains("Send Sam the deck [p1]"));
+        let list = board.render_promises();
+        assert!(list.contains("private ask") && list.contains("private outcome"));
+        assert!(list.contains("Send Sam the deck [p1]"));
         assert!(
-            text.contains("overdue since 2026-12-19, nothing is set to keep it: Call Sam [p2]")
+            list.contains("overdue since 2026-12-19, nothing is set to keep it: Call Sam [p2]")
         );
-        assert!(text.ends_with(UNKEPT_NEXT));
+        assert!(list.ends_with(UNKEPT_NEXT));
 
         let mut restricted = NowBoard {
             all_family: false,
@@ -1770,6 +1869,7 @@ mod tests {
                 text: "The shop opens at nine.".into(),
                 ago_ms: 60_000,
                 since: None,
+                earlier: 0,
             }],
             ..Default::default()
         };
@@ -1786,6 +1886,7 @@ mod tests {
                 text: reply.into(),
                 ago_ms: 0,
                 since: None,
+                earlier: 0,
             });
             assert_eq!(render(&board), public);
             board.all_family = true;
@@ -1813,16 +1914,8 @@ mod tests {
             assert!(!shown.contains("/s/q"), "{shown}");
         }
         let board = NowBoard {
-            all_family: true,
-            due: vec![Due {
-                id: "p".into(),
-                friend_id: None,
-                title: format!("{whole} only until Friday"),
-                day: None,
-                overdue: false,
-                unkept: None,
-                on: None,
-            }],
+            direct_friend: Some("pat".into()),
+            due: vec![due(&format!("{whole} only until Friday"))],
             ..Default::default()
         };
         assert!(
@@ -1844,12 +1937,13 @@ mod tests {
 
     #[test]
     fn names_each_session_once_with_its_id_and_who_sent_only_when_it_was_another() {
-        let sent = |by| Sent {
+        let sent = |by, earlier| Sent {
             chat: club(),
             by,
             text: "hi".into(),
             ago_ms: 0,
             since: None,
+            earlier,
         };
         let worker = named("mcp:w", None);
         let board = NowBoard {
@@ -1860,12 +1954,7 @@ mod tests {
                 what: Some("go".into()),
                 running_ms: 0,
             }],
-            sent: vec![sent(club()), sent(worker)],
-            earlier: vec![Earlier {
-                chat: club(),
-                until: "k".into(),
-                count: 2,
-            }],
+            sent: vec![sent(club(), 0), sent(worker, 2)],
             ..Default::default()
         };
         let text = board.render().unwrap();
@@ -1875,14 +1964,13 @@ mod tests {
             [
                 "- in flight <1m: mcp:w, received: \"go\"",
                 "- sent <1m ago to imessage group \"Book club\" (imessage:g1): \"hi\"",
-                "- sent <1m ago to imessage group \"Book club\" (imessage:g1) by mcp:w: \"hi\"",
-                "- 2 earlier in imessage group \"Book club\": peek_session {\"session\": \"imessage:g1\", \"until\": \"k\"}",
+                "- sent <1m ago to imessage group \"Book club\" (imessage:g1) by mcp:w: \"hi\"; 2 earlier: `peek_session {\"session\":\"imessage:g1\"}`",
             ]
         );
     }
 
     #[test]
-    fn quotes_every_send_whole_and_says_time_coarsely() {
+    fn cuts_each_send_to_a_gist_and_says_time_coarsely() {
         let promise = format!("{} I'll send the joint text on iMessage", "x".repeat(3000));
         let sent = |i: u64| Sent {
             chat: named(&format!("c{i}"), None),
@@ -1890,6 +1978,7 @@ mod tests {
             text: promise.clone(),
             ago_ms: i,
             since: None,
+            earlier: 0,
         };
         let board = NowBoard {
             all_family: true,
@@ -1898,14 +1987,15 @@ mod tests {
             ..Default::default()
         };
         let text = board.render().unwrap();
-        assert_eq!(text.matches(&promise).count(), 10);
+        assert_eq!(text.matches(&gist(&promise)).count(), 10);
         assert!(
             text.starts_with("now (your other sessions, last 3h;"),
             "{text}"
         );
         let news = board.render_news().unwrap();
         assert!(news.starts_with(NEWS_PREFIX), "{news}");
-        assert_eq!(news.matches(&promise).count(), 10);
+        assert_eq!(news.matches(&gist(&promise)).count(), 10);
+        assert!(!text.contains(&promise) && !news.contains(&promise));
         assert_eq!(NowBoard::default().render_news(), None);
         assert_eq!(ago(30_000), "<1m");
         assert_eq!(ago(3 * 3_600_000), "3h");

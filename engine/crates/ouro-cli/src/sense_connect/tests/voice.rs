@@ -15,6 +15,7 @@ pub(super) fn line(listen: &str) -> Line<'_> {
         number: None,
         voice: None,
         speech_model: None,
+        realtime_model: None,
     }
 }
 
@@ -86,6 +87,10 @@ impl Phones {
                         (200, json!({"id": "gpt-realtime"}))
                     }
                     None if who == "Bearer sk-no-model" => (404, json!({})),
+                    None if who == "Bearer sk-old" && path != "/v1/models/gpt-realtime" => {
+                        (404, json!({}))
+                    }
+                    None if who == "Bearer sk-old" => (200, json!({"id": "gpt-realtime"})),
                     None if who == format!("Bearer {KEY}") => (200, json!({"id": "gpt-realtime"})),
                     Some(".json") if who == "Basic " => (500, json!({})),
                     Some(".json") if who == basic => (200, json!({"sid": SID})),
@@ -184,6 +189,9 @@ fn a_new_number_ends_answered_by_the_agent() {
             SID,
             "--speech-model",
             "gpt-4o-mini-tts",
+            "--realtime-model",
+            "gpt-realtime-2.1",
+            "--talks",
         ]
     );
     assert_eq!(phones.mac.kept(TWILIO_ACCOUNT).as_deref(), Some(AUTH));
@@ -240,13 +248,9 @@ fn asking_again_checks_everything_and_restarts_nothing() {
     assert_eq!(phones.called("bootstrap"), started);
     assert_eq!(phones.connect("", &other).0, "done");
     assert_eq!(phones.called("bootstrap"), started + 1);
-    let ends = ["--voice", "ash", "--speech-model", "gpt-4o-mini-tts"];
-    assert!(
-        phones
-            .mac
-            .job_of("voice")
-            .ends_with(&ends.map(String::from))
-    );
+    let job = phones.mac.job_of("voice");
+    let has = ["--voice", "ash", "--speech-model", "gpt-4o-mini-tts"];
+    assert!(job.windows(4).any(|w| w == has), "{job:?}");
 }
 
 #[test]
@@ -341,6 +345,91 @@ fn a_line_keeps_its_speech_model_and_only_takes_a_key_that_can_use_it() {
     assert_eq!(phones.connect(&other, &without).0, "done");
     let job = phones.mac.job_of("voice");
     assert!(!job.contains(&"--speech-model".into()), "{job:?}");
+}
+
+#[test]
+fn only_a_key_that_can_use_it_gets_a_model_that_holds_calls() {
+    let phones = Phones::new(vec![number(1, json!({}))]);
+    let listen = free();
+    let old = json!({"twilioToken": AUTH, "openaiKey": "sk-old"}).to_string();
+    let plain = Line {
+        speech_model: Some("none"),
+        ..line(&listen)
+    };
+    let named = |model| Line {
+        realtime_model: Some(model),
+        ..line(&listen)
+    };
+    let (state, said) = phones.connect(&old, &plain);
+    assert_eq!(state, "done", "{said}");
+    for says in [
+        "can't use gpt-realtime-2.1, so each reply takes seconds",
+        "`ouro connect voice --agent ada --realtime-model gpt-realtime-2.1`",
+    ] {
+        assert!(said.contains(says), "{says}: {said}");
+    }
+    let job = phones.mac.job_of("voice");
+    assert!(!job.contains(&"--talks".into()), "{job:?}");
+
+    // Asked for by name, it has to work.
+    for model in ["gpt-realtime-2.1", "../files"] {
+        let (state, said) = phones.connect("", &named(model));
+        assert_eq!(state, "failed", "{said}");
+        assert!(said.contains("nothing was changed"), "{said}");
+        assert!(said.contains("--realtime-model none"), "{said}");
+    }
+    // A line without one stays as it is, also with a key that could.
+    assert_eq!(phones.connect(&both(), &line(&listen)).0, "done");
+    assert_eq!(phones.mac.job_of("voice"), job);
+
+    let (state, said) = phones.connect("", &named("gpt-realtime-2.1"));
+    assert_eq!(state, "done", "{said}");
+    assert!(said.contains("gpt-realtime-2.1 can hold a call"), "{said}");
+    let talks = ["--realtime-model", "gpt-realtime-2.1", "--talks"].map(String::from);
+    assert!(phones.mac.job_of("voice").ends_with(&talks));
+    assert_eq!(phones.connect("", &line(&listen)).0, "done");
+    assert!(phones.mac.job_of("voice").ends_with(&talks));
+
+    assert_eq!(phones.connect("", &named("none")).0, "done");
+    assert_eq!(phones.mac.job_of("voice"), job);
+}
+
+#[test]
+fn a_model_the_sense_cannot_use_says_how_to_do_without() {
+    let phones = Phones::new(vec![number(1, json!({}))]);
+    *phones.mac.says.borrow_mut() = vec![broken()];
+    let listen = free();
+    let (state, said) = phones.connect(&both(), &line(&listen));
+    assert_eq!(state, "failed", "{said}");
+    assert!(
+        said.contains("run `ouro connect voice --agent ada --realtime-model none`"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_line_with_half_of_what_holds_calls_is_someones_own() {
+    for cut in [1, 3] {
+        let phones = Phones::new(vec![number(1, json!({}))]);
+        let listen = free();
+        assert_eq!(phones.connect(&both(), &line(&listen)).0, "done");
+        let job = phones
+            .mac
+            .dir
+            .path()
+            .join("agents/bot.ouro.v2.ada.voice.plist");
+        let mut now: Value = serde_json::from_str(&std::fs::read_to_string(&job).unwrap()).unwrap();
+        let args = now["ProgramArguments"].as_array_mut().unwrap();
+        // `--talks` alone goes first, then the model with its name.
+        match cut {
+            1 => args.truncate(args.len() - 1),
+            _ => drop(args.drain(args.len() - 3..args.len() - 1)),
+        }
+        std::fs::write(&job, now.to_string()).unwrap();
+        let (state, said) = phones.connect("", &line(&listen));
+        assert_eq!(state, "failed", "{said}");
+        assert!(said.contains("set up by hand"), "{said}");
+    }
 }
 
 #[test]

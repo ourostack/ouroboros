@@ -1,6 +1,5 @@
 //! A job that waits for a yes: its question goes to the chat that made it, and the job goes on in
-//! its own session with the answer, or with none once its time is up. The chat of a handed-off job
-//! whose reminder was lost is told from here too.
+//! its own session with the answer, or with none once its time is up.
 
 use super::scheduler::scheduler_lane;
 use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnRequest};
@@ -8,7 +7,7 @@ use ouro_arc::{ArcStore, ScheduledTask, SideEffectStatus};
 use ouro_core::policy::{ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{TurnError, is_execution_owner_live_default};
-use ouro_sense_host::host::{Host, ask_send_key};
+use ouro_sense_host::host::{Host, ask_send_key, asked_by};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
@@ -46,15 +45,13 @@ pub(super) enum Due {
     Waiting(Box<ApprovalCheckpoint>),
     /// The approval is used up, but the job hasn't ended a turn since.
     Owed(String),
-    /// A handed-off job whose reminder reached nobody, so its chat is told without a model.
-    Unheard(String),
 }
 
 impl Due {
     pub(super) fn id(&self) -> &str {
         match self {
             Due::Waiting(cp) => &cp.id,
-            Due::Owed(id) | Due::Unheard(id) => id,
+            Due::Owed(id) => id,
         }
     }
 }
@@ -94,7 +91,18 @@ fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Never the chat it only writes to, whose person may not be the one who asked for it. A thread
 /// with a session of its own gives `None`: only a turn there can write in it.
 pub(super) fn chat_of(arc: &ArcStore, task: &ScheduledTask) -> Option<(String, String)> {
-    let mut made_by = task.created_by_session.clone()?;
+    chat_behind(arc, task.created_by_session.clone()?)
+}
+
+/// The sense and chat that `made_by`, a chat or a job made from one, goes back to.
+fn chat_behind(arc: &ArcStore, made_by: String) -> Option<(String, String)> {
+    let (sense, chat) = session_behind(arc, made_by)?;
+    let thread = chat.contains('#') && !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&&*sense);
+    (!thread).then_some((sense, chat))
+}
+
+/// [`chat_behind`], with a thread's own session as it is.
+pub(super) fn session_behind(arc: &ArcStore, mut made_by: String) -> Option<(String, String)> {
     let mut seen = HashSet::new();
     while let Some(id) = made_by.strip_prefix(JOB) {
         if !seen.insert(id.to_string()) {
@@ -105,17 +113,44 @@ pub(super) fn chat_of(arc: &ArcStore, task: &ScheduledTask) -> Option<(String, S
     // A side turn speaks in the chat it runs beside.
     let made_by = (made_by.strip_suffix(ouro_core::waiting::BESIDE)).unwrap_or(&made_by);
     let (sense, chat) = made_by.split_once(':')?;
-    let thread = chat.contains('#') && !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&sense);
-    (!matches!(sense, "cli" | "mcp" | "habit") && !chat.is_empty() && !thread)
+    (!matches!(sense, "cli" | "mcp" | "habit") && !chat.is_empty())
         .then(|| (sense.to_string(), chat.to_string()))
 }
 
-/// The title of the job `cp` belongs to, and the chat its question goes to.
-fn question_chat(arc: &ArcStore, cp: &ApprovalCheckpoint) -> Option<(String, String, String)> {
+/// The title of the job `cp` belongs to, and the chat its question goes to. The turn that reviews a
+/// request left for Family asks the owner: whoever left the request is trusted less, and may not
+/// see what a Family turn is about to do.
+fn question_chat(
+    arc: &ArcStore,
+    host: &Host,
+    cp: &ApprovalCheckpoint,
+) -> Option<(String, String, String)> {
     let id = cp.session_id.strip_prefix(JOB)?;
     let task = arc.get_scheduled_task(id).ok()??.body;
-    let (sense, chat) = chat_of(arc, &task)?;
+    let (sense, chat) = match arc.reviews_family_request(id) {
+        true => host.owners_own_chat()?,
+        false => chat_of(arc, &task)?,
+    };
     Some((task.title, sense, chat))
+}
+
+/// The sessions whose turn stopped for a yes that can still come, or that is still to hear what
+/// came of asking.
+pub(super) fn unanswered(arc: &ArcStore, now_ms: u64) -> ouro_arc::Result<HashSet<String>> {
+    let mut sessions = HashSet::new();
+    for cp in arc.list_approvals(None)? {
+        let open = match cp.stage.is_pending() {
+            true => now_ms < cp.expires_at_ms || asked_by(arc, &cp.id)?.is_some(),
+            false => is_execution_owner_live_default(&cp.stage, now_ms),
+        };
+        if open {
+            sessions.insert(cp.session_id);
+        }
+    }
+    for (name, _) in arc.counters_with_prefix(OWED)? {
+        sessions.extend(asked_by(arc, name.trim_start_matches(OWED))?);
+    }
+    Ok(sessions)
 }
 
 impl Asks {
@@ -141,14 +176,7 @@ impl Asks {
                 return Vec::new();
             }
         };
-        let unheard: Vec<String> = super::hand_off::unheard(arc)
-            .into_iter()
-            .filter(|job| job.plain == super::hand_off::Plain::Owed)
-            .map(|job| job.id)
-            .collect();
-        lock(&self.later).retain(|id, _| {
-            owed.contains(id) || unheard.contains(id) || waiting.iter().any(|c| c.id == *id)
-        });
+        lock(&self.later).retain(|id, _| owed.contains(id) || waiting.iter().any(|c| c.id == *id));
         let used_up = (owed.iter())
             .filter(|id| !waiting.iter().any(|cp| cp.id == **id))
             .map(|id| Due::Owed(id.clone()))
@@ -166,7 +194,7 @@ impl Asks {
                     // A job no chat made stays with `approvals`.
                     Ok(None) => {
                         now < cp.expires_at_ms.saturating_add(STILL_WANTED_MS)
-                            && question_chat(arc, cp).is_some()
+                            && question_chat(arc, &host, cp).is_some()
                     }
                     Ok(Some(_)) => {
                         expired
@@ -179,7 +207,6 @@ impl Asks {
             })
             .map(|cp| Due::Waiting(Box::new(cp)));
         (waiting.chain(used_up))
-            .chain(unheard.into_iter().map(Due::Unheard))
             .filter(|due| {
                 lock(&self.later)
                     .get(due.id())
@@ -268,6 +295,12 @@ fn cancelled(arc: &ArcStore, session: &str) -> bool {
         && dropped.is_ok_and(|all| all.iter().any(|(found, _)| *found == name))
 }
 
+/// Whether `session` reviews a request left for Family that needs no further turn.
+fn review_settled(arc: &ArcStore, session: &str) -> Result<bool, Again> {
+    let settled = arc.family_review_is_settled(session);
+    settled.map_err(|e| Again::Soon(e.to_string()))
+}
+
 /// Whether the call behind an approval that is used up never ran.
 fn never_ran(arc: &ArcStore, checkpoint_id: &str) -> Result<bool, Again> {
     let how = arc.approval_disposition(checkpoint_id);
@@ -287,11 +320,11 @@ fn step(
     let cp = match due {
         Due::Waiting(cp) => cp,
         Due::Owed(id) => return go_on(daemon, arc, lanes, &host, id),
-        Due::Unheard(id) => return tell_plainly(daemon, arc, &host, id),
     };
     let answer = host.ask_answer(&cp.id)?;
     let pending = cp.stage.is_pending();
-    if cancelled(arc, &cp.session_id) {
+    // What it did is recorded, so a call cut short after its yes needs no more of it.
+    if cancelled(arc, &cp.session_id) || !pending && review_settled(arc, &cp.session_id)? {
         let how = match pending {
             true => ApprovalDisposition::Cancelled,
             false => ApprovalDisposition::InterruptedUnknown,
@@ -307,7 +340,7 @@ fn step(
         return settled(arc, &cp.id);
     }
     if pending && answer.is_none() {
-        let (title, sense, chat) = question_chat(arc, cp).ok_or("its job is gone")?;
+        let (title, sense, chat) = question_chat(arc, &host, cp).ok_or("its job is gone")?;
         let ask = host.put_question(cp, &title, &sense, &chat)?;
         if cp.expires_at_ms > daemon.clock().now_ms() {
             daemon
@@ -365,7 +398,7 @@ fn go_on(
     let Some(ask) = host.asked(checkpoint_id)? else {
         return settled(arc, checkpoint_id);
     };
-    if cancelled(arc, &ask.session) {
+    if cancelled(arc, &ask.session) || review_settled(arc, &ask.session)? {
         return settled(arc, checkpoint_id);
     }
     let what = format!("request {} ({})", ask.number, ask.summary);
@@ -437,45 +470,6 @@ fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) ->
         }
     }
     settled(arc, checkpoint_id)
-}
-
-/// Tells the chat of handed-off job `id` how it stands, in fixed words: the reminder that would
-/// have done it was refused or kept failing.
-fn tell_plainly(daemon: &Daemon, arc: &ArcStore, host: &Host, id: &str) -> Result<(), Again> {
-    use super::hand_off::Plain;
-    use crate::hands::outbound_record::{Sent, sent_text};
-    let mut how = Plain::Unsure;
-    if let Some(word) = super::hand_off::plain_word(arc, &daemon.redactor(), id) {
-        let said = daemon.redactor().redact(&word.text);
-        let sent = daemon
-            .outbound_recorder("a job of yours nobody had heard from")
-            .send_through(host, &word.key, None, |host| {
-                let (message_id, replayed) = host.send_proactive_with_receipt(
-                    &word.sense,
-                    &word.chat,
-                    word.in_reply_to.as_deref(),
-                    &said,
-                    &[],
-                    &word.key,
-                )?;
-                Ok(Sent {
-                    message_id,
-                    replayed,
-                    said: sent_text(&said, &[]),
-                })
-            });
-        // One that was attempted is never sent again, so waiting for it would never end.
-        match sent {
-            Ok(sent) if sent.confirmed => how = Plain::Sent,
-            Ok(_) => {}
-            Err(_)
-                if arc
-                    .get_side_effect(&word.key)
-                    .is_ok_and(|sent| sent.is_some()) => {}
-            Err(why) => return Err(Again::Slower(why)),
-        }
-    }
-    Ok(super::hand_off::told_plainly(arc, id, how)?)
 }
 
 /// The job behind `checkpoint_id` is owed nothing more.

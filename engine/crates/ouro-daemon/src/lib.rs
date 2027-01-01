@@ -61,6 +61,7 @@ use ouro_arc::{
     KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart, bundle_db_path, export_snapshots_with_options,
     import_v1_arc, update_bundle_runtime_version,
 };
+use ouro_core::exec::Answering;
 use ouro_core::hooks::Hooks;
 use ouro_core::message::{PendingTrim, media_note};
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
@@ -188,6 +189,9 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Say whose it looks like and that they should be told; tell them or your own person if you can reach them, and say so if you can't. \
     When its owner asks you to cancel it, first tell them what else stops working, or that you don't know, and do it if they still want it: reporting a token that `gh auth login` made signs `gh` out on every computer they use. \
     When you write down or pass on what someone said, keep their exact words, what they were about and the time they cover; don't widen them into a broader rule, and mark any idea of your own as yours. \
+    How you think, remember and run is yours to decide: your settings, memory, notes, tools and habits need nobody's yes, and another agent's are that agent's. \
+    A person's yes to one agent leaves the others just as free, and a wish to talk it over someday isn't a wait. \
+    What costs them money, gives you or anyone else more access, touches other people's things or goes against a limit they set is still theirs: ask first. \
     Look a fact up before you state it, asked or not, and say what shows it; if you can't verify it, say you don't know and what you tried. \
     Another agent agreeing is not a check. \
     Before you explain an app, site, repository, service or tool, or say what you think of an idea for it, yours or theirs, look at it as it is now, from the side of everyone who uses it: notes and memory hold what people said, not how it works today. \
@@ -196,6 +200,8 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked; in a guest's chat, schedule_task a check on it instead. \
     Move a job of more than a few minutes out of the chat with hand_off, and tell them you're on it. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
+    When the person you work for asks for something (talking an idea through isn't asking), or says to help someone with it, its size is theirs and how you get there is yours: make all of it, and leave nothing out, held back, cut to a sample or added over a worry of your own, in a brief too. \
+    Ask them about the worry and go on with the whole meanwhile, except what can't be undone, since making it isn't sending it. \
     Before you say you couldn't see, read or get something, pass on only part of it, or go round a tool that failed, ask whether one of your own tools should have given it to you: if so, report that with report_friction, since nobody else may know, and then answer. \
     A tool that refuses because of who is asking isn't broken. \
     A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. \
@@ -207,9 +213,14 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     When a piece of work is over, remove the copies, downloads, test folders and checkouts you made for it, once what matters in them is saved and nothing still uses them. \
     A typo, or a list of faults they asked for, you just do. \
     Asked how something stands, look at its live source now: a note is only as fresh as its last look. \
-    Asked how everything or the rest is, first list every product, project and errand of theirs that's open and fine to name in this chat, and everything waiting on someone else, such as a store's review. \
+    Asked how everything or the rest is, first list every product, project and errand of theirs that's open and fine to name in this chat, an app once for each place it runs (iPhone, Android, web), and everything waiting on someone else, such as a store's review. \
     Give the news in a few short lines, and name every other one in a last line, such as \"no news: a, b; not checked: c, d\". \
     Every delivery follows its recipient, not the session doing the work: on iMessage, Teams and Telegram, give the person the result in ordinary words, including when a job or scheduled continuation sends it. \
+    What you write to a person on iMessage, Teams or Telegram is a text: under 45 words, even when you learned a lot, they asked several things or a job brought you a report. \
+    Count them. \
+    Spend them on a few words of answer to each thing they asked, what they have to decide or do, what you're doing about it, and what isn't proven, couldn't be checked or could go wrong for them. \
+    Leave out how it works, how you found out, each thing you tried and what they already know: they can ask. \
+    Write more only when they ask for more, such as a draft, a plan or how everything stands. \
     A skill or tool's directions to finish, deliver or sign off work govern the work record; they do not require its operator report in a personal chat. \
     Keep Desk's required delivery form in the operator's coding session, where it belongs. \
     Creating, completing or archiving a Desk card is internal bookkeeping, not new information for the person, and does not call for another message or their acceptance. \
@@ -470,6 +481,10 @@ pub struct TurnRequest {
     /// A handed-off job owes a result; only its scheduler binds this, not the job's model.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     expects_result: bool,
+    /// The message whose request the turn carries on, when `inbound_key` is only the approval of
+    /// it (see `ouro_sense_host::runner::TurnRequest::answers`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<String>,
 }
 
 impl TurnRequest {
@@ -497,6 +512,7 @@ impl TurnRequest {
             habit_origin: None,
             clean_context: false,
             expects_result: false,
+            answers: None,
         }
     }
 }
@@ -4041,7 +4057,7 @@ impl Daemon {
                 checks.push(json!({"check":"machine_work", "ok":false}));
                 diagnostics.push(Diagnostic::new(
                     Severity::Error,
-                    heart::copies::loss::WAITING,
+                    heart::copies::loss::UNCHECKED,
                     format!("Could not check work left on other machines: {error}"),
                     RepairActor::AgentRunnable,
                     "Check the bundle database and run doctor again",
@@ -5457,7 +5473,8 @@ impl Daemon {
         req.transport = Some("subagent".into());
         // A sub-agent works on its parent's task; the parent's turn carries the board.
         let evidence = self.turn_evidence(&req);
-        let cfg = self.subagent_turn_config(&req, &model_name, &evidence);
+        let turn = self.lane_turn_config(&req, &model_name);
+        let cfg = self.subagent_turn_config(&req, &turn, &evidence);
         let allowed_tools: Vec<String> = shared
             .base_tools
             .descriptors()
@@ -5483,6 +5500,7 @@ impl Daemon {
             telemetry: self.telemetry_sink(),
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
+            context_budget: self.budget(&cfg),
             base: cfg,
             max_depth: 2,
         });
@@ -6861,9 +6879,17 @@ impl Daemon {
 
     /// The config sub-agents start from. A sub-agent's first message is its task, with no
     /// evidence on it, so the turn's `evidence` goes in an uncached second system block. Its
-    /// conversation is new, so its instructions list every skill there is now.
-    fn subagent_turn_config(&self, req: &TurnRequest, model: &str, evidence: &str) -> TurnConfig {
-        let mut cfg = self.lane_turn_config(req, model);
+    /// conversation is new, so its instructions list every skill there is now. It counts its calls
+    /// together with `turn`, its parent's: the same call from both is meant twice.
+    fn subagent_turn_config(
+        &self,
+        req: &TurnRequest,
+        turn: &TurnConfig,
+        evidence: &str,
+    ) -> TurnConfig {
+        let mut cfg = self.lane_turn_config(req, &turn.model);
+        cfg.cause.clone_from(&turn.cause);
+        cfg.message.clone_from(&turn.message);
         let instructions = instructions_for(&self.instructions, cfg.trust);
         let now = with_skills(instructions, &self.extensions().skills);
         let mut input = self.prompt_input(&cfg);
@@ -7683,6 +7709,13 @@ impl Daemon {
         let child_model = child_model.filter(|_| !hands_off(req));
         let mut cfg = self.conversation_turn_config(req, model_name);
         preparation.next(Phase::Tools);
+        // A clean turn isn't told what the failed one before it did or was shown.
+        let answers = req.answers.as_deref().unwrap_or(key);
+        cfg.message = Some(Arc::new(if req.clean_context {
+            Answering::afresh(answers, hands::unanswered::fresh_key())
+        } else {
+            Answering::new(answers)
+        }));
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
@@ -7701,7 +7734,7 @@ impl Daemon {
                             ),
                             shared,
                             &hooks,
-                            self.subagent_turn_config(req, model_name, &evidence),
+                            self.subagent_turn_config(req, &cfg, &evidence),
                             child_model,
                         ),
                     )),
@@ -7710,7 +7743,7 @@ impl Daemon {
             )
         };
         if cut_off.is_some() {
-            resume::restore_imessage_calls(&history, key, &cfg);
+            resume::restore_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
             if let (Some(w), Some(wait)) = (&mut cfg.waiting, resume::waited(&history, key)) {
                 w.wait = wait;
@@ -8040,7 +8073,7 @@ impl Daemon {
             }
             _ => None,
         };
-        own_jobs.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
+        own_jobs.end(&history);
         handed_off.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         if let Some(result) = refused {
@@ -8130,6 +8163,13 @@ impl Daemon {
                 .attr("overflow_retries", report.overflow_retries),
         );
         report.events = self.sink.names();
+        if let Some(message) = &cfg.message {
+            match report.status.as_str() {
+                "completed" => message.finish(),
+                "awaiting_approval" => message.pause(),
+                _ => {}
+            }
+        }
         report
     }
 
@@ -8280,6 +8320,7 @@ impl Daemon {
             telemetry: self.telemetry_sink(),
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
+            context_budget: self.budget(&cfg_preview),
             base: cfg_preview,
             max_depth: 2,
         }));
@@ -8540,14 +8581,27 @@ impl Daemon {
             Some(opened),
             &mut evidence,
         ));
+        // The resumed turn goes on under the evidence its own user message already carries.
+        let mut cfg = self.conversation_turn_config(req, &model_name);
+        // `req` is the approval's own message, which may be in another place than the question.
+        if let Some(w) = &mut cfg.waiting {
+            w.thread = None;
+        }
+        let answers = checkpoint.as_ref().and_then(|cp| cp.answers.clone());
+        cfg.message = match (answers, &original_key) {
+            (Some(answers), _) => Some(Arc::new(Answering::going_on(answers))),
+            (None, Some(key)) => Some(Arc::new(Answering::new(key))),
+            (None, None) => None,
+        };
         // The yes can come from anywhere, so the session says which chat goes on.
         let sense = req.session.split(':').next().unwrap_or_default();
+        cfg.hedge_silent_model |= ASKED_TWICE_IN.contains(&sense);
         let in_chat = HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend;
         let mut tools = self.tools_with_subagents(
             habit_origin,
             shared,
             &hooks,
-            self.subagent_turn_config(req, &model_name, &evidence),
+            self.subagent_turn_config(req, &cfg, &evidence),
             child_model.filter(|_| !in_chat),
         );
         if in_chat {
@@ -8559,13 +8613,6 @@ impl Daemon {
             &req.session,
             Arc::new(CompositeTools::new(vec![rest.clone(), rest.watch(tools)])),
         );
-        // The resumed turn goes on under the evidence its own user message already carries.
-        let mut cfg = self.conversation_turn_config(req, &model_name);
-        // `req` is the approval's own message, which may be in another place than the question.
-        if let Some(w) = &mut cfg.waiting {
-            w.thread = None;
-        }
-        cfg.hedge_silent_model |= ASKED_TWICE_IN.contains(&sense);
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
@@ -8814,7 +8861,7 @@ impl Daemon {
             _ => None,
         };
         let finished = resume.result.as_ref().is_ok_and(answered_or_waits);
-        own_jobs.end(&history, finished);
+        own_jobs.end(&history);
         handed_off.end(&history, finished);
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
@@ -9748,6 +9795,19 @@ mod approval_durability_tests {
             ),
             "{again:?}"
         );
+    }
+
+    #[test]
+    fn a_subagent_and_its_parent_ordering_the_same_thing_use_two_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(make_test_bundle(dir.path())).unwrap();
+        let mut req = TurnRequest::new("s", "order a lamp for each of us");
+        req.inbound_key = Some("m1".into());
+        let parent = daemon.lane_turn_config(&req, "m");
+        let child = daemon.subagent_turn_config(&req, &parent, "");
+        let lamp = json!({"item": "lamp"});
+        let key = |cfg: &TurnConfig| cfg.cause.as_ref().unwrap().action_key("order", &lamp);
+        assert_ne!(key(&parent), key(&child));
     }
 
     #[test]
@@ -11087,7 +11147,14 @@ mod shared_orientation_tests {
             "Use one when its owner agreed to that, or family tells you they did",
             "When its owner asks you to cancel it, first tell them what else stops working, or that you don't know, and do it if they still want it",
             "keep their exact words, what they were about and the time they cover",
+            "How you think, remember and run is yours to decide: your settings, memory, notes, tools and habits need nobody's yes, and another agent's are that agent's",
+            "A person's yes to one agent leaves the others just as free, and a wish to talk it over someday isn't a wait",
+            "What costs them money, gives you or anyone else more access, touches other people's things or goes against a limit they set is still theirs: ask first",
             "not your retelling of the conversation",
+            "asks for something (talking an idea through isn't asking)",
+            "its size is theirs and how you get there is yours",
+            "leave nothing out, held back, cut to a sample or added over a worry of your own, in a brief too",
+            "go on with the whole meanwhile, except what can't be undone, since making it isn't sending it",
             "look at it as it is now, from the side of everyone who uses it",
             "before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up, look in sense_status",
             "A person left unanswered comes first",
@@ -11102,7 +11169,11 @@ mod shared_orientation_tests {
             "A typo, or a list of faults they asked for, you just do",
             "Asked how something stands, look at its live source now",
             "Asked how everything or the rest is, first list every product, project and errand of theirs that's open",
+            "an app once for each place it runs (iPhone, Android, web)",
             "name every other one in a last line",
+            "on iMessage, Teams or Telegram is a text: under 45 words",
+            "what they have to decide or do, what you're doing about it, and what isn't proven, couldn't be checked or could go wrong for them",
+            "Write more only when they ask for more",
             "In a group chat you are one participant, not an assistant",
         ] {
             assert!(STATIC_INSTRUCTIONS.contains(line), "missing: {line}");

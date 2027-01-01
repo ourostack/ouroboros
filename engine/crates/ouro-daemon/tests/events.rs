@@ -1138,6 +1138,7 @@ fn a_missed_events_gap_is_told_once_across_a_day_and_the_next_gap_is_news() {
             &|_| Some(String::new()),
             &|_| false,
             &read,
+            &|| Err("local status unavailable in this test".into()),
         )
         .unwrap();
         line
@@ -1665,7 +1666,10 @@ fn the_relay_thread_pulls_until_stopped_and_backs_off_after_a_failure() {
     // No relay set up: nothing starts.
     spawn_relay(world(None).daemon, Arc::clone(&stop));
     let log = events_log_path(&w.root);
-    let end = Instant::now() + Duration::from_secs(20);
+    // Only a run that has gone wrong gets this far.
+    // 120 s: Claude 12-31, #5660. The pause after the failure is 5 s, and a busy Windows runner took over 20 s
+    // in all; the rest is a guess at what a slower one needs.
+    let end = Instant::now() + Duration::from_secs(120);
     // The file is there a moment before its line is.
     let heard = || {
         let lines = std::fs::read_to_string(&log).unwrap_or_default();

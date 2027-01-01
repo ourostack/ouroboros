@@ -24,6 +24,7 @@ mod many_asks;
 #[path = "common/many_asks.rs"]
 mod many_asks_agent;
 mod mcp_contract_revalidation;
+mod mcp_pays_once;
 mod mcp_resilience;
 mod mcp_sampling;
 mod models_switch;

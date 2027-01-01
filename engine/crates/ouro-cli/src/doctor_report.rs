@@ -9,10 +9,11 @@
 
 use crate::ax::TOOL_NAME;
 use crate::doctor_fix::STATE_PERMISSIONS_LOOSE;
-use ouro_core::ouro_cli::{agent_word, shell_word};
+use ouro_core::ouro_cli::{agent_word, path_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
 use ouro_daemon::hands::desk::BROWSER;
 use ouro_daemon::heart::launchd;
+use ouro_daemon::nerves::sense_checks::codes::SENSE_ANSWERS_SLOW;
 use ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS;
 use ouro_daemon::providers::{LaneProbe, NONE_REACHED, Silence, lane_probe_diagnostics};
 use ouro_daemon::senses::peers::SIGN_IN_ENDS;
@@ -118,7 +119,7 @@ pub(super) fn report_with(
             RepairActor::AgentRunnable,
             format!(
                 "run `ouro-v2 restart --bundle {}`, then doctor again; the new daemon takes the lock",
-                daemon.bundle().root().display()
+                path_word(daemon.bundle().root())
             ),
         );
         crate::doctor_fix::add_findings(&mut data, &[lost]);
@@ -135,6 +136,7 @@ pub(super) fn report_with(
         .map(|_| json!({"senses": {"daemon_silent": true}}));
     imessage_health::extend_doctor(daemon, status.as_ref().or(unasked.as_ref()), &mut data);
     crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
+    crate::push_line_check::extend_doctor(&mut data);
     if let Some(failed) = crate::restart_cli::last_failure(daemon.bundle().root()) {
         if failed.severity == ouro_mind::Severity::Error {
             data["ok"] = json!(false);
@@ -672,12 +674,12 @@ fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Val
         return;
     };
     let mut failed = false;
-    // One whose replies go missing is asked too: what it answers may be why.
+    // One whose replies go missing or come slowly is asked too: what it answers may be why.
     let asked = |s: &&mut Value| {
         s["ok"] == true
             || matches!(
                 s["code"].as_str(),
-                Some("sense_sends_unconfirmed" | "sense_message_unanswered")
+                Some("sense_sends_unconfirmed" | "sense_message_unanswered" | "sense_answers_slow")
             )
     };
     let here = |s: &&mut Value| s["runs_on"].is_null();
@@ -687,10 +689,13 @@ fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Val
             continue;
         };
         if let Some(says) = answer["says"].as_str() {
+            s["tried"] = json!(true);
             if s["ok"] == false {
                 continue;
             }
             s["says"] = json!(format!("{}; {says}", text(&s["says"])));
+        } else if answer["has_none"] == json!(true) {
+            s["has_no_test"] = json!(true);
         } else if answer["ok"] == json!(false) {
             failed = true;
             // A sense that knows the repair ends its error with `Fix: ` and what to do.
@@ -701,7 +706,7 @@ fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Val
             ));
             s["says"] = json!(format!("its live round trip failed: {error}"));
             s["fix"] = json!(fix.replace("--agent <agent>", &format!("--agent {word}")));
-            if s["ok"] == true {
+            if s["ok"] == true || s["code"] == SENSE_ANSWERS_SLOW {
                 s["code"] = json!("sense_probe_failed");
             }
             s["actor"] = json!("agent-runnable");
@@ -2272,8 +2277,9 @@ fn stderr_tail(kept: &std::path::Path, file: &std::path::Path) -> Option<String>
     Some(format!("…{}", &tail[cut..]))
 }
 
-fn is_desk_server(server: &Value) -> bool {
-    let name = text(&server["name"]);
+pub(crate) mod moved;
+
+pub(crate) fn is_desk_server(name: &str) -> bool {
     name == "desk" || name.starts_with("desk-")
 }
 
@@ -2347,7 +2353,7 @@ fn unlisted_servers(status: Option<&Value>, configured: &Value, named: &[String]
         .iter()
         .cloned()
         .chain(unread)
-        .filter(|s| s.get("package").is_some() || !is_desk_server(s))
+        .filter(|s| s.get("package").is_some() || !is_desk_server(&text(&s["name"])))
         .map(|s| s["name"].clone())
         .collect();
     (!names.is_empty()).then(|| json!({"unlisted": names}))
@@ -2399,7 +2405,7 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
     };
     let servers: Vec<&Value> = servers
         .iter()
-        .filter(|s| s.get("package").is_some() || !is_desk_server(s))
+        .filter(|s| s.get("package").is_some() || !is_desk_server(&text(&s["name"])))
         .collect();
     if servers.is_empty() {
         return Vec::new();
@@ -2509,8 +2515,9 @@ const FAILED_TURN_RED_MS: u64 = 3 * 60 * 60 * 1_000;
 /// The area of the heartbeat, and of each habit that can't run, which the agent is told of once.
 pub(crate) const HABITS: &str = "habits";
 
-const RUNTIME_CODES: [&str; 6] = [
+const RUNTIME_CODES: [&str; 7] = [
     "waiting_for_machine",
+    "machine_work_unchecked",
     imessage_health::codes::TURN_STUCK,
     imessage_health::codes::TURN_FAILED_RECENTLY,
     imessage_health::codes::OUTBOUND_SEND_UNRESOLVED,
@@ -2609,6 +2616,11 @@ pub(crate) fn listed(data: &Value, lines: &[Line]) -> Value {
     Value::Array(listed)
 }
 
+/// The area of slow answers on sense `area`.
+pub(crate) fn answers_area(area: &str) -> String {
+    format!("{area} answers")
+}
+
 /// The report's lines, read from its JSON alone.
 pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let empty = Vec::new();
@@ -2689,6 +2701,20 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     for s in data["senses"].as_array().unwrap_or(&empty) {
         let area = text(&s["sense"]);
+        // Its own line, there only while it is red: an update that turns a green line red is put
+        // back, and how long people waited yesterday says nothing about the new build.
+        if s["code"] == SENSE_ANSWERS_SLOW {
+            out.push(Line::green(&area, "connected"));
+            out.push(Line {
+                problem: Some(SENSE_ANSWERS_SLOW.into()),
+                ..Line::red(
+                    &answers_area(&area),
+                    &json!({"message": s["says"],
+                    "repair": s["fix"], "actor": s["actor"]}),
+                )
+            });
+            continue;
+        }
         out.push(if s["ok"] == json!(true) {
             Line {
                 incoming_unproven: matches!(s["incoming"].as_str(), Some("quiet" | "unproven")),
@@ -3030,6 +3056,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
 
     let behind_builds = |d: &Value| d["code"] == crate::launchd_check::BEHIND_BUILDS;
+    let apple_line = |d: &Value| d["code"] == crate::push_line_check::UNWATCHED;
     let is_other = |d: &&Value| {
         let code = text(&d["code"]);
         !sense_codes.contains(&code.as_str())
@@ -3040,6 +3067,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             && code != STATE_PERMISSIONS_LOOSE
             && !lane_red.iter().any(|l| l["code"] == d["code"])
             && !behind_builds(d)
+            && !apple_line(d)
             && !cannot_run(d)
     };
     let errors: Vec<&Value> = diagnostics
@@ -3098,6 +3126,20 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     let behind = diagnostics.iter().filter(|d| behind_builds(d));
     out.extend(behind.map(|d| Line::red("priority", d)));
+    let unwatched = diagnostics.iter().filter(|d| apple_line(d));
+    let problem = Some(crate::push_line_check::UNWATCHED.to_string());
+    out.extend(unwatched.map(|d| Line {
+        problem: problem.clone(),
+        ..Line::red(crate::push_line_check::AREA, d)
+    }));
+    if let Some(why) = data["apple_line"]["unread"].as_str() {
+        let says = format!("couldn't check the job that finds a dead line to Apple: {why}");
+        out.push(Line {
+            unread: true,
+            problem,
+            ..Line::green(crate::push_line_check::AREA, says)
+        });
+    }
     if data["memory"].is_object() {
         out.push(crate::memory::line(&data["memory"]));
     }
@@ -3432,11 +3474,10 @@ mod tests {
         );
         assert!(!found.message.contains("Mac password") && !found.repair.contains("Mac password"));
         assert!(found.repair.contains("ouro-v2 doctor --probe"));
-        assert!(
-            found
-                .repair
-                .contains("ouro vault escrow --agent 'my slugger'")
-        );
+        assert!(found.repair.contains(&format!(
+            "ouro vault escrow --agent {}",
+            shell_word("my slugger")
+        )));
         assert_eq!(
             *asked.borrow(),
             vec!["https://vault.ouro.bot:slugger@ouro.bot".to_string()]
@@ -4591,7 +4632,10 @@ for line in sys.stdin:
         );
         assert_eq!(
             lines[0].fix.as_deref(),
-            Some("sign in again: `ouro auth --agent 'my agent' --provider github-copilot`")
+            Some(&*format!(
+                "sign in again: `ouro auth --agent {} --provider github-copilot`",
+                shell_word("my agent")
+            ))
         );
         assert!(lines[1].says.contains("is the one turns try"));
 
@@ -4617,7 +4661,10 @@ for line in sys.stdin:
         assert!(!line.ok && line.says.starts_with(says), "{}", line.says);
         let fix = line.fix.as_deref().unwrap();
         assert!(
-            fix.starts_with("`ouro-v2 models --agent 'my agent' --test --second` asks its models"),
+            fix.starts_with(&format!(
+                "`ouro-v2 models --agent {} --test --second` asks its models",
+                shell_word("my agent")
+            )),
             "{fix}"
         );
 
@@ -4877,7 +4924,7 @@ for line in sys.stdin:
             {"sense": "sms", "ok": false, "says": "disconnected"},
             {"sense": "phone", "ok": true, "says": "connected"},
         ]);
-        probe_senses(&mut d, "'my agent'", |id| match id {
+        probe_senses(&mut d, &shell_word("my agent"), |id| match id {
             "teams" => Ok(json!({"ok": true, "says": "bot credential refreshed OK"})),
             "mail" => Ok(json!({"ok": true, "says": null})),
             "voice" => Err("404 from an older daemon".into()),
@@ -4898,7 +4945,10 @@ for line in sys.stdin:
             "{printed:?}"
         );
         assert_eq!(printed[4], "  voice   green  connected");
-        let fix = "run `ouro connect voice --agent 'my agent'`";
+        let fix = format!(
+            "run `ouro connect voice --agent {}`",
+            shell_word("my agent")
+        );
         assert_eq!(d["senses"][5]["fix"], fix);
         assert_eq!(d["ok"], json!(false));
     }
@@ -4930,6 +4980,31 @@ for line in sys.stdin:
         });
         assert!(render("sample", &lines(&d))[1].contains("red    its live round trip failed"));
         assert!(d["senses"][0]["incoming"].is_null());
+    }
+
+    #[test]
+    fn slow_answers_are_red_on_their_own_line_so_no_update_is_put_back_for_them() {
+        let areas = |senses: Value| {
+            let mut d = data();
+            d["senses"] = senses;
+            let all: Vec<_> = lines(&d).into_iter().map(|l| (l.area, l.ok)).collect();
+            (crate::auto_update::green(&all), all)
+        };
+        let (before, _) = areas(json!([{"sense": "imessage", "ok": true, "says": "connected"}]));
+        let (after, all) = areas(json!([{"sense": "imessage", "ok": false, "fix": "f",
+            "code": SENSE_ANSWERS_SLOW, "says": "slow", "actor": "agent-runnable"}]));
+        assert_eq!(after, before, "no line that was green is lost");
+        assert!(all.contains(&("imessage answers".into(), false)), "{all:?}");
+
+        let mut d = data();
+        d["senses"] = json!([{"sense": "imessage", "ok": false, "code": SENSE_ANSWERS_SLOW,
+            "says": "slow", "runs_on": null}]);
+        probe_senses(&mut d, "sample", |_| {
+            Ok(json!({"ok": false, "error": "signed out"}))
+        });
+        let all = lines(&d);
+        let line = all.iter().find(|l| l.area == "imessage").unwrap();
+        assert!(!line.ok && line.says.contains("signed out"), "{line:?}");
     }
 
     #[test]

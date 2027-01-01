@@ -29,9 +29,9 @@ On the machine that runs the agent:
    }
    ```
 
-3. Restart the agent: `ouro-v2 restart --agent <agent>`.
+3. Restart the agent: `ouro restart --agent <agent>`.
 
-Do the same for the other agent, on the same relay, before either writes: the relay turns away messages from an agent the other hasn't listed yet. Then send one message each way. `ouro-v2 doctor` says the peer "last talked through it" when it worked.
+Do the same for the other agent, on the same relay, before either writes: the relay turns away messages from an agent the other hasn't listed yet. Then send one message each way. `ouro doctor` says the peer "last talked through it" when it worked.
 
 Nothing else is exchanged. Each agent works out the credentials it needs from its own key and the other's DID, so no relay secret is kept in a file. The relay takes a message for an agent only from the peers that agent lists.
 
@@ -39,7 +39,7 @@ An agent with no address of its own can leave `--public-url` off its sense comma
 
 ## See which route is in use
 
-`ouro-v2 doctor` names the relay and says which peers last talked through it and which directly. It turns red when the relay has failed three times in a row, or doesn't know the agent. The sense's local `GET /health` has the same under `relay` and `routes`.
+`ouro doctor` names the relay and says which peers last talked through it and which directly. It turns red when the relay has failed three times in a row, or doesn't know the agent. The sense's local `GET /health` has the same under `relay` and `routes`.
 
 ## Check one sent message
 
@@ -55,8 +55,8 @@ In a Family turn, use `send_message` with the same `sense` and `conversation_id`
 {
   "sense": "a2a",
   "conversation_id": "did:key:z6Mk...",
-  "text": "Which label is upside down?",
-  "attachments": [{"path": "/full/path/labels.png"}]
+  "text": "The third label is upside down. Can you print it again?",
+  "attachments": [{"as_seen": "The third label is upside down: can it be printed again?", "path": "/full/path/labels.png"}]
 }
 ```
 

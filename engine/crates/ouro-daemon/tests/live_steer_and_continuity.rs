@@ -553,7 +553,10 @@ fn a_steer_reaches_a_sense_turn_before_its_next_step() {
     assert!(seconds.parse::<u64>().is_ok(), "{text:?}");
     assert_eq!(
         rest,
-        "you have not written to them yet this turn.]\njust compare prices, don't book"
+        format!(
+            "you have not written to them yet this turn.{}]\njust compare prices, don't book",
+            ouro_core::waiting::SIZE
+        )
     );
     assert_eq!(w.model.call_count(), 2);
     assert_eq!(w.tools.ran(), vec!["lookup".to_string()]);
@@ -939,6 +942,7 @@ fn from_sam(session: &str, friend_id: Option<&str>, text: &str) -> SenseTurnRequ
         group: None,
         reply_to: None,
         clean_context: false,
+        answers: None,
         inbound_key: None,
     }
 }
@@ -1031,6 +1035,16 @@ impl Conversation {
         serde_json::from_str(&outcome.content).unwrap()
     }
 
+    /// What `track_promise list` answers in a turn only Family reads.
+    fn listed(&self) -> String {
+        let mut ask = TurnRequest::new("cli:list", r#"/tool track_promise {"action":"list"}"#);
+        ask.trust = Trust::Family;
+        self.daemon
+            .run_turn(&ask, &ouro_daemon::SyntheticModel)
+            .unwrap()
+            .text
+    }
+
     /// The ids of the open obligations owed to Sam.
     fn open_for_sam(&self) -> Vec<String> {
         self.daemon
@@ -1119,13 +1133,17 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
         ctx.find(needle)
             .unwrap_or_else(|| panic!("missing `{needle}` in:\n{ctx}"))
     };
-    // The promise, cited and dated; episodes are recalled on request, never injected.
-    let line =
-        format!("- promise due 2026-12-11, nothing is set to keep it: {PROMISE} [{promise}]");
-    assert!(at("friend_context: Sam Rivera [friend:friend-sam]") < at(&line));
+    // The promise is counted, and its list cites and dates it; episodes are recalled on request, never injected.
+    let line = "- promises due soon or with nothing keeping them: 1. `track_promise";
+    assert!(at("friend_context: Sam Rivera [friend:friend-sam]") < at(line));
     for injected in ["episodes:", episode.as_str(), "harbor"] {
         assert!(!ctx.contains(injected), "`{injected}` injected:\n{ctx}");
     }
+
+    let listed = c.listed();
+    let line =
+        format!("- promise due 2026-12-11, nothing is set to keep it: {PROMISE} [{promise}]");
+    assert!(listed.contains(&line), "{listed}");
 
     // `system` is the same bytes on both turns and holds none of it; the first turn goes out
     // again exactly as it was first sent, its own evidence and all.
@@ -1168,9 +1186,12 @@ fn a_tracked_promise_is_the_only_one_and_shows_until_it_is_closed() {
     assert_eq!(c.open_for_sam(), vec![tracked.clone()]);
     c.sam_says("Anything else?");
     let ctx = c.turn_context(2);
+    let count = "- promises due soon or with nothing keeping them: 1. ";
+    assert!(ctx.contains(count), "{ctx}");
+    let listed = c.listed();
     let line = format!("- promise due 2026-12-24, nothing is set to keep it: {TEAMS} [{tracked}]");
-    assert_eq!(ctx.matches("- promise ").count(), 1, "{ctx}");
-    assert!(ctx.contains(&line), "{ctx}");
+    assert_eq!(listed.matches("- promise ").count(), 1, "{listed}");
+    assert!(listed.contains(&line), "{listed}");
 
     let done = c.track(json!({"action": "close", "outcome": "kept", "id": tracked}));
     assert_eq!(done["was"], Value::Null, "{done}");

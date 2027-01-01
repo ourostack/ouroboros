@@ -1,0 +1,1 @@
+A merged change to `ouro-v2` is out as a release within minutes of landing, not most of an hour later: its programs are built and put through the release checks while the merge queue tests it, and only signed and published once it lands.

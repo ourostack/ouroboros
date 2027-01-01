@@ -22,6 +22,9 @@ import time
 
 WORKFLOW = "rust-v2-release.yml"
 MAC, RELEASE = "build (macOS)", "checksums, provenance & release"
+# Publishes this push's release if it was built before it landed: release_ahead.py.
+LOOKING = "it may have been built before it landed, and that's being looked at"
+AHEAD, NUMBER = "publish what was built ahead", "resolve release version"
 OTHERS = re.compile(r"^(build|container) \((?!macOS)")
 TAG = re.compile(r"v2-(\d+)\.(\d+)\.(\d+)")
 # How many pushes back it looks: Slugger, 30 December 2026, #5558. The busiest hours that day had about ten.
@@ -73,7 +76,15 @@ def why_not(push, this_run):
     # This run's own steps would build it, without a check that commit adds. Its own Mac comes later.
     if subprocess.run(["git", "diff", "--quiet", os.environ["GITHUB_SHA"], commit, "--", f".github/workflows/{WORKFLOW}", "engine/tools/release_mac.py"]).returncode:
         return True, "it's released another way than this run knows"
-    if any(j["conclusion"] not in (None, "success") for j in jobs(push["id"]) if OTHERS.match(j["name"])):
+    its = jobs(push["id"])
+    if push.get("conclusion") == "cancelled":
+        return True, "its run was cancelled"
+    ends = {j["name"]: j["conclusion"] for j in its}
+    if not ends.get(AHEAD) or ends[AHEAD] == "success" and NUMBER not in ends:
+        return True, LOOKING
+    if ends[AHEAD] == "success" and ends[NUMBER] == "skipped":
+        return False, "it was built before it landed, and is published"
+    if any(j["conclusion"] not in (None, "success") for j in its if OTHERS.match(j["name"])):
         return True, "another system's build of it didn't pass"
     for other in took(commit):
         ends = {j["name"]: j for j in jobs(other)}
@@ -90,8 +101,15 @@ def why_not(push, this_run):
 def take(this_run):
     """(commit, its run) for the newest push that isn't released, or None. An older one goes only when a newer one can't."""
     pushes = api(f"actions/workflows/{WORKFLOW}/runs?branch=main&event=push&per_page={RECENT}")["workflow_runs"]
-    run("git", "fetch", "--quiet", "--tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
-    for push in sorted(pushes, key=lambda p: p["created_at"], reverse=True):
+    fetch = lambda: run("git", "fetch", "--quiet", "--tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    fetch()
+    pushes.sort(key=lambda p: p["created_at"], reverse=True)
+    # The newest may turn out not to be built ahead, and then it's this Mac's. 25 minutes: over what release_ahead.py waits at most.
+    end = time.monotonic() + 25 * 60
+    while pushes and (why_not(pushes[0], this_run) or ("", ""))[1] == LOOKING and time.monotonic() < end:
+        time.sleep(30)
+    fetch()
+    for push in pushes:
         commit = push["head_sha"]
         if tag := released(commit):
             print(f"{commit[:9]} is in {tag}, so nothing older waits either.", file=sys.stderr)

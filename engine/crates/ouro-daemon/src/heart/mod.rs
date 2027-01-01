@@ -5,6 +5,7 @@
 mod asks;
 mod cares;
 pub mod copies;
+pub(crate) mod family_reviews;
 pub mod git;
 pub mod launchd;
 pub mod monitors;

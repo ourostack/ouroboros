@@ -43,6 +43,10 @@ pub mod method {
     pub const ANSWERED: &str = "sense.answered";
 }
 
+/// What a sense with no live test says to `sense.probe`. One that has a test but can't run it yet
+/// says something else.
+pub const NO_PROBE: &str = "no round trip to try";
+
 /// JSON-RPC error codes used by the protocol.
 pub mod code {
     pub const PARSE_ERROR: i64 = -32700;

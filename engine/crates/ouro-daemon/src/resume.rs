@@ -90,24 +90,30 @@ pub(crate) fn waited(history: &[Message], key: &str) -> Option<ouro_core::waitin
     wait
 }
 
-pub(crate) fn restore_imessage_calls(
-    history: &[Message],
-    key: &str,
-    cfg: &ouro_core::turn::TurnConfig,
-) {
+/// Counts the calls turn `key` already made whose number matters: its iMessages, and its calls of
+/// MCP tools, so buying the same thing again on purpose is another order after a restart too. An
+/// MCP call that was cut off keeps its number for the next try.
+pub(crate) fn restore_calls(history: &[Message], key: &str, cfg: &ouro_core::turn::TurnConfig) {
     let Some(cause) = &cfg.cause else { return };
     let mut own = false;
-    for message in history {
+    for (at, message) in history.iter().enumerate() {
         if let Some(turn) = turn_key(message) {
             own = turn == key;
         }
         if own && !message.proactive_outbound {
-            for (_, name, input) in message.tool_uses() {
-                if name == "send_message"
+            let ended = |id: &str| {
+                let results = history.get(at + 1).into_iter().flat_map(|m| &m.content);
+                results.into_iter().any(|b| {
+                    matches!(b, ContentBlock::ToolResult { tool_use_id, content, .. }
+                        if tool_use_id == id && content != OUTCOME_UNKNOWN)
+                })
+            };
+            for (id, name, input) in message.tool_uses() {
+                let imessage = name == "send_message"
                     && input["sense"]
                         .as_str()
-                        .is_some_and(|s| s.trim() == "imessage")
-                {
+                        .is_some_and(|s| s.trim() == "imessage");
+                if imessage || (name.starts_with("mcp__") && ended(id)) {
                     cause.remember_call(name, input);
                 }
             }
@@ -679,6 +685,30 @@ mod tests {
         assert!(delivered(&history, "k").is_empty(), "{:?}", history[2]);
         let result = serde_json::to_string(&history[2].content[0]).unwrap();
         assert!(result.contains("handed"), "{result}");
+    }
+
+    #[test]
+    fn only_a_purchase_that_was_cut_off_keeps_its_number_after_a_restart() {
+        let (_dir, store) = store();
+        let buy = "mcp__shop__place_order";
+        let (lamp, desk) = (json!({"item": "lamp"}), json!({"item": "desk"}));
+        let mut history = vec![
+            opening("another lamp", "earlier"),
+            call("call_0", buy, lamp.clone()),
+            Message::user(vec![ContentBlock::tool_result("call_0", "ordered", false)]),
+            Message::assistant_text("Done."),
+            opening("two lamps and a desk", "k"),
+            call("call_0", buy, lamp.clone()),
+            Message::user(vec![ContentBlock::tool_result("call_0", "ordered", false)]),
+            call("call_0", buy, desk.clone()),
+        ];
+        assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
+        let mut cfg = ouro_core::turn::TurnConfig::new("mock", "desk", "outward", "m");
+        let cause = ouro_core::turn::Cause::new("k");
+        cfg.cause = Some(std::sync::Arc::clone(&cause));
+        restore_calls(&history, "k", &cfg);
+        assert!(cause.action_key(buy, &lamp).ends_with("-2"));
+        assert!(cause.action_key(buy, &desk).ends_with("-1"));
     }
 
     #[test]

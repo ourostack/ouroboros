@@ -16,7 +16,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 mod turns;
 
 use ouro_arc::{DEFAULT_BACKUP_KEEP, MAX_BACKUP_KEEP, OnlineBackupReceipt};
-use ouro_core::accept::{AcceptLoop, bind_loopback};
+use ouro_core::accept::{AcceptLoop, bind_loopback, finish_refusal};
 use ouro_core::exec::effective_trust;
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -968,6 +968,7 @@ fn handle_connection(state: &Arc<ServerState>, stream: Arc<TcpStream>) {
         Ok(r) => r,
         Err(resp) => {
             let _ = write_http(&stream, &resp);
+            finish_refusal(&stream);
             return;
         }
     };
@@ -1408,7 +1409,15 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
             Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
         },
         ("POST", ["v1", "mcp", "sign-ins"]) => {
-            HttpResp::json(200, "OK", &state.daemon.mcp_tools().sign_ins())
+            let servers = state.daemon.mcp_tools();
+            let ask: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            if ask["start"] == true {
+                servers.ensure_connected();
+                if let Some(copies) = state.daemon.copies() {
+                    copies.kick();
+                }
+            }
+            HttpResp::json(200, "OK", &servers.sign_ins())
         }
         ("GET", ["v1", "senses"]) => HttpResp::json(
             200,
@@ -1421,12 +1430,15 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                 .clone()
                 .or_else(|| state.daemon.sense_host());
             let method = format!("sense.{verb}");
-            let answer = host.map_or(Ok(None), |h| h.ask(&percent_decode(id), &method));
+            let answer = host.map_or(Ok((None, false)), |h| {
+                h.ask_if_it_can(&percent_decode(id), &method)
+            });
             HttpResp::json(
                 200,
                 "OK",
                 &match answer {
-                    Ok(says) => json!({"ok": true, "says": says}),
+                    Ok((says, false)) => json!({"ok": true, "says": says}),
+                    Ok((says, true)) => json!({"ok": true, "says": says, "has_none": true}),
                     Err(error) => json!({"ok": false, "error": error}),
                 },
             )
@@ -2945,8 +2957,14 @@ impl ControlClient {
         expect_200(self.post_turn("/v1/mcp/sign-ins", &json!({})))
     }
 
+    /// Starts the MCP servers that no turn has started yet, for `doctor --moved`, and waits for
+    /// them. A daemon from before this starts none.
+    pub fn start_mcp_servers(&self) -> std::result::Result<(), String> {
+        expect_200(self.post_turn("/v1/mcp/sign-ins", &json!({"start": true}))).map(|_| ())
+    }
+
     /// The sense's live round trip (`verb` "probe", for `doctor --probe`) or its own repair
-    /// ("repair", for `doctor --fix`), or a "restart" of its process, answered once under way: `{ok, says}` (`says` null when it has none or repaired nothing) or
+    /// ("repair", for `doctor --fix`), or a "restart" of its process, answered once under way: `{ok, says}` (`says` null when it has no live test, which `has_none` then says, when it couldn't be asked or when it repaired nothing) or
     /// `{ok: false, error}`.
     pub fn ask_sense(&self, sense_id: &str, verb: &str) -> std::result::Result<Value, String> {
         expect_200(self.post(
@@ -4789,7 +4807,8 @@ mod tests {
         assert!(req.trust_source.is_none());
         assert!(req.sender_name.is_none() && req.friend_id.is_none());
         let evidence = daemon.turn_evidence(&req);
-        let child = daemon.subagent_turn_config(&req, "synthetic-1", &evidence);
+        let turn = ouro_core::turn::TurnConfig::new("b", "s", "outward", "synthetic-1");
+        let child = daemon.subagent_turn_config(&req, &turn, &evidence);
         assert!(!child.system.is_empty());
         for block in &child.system {
             assert!(!block.text.contains("Fixture Relay"));

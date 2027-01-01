@@ -47,6 +47,12 @@ pub const THOUGHT_ONLY_PROMPT: &str = "[harness: cut off] Your last step used it
 /// model often gave up there (15 of 16 replays with gpt-oss-20b; none with this).
 pub const CUT_CALL_PROMPT: &str = "[harness: cut off] Your last call was cut off at the output token limit and did not run, so nothing in it was saved. Go on with the task now: make that call again from its start, in smaller parts.";
 
+/// Sent when the model wrote a tool call out as text ([`StopReason::WroteCall`]).
+pub const WROTE_CALL_PROMPT: &str = "[harness: call not made] Your last step wrote a tool call out as text, so nothing ran and nobody saw that text. If you have that tool, make the call itself. An answer holds only the words meant for the reader, and all of them: what you wrote beside that call may not have reached anyone.";
+
+/// 3 in a row: Slugger 2026-12-31, as v1 answers the same slip (ourostack/ouroboros#3857); guess, not measured
+const WROTE_CALL_LIMIT: u32 = 3;
+
 /// Opens the message that has a turn go on after the daemon restarted or the model failed.
 pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them, until they have the reply you owe.]";
 
@@ -113,6 +119,8 @@ pub struct TurnConfig {
     pub expects_result: bool,
     /// What the turn answers, which its calls' [`ToolContext::action_key`]s come from.
     pub cause: Option<Arc<Cause>>,
+    /// The message the turn answers, for [`CancelToken::message`].
+    pub message: Option<Arc<crate::exec::Answering>>,
 }
 
 /// The message or occurrence a turn answers, and how often it has made each call.
@@ -137,7 +145,7 @@ impl Cause {
 
     /// The key of the next call of `tool` with `input`. A turn that makes the same call twice
     /// means it twice, so each gets its own.
-    fn action_key(&self, tool: &str, input: &serde_json::Value) -> String {
+    pub fn action_key(&self, tool: &str, input: &serde_json::Value) -> String {
         let call = format!("{}\0{tool}\0{}", self.key, deed(tool, input));
         let digest = Sha256::digest(call.as_bytes());
         let digest: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
@@ -175,6 +183,7 @@ impl TurnConfig {
             rest_enabled: false,
             expects_result: false,
             cause: None,
+            message: None,
         }
     }
 }
@@ -5956,6 +5965,8 @@ fn drive(
     let mut breaker = LoopBreaker::default();
     let mut ran_tool = dctx.prior_tool_effect;
     let mut empty_retried = false;
+    // Steps in a row that wrote a call out as text.
+    let mut wrote_calls = 0;
     let mut emitted_prior_step = false;
     // Once the model is blocked, who answers the rest of the turn, and where its readers were told.
     let mut fallback: Option<(crate::exec::ModelFallback, String)> = None;
@@ -6075,6 +6086,10 @@ fn drive(
         deps.cancel.set_ready(true);
         // A continuation streams straight on from the cut-off text, with no step separator.
         let mut separate = emitted_prior_step && !continuing;
+        // What answers only news is shown once no person has written meanwhile. A continuation
+        // belongs to words already saved, so it is finished.
+        let held = deps.cancel.only_news() && !continuing && steps_left;
+        let mut overtaken;
         let mut response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             let sent = match deps.model.complete(&request, deps.cancel) {
@@ -6146,14 +6161,15 @@ fn drive(
                         cb(chunk);
                     };
                     // Every step may be silent, even after the chat has seen a progress update.
-                    let mut checking = cfg.rest_enabled || continuing;
+                    let mut checking = held || cfg.rest_enabled || continuing;
                     let resp = collect_response_streaming(stream, |chunk| {
                         if checking {
                             pending.push_str(chunk);
-                            checking = match &so_far {
-                                Some(so_far) => may_restart(so_far, &pending),
-                                None => crate::may_become_silent(&pending),
-                            };
+                            checking = held
+                                || match &so_far {
+                                    Some(so_far) => may_restart(so_far, &pending),
+                                    None => crate::may_become_silent(&pending),
+                                };
                             if !checking {
                                 emit(without_restart(so_far.as_deref(), &pending));
                             }
@@ -6161,7 +6177,11 @@ fn drive(
                             emit(chunk);
                         }
                     });
-                    if checking && resp.is_ok() && (continuing || !crate::is_silent_reply(&pending))
+                    overtaken = held && deps.cancel.person_before_news();
+                    if checking
+                        && !overtaken
+                        && resp.is_ok()
+                        && (continuing || !crate::is_silent_reply(&pending))
                     {
                         emit(without_restart(so_far.as_deref(), &pending));
                     }
@@ -6178,7 +6198,11 @@ fn drive(
                     }
                     resp
                 }
-                None => collect_response(stream),
+                None => {
+                    let resp = collect_response(stream);
+                    overtaken = held && deps.cancel.person_before_news();
+                    resp
+                }
             };
             match response_res {
                 Ok(resp) => break resp,
@@ -6213,6 +6237,11 @@ fn drive(
                 .attr("step", breaker.steps())
                 .attr("output_tokens", response.usage.output_tokens),
         );
+        if overtaken {
+            deps.telemetry
+                .emit(event(deps, cfg, "news_reply_overtaken", Level::Info));
+            continue;
+        }
         crate::message::keep_only_said(&mut response.blocks, continuing);
         let first = response.blocks.iter_mut().find_map(|b| match b {
             ContentBlock::Text { text, .. } => Some(text),
@@ -6250,6 +6279,33 @@ fn drive(
         }
         let calls = message_tool_calls(&message).unwrap_or_default();
         timer.model = Some(timer.began.elapsed());
+        if calls.is_empty() && stop == StopReason::WroteCall {
+            wrote_calls += 1;
+            deps.telemetry.emit(
+                event(deps, cfg, "wrote_call_retry", Level::Warn).attr("step", breaker.steps()),
+            );
+            if wrote_calls >= WROTE_CALL_LIMIT {
+                return Err(ModelError::Invalid(
+                    "the model kept writing its tool calls out as text instead of making them"
+                        .into(),
+                )
+                .into());
+            }
+            // A cut-off reply goes on from its cut, so these few words aren't kept between.
+            if !continuing && !text.trim().is_empty() {
+                history.push(message);
+                dctx.observer.step_end(true);
+            }
+            history.push(Message::user_text(WROTE_CALL_PROMPT));
+            commit_step(
+                history,
+                dctx.observer,
+                dctx.commit_history,
+                dctx.ownership_fence,
+            )?;
+            continue;
+        }
+        wrote_calls = 0;
         if calls.is_empty() {
             // Explicit refusals have already ended the turn in the stream collector.
             let blank =
@@ -6592,7 +6648,13 @@ pub(crate) fn mid_reply(mut history: &[Message]) -> (Option<String>, &[Message])
                 reply = Some(cut.text() + &reply.unwrap_or_default());
                 before
             }
-            _ if last.proactive_outbound || asks(THOUGHT_ONLY_PROMPT) || asks(GO_ON) => before,
+            _ if last.proactive_outbound
+                || asks(THOUGHT_ONLY_PROMPT)
+                || asks(WROTE_CALL_PROMPT)
+                || asks(GO_ON) =>
+            {
+                before
+            }
             _ => break,
         };
     }
@@ -6789,6 +6851,7 @@ fn execute_group(
 ) -> Result<Vec<Option<ToolOutcome>>, TurnError> {
     let tools = deps.tools;
     let cancel = deps.cancel;
+    cancel.asked_by(cfg.trust);
     let base = ToolContext {
         bundle_id: cfg.bundle_id.clone(),
         session_id: cfg.session_id.clone(),
@@ -7017,6 +7080,10 @@ fn process_calls(
         unsent,
         wrote,
     } = batch;
+    deps.cancel.next_reply();
+    if let Some(message) = &cfg.message {
+        deps.cancel.answers(Arc::clone(message));
+    }
     let descriptors = deps.tools.descriptors();
     // Unknown tools group with reads: policy refuses them before anything runs.
     let is_read = |name: &str| {
@@ -7249,6 +7316,7 @@ fn process_calls(
         );
         cp.asker_trust = cfg.trust;
         cp.words_unsent = unsent;
+        cp.answers = cfg.message.as_ref().map(|m| m.who().clone());
         // Answered by someone with at least the trust of the turn that asked, and enough that the
         // tool won't refuse the call they approved.
         let refuses_guests = (descriptors.iter()).any(|d| d.name == call.name && d.refuses_guests);

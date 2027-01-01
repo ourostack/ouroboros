@@ -9,7 +9,7 @@ use ouro_core::policy::*;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::*;
 use ouro_core::turn::*;
-use ouro_core::waiting::{NOT_SENT, Wait, Waiting};
+use ouro_core::waiting::{NOT_SENT, SIZE, Wait, Waiting};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -89,6 +89,18 @@ fn run_hearing(
     steps: Vec<(u64, Vec<ModelEvent>)>,
     heard: &[u64],
 ) -> (Vec<Message>, Vec<String>) {
+    let (history, ran, _) = run_opened(false, waiting, streaming, steps, heard);
+    (history, ran)
+}
+
+/// [`run_hearing`] for a turn that opens with news or not, with what it streamed too.
+fn run_opened(
+    news: bool,
+    waiting: Option<Waiting>,
+    streaming: bool,
+    steps: Vec<(u64, Vec<ModelEvent>)>,
+    heard: &[u64],
+) -> (Vec<Message>, Vec<String>, String) {
     let rests = |event: &ModelEvent| matches!(event, ModelEvent::Block(ContentBlock::ToolUse { name, .. }) if name == "rest");
     let rest_enabled = steps.iter().any(|(_, events)| events.iter().any(rests));
     let clock = Arc::new(ManualClock::new(0));
@@ -105,6 +117,10 @@ fn run_hearing(
         MemorySink::default(),
     );
     let (redactor, rng, cancel) = (SecretRedactor::new(), SeqRng::default(), CancelToken::new());
+    if news {
+        cancel.opens_with_news();
+    }
+    let mut shown = String::new();
     let deps = TurnDeps {
         model: &model,
         tools: &tools,
@@ -127,7 +143,7 @@ fn run_hearing(
             &cfg,
             &mut history,
             Message::user_text("go"),
-            &mut |_| {},
+            &mut |words| shown.push_str(words),
         )
     } else {
         run_turn(&deps, &cfg, &mut history, Message::user_text("go"))
@@ -135,7 +151,7 @@ fn run_hearing(
     .unwrap();
     assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
     let ran = tools.ran.lock().unwrap().clone();
-    (history, ran)
+    (history, ran, shown)
 }
 
 fn calls(text: &str, list: &[(&str, &str, Value)]) -> Vec<ModelEvent> {
@@ -173,14 +189,18 @@ fn done() -> Vec<ModelEvent> {
     ]
 }
 
-/// The waiting line under each batch of tool results, in order.
+/// The waiting line under each batch of tool results, in order, without the size of the answer,
+/// which each has to say.
 fn lines(history: &[Message]) -> Vec<String> {
     history
         .iter()
         .filter(|m| m.role == Role::User)
         .flat_map(|m| m.content.iter())
         .filter_map(|b| match b {
-            ContentBlock::Text { text, .. } if text.starts_with("[Ari ") => Some(text.clone()),
+            ContentBlock::Text { text, .. } if text.starts_with("[Ari ") => {
+                assert!(text.contains(SIZE), "{text}");
+                Some(text.replace(SIZE, ""))
+            }
             _ => None,
         })
         .collect()
@@ -524,4 +544,22 @@ fn a_rest_ends_the_turn_at_once_when_its_words_are_not_lost() {
     ] {
         assert_eq!(run(Some(ari(false)), false, steps(input)).1, ["r"]);
     }
+}
+
+/// A person's "stop" lost to the answer the model was writing about news as it came.
+#[test]
+fn an_answer_to_news_waits_for_what_a_person_wrote_meanwhile() {
+    for streaming in [false, true] {
+        for before in [says("Shall I book it?"), calls("Booking.", &[shell("s1")])] {
+            // The second message comes once a person's words were read, so it delays nothing.
+            let steps = vec![(10, before), (20, says("Not booking it."))];
+            let (history, ran, shown) = run_opened(true, None, streaming, steps, &[5, 15]);
+            assert!(ran.is_empty(), "{ran:?}");
+            let said: Vec<_> = history.iter().map(Message::text).collect();
+            assert_eq!(said, ["goand this", "Not booking it."]);
+            assert_eq!(shown, if streaming { "Not booking it." } else { "" });
+        }
+    }
+    let (history, ..) = run_opened(false, None, false, vec![(10, says("Yes."))], &[5]);
+    assert_eq!(history.last().unwrap().text(), "Yes.");
 }

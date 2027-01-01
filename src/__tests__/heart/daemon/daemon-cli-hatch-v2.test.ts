@@ -231,6 +231,7 @@ describe("ouro hatch on a machine whose agents run on ouro-v2", () => {
     const { done, deps } = run(["hatch", "--answers", answersFile(answers), "--no-chat"])
     await expect(done).rejects.toMatchObject({ code, message: expect.stringContaining(says) })
     expect(fs.readdirSync(bundlesRoot)).toEqual([])
+    await expect(run(["hatch", "--answers", answersFile(ANSWERS)], { findOuroV2: () => null, installOuroV2: async () => { throw new Error("disk full") } }).done).rejects.toThrow("so no agent was made: disk full.\nTry again")
     expect(deps.runV2Command).not.toHaveBeenCalled()
   })
 
@@ -385,6 +386,52 @@ describe("which engine a new agent gets", () => {
   }
 
   it("is v1 where ouro-v2 isn't installed", () => onV1({ findOuroV2: () => null }))
+
+  it("is ouro-v2 on a new computer, which `ouro` installs first", async () => {
+    let installed = false
+    const installOuroV2 = vi.fn(async () => { installed = true })
+    const { done, root, out } = run(["hatch", "--answers", answersFile(ANSWERS), "--no-chat"], { findOuroV2: () => installed ? "/bin/ouro-v2" : null, installOuroV2 })
+    await done
+    expect(installOuroV2).toHaveBeenCalledOnce()
+    expect(out.join("\n")).toContain("Installing what runs agents here")
+    expect(read(root, "bundle-meta.json")).toMatchObject({ engine: "rust-v2" })
+  })
+
+  it("makes no agent when ouro-v2 can't be installed, and says why", async () => {
+    const { done } = run(["hatch", "--answers", answersFile(ANSWERS)], { findOuroV2: () => null, installOuroV2: async () => { throw Object.assign(new Error("fetch failed"), { cause: new Error("connect ECONNREFUSED") }) } })
+    await expect(done).rejects.toMatchObject({ code: "v2-missing", message: expect.stringMatching(/so no agent was made: fetch failed \(connect ECONNREFUSED\)\.\nTry again, or .*#install-a-release/) })
+    expect(fs.readdirSync(bundlesRoot)).toEqual([])
+  })
+
+  it("installs ouro-v2 for a file with answers only it understands", async () => {
+    let installed = false
+    const captureV2Command = vi.fn(async () => installed ? { exitCode: 0, stdout: '"hatch"', stderr: "" } : null)
+    const { done, deps } = run(["hatch", "--answers", answersFile({ ...ANSWERS, helpWith: "travel" })], { captureV2Command, installOuroV2: async () => { installed = true } })
+    await done
+    expect(deps.runV2Command).toHaveBeenCalledWith("hatch", expect.anything(), { aboutAgent: "Ada" })
+  })
+
+  it("installs nothing until the answers are good, and nothing for a provider only v1 has", async () => {
+    const installOuroV2 = vi.fn()
+    const over = { findOuroV2: () => null, installOuroV2 }
+    await expect(run(["hatch", "--answers", answersFile({ ...ANSWERS, agentName: "../Ada" })], over).done).rejects.toThrow("Nothing was changed")
+    const runHatchFlow = vi.fn(async () => { throw new Error("on v1") }) as unknown as OuroCliDeps["runHatchFlow"]
+    await expect(run(["hatch", "--answers", answersFile({ ...ANSWERS, provider: "azure", credentials: { apiKey: "k", endpoint: "https://e", deployment: "d" } })], { ...over, runHatchFlow }).done).rejects.toThrow("on v1")
+    expect(installOuroV2).not.toHaveBeenCalled()
+  })
+
+  it("stays v1 beside an agent on v1, and installs nothing", async () => {
+    agentHere("bob", {})
+    const installOuroV2 = vi.fn()
+    await onV1({ findOuroV2: () => null, installOuroV2 })
+    expect(installOuroV2).not.toHaveBeenCalled()
+  })
+
+  it("installs nothing when nobody can answer the guide", async () => {
+    const installOuroV2 = vi.fn()
+    await expect(run(["hatch"], { runSerpentGuide: vi.fn(), findOuroV2: () => null, installOuroV2 }).done).rejects.toMatchObject({ code: "needs-terminal" })
+    expect(installOuroV2).not.toHaveBeenCalled()
+  })
 
   it("is v1 beside an agent on v1", async () => {
     agentHere("bob", {})

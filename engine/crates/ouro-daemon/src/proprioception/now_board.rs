@@ -28,7 +28,7 @@ use ouro_arc::{
 };
 use ouro_core::{Message, Role, Trust};
 use ouro_mind::now::{
-    Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, Sent, Since, Work, Working,
+    Asked, Due, Ended, FamilyAsk, Named, NowBoard, Problems, Rested, Sent, Since, Work, Working,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::identity::GroupChat;
@@ -46,6 +46,11 @@ const CLOSEST: usize = 5;
 /// The day a promise due at `at` was promised for, in the zone its deadline was given in.
 fn due_day(body: &Value, at: u64) -> String {
     local_time::day_in(body["dueZone"].as_str(), at)
+}
+
+/// Whether a promise due at `at` is due today, in its own zone, or overdue.
+fn due_today(body: &Value, at: u64, now_ms: u64) -> bool {
+    at <= now_ms || due_day(body, at) == due_day(body, now_ms)
 }
 
 /// One session's view of the agent's other sessions.
@@ -72,17 +77,6 @@ fn place(on: &str, what: &str) -> String {
         return what.into();
     }
     format!("on {on}: {what}")
-}
-
-/// Whether an ask saved from session `key` was made in the chat `session`: its sub-agents count, and
-/// machines can write one iMessage chat two ways.
-fn asked_in(key: &str, session: &str) -> bool {
-    let chat = |s: &'_ str| {
-        let s = s.split("/sub-").next().unwrap_or(s).to_string();
-        let sense = s.split(':').next().unwrap_or_default().to_string();
-        (sense, same_chat(&s).to_string())
-    };
-    chat(key) == chat(session)
 }
 
 impl View<'_> {
@@ -165,7 +159,8 @@ impl View<'_> {
                 }
             })
             .collect();
-        let (said, sent_sessions) = self.said(now_ms, true);
+        let said = self.said(now_ms, true);
+        let sent_sessions: Vec<String> = said.sent.iter().map(|s| s.chat.id.clone()).collect();
         let (asked, since) = self.asked(&labels, now_ms);
         let mut board = NowBoard {
             working,
@@ -184,8 +179,20 @@ impl View<'_> {
             ..said
         };
         if self.whole {
-            match arc.pending_family_requests() {
-                Ok(ids) => board.family_requests = ids,
+            match crate::heart::family_reviews::pending(arc, now_ms, &active) {
+                Ok(pending) => {
+                    let own = self.session.strip_prefix("scheduled:");
+                    board.family_requests = pending
+                        .into_iter()
+                        .filter(|r| own != Some(ouro_arc::family_review_task(&r.id).as_str()))
+                        .map(|r| FamilyAsk {
+                            ago_ms: now_ms.saturating_sub(r.at_ms),
+                            id: r.id,
+                            waiting: r.waiting,
+                            turn: r.turn,
+                        })
+                        .collect();
+                }
                 Err(_) => board.family_requests_unknown = true,
             }
             board.problems = self.problems();
@@ -199,11 +206,6 @@ impl View<'_> {
                     asks: job.asks,
                     stopped: job.stopped,
                     refused: job.refused,
-                    told: match job.plain {
-                        crate::heart::hand_off::Plain::Owed => Some(false),
-                        crate::heart::hand_off::Plain::Sent => Some(true),
-                        crate::heart::hand_off::Plain::Unsure => None,
-                    },
                 })
                 .collect();
             let cards;
@@ -255,11 +257,14 @@ impl View<'_> {
             let severity = entry["severity"]
                 .as_str()
                 .filter(|s| severity_rank(s).is_some());
+            let refused =
+                entry["offer"]["issue_url"].is_null() && entry["offer"]["filing"].is_object();
             list.push(Named {
                 id: id.into(),
                 name: Some(format!(
-                    "{title} ({})",
-                    severity.unwrap_or("unknown severity")
+                    "{title} ({}{})",
+                    severity.unwrap_or("unknown severity"),
+                    if refused { ", not filed yet" } else { "" }
                 )),
             });
         }
@@ -340,9 +345,8 @@ impl View<'_> {
                         due: record_due_ms(&r.body).map(|at| due_day(&r.body, at)),
                         soon: record_due_ms(&r.body)
                             .is_some_and(|at| at <= now_ms.saturating_add(DUE_SOON_MS)),
-                        here: r.body["origin"]["key"]
-                            .as_str()
-                            .is_some_and(|key| asked_in(key, self.session)),
+                        today: record_due_ms(&r.body)
+                            .is_some_and(|at| due_today(&r.body, at, now_ms)),
                         id: r.id.clone(),
                     };
                     (at, asked)
@@ -697,7 +701,7 @@ impl View<'_> {
     }
 
     /// Every open ask and promise in full, `friend`'s only when given, with what is live on the cards
-    /// and tasks keeping them. The board counts some of it ([`NowBoard::render`]).
+    /// and tasks keeping them. The board only counts it ([`NowBoard::render`]).
     pub(crate) fn every_promise(
         &self,
         friend: Option<&str>,
@@ -744,7 +748,7 @@ impl View<'_> {
     }
 
     /// Every open promise nothing is keeping, and any due within [`DUE_SOON_MS`], soonest due
-    /// first; with `all`, the rest too. None is left out or only counted: the board is what keeps
+    /// first; with `all`, the rest too. None is left out: the board's count is what keeps
     /// a promise from going quiet. It shows where only Family reads, and to the friend it was made
     /// to.
     fn promises(&self, now_ms: u64, all: bool) -> Vec<Due> {
@@ -768,6 +772,7 @@ impl View<'_> {
                         id: r.id,
                         day,
                         overdue: at.is_some_and(|at| at < now_ms),
+                        today: at.is_some_and(|at| due_today(&r.body, at, now_ms)),
                         unkept,
                         on: r.body["keptBy"].as_str().map(str::to_string),
                     };
@@ -779,9 +784,9 @@ impl View<'_> {
         due.into_iter().map(|(_, d)| d).collect()
     }
 
-    /// What the other sessions said and decided since this one last looked, for its running turn.
+    /// What the other sessions sent since this one last looked, for its running turn.
     pub(crate) fn news(&self, now_ms: u64) -> Option<String> {
-        let news = self.said(now_ms, false).0.render_news()?;
+        let news = self.said(now_ms, false).render_news()?;
         Some(ouro_core::redact::hide_link_keys(&news))
     }
 
@@ -790,10 +795,10 @@ impl View<'_> {
         self.steering.saved((self.session, self.whole), now_ms);
     }
 
-    /// The sends and rests this session has not seen, newest first, and the sessions sent to.
-    /// At a turn's `start`, each chat's last send is there even when it has been seen. A first
-    /// look has each chat's newest and a count of the older ones.
-    fn said(&self, now_ms: u64, start: bool) -> (NowBoard, Vec<String>) {
+    /// The newest send this session has not seen to each chat, with a count of the earlier ones, and
+    /// how many sessions rested. At a turn's `start`, each chat's last send is there even when it
+    /// has been seen.
+    fn said(&self, now_ms: u64, start: bool) -> NowBoard {
         let since = now_ms.saturating_sub(self.hours.saturating_mul(60 * 60 * 1000));
         // Same-chat sends already live in history. Other moments have no audience proof here.
         let mut moments = if self.whole {
@@ -808,9 +813,11 @@ impl View<'_> {
             Vec::new()
         };
         moments.retain(|m| shows(m, self.session));
-        let (unseen, first) =
-            self.steering
-                .look((self.session, self.whole), &moments, (since, now_ms), start);
+        let (sends, rests): (Vec<_>, Vec<_>) = moments
+            .into_iter()
+            .partition(|m| m.kind == MomentKind::Sent);
+        let reader = (self.session, self.whole);
+        let unseen = self.steering.look(reader, &sends, (since, now_ms), start);
         let labels = Labels::new(self.arc, self.bundle_root);
         let mut board = NowBoard {
             hours: self.hours,
@@ -819,50 +826,39 @@ impl View<'_> {
             direct_friend: self.friend_id.map(str::to_string),
             ..NowBoard::default()
         };
-        // Per chat: its newest moment, whether a send came by, and how many were only counted.
-        let mut chats: BTreeMap<String, (String, bool, usize)> = BTreeMap::new();
-        for m in moments {
-            let ago_ms = now_ms.saturating_sub(m.at_ms);
-            let newest = !chats.contains_key(&m.session);
-            let (_, sent, counted) = chats
-                .entry(m.session.clone())
-                .or_insert_with(|| (m.key.clone(), false, 0));
+        for m in sends {
             let new = unseen.contains(&m.key);
-            let whole = new && (newest || (self.whole && !first));
-            let last_send = m.kind == MomentKind::Sent && !std::mem::replace(sent, true) && start;
-            if m.kind == MomentKind::Sent && (whole || last_send) {
+            if let Some(newer) = board.sent.iter_mut().find(|s| s.chat.id == m.session) {
+                newer.earlier += usize::from(new);
+            } else if new || start {
                 board.sent.push(Sent {
                     chat: labels.session(&m.session),
                     by: labels.sender(&m.key, &m.session),
                     since: labels.since(&m, now_ms),
                     text: ouro_core::redact::hide_link_keys(&m.text),
-                    ago_ms,
+                    ago_ms: now_ms.saturating_sub(m.at_ms),
+                    earlier: 0,
                 });
-            } else if whole {
-                board.rested.push(Rested {
-                    chat: labels.session(&m.session),
-                    reason: ouro_core::redact::hide_link_keys(&m.text),
-                    ago_ms,
-                });
-            } else if new {
-                *counted += 1;
             }
         }
-        board.earlier = chats
-            .iter()
-            .filter(|(_, (_, _, counted))| *counted > 0)
-            .map(|(session, (newest, _, count))| Earlier {
-                chat: labels.session(session),
-                until: newest.clone(),
-                count: *count,
-            })
-            .collect();
-        let sent_to = chats
-            .into_iter()
-            .filter(|(_, (_, sent, _))| *sent)
-            .map(|(session, _)| session)
-            .collect();
-        (board, sent_to)
+        // News of rests alone isn't shown, so they stay unread for the next look to count.
+        if start || !board.sent.is_empty() {
+            let unseen = self.steering.look(reader, &rests, (since, now_ms), false);
+            // A stranger's message is kept as a rest that says who wrote (`hold_stranger`).
+            let count = |stranger| {
+                let mut rests = rests.iter().filter(|m| {
+                    unseen.contains(&m.key) && m.key.starts_with("stranger:") == stranger
+                });
+                let sessions: HashSet<&str> = rests.clone().map(|m| m.session.as_str()).collect();
+                Some(Rested {
+                    since: rests.next_back()?.key.clone(),
+                    sessions: sessions.len(),
+                })
+            };
+            board.rested = count(false);
+            board.turned_away = count(true);
+        }
+        board
     }
 }
 
@@ -1375,16 +1371,6 @@ impl<'a> Labels<'a> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn an_ask_belongs_to_its_chat_however_a_machine_or_a_sub_agent_wrote_it() {
-        use super::asked_in;
-        let chat = "imessage:any;-;+15550100100";
-        assert!(asked_in("imessage:iMessage;-;+15550100100", chat));
-        assert!(asked_in("imessage:any;-;+15550100100/sub-1-a", chat));
-        assert!(!asked_in("imessage:any;-;+15550100200", chat));
-        assert!(!asked_in("mail:+15550100100", chat));
-    }
-
     use super::*;
     use crate::hands::tools::DaemonTools;
     use crate::proprioception::related::Shelf;
@@ -1459,8 +1445,8 @@ mod tests {
         assert_eq!(first["ownership"], "unclaimed");
         assert!(first["receipt"].as_str().unwrap().contains("Nobody"));
         let offer = first["offer"].as_str().unwrap();
-        assert!(pending.contains(offer) && pending.contains("Nobody"));
-        assert!(pending.contains("Stalled reviews (high)"));
+        assert!(pending.contains(offer) && pending.contains("1 nobody has accepted"));
+        assert!(pending.contains("the first, Stalled reviews (high),"));
         assert!(!pending.contains("private") && !pending.contains("Review queue"));
         assert!(board("cli:mixed", false).is_empty());
         let take = json!({"accept":offer});
@@ -1538,13 +1524,14 @@ mod tests {
         assert_eq!(local["ownership"], "unclaimed");
         assert!(local["offer"].is_null());
         assert!(local["receipt"].as_str().unwrap().contains("locally"));
-        assert!(board("cli:worker", true).contains("without a worker offer: 1"));
+        assert!(board("cli:worker", true).contains("1 without a worker offer"));
         let second = call("cli:reporter", Trust::Family, printer);
         let text = board("cli:worker", true);
         println!("Unrelated report: {second}\nWorker board: {text}");
-        assert!(text.contains(second["offer"].as_str().unwrap()));
+        // The printer, and the one meant for the public.
+        assert!(text.contains("2 nobody has accepted"));
         assert!(!text.contains("printer-9") && !text.contains("Printer"));
-        assert!(text.contains("Accepted by this board's session, still open: Stalled reviews"));
+        assert!(text.contains("1 accepted by this session"));
         crate::nerves::friction::link_issue(
             root.path(),
             &second,
@@ -1552,10 +1539,7 @@ mod tests {
         )
         .unwrap();
         let filed = board("cli:reader", true);
-        assert!(
-            filed.contains("Filed in a repository")
-                && filed.contains(second["offer"].as_str().unwrap())
-        );
+        assert!(filed.contains("1 nobody has accepted, 1 filed in a repository"));
         assert!(!filed.contains("Printer") && !filed.contains("github.com"));
         arc.set_machine("there").unwrap();
         let other_board = board("cli:reader", true);
@@ -1571,6 +1555,36 @@ mod tests {
                 .unwrap()
                 .contains("another machine")
         );
+    }
+
+    #[test]
+    fn a_rest_between_steps_is_still_new_to_the_next_look() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("agent.json"), "{}").unwrap();
+        let arc = ArcStore::open_bundle(root.path()).unwrap();
+        let steering = Steering::new(Default::default(), Default::default());
+        let view = View {
+            arc: &arc,
+            bundle_root: root.path(),
+            steering: &steering,
+            session: "cli:board",
+            friend_id: None,
+            whole: true,
+            copies: None,
+            hours: 3,
+        };
+        let counted = |now| {
+            let board = view.board(now, None).render().unwrap_or_default();
+            board.contains("sessions that rested since you last looked: 1.")
+        };
+        assert!(!counted(1_000));
+        let rest = json!({"session": "habit:tide", "reason": "low tide, nothing to do"});
+        arc.record_rest("tide", &rest, 2_000).unwrap();
+        assert_eq!(view.news(3_000), None);
+        view.saved(3_000);
+        assert!(counted(4_000));
+        view.saved(4_000);
+        assert!(!counted(5_000));
     }
 
     #[test]
@@ -1644,8 +1658,7 @@ mod tests {
         let board = view.board(now, Some(&desk));
         assert_eq!(board.unnamed, ["Call Sam"]);
         let text = board.render().unwrap();
-        assert!(text.contains("site/page-0 (updated 44h ago)"), "{text}");
-        assert!(text.ends_with("; 122 more"), "{text}");
+        assert!(text.contains("set to wake me: 126 ("), "{text}");
         assert!(!text.contains("unknown"), "{text}");
 
         arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "bad", &json!({}))

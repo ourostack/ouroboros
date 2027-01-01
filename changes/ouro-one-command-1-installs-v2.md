@@ -1,0 +1,2 @@
+- `ouro` now installs what it needs to run an agent. On a new Mac or Linux computer, `npx ouro.bot@latest` is the one command: before the guide starts, it puts `ouro-v2` in `~/.local/bin`, and the agent runs on that. Before, you had to download and install it yourself, or you got an agent on v1.
+- `ouro update` installs `ouro-v2` where an agent needs it and it's missing, and errors say so.

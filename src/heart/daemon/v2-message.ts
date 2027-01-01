@@ -3,6 +3,7 @@ import { emitNervesEvent } from "../../nerves/runtime"
 import { v2Missing } from "./cli-exec"
 import type { OuroCliCommand, OuroCliDeps } from "./cli-types"
 import { shellArg } from "./mcp-canary"
+import { sayOuroOfATurn } from "./say-ouro"
 import { DEFAULT_DAEMON_STATUS_TIMEOUT_MS } from "./socket-client"
 import { findV2Agent, hasBundle, noAgent, v1AgentsHere, v2AgentsHere, v2Runner } from "./v2-lifecycle"
 
@@ -71,7 +72,7 @@ export async function sendToV2Agent(command: Extract<OuroCliCommand, { kind: "me
   }
   const answer = await run(args, { withinMs: REPLY_WAIT_MS, leaveRunning: true })
   if (!answer) {
-    throw v2Missing(`${agent.name} runs on ouro-v2`, "nothing was sent", `run-turn --bundle ${shellArg(agent.bundleRoot)} --message "<message>"`)
+    throw v2Missing(`${agent.name} runs on ouro-v2`, "nothing was sent")
   }
   emitNervesEvent({
     component: "daemon",
@@ -92,7 +93,7 @@ export async function sendToV2Agent(command: Extract<OuroCliCommand, { kind: "me
   }
   if (answer.exitCode !== 0) {
     const why = [answer.stdout, answer.stderr].map((part) => part.trim()).filter(Boolean).join("\n")
-    return { text: `No answer from ${agent.name}.\n${why || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing.`}`, failed: true }
+    return { text: `No answer from ${agent.name}.\n${sayOuroOfATurn(why, agent.name) || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing.`}`, failed: true }
   }
   return { text: replyText(agent.name, session, answer.stdout), failed: false }
 }

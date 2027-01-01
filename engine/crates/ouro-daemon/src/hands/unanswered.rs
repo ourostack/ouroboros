@@ -1,0 +1,1081 @@
+//! Calls that must not happen twice (an order, a booking, a payment, a delete) and never got an
+//! answer.
+//!
+//! Each is written down before it is sent and struck off once it is answered. So one that was cut
+//! off is still there for the next try, in another turn or after a restart, with the number it
+//! went out under. A `.lock` file beside it is held while the call runs, and that ends with the
+//! process: a call whose lock nobody holds is one nobody is waiting on any more. One that is
+//! answered after another conversation was shown it stays until that conversation knows, and any
+//! answered one stays until its turn completes: a turn that fails or is cut off by a restart is
+//! followed by one that may not have the answer.
+//!
+//! They are this machine's: `state/` isn't synced, so a copy on another one doesn't know of them.
+
+use ouro_core::exec::{Answering, Ending, within};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+/// Arguments services take as the number of one order, compared without case or punctuation.
+const NUMBER_FIELDS: [&str; 5] = [
+    "idempotencykey",
+    "idempotencytoken",
+    "clientrequestid",
+    "clienttoken",
+    "clientorderid",
+];
+
+fn letters(name: &str) -> String {
+    let kept = name.chars().filter(char::is_ascii_alphanumeric);
+    kept.map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// The argument in `schema` that takes a number of the caller's choosing for one order.
+pub(super) fn number_field(schema: &Value) -> Option<String> {
+    let properties = schema["properties"].as_object()?;
+    let text = |field: &Value| match &field["type"] {
+        Value::Null => true,
+        Value::Array(any) => any.iter().any(|t| t == "string"),
+        one => one == "string",
+    };
+    let mut fields = properties.iter();
+    fields
+        .find(|(name, field)| NUMBER_FIELDS.contains(&letters(name).as_str()) && text(field))
+        .map(|(name, _)| name.clone())
+}
+
+/// Whether a tool that changes something, by its name, buys, books or orders.
+pub(super) fn buys(name: &str) -> bool {
+    let mut words = vec![String::new()];
+    let mut lower = false;
+    for c in name.chars() {
+        if !c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && lower) {
+            words.push(String::new());
+        }
+        lower = c.is_ascii_lowercase();
+        if c.is_ascii_alphanumeric()
+            && let Some(word) = words.last_mut()
+        {
+            word.push(c.to_ascii_lowercase());
+        }
+    }
+    words.retain(|w| !w.is_empty());
+    let has = |any: &[&str]| words.iter().any(|w| any.contains(&w.as_str()));
+    let undoes = [
+        "cancel", "refund", "delete", "remove", "void", "update", "edit", "preview", "quote",
+        "set", "sort", "change", "close", "link",
+    ];
+    // Not every server marks what only reads.
+    let reads = [
+        "get",
+        "list",
+        "find",
+        "search",
+        "show",
+        "view",
+        "read",
+        "fetch",
+        "check",
+        "track",
+        "status",
+        "history",
+        "details",
+        "count",
+        "estimate",
+        "calculate",
+        "validate",
+        "reminder",
+        "receipt",
+    ];
+    let makes = [
+        "create", "place", "submit", "make", "confirm", "new", "add", "send", "commit", "complete",
+    ];
+    let things = [
+        "order",
+        "orders",
+        "booking",
+        "bookings",
+        "reservation",
+        "reservations",
+        "payment",
+        "payments",
+    ];
+    // Git checks things out too.
+    let code = [
+        "git", "branch", "commit", "repo", "ref", "tag", "file", "files", "worktree",
+    ];
+    let first = words.first().map(String::as_str);
+    let last = words.last().map(String::as_str);
+    !has(&undoes)
+        && !has(&reads)
+        && (has(&["buy", "purchase", "pay", "charge"])
+            || (has(&["checkout"]) && !has(&code))
+            || matches!(first, Some("book" | "order" | "reserve" | "rent"))
+            || (!has(&makes) && matches!(last, Some("book" | "order" | "reserve" | "rent")))
+            || (has(&makes) && has(&things)))
+}
+
+/// Whether a service's error leaves open that it did the thing: it lost touch with whoever does.
+pub(super) fn leaves_open(error: &str) -> bool {
+    let error = error.to_lowercase();
+    let lost = [
+        "timed out",
+        "deadline exceeded",
+        "timeout",
+        "time-out",
+        "etimedout",
+        "esockettimedout",
+        "connection reset",
+        "connection closed",
+        "connection was closed",
+        "connection lost",
+        "connection aborted",
+        "connection error",
+        "network error",
+        "disconnected",
+        "fetch failed",
+        "failed to fetch",
+        "operation was aborted",
+        "other side closed",
+        "unexpected eof",
+        "closed the connection",
+        "dropped the connection",
+        "socket hang up",
+        "econnreset",
+        "broken pipe",
+        "epipe",
+        "bad gateway",
+        "service unavailable",
+        "internal server error",
+        "without response",
+        "without sending a response",
+        "no response",
+        "outcome unknown",
+        "outcome is unknown",
+    ];
+    lost.iter().any(|words| error.contains(words)) || names_a_server_error(&error)
+}
+
+/// Whether `error` gives an HTTP status of 500 or more, as in "status code 503".
+fn names_a_server_error(error: &str) -> bool {
+    let words = error.split(|c: char| !c.is_ascii_alphanumeric());
+    let words: Vec<_> = words.filter(|w| !w.is_empty()).collect();
+    words.windows(2).any(|pair| {
+        let status = pair[1].len() == 3 && pair[1].starts_with('5');
+        status
+            && pair[1].bytes().all(|b| b.is_ascii_digit())
+            && ["status", "code", "http", "error"].contains(&pair[0])
+    })
+}
+
+/// A conversation, and the message it was answering when it was shown a call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Shown {
+    session: String,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// Who a call is shown to.
+#[derive(Clone, Copy)]
+pub(super) struct Reader<'a> {
+    pub session: &'a str,
+    /// The message its turn answers. A call still open is shown again under the next one: by then
+    /// asking for the same thing may mean another.
+    pub message: Option<&'a str>,
+    /// The model reply that made the call.
+    pub reply: Option<u64>,
+}
+
+/// A call sent once or more that nobody has an answer to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Unanswered {
+    pub server: String,
+    pub tool: String,
+    /// Tells the same thing asked for again: a digest of the arguments without the number.
+    thing: String,
+    /// The arguments, with secrets left out.
+    pub asked: String,
+    /// The number the service was given, or the key in `_meta` when it takes none.
+    pub number: String,
+    /// The key sent in `_meta`.
+    pub key: String,
+    pub first_sent_ms: u64,
+    /// The conversation that placed it.
+    #[serde(default)]
+    placed: String,
+    /// Its tries that weren't turned down. None are left once it was answered, and then it is
+    /// kept only for the conversations in `saw` and the turn in `heard`.
+    #[serde(default)]
+    open: u32,
+    /// Who was shown it since it was last sent.
+    #[serde(default)]
+    shown: Vec<Shown>,
+    /// The conversations that were ever shown it unanswered, and don't know it was answered.
+    #[serde(default)]
+    saw: Vec<String>,
+    /// The turn that got its answer, until that turn completes.
+    #[serde(default)]
+    heard: Option<Shown>,
+    /// That turn waited for an approval next, and saved the answer for the turn that goes on: the
+    /// one that is the same reader.
+    #[serde(default)]
+    kept: Option<String>,
+    /// Somebody is still waiting for its answer.
+    #[serde(skip)]
+    pub under_way: bool,
+    #[serde(skip)]
+    path: PathBuf,
+}
+
+impl Unanswered {
+    /// It was answered, in another conversation or before a restart.
+    pub fn answered(&self) -> bool {
+        self.open == 0
+    }
+
+    /// `session` was shown it unanswered, and doesn't know it was answered.
+    pub fn answered_elsewhere(&self, session: &str) -> bool {
+        self.answered() && self.saw.iter().any(|s| s == session)
+    }
+
+    /// `session`, or a sub-agent of the same conversation, placed it.
+    fn placed_in(&self, session: &str) -> bool {
+        let conversation = |s: &str| s.split("/sub-").next().map(str::to_owned);
+        conversation(&self.placed) == conversation(session)
+    }
+
+    /// A turn that answers `message` got its answer.
+    fn heard_for(&self, message: &Answering) -> bool {
+        let heard = self.heard.as_ref().and_then(|h| h.message.as_deref());
+        heard == Some(message.key())
+    }
+}
+
+/// The arguments without the number, so two tries of one thing are the same.
+pub(super) fn thing(args: &Value, number_field: Option<&str>) -> String {
+    let mut args = args.clone();
+    if let (Some(map), Some(field)) = (args.as_object_mut(), number_field) {
+        map.remove(field);
+    }
+    hex(&sorted(&args).to_string())
+}
+
+/// `value` with every object's keys in order, whatever order the model wrote them in.
+fn sorted(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<_> = map.iter().collect();
+            keys.sort_by_key(|(key, _)| *key);
+            let pairs = keys.into_iter().map(|(k, v)| (k.clone(), sorted(v)));
+            Value::Object(pairs.collect::<Map<_, _>>())
+        }
+        Value::Array(items) => items.iter().map(sorted).collect(),
+        other => other.clone(),
+    }
+}
+
+fn hex(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `key` as a UUID, the form every service that takes a number accepts.
+pub(super) fn number_from(key: &str) -> String {
+    let h = hex(key);
+    format!(
+        "{}-{}-4{}-8{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[13..16],
+        &h[17..20],
+        &h[20..32]
+    )
+}
+
+/// A key for a call that nothing with a key of its own caused.
+pub(crate) fn fresh_key() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        let now = std::time::SystemTime::now();
+        return hex(&format!("{now:?} {}", std::process::id()));
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A call on its way. Left alone, it stays written down as unanswered.
+pub(super) struct Sent {
+    call: Unanswered,
+    session: String,
+    /// Who had been shown the earlier try this one repeats.
+    had_shown: Vec<Shown>,
+    _under_way: Held,
+}
+
+/// A first try of something, about to be sent.
+pub(super) struct New<'a> {
+    pub server: &'a str,
+    pub tool: &'a str,
+    pub thing: &'a str,
+    pub asked: String,
+    pub number: &'a str,
+    pub key: &'a str,
+    pub now_ms: u64,
+    pub session: &'a str,
+    /// Someone below Family began the turn.
+    pub guest: bool,
+    pub message: Option<&'a Arc<Answering>>,
+    /// The calls of the same thing this one was decided on.
+    pub known: &'a [Unanswered],
+}
+
+/// Somebody sent the same thing, or had it answered, after this call was decided on.
+#[derive(Debug)]
+pub(super) struct Overtaken;
+
+/// What a conversation was shown that the files alone don't say.
+struct Told {
+    path: PathBuf,
+    to: Shown,
+    /// The model reply whose call it was shown to: the reply's other calls were written before.
+    reply: Option<u64>,
+    /// The file says it too.
+    saved: bool,
+}
+
+/// An answered call and the turn of this process that got the answer.
+struct Heard {
+    path: PathBuf,
+    turn: Weak<Answering>,
+    reader: String,
+    ending: Ending,
+}
+
+/// The bundle's `state/mcp/unanswered/`, a file for each call.
+pub(super) struct Book {
+    dir: PathBuf,
+    told: Mutex<Vec<Told>>,
+    heard: Mutex<Vec<Heard>>,
+}
+
+impl Book {
+    pub fn new(bundle_root: &Path) -> Self {
+        Self {
+            dir: bundle_root.join("state").join("mcp").join("unanswered"),
+            told: Mutex::default(),
+            heard: Mutex::default(),
+        }
+    }
+
+    /// Held while the files are read or written, by every `Book` of this bundle in any process.
+    fn turn(&self) -> Option<Held> {
+        let file = open_lock(&self.dir.join("book.lock"))?;
+        file.lock().ok()?;
+        Some(Held(file))
+    }
+
+    fn told(&self) -> std::sync::MutexGuard<'_, Vec<Told>> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn heard(&self) -> std::sync::MutexGuard<'_, Vec<Heard>> {
+        self.heard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lets go of the answered calls whose turns completed. One whose turn ended any other way
+    /// stays written down for the turn that answers the message in its place.
+    fn forget_heard(&self) {
+        let mut over = Vec::new();
+        self.heard().retain(|heard| {
+            let going = heard.turn.strong_count() > 0;
+            if !going && (heard.ending.completed() || heard.ending.paused()) {
+                let (reader, ending) = (heard.reader.clone(), heard.ending.clone());
+                over.push((heard.path.clone(), reader, ending));
+            }
+            going
+        });
+        for (path, reader, ending) in over {
+            let Some(mut call) = read(&path).filter(Unanswered::answered) else {
+                continue;
+            };
+            // One of a sub-agent that never reported is still to be told.
+            if (call.heard.as_ref()).is_some_and(|by| !ending.told("", &by.session)) {
+                continue;
+            }
+            if ending.completed() {
+                call.heard = None;
+            } else {
+                call.kept = Some(reader);
+            }
+            self.keep_answered(&call);
+        }
+    }
+
+    /// Whether whoever `to` is should know of `call`: it is open, or was answered without them
+    /// learning of it.
+    fn concerns(&self, call: &Unanswered, session: &str, message: Option<&Arc<Answering>>) -> bool {
+        !call.answered() || call.answered_elsewhere(session) || self.lost_on(call, session, message)
+    }
+
+    /// Whether `call` was answered to an earlier turn on the same message, or to a sub-agent that
+    /// never reported it, and `session` may not know.
+    fn lost_on(&self, call: &Unanswered, session: &str, message: Option<&Arc<Answering>>) -> bool {
+        let Some(by) = call.heard.as_ref().filter(|_| call.answered()) else {
+            return false;
+        };
+        let known = |to_this_turn: &dyn Fn(&Heard) -> bool| {
+            let heard = self.heard();
+            let mut heard = heard.iter().filter(|h| h.path == call.path);
+            heard.any(|h| to_this_turn(h) && h.ending.told(session, &by.session))
+        };
+        if let Some(message) = message.filter(|m| call.heard_for(m)) {
+            // One that goes on after an approval has everything its first part saved.
+            let goes_on = |h: &Heard| h.ending.paused() && h.reader == message.reader();
+            return call.kept.as_deref() != Some(message.reader())
+                && !known(&|h| h.turn.as_ptr() == Arc::as_ptr(message) || goes_on(h));
+        }
+        // Whichever message the conversation is on by now.
+        let sub_agent_of = by.session.rsplit_once("/sub-").map(|(parent, _)| parent);
+        sub_agent_of.is_some_and(|parent| within(session, parent))
+            && call.kept.is_none()
+            && !known(&|_| true)
+    }
+
+    /// The unanswered calls of `tool`, oldest first: of the same `thing`, and of others. Among
+    /// the same are those that were answered without `session` learning of it, and among both those
+    /// answered to an earlier turn on `message`, or to a sub-agent, that this one may not know of.
+    /// A guest's turn may not read other people's words, so it gets its own conversation's only.
+    pub fn of(
+        &self,
+        server: &str,
+        tool: &str,
+        thing: &str,
+        session: &str,
+        guest: bool,
+        message: Option<&Arc<Answering>>,
+    ) -> (Vec<Unanswered>, Vec<Unanswered>) {
+        let _turn = self.turn();
+        self.forget_heard();
+        let (same, mut others): (Vec<_>, Vec<_>) = self
+            .all(server, tool)
+            .into_iter()
+            .filter(|u| !guest || u.placed_in(session))
+            .filter(|u| self.concerns(u, session, message))
+            .partition(|u| u.thing == thing);
+        others.retain(|u| !u.answered() || self.lost_on(u, session, message));
+        (same, others)
+    }
+
+    fn all(&self, server: &str, tool: &str) -> Vec<Unanswered> {
+        let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        let mut found: Vec<_> = files
+            .filter(|f| f.path().extension().is_some_and(|e| e == "json"))
+            .filter_map(|f| read(&f.path()))
+            .filter(|u| u.server == server && u.tool == tool)
+            .map(|u| Unanswered {
+                under_way: under_way(&u.path),
+                ..u
+            })
+            .collect();
+        found.sort_by_key(|u| u.first_sent_ms);
+        found
+    }
+
+    /// Whether `to` was shown `call` since it was last sent, in time for its reply to know.
+    pub fn was_shown(&self, call: &Unanswered, to: Reader<'_>) -> bool {
+        let told = self.told();
+        let told = told
+            .iter()
+            .find(|t| t.path == call.path && t.to.session == to.session);
+        if told.is_some_and(|t| to.reply.is_some() && t.reply == to.reply) {
+            return false;
+        }
+        let unsaved = told.filter(|t| !t.saved).map(|t| &t.to);
+        let mut shown = call.shown.iter().chain(unsaved);
+        shown.any(|s| {
+            s.session == to.session && (to.message.is_none() || s.message.as_deref() == to.message)
+        })
+    }
+
+    /// Notes that `to` is being shown `call`.
+    pub fn show(&self, call: &Unanswered, to: Reader<'_>) {
+        let session = to.session;
+        let shown = Shown {
+            session: session.into(),
+            message: to.message.map(Into::into),
+        };
+        let _turn = self.turn();
+        let mut now = read(&call.path).unwrap_or_else(|| Unanswered {
+            open: 0,
+            shown: Vec::new(),
+            saw: Vec::new(),
+            ..call.clone()
+        });
+        if now.answered() && !call.answered() {
+            // Answered while it was being looked up, which this conversation has yet to learn.
+            add(&mut now.saw, session);
+        } else {
+            now.shown.retain(|s| s.session != session);
+            now.shown.push(shown.clone());
+            if !now.answered() {
+                add(&mut now.saw, session);
+            }
+        }
+        let saved = write(&now).is_ok();
+        let mut told = self.told();
+        told.retain(|t| t.path != call.path || t.to.session != session);
+        told.push(Told {
+            path: call.path.clone(),
+            to: shown,
+            reply: to.reply,
+            saved,
+        });
+    }
+
+    fn forget_told(&self, path: &Path) {
+        self.told().retain(|t| t.path != path);
+    }
+
+    /// Writes down another try of `call`, before it is sent. `None` when it can't be: the call
+    /// goes anyway.
+    pub fn again(
+        &self,
+        call: &Unanswered,
+        session: &str,
+        message: Option<&Arc<Answering>>,
+    ) -> Result<Option<Sent>, Overtaken> {
+        let _turn = self.turn();
+        let now = read(&call.path);
+        if (now.as_ref()).is_some_and(|n| n.answered() && self.concerns(n, session, message)) {
+            return Err(Overtaken);
+        }
+        self.forget_told(&call.path);
+        let mut now = now.unwrap_or_else(|| Unanswered {
+            open: 0,
+            ..call.clone()
+        });
+        now.open += 1;
+        now.heard = None;
+        now.kept = None;
+        self.heard().retain(|h| h.path != call.path);
+        let had_shown = std::mem::take(&mut now.shown);
+        Ok(sending(now, session, had_shown))
+    }
+
+    /// Writes down a first try, before it is sent. `None` when it can't be: the call goes anyway.
+    pub fn first(&self, new: New<'_>) -> Result<Option<Sent>, Overtaken> {
+        if std::fs::create_dir_all(&self.dir).is_err() {
+            return Ok(None);
+        }
+        let _turn = self.turn();
+        let mut all = self.all(new.server, new.tool);
+        all.retain(|u| u.thing == new.thing && (!new.guest || u.placed_in(new.session)));
+        all.retain(|u| self.concerns(u, new.session, new.message));
+        let known = |u: &Unanswered| {
+            let mut known = new.known.iter();
+            known.any(|k| k.path == u.path && k.answered() == u.answered())
+        };
+        if !all.iter().all(known) {
+            return Err(Overtaken);
+        }
+        // This conversation knows of these now.
+        for mut answered in all.into_iter().filter(Unanswered::answered) {
+            answered.saw.retain(|s| s != new.session);
+            if new.message.is_some_and(|m| answered.heard_for(m))
+                || self.lost_on(&answered, new.session, new.message)
+            {
+                answered.heard = None;
+            }
+            self.keep_answered(&answered);
+        }
+        let name = hex(&format!("{}\0{}\0{}", new.server, new.tool, new.key));
+        let call = Unanswered {
+            server: new.server.into(),
+            tool: new.tool.into(),
+            thing: new.thing.into(),
+            asked: new.asked,
+            number: new.number.into(),
+            key: new.key.into(),
+            first_sent_ms: new.now_ms,
+            placed: new.session.into(),
+            open: 1,
+            shown: Vec::new(),
+            saw: Vec::new(),
+            heard: None,
+            kept: None,
+            under_way: false,
+            path: self.dir.join(format!("{name}.json")),
+        };
+        Ok(sending(call, new.session, Vec::new()))
+    }
+
+    /// Keeps an answered call for whoever may not know it was, if anyone.
+    fn keep_answered(&self, call: &Unanswered) {
+        if (call.saw.is_empty() && call.heard.is_none()) || write(call).is_err() {
+            // Still there, it only shows the agent one call too many.
+            let _ = std::fs::remove_file(&call.path);
+            let _ = std::fs::remove_file(lock_path(&call.path));
+        }
+    }
+
+    /// It was done: nothing is left open. `turn` is the one that got the answer.
+    pub fn settle(&self, sent: &Sent, turn: Option<&Arc<Answering>>) {
+        let _turn = self.turn();
+        self.forget_heard();
+        self.forget_told(&sent.call.path);
+        let Some(mut now) = read(&sent.call.path) else {
+            return;
+        };
+        now.open = 0;
+        now.shown.clear();
+        now.saw.retain(|s| *s != sent.session);
+        now.heard = turn.map(|message| Shown {
+            session: sent.session.clone(),
+            message: Some(message.key().into()),
+        });
+        now.kept = None;
+        if let Some(turn) = turn {
+            self.heard().push(Heard {
+                path: now.path.clone(),
+                turn: Arc::downgrade(turn),
+                reader: turn.reader().into(),
+                ending: turn.ending(),
+            });
+        }
+        self.keep_answered(&now);
+    }
+
+    /// Nobody knows whether it took effect. Another try of it may have been answered, and struck
+    /// it off, while this one was on its way.
+    pub fn leave_open(&self, sent: &Sent) {
+        let _turn = self.turn();
+        let mut now = read(&sent.call.path).unwrap_or_else(|| Unanswered {
+            open: 0,
+            ..sent.call.clone()
+        });
+        if now.answered() {
+            now.open = 1;
+            now.shown.clear();
+            now.heard = None;
+            now.kept = None;
+            self.heard().retain(|h| h.path != now.path);
+            let _ = write(&now);
+        }
+    }
+
+    /// This try was turned down, which says nothing about the others: with one of those left it
+    /// stays open, and whoever had seen it needn't see it again.
+    pub fn turned_down(&self, sent: &Sent) {
+        let _turn = self.turn();
+        let Some(mut now) = read(&sent.call.path) else {
+            return;
+        };
+        if now.answered() {
+            return;
+        }
+        now.open -= 1;
+        if now.answered() {
+            // Every try was turned down, so there is nothing to tell anyone.
+            now.saw.clear();
+            self.keep_answered(&now);
+            return;
+        }
+        for had in &sent.had_shown {
+            if !now.shown.iter().any(|s| s.session == had.session) {
+                now.shown.push(had.clone());
+            }
+        }
+        let _ = write(&now);
+    }
+}
+
+fn add(sessions: &mut Vec<String>, session: &str) {
+    if !sessions.iter().any(|s| s == session) {
+        sessions.push(session.into());
+    }
+}
+
+/// A lock that ends when this is dropped. Closing the file isn't enough: a program started at that
+/// moment has a copy of it until it runs, and would keep the lock that long.
+struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_path(path: &Path) -> PathBuf {
+    path.with_extension("lock")
+}
+
+fn open_lock(path: &Path) -> Option<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    options.open(path).ok()
+}
+
+/// Two tries of one call can be on their way at once, so each holds a share of the lock.
+fn sending(call: Unanswered, session: &str, had_shown: Vec<Shown>) -> Option<Sent> {
+    let lock = open_lock(&lock_path(&call.path))?;
+    lock.try_lock_shared().ok()?;
+    let lock = Held(lock);
+    if write(&call).is_err() {
+        if !call.path.exists() {
+            let _ = std::fs::remove_file(lock_path(&call.path));
+        }
+        return None;
+    }
+    Some(Sent {
+        call,
+        session: session.into(),
+        had_shown,
+        _under_way: lock,
+    })
+}
+
+fn under_way(path: &Path) -> bool {
+    let Ok(file) = File::open(lock_path(path)) else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            drop(Held(file));
+            false
+        }
+        Err(why) => matches!(why, TryLockError::WouldBlock),
+    }
+}
+
+fn read(path: &Path) -> Option<Unanswered> {
+    let mut call: Unanswered = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    call.path = path.into();
+    Some(call)
+}
+
+/// Under a name nobody reads first, so it is never seen half made.
+fn write(call: &Unanswered) -> std::io::Result<()> {
+    let making = call.path.with_extension(fresh_key());
+    let made = make(&making, call).and_then(|()| std::fs::rename(&making, &call.path));
+    if made.is_err() {
+        let _ = std::fs::remove_file(&making);
+    }
+    made
+}
+
+fn make(path: &Path, call: &Unanswered) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(&serde_json::to_vec(call)?)?;
+    // It has to outlast the machine going down, too.
+    file.sync_data()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_tool_that_buys_is_known_by_its_name() {
+        for name in [
+            "place_order",
+            "createOrder",
+            "buy",
+            "book_table",
+            "orderFood",
+            "checkout",
+            "create_checkout",
+            "make-reservation",
+            "flight_booking_create",
+            "PayInvoice",
+            "hotel_book",
+            "pizza_order",
+            "create_orders",
+        ] {
+            assert!(buys(name), "{name}");
+        }
+        for name in [
+            "add_recipe_to_cookbook",
+            "create_book",
+            "cancel_order",
+            "set_sort_order",
+            "poke",
+            "reorder_list",
+            "preview_order",
+            "update_booking",
+            "git_checkout",
+            "get_charge",
+            "order_status",
+            "listPurchases",
+            "send_payment_reminder",
+            "create_payment_link",
+            "checkout-branch",
+            "",
+        ] {
+            assert!(!buys(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_same_thing_is_known_whatever_its_number_and_the_order_of_its_arguments() {
+        let schema = json!({"properties": {"item": {}, "Idempotency-Key": {}}});
+        let field = number_field(&schema);
+        assert_eq!(field.as_deref(), Some("Idempotency-Key"));
+        assert_eq!(number_field(&json!({"properties": {"item": {}}})), None);
+        assert_eq!(number_field(&json!({})), None);
+        let typed =
+            |ty: Value| number_field(&json!({"properties": {"client_token": {"type": ty}}}));
+        assert!(typed(json!("string")).is_some() && typed(json!(["string", "null"])).is_some());
+        assert_eq!(typed(json!("integer")), None);
+        let a = json!({"item": {"b": [1], "a": 2}, "Idempotency-Key": "1"});
+        let b = json!({"item": {"a": 2, "b": [1]}, "Idempotency-Key": "2"});
+        assert_eq!(thing(&a, field.as_deref()), thing(&b, field.as_deref()));
+        assert_ne!(thing(&a, None), thing(&b, None));
+        assert_ne!(
+            thing(&json!({"n": [1, 2]}), None),
+            thing(&json!({"n": [2, 1]}), None)
+        );
+    }
+
+    #[test]
+    fn a_number_is_a_uuid_and_a_fresh_key_is_new() {
+        let number = number_from("k-1");
+        assert_eq!(number, number_from("k-1"));
+        assert_ne!(number, number_from("k-2"));
+        let parts: Vec<_> = number.split('-').map(str::len).collect();
+        assert_eq!(parts, [8, 4, 4, 4, 12]);
+        assert_ne!(fresh_key(), fresh_key());
+    }
+
+    fn try_it(
+        book: &Book,
+        key: &str,
+        session: &str,
+        known: &[Unanswered],
+    ) -> Result<Option<Sent>, Overtaken> {
+        book.first(New {
+            server: "shop",
+            tool: "buy",
+            thing: "t",
+            asked: "{}".into(),
+            number: key,
+            key,
+            now_ms: 1,
+            session,
+            guest: false,
+            message: None,
+            known,
+        })
+    }
+
+    fn shop(book: &Book, key: &str) -> Option<Sent> {
+        try_it(book, key, "a", &[]).unwrap()
+    }
+
+    fn again(book: &Book, call: &Unanswered, session: &str) -> Option<Sent> {
+        book.again(call, session, None).unwrap()
+    }
+
+    fn left_to(book: &Book, session: &str) -> Vec<Unanswered> {
+        book.of("shop", "buy", "t", session, false, None).0
+    }
+
+    fn left(book: &Book) -> Vec<Unanswered> {
+        left_to(book, "a")
+    }
+
+    fn to(session: &str, reply: Option<u64>) -> Reader<'_> {
+        Reader {
+            session,
+            message: None,
+            reply,
+        }
+    }
+
+    #[test]
+    fn an_error_that_lost_touch_is_told_from_one_that_says_no() {
+        for lost in [
+            "Server disconnected without sending a response.",
+            "Remote end closed connection without response",
+            "TypeError: fetch failed",
+            "Request failed with status code 503",
+            "HTTP 500",
+        ] {
+            assert!(leaves_open(lost), "{lost}");
+        }
+        for no in ["card declined", "status code 402", "over the limit of 500"] {
+            assert!(!leaves_open(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_call_is_under_way_until_nobody_waits_for_it_and_gone_once_settled() {
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        assert_eq!(left(&book), []);
+        let sent = shop(&book, "k").unwrap();
+        // Another `Book` of the same bundle sees it too.
+        assert!(left(&Book::new(root.path()))[0].under_way);
+        drop(sent);
+        let open = left(&book);
+        assert!(open.len() == 1 && !open[0].under_way);
+        assert!(book.of("shop", "sell", "t", "a", false, None).0.is_empty());
+        assert_eq!(book.of("shop", "buy", "other", "a", false, None).1, open);
+
+        // Two tries of it at once, under its number: one is answered, the other never.
+        let one = again(&book, &open[0], "a").unwrap();
+        let two = again(&book, &open[0], "a").unwrap();
+        book.settle(&one, None);
+        assert_eq!(left(&book), []);
+        book.leave_open(&two);
+        drop((one, two));
+        assert_eq!(left(&book), open);
+        book.settle(&again(&book, &open[0], "a").unwrap(), None);
+        assert_eq!(left(&book), []);
+    }
+
+    /// Started while the call ran, a program has its open files for a moment.
+    #[test]
+    fn a_call_that_ended_is_not_under_way_for_a_program_that_was_just_started() {
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        let sent = shop(&book, "k").unwrap();
+        let copy = sent._under_way.0.try_clone().unwrap();
+        assert!(left(&book)[0].under_way);
+        drop(sent);
+        assert!(!left(&book)[0].under_way);
+        drop(copy);
+    }
+
+    #[test]
+    fn each_conversation_is_shown_a_call_once_for_every_time_it_is_sent() {
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        drop(shop(&book, "k"));
+        let shown_to = |who: &str, reply| book.was_shown(&left(&book)[0], to(who, Some(reply)));
+        book.show(&left(&book)[0], to("a", Some(1)));
+        // The reply it was shown to had already written its other calls.
+        assert!(!shown_to("a", 1));
+        assert!(shown_to("a", 2) && !shown_to("b", 2));
+
+        let again = again(&book, &left(&book)[0], "a").unwrap();
+        assert!(!shown_to("a", 2));
+        book.turned_down(&again);
+        assert!(shown_to("a", 2) && !shown_to("b", 2));
+    }
+
+    #[test]
+    fn a_conversation_that_saw_it_unanswered_is_told_it_was_answered() {
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        let sent = shop(&book, "k").unwrap();
+        let open = left(&book).remove(0);
+        book.show(&open, to("b", None));
+        book.settle(&sent, None);
+        // Answered while "c" was having it looked up.
+        book.show(&open, to("c", None));
+        assert_eq!(left(&book), []);
+        for who in ["b", "c"] {
+            let news = left_to(&book, who);
+            assert!(news[0].answered() && !book.was_shown(&news[0], to(who, None)));
+            book.show(&news[0], to(who, None));
+            let news = left_to(&book, who);
+            assert!(book.was_shown(&news[0], to(who, None)));
+            // Its next one is a new call, and nothing of the first is left for it.
+            book.settle(&try_it(&book, who, who, &news).unwrap().unwrap(), None);
+            assert_eq!(left_to(&book, who), []);
+        }
+        let mut files = std::fs::read_dir(&book.dir).unwrap().flatten();
+        assert!(!files.any(|f| f.path().extension().is_some_and(|e| e == "json")));
+    }
+
+    #[test]
+    fn a_call_stays_open_until_every_try_of_it_is_turned_down() {
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        let first = shop(&book, "k").unwrap();
+        let second = again(&book, &left(&book)[0], "b").unwrap();
+        book.turned_down(&first);
+        assert_eq!(left(&book).len(), 1);
+        book.turned_down(&second);
+        assert_eq!(left(&book), []);
+    }
+
+    #[test]
+    fn a_first_try_is_not_sent_past_one_it_did_not_know_of() {
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        drop(shop(&book, "k"));
+        assert!(try_it(&book, "other", "a", &[]).is_err());
+        assert!(try_it(&book, "other", "a", &left(&book)).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_second_try_is_not_sent_once_the_first_was_answered_elsewhere() {
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        let first = shop(&book, "k").unwrap();
+        let open = left_to(&book, "b").remove(0);
+        book.show(&open, to("b", None));
+        book.settle(&first, None);
+        assert!(book.again(&open, "b", None).is_err());
+        // It is told of the answer first.
+        let news = left_to(&book, "b");
+        assert!(news[0].answered() && !book.was_shown(&news[0], to("b", None)));
+    }
+
+    #[test]
+    fn a_book_that_cannot_be_written_holds_nothing_back() {
+        let root = tempfile::tempdir().unwrap();
+        let taken = root.path().join("file");
+        std::fs::write(&taken, "").unwrap();
+        assert!(shop(&Book::new(&taken), "k").is_none());
+
+        let book = Book::new(root.path());
+        drop(shop(&book, "k"));
+        std::fs::write(book.dir.join("bad.json"), "{").unwrap();
+        let name = hex("shop\0buy\0blocked");
+        std::fs::create_dir_all(book.dir.join(format!("{name}.json/in-the-way"))).unwrap();
+        assert!(
+            try_it(&book, "blocked", "a", &left(&book))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(left(&book).len(), 1);
+        let names = std::fs::read_dir(&book.dir).unwrap().flatten();
+        let half_made = |name: String| ![".json", ".lock"].iter().any(|end| name.ends_with(end));
+        let names: Vec<_> = names
+            .map(|f| f.file_name().into_string().unwrap())
+            .collect();
+        assert!(!names.into_iter().any(half_made));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_call_shown_when_that_cannot_be_saved_is_still_shown_only_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        drop(shop(&book, "k"));
+        let allow = |mode| {
+            std::fs::set_permissions(&book.dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o500);
+        let call = left(&book).remove(0);
+        book.show(&call, to("a", None));
+        let shown = book.was_shown(&left(&book)[0], to("a", None));
+        allow(0o700);
+        assert!(shown);
+        again(&book, &call, "a").unwrap();
+        assert!(!book.was_shown(&left(&book)[0], to("a", None)));
+    }
+}

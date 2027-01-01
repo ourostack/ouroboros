@@ -2496,6 +2496,53 @@ impl ToolExecutor for Keys {
     }
 }
 
+/// Notes which model reply each call came from.
+#[derive(Default)]
+struct Replies(Mutex<Vec<Option<u64>>>);
+
+impl ToolExecutor for Replies {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        Keys::default().descriptors()
+    }
+
+    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        ToolOutcome::error("not told which reply")
+    }
+
+    fn execute_cancellable(
+        &self,
+        _: &ToolCall,
+        _: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        self.0.lock().unwrap().push(cancel.reply());
+        ToolOutcome::ok("noted")
+    }
+}
+
+#[test]
+fn a_tool_can_tell_calls_of_one_reply_from_calls_of_the_next() {
+    let tools = Replies::default();
+    for _ in 0..2 {
+        let note = |id| (id, "write_note", json!({"text": id}));
+        let rig = Rig::new(Scripted::new(vec![
+            calls(&[note("a"), note("b")]),
+            calls(&[note("c")]),
+            say("done"),
+        ]));
+        let deps = TurnDeps {
+            tools: &tools,
+            ..rig.deps()
+        };
+        run_turn(&deps, &cfg(), &mut Vec::new(), Message::user_text("go")).unwrap();
+    }
+    let from = tools.0.into_inner().unwrap();
+    assert!(from[0].is_some() && from[0] == from[1]);
+    assert_eq!(from[3], from[4]);
+    let replies: std::collections::HashSet<_> = from.iter().collect();
+    assert_eq!(replies.len(), 4);
+}
+
 #[test]
 fn a_call_has_the_same_key_whenever_the_same_message_is_worked_on() {
     let keys = |cause: Option<&str>, ids: [&str; 3]| {
@@ -2527,9 +2574,10 @@ fn a_call_has_the_same_key_whenever_the_same_message_is_worked_on() {
 }
 
 #[test]
-fn a_message_has_the_same_key_however_its_line_is_worded() {
+fn a_message_has_the_same_key_however_its_lines_are_worded() {
     let key = |tool: &str, line: &str| {
-        let input = json!({"as_said": line, "text": "Dinner is at 7."});
+        let menu = json!({"as_seen": line, "path": "/menu.png"});
+        let input = json!({"as_said": line, "attachments": [menu], "text": "Dinner is at 7."});
         let rig = Rig::new(Scripted::new(vec![
             calls(&[("a", tool, input)]),
             say("done"),
@@ -2546,6 +2594,34 @@ fn a_message_has_the_same_key_however_its_line_is_worded() {
     };
     let [first, again] = ["Kit asked when.", "Kit wants the time."].map(|l| key("send_message", l));
     assert_eq!(first, again);
-    // The word means nothing special to any other tool.
+    // Neither word means anything special to any other tool.
     assert_ne!(key("write_note", "one"), key("write_note", "two"));
+}
+
+#[test]
+fn only_the_two_lines_are_left_out_of_what_a_message_does() {
+    let deed = |tool: &str, input: serde_json::Value| ouro_core::deed(tool, &input).into_owned();
+    let seen = json!({"as_seen": "none", "path": "/menu.png"});
+    assert_eq!(
+        deed(
+            "send_message",
+            json!({"as_said": "Kit asked.", "attachments": [seen, "/map.png"]})
+        ),
+        json!({"attachments": [{"path": "/menu.png"}, "/map.png"]})
+    );
+    // An older caller's input, a wrong one and another tool's stay as they were.
+    for (tool, input) in [
+        (
+            "send_message",
+            json!({"attachments": [{"path": "/menu.png"}], "text": "hi"}),
+        ),
+        ("send_message", json!({"attachments": {"as_seen": "none"}})),
+        ("send_message", json!("hi")),
+        (
+            "write_note",
+            json!({"as_said": "Kit asked.", "attachments": [seen]}),
+        ),
+    ] {
+        assert_eq!(deed(tool, input.clone()), input);
+    }
 }

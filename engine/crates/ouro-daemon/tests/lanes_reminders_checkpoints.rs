@@ -288,13 +288,16 @@ pub(crate) struct TeamsSense {
 
 impl TeamsSense {
     pub(crate) fn connect(daemon: &Arc<Daemon>, root: &Path) -> Self {
-        let host = build_sense_host(
-            Arc::clone(daemon),
-            Arc::new(SyntheticModel),
-            LaneName::Outward,
-            vec![],
-        )
-        .unwrap();
+        Self::connect_with(daemon, root, Arc::new(SyntheticModel))
+    }
+
+    /// As [`Self::connect`], with `model` for the chats' own turns.
+    pub(crate) fn connect_with(
+        daemon: &Arc<Daemon>,
+        root: &Path,
+        model: Arc<dyn ModelExecutor>,
+    ) -> Self {
+        let host = build_sense_host(Arc::clone(daemon), model, LaneName::Outward, vec![]).unwrap();
         let (_path, token) = ensure_sense_token(root, "teams").unwrap();
         let handler = Arc::new(CaptureHandler::default());
         let client = SenseClient::start(
@@ -310,6 +313,27 @@ impl TeamsSense {
             client,
             handler,
         }
+    }
+
+    /// Nora writes message `id` in her chat, which is answered before this returns.
+    pub(crate) fn nora_writes(&self, id: &str, text: &str) {
+        self.nora_sends(id, text);
+        self.idle();
+    }
+
+    /// Nora writes message `id` in her chat, which has it before this returns.
+    pub(crate) fn nora_sends(&self, id: &str, text: &str) {
+        let params = serde_json::from_value(json!({
+            "idempotency_key": id, "transport": "teams", "conversation_id": "conv-nora",
+            "sender_external_id": "nora-ext", "sent_at": 1,
+            "content_blocks": [{"kind": "text", "text": text}],
+            "transport_meta": {"message_id": id},
+        }));
+        assert!(self.client.send_inbound(&params.unwrap()).unwrap().accepted);
+    }
+
+    pub(crate) fn idle(&self) {
+        assert!(self.host.wait_idle(Duration::from_secs(30)));
     }
 
     pub(crate) fn sent(&self) -> Vec<OutboundParams> {

@@ -32,6 +32,19 @@ pub(super) fn command(bundle: &Path) -> String {
     format!("ouro-v2 senses --bring --agent {}", agent_word(bundle))
 }
 
+/// The channels that aren't set up on this computer, each with the command that brings it here,
+/// where one can.
+pub(crate) fn not_set_up(bundle: &Path, senses: &[String]) -> Vec<(String, Option<String>)> {
+    let jobs = launchd::defined_senses(&launchd::system, &launchd::agents_dir(), bundle);
+    let absent = senses
+        .iter()
+        .filter(|id| jobs.iter().all(|(s, _)| s != *id));
+    let moves = |id: &str| cfg!(target_os = "macos") && CHANNELS.iter().any(|c| c.id == id);
+    absent
+        .map(|id| (id.clone(), moves(id).then(|| command(bundle))))
+        .collect()
+}
+
 /// Keeps the vault's copy of each channel this computer has, for as long as `daemon` lives.
 pub(crate) fn keep(daemon: &Arc<Daemon>) {
     if !cfg!(target_os = "macos") {
@@ -554,6 +567,7 @@ impl Connect<'_> {
                     false => kept(name),
                 };
                 let (voice, speech) = (chosen("--voice"), chosen("--speech-model"));
+                let realtime = chosen("--realtime-model");
                 let line = Line {
                     account: account.as_deref(),
                     listen: &at,
@@ -562,6 +576,7 @@ impl Connect<'_> {
                     voice: voice.as_deref(),
                     // A line that had none comes as it was, not as a new one.
                     speech_model: speech.as_deref().or(Some("none")),
+                    realtime_model: realtime.as_deref().or(Some("none")),
                 };
                 let given = json!({"twilioToken": secret(voice::TWILIO_ACCOUNT)?,
                     "openaiKey": secret(voice::OPENAI_ACCOUNT)?});

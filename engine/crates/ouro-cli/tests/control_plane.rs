@@ -356,8 +356,8 @@ fn check_mcp_refusal(response: ouro_providers::FakeResponse, trust: Trust) {
     let store = daemon.arc_store().unwrap();
     store
         .record_rest(
-            "other",
-            &json!({"session":"other","reason":"BOARD_ONLY"}),
+            "BOARD_ONLY",
+            &json!({"session":"other","reason":"REASON_ONLY"}),
             now,
         )
         .unwrap();
@@ -418,6 +418,7 @@ fn check_mcp_refusal(response: ouro_providers::FakeResponse, trust: Trust) {
         .to_string();
     assert!(sent.contains("REQUEST_ONLY"));
     assert_eq!(sent.contains("BOARD_ONLY"), trust == Trust::Family);
+    assert!(!sent.contains("REASON_ONLY"));
     assert_eq!(backup.call_count(), 0);
     assert_eq!(notices.call_count(), 0);
 

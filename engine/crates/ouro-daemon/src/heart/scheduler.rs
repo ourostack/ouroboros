@@ -1474,6 +1474,9 @@ impl BackgroundScheduler {
             self.undo_quiet_hours(arc, now_ms, report);
             self.went_on();
         }
+        if let Err(e) = self.daemon.start_family_reviews(arc, now_ms) {
+            report.errors.push(e.to_string());
+        }
 
         let tasks = match arc.list_scheduled_tasks() {
             Ok(tasks) => tasks,
@@ -2583,6 +2586,7 @@ impl BackgroundScheduler {
         crate::senses::events::spawn_relay(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
         crate::senses::events::spawn_tailscale(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
         crate::senses::peers::spawn(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
+        crate::hands::friction_issue::spawn(Arc::clone(&self.daemon), Arc::clone(&stop_pair));
         let interval = self.config.tick_interval.max(Duration::from_millis(1));
         self.daemon.scheduler_tick_ms.store(
             u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
@@ -3028,10 +3032,7 @@ impl HabitRunner for LiveHabitRunner {
             ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence),
             observer,
         );
-        own_jobs.end(
-            &history,
-            outcome.as_ref().is_ok_and(crate::answered_or_waits),
-        );
+        own_jobs.end(&history);
         handed_off.end(
             &history,
             outcome.as_ref().is_ok_and(crate::answered_or_waits),

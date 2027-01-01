@@ -1,0 +1,3 @@
+- `ouro` now does the last things that only `ouro-v2` did for an agent. `ouro doctor --probe` also tries its models and senses, and `--sense <name>` checks one sense. `ouro auth` takes `--second` for a GitHub Copilot sign-in kept in reserve, `--from-vault`, `--check` and `--delete`.
+- When something fails, `ouro up`, `stop`, `status`, `doctor`, `rollback` and `provider refresh` name an `ouro` command to run next. Before, they named `ouro-v2` ones, some with the path of the agent's folder.
+- An error from `ouro chat`, `msg`, `connect`, `run-turn`, `flight`, `friction add` or `undo-later` names the `ouro` command that puts it right. A missing sign-in says `ouro auth --agent <name> --provider <provider>`.

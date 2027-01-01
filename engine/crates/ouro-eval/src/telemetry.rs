@@ -171,7 +171,7 @@ impl HealingAction {
 
 /// The doctor codes the runtime self-healing checks raise at `Warning`, and the signature each
 /// counts under.
-const RUNTIME_SIGNATURES: [(&str, FailureDomain, Option<&str>); 14] = [
+const RUNTIME_SIGNATURES: [(&str, FailureDomain, Option<&str>); 15] = [
     (codes::TURN_STUCK, FailureDomain::Turn, None),
     (codes::OUTBOUND_SEND_UNRESOLVED, FailureDomain::Sense, None),
     (codes::HABIT_FAILING_REPEATEDLY, FailureDomain::Habit, None),
@@ -214,6 +214,7 @@ const RUNTIME_SIGNATURES: [(&str, FailureDomain, Option<&str>); 14] = [
         FailureDomain::Sense,
         None,
     ),
+    (sense_codes::SENSE_ANSWERS_SLOW, FailureDomain::Sense, None),
 ];
 
 /// The signature a runtime self-healing doctor code counts under: `turn_stuck` under `turn`,
@@ -530,6 +531,7 @@ mod tests {
                 "heal:sense:sense_reports_error",
                 "heal:sense:sense_sends_unconfirmed",
                 "heal:sense:sense_message_unanswered",
+                "heal:sense:sense_answers_slow",
             ]
         );
         assert_eq!(runtime_signature("http_429"), None);

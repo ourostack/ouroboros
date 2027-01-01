@@ -153,6 +153,7 @@ impl ClientHandler for LaneSampler {
             StopReason::EndTurn => "endTurn",
             StopReason::ToolUse => "toolUse",
             StopReason::MaxTokens => "maxTokens",
+            StopReason::WroteCall => "wroteCall",
             StopReason::Other(reason) => reason,
         };
         Ok(json!({

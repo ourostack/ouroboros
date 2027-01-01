@@ -92,6 +92,9 @@ impl SenseHandler for Recorder {
             Some(Err(why)) if why.starts_with("unknown method") => {
                 Err(RpcError::new(code::METHOD_NOT_FOUND, why))
             }
+            Some(Err(why)) if why.starts_with("not serving") => {
+                Err(RpcError::new(code::UNSUPPORTED, why))
+            }
             Some(Err(why)) => Err(RpcError::new(code::RETRYABLE, why)),
             None => Err(RpcError::new(code::UNSUPPORTED, "no round trip to try")),
         }
@@ -295,7 +298,7 @@ pub fn reopen_on(clock: Arc<dyn Clock>, rig: Rig, runner: Arc<dyn TurnRunner>) -
     rig_in(dir, runner, |_| {}, friends(), clock)
 }
 
-fn rig_in(
+pub fn rig_in(
     dir: tempfile::TempDir,
     runner: Arc<dyn TurnRunner>,
     tweak: impl FnOnce(&mut HostConfig),

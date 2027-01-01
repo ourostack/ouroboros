@@ -187,11 +187,14 @@ fn rest_ends_the_turn_and_other_sessions_can_see_why() {
     d.run_turn(&peek, &model).unwrap();
     let seen = model.0.lock().unwrap();
     let board = turn_context(&seen[0]);
-    assert!(
-        board.contains("rested in imessage group \"Book club\" (imessage:chat-book-club) 2m ago: already answered"),
-        "{board}"
-    );
-    assert!(!board.contains("NO_REPLY"), "{board}");
+    // The reason isn't in the opening. The call beside the count reads it.
+    let (_, rests) = board
+        .split_once("- sessions that rested since you last looked: 1. `peek_session ")
+        .unwrap_or_else(|| panic!("{board}"));
+    let input = serde_json::from_str(rests.split_once('`').unwrap().0).unwrap();
+    assert!(!board.contains("already answered"), "{board}");
+    let why = call(&d, "cli:why", "peek_session", input).to_string();
+    assert!(why.contains("already answered"), "{why}");
     let ContentBlock::ToolResult { content, .. } = &seen[1].messages.last().unwrap().content[0]
     else {
         panic!()
@@ -646,7 +649,7 @@ fn a_sent_message_says_what_is_known_since() {
     heard("part", "chat-sam", reply("M2-part2"));
     assert_eq!(line("M2"), "; Sam replied to it <1m ago");
 
-    // One "ok" after two messages marks neither as answered.
+    // One "ok" after two messages doesn't mark the newest as answered, and the other is counted.
     send("M3", "chat-sam");
     send("M4", "chat-sam");
     heard("one-ok", "chat-sam", json!({}));
@@ -654,9 +657,8 @@ fn a_sent_message_says_what_is_known_since() {
     heard("late", "chat-sam", json!({"sent_at": T1430}));
     let seen = board();
     let since = "; Sam has written since, maybe about something else; first, <1m ago: \"ok\"";
-    for id in ["M3", "M4"] {
-        assert!(seen.contains(&format!("\"{id}\"{since}")), "{id}: {seen}");
-    }
+    let newest = format!("\"M4\"{since}; 1 earlier: `peek_session ");
+    assert!(seen.contains(&newest) && !seen.contains("\"M3\""), "{seen}");
 
     // A group shows only an answer.
     send("G1", GROUP);
@@ -719,14 +721,31 @@ fn a_promise_shows_on_the_day_it_was_promised_for_in_its_own_zone() {
         turn_context(&model.0.lock().unwrap().pop().unwrap())
     };
     let seen = board();
+    for (kind, n) in [
+        ("asks", 1),
+        ("promises due soon or with nothing keeping them", 5),
+    ] {
+        assert!(seen.contains(&format!("{kind}: {n}. ")), "{seen}");
+    }
+    let seen = listed(&d);
     for (line, when) in &expected {
         assert!(seen.contains(&format!("{when}{line}")), "{line}: {seen}");
     }
     let ask = seen.lines().find(|l| l.contains("[ask]")).unwrap();
     assert!(ask.contains("due 2027-03-14"), "{ask}");
 
+    // The ask is due on the 15th in UTC, but its own day is the 14th. The last promise is the 15th's.
+    clock.advance(84 * 86_400_000);
+    let today = board();
+    for line in [
+        "open asks: 1, 1 of them due today",
+        "keeping them: 5, 4 of them due today",
+    ] {
+        assert!(today.contains(line), "{today}");
+    }
+
     clock.advance(200 * 86_400_000);
-    let late = board();
+    let late = listed(&d);
     for (line, _) in &expected {
         assert!(late.contains(&format!("overdue since {line}")), "{late}");
     }
@@ -786,10 +805,13 @@ fn a_chat_turn_leaves_its_own_chat_off_the_board_and_promises_show_once() {
         )),
         "{seen}"
     );
-    assert!(
-        seen.contains("p-sam") && seen.contains("p-ari") && seen.contains("p-later"),
-        "{seen}"
-    );
+    let count =
+        "- promises due soon or with nothing keeping them: 3, 1 of them due today or overdue.";
+    assert!(seen.contains(count), "{seen}");
+    let all = listed(&d);
+    for id in ["p-sam", "p-ari", "p-later"] {
+        assert_eq!(all.matches(&format!("[{id}]")).count(), 1, "{all}");
+    }
 }
 
 /// The site article Slugger meant to write in April 2026 was closed as `lapsed`, with no outcome
@@ -827,9 +849,15 @@ fn an_intention_from_april_is_on_every_turn_until_it_is_kept_or_said_to_have_end
         d.run_turn(&req, &model).unwrap();
         turn_context(&model.0.lock().unwrap().pop().unwrap())
     };
+    let owed = |n: usize, due: usize| {
+        let seen = board();
+        let line = format!("keeping them: {n}, {due} of them due today or overdue. `track_promise");
+        assert!(seen.contains(&line), "{seen}");
+        listed(&d)
+    };
     for _month in 0..12 {
         clock.advance(30 * 86_400_000);
-        let seen = board();
+        let seen = owed(2, 2);
         for id in ["int-article", "int-left-open"] {
             let line = format!(
                 "- promise overdue since 2026-05-09, nothing is set to keep it: Carve out space on the site for an article ({id}) [{id}]"
@@ -869,9 +897,10 @@ fn an_intention_from_april_is_on_every_turn_until_it_is_kept_or_said_to_have_end
     card("processing");
     let linked = track(json!({"action": "link", "id": "int-article", "kept_by": "site/article"}));
     assert!(!linked.is_error, "{}", linked.content);
-    assert!(!board().contains("int-article"));
+    owed(1, 1);
+    // Linking gave it a new day.
     card("cancelled");
-    let seen = board();
+    let seen = owed(2, 1);
     assert!(
         seen.contains("nothing is set to keep it now: site/article was cancelled"),
         "{seen}"
@@ -879,7 +908,7 @@ fn an_intention_from_april_is_on_every_turn_until_it_is_kept_or_said_to_have_end
 
     // Nor does a finished card end it.
     card("done");
-    let seen = board();
+    let seen = owed(2, 1);
     assert!(
         seen.contains("card site/article done") && seen.contains("`close` it with how it ended"),
         "{seen}"
@@ -893,13 +922,13 @@ fn an_intention_from_april_is_on_every_turn_until_it_is_kept_or_said_to_have_end
         "{}",
         silent.content
     );
-    assert!(!board().contains("int-article"));
+    assert!(!owed(1, 1).contains("int-article"));
     let said = track(
         json!({"action": "close", "id": "int-article", "outcome": "not_kept",
                             "note": "the site moved on"}),
     );
     assert!(!said.is_error, "{}", said.content);
-    let seen = board();
+    let seen = owed(1, 1);
     assert!(
         !seen.contains("int-article") && seen.contains("int-left-open"),
         "{seen}"
@@ -1033,6 +1062,8 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
         "{seen}"
     );
     let full = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    assert!(full.contains("- open asks: 1. "), "{full}");
+    let full = listed(&d);
     assert!(
         full.contains("1 done, nobody linked: #2 tell Sam;") && !full.contains("#1 book the boat"),
         "{full}"
@@ -1087,7 +1118,7 @@ fn lf_and_crlf_cards_show_the_same_watch_rows_and_unassigned_parts_without_ticki
             .replace('\n', ending);
         write(&root, "desk/trips/boat/task.md", &raw);
         clock.advance(1);
-        let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+        let seen = listed(&d);
         for expected in [
             "trips/boat#book: delivered",
             "receipt-42",
@@ -1128,7 +1159,7 @@ fn lf_and_crlf_cards_show_the_same_watch_rows_and_unassigned_parts_without_ticki
     assert_eq!(boards[0], boards[1]);
     assert_eq!(boards[1], boards[2]);
     println!(
-        "Synthetic now board (identical for LF, CRLF, and LF again):\n{}",
+        "Synthetic list (identical for LF, CRLF, and LF again):\n{}",
         boards[1]
     );
 }
@@ -1176,7 +1207,7 @@ fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch
     .unwrap();
     let board = || {
         clock.advance(1);
-        turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0])
+        listed(&d)
     };
     let seen = board();
     for expected in [
@@ -1325,17 +1356,15 @@ fn a_standing_watch_is_said_to_name_no_card_only_when_it_names_none() {
         arc.put_record(ouro_arc::KIND_JOB_MONITORS, "crew", &monitor)
             .unwrap();
         let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
-        assert!(seen.contains("trips/ferry"), "{prompt}: {seen}");
         assert_eq!(
-            seen.contains("name no card and may cover some"),
+            seen.contains("1 watch names no card and may cover some"),
             !names_one,
             "{prompt}: {seen}"
         );
-        assert_eq!(
-            seen.contains("trips/open"),
-            !(names_one && prompt.contains("open")),
-            "{prompt}: {seen}"
-        );
+        // The ferry's card has nothing live, and the open one has only when the watch names it.
+        let idle = 2 - usize::from(names_one && prompt.contains("open"));
+        let idle = format!("nothing I can see running on them or set to wake me: {idle} (");
+        assert!(seen.contains(&idle), "{prompt}: {seen}");
     }
 }
 
@@ -1407,7 +1436,7 @@ fn a_part_whose_wait_is_over_says_so_while_a_watch_or_task_is_still_set() {
     });
     write(&root, "state/waits.json", &heard.to_string());
 
-    let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    let seen = listed(&d);
     let part = |id: &str| {
         let line = seen
             .lines()
@@ -1638,16 +1667,12 @@ fn the_full_board_finds_idle_cards_without_asks_and_skips_paused_and_live_work()
         let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
         release.send(()).unwrap();
         turn.join().unwrap().unwrap();
-        let idle = seen
-            .lines()
-            .find(|l| l.contains("look before starting one"));
-        assert_eq!(
-            idle.and_then(|l| l.split_once("one): "))
-                .map(|(_, ids)| ids),
-            Some("trips/boat (updated 38h ago)"),
+        // Only the boat's.
+        assert!(
+            seen.contains("nothing I can see running on them or set to wake me: 1 (a lane"),
             "{seen}"
         );
-        assert!(!seen.contains("- on trips/"), "{seen}");
+        assert!(!seen.contains("keeping an ask"), "{seen}");
     });
     assert_eq!(arc.list_scheduled_tasks().unwrap().len(), 3);
 }
@@ -1669,9 +1694,12 @@ fn a_partial_desk_keeps_readable_cards_and_an_unreadable_card_alone_is_unknown()
     );
     let seen = board("cli:partial", Trust::Family);
     assert!(seen.contains("some cards are unknown"), "{seen}");
-    assert!(seen.contains("site/launch (last update unknown)"), "{seen}");
+    assert!(
+        seen.contains("nothing I can see running on them or set to wake me: 1 ("),
+        "{seen}"
+    );
     let restricted = board("cli:friend", Trust::Friend);
-    assert!(!restricted.contains("site/") && !restricted.contains("cards are unknown"));
+    assert!(!restricted.contains("nothing I can see") && !restricted.contains("cards are unknown"));
 
     let mut notice = TurnRequest::new("scheduled:refusal-test", "A private notice");
     notice.transport = Some("scheduler".into());
@@ -1679,11 +1707,11 @@ fn a_partial_desk_keeps_readable_cards_and_an_unreadable_card_alone_is_unknown()
     let model = Recording(Mutex::default());
     d.run_turn(&notice, &model).unwrap();
     let seen = turn_context(&model.0.lock().unwrap()[0]);
-    assert!(!seen.contains("site/") && !seen.contains("cards are unknown"));
+    assert!(!seen.contains("nothing I can see") && !seen.contains("cards are unknown"));
 }
 
 #[test]
-fn idle_cards_are_oldest_first_with_one_count_for_the_rest() {
+fn idle_cards_are_counted_and_the_list_names_the_ones_keeping_asks() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     for hour in 1..=6 {
@@ -1711,16 +1739,18 @@ fn idle_cards_are_oldest_first_with_one_count_for_the_rest() {
     }
     let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
     assert!(
+        seen.contains("nothing I can see running on them or set to wake me: 6 ("),
+        "{seen}"
+    );
+    let seen = listed(&d);
+    assert!(
         seen.contains("paused; left: #1 draw; on site/held [held]"),
         "{seen}"
     );
     assert_eq!(seen.matches("site/held").count(), 1, "{seen}");
     assert_eq!(seen.matches("site/page-5").count(), 2, "{seen}");
-    assert!(
-        seen.contains("site/page-6 (updated 13h ago); site/page-5 (updated 12h ago); site/page-4 (updated 11h ago); site/page-3 (updated 10h ago); site/page-2 (updated 9h ago); 1 more"),
-        "{seen}"
-    );
-    assert!(!seen.contains("site/page-1"));
+    assert!(seen.contains("site/page-5 (updated 12h ago)"), "{seen}");
+    assert!(!seen.contains("site/page-6"), "{seen}");
 }
 
 #[test]
@@ -1746,7 +1776,7 @@ fn a_task_from_before_the_only_ask_still_wakes_its_card() {
         "createdAt": "2026-12-20T15:00:00Z", "origin": {"friendId": "friend-owner"}});
     arc.put_record(ouro_arc::KIND_OBLIGATIONS, "print", &ask)
         .unwrap();
-    let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    let seen = listed(&d);
     assert!(
         seen.contains("- on site/poster (\"Check the print\" wakes me in 1h)"),
         "{seen}"
@@ -1828,6 +1858,9 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
     let model = Recording(Mutex::new(Vec::new()));
     let board = |trust: Trust| {
         clock.advance(60 * MIN);
+        if trust == Trust::Family {
+            return listed(&d);
+        }
         let mut req = TurnRequest::new(&format!("imessage:{OWNER_CHAT}"), "hi");
         req.transport = Some("imessage".into());
         req.friend_id = Some("friend-owner".into());
@@ -1956,10 +1989,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
         turn.join().unwrap().unwrap();
         let own = turn_context(&model.seen.lock().unwrap()[0]);
         println!("WORKER\n{own}\nOBSERVER\n{seen}");
-        assert!(
-            own.contains("session props: #1 finish; on site/launch [launch]"),
-            "{own}"
-        );
+        assert!(own.contains("- open asks: 2. "), "{own}");
         assert!(
             seen.contains("- on site/launch (props is running"),
             "{seen}"
@@ -1978,7 +2008,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
 
 /// A person should not have to ask which part of their request fell through.
 #[test]
-fn the_first_turn_names_the_step_nobody_has_even_on_a_busy_card() {
+fn the_list_names_the_step_nobody_has_even_on_a_busy_card() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     write(
@@ -2025,8 +2055,12 @@ fn the_first_turn_names_the_step_nobody_has_even_on_a_busy_card() {
         "enabled": true, "one_shot": true, "status": "running"});
     arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "lights", &task)
         .unwrap();
-    let board =
-        |session| turn_context(&asked(&d, session, Trust::Family, "What still needs doing?")[0]);
+    let opening =
+        turn_context(&asked(&d, "cli:reader", Trust::Family, "What still needs doing?")[0]);
+    assert!(
+        opening.contains("- open asks: 2. `track_promise"),
+        "{opening}"
+    );
     let restricted = || {
         let mut req = TurnRequest::new("imessage:chat-owner", "hi");
         req.friend_id = Some("friend-owner".into());
@@ -2036,10 +2070,10 @@ fn the_first_turn_names_the_step_nobody_has_even_on_a_busy_card() {
         d.run_turn(&req, &model).unwrap();
         turn_context(&model.0.lock().unwrap()[0])
     };
-    let first = board("cli:reader");
+    let first = listed(&d);
     let direct = restricted();
     clock.advance(MIN);
-    let expired = board("cli:later");
+    let expired = listed(&d);
     println!("FIRST\n{first}\nDIRECT\n{direct}\nEXPIRED\n{expired}");
     let finish = |fields: serde_json::Value| {
         let mut input = json!({"action": "step", "id": "prints", "note": "Back approved"});
@@ -2117,7 +2151,7 @@ fn the_first_turn_names_the_step_nobody_has_even_on_a_busy_card() {
         .parse()
         .unwrap();
     let tick = finish(json!({"id":id.trim_end_matches(']'), "step_number":number}));
-    let after = board("cli:after");
+    let after = listed(&d);
     println!("FINISHED\n{tick}\nAFTER\n{after}");
     assert_eq!(tick["step_number"], 2);
     assert_eq!(tick["left"], 1);
@@ -2146,7 +2180,7 @@ fn a_reminder_can_cover_one_step_but_delivery_does_not_finish_the_ask() {
     let id = opened["id"].as_str().unwrap();
     let board = || {
         clock.advance(1);
-        turn_context(&asked(&d, "cli:reader", Trust::Family, "hi")[0])
+        listed(&d)
     };
     let task = json!({"id":"menu", "title":"Send menu", "prompt":format!("Send menu.\nPromise-Step: {id}#1"),
         "schedule":"once", "one_shot":true, "enabled":true, "status":"active", "next_run_ms":T1430+MIN,
@@ -2305,7 +2339,7 @@ fn a_step_left_open_to_compare_still_gets_its_asks_parts_rows() {
 }
 
 #[test]
-fn a_busy_board_keeps_every_gap_on_its_asks_line() {
+fn a_busy_board_counts_its_asks_and_the_list_keeps_every_gap() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     write(
@@ -2332,35 +2366,21 @@ fn a_busy_board_keeps_every_gap_on_its_asks_line() {
     arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "crew", &task)
         .unwrap();
     let seen = turn_context(&asked(&d, "cli:reader", Trust::Family, "hi")[0]);
-    println!("BUSY\n{seen}");
-    assert_eq!(
-        seen.matches("nobody linked: #2 clean").count(),
-        24,
-        "{seen}"
-    );
-    // The steps with work on them are counted, and one call says what that work is.
-    assert_eq!(seen.matches(", 2 covered; on ").count(), 24, "{seen}");
-    clock.advance(1);
-    let all = asked(
-        &d,
-        "cli:reader",
-        Trust::Family,
-        r#"/tool track_promise {"action":"list"}"#,
-    );
-    let all = serde_json::to_string(&all.last().unwrap().messages).unwrap();
-    assert_eq!(
-        all.matches("task crew: #1 paint; #3 inspect").count(),
-        24,
-        "{all}"
-    );
-    // One line per ask, one for their card, one for what is counted and a shared hint, not a line
-    // per step.
     let now = seen.split_once("now (your other sessions").unwrap().1;
-    assert_eq!(
-        now.lines().filter(|l| l.starts_with("- ")).count(),
-        27,
+    let lines: Vec<_> = now.lines().filter(|l| l.starts_with("- ")).collect();
+    let [asks, card] = lines[..] else {
+        panic!("{seen}")
+    };
+    assert!(asks.starts_with("- open asks: 24. "), "{seen}");
+    assert!(
+        card.contains("keeping an ask") && card.contains(": 1. "),
         "{seen}"
     );
+    clock.advance(1);
+    let all = listed(&d);
+    for part in ["nobody linked: #2 clean", "task crew: #1 paint; #3 inspect"] {
+        assert_eq!(all.matches(part).count(), 24, "{all}");
+    }
 }
 
 /// The group's model: says when the turn has started, then drafts (calls a tool) only once
@@ -2441,6 +2461,12 @@ fn the_owner_holds_a_groups_reply_from_their_own_chat() {
         assert_eq!(report.status, "completed");
         let peek = call(&d, "cli", "peek_session", json!({"session": group}));
         assert_eq!(peek["newest_first"][0]["kind"], "steer_pending", "{peek}");
+        let every = call(&d, "cli", "peek_session", json!({}));
+        assert_eq!(
+            every["running"],
+            json!([{"session": group, "chat": "imessage group \"Book club\"", "for_s": 0}]),
+            "every other turn in flight, however little it has said: {every}"
+        );
 
         release_tx.send(()).unwrap();
         group_turn.join().unwrap();
@@ -2576,6 +2602,12 @@ fn peek_shows_a_chats_recent_sends_and_who_sent_them() {
     );
 }
 
+/// What the board's `track_promise` call returns: every open ask and promise, in full.
+fn listed(d: &Daemon) -> String {
+    let all = call(d, "cli:list", "track_promise", json!({"action": "list"}));
+    all.as_str().unwrap().to_string()
+}
+
 /// Runs one tool call in `session` with Family trust and returns its result.
 fn call(d: &Daemon, session: &str, tool: &str, input: serde_json::Value) -> serde_json::Value {
     call_as(d, session, Trust::Family, tool, input)
@@ -2647,8 +2679,8 @@ fn a_family_request_with_only_a_short_title_never_guesses_the_target() {
     let other = call_as(&d, "a2a:other", Trust::Friend, "family_request", check);
     assert!(other.is_string() && !other.to_string().contains("Orchard"));
     assert_eq!(
-        call(&d, "owner", "family_request", json!({}))["pending"],
-        json!([id])
+        call(&d, "owner", "family_request", json!({}))["pending"][0]["id"],
+        id
     );
 }
 
@@ -3170,13 +3202,13 @@ fn the_board_shows_notes_a_persons_chat_has_not_read() {
         .lines()
         .filter(|l| l.contains("not read yet"))
         .collect();
-    let since = format!("\"since\": {first}}}");
+    let call = json!({"since": first, "session": chat});
     assert_eq!(lines.len(), 1, "{seen}");
+    assert!(lines[0].contains(": 2, the oldest 4h"), "{seen}");
     assert!(
-        lines[0].starts_with("- 2 notes from your other sessions, the oldest 4h"),
+        lines[0].contains(&format!("`peek_session {call}`")),
         "{seen}"
     );
-    assert!(lines[0].ends_with(&since), "{seen}");
     // Its words can be private, so whoever is below Family doesn't see that it waits.
     assert!(!board("mcp:guest", Trust::Friend).contains("not read yet"));
     // Its own turn reads them, and then none waits.
@@ -3706,6 +3738,8 @@ fn guidance_for_an_idle_session_is_there_when_its_next_turn_starts() {
     assert_eq!(out["steered"], "a2a:peer", "{out}");
     let seen = out["seen"].as_str().unwrap();
     assert!(seen.starts_with("when it next runs"), "{out}");
+    // A note to an idle chat has been taken for a message to the person in it.
+    assert!(seen.contains("sent nothing"), "{out}");
     for _ in 0..2 {
         let model = Recording(Mutex::new(Vec::new()));
         d.run_turn(&TurnRequest::new("a2a:peer", "so?"), &model)
@@ -3964,7 +3998,13 @@ fn a_running_turn_sees_what_another_session_sent_before_its_next_step() {
     let news = seen[1].messages.last().unwrap().text();
     assert!(news.contains(ouro_mind::now::NEWS_PREFIX), "{news}");
     assert!(
-        news.contains(&text) && news.contains("chat with Pat"),
+        news.contains("chat with Pat") && news.contains(": \"planplan"),
+        "{news}"
+    );
+
+    // It is a gist, and the news says what reads the whole of it.
+    assert!(
+        !news.contains("joint text") && news.contains("`peek_session` reads"),
         "{news}"
     );
 
@@ -3983,11 +4023,11 @@ fn a_running_turn_sees_what_another_session_sent_before_its_next_step() {
     let mut req = TurnRequest::new("a2a:control", "what changed?");
     req.trust = Trust::Family;
     d.run_turn(&req, &control).unwrap();
-    assert!(turn_context(&control.0.lock().unwrap()[0]).contains(&next));
+    assert!(turn_context(&control.0.lock().unwrap()[0]).contains("\"CEDAR27 detail"));
 }
 
 #[test]
-fn a_first_look_quotes_each_chats_newest_and_says_where_the_rest_are() {
+fn each_look_gives_a_chats_newest_and_says_where_the_ones_before_it_are() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let clock = Arc::new(ManualClock::new(T1430));
@@ -4009,26 +4049,25 @@ fn a_first_look_quotes_each_chats_newest_and_says_where_the_rest_are() {
         first.contains("\"send 8\"") && !first.contains("\"send 7\""),
         "{first}"
     );
-    let rest = format!(
-        "- 8 earlier: peek_session {{\"session\": \"imessage:{GROUP}\", \"until\": \"notice:n:8\"}}"
-    );
-    assert!(first.contains(&rest), "{first}");
+    let earlier =
+        |n: usize| format!("; {n} earlier: `peek_session {{\"session\":\"imessage:{GROUP}\"}}`");
+    assert!(first.contains(&earlier(8)), "{first}");
 
     delivered(&d, "notice:n:10", GROUP, "send 10");
     let long = format!("send 11 {}the end", "and more ".repeat(2_000));
     delivered(&d, "notice:n:11", GROUP, &long);
     let second = look("two");
     assert!(
-        second.contains("\"send 10\"") && second.contains(&format!("\"{long}\"")),
-        "a later look quotes everything new: {second}"
+        second.contains("\"send 11 and more") && second.contains(&earlier(1)),
+        "{second}"
     );
     assert!(
-        !second.contains("send 8") && !second.contains(" earlier"),
+        !second.contains("the end") && !second.contains("\"send 10\""),
         "{second}"
     );
     let third = look("three");
     assert!(
-        third.contains(&long) && !third.contains("send 10"),
+        third.contains("\"send 11 and more") && !third.contains(" earlier"),
         "the chat's last send stays: {third}"
     );
 }
@@ -4104,23 +4143,23 @@ fn only_a_turn_that_was_saved_whole_has_read_the_board() {
 
     let down = Down(Mutex::new(Vec::new()));
     d.run_turn(&req(Trust::Family), &down).unwrap_err();
-    assert!(turn_context(&down.0.lock().unwrap()[0]).contains(&long(1)));
+    let both = |board: String| {
+        let told = board.contains("\"send 2 xxx") && board.contains("; 1 earlier: ");
+        assert!(told, "{board}");
+    };
+    both(turn_context(&down.0.lock().unwrap()[0]));
     // Someone else's turn in the session hasn't read these messages either.
     let friend = Recording(Mutex::new(Vec::new()));
     d.run_turn(&req(Trust::Friend), &friend).unwrap();
     let gist = turn_context(&friend.0.lock().unwrap()[0]);
     assert!(
-        !gist.contains(&long(2)) && !gist.contains("peek_session"),
+        !gist.contains("send 2") && !gist.contains("peek_session"),
         "{gist}"
     );
 
     let model = Recording(Mutex::new(Vec::new()));
     d.run_turn(&req(Trust::Family), &model).unwrap();
-    let board = turn_context(&model.0.lock().unwrap()[0]);
-    assert!(
-        board.contains(&long(1)) && board.contains(&long(2)),
-        "{board}"
-    );
+    both(turn_context(&model.0.lock().unwrap()[0]));
 }
 
 #[test]
@@ -4320,13 +4359,21 @@ fn a_chat_a_friend_reads_does_not_get_an_unlinked_send() {
     ]
     .each_ref()
     .map(turn_context);
-    assert!(family.contains("home/private (updated 1h ago)"), "{family}");
-    for board in &restricted {
-        assert!(!board.contains("home/private"), "{board}");
+    for line in [
+        "nothing I can see running on them or set to wake me: 1 (",
+        "- open asks: 1. ",
+        "- done, not told: 1. ",
+        "- promises due soon or with nothing keeping them: 1",
+    ] {
+        assert!(family.contains(line), "missing {line}: {family}");
+        for board in &restricted {
+            assert!(!board.contains(line.split(':').next().unwrap()), "{board}");
+        }
     }
+    // What only Family may read, in the opening or behind the call it names.
+    let family = format!("{family}\n{}", listed(&d));
     for marker in [
         "xxx",
-        "the end",
         "words-ASK41",
         "step-ASK41",
         "title-DUE42",
@@ -4413,7 +4460,8 @@ fn the_heartbeat_feels_its_body_and_counts_what_it_caught() {
         "{same}"
     );
     assert!(
-        same.contains("promise p-soon") && !same.contains("call rest"),
+        same.contains("nothing keeping them: 2, 1 of them due today")
+            && !same.contains("call rest"),
         "{same}"
     );
     assert_eq!(arc.counter("inner.noticed.friction").unwrap(), 1);

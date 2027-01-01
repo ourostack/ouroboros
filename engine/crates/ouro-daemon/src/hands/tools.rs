@@ -42,11 +42,11 @@ use crate::signed_in::SignedIn;
 use child_calls::ChildCalls;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
-    ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_EPISODES,
-    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, Mark,
-    Moment, MomentKind, QUERYABLE_TABLES, QueryOptions, SideEffectAttempt, Span, TABLES_IN_WORDS,
-    TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc, inspect_db_stats,
-    query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
+    ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_EPISODES, KIND_OBLIGATIONS,
+    KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind,
+    QUERYABLE_TABLES, QueryOptions, SideEffectAttempt, SideEffectWithPayloadOutcome, Span,
+    TABLES_IN_WORDS, TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc,
+    inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -55,10 +55,10 @@ use ouro_core::subagent::{NarrowedTools, stopped_short};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
 use ouro_core::{
-    AS_SAID, Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelExecutor,
-    OsRng, Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec,
-    SubagentState, SubagentStatus, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome, Trust, Usage, deed, random_hex,
+    AS_SAID, AS_SEEN, Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError,
+    ModelExecutor, OsRng, Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner,
+    SubagentSpec, SubagentState, SubagentStatus, ToolCall, ToolContext, ToolDescriptor,
+    ToolExecutor, ToolOutcome, Trust, Usage, deed, random_hex,
 };
 use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
@@ -67,7 +67,7 @@ use ouro_hands::{
     JobManager, PatchTools, Place, SearchHit, SearchKeyProvider, ShellTools, VisionTools,
     WebSearchTools, WebTools,
 };
-use ouro_mind::{DeskKind, DeskRecord};
+use ouro_mind::{ContextBudget, DeskKind, DeskRecord};
 use ouro_providers::{
     BuildContext, CopilotProvider, ProviderSettings, TransportConfig, UreqTransport,
 };
@@ -194,6 +194,13 @@ fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
 }
 
 const ALREADY_HANDED: &str = "already handed over by this same call; don't resend it";
+
+/// Why a job's message to a chat went nowhere.
+fn nobody_to_tell(sense: &str, conversation_id: &str) -> String {
+    format!(
+        "nothing was sent: nobody you know has written in {conversation_id} on {sense}, and it isn't named after anyone in your friends. Give what you have to the chat that asked for this job, or use a chat where the person has written"
+    )
+}
 
 /// What `send_message` says of a message the turn running in that chat was given to say.
 fn handed_over(sense: &str, conversation_id: &str, note: &str) -> String {
@@ -727,7 +734,7 @@ impl DaemonTools {
             } else if running {
                 "before its running turn's next step, after the calls it has already decided on (`urgent` puts a note ahead of those); nobody in the chat sees it"
             } else {
-                "when it next runs; nobody in the chat sees it"
+                "when it next runs. This started no turn and sent nothing: nobody in the chat sees it, and this note won't wake it. If a person should get something now, send it to them yourself with `send_message`"
             },
             "check": match listed {
                 Ok(()) => "peek_session shows steer_pending until read, then steer_delivered; steer_undelivered means a refused turn never read it".into(),
@@ -1238,6 +1245,17 @@ impl DaemonTools {
                 out["chat"] = json!(chat);
             }
         }
+        if session.is_none() {
+            let others = running.iter().filter(|t| t.session_id != ctx.session_id);
+            let others = others.map(|t| {
+                json!({
+                    "session": t.session_id,
+                    "chat": labels.session(&t.session_id).name,
+                    "for_s": now.saturating_sub(t.started_ms) / 1000,
+                })
+            });
+            out["running"] = others.collect();
+        }
         if let Some(session) = session.as_ref().filter(|_| out_of_date.is_none()) {
             out["running"] = running
                 .iter()
@@ -1350,6 +1368,34 @@ impl DaemonTools {
             }
         }
         let host = self.connected_host(sense)?;
+        // What a handed-off job has for a person's chat goes in that chat, for its turn to say.
+        // One an older version sent or handed over goes on as it began.
+        let unsent = || -> ouro_arc::Result<bool> {
+            Ok(host.store().get_side_effect(&idempotency_key)?.is_none()
+                && !host.was_handed(sense, &idempotency_key)?)
+        };
+        if attachments.is_empty()
+            && sense != receipts::PEERS
+            && crate::heart::hand_off::of_job(host.store(), &ctx.session_id)
+            && unsent().map_err(|e| e.to_string())?
+        {
+            let asked = crate::heart::hand_off::asked_in(
+                host.store(),
+                &ctx.session_id,
+                sense,
+                conversation_id,
+            );
+            let mut asked = asked
+                .or_else(|| host.person_in(sense, conversation_id))
+                .ok_or_else(|| nobody_to_tell(sense, conversation_id))?;
+            if let Some(id) = to.in_reply_to {
+                asked.transport_meta["reply_to"] = json!({"message_id": id});
+            }
+            let (from, trust) = (&ctx.session_id, ctx.trust);
+            host.put_in_chat(sense, &asked, from, trust, &idempotency_key, text)?;
+            let note = "it goes in that chat, and what's said there is decided there";
+            return Ok(handed_over(sense, conversation_id, note));
+        }
         if sense == IMESSAGE_SENSE && made_here && ctx.subagent_depth == 0 && !ctx.approved {
             bind_imessage_call(
                 host.store(),
@@ -1722,8 +1768,20 @@ impl DaemonTools {
         // The voice holds the call by itself only for somebody who stays with it, and another
         // machine's turn can't.
         let follows = made_here && host.offers(VOICE_SENSE, ActionName::VoiceFollow);
-        let began = store.begin_side_effect(&attempt, self.clock.now_ms());
-        if let AttemptOutcome::Existing(earlier) = began.map_err(|e| e.to_string())? {
+        // Who was called and why, for the turn that hears them ring back.
+        let call = json!({"to": to, "purpose": purpose});
+        let began =
+            store.begin_side_effect_with_payload(&attempt, &call, None, self.clock.now_ms());
+        let earlier = match began.map_err(|e| e.to_string())? {
+            SideEffectWithPayloadOutcome::Started { .. } => None,
+            SideEffectWithPayloadOutcome::Existing { record, .. } => Some(record),
+            SideEffectWithPayloadOutcome::PayloadConflict { .. } => {
+                return Err(
+                    "the record of this call doesn't match it, so nobody was called".into(),
+                );
+            }
+        };
+        if let Some(earlier) = earlier {
             let Some(mut receipt) = earlier.receipt else {
                 let unsure = "this call was tried before and nothing says how it ended; the phone may have rung";
                 if !follows {
@@ -1906,13 +1964,17 @@ impl DaemonTools {
                 }
                 Some("over") => {
                     questions().remove(id);
-                    let over = json!({
+                    let mut over = json!({
                         "call_id": id,
                         "outcome": "over",
                         "said": news["said"],
                         "seconds": news["seconds"],
                         "ended_by": news["ended_by"],
                     });
+                    if let Some(unheard) = news["unheard"].as_str().filter(|what| !what.is_empty())
+                    {
+                        over["note"] = json!(format!("they may not have heard {unheard}"));
+                    }
                     if let Some(key) = news["key"].as_str() {
                         let _ = host.store().record_receipt(key, &over, self.clock.now_ms());
                     }
@@ -2256,6 +2318,8 @@ impl DaemonTools {
                 friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref())
             {
                 result["issue"] = issue;
+            } else if let Some(issue) = friction_issue::pending(&self.bundle_root, &result) {
+                result["issue"] = issue;
             }
             return Ok(self.friction_receipt(result));
         }
@@ -2296,16 +2360,21 @@ impl DaemonTools {
                 if self.redactor.redact(title) != title || self.redactor.redact(body) != body {
                     friction_issue::local("Remove secrets from public_title and public_body.")
                 } else {
-                    let product = friction_issue::product(component, &self.builtins);
-                    friction_issue::file(&self.bundle_root, &result, &desk, product, title, body)
+                    let text = friction_issue::Text {
+                        product: friction_issue::product(component, &self.builtins),
+                        title,
+                        body,
+                    };
+                    let now_ms = || self.clock.now_ms();
+                    friction_issue::file(&self.bundle_root, &result, &desk, &now_ms, Some(text))
                 }
             }
             (Some(_), Some(_)) => friction_issue::local(
                 "Use a top-level Family-only session on the machine offering this problem.",
             ),
-            _ => {
+            _ => friction_issue::pending(&self.bundle_root, &result).unwrap_or_else(|| {
                 friction_issue::local("To file publicly, supply both public_title and public_body.")
-            }
+            }),
         };
         if issue["url"].is_string() {
             result.as_object_mut().map(|r| r.remove("linked_issue"));
@@ -2577,8 +2646,9 @@ impl ToolExecutor for DaemonTools {
                             "description": "Any file by absolute path (Family trust), up to 25 MiB each. Teams takes only pictures. A2A takes up to 10 files totaling 512 KiB with the caption. Older peers get just the text; check `attachment_error`.",
                             "items": {
                                 "type": "object",
-                                "required": ["path"],
+                                "required": [AS_SEEN, "path"],
                                 "properties": {
+                                    AS_SEEN: {"type": "string", "description": "Before this call, open the file as they will. Write what stands out in it as different from the rest of it, from the other files or from what `text` says, and the question they'd ask on seeing that, in their words. Answer the question in `text`, even if only to say you don't know yet, or put the file right first. If nothing stands out, write \"none\" and leave `text` as it was. If you can't open the file, write what you checked instead."},
                                     "path": {"type": "string", "description": "Absolute path of the file, for example a photo you received or an image you saved in the workspace."},
                                     "name": {"type": "string", "description": "Optional file name the recipient sees; the file's own name by default."},
                                     "mime": {"type": "string", "description": "Optional type, used only when the file's bytes don't show it."}
@@ -2682,7 +2752,7 @@ impl ToolExecutor for DaemonTools {
                 json!({
                     "type": "object",
                     "properties": {
-                        "session": {"type": "string", "description": "The session, by its name or its id on the now board. A name several share means the one newest on your board; the result lists the rest in `same_name`. Leave it out to read every session together."},
+                        "session": {"type": "string", "description": "The session, by its name or its id on the now board. A name several share means the one newest on your board; the result lists the rest in `same_name`. Leave it out to read every session together, with each other turn in flight under `running`."},
                         "since": {"type": "string", "description": "From here on: a time (`2026-12-22T00:13:00Z`) or a message id. From the beginning by default."},
                         "until": {"type": "string", "description": "Before here: a time or a message id. Now by default."},
                         "limit": {"type": "integer", "minimum": 1, "description": "How many; 20 by default."},
@@ -3294,7 +3364,7 @@ fn outbound_files(value: &Value) -> Result<Vec<OutboundFile>, String> {
         Value::Array(items) => items,
         _ => {
             return Err(
-                "`attachments` must be a list of files, like [{\"path\": \"/full/path/photo.jpg\"}]"
+                "`attachments` must be a list of files, like [{\"as_seen\": \"One face is cut off: why?\", \"path\": \"/full/path/photo.jpg\"}]"
                     .into(),
             );
         }
@@ -3536,6 +3606,7 @@ pub fn build_base_tools_with_credentials(
     .with_reader(spec.reader);
     let skill_tools = SkillTools::new(spec.skills);
     let cards = cards_of(Arc::clone(&spec.store), spec.bundle_root.to_path_buf());
+    let wakes = crate::heart::hand_off::wakes_of(Arc::clone(&spec.store));
     let store = Arc::clone(&spec.store);
     let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));
     let fs = FsTools::new(place.clone());
@@ -3549,7 +3620,8 @@ pub fn build_base_tools_with_credentials(
     .with_overflow_dir(overflow_dir)
     .with_redactor(Arc::clone(&spec.redactor))
     .with_clock(Arc::clone(&spec.clock))
-    .with_cards(cards);
+    .with_cards(cards)
+    .with_wakes(wakes);
     let web = WebTools::new().with_agent_name(&agent_name);
     let mut web_search = WebSearchTools::new()
         .with_agent_name(&agent_name)
@@ -3621,6 +3693,7 @@ pub struct DaemonSubagentRuntime {
     pub telemetry: Arc<dyn TelemetrySink>,
     pub store: Arc<ArcStore>,
     pub bundle_root: PathBuf,
+    pub context_budget: ContextBudget,
     pub base: TurnConfig,
     pub max_depth: u32,
 }
@@ -3701,6 +3774,23 @@ fn run_child(
         rt.telemetry.as_ref(),
         rt.clock.as_ref(),
     );
+    let model = crate::TrimmingExecutor::new(
+        &model,
+        rt.context_budget.clone(),
+        &cfg.session_id,
+        rt.telemetry.as_ref(),
+        rt.clock.as_ref(),
+        crate::TurnGuard {
+            start: spec.context_slice.len(),
+            attempts: Vec::new(),
+            evidence_first: false,
+        },
+        (
+            cfg.trust,
+            None,
+            crate::outbound_record::TakenSends::of(&spec.context_slice),
+        ),
+    );
     let deps = TurnDeps {
         model: &model,
         tools: &child_tools,
@@ -3732,9 +3822,7 @@ fn run_child(
             ..TurnObserver::default()
         },
     );
-    // A sub-agent can't wait for an approval: only a finished one has dealt with its jobs.
-    let finished = matches!(result, Ok(TurnOutcome::Completed { .. }));
-    own_jobs.end(&history, finished);
+    own_jobs.end(&history);
     let evidence_refs = successful_tool_ids(&history);
     let (status, summary, usage) = match result {
         Ok(TurnOutcome::Completed { text, usage, .. }) => (SubagentStatus::Completed, text, usage),
@@ -3839,6 +3927,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         cfg.token_budget = spec.max_tokens;
         cfg.deadline_ms = spec.timeout_ms.map(|ms| now.saturating_add(ms));
 
+        let (message, session) = (cfg.message.clone(), cfg.session_id.clone());
         let rt = Arc::clone(&self.rt);
         let children = Arc::clone(&self.children);
         let child_id = id.clone();
@@ -3864,6 +3953,11 @@ impl SubagentSpawner for DaemonSubagentSpawner {
                     let why = format!("the sub-agent hit a bug and stopped: {said}");
                     ended(SubagentStatus::Interrupted, why)
                 });
+                if let Some(message) = message
+                    && result.status != SubagentStatus::Completed
+                {
+                    message.lost(&session);
+                }
                 let finished_at = rt.clock.now_ms();
                 rt.telemetry.emit(
                     TelemetryEvent::new("subagents", "subagent_finished", Level::Info, finished_at)

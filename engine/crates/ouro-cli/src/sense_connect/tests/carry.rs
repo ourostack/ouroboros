@@ -231,6 +231,26 @@ fn a_phone_line_comes_with_the_speech_model_it_had() {
 }
 
 #[test]
+fn a_phone_line_comes_with_what_held_its_calls() {
+    for model in ["gpt-realtime-2.1", "none"] {
+        let old = Phones::new(vec![number(1, json!({}))]);
+        let listen = free();
+        let had = Line {
+            realtime_model: Some(model),
+            ..line(&listen)
+        };
+        assert_eq!(old.connect(&both(), &had).0, "done");
+        let mut new = Phones::new(vec![number(1, json!({"voice_url": ANSWER}))]);
+        new.mac = new.mac.alone();
+        new.mac.needs_a_restart(2);
+        let (said, states) = new.mac.bring(&[&VOICE], &[old.mac.record(&VOICE)]);
+        assert_eq!(states, ["voice here"], "{said}");
+        let talks = new.mac.job_of("voice").contains(&"--talks".into());
+        assert_eq!(talks, model != "none");
+    }
+}
+
+#[test]
 fn a_phone_line_already_here_keeps_its_own_speech_model() {
     let old = Phones::new(vec![number(1, json!({}))]);
     let listen = free();

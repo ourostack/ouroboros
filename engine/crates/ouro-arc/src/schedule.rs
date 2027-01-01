@@ -1082,9 +1082,10 @@ fn parse_task_record(rec: Record) -> Option<(ScheduledTask, u64)> {
         .map(|task| (task, rec.generation))
 }
 
-/// The index `inbound_activity` answers it.
+/// The index `inbound_activity` answers it. What another session put in a chat is nobody's message.
 const ACTIVITY_SQL: &str = "SELECT max(received_at_ms) FROM inbound_journal \
-     WHERE received_at_ms > ?1 AND json_type(payload, '$.sense_id') IS NOT NULL";
+     WHERE received_at_ms > ?1 AND json_type(payload, '$.sense_id') IS NOT NULL \
+     AND json_type(payload, '$.params.transport_meta.relay') IS NULL";
 
 fn parse_receipt_record(rec: Record) -> Option<HabitReceipt> {
     let mut receipt = serde_json::from_value::<HabitReceipt>(rec.body).ok()?;
@@ -1413,11 +1414,15 @@ impl ArcStore {
         self.transaction(|tx| {
             let here = remembered(tx)?;
             // A monitor's wake is for the machine whose job or events it watches, and a handed-off
-            // job is told of only by the machine it was handed off on.
+            // job is told of only by the machine it was handed off on. A request for Family is on
+            // the machine it was left on and no other.
             let watched_elsewhere = |t: &ScheduledTask| {
                 let elsewhere = t.machine_id.is_some() && here.is_some() && t.machine_id != here;
                 let kept = |kind| matches!(tx.get_record(kind, &t.id), Ok(Some(_)));
-                elsewhere && (kept(KIND_JOB_MONITORS) || kept(crate::jobs::KIND_HAND_OFFS))
+                elsewhere
+                    && (kept(KIND_JOB_MONITORS)
+                        || kept(crate::jobs::KIND_HAND_OFFS)
+                        || crate::family_requests::reviews_request(tx, &t.id).unwrap_or(true))
             };
             let mut candidates: Vec<(ScheduledTask, u64)> = tx
                 .list_records(KIND_SCHEDULED_TASKS)?

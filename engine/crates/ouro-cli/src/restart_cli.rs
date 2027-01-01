@@ -9,7 +9,7 @@ use crate::{
     ControlClient, ExecResult, Parsed, TOOL_NAME, failure, flag, live_client_for, next_step,
     read_descriptor,
 };
-use ouro_core::ouro_cli::{agent_word, shell_word};
+use ouro_core::ouro_cli::{agent_word, path_word, shell_word};
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::Daemon;
 use ouro_daemon::heart::launchd::{self, Runner};
@@ -575,7 +575,7 @@ impl Restart<'_> {
     fn doctor(&self) -> String {
         format!(
             "{TOOL_NAME} doctor --bundle {} --json",
-            self.bundle.display()
+            path_word(self.bundle)
         )
     }
 

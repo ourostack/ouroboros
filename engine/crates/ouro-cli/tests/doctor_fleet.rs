@@ -379,6 +379,11 @@ fn one_sense_is_only_checked_where_it_runs() {
             "{text}"
         );
     }
+    for other in [&["--all"][..], &["--fix"], &["--tell", "someone"]] {
+        let (code, text) = doctor(h, &[&["--moved"][..], other].concat());
+        assert_eq!(code, 2, "{text}");
+        assert!(text.contains("`--moved` can't be combined with"), "{text}");
+    }
 }
 
 /// A run of the fleet's doctor with a `gh` of its own first on its `PATH`, which stands in for

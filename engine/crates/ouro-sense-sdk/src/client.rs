@@ -161,7 +161,7 @@ pub trait SenseHandler: Send + Sync + 'static {
     /// A live round trip to the plugin's service that messages no person (`doctor --probe`),
     /// answering in plain words what it proved. Senses without one keep this default.
     fn probe(&self) -> Result<String, RpcError> {
-        Err(RpcError::new(code::UNSUPPORTED, "no round trip to try"))
+        Err(RpcError::new(code::UNSUPPORTED, crate::protocol::NO_PROBE))
     }
 
     /// Puts right the plugin's own wiring to its service (`doctor --fix`) and says what it
@@ -222,6 +222,8 @@ struct Shared {
     handler: Arc<dyn SenseHandler>,
     telemetry: Arc<dyn TelemetrySink>,
     stop: AtomicBool,
+    /// See [`SenseClient::hurry`].
+    hurried: AtomicBool,
     state: Mutex<State>,
     changed: Condvar,
     counters: Mutex<BTreeMap<String, u64>>,
@@ -265,10 +267,15 @@ impl Shared {
     }
 
     fn sleep_or_stop(&self, d: Duration) {
-        let deadline = Instant::now() + d;
+        let from = Instant::now();
         let mut st = lock(&self.state);
         while !self.stop.load(Ordering::SeqCst) {
             let now = Instant::now();
+            let wait = match self.hurried.load(Ordering::SeqCst) {
+                true => d.min(self.config.reconnect.base),
+                false => d,
+            };
+            let deadline = from + wait;
             if now >= deadline {
                 return;
             }
@@ -308,6 +315,7 @@ impl SenseClient {
             changed: Condvar::new(),
             counters: Mutex::new(BTreeMap::new()),
             stop: AtomicBool::new(false),
+            hurried: AtomicBool::new(false),
             config,
             handler,
             telemetry,
@@ -433,6 +441,14 @@ impl SenseClient {
         } else {
             Err(ClientError::Disconnected)
         }
+    }
+
+    /// Reconnects at the shortest wait from now on, also if a longer one has begun. For a sense that
+    /// is about to stop and has something left to tell a host that may just have come back.
+    pub fn hurry(&self) {
+        let _state = lock(&self.shared.state);
+        self.shared.hurried.store(true, Ordering::SeqCst);
+        self.shared.changed.notify_all();
     }
 
     /// Stops reconnecting, closes the active connection and joins the worker.
