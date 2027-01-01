@@ -561,7 +561,7 @@ fn a_message_that_joins_a_burst_written_apart_is_held_against_the_main_chat() {
     written("m2", None);
     clock.settle();
     gate.wait_reached(1);
-    let several = rig.host.reads_several_threads("chat-dm:c1");
+    let others = rig.host.other_threads("chat-dm:c1");
     let first = opened.lock().unwrap()[0].clone();
     assert!(
         first.contains("[message m1") && first.contains("[message m2"),
@@ -570,7 +570,11 @@ fn a_message_that_joins_a_burst_written_apart_is_held_against_the_main_chat() {
     written("m3", Some("t1"));
     written("m4", None);
     gate.release();
-    assert!(several);
+    assert_eq!(others.len(), 1);
+    assert!(
+        others[0].contains("reply_to:") && others[0].contains("m2"),
+        "{others:?}"
+    );
     assert!(rig.host.wait_idle(T));
     let heard = heard.lock().unwrap();
     let noted: Vec<_> = (heard.iter())

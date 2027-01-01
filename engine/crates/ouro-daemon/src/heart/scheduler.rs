@@ -2391,9 +2391,9 @@ impl BackgroundScheduler {
                 .daemon
                 .sense_host()
                 .and_then(|host| host.direct_recipient(sense, chat));
-            let clock = recipient.and_then(|id| {
+            let clock = recipient.and_then(|(id, owner)| {
                 let rhythm = crate::local_time::rhythm(self.daemon.bundle().root(), &id);
-                crate::local_time::clock(now_ms, &rhythm, false)
+                crate::local_time::clock(now_ms, &rhythm, owner)
             });
             prompt.push_str("\nRecipient's local time: ");
             match clock {

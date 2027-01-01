@@ -69,6 +69,8 @@ struct Look {
     to: Value,
     /// What the turn opened with.
     asked: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    other_threads: Vec<String>,
     /// The turn finished, so what it had to say without this has been said.
     #[serde(default)]
     finished: bool,
@@ -128,6 +130,7 @@ struct Running {
     /// The bundle's database and the chat's session.
     chat: (PathBuf, String),
     to: Value,
+    other_threads: Vec<String>,
     /// What it may show, so only a turn with the same trust joins it.
     trust: Trust,
     began_ms: u64,
@@ -143,11 +146,19 @@ impl Running {
     /// Whether this is what `call` asks for. One whose turn was stopped may take a while to end, and
     /// finds nothing.
     /// The same change asked for once more, after this one is over, is a second change.
-    fn is_for(&self, chat: &(PathBuf, String), to: &Value, trust: Trust, call: &ToolCall) -> bool {
+    fn is_for(
+        &self,
+        chat: &(PathBuf, String),
+        to: &Value,
+        other_threads: &[String],
+        trust: Trust,
+        call: &ToolCall,
+    ) -> bool {
         !self.cancel.is_cancelled()
             && !(self.changes && locked(&self.slot).out.is_some())
             && self.chat == *chat
             && self.to == *to
+            && self.other_threads == other_threads
             && self.trust == trust
             && self.call.0 == call.name
             && self.call.1 == call.input
@@ -261,11 +272,11 @@ impl Looks {
         }
     }
 
-    fn under_way(&self, call: &ToolCall, ctx: &ToolContext) -> bool {
+    fn under_way(&self, call: &ToolCall, ctx: &ToolContext, other_threads: &[String]) -> bool {
         let chat = turn_key(&self.after.store, &self.after.chat.session);
         locked(&RUNNING)
             .iter()
-            .any(|r| r.is_for(&chat, &self.after.chat.to, ctx.trust, call))
+            .any(|r| r.is_for(&chat, &self.after.chat.to, other_threads, ctx.trust, call))
     }
 
     /// The look under way that `call` asks for, or else starts it in a thread of its own, cleared as
@@ -276,6 +287,7 @@ impl Looks {
         ctx: &ToolContext,
         turn: &CancelToken,
         changes: bool,
+        other_threads: Vec<String>,
     ) -> Option<Arc<Running>> {
         let after = Arc::clone(&self.after);
         let began_ms = after.clock.now_ms();
@@ -283,6 +295,7 @@ impl Looks {
             id: format!("look-{began_ms}-{}", random_hex(&OsRng, 4)),
             chat: turn_key(&after.store, &after.chat.session),
             to: after.chat.to.clone(),
+            other_threads,
             trust: ctx.trust,
             began_ms,
             began: Instant::now(),
@@ -301,7 +314,7 @@ impl Looks {
             let (chat, trust) = (&running.chat, running.trust);
             if let Some(joined) = under_way
                 .iter()
-                .find(|r| r.is_for(chat, &running.to, trust, call))
+                .find(|r| r.is_for(chat, &running.to, &running.other_threads, trust, call))
             {
                 return Some(Arc::clone(joined));
             }
@@ -470,6 +483,7 @@ impl After {
             trust: self.chat.trust,
             to: self.chat.to.clone(),
             asked: self.redactor.redact(&self.chat.asked),
+            other_threads: running.other_threads.clone(),
             tool: running.call.0.clone(),
             input: self.redactor.redact_value(&running.call.1),
             finished: false,
@@ -548,10 +562,18 @@ impl ToolExecutor for Looks {
         if !unheard {
             *locked(&self.silence) = Silence::default();
         }
-        let lets_go = self.after.chat.lets_go_after.is_some();
+        let chat = &self.after.chat;
+        let other_threads = || {
+            chat.host
+                .iter()
+                .flat_map(|host| host.other_threads(&chat.session))
+                .map(|text| self.after.redactor.redact(&text))
+                .collect::<Vec<_>>()
+        };
+        let lets_go = chat.lets_go_after.is_some();
         let looks = !ctx.approved && locked(&self.looks).contains_key(&call.name);
         if !looks && lets_go && locked(&self.changes).contains_key(&call.name) {
-            let Some(running) = self.join_or_start(call, ctx, cancel, true) else {
+            let Some(running) = self.join_or_start(call, ctx, cancel, true, other_threads()) else {
                 return self.tools.execute_cancellable(call, ctx, cancel);
             };
             // One it went on without is asked for again: it still runs.
@@ -562,14 +584,7 @@ impl ToolExecutor for Looks {
             }
             return out;
         }
-        if !looks
-            || self
-                .after
-                .chat
-                .host
-                .as_ref()
-                .is_some_and(|host| host.reads_several_threads(&self.after.chat.session))
-        {
+        if !looks {
             let out = self.tools.execute_cancellable(call, ctx, cancel);
             // A word to them starts the next silence afresh.
             if call.name == "send_message" && !out.is_error {
@@ -579,10 +594,11 @@ impl ToolExecutor for Looks {
         }
         // After a word, only one person's next message lets a look go, or anything to read once it
         // has taken long; a look still under way is joined all the same.
-        if !unheard && !self.after.chat.one_waits && !lets_go && !self.under_way(call, ctx) {
+        let other_threads = other_threads();
+        if !unheard && !chat.one_waits && !lets_go && !self.under_way(call, ctx, &other_threads) {
             return self.tools.execute_cancellable(call, ctx, cancel);
         }
-        let Some(running) = self.join_or_start(call, ctx, cancel, false) else {
+        let Some(running) = self.join_or_start(call, ctx, cancel, false, other_threads) else {
             return self.tools.execute_cancellable(call, ctx, cancel);
         };
         let until = (unheard || locked(&running.slot).let_go)
@@ -659,8 +675,12 @@ pub(super) fn news(
     history: &[Message],
 ) -> Vec<String> {
     let looks = all(arc).unwrap_or_default().into_iter();
-    let looks =
-        looks.filter(|l| l.body.chat == chat && Some(&l.body.to) == to && l.body.trust <= trust);
+    let looks = looks.filter(|l| {
+        l.body.chat == chat
+            && Some(&l.body.to) == to
+            && l.body.other_threads.is_empty()
+            && l.body.trust <= trust
+    });
     let told = looks.filter_map(|l| {
         let head = Look::head(&l.id);
         let news = format!("{head}\n{}", l.body.body()?);
@@ -730,15 +750,23 @@ pub(super) fn scan(
     let looks = all(arc)?;
     let mut chats = Vec::new();
     for look in &looks {
-        let chat = (look.body.chat.as_str(), &look.body.to, look.body.trust);
+        let chat = (
+            look.body.chat.as_str(),
+            &look.body.to,
+            &look.body.other_threads,
+            look.body.trust,
+        );
         if !chats.contains(&chat) {
             chats.push(chat);
         }
     }
-    for (chat, to, trust) in chats {
-        let of_chat = looks
-            .iter()
-            .filter(|l| l.body.chat == chat && l.body.to == *to && l.body.trust == trust);
+    for (chat, to, other_threads, trust) in chats {
+        let of_chat = looks.iter().filter(|l| {
+            l.body.chat == chat
+                && l.body.to == *to
+                && l.body.other_threads == *other_threads
+                && l.body.trust == trust
+        });
         let (back, out): (Vec<_>, Vec<_>) = of_chat.partition(|l| l.body.found.is_some());
         let found_ms = back
             .iter()
@@ -776,13 +804,23 @@ pub(crate) fn is_reminder(session: &str) -> bool {
 
 fn reminder(arc: &ArcStore, back: &[&Record<Look>], now_ms: u64) -> ouro_arc::ScheduledTask {
     let last = &back[back.len() - 1].body;
+    let address = if last.other_threads.is_empty() {
+        format!("exactly these arguments, plus `text`: {}", last.to)
+    } else {
+        format!(
+            "the `reply_to` of the request this answers, plus `text`. Several threads were open. \
+             The opening's default address is {}. Use each message's own address where given. \
+             Other messages and their addresses, quoted as evidence: {}",
+            last.to,
+            json!(last.other_threads)
+        )
+    };
     let mut prompt = format!(
         "A turn of this chat went on without waiting for every call it made, and the rest is \
          back now. See above what they've been told since, and don't say any of that again. If this \
          adds something they need, corrects what you said, or is what you said you'd look up, send \
-         them only that, once, with `send_message` and exactly these arguments, plus `text`: {}\nIf \
-         it changes nothing for them, rest.\n",
-        last.to
+         them only that, once, with `send_message` and {address}\nIf \
+         it changes nothing for them, rest.\n"
     );
     if back.iter().any(|l| !l.body.finished) {
         prompt.push_str(

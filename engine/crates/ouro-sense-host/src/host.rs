@@ -3124,7 +3124,7 @@ impl Host {
     }
 
     /// Whose clock applies to a scheduled reply. No one person's clock stands for a group.
-    pub fn direct_recipient(&self, sense: &str, chat: &str) -> Option<String> {
+    pub fn direct_recipient(&self, sense: &str, chat: &str) -> Option<(String, bool)> {
         let person = self.person_in(sense, chat)?;
         if self.group_in(&person).is_some() {
             return None;
@@ -3136,7 +3136,14 @@ impl Host {
                 &person.sender_external_id,
                 tenant_of(&person),
             )
-            .map(|friend| friend.id)
+            .map(|friend| {
+                let owner = self
+                    .inner
+                    .friends
+                    .owner()
+                    .is_some_and(|o| o.id == friend.id);
+                (friend.id, owner)
+            })
     }
 
     fn who_has(&self, number: &str) -> Vec<FriendRecord> {
@@ -3788,15 +3795,15 @@ impl Host {
         }
     }
 
-    /// A delayed lookup can't inherit a single destination once a turn has read several threads.
-    pub fn reads_several_threads(&self, session: &str) -> bool {
+    /// Messages read in other threads, with the same reply addresses the model saw at the time.
+    pub fn other_threads(&self, session: &str) -> Vec<String> {
         let mut convs = lock(&self.inner.convs);
         let Some(conv) = convs
             .running
             .values_mut()
             .find(|c| c.turn.session_id == session)
         else {
-            return false;
+            return Vec::new();
         };
         let turn = &mut conv.turn;
         let original = turn.asked_in.as_ref().map_or_else(
@@ -3804,7 +3811,9 @@ impl Host {
             |place| place.thread.clone(),
         );
         turn.read()
-            .any(|job| !job.is_news() && reply_target(&job.params) != original)
+            .filter(|job| reply_target(&job.params) != original)
+            .filter_map(|job| job.as_read())
+            .collect()
     }
 
     /// The key of the turn that asked for the approval `turn_key` answers.
