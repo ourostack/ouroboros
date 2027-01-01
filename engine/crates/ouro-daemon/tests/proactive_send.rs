@@ -220,6 +220,14 @@ impl ModelExecutor for SeeingModel {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
+        // The quick question about the chat (`room.rs`) is no turn of its own.
+        if request.lane.as_str() == "inner" && request.tools.is_empty() {
+            let events = [
+                ouro_core::ModelEvent::TextDelta("B".into()),
+                ouro_core::ModelEvent::Stop(ouro_core::StopReason::EndTurn),
+            ];
+            return Ok(Box::new(events.into_iter().map(Ok)));
+        }
         self.requests.lock().unwrap().push(request.clone());
         let held = request
             .messages

@@ -344,6 +344,16 @@ class ModelMockTests(unittest.TestCase):
         self.assertTrue(entry["capabilities"]["supports"]["vision"])
         self.assertTrue(entry["capabilities"]["supports"]["tool_calls"])
 
+    def test_the_quick_question_about_a_chat_is_answered_apart_from_the_turns(self) -> None:
+        model = self.start()
+        model.add_rule("plan", li.when_user_says("plan?"), li.Reply(text="The plan."))
+        quick = self.ask("The newest message:\nJordan: plan?", stream=False)
+        quick["messages"][0]["content"] = "You help Pip judge what the newest message wants."
+        for body, answer in ((quick, "A"), (self.ask("plan?", stream=False), "The plan.")):
+            _, reply = li.http_request("POST", f"{model.url}/chat/completions", body)
+            self.assertEqual(reply["choices"][0]["message"]["content"], answer)
+        self.assertEqual((len(model.quick_questions), len(model.asked("plan?"))), (1, 1))
+
     def test_a_scripted_reply_streams_in_order_and_ends_with_done(self) -> None:
         model = self.start()
         model.add_rule("plan", li.when_user_says("plan?"),
@@ -1212,7 +1222,7 @@ class HelperTests(unittest.TestCase):
             self.assertFalse((kept / "synthetic-slugger.ouro" / "state" / "s.sock").exists())
             self.assertFalse((kept / "home" / ".cache").exists())
             recorded = json.loads((kept / "artifacts.json").read_text())
-            self.assertEqual(set(recorded), {"bluebubbles", "teams", "model_requests"})
+            self.assertEqual(set(recorded), {"bluebubbles", "teams", "model_requests", "quick_questions"})
 
     def test_a_file_removed_while_a_world_is_copied_is_left_out(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

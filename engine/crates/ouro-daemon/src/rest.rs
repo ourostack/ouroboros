@@ -381,8 +381,14 @@ impl Rest {
         let now = daemon.clock.now_ms();
         let mut owed = Vec::new();
         if req.group.is_some() || req.reply_to.is_some() {
-            let (rhythm, questions) =
-                recent_exchange::turn_taking(history, req, &daemon.bundle().agent.name, now);
+            let agent = &daemon.bundle().agent.name;
+            let last_sent = (req.reply_to.as_ref())
+                .and_then(|to| store.last_sent(&to.conversation_id, 0).ok().flatten());
+            let before = &history[..continuing.unwrap_or(history.len())];
+            if let Some(facts) = crate::room::facts(before, req, agent, now, last_sent) {
+                push_line(evidence, &daemon.redactor.redact(&facts));
+            }
+            let (rhythm, questions) = recent_exchange::turn_taking(history, req, agent, now);
             if !rhythm.is_empty() {
                 push_line(evidence, &daemon.redactor.redact(&rhythm));
             }

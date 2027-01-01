@@ -19,7 +19,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons]
+        options: [moments, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room]
         default: moments
       release:
         description: "follow-up-read: published v2 tag to test; empty tests this branch"
@@ -47,6 +47,7 @@ on:
       - engine/crates/ouro-daemon/examples/planted_words.rs
       - engine/crates/ouro-daemon/examples/two_products.rs
       - engine/crates/ouro-daemon/examples/followup_read.rs
+      - engine/crates/ouro-daemon/examples/room.*
 
 permissions:
   contents: read
@@ -598,3 +599,62 @@ jobs:
           unset OURO_REAL_SMOKE_SECRETS_JSON
           jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
           "$RUNNER_TEMP/two_products" --label "$LABEL" --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Whether an agent in a chat speaks when it's wanted, and only as much (#4120).
+  room:
+    name: room, ${{ matrix.version }}
+    if: github.event_name == 'pull_request' || inputs.play == 'room'
+    runs-on: ubuntu-latest
+    # Chosen 2026-12-27 by slugger-mini-ouroboros-4120: a cold engine build plus 99 short live turns
+    # for each model, with room for waits on a rate limit; a guess, not measured.
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      # Chosen 2026-12-30 for #5138's integration: serialize versions to avoid competing for the same provider allowance; a guess.
+      max-parallel: 1
+      matrix:
+        include:
+          - { version: before, ref: 18a1f3b77a906575ee8b45473fb663d634ac8325 } # before #4120
+          - { version: now }
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      LABEL: ${{ matrix.version }}
+    steps:
+      - name: Check out the moments
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check out the version to put the model in
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+          path: subject
+          persist-credentials: false
+
+      - name: Build the engine
+        run: |
+          cp engine/crates/ouro-daemon/examples/room.* subject/engine/crates/ouro-daemon/examples/
+          cd subject/engine
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example room
+
+      - name: Play the chats with a stand-in model
+        run: |
+          set -o pipefail
+          subject/engine/target/debug/examples/room --label "$LABEL" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Play them with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          trap 'rm -f "$file"' EXIT
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          subject/engine/target/debug/examples/room --label "$LABEL" --secrets-file "$file" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -297,10 +297,22 @@ fn is_heading(line: &str) -> bool {
             .any(|start| line.starts_with(start))
 }
 
-/// The message ids in the headings (`Host::heading`) of a turn's text, and its other lines:
-/// what the person wrote.
+/// How the notes the host leaves the agent in a chat start ([`Host::leave_note`]).
+const YOUR_REPLY: &str = "[Ouro: your earlier reply here ";
+const YOUR_SEND: &str = "[Ouro: a message you sent ";
+const SENT_TWICE: &str = "[Ouro: another of your sessions had this for them, ";
+
+/// The message ids in the headings (`Host::heading`) of a turn's text, and what the person wrote:
+/// its other lines, without the host's own notes.
 pub fn split_headings(text: &str) -> (Vec<String>, String) {
-    let heading = |line: &&str| [JOINED_APART, BURST_APART].contains(line) || is_heading(line);
+    let note = |line: &str| {
+        line.ends_with(']')
+            && ["[Sent ", YOUR_REPLY, YOUR_SEND, SENT_TWICE]
+                .iter()
+                .any(|start| line.starts_with(start))
+    };
+    let heading =
+        |line: &&str| [JOINED_APART, BURST_APART].contains(line) || is_heading(line) || note(line);
     let (headings, words): (Vec<_>, Vec<_>) = text.lines().partition(heading);
     let ids = headings.iter().filter_map(|h| h.strip_prefix("[message "));
     let ids = ids.filter_map(|h| h.split([',', ']']).next().map(str::to_string));
@@ -1632,7 +1644,7 @@ fn under(line: Option<&str>, words: String) -> String {
 const ALONE: &str = "#alone";
 
 /// Stands for the words of a message that a model refused, which would have a later turn refused.
-const WORDS_LEFT_OUT: &str = "[words left out: the model refused the turn on this message]";
+pub const WORDS_LEFT_OUT: &str = "[words left out: the model refused the turn on this message]";
 
 /// Ends the key of the turn that tells a chat a model refused what was there ([`Host::tell_refused`]).
 const TELLS: &str = "#refused";
@@ -3155,10 +3167,13 @@ impl Host {
             // Nobody is woken again, or each round could send another copy. The chat's next turn
             // hears of it instead, when someone there writes.
             let note = format!(
-                "[Ouro: another of your sessions had this for them, and it went out twice in \
+                "{SENT_TWICE}and it went out twice in \
                  messages that may not have arrived: \"{}\". Don't send it again now. If what \
                  they write shows that they don't have it, tell them then.]",
                 clip(handed.text, RECOVERY_SEND_CHARS)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
             );
             let chat = conv_key(&job.params.transport, conversation_id);
             self.leave_note(&chat, &job.key, &note);
@@ -8811,7 +8826,7 @@ impl Host {
             self.tell_of_own_send(params, &format!("{came} It began: \"{start}\". {next}"));
             return;
         }
-        let note = format!("[Ouro: your earlier reply here {came} It began: \"{start}\". {next}]");
+        let note = format!("{YOUR_REPLY}{came} It began: \"{start}\". {next}]");
         let chat = conv_key(&params.transport, &params.conversation_id);
         let kept_apart = format!("partial:{key}");
         self.leave_note(&chat, if partial { &kept_apart } else { key }, &note);
@@ -8859,7 +8874,7 @@ impl Host {
     fn tell_of_own_send(&self, params: &OutboundParams, how: &str) {
         let key = params.idempotency_key.as_str();
         let to = conv_key(&params.transport, &params.conversation_id);
-        let note = format!("[Ouro: a message you sent here with `send_message` {how}]");
+        let note = format!("{YOUR_SEND}here with `send_message` {how}]");
         self.leave_note(&to, key, &note);
         let from = key
             .strip_prefix(OWN_SEND)
@@ -8867,7 +8882,7 @@ impl Host {
             .map(chat_session)
             .filter(|from| *from != to && self.is_chat(from));
         if let Some(from) = from {
-            let note = format!("[Ouro: a message you sent to {to} with `send_message` {how}]");
+            let note = format!("{YOUR_SEND}to {to} with `send_message` {how}]");
             self.leave_note(from, &format!("from:{key}"), &note);
         }
     }
@@ -11614,6 +11629,14 @@ pub(crate) fn tenant_of(p: &InboundParams) -> Option<&str> {
 #[cfg(test)]
 mod card_tests {
     use super::*;
+
+    #[test]
+    fn the_hosts_notes_are_no_words_of_the_person() {
+        for start in [YOUR_REPLY, YOUR_SEND, SENT_TWICE] {
+            let text = format!("{start}may not have arrived.]\n[message m1]\nlunch?");
+            assert_eq!(split_headings(&text), (vec!["m1".into()], "lunch?".into()));
+        }
+    }
 
     /// Between a dead turn's close and its next start, it is both the turn and first in the queue.
     #[test]
