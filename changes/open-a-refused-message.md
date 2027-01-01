@@ -1,0 +1,1 @@
+- When a model refused a message, the agent can now open its words from its own records, so nobody has to send it again: `peek_session` with `message` set to the message's id. The words stay out of every other turn and list, as before. `ouro-v2 sessions --message <id>` says that a model refused the message and what opens it, where it printed a placeholder and called it exact.

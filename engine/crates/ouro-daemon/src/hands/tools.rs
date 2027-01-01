@@ -234,6 +234,25 @@ fn without_private_details(status: &mut Value) {
     }
 }
 
+/// The one message `id` names, in its own words even when a model refused it, and whether one did.
+fn open_message(
+    store: &ArcStore,
+    id: &str,
+    session: Option<&str>,
+) -> Result<(ouro_arc::Moment, bool), String> {
+    let mut named = store.open_moments(id, session).map_err(|e| e.to_string())?;
+    match named.len() {
+        1 => Ok(named.remove(0)),
+        0 => Err(format!(
+            "No message here has the id `{id}`. Use an `id` from `peek_session`; for a session on \
+             another machine, name the `session` and `on` too."
+        )),
+        n => Err(format!(
+            "`{id}` is an id {n} messages share; name the `session` too"
+        )),
+    }
+}
+
 fn infer_session_sense(session_id: &str) -> String {
     let trimmed = session_id.trim();
     if trimmed.is_empty() {
@@ -1117,28 +1136,43 @@ impl DaemonTools {
         {
             host.check_sends(session).map_err(|e| e.to_string())?;
         }
-        let mut moments = store
-            .timeline(&Span {
-                session: session.as_deref(),
-                since: mark("since")?,
-                until: mark("until")?,
-                own: false,
-                limit: Some(limit.saturating_add(1)),
-            })
-            .map_err(|e| e.to_string())?;
+        let one = match &input["message"] {
+            Value::Null => None,
+            Value::String(id) => Some(id.trim()).filter(|id| !id.is_empty()),
+            other => return Err(format!("`message` must be a string, not {other}")),
+        };
+        let mut moments = match one {
+            Some(id) => vec![open_message(store, id, session.as_deref())?],
+            None => store
+                .timeline(&Span {
+                    session: session.as_deref(),
+                    since: mark("since")?,
+                    until: mark("until")?,
+                    own: false,
+                    limit: Some(limit.saturating_add(1)),
+                })
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|m| {
+                    let hidden = m.is_hidden();
+                    (m, hidden)
+                })
+                .collect(),
+        };
         let more = moments.len() as u64 > limit;
         if more {
             moments.pop();
         }
         let now = self.clock.now_ms();
-        let older = more.then(|| moments.last().map(|m| m.key.clone()));
+        let older = more.then(|| moments.last().map(|(m, _)| m.key.clone()));
         let own: Vec<bool> = moments
             .iter()
-            .map(|m| m.session == ctx.session_id)
+            .map(|(m, _)| m.session == ctx.session_id)
             .collect();
+        let hides = one.is_none() && moments.iter().any(|(_, refused)| *refused);
         let entries: Vec<Value> = moments
             .into_iter()
-            .map(|m| {
+            .map(|(m, refused)| {
                 let sender = || labels.sender(&m.key, &m.session);
                 let (kind, by) = match m.kind {
                     MomentKind::Sent => ("sent", Some(sender().to_string())),
@@ -1176,8 +1210,12 @@ impl DaemonTools {
                     "at": crate::format_utc_iso8601(m.at_ms),
                     "kind": kind,
                     "id": m.message_id.unwrap_or(m.key),
-                    "text": self.redactor.redact(&m.text),
                 });
+                // Before the text, so a result cut short still says it.
+                if refused {
+                    entry["refused"] = json!(true);
+                }
+                entry["text"] = json!(self.redactor.redact(&m.text));
                 if let Some(by) = by {
                     entry["by"] = json!(by);
                 }
@@ -1191,6 +1229,13 @@ impl DaemonTools {
             })
             .collect::<Result<_, String>>()?;
         let mut out = json!({"newest_first": entries});
+        if hides {
+            out["to_open"] = json!(
+                "A model refused the entries marked `refused`, so their words are left out here. \
+                 They are still stored: call this again with `message` set to an entry's `id` to \
+                 read one. This turn may be refused for it too, so do anything else you owe first."
+            );
+        }
         let shown = out["newest_first"].as_array_mut().into_iter().flatten();
         // The chat itself keeps its working links.
         for (entry, _) in shown.zip(own).filter(|(_, own)| !own) {
@@ -2704,6 +2749,7 @@ impl ToolExecutor for DaemonTools {
                         "since": {"type": "string", "description": "From here on: a time (`2026-12-22T00:13:00Z`) or a message id. From the beginning by default."},
                         "until": {"type": "string", "description": "Before here: a time or a message id. Now by default."},
                         "limit": {"type": "integer", "minimum": 1, "description": "How many; 20 by default."},
+                        "message": {"type": "string", "description": "Just this one, by its `id`. It also opens one a model refused (`refused`), whose words are left out everywhere else. That may get this turn refused too, and later turns here don't see the words unless you open it again."},
                         "on": {"type": "string", "description": "The machine whose session you mean, when several have one with this name. A chat is always read where its sense is."}
                     }
                 }),

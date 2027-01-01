@@ -961,13 +961,17 @@ fn show_message(p: &Parsed, daemon: &Daemon, id: &str) -> ExecResult {
         }
         return finish(out, "", &redactor);
     };
-    let exact = redactor.redact(&message.text) == message.text;
+    let refused = message.is_hidden();
+    let exact = !refused && redactor.redact(&message.text) == message.text;
     let mut out = OutcomeBuilder::done("sessions", format!("message `{id}`, whole"));
     out.target = Some(conversation_ref(&message.session));
     out.postcondition = Postcondition {
         checked: true,
-        holds: Some(exact),
-        how: if exact {
+        holds: (!refused).then_some(exact),
+        how: if refused {
+            // What a command prints stays in the chat of the agent that ran it.
+            "not its words: a model refused them. The agent can open them with `peek_session`, `message` set to this id".into()
+        } else if exact {
             "read from the journal exactly as it was sent".into()
         } else {
             "not an exact copy: secrets in it are shown as [REDACTED:…]".into()
@@ -977,6 +981,7 @@ fn show_message(p: &Parsed, daemon: &Daemon, id: &str) -> ExecResult {
         "id": message.key,
         "session": message.session,
         "at": format_iso8601_utc(message.at_ms),
+        "refused": refused,
         "text": message.text,
     }));
     match finish(out, &message.text, &redactor) {

@@ -23,6 +23,8 @@ const OUTCOME_UNKNOWN: &str = "interrupted: this call was running when the turn 
 const MARK: &str = ouro_core::effort::TURN_MARK;
 const NOTE_MARK: &str = "note:";
 pub(crate) const REFUSED: &str = "model refused the turn";
+const CLOSED: &str = "You opened this message by its id earlier. What it said isn't kept \
+     here, in case a model refuses it. Make the same call to read it again.";
 
 /// A refusal can hide a whole span, including messages with no id. Use the full projection
 /// for affected histories and for notes, which have independent receipt rules.
@@ -49,7 +51,7 @@ pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_ar
     let keys: Vec<_> = history.iter().filter_map(turn_key).collect();
     let refused = store.refused_keys(&keys)?;
     let mut hidden = false;
-    for message in history {
+    for message in history.iter_mut() {
         if let Some(key) = turn_key(message) {
             hidden = refused.contains(key);
         }
@@ -61,7 +63,42 @@ pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_ar
             message.removed = Some(REFUSED.into());
         }
     }
+    close_opened(history);
     Ok(())
+}
+
+/// A message the agent opened by its id was for that turn. Left in, the words of a refused one
+/// could get every later turn of the chat refused. Goes by the call, because a hook can rewrite
+/// what the result says.
+fn close_opened(history: &mut [Message]) {
+    let mut opened: Vec<String> = Vec::new();
+    for message in history {
+        if message.role == Role::Assistant {
+            opened = message
+                .tool_uses()
+                .into_iter()
+                .filter(|(_, name, input)| {
+                    *name == "peek_session"
+                        && input["message"]
+                            .as_str()
+                            .is_some_and(|id| !id.trim().is_empty())
+                })
+                .map(|(id, ..)| id.to_owned())
+                .collect();
+        }
+        for block in &mut message.content {
+            if let ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: false,
+                ..
+            } = block
+                && opened.contains(tool_use_id)
+            {
+                *content = CLOSED.into();
+            }
+        }
+    }
 }
 
 pub(crate) fn turn_key(message: &Message) -> Option<&str> {
