@@ -151,6 +151,8 @@ impl Waiting {
     /// What the model is asked in the one step that writes the word they are owed. It goes with
     /// that request only. A turn that has read `news` from another session keeps it for the step
     /// after, unless waiting could hurt somebody. A `rest` then only means no word.
+    /// It asks for the voice because, in trials on 2027-01-01, a word written with little thought
+    /// often came out formal without that.
     pub fn ask(&self, now_ms: u64, wait: &Wait, news: bool) -> String {
         let who = self.who.as_deref().unwrap_or("The person");
         let waited = span(now_ms.saturating_sub(wait.since_ms));
@@ -165,7 +167,7 @@ impl Waiting {
             ),
         };
         format!(
-            "[{who} has waited {waited} and you haven't written to them since they wrote. Write to them now, as plain text: {word}. It reaches them as soon as you've written it{then}]"
+            "[{who} has waited {waited} and you haven't written to them since they wrote. Write to them now, as plain text, in the voice you always write to them in: {word}. It reaches them as soon as you've written it{then}]"
         )
     }
 
