@@ -3079,10 +3079,7 @@ impl HabitRunner for LiveHabitRunner {
             ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence),
             observer,
         );
-        own_jobs.end(
-            &history,
-            outcome.as_ref().is_ok_and(crate::answered_or_waits),
-        );
+        own_jobs.end(&history);
         handed_off.end(
             &history,
             outcome.as_ref().is_ok_and(crate::answered_or_waits),

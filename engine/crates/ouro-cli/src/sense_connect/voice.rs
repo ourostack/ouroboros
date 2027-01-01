@@ -14,8 +14,11 @@ pub(super) const OPENAI: &str = "https://api.openai.com";
 /// Where each secret is in the keychain; `sense-voice` looks there.
 pub(super) const TWILIO_ACCOUNT: &str = "senses/voice-twilio";
 pub(super) const OPENAI_ACCOUNT: &str = "senses/voice-openai";
-/// The model `sense-voice` talks through.
+/// The model `sense-voice` talks through when none holds its calls.
 const MODEL: &str = "gpt-realtime";
+/// Good enough to hold a call by itself, so callers don't wait for a turn. Its sound costs what
+/// `MODEL`'s does, and its text output half as much again.
+const TALKER: &str = "gpt-realtime-2.1";
 /// Reads the replies as written. The model above can answer a question it was given to ask.
 const SPEECH_MODEL: &str = "gpt-4o-mini-tts";
 /// The voices OpenAI's realtime and speech models both have.
@@ -41,6 +44,8 @@ pub(super) const VOICE: Channel = Channel {
         "--twilio-account-sid",
         "--voice",
         "--speech-model",
+        "--realtime-model",
+        "--talks",
     ],
     by_hand: "to change its secrets, put the new ones in the files that job names",
     stuck: "keep the login keychain unlocked",
@@ -58,6 +63,8 @@ pub(crate) struct Line<'a> {
     pub voice: Option<&'a str>,
     /// The OpenAI model that reads the replies aloud, or `none` for the one that listens.
     pub speech_model: Option<&'a str>,
+    /// The OpenAI model that holds calls by itself, or `none` to have a turn write every reply.
+    pub realtime_model: Option<&'a str>,
 }
 
 impl Line<'_> {
@@ -71,6 +78,7 @@ impl Line<'_> {
             ("--port", port.as_deref()),
             ("--number", self.number),
             ("--voice", self.voice),
+            ("--realtime-model", self.realtime_model),
             ("--speech-model", self.speech_model),
         ] {
             if let Some(value) = value {
@@ -303,7 +311,44 @@ impl Connect<'_> {
             .ask(".json", None)
             .map_err(refused)
             .map_err(unchanged)?;
-        self.knows_the_model(&key, &again).map_err(unchanged)?;
+        // A line that has none keeps taking calls as it is.
+        let first = self.option("--listen").is_none();
+        let talker = kept(line.realtime_model, "--realtime-model");
+        let talker = talker
+            .or_else(|| first.then(|| TALKER.into()))
+            .filter(|model| model != "none");
+        let mut no_talker = false;
+        let talker = match talker {
+            Some(model) => match self.knows_the_model(&key, &model) {
+                Ok(()) => Some(model),
+                Err((403 | 404, _)) if first && line.realtime_model.is_none() => {
+                    no_talker = true;
+                    None
+                }
+                Err((403 | 404, _)) => {
+                    let without = Line {
+                        realtime_model: Some("none"),
+                        ..*line
+                    };
+                    return Err((
+                        format!(
+                            "this OpenAI key can't use {model}, the model that holds calls; nothing was changed"
+                        ),
+                        format!(
+                            "let the key's project use that model on platform.openai.com, {}; or, to have a turn write every reply, {}",
+                            self.then_again("`--realtime-model`"),
+                            self.with(&without, anew)
+                        ),
+                    ));
+                }
+                Err(why) => return Err(unchanged(self.no_model(why, &key, &again))),
+            },
+            None => None,
+        };
+        if talker.is_none() {
+            self.knows_the_model(&key, MODEL)
+                .map_err(|why| unchanged(self.no_model(why, &key, &again)))?;
+        }
         let all = twilio
             .ask("/IncomingPhoneNumbers.json?PageSize=1000", None)
             .map_err(refused)
@@ -358,9 +403,9 @@ impl Connect<'_> {
             .collect();
         let number = numbers.remove(0);
 
-        // A line that has none keeps taking calls as it is.
+        let speaker = talker.as_deref().unwrap_or(MODEL);
+        // As for the model that holds calls.
         let speech = kept(line.speech_model, "--speech-model");
-        let first = self.option("--listen").is_none();
         let mut cannot = None;
         let speech = match speech.or_else(|| first.then(|| SPEECH_MODEL.into())) {
             Some(model) if model != "none" => {
@@ -379,25 +424,12 @@ impl Connect<'_> {
                             speech_model: Some("none"),
                             ..*line
                         };
-                        let without = Connect {
-                            asked: without.flags(),
-                            ..*self
-                        };
-                        let without = match anew {
-                            true => without.give_again(),
-                            false => without.again(),
-                        };
-                        let then = match self.bringing {
-                            Some(_) => format!("then run `{}` again", carry::command(self.bundle)),
-                            None => format!(
-                                "then run this again; give `{}` another `--speech-model` or `--voice`",
-                                self.command()
-                            ),
-                        };
+                        let without = self.with(&without, anew);
+                        let then = self.then_again("`--speech-model` or `--voice`");
                         return Err((
                             problem,
                             format!(
-                                "let the key's project use that model on platform.openai.com, {then}; or, to have {MODEL} read them, {without}"
+                                "let the key's project use that model on platform.openai.com, {then}; or, to have {speaker} read them, {without}"
                             ),
                         ));
                     }
@@ -422,11 +454,28 @@ impl Connect<'_> {
                     None => (String::new(), ""),
                 };
                 format!(
-                    "{so} {MODEL} reads its replies, and it may answer a question it was given to ask. To have a speech model read them as written, {then}run `{} --speech-model {SPEECH_MODEL}`.",
+                    "{so} {speaker} reads its replies, and it may answer a question it was given to ask. To have a speech model read them as written, {then}run `{} --speech-model {SPEECH_MODEL}`.",
                     self.command()
                 )
             }
         };
+        let talks = match &talker {
+            Some(model) => format!(" {model} can hold a call by itself."),
+            None => {
+                let (so, then) = match no_talker {
+                    true => (
+                        format!(" This OpenAI key can't use {TALKER}, so"),
+                        "let its project use that model on platform.openai.com, then ",
+                    ),
+                    false => (" On a call,".into(), ""),
+                };
+                format!(
+                    "{so} each reply takes seconds. To have a model that answers at once hold calls, {then}run `{} --realtime-model {TALKER}`.",
+                    self.command()
+                )
+            }
+        };
+        let reads = format!("{reads}{talks}");
 
         let audio = self.own().join("audio");
         let audio = audio.to_string_lossy();
@@ -438,6 +487,9 @@ impl Connect<'_> {
         }
         if let Some(model) = &speech {
             options.extend(["--speech-model", model]);
+        }
+        if let Some(model) = &talker {
+            options.extend(["--realtime-model", model, "--talks"]);
         }
         let loaded = self.job()?.loaded(self.run);
         let now = self.option("--listen").and_then(|now| now.parse().ok());
@@ -536,7 +588,8 @@ impl Connect<'_> {
         let unset = std::iter::once(&number).chain(&numbers);
         let unset: Vec<&Number> = unset.filter(|n| !n.is_set(&answer)).collect();
         let data = json!({"sense": "voice", "number": name, "answers_at": answer,
-            "listen": listen, "account": account, "voice": voice, "speech_model": speech});
+            "listen": listen, "account": account, "voice": voice, "speech_model": speech,
+            "realtime_model": talker});
         if self.taken(&ready).map_err(half).map_err(stopped)? {
             let names: Vec<&str> = unset.iter().map(|n| n.name()).collect();
             let rest = match names.is_empty() {
@@ -550,7 +603,18 @@ impl Connect<'_> {
             };
             return Ok(self.queued("Voice", &format!("{reads}{rest}{left}"), data));
         }
-        self.listens().map_err(stopped)?;
+        let silent = |(problem, fix): Stop| match &talker {
+            // Only the sense itself tries a call's session with it.
+            Some(model) => (
+                problem,
+                format!(
+                    "{fix}. If {model} is what it can't use, run `{} --realtime-model none`",
+                    self.command()
+                ),
+            ),
+            None => (problem, fix),
+        };
+        self.listens().map_err(silent).map_err(stopped)?;
         (self.rings)(public, at, &token).map_err(|why| {
             let not_yet = match (own.led_here(&number), cut_off.is_empty()) {
                 (true, _) => cut_off.clone(),
@@ -646,28 +710,57 @@ impl Connect<'_> {
         )
     }
 
-    fn knows_the_model(&self, key: &str, again: &str) -> Result<(), Stop> {
-        let url = format!("{}/v1/models/{MODEL}", self.openai);
-        asked("GET", &url, &format!("Bearer {key}"), None)
-            .map(drop)
-            .map_err(|(status, problem)| match status {
-                401 => (
-                    "OpenAI does not take this API key".into(),
-                    self.give_again(),
+    /// What to run for `line` instead: the whole command, since what ran may be `--bring`, which
+    /// takes no options.
+    fn with(&self, line: &Line, anew: bool) -> String {
+        let other = Connect {
+            asked: line.flags(),
+            ..*self
+        };
+        match anew {
+            true => other.give_again(),
+            false => other.again(),
+        }
+    }
+
+    fn then_again(&self, other: &str) -> String {
+        match self.bringing {
+            Some(_) => format!("then run `{}` again", carry::command(self.bundle)),
+            None => format!(
+                "then run this again; give `{}` another {other}",
+                self.command()
+            ),
+        }
+    }
+
+    fn knows_the_model(&self, key: &str, model: &str) -> Result<(), (u16, String)> {
+        // Anything else would ask for another page than the model's.
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._:".contains(&b);
+        if model.is_empty() || !model.bytes().all(plain) {
+            return Err((404, "no model has such a name".into()));
+        }
+        let url = format!("{}/v1/models/{model}", self.openai);
+        asked("GET", &url, &format!("Bearer {key}"), None).map(drop)
+    }
+
+    fn no_model(&self, (status, problem): (u16, String), key: &str, again: &str) -> Stop {
+        match status {
+            401 => (
+                "OpenAI does not take this API key".into(),
+                self.give_again(),
+            ),
+            403 | 404 => (
+                format!("this OpenAI key can't use {MODEL}, the model that speaks"),
+                "let its project use that model on platform.openai.com, then run this again".into(),
+            ),
+            _ => (
+                format!(
+                    "OpenAI could not be used: {}",
+                    problem.replace(key, "<the key>")
                 ),
-                403 | 404 => (
-                    format!("this OpenAI key can't use {MODEL}, the model that speaks"),
-                    "let its project use that model on platform.openai.com, then run this again"
-                        .into(),
-                ),
-                _ => (
-                    format!(
-                        "OpenAI could not be used: {}",
-                        problem.replace(key, "<the key>")
-                    ),
-                    again.to_string(),
-                ),
-            })
+                again.to_string(),
+            ),
+        }
     }
 
     /// Has `model` say a few words, which nobody hears. A key may see a model it can't use, and

@@ -2496,6 +2496,53 @@ impl ToolExecutor for Keys {
     }
 }
 
+/// Notes which model reply each call came from.
+#[derive(Default)]
+struct Replies(Mutex<Vec<Option<u64>>>);
+
+impl ToolExecutor for Replies {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        Keys::default().descriptors()
+    }
+
+    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        ToolOutcome::error("not told which reply")
+    }
+
+    fn execute_cancellable(
+        &self,
+        _: &ToolCall,
+        _: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        self.0.lock().unwrap().push(cancel.reply());
+        ToolOutcome::ok("noted")
+    }
+}
+
+#[test]
+fn a_tool_can_tell_calls_of_one_reply_from_calls_of_the_next() {
+    let tools = Replies::default();
+    for _ in 0..2 {
+        let note = |id| (id, "write_note", json!({"text": id}));
+        let rig = Rig::new(Scripted::new(vec![
+            calls(&[note("a"), note("b")]),
+            calls(&[note("c")]),
+            say("done"),
+        ]));
+        let deps = TurnDeps {
+            tools: &tools,
+            ..rig.deps()
+        };
+        run_turn(&deps, &cfg(), &mut Vec::new(), Message::user_text("go")).unwrap();
+    }
+    let from = tools.0.into_inner().unwrap();
+    assert!(from[0].is_some() && from[0] == from[1]);
+    assert_eq!(from[3], from[4]);
+    let replies: std::collections::HashSet<_> = from.iter().collect();
+    assert_eq!(replies.len(), 4);
+}
+
 #[test]
 fn a_call_has_the_same_key_whenever_the_same_message_is_worked_on() {
     let keys = |cause: Option<&str>, ids: [&str; 3]| {

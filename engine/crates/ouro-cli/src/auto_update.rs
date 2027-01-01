@@ -416,7 +416,7 @@ fn at_lull(
 }
 
 /// The areas of `lines` that are green, each with no red line.
-fn green(lines: &[(String, bool)]) -> BTreeSet<String> {
+pub(crate) fn green(lines: &[(String, bool)]) -> BTreeSet<String> {
     let red: BTreeSet<&String> = lines.iter().filter(|(_, ok)| !ok).map(|(a, _)| a).collect();
     lines
         .iter()
@@ -1048,6 +1048,8 @@ fn begin(
             before.remove("update");
             // So does a download this Mac waits for.
             before.remove("tools");
+            // And a job of Housesitter's, which no build here brings.
+            before.remove(crate::push_line_check::AREA);
             // And a permission or an app these two need.
             before.remove("whereabouts");
             before.remove("read_chat");
@@ -1327,12 +1329,12 @@ fn finish(
 /// The command that puts `from` back by hand, with each agent's restart.
 fn recovery(failed: &Failure) -> String {
     let mut steps = vec![format!("`{TOOL_NAME} update --version {}`", failed.from)];
-    steps.extend(
-        failed
-            .agents
-            .iter()
-            .map(|a| format!("`{TOOL_NAME} restart --agent {a}`")),
-    );
+    steps.extend(failed.agents.iter().map(|a| {
+        format!(
+            "`{TOOL_NAME} restart --agent {}`",
+            ouro_core::ouro_cli::shell_word(a)
+        )
+    }));
     steps.join(", then ")
 }
 

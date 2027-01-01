@@ -1238,6 +1238,66 @@ fn cancellation_stops_the_turn() {
     assert_eq!(out, TurnOutcome::Cancelled);
 }
 
+/// Notes whether each call it runs is a guest's.
+struct Asked(Tools, Mutex<Vec<bool>>);
+
+impl ToolExecutor for Asked {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        self.0.descriptors()
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.0.execute(call, ctx)
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        self.1.lock().unwrap().push(cancel.is_a_guests());
+        self.execute(call, ctx)
+    }
+}
+
+#[test]
+fn a_guests_call_is_still_a_guests_once_the_owner_approves_it() {
+    for (asker, guests) in [(Trust::Friend, true), (Trust::Family, false)] {
+        let rig = Rig::new(vec![
+            call("c1", "send_money", json!({"amount": 42})),
+            say("sent"),
+        ]);
+        let mut asked = cfg();
+        asked.trust = asker;
+        let mut history = Vec::new();
+        let message = Message::user_text("send money");
+        let TurnOutcome::AwaitingApproval(cp) =
+            run_turn(&rig.deps(), &asked, &mut history, message).unwrap()
+        else {
+            panic!("expected awaiting approval");
+        };
+        let answer = ApprovalAnswer {
+            checkpoint_id: cp.id.clone(),
+            digest: cp.digest.clone(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        // The owner's own answer starts a turn that knows only the checkpoint of who asked.
+        let tools = Asked(Tools::new(), Mutex::default());
+        let turn = CancelToken::new();
+        let deps = TurnDeps {
+            tools: &tools,
+            cancel: &turn,
+            ..rig.deps()
+        };
+        let mut owners = cfg();
+        owners.trust = Trust::Family;
+        resume_turn(&deps, &owners, &mut history, &answer).unwrap();
+        assert_eq!(*tools.1.lock().unwrap(), [guests], "{asker:?}");
+    }
+}
+
 #[test]
 fn resume_turn_with_wrong_session_does_not_burn_checkpoint() {
     let rig = Rig::new(vec![
@@ -1443,6 +1503,65 @@ fn empty_end_turn_retries_once_without_polluting_history_and_skips_after_tool_ef
         } if text.is_empty()
     ));
     assert_eq!(rig.model.seen.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_call_written_out_as_text_is_asked_for_again() {
+    let wrote = |before: &str| {
+        vec![
+            ModelEvent::TextDelta(before.into()),
+            ModelEvent::Stop(StopReason::WroteCall),
+        ]
+    };
+    let prompt = ouro_core::turn::WROTE_CALL_PROMPT;
+    let run = |script| {
+        let rig = Rig::new(script);
+        let mut history = Vec::new();
+        let mut shown = Vec::new();
+        let out = run_turn_streaming(
+            &rig.deps(),
+            &cfg(),
+            &mut history,
+            Message::user_text("hi"),
+            &mut |chunk| shown.push(chunk.to_string()),
+        );
+        let said: Vec<String> = history.iter().map(Message::text).collect();
+        let asked = rig.model.seen.lock().unwrap().len();
+        (out, said, shown, asked)
+    };
+
+    // The model is told, and what it wrote before the call isn't left as the answer.
+    let (out, said, shown, _) = run(vec![wrote("Let me look."), wrote(""), say("Empty.")]);
+    assert!(
+        matches!(out.unwrap(), TurnOutcome::Completed { text, steps: 3, .. } if text == "Empty.")
+    );
+    assert_eq!(said, ["hi", "Let me look.", prompt, prompt, "Empty."]);
+    assert_eq!(
+        shown,
+        ["Let me look.", ouro_core::turn::STEP_END, "\n\n", "Empty."]
+    );
+
+    // Three in a row end the turn, a real call between them starts the count again.
+    let (out, _, _, asked) = run(vec![wrote(""), wrote(""), wrote(""), say("too late")]);
+    assert!(out.unwrap_err().to_string().contains("kept writing"));
+    assert_eq!(asked, 3);
+    let (out, _, _, asked) = run(vec![
+        wrote(""),
+        wrote(""),
+        call("t1", "read_file", json!({"path": "a.txt"})),
+        wrote(""),
+        say("Done."),
+    ]);
+    assert!(matches!(out.unwrap(), TurnOutcome::Completed { text, .. } if text == "Done."));
+    assert_eq!(asked, 5);
+
+    // The first half of a reply the output limit cut is still in the answer.
+    let half = vec![
+        ModelEvent::TextDelta("One, ".into()),
+        ModelEvent::Stop(StopReason::MaxTokens),
+    ];
+    let (out, ..) = run(vec![half, wrote("let me"), say("two.")]);
+    assert!(matches!(out.unwrap(), TurnOutcome::Completed { text, .. } if text == "One, two."));
 }
 
 #[test]

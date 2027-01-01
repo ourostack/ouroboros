@@ -73,7 +73,7 @@ export type OuroCliCommand =
   | { kind: "vault.item.status"; agent?: string; item: string; compatibilityAlias?: VaultItemCompatibilityAlias }
   | { kind: "vault.item.list"; agent?: string; prefix?: string; compatibilityAlias?: VaultItemCompatibilityAlias }
   | { kind: "dns.workflow"; action: DnsWorkflowAction; agent?: string; bindingPath: string; outputPath?: string; backupPath?: string; yes?: boolean }
-  | { kind: "connect"; agent?: string; target?: ConnectTarget; rotateMissingMailKeys?: boolean; a2aHost?: string; port?: number; a2aPublicUrl?: string; serverUrl?: string; appId?: string; tenant?: string; mayWrite?: string; accountSid?: string; number?: string; voice?: string; speechModel?: string; apiKeyFile?: string }
+  | { kind: "connect"; agent?: string; target?: ConnectTarget; rotateMissingMailKeys?: boolean; a2aHost?: string; port?: number; a2aPublicUrl?: string; serverUrl?: string; appId?: string; tenant?: string; mayWrite?: string; accountSid?: string; number?: string; voice?: string; speechModel?: string; realtimeModel?: string; apiKeyFile?: string }
   | { kind: "account.ensure"; agent?: string; rotateMissingMailKeys?: boolean }
   | { kind: "mail.backfill-indexes"; agent?: string; foreground?: boolean; operationId?: string }
   | { kind: "mail.sweep-orphans"; agent?: string; live?: boolean }
@@ -224,6 +224,8 @@ export interface OuroCliDeps {
   runSerpentGuide?: (forV2?: GuideForV2) => Promise<string | null>
   /** Where ouro-v2 is installed, or null. */
   findOuroV2?: () => string | null
+  /** Installs ouro-v2 where findOuroV2 looks; unset where this computer has none to install. */
+  installOuroV2?: () => Promise<void>
   /** The Copilot address GitHub gives a token's account. */
   discoverCopilotBaseUrl?: (token: string) => Promise<string>
   runAuthFlow?: (input: RuntimeAuthInput) => Promise<RuntimeAuthResult>

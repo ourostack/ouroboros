@@ -20,7 +20,8 @@
 //! when it reports `error` or `needs_config`, when its replies went out with no receipt (on Voice,
 //! only while the call could still be up), or, on
 //! a chat sense, when the latest message has waited [`UNANSWERED_AFTER_MS`] with no reply and no
-//! running turn that has read it is still making progress.
+//! running turn that has read it is still making progress, or, where replies are sent whole, when
+//! people usually waited over [`SLOW_ANSWERS_MS`] for one in the last day.
 
 use crate::Daemon;
 use crate::nerves::imessage_health::SelfHealingThresholds;
@@ -47,10 +48,20 @@ pub mod codes {
     pub const SENSE_SENDS_UNCONFIRMED: &str = "sense_sends_unconfirmed";
     /// The latest message on a chat sense has waited too long with no reply.
     pub const SENSE_MESSAGE_UNANSWERED: &str = "sense_message_unanswered";
+    /// People on a chat sense usually wait too long before they hear anything back.
+    pub const SENSE_ANSWERS_SLOW: &str = "sense_answers_slow";
 }
 
 /// How long the latest message on a chat sense may wait for a reply before it is red.
 pub const UNANSWERED_AFTER_MS: u64 = 10 * 60 * 1_000;
+// 45 s: Slugger 2026-12-31, from one agent's iMessages: the usual wait was 14 to 37 s on ten good days,
+// then 71 to 122 s on three slow ones; one agent, a guess for others.
+pub const SLOW_ANSWERS_MS: u64 = 45 * 1_000;
+// 10 answers: Slugger 2026-12-31, so a slow answer or two isn't a slow day; guess.
+const SLOW_ANSWERS_OF: u64 = 10;
+/// Chat senses that send a reply once, whole, so its send is when the person first hears something.
+/// Teams and Telegram show a reply as it is written, and only the finished one is recorded.
+const WHOLE_REPLY_SENSES: [&str; 2] = ["imessage", "bluebubbles"];
 /// A reply attempted this long ago with no receipt counts as unconfirmed.
 const SEND_UNCONFIRMED_AFTER_MS: u64 = 5 * 60 * 1_000;
 /// Twilio ends a phone call after 4 hours by default, so a reply older than this has no call left
@@ -104,6 +115,11 @@ pub struct SenseActivity {
     pub side_rested: bool,
     /// When the agent last wrote in that conversation, from any session, with a receipt.
     pub last_wrote_there_ms: Option<u64>,
+    /// The answers of the last day: each send that a message was waiting for, in its own chat.
+    /// `None` on a sense where that isn't measured.
+    pub answered: Option<u64>,
+    /// How long people usually waited for one, from the first message it followed: the middle wait.
+    pub usual_wait_ms: Option<u64>,
 }
 
 /// How the turn running in one conversation gets on, as the daemon reports it.
@@ -170,6 +186,14 @@ fn turn_progress(turns: &Value, activity: &SenseActivity) -> Option<TurnProgress
 }
 
 impl SenseActivity {
+    /// The usual wait and the number of answers, when that wait is too long and there were enough
+    /// answers to say so.
+    fn slow_answers(&self) -> Option<(u64, u64)> {
+        self.usual_wait_ms
+            .zip(self.answered)
+            .filter(|&(wait, answers)| wait > SLOW_ANSWERS_MS && answers >= SLOW_ANSWERS_OF)
+    }
+
     fn unusually_quiet(&self) -> Option<bool> {
         Some(self.incoming_gap_ms? > self.usual_gap_ms?.saturating_mul(QUIET_MULTIPLE))
     }
@@ -222,6 +246,8 @@ impl SenseVerdict {
             "unconfirmed_sends": a.unconfirmed_sends,
             "call_ended_replies": a.call_ended_replies,
             "latest_turn": a.latest_turn,
+            "answered": a.answered,
+            "usual_wait_ms": a.usual_wait_ms,
             "runs_on": self.runs_on,
             // An earlier fault has not cleared when nothing could be asked about it.
             "unread": self.problem.as_ref().is_some_and(|p| p.code == codes::DAEMON_NOT_ANSWERING),
@@ -599,6 +625,17 @@ fn verdict(
             RepairActor::AgentRunnable,
         );
     }
+    if let Some((wait, answers)) = activity.slow_answers() {
+        return red(
+            format!(
+                "in the last day people usually waited {} for an answer, across {answers} answers",
+                age(wait)
+            ),
+            codes::SENSE_ANSWERS_SLOW,
+            "find which part is slow and fix its cause: for turns that start late, `SELECT ts_ms, preparation FROM daemon_events WHERE preparation IS NOT NULL ORDER BY ts_ms DESC` with `arc_query` has how long the recent ones took to get ready, step by step. It stays red until most of the last day's answers are quick, and a quiet day can clear it too".into(),
+            RepairActor::AgentRunnable,
+        );
+    }
     let mut says = match (late, working) {
         (Some(late), Some(p)) => working_says(&activity, late, p, now_ms),
         _ => connected_says(&activity, now_ms),
@@ -839,6 +876,83 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         turn_read_it: ms("turn_read_it") == Some(1),
         side_rested: ms("side_rested") == Some(1),
         last_wrote_there_ms: ms("last_wrote_there_ms"),
+        ..waits(db, id, now_ms)
+    }
+}
+
+/// The answers people on sense `id` got in the last day, by whichever session, and how long they
+/// usually waited. What the agent chose to leave ends a wait with no answer.
+fn waits(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
+    if !WHOLE_REPLY_SENSES.contains(&id) {
+        return SenseActivity::default();
+    }
+    let day_ago = now_ms.saturating_sub(DAY_MS);
+    // Each answer or rest closes a stretch of its chat, whose wait runs from the first message in it.
+    // A message that another copy of the agent answered has a finished turn that never ran here, and
+    // its answer isn't here either. A notice from the daemon is no answer.
+    let sql = format!(
+        "WITH events AS ( \
+           SELECT 'heard' AS kind, received_at_ms AS at, \
+                  json_extract(payload, '$.params.transport') AS tr, \
+                  json_extract(payload, '$.params.conversation_id') AS conv \
+           FROM inbound_journal \
+           WHERE received_at_ms BETWEEN {day_ago} AND {now_ms} AND instr(idempotency_key, '{id}:') = 1 \
+             AND json_extract(payload, '$.params.transport_meta.relay') IS NULL \
+             AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NULL \
+             AND json_extract(payload, '$.params.transport_meta.edited') IS NOT 1 \
+             AND NOT EXISTS ( \
+               SELECT 1 FROM turn_attempts t \
+               WHERE t.inbound_key = idempotency_key AND t.status = 'completed' AND t.attempts = 0 \
+                 AND NOT EXISTS (SELECT 1 FROM control_flags f \
+                   WHERE (f.name > 'joined:' || t.inbound_key || char(10) \
+                          AND f.name < 'joined:' || t.inbound_key || char(11)) \
+                      OR (f.name > 'waited:' || t.inbound_key || char(10) \
+                          AND f.name < 'waited:' || t.inbound_key || char(11)))) \
+             AND NOT EXISTS ( \
+               SELECT 1 FROM json_each(COALESCE(json_extract(payload, '$.params.content_blocks'), '[]')) \
+               WHERE json_extract(value, '$.kind') IN ('reaction', 'approval_answer')) \
+           UNION ALL \
+           SELECT 'said', j.attempted_at_ms, json_extract(p.payload, '$.transport'), \
+                  json_extract(p.payload, '$.conversation_id') \
+           FROM side_effect_journal j JOIN side_effect_payloads p USING (idempotency_key) \
+           WHERE j.action = 'sense.outbound' AND j.status = 'receipt' \
+             AND j.idempotency_key NOT GLOB 'notice:*' \
+             AND j.attempted_at_ms BETWEEN {day_ago} AND {now_ms} \
+             AND (trim(COALESCE(json_extract(p.payload, '$.text'), '')) <> '' \
+                  OR json_array_length(p.payload, '$.attachments') > 0) \
+           UNION ALL \
+           SELECT 'left', r.attempted_at_ms, json_extract(i.payload, '$.params.transport'), \
+                  json_extract(i.payload, '$.params.conversation_id') \
+           FROM side_effect_journal r JOIN inbound_journal i \
+             ON i.idempotency_key = substr(r.idempotency_key, instr(r.idempotency_key, ':') + 1) \
+           WHERE r.action = 'rest' AND r.attempted_at_ms BETWEEN {day_ago} AND {now_ms} \
+         ), stretches AS ( \
+           SELECT kind, at, tr, conv, count(*) FILTER (WHERE kind <> 'heard') OVER ( \
+             PARTITION BY tr, conv ORDER BY at, kind \
+             ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS n FROM events \
+         ), waits AS ( \
+           SELECT max(at) FILTER (WHERE kind = 'said') - min(at) FILTER (WHERE kind = 'heard') AS wait \
+           FROM stretches GROUP BY tr, conv, n \
+         ) \
+         SELECT count(wait) AS answered, \
+                (SELECT wait FROM waits WHERE wait IS NOT NULL ORDER BY wait \
+                  LIMIT 1 OFFSET (SELECT count(wait) / 2 FROM waits)) AS usual_wait_ms FROM waits"
+    );
+    let opts = QueryOptions {
+        max_rows: 1,
+        max_bytes: 1024,
+    };
+    let rows = query_readonly_sql(db, &sql, opts).map(|r| r.rows);
+    let row = rows.ok().and_then(|rows| rows.into_iter().next());
+    let ms = |k: &str| {
+        row.as_ref()?[k]
+            .as_i64()
+            .and_then(|v| u64::try_from(v).ok())
+    };
+    SenseActivity {
+        answered: ms("answered"),
+        usual_wait_ms: ms("usual_wait_ms"),
+        ..SenseActivity::default()
     }
 }
 
@@ -936,6 +1050,105 @@ mod tests {
 
     fn run(b: &Bundle, db: &Path, l: Option<&Value>) -> Vec<SenseVerdict> {
         check_with(b, l, &Value::Null, db)
+    }
+
+    /// A message in `chat` of `sense` at `at`.
+    fn heard(arc: &ArcStore, sense: &str, chat: &str, key: &str, at: u64) {
+        let params = json!({"transport": sense, "conversation_id": chat,
+            "content_blocks": [{"kind": "text", "text": "hi"}]});
+        let event = InboundEvent {
+            transport: sense,
+            idempotency_key: &format!("{sense}:{key}"),
+            payload: &json!({"params": params}),
+        };
+        arc.record_inbound(&event, at).unwrap();
+    }
+
+    /// `text` sent in `chat` of `sense` at `at`.
+    fn said(arc: &ArcStore, sense: &str, chat: &str, text: &str, at: u64) {
+        let key = format!("out:{sense}:{chat}:{at}");
+        let attempt = SideEffectAttempt {
+            idempotency_key: &key,
+            action: "sense.outbound",
+            digest: "d",
+            supports_idempotency: true,
+            can_reconcile: false,
+        };
+        let said = json!({"transport": sense, "conversation_id": chat, "text": text});
+        arc.begin_side_effect_with_payload(&attempt, &said, None, at)
+            .unwrap();
+        arc.record_receipt(&key, &json!({}), at).unwrap();
+    }
+
+    #[test]
+    fn a_chat_where_people_usually_wait_too_long_is_red_though_each_was_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = json!({"enabled": true});
+        let b = bundle(dir.path(), json!({"imessage": on, "teams": on}));
+        let (arc, db) = store(&b);
+        let l = live(json!([connected("imessage"), connected("teams")]), false);
+        let sense = |id: &str| {
+            let all = run(&b, &db, Some(&l));
+            all.into_iter().find(|v| v.sense == id).unwrap()
+        };
+        let slow = SLOW_ANSWERS_MS + 1;
+        let at = |n: u64| NOW - 20 * 60 * MIN + n * 30 * MIN;
+        let answer = |id: &str, n: u64, at: u64, waited: u64| {
+            heard(&arc, id, "c", &n.to_string(), at);
+            said(&arc, id, "c", "hello", at + waited);
+        };
+        for n in 0..12 {
+            // Too old to count, and a sense that shows a reply before it is finished.
+            answer("imessage", 100 + n, NOW - 3 * DAY + n * MIN, slow);
+            answer("teams", n, at(n), slow);
+        }
+        // Many messages before one answer are one wait, from the first. An empty send isn't one.
+        for n in 0..12 {
+            heard(
+                &arc,
+                "imessage",
+                "c",
+                &format!("burst:{n}"),
+                at(0) + n * 1_000,
+            );
+        }
+        said(&arc, "imessage", "c", " ", at(0) + 13_000);
+        said(&arc, "imessage", "c", "hello", at(0) + slow);
+        assert_eq!(sense("imessage").activity.answered, Some(1));
+        assert_eq!(sense("imessage").activity.usual_wait_ms, Some(slow));
+        // One rest leaves every message before it, and another chat's answer ends no wait here.
+        heard(&arc, "imessage", "c", "left:1", at(1));
+        heard(&arc, "imessage", "c", "left:2", at(1) + 1_000);
+        arc.record_rest("imessage:left:1", &json!({"session": "s"}), at(1) + MIN)
+            .unwrap();
+        said(&arc, "imessage", "other", "hello", at(1) + 2 * MIN);
+        // Another copy of the agent answered this one, so what is said here later isn't its answer.
+        heard(&arc, "imessage", "elsewhere", "copy", at(1));
+        arc.complete_turn("imessage:copy").unwrap();
+        said(&arc, "imessage", "elsewhere", "later", at(9));
+        for n in 2..10 {
+            answer("imessage", n, at(n), slow);
+        }
+        assert_eq!(sense("imessage").activity.answered, Some(9));
+        assert!(sense("imessage").ok(), "too few to say");
+
+        answer("imessage", 10, at(10), slow);
+        let red = sense("imessage");
+        let code = red.problem.as_ref().map(|p| p.code);
+        assert_eq!(code, Some(codes::SENSE_ANSWERS_SLOW));
+        assert_eq!(
+            red.says,
+            "in the last day people usually waited 45 s for an answer, across 10 answers"
+        );
+        assert!(sense("teams").ok());
+        assert_eq!(sense("teams").activity.answered, None);
+
+        for n in 11..23 {
+            answer("imessage", n, at(n), 5_000);
+        }
+        let quick = sense("imessage");
+        assert!(quick.ok(), "{quick:?}");
+        assert_eq!(quick.activity.usual_wait_ms, Some(5_000));
     }
 
     #[test]

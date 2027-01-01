@@ -1,0 +1,1 @@
+An agent can now tell a reminder from separate work when it lists its tasks. In `list_scheduled_tasks` and `related_alarms`, a task or watch that only wakes the handed-off job that set it says so in `wakes`, and names the job where the reader may see it.

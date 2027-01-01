@@ -1,13 +1,13 @@
 // The ouro commands ouro-v2 does: ouro picks the agent and its bundle, and ouro-v2 reads the flags, prints and exits.
 // v2-commands.test.ts checks each one against ouro-v2's own table (engine/crates/ouro-cli/src/lib.rs).
 import type { CliCommandDeclaration, CliErrorCard } from "../cli-manifest"
-import { needsSubcommand, needsWhy, unknownFlag, v2Missing } from "./cards"
+import { needsSubcommand, needsV2, needsWhy, unknownFlag, v2Missing } from "./cards"
 
-function v2Errors(name: string): CliErrorCard[] {
+export function v2Errors(name: string): CliErrorCard[] {
   return [
     { code: "no-agent", means: `ouro ${name} found no agent to work on: none here runs on ouro-v2, or none has the name you gave; the text says which.`, fix: "Name an agent the text lists with --agent <name>." },
     { code: "which-agent", means: `Several agents here run on ouro-v2 and ouro ${name} can't ask which one from a script.`, fix: `Name it: ouro ${name} --agent <name>.` },
-    { code: "needs-v2", means: `ouro ${name} works on ouro-v2 agents, and the agent you named runs on v1.`, fix: "Name an agent that runs on ouro-v2, or run the v1 command when the text gives one." },
+    needsV2(name),
     v2Missing(name),
     unknownFlag(name),
   ]

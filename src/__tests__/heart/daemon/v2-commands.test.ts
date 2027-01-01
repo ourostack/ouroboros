@@ -14,7 +14,7 @@ import { guardInvocation } from "../../../repertoire/guardrails"
 const V2_COMMANDS = DECLARED.filter((command) => command.v2)
 
 /** What a launchd job, a test, a one-off credential or `ouro connect` passes: ouro leaves these to `ouro-v2` itself. */
-const ONLY_OURO_V2 = ["connect", "replacing", "synthetic", "credential-stdin", "credential-file", "allow-env", "listen", "public-url", "server-url", "sense", "app-id", "allowed-tenant", "may-write", "rotate-missing-mail-keys", "account-sid", "number", "voice", "speech-model"]
+const ONLY_OURO_V2 = ["connect", "replacing", "synthetic", "credential-stdin", "credential-file", "allow-env", "listen", "public-url", "server-url", "sense", "app-id", "allowed-tenant", "may-write", "rotate-missing-mail-keys", "account-sid", "number", "voice", "speech-model", "realtime-model"]
 
 const roots: string[] = []
 const LANES = { version: 2, enabled: true, outward: { provider: "anthropic", model: "m" }, inner: { provider: "anthropic", model: "m" } }
@@ -79,6 +79,11 @@ describe("commands ouro-v2 does", () => {
     [["cancel", "--session", "cli"], "cancel"],
     [["senses", "--pause"], "senses"],
     [["approvals", "--json"], "approvals"],
+    [["doctor", "--probe"], "doctor --probe"],
+    [["doctor", "--sense", "mail", "--json"], "doctor --sense"],
+    [["auth", "--provider", "github-copilot", "--second", "--credential-stdin"], "auth --second"],
+    [["auth", "--provider", "anthropic", "--from-vault", "--replace"], "auth --from-vault"],
+    [["auth", "--provider", "openai", "--check", "--json"], "auth --check"],
     [["run-turn", "--message", "say --agent", "--session", "s"], "run-turn"],
     [["run-turn", "--message", "hello world", "--from", "Fixture Relay", "--why", "check status"], "run-turn"],
     [["run-turn", "--message=ping", "--from=Relay", "--why=--trust=family"], "run-turn"],
@@ -324,7 +329,7 @@ describe("commands ouro-v2 does", () => {
 
   it("says how to get ouro-v2 when it is missing", async () => {
     const { run } = cli(home({ slugger: "v2" }), { runV2Command: vi.fn(async () => null) })
-    await expect(run("sessions")).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining("install-a-shared-binary") })
+    await expect(run("sessions")).rejects.toMatchObject({ code: "v2-missing", message: expect.stringMatching(/run: ouro update|install-a-release/) })
     // The error is logged, so what was searched for stays out of it, whether or not the line names the bundle itself.
     for (const line of [["memory", "search", "diagnosis"], ["memory", "search", "diagnosis", "--bundle", "/b"]]) {
       await expect(run(...line)).rejects.toMatchObject({ code: "v2-missing", message: expect.not.stringContaining("diagnosis") })
@@ -474,7 +479,7 @@ describe("coding tools and an agent on ouro-v2", () => {
 
   it.each(["mcp-serve", "acp-serve"])("%s says what to do when ouro-v2 is missing", async (name) => {
     const { deps, run } = cli(home({ slugger: "v2" }), { runV2Command: vi.fn(async () => null) })
-    await expect(run(name, "--agent", "slugger")).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining(`${name} --bundle `) })
+    await expect(run(name, "--agent", "slugger")).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining("it can't be served") })
     expect(deps.writeStdout).not.toHaveBeenCalled()
   })
 
@@ -546,7 +551,7 @@ describe("ouro session list", () => {
     const said = await run("session", "list", "--agent", "slugger").then(() => null, (error: Error & { code?: string }) => error)
 
     expect(said?.code).toBe("v2-missing")
-    expect(said?.message).toContain(`<path to ouro-v2> sessions --bundle ${path.join(bundlesRoot, "slugger.ouro")}`)
+    expect(said?.message).toContain("If it is installed somewhere else, add its folder to PATH instead.")
   })
 })
 
@@ -629,9 +634,9 @@ describe("MCP servers and the desk of an agent on ouro-v2", () => {
   it("says what to do when ouro-v2 is missing, without the arguments", async () => {
     const { run } = cli(home({ slugger: "v2" }), { runV2Command: vi.fn(async () => null) })
     const failure = await run("desk", "recall", "secret plan").catch((error: unknown) => error)
-    expect(failure).toMatchObject({ code: "v2-missing", message: expect.stringContaining("mcp call desk desk_recall --args '<json>' --bundle ") })
+    expect(failure).toMatchObject({ code: "v2-missing", message: expect.stringContaining("its MCP servers can't be reached") })
     expect((failure as Error).message).not.toContain("secret")
-    await expect(run("mcp", "list")).rejects.toMatchObject({ message: expect.stringContaining("> mcp list --bundle ") })
+    await expect(run("mcp", "list")).rejects.toMatchObject({ message: expect.stringContaining("its MCP servers can't be reached") })
   })
 })
 

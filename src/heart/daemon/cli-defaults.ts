@@ -33,6 +33,7 @@ import { getPackageVersion } from "../../mind/bundle-manifest"
 import { syncGlobalOuroBotWrapper as defaultSyncGlobalOuroBotWrapper } from "../versioning/ouro-bot-global-installer"
 import { readVersionIntent as defaultReadVersionIntent, writeVersionIntent as defaultWriteVersionIntent } from "../versioning/version-intent"
 import { defaultMacUpdates, ensureDefaultUpdaterAgent } from "../versioning/self-update-defaults"
+import { canInstallOuroV2, installOuroV2 } from "../versioning/install-ouro-v2"
 import { acquireSelfUpdateLock } from "../versioning/self-update-lock"
 import { formatUpdateStatusLine, readUpdateState } from "../versioning/update-state"
 import { readHostSelfUpdateConfig, writeHostSelfUpdateConfig } from "../versioning/host-self-update"
@@ -114,6 +115,23 @@ function linuxServiceDeps(): LinuxServiceDeps {
     isRoot: process.getuid?.() === 0,
   }
 }
+
+/* v8 ignore start -- host default: downloads and installs into the real ~/.local/bin @preserve */
+async function installOuroV2Here(): Promise<void> {
+  const { releaseSourceDeps } = await import("../versioning/self-update-defaults")
+  await installOuroV2({
+    platform: process.platform,
+    arch: process.arch,
+    homeDir: os.homedir(),
+    download: releaseSourceDeps.download!,
+    run: (program, args, timeoutMs) => new Promise((resolve, reject) => {
+      const child = spawn(program, args, { stdio: ["ignore", "inherit", "inherit"], timeout: timeoutMs })
+      child.once("error", reject)
+      child.once("exit", (code, signal) => code === 0 ? resolve() : reject(new Error(`${path.basename(program)} ${args[0]} ${signal ? `was stopped (${signal})` : `failed with exit code ${code}`}`)))
+    }),
+  })
+}
+/* v8 ignore stop */
 
 /* v8 ignore start -- host default: downloads and installs into the real ~/.ouro-cli @preserve */
 async function defaultInstallPortableGit(options: { force?: boolean }): ReturnType<NonNullable<OuroCliDeps["installPortableGit"]>> {
@@ -1087,6 +1105,7 @@ export function createDefaultOuroCliDeps(socketPath = DEFAULT_DAEMON_SOCKET_PATH
       const { createDefaultSelfUpdateDeps } = await import("../versioning/self-update-defaults")
       return runSelfUpdate(createDefaultSelfUpdateDeps({ socketPath }), installedVersion)
     },
+    ...(canInstallOuroV2() ? { installOuroV2: installOuroV2Here } : {}),
     ensureUpdaterAgent: () => ensureDefaultUpdaterAgent(),
     readMacUpdates: () => defaultMacUpdates(),
     readUpdateStatusLine: () => formatUpdateStatusLine(readUpdateState(), {

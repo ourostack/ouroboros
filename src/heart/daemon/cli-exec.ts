@@ -88,6 +88,7 @@ import {
 import { getDefaultModelForProvider, getProviderModelMismatchMessage } from "../provider-models"
 import { getOuroCliHome, buildChangelogCommand, compareCliVersions } from "../versioning/ouro-version-manager"
 import type { VersionIntent } from "../versioning/version-intent"
+import { canInstallOuroV2, howToGetOuroV2, INSTALL_OURO_V2 } from "../versioning/install-ouro-v2"
 import { SELF_UPDATE_FAILURE_OUTCOMES } from "../versioning/update-state"
 import { isTarballNotServedYet, ReleaseInstallError } from "../versioning/release-sources"
 import { CLI_UPDATE_CHECK_TIMEOUT_MS, type CheckForUpdateResult } from "../versioning/update-checker"
@@ -1182,12 +1183,26 @@ async function messageV2Agent(command: Extract<OuroCliCommand, { kind: "message.
   return sent.text
 }
 
-/** The error for a command that needs ouro-v2 where it isn't installed. It is here because the Ouro AX census looks for a card's codes in this file. */
-export function v2Missing(why: string, effect: string, run: string): Error {
+/** Installs ouro-v2 when this computer has none and can. False when it can't, and the caller says what that means. */
+export async function getOuroV2(effect: string, deps: OuroCliDeps): Promise<boolean> {
+  if (!deps.installOuroV2) return false
+  deps.writeStdout("Installing what runs agents here (ouro-v2). This can take a minute.")
+  try {
+    await deps.installOuroV2()
+  } catch (error) {
+    // Node's "fetch failed" keeps what went wrong, such as a refused connection, in its cause.
+    const { message, cause } = error as Error & { cause?: { message?: string } }
+    throw Object.assign(new Error(`ouro-v2, which runs agents here, couldn't be installed, so ${effect}: ${message}${cause?.message ? ` (${cause.message})` : ""}.\nTry again, or install it yourself: ${INSTALL_OURO_V2}`), { code: "v2-missing" })
+  }
+  return true
+}
+
+/** The error for a command that needs ouro-v2 where it isn't installed. `ouro update` installs it only for an agent here. It is here because the Ouro AX census looks for a card's codes in this file. */
+export function v2Missing(why: string, effect: string, updateInstalls = canInstallOuroV2()): Error {
   const message = [
     `${why}, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so ${effect}.`,
-    `If it is installed somewhere else, run it from there: <path to ouro-v2> ${run}`,
-    "If it isn't installed, install it, then run this again: https://github.com/ourostack/ouroboros/blob/main/engine/README.md#install-a-shared-binary",
+    howToGetOuroV2(updateInstalls),
+    "If it is installed somewhere else, add its folder to PATH instead.",
   ].join("\n")
   return Object.assign(new Error(message), { code: "v2-missing" })
 }
@@ -1209,7 +1224,7 @@ async function openV2Chat(agent: string, deps: OuroCliDeps): Promise<boolean> {
   const bundleRoot = agentBundleRoot(agent, deps)
   const exitCode = await (deps.startV2Chat ?? startV2Chat)(agent, bundleRoot)
   if (exitCode === null) {
-    throw v2Missing(`${agent} runs on ouro-v2`, "the chat can't open", `chat --bundle ${shellArg(bundleRoot)}`)
+    throw v2Missing(`${agent} runs on ouro-v2`, "the chat can't open")
   }
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return true
@@ -1229,7 +1244,7 @@ async function serveFromV2(command: Extract<ResolvedOuroCliCommand, { kind: "mcp
   const friend = command.kind === "mcp-serve" && command.friendId ? ["--friend", command.friendId] : []
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)(kind, [kind, "--bundle", bundleRoot, ...friend])
-  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "it can't be served", `${kind} --bundle ${shellArg(bundleRoot)}`)
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "it can't be served")
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
@@ -1239,7 +1254,7 @@ export async function runOnV2(agent: string, name: string, args: string[], witho
   const line = [name, ...args, "--bundle", agentBundleRoot(agent, deps)]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)(name, line, ...(input === undefined ? [] : [{ input }]))
-  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, withoutIt, line.map(shellArg).join(" "))
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, withoutIt)
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
@@ -1292,7 +1307,7 @@ async function mcpFromV2(agent: string, command: McpCommand, deps: OuroCliDeps):
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)(words.slice(0, 2).join(" "), [...words, ...given, "--bundle", bundleRoot, ...json])
   // The error is logged too, so it leaves the arguments out: they may be private.
-  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "its MCP servers can't be reached", `${words.join(" ")}${given.length > 0 ? " --args '<json>'" : ""} --bundle ${shellArg(bundleRoot)}`)
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "its MCP servers can't be reached")
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
@@ -1380,8 +1395,7 @@ async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" | "v2.
   const exitCode = await (deps.runV2Command ?? runV2Command)(name, args)
   if (exitCode === null) {
     // The error is logged too, so it leaves out what was typed: that may be what someone searched an agent's memory for.
-    const bundle = agent ? ` --bundle ${shellArg(agentBundleRoot(agent, deps))}` : ""
-    throw v2Missing(`ouro-v2 does \`ouro ${name}\``, "it can't run", `${name} <the rest of what you typed, without --agent>${bundle}`)
+    throw v2Missing(`ouro-v2 does \`ouro ${name}\``, "it can't run", ...(agent ? [] : [false]))
   }
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
@@ -2626,8 +2640,11 @@ async function resolveHatchInput(command: Extract<OuroCliCommand, { kind: "hatch
 
 // ── Hatch on ouro-v2 ──
 
-/** Whether a new agent belongs on ouro-v2: it is installed, and v1's daemon runs no agent here (by the rule `ouro up` follows), or there are no agents yet. */
-async function hatchesOnV2(deps: OuroCliDeps): Promise<boolean> {
+/**
+ * Whether a new agent belongs on ouro-v2: v1's daemon runs no agent here (by the rule `ouro up` follows), or there are no
+ * agents yet. With `install`, ouro-v2 is there afterwards. A new computer gets v1 for a provider only v1 has.
+ */
+async function hatchesOnV2(deps: OuroCliDeps, install = true, provider?: string): Promise<boolean> {
   // The switch keeps a test that gives no stand-in away from the agents of the machine that runs it.
   if (!deps.findOuroV2 && (globalThis as Record<symbol, unknown>)[Symbol.for("ouro.test.noRealOuroV2")]) return false
   const bundlesRoot = (await import("./v2-lifecycle")).bundlesRootOf(deps)
@@ -2635,10 +2652,12 @@ async function hatchesOnV2(deps: OuroCliDeps): Promise<boolean> {
   if (!v2Only && anyAgentIn(bundlesRoot)) return false
   /* v8 ignore next -- production default: tests stand in for the installed program @preserve */
   if ((deps.findOuroV2 ?? findOuroV2Binary)()) return true
+  const onlyV1 = !v2Only && provider !== undefined && !(V2_PROVIDERS as readonly string[]).includes(provider.trim())
+  if (!onlyV1 && (install ? await getOuroV2("no agent was made", deps) : deps.installOuroV2)) return true
   if (!v2Only) return false
   throw Object.assign(new Error([
     "The agents on this machine run on ouro-v2, and ouro-v2 isn't on this terminal's PATH or in ~/.local/bin, so a new agent can't be hatched. Nothing was changed.",
-    "Install it, or add the folder it is in to PATH, then run this again: https://github.com/ourostack/ouroboros/blob/main/engine/README.md#install-a-shared-binary",
+    `${howToGetOuroV2()}\nIf it is installed somewhere else, add its folder to PATH. Then run this again.`,
   ].join("\n")), { code: "v2-missing" })
 }
 
@@ -2674,13 +2693,15 @@ async function handHatchToOuroV2(command: Extract<OuroCliCommand, { kind: "hatch
   }
   const args = ["hatch", "--answers", file]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
-  const help = await (deps.captureV2Command ?? captureV2Command)(["help", "--json"])
+  const askHelp = () => (deps.captureV2Command ?? captureV2Command)(["help", "--json"])
+  let help = await askHelp()
+  if (!help && await getOuroV2("no agent was made", deps)) help = await askHelp()
   if (help?.exitCode === 0 && !help.stdout.includes('"hatch"')) {
     throw Object.assign(new Error(`${file} has answers for ouro-v2, and the ouro-v2 here is too old to make an agent from them. Nothing was changed. Run ${ouroCommand(deps)} update, then run this again.`), { code: "v2-too-old" })
   }
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = help && await (deps.runV2Command ?? runV2Command)("hatch", args, { aboutAgent: answers.agentName ?? "" })
-  if (exitCode === null) throw v2Missing(`${file} has answers for ouro-v2`, "no agent was made. Nothing was changed", args.map(shellArg).join(" "))
+  if (exitCode === null) throw v2Missing(`${file} has answers for ouro-v2`, "no agent was made. Nothing was changed")
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
@@ -2831,6 +2852,7 @@ async function bringUpOnV2(agent: string, provider: AgentProvider, credentialKep
 async function hatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, answers: HatchAnswers, deps: OuroCliDeps): Promise<string> {
   const input = await resolveHatchOnV2(command, answers, deps)
   const { agentName, provider } = input
+  await hatchesOnV2(deps)
   const { vaultLocked } = await deps.runHatchFlow!(input)
   await performSystemSetup(deps)
   if (vaultLocked) {
@@ -2846,7 +2868,7 @@ async function hatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" 
 
 /** Has the guide hatch a new agent, then starts it where it runs and opens its chat. */
 async function hatchWithGuide(deps: OuroCliDeps): Promise<string> {
-  const onV2 = await hatchesOnV2(deps)
+  const onV2 = await hatchesOnV2(deps, canAskPerson(deps))
   if (onV2 && !canAskPerson(deps)) {
     throw needsTerminal(`Hatching an agent asks questions, and there is no terminal to ask them in. Nothing was changed. Run ${ouroCommand(deps)} hatch in a terminal, or answer in a file: ${hatchAnswersHelp(deps)}`)
   }
@@ -7065,7 +7087,7 @@ async function executeConnect(
     throw noSuchAgent(command.agent, await listCliAgents(deps))
   }
   if (runsOnV2(command.agent, deps)) return (await import("./connect-v2")).connectOnV2(command, deps)
-  const onlyV2 = command.apiKeyFile !== undefined ? "--api-key-file" : command.serverUrl !== undefined ? "--server-url" : command.appId !== undefined ? "--app-id" : command.tenant !== undefined ? "--tenant" : command.mayWrite !== undefined ? "--may-write" : command.accountSid !== undefined ? "--account-sid" : command.number !== undefined ? "--number" : command.voice !== undefined ? "--voice" : command.speechModel !== undefined ? "--speech-model" : command.target === "a2a" ? undefined : command.port !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
+  const onlyV2 = command.apiKeyFile !== undefined ? "--api-key-file" : command.serverUrl !== undefined ? "--server-url" : command.appId !== undefined ? "--app-id" : command.tenant !== undefined ? "--tenant" : command.mayWrite !== undefined ? "--may-write" : command.accountSid !== undefined ? "--account-sid" : command.number !== undefined ? "--number" : command.voice !== undefined ? "--voice" : command.speechModel !== undefined ? "--speech-model" : command.realtimeModel !== undefined ? "--realtime-model" : command.target === "a2a" ? undefined : command.port !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
   if (onlyV2) {
     throw Object.assign(new Error(`${onlyV2} works only for agents that run on ouro-v2, and ${command.agent} runs on v1. Without it, run: ouro connect ${command.target} --agent ${shellArg(command.agent)}`), { code: "usage" })
   }
@@ -7220,7 +7242,7 @@ async function useOnV2(
   const args = ["models", "--use", model, "--lane", lane, "--provider", provider, "--bundle"]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)("models", [...args, bundleRoot])
-  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "its model wasn't changed", [...args, bundleRoot].map(shellArg).join(" "))
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "its model wasn't changed")
   if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
@@ -7698,7 +7720,7 @@ async function refreshOnV2(agent: string, deps: OuroCliDeps): Promise<string> {
   }
   const message = [
     `Nothing to refresh: ${agent} has no vault configured in agent.json.`,
-    ...Array.from(providers, (provider) => `To replace it, run: ouro-v2 auth --agent ${shellArg(agent)} --provider ${provider} --credential-stdin`),
+    ...Array.from(providers, (provider) => `To replace it, run: ${ouroCommand(deps)} auth --agent ${shellArg(agent)} --provider ${provider}${(V2_PROVIDERS as readonly string[]).includes(provider) ? "" : " --credential-stdin"}`),
   ].join("\n")
   deps.writeStdout(message)
   return message
@@ -7917,7 +7939,7 @@ async function executeRepair(
       const line = v2RepairLine(bundleRoot)
       /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
       const exitCode = await (deps.runV2Command ?? runV2Command)("doctor", line)
-      if (exitCode === null) throw v2Missing(`${name} runs on ouro-v2`, "it was not checked or repaired", line.map(shellArg).join(" "))
+      if (exitCode === null) throw v2Missing(`${name} runs on ouro-v2`, "it was not checked or repaired")
       if (exitCode !== 0) failed.push(exitCode)
       const stopped = v2StoppedLine(agent)
       if (stopped === null) continue
@@ -8951,7 +8973,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       }
     /* v8 ignore stop */
     } else if (discovered.length === 0 && deps.runSerpentGuide) {
-      if (!canAskPerson(deps) && await hatchesOnV2(deps)) {
+      if (!canAskPerson(deps) && await hatchesOnV2(deps, false)) {
         throw needsTerminal(`There are no agents here yet, and no terminal to ask what to do about it. Bring one over with ${ouroCommand(deps)} clone <git remote>, or make a new one with ${hatchAnswersHelp(deps)}`)
       }
       // Hatch-or-clone choice when promptInput is available
@@ -11212,7 +11234,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     // Read once, here: a pipe can't be read twice.
     const answers: HatchAnswers = command.answersFile ? readHatchAnswers(command.answersFile) : {}
     if (answers.forOuroV2) return handHatchToOuroV2(command, answers, deps)
-    if (await hatchesOnV2(deps)) return hatchOnV2(command, answers, deps)
+    if (await hatchesOnV2(deps, false, command.provider ?? answers.provider)) return hatchOnV2(command, answers, deps)
 
     const hatchInput = await resolveHatchInput(command, answers, deps)
     const result = await hatchRunner(hatchInput)

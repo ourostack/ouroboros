@@ -28,6 +28,15 @@ const UPDATES: &str = "mcp updates";
 const DESK_STARTS_WITHIN: Duration = Duration::from_secs(30);
 const ASK_DESK_AGAIN: Duration = Duration::from_millis(250);
 
+/// The session a call is made in: one for each chat whose shell runs it, by the id Ouro gives
+/// that shell. So what one chat was shown doesn't count as shown to another.
+fn caller(chat: Option<String>) -> String {
+    match chat.filter(|id| !id.is_empty()) {
+        Some(id) => format!("{CLI_SESSION}:{id}"),
+        None => CLI_SESSION.into(),
+    }
+}
+
 /// The agent as `ouro` looks it up: by its bundle's folder.
 fn agent_name(daemon: &Daemon) -> String {
     let stem = daemon.bundle().root().file_stem().unwrap_or_default();
@@ -445,7 +454,7 @@ pub(crate) fn call(p: &Parsed, daemon: &Daemon) -> ExecResult {
     };
     let context = ToolContext {
         bundle_id: daemon.bundle().agent.name.clone(),
-        session_id: CLI_SESSION.into(),
+        session_id: caller(std::env::var("OURO_SESSION_ID").ok()),
         trust,
         approved: false,
         subagent_depth: 0,

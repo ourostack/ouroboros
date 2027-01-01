@@ -1,5 +1,5 @@
-//! The now board of an agent with over a hundred open asks (#5659): short enough to leave room for
-//! the chat, with every ask still counted and the ones nobody has in full.
+//! The now board of an agent with over a hundred open asks (#5659): one line that counts them all
+//! and names the call that gives every one in full.
 
 use crate::many_asks_agent::{ASKS, fill};
 use ouro_core::{
@@ -105,56 +105,15 @@ fn a_board_with_over_a_hundred_asks_is_short_and_loses_none_of_them() {
         .sum::<usize>();
     assert_eq!(whole.matches("\" wakes me in ").count(), wakes);
 
-    // An ask with a step nobody has is there in full, whichever chat it came from.
-    for ask in asks.iter().filter(|a| a.unheld) {
-        assert!(board.contains(&ask.words), "{}: {board}", ask.id);
+    // The opening counts them, and holds none of them.
+    let count = format!("- open asks: {ASKS}. `track_promise {{\"action\":\"list\"}}`");
+    assert!(board.contains(&count), "{board}");
+    for ask in &asks {
+        assert!(!board.contains(&ask.words), "{}: {board}", ask.id);
         let n = ask.id.trim_start_matches("ask-");
-        assert!(
-            board.contains(&format!("#tell-{n}: in progress; nobody linked")),
-            "{}: {board}",
-            ask.id
-        );
-        assert!(
-            !board.contains(&format!("#book-{n}: ")),
-            "{}: {board}",
-            ask.id
-        );
+        let nobody = whole.contains(&format!("#tell-{n}: in progress; nobody linked"));
+        assert_eq!(nobody, ask.unheld, "{}: {whole}", ask.id);
     }
-    // One asked here keeps their words. The others are counted, with the call that lists them.
-    let held = asks.iter().filter(|a| !a.unheld);
-    let (here, elsewhere): (Vec<_>, Vec<_>) = held.partition(|a| a.here);
-    for ask in &here {
-        assert!(
-            board.contains(&format!("[{}]", ask.id)),
-            "{}: {board}",
-            ask.id
-        );
-        assert!(board.contains(&ask.words), "{}: {board}", ask.id);
-    }
-    for ask in &elsewhere {
-        assert!(
-            !board.contains(&format!("[{}]", ask.id)),
-            "{}: {board}",
-            ask.id
-        );
-    }
-    assert!(
-        board.contains(&format!(
-            "{} more asks with live work on every step (Pat {0})",
-            elsewhere.len()
-        )),
-        "{board}"
-    );
-    assert!(
-        board.contains(r#"`track_promise {"action":"list"}`"#),
-        "{board}"
-    );
-    assert!(
-        board.len() * 2 < whole.len(),
-        "{} of {}",
-        board.len(),
-        whole.len()
-    );
 
     // One person's.
     let sams = json!({"status": "asked", "words": "water the ferns", "keptBy": null,
@@ -171,15 +130,13 @@ fn a_board_with_over_a_hundred_asks_is_short_and_loses_none_of_them() {
         "{sam}"
     );
     assert!(!sam.contains("Pat asked"), "{sam}");
-    assert!(
-        turn(&d, CHAT, Trust::Family, "hi")
-            .0
-            .contains("water the ferns")
-    );
+    let (board, _) = turn(&d, CHAT, Trust::Family, "hi");
+    let count = format!("- open asks: {}. ", ASKS + 1);
+    assert!(board.contains(&count), "{board}");
 }
 
 #[test]
-fn an_ask_that_loses_its_worker_or_comes_due_is_back_in_full() {
+fn an_ask_that_loses_its_worker_says_so_and_one_due_today_is_counted() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let clock = Arc::new(ManualClock::new(NOW));
@@ -187,11 +144,9 @@ fn an_ask_that_loses_its_worker_or_comes_due_is_back_in_full() {
     let arc = d.arc_store().unwrap();
     fill(&arc, &root, "pat", "cli:other", clock.now_ms());
     let board = || turn(&d, CHAT, Trust::Family, "hi").0;
-    let seen = board();
-    assert!(
-        !seen.contains("[ask-0]") && !seen.contains("[ask-3]"),
-        "{seen}"
-    );
+    let all = || list(&d, CHAT, Trust::Family, Value::Null);
+    assert!(!board().contains("due today"));
+    assert!(!all().contains("#tell-0: in progress; nobody linked"));
 
     let task = arc.get_record(ouro_arc::KIND_SCHEDULED_TASKS, "look-0-2");
     let task = task.unwrap().unwrap();
@@ -199,7 +154,7 @@ fn an_ask_that_loses_its_worker_or_comes_due_is_back_in_full() {
         .unwrap();
     let ask = arc.get_record(ouro_arc::KIND_OBLIGATIONS, "ask-3");
     let mut ask = ask.unwrap().unwrap();
-    ask.body["dueAt"] = json!("2026-12-21");
+    ask.body["dueAt"] = json!("2026-12-20");
     arc.cas_update(
         ouro_arc::KIND_OBLIGATIONS,
         "ask-3",
@@ -208,12 +163,15 @@ fn an_ask_that_loses_its_worker_or_comes_due_is_back_in_full() {
     )
     .unwrap();
     let seen = board();
+    let count = format!("- open asks: {ASKS}, 1 of them due today or overdue. ");
+    assert!(seen.contains(&count), "{seen}");
+    let seen = all();
     assert!(
         seen.contains("#tell-0: in progress; nobody linked"),
         "{seen}"
     );
     assert!(
-        seen.contains("due 2026-12-21; on home/room-3 [ask-3]"),
+        seen.contains("due 2026-12-20; on home/room-3 [ask-3]"),
         "{seen}"
     );
     assert!(
@@ -223,7 +181,7 @@ fn an_ask_that_loses_its_worker_or_comes_due_is_back_in_full() {
 }
 
 #[test]
-fn a_step_whose_card_is_gone_or_unreadable_stays_in_full_though_a_task_names_it() {
+fn a_step_whose_card_is_gone_or_unreadable_comes_first_though_a_task_names_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let clock = Arc::new(ManualClock::new(NOW));
@@ -265,15 +223,14 @@ fn a_step_whose_card_is_gone_or_unreadable_stays_in_full_though_a_task_names_it(
         arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, &format!("on-{id}"), &task)
             .unwrap();
     }
-    let (board, _) = turn(&d, CHAT, Trust::Family, "hi");
+    let all = list(&d, CHAT, Trust::Family, Value::Null);
     let why = "#1 tell Pat how it went (can't check its card's Steps table)";
-    assert_eq!(board.matches(why).count(), 2, "{board}");
-    for (id, _, _, full) in &asks {
-        assert_eq!(
-            board.contains(&format!("\"ask {id}\"")),
-            *full,
-            "{id}: {board}"
-        );
+    assert_eq!(all.matches(why).count(), 2, "{all}");
+    // The asks that need the agent are listed before the ones with work on every step.
+    let at = |id: &str| all.find(&format!("\"ask {id}\"")).unwrap();
+    let covered = asks.iter().filter(|a| !a.3).map(|a| at(a.0)).min().unwrap();
+    for (id, ..) in asks.iter().filter(|a| a.3) {
+        assert!(at(id) < covered, "{id}: {all}");
     }
 }
 

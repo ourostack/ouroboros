@@ -908,6 +908,10 @@ pub trait Decoder: Send {
     fn interrupted_usage(&mut self) -> Usage {
         Usage::default()
     }
+    /// The failure this provider reports in a plain JSON reply it sent instead of a stream.
+    fn json_failure(&self, _reply: &Value) -> Option<ModelError> {
+        None
+    }
 }
 
 pub struct DecodedStream<D: Decoder> {
@@ -1037,7 +1041,8 @@ impl<D: Decoder + 'static> Iterator for DecodedStream<D> {
                             .into_iter::<Value>()
                             .next();
                             let error = match value {
-                                Some(Ok(value)) => json_refusal(&value),
+                                Some(Ok(value)) => json_refusal(&value)
+                                    .or_else(|| self.decoder.json_failure(&value)),
                                 _ if body.limit() == 0 => Some(ModelError::Invalid(
                                     "the provider's non-streaming JSON reply exceeded the read limit; its outcome is unknown".into()
                                 )),

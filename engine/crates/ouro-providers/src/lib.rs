@@ -9,6 +9,7 @@ pub mod copilot;
 pub mod factory;
 pub mod failover;
 pub mod media;
+mod minimax;
 mod refusal_fallback;
 pub mod responses;
 pub mod retry;

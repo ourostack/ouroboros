@@ -5,9 +5,9 @@ export type { AgentCall, Driver, Expect, Finding, Flow, FlowReport, FlowSuite, F
 // first statement, which would take the JSDoc below with it.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { quietPipes, runCli, type CliIo, defineCli, defineCommand, type Cli, type CommandDef, type FlagSpec, type Input, outcome, type Outcome, AxError, commandLine } from "./flows.kit.mts";
 
 /**
@@ -708,10 +708,10 @@ async function main(argv: readonly string[], io: { stdout: { write(s: string): u
   return runCli(flowsTool(io), argv, io);
 }
 
-// Run as a program (`node flows.ts run ...`); the tests import it instead. No top-level await: the suite module imports
-// this file, which must finish loading first.
+// Run as a program (`node flows.ts run ...`), from a linked folder too; the tests import it instead. No top-level await:
+// the suite module imports this file, which must finish loading first.
 /* node:coverage disable */
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   quietPipes(process);
   void main(process.argv.slice(2)).then((code) => (process.exitCode = code));
 }

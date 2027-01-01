@@ -317,6 +317,12 @@ impl TeamsSense {
 
     /// Nora writes message `id` in her chat, which is answered before this returns.
     pub(crate) fn nora_writes(&self, id: &str, text: &str) {
+        self.nora_sends(id, text);
+        self.idle();
+    }
+
+    /// Nora writes message `id` in her chat, which has it before this returns.
+    pub(crate) fn nora_sends(&self, id: &str, text: &str) {
         let params = serde_json::from_value(json!({
             "idempotency_key": id, "transport": "teams", "conversation_id": "conv-nora",
             "sender_external_id": "nora-ext", "sent_at": 1,
@@ -324,7 +330,6 @@ impl TeamsSense {
             "transport_meta": {"message_id": id},
         }));
         assert!(self.client.send_inbound(&params.unwrap()).unwrap().accepted);
-        self.idle();
     }
 
     pub(crate) fn idle(&self) {

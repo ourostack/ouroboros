@@ -352,7 +352,10 @@ fn cancel_with_reply(reply: &str, early: bool, exit: i32) -> Value {
         );
         assert_eq!(
             v["error"]["fix"],
-            format!("run `ouro-v2 doctor --bundle {} --json`", root.display()),
+            format!(
+                "run `ouro-v2 doctor --bundle {} --json`",
+                ouro_core::ouro_cli::path_word(&root)
+            ),
             "{v}"
         );
     }
@@ -448,8 +451,9 @@ fn a_run_turn_that_fails_names_the_way_to_stop_what_may_still_run() {
     let v: Value = serde_json::from_str(format!("{}{}", out.stdout, out.stderr).trim()).unwrap();
     assert_eq!(v["error"]["code"], "turn_failed", "{v}");
     let fix = v["error"]["fix"].as_str().unwrap();
+    let shown = ouro_core::ouro_cli::path_word(&root);
     assert!(
-        fix.contains(&format!("cancel --bundle {bundle} --session cli")),
+        fix.contains(&format!("cancel --bundle {shown} --session cli")),
         "{fix}"
     );
 }

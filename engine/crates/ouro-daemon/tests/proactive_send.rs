@@ -649,14 +649,11 @@ fn a_text_from_an_unknown_number_never_reaches_the_model_and_family_turns_hear_o
     world.deliver_from(FAMILY_PHONE, "chat-ari", "anything new?");
     world.outbox.wait_for(2);
     let family = shown("anything new?");
-    // The one in the group is behind that chat's newer send, which the first look only counts.
-    for told in [
-        "imessage:chat-new <1m ago: a stranger, +15550100999, wrote",
-        "- 1 earlier in imessage chat with Guest: peek_session",
-    ] {
-        assert!(family.contains(told), "{told}: {family}");
-    }
+    // Theirs and the one in the group. The call beside the count says who wrote.
+    let told = "- chats where someone wrote and got no turn since you last looked: 2. `peek_session {\"since\":\"stranger:";
+    assert!(family.contains(told), "{family}");
     assert!(!family.contains("is this the assistant"), "{family}");
+    assert!(!family.contains("that rested"), "{family}");
 }
 
 #[test]
@@ -2398,6 +2395,7 @@ fn a_retry_that_finds_its_answer_saved_still_says_what_ran() {
                     in_reply_to: None,
                 }),
                 clean_context: false,
+                answers: None,
                 inbound_key: Some("a2a:twice".into()),
             },
             &mut |_| {},

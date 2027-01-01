@@ -1,0 +1,3 @@
+An order that never got an answer isn't placed again blind. When a shop takes an order and the line drops, or the daemon restarts first, the agent's next try shows what is there before anything is sent: the order, that there isn't one, or plainly that there is no way to look. Then the agent chooses. Every try carries the same number, so a shop that keeps such numbers makes one order. This covers tools from MCP servers that buy, book, order or pay, take a number of their own such as `idempotency_key`, or delete.
+
+A tool that buys now tells the agent to show the person the real order, with its total, and have their yes first.

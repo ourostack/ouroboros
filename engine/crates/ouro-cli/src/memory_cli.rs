@@ -59,7 +59,7 @@ fn limit(p: &Parsed, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-pub(crate) use ouro_core::ouro_cli::shell_word;
+pub(crate) use ouro_core::ouro_cli::{path_word, shell_word};
 
 /// ` --bundle <path>` for the follow-up commands a reply suggests, so running one reaches the
 /// same agent; empty when this command was given no agent, since they find it the same way.

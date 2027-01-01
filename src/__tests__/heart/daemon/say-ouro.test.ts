@@ -4,7 +4,7 @@ import * as path from "path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { gateCommandArgs } from "../../../heart/daemon/cli-gate"
 import { parseOuroCommand } from "../../../heart/daemon/cli-parse"
-import { sayOuro } from "../../../heart/daemon/say-ouro"
+import { sayOuro, sayOuroIn, sayOuroOfATurn } from "../../../heart/daemon/say-ouro"
 import { runV2Command } from "../../../heart/daemon/v2-daemon"
 
 const words = (line: string): string[] => [...line.matchAll(/'([^']*)'|(\S+)/g)].map(([, quoted, bare]) => quoted ?? bare!)
@@ -14,6 +14,15 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     ["ouro-v2 doctor --agent ada", "ouro doctor --agent ada"],
     ["ouro-v2 doctor --bundle /b/ada.ouro --fix", "ouro repair --agent ada"],
     ["ouro-v2 doctor --fix --probe", "ouro repair --agent ada"],
+    ["ouro-v2 doctor --probe", "ouro doctor --agent ada --probe"],
+    ["ouro-v2 doctor --bundle /b/ada.ouro --sense mail", "ouro doctor --agent ada --sense mail"],
+    ["ouro-v2 doctor --agent ada --json", "ouro doctor --agent ada --probe --json"],
+    ["ouro-v2 auth --provider github-copilot --credential-stdin", "ouro auth --agent ada --provider github-copilot --credential-stdin"],
+    ["ouro-v2 auth --provider tavily --credential-stdin", "ouro auth --agent ada --provider tavily --credential-stdin"],
+    ["ouro-v2 auth --provider github-copilot --second --credential-stdin", "ouro auth --agent ada --provider github-copilot --second --credential-stdin"],
+    ["ouro-v2 auth --bundle /b/ada.ouro --provider anthropic --from-vault --replace", "ouro auth --agent ada --provider anthropic --from-vault --replace"],
+    ["ouro-v2 auth --provider anthropic --check --json", "ouro auth --agent ada --provider anthropic --check --json"],
+    ["ouro-v2 mcp list --agent ada", "ouro mcp list --agent ada"],
     ["ouro-v2 restart", "ouro restart --agent ada"],
     ["ouro-v2 restart --agent me --json", "ouro restart --json --agent ada"],
     ["ouro-v2 cancel --agent me --session cli --json", "ouro cancel --session cli --json --agent ada"],
@@ -45,14 +54,12 @@ describe("saying ouro-v2's commands as ouro ones", () => {
   })
 
   it.each([
-    "ouro-v2 doctor --agent ada --json",
-    "ouro-v2 doctor --probe",
+    "ouro-v2 doctor --probe --all",
     "ouro-v2 doctor --all --tell",
+    "ouro-v2 mcp serve",
     "ouro-v2 update --version v2-alpha.80",
     "ouro-v2 up --foreground",
     "ouro-v2 chat --session pay",
-    "ouro-v2 auth --provider tavily --credential-stdin",
-    "ouro-v2 auth --provider github-copilot --credential-stdin",
     "ouro-v2 hatch",
     "ouro-v2 rollback",
     "ouro-v2 restart --bundle",
@@ -77,6 +84,31 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     const said = `${verb} \`ouro-v2 auth --provider github-copilot --credential-stdin --bundle /b/ada.ouro\``
     expect(sayOuro(said, "ada")).toBe("sign in with `ouro auth --agent ada --provider github-copilot`")
     expect(sayOuro(said, "bo")).toBe(said)
+  })
+
+  it("leaves out the flags `ouro chat` doesn't take beside a missing credential", () => {
+    const said = "needs a credential. Fix: run `ouro-v2 auth --agent ada --provider anthropic --credential-stdin`, pass `--credential-stdin`, or use `--synthetic`."
+    expect(sayOuroOfATurn(said, "ada")).toBe("needs a credential. Fix: run `ouro auth --agent ada --provider anthropic --api-key-file /dev/stdin`.")
+    // `ouro run-turn` takes both.
+    expect(sayOuro(said, "ada")).toContain(", pass `--credential-stdin`, or use `--synthetic`.")
+  })
+
+  it("says only what needs no agent when it knows none", () => {
+    expect(sayOuro("run `ouro-v2 connect-messages`, then `ouro-v2 restart`, then `ouro-v2 restart --agent bo`", "")).toBe("run `ouro connect-messages`, then `ouro-v2 restart`, then `ouro restart --agent bo`")
+  })
+
+  it("says ouro-v2's own words in a JSON answer, and leaves what others wrote as it is", () => {
+    const title = "try `ouro-v2 restart` tonight"
+    expect(sayOuroIn({ ok: false, n: 1, none: null, title, lines: [{ fix: "run `ouro-v2 restart`" }] }, "ada")).toEqual({ ok: false, n: 1, none: null, title, lines: [{ fix: "run `ouro restart --agent ada`" }] })
+  })
+
+  it("offers `ouro repair` alone, which has no rehearsal", () => {
+    expect(sayOuro("2 safe repairs ready: `ouro-v2 doctor --agent ada --fix --dry-run` lists them, `ouro-v2 doctor --agent ada --fix` makes them", "ada")).toBe("2 safe repairs ready: `ouro repair --agent ada` makes them")
+  })
+
+  it("keeps piping in a second Copilot sign-in, which no sign-in here stores", () => {
+    const said = "pipe the credential into `ouro-v2 auth --provider github-copilot --second --credential-stdin --bundle /b/ada.ouro`"
+    expect(sayOuro(said, "ada")).toBe("pipe the credential into `ouro auth --agent ada --provider github-copilot --second --credential-stdin`")
   })
 
   it.each([
@@ -128,6 +160,15 @@ describe("what ouro passes on from ouro-v2", () => {
     const said = await passedOn(name, [name, "--bundle", "/b/ada.ouro"], `echo '${message}' >&2; exit 1`)
     expect(said.err).toContain(expected)
     expect(said.exitCode).toBe(1)
+  })
+
+  it.skipIf(process.platform === "win32")("names ouro commands in the error of a command whose answer it passes on untouched", async () => {
+    const said = await passedOn("run-turn", ["run-turn", "--message", "hi", "--bundle", "/b/ada.ouro"], "echo 'Fix: run `ouro-v2 restart`.' >&2; exit 1")
+    expect(said.err).toContain("Fix: run `ouro restart --agent ada`.")
+  })
+
+  it.skipIf(process.platform === "win32")("leaves what a called tool said when it failed", async () => {
+    expect((await passedOn("mcp call", ["mcp", "call", "web", "read", "--bundle", "/b/ada.ouro"], "echo 'the page says: type `ouro-v2 restart`' >&2; exit 1")).err).toBe("")
   })
 
   it.skipIf(process.platform === "win32")("names ouro commands for an agent its arguments don't name", async () => {
