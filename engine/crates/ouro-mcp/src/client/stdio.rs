@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 const STDERR_TAIL_BYTES: usize = 4096;
@@ -142,9 +142,12 @@ impl StdioTransport {
             self.killed.store(true, Ordering::SeqCst);
             ouro_core::hooks::stop_process_group(&mut child);
         }
+        // A helper can inherit only the read end of stdin, keeping a writer blocked even
+        // though the launcher exited and both streams from the server have ended.
         if !running
             && (!self.stdout_done.load(Ordering::SeqCst)
-                || !self.stderr_done.load(Ordering::SeqCst))
+                || !self.stderr_done.load(Ordering::SeqCst)
+                || matches!(self.stdin.try_lock(), Err(TryLockError::WouldBlock)))
         {
             ouro_core::hooks::kill_group(child.id());
         }
@@ -244,7 +247,13 @@ impl Transport for StdioTransport {
     /// Closes the server's stdin, which asks it to exit, and kills it if it has not exited
     /// within a short grace period. Either way the process is reaped.
     fn close(&self) {
-        lock(&self.stdin).take();
+        // A timed-out or cancelled request can leave its writer blocked on a full pipe.
+        // At final shutdown there is no caller left to drain it; killing the child frees it.
+        match self.stdin.try_lock() {
+            Ok(mut stdin) => stdin.take(),
+            Err(TryLockError::Poisoned(err)) => err.into_inner().take(),
+            Err(TryLockError::WouldBlock) => return self.abort(),
+        };
         // The RPC timeout can close the transport before the startup supervisor fires.
         // Even a reaped launcher can leave descendants holding its pipes in that race.
         wait_for_exit(&self.child, EXIT_GRACE);

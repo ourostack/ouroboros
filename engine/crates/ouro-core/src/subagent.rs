@@ -453,6 +453,29 @@ pub struct SubagentTools {
     spawner: Arc<dyn SubagentSpawner>,
 }
 
+pub(crate) fn granted_tools(
+    a: &Value,
+    default_tools: impl FnOnce() -> Vec<String>,
+) -> Result<Vec<String>, &'static str> {
+    match a.get("allowed_tools") {
+        None | Some(Value::Null) => Ok(default_tools()),
+        Some(Value::Array(names))
+            if !names.is_empty()
+                && names
+                    .iter()
+                    .all(|n| n.as_str().is_some_and(|n| n.trim().is_empty())) =>
+        {
+            Ok(default_tools())
+        }
+        Some(Value::Array(names)) => names
+            .iter()
+            .map(|n| n.as_str().map(String::from))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("`allowed_tools` must be an array of tool names"),
+        Some(_) => Err("`allowed_tools` must be an array of tool names"),
+    }
+}
+
 impl SubagentTools {
     pub fn new(inner: Arc<dyn ToolExecutor>, spawner: Arc<dyn SubagentSpawner>) -> Self {
         Self { inner, spawner }
@@ -481,30 +504,9 @@ impl SubagentTools {
         let Some(task) = a.get("task").and_then(Value::as_str) else {
             return ToolOutcome::error("`task` is required");
         };
-        let allowed = match a.get("allowed_tools") {
-            None | Some(Value::Null) => self.default_tools(ctx.trust),
-            // Some models fill every field, so a list of blanks names no tools.
-            Some(Value::Array(names))
-                if !names.is_empty()
-                    && names
-                        .iter()
-                        .all(|n| n.as_str().is_some_and(|n| n.trim().is_empty())) =>
-            {
-                self.default_tools(ctx.trust)
-            }
-            Some(Value::Array(names)) => {
-                let Some(names) = names
-                    .iter()
-                    .map(|n| n.as_str().map(String::from))
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    return ToolOutcome::error("`allowed_tools` must be an array of tool names");
-                };
-                names
-            }
-            Some(_) => {
-                return ToolOutcome::error("`allowed_tools` must be an array of tool names");
-            }
+        let allowed = match granted_tools(a, || self.default_tools(ctx.trust)) {
+            Ok(allowed) => allowed,
+            Err(why) => return ToolOutcome::error(why),
         };
         let spec = SubagentSpec {
             task: task.to_string(),

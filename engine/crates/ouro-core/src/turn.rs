@@ -34,7 +34,7 @@ use crate::waiting::{
     may_open_with_more, still_goes,
 };
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -1860,6 +1860,7 @@ pub fn resume_turn_durable_with_liveness(
                         results: checkpoint.completed.clone(),
                         forced: Some((checkpoint.tool_call.clone(), verdict)),
                         turn_clock: checkpoint.turn_clock.as_ref(),
+                        bindings: checkpoint.bindings(),
                         assistant_message: history.last(),
                         assistant_message_id,
                         assistant_message_index,
@@ -7801,6 +7802,7 @@ fn drive_on<'scope>(
             refused_picture_ids: &dctx.refused_picture_ids,
             forced: None,
             turn_clock: dctx.turn_clock.as_ref(),
+            bindings: None,
             assistant_message: history.last(),
             assistant_message_id,
             assistant_message_index: Some(assistant_message_index),
@@ -9038,6 +9040,7 @@ struct CallBatch<'a> {
     /// The call that was asked about, and whether it may run, or why not.
     forced: Option<(ToolCall, Result<(), &'static str>)>,
     turn_clock: Option<&'a crate::TurnClock>,
+    bindings: Option<&'a BTreeMap<String, String>>,
     assistant_message: Option<&'a Message>,
     assistant_message_id: Option<&'a str>,
     assistant_message_index: Option<usize>,
@@ -9083,6 +9086,7 @@ fn process_calls(
         mut results,
         mut forced,
         turn_clock,
+        bindings,
         assistant_message,
         assistant_message_id,
         assistant_message_index,
@@ -9105,6 +9109,51 @@ fn process_calls(
     let mut found = SearchMatches {
         search,
         untried: untried_matches(history, turn_start, &results),
+    };
+    let binding = |name: &str| {
+        descriptors
+            .iter()
+            .find(|d| d.name == name)
+            .and_then(|d| d.binding.as_ref())
+    };
+    let changed = |call: &ToolCall| {
+        let original = bindings?;
+        if original.get(&call.name) != binding(&call.name) {
+            return Some(format!(
+                "`{}` did not run: its server isn't available now, or its settings changed while approval was pending. Check the available tools and request the call again.",
+                call.name
+            ));
+        }
+        if call.name != "subagent_spawn" {
+            return None;
+        }
+        let granted = crate::subagent::granted_tools(&call.input, || {
+            offered_tools(deps.tools, cfg.trust)
+                .into_iter()
+                .filter(|d| {
+                    d.effect == Effect::Read || (d.looks_up_web && cfg.trust >= Trust::Friend)
+                })
+                .map(|d| d.name)
+                .collect()
+        });
+        // Invalid grants are rejected by the spawn tool, not by the destination check.
+        let granted = granted.ok()?;
+        let changed = granted
+            .iter()
+            .find(|name| original.get(*name) != binding(name))?;
+        Some(format!(
+            "`{}` did not run: its child's `{changed}` server isn't available now, or its settings changed while approval was pending. Check the available tools and request the call again.",
+            call.name
+        ))
+    };
+    let prepare = |call: &ToolCall| match changed(call) {
+        Some(why) => Gate::Ready(Prepared {
+            call: call.clone(),
+            action: Err(why),
+            cannot_undo: false,
+            context: Vec::new(),
+        }),
+        None => preflight(deps, cfg, &descriptors, call),
     };
     // Unknown tools group with reads: policy refuses them before anything runs.
     let is_read = |name: &str| {
@@ -9220,7 +9269,7 @@ fn process_calls(
         if let Some((call, verdict)) = forced.take() {
             group_forced = Some(verdict.is_ok());
             let action = match verdict {
-                Ok(()) => Ok(Cleared::Approved),
+                Ok(()) => changed(&call).map_or(Ok(Cleared::Approved), Err),
                 Err(why) => Err(why.to_string()),
             };
             let desc = descriptors.iter().find(|d| d.name == call.name);
@@ -9236,7 +9285,7 @@ fn process_calls(
                 if group.len() >= width || !is_read(&next.name) || alone {
                     break;
                 }
-                match preflight(deps, cfg, &descriptors, next) {
+                match prepare(next) {
                     Gate::Ready(mut prepared) => {
                         if let Some(text) = reminded(next, &results)
                             && !group.iter().any(|member| member.context.contains(&text))
@@ -9296,7 +9345,7 @@ fn process_calls(
                     forced_disposition,
                 };
             }
-            match preflight(deps, cfg, &descriptors, &calls[i]) {
+            match prepare(&calls[i]) {
                 Gate::Ready(prepared) => group.push(prepared),
                 Gate::Approval(call) => approval = Some(call),
             }
@@ -9451,6 +9500,18 @@ fn process_calls(
             .min_approver_trust
             .max(cfg.trust)
             .max(needed.unwrap_or(cfg.trust));
+        // A pending spawn may inherit tools not named by any call in the batch. Carry the
+        // original view through successor approvals, never the replacements seen on resume.
+        cp.tool_bindings = match bindings {
+            Some(original) => original.clone(),
+            None => descriptors
+                .iter()
+                .filter_map(|d| Some((d.name.clone(), d.binding.clone()?)))
+                .collect(),
+        };
+        if !cp.tool_bindings.is_empty() {
+            cp.digest = cp.recompute_digest();
+        }
         cp.assistant_message = assistant_message.cloned();
         cp.read_notes = deps.cancel.steer_notes().read;
         cp.turn_clock = turn_clock.cloned();

@@ -17,10 +17,16 @@ use ouro_core::policy::{MemoryApprovalStore, PolicyEngine, StandingGrant};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::MemorySink;
 use ouro_core::turn::*;
+use ouro_core::{
+    CancelToken, ContentBlock, Effect, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+    Trust,
+};
 use ouro_daemon::credentials::CredentialManager;
 use ouro_daemon::hands::mcp_client::{
     McpClientTools, McpEntryTransport, McpServerEntry, RestartPolicy,
 };
+use ouro_daemon::{Daemon, TurnRequest};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -2398,6 +2404,74 @@ fn discovery_does_not_hide_a_usable_tool_behind_its_family_only_twin() {
         find(Trust::Own, json!({"need":"thing"})),
         ["mcp__a__do_thing"]
     );
+}
+
+#[test]
+fn a_turn_can_ask_for_the_approval_a_server_restarted_during_it_now_needs() {
+    struct AskAgain {
+        mcp: Arc<McpClientTools>,
+        replies: Mutex<Vec<String>>,
+    }
+    impl ModelExecutor for AskAgain {
+        fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            let mut replies = self.replies.lock().unwrap();
+            if let Some(ContentBlock::ToolResult { content, .. }) =
+                req.messages.last().unwrap().content.first()
+            {
+                replies.push(content.clone());
+            }
+            let (tool, input) = match replies.len() {
+                0 => ("ping", json!({})),
+                1 => {
+                    wait_until_exited(&self.mcp, "guarded");
+                    ("do_thing", json!({"id": "a"}))
+                }
+                _ => ("do_thing", json!({"id": "a"})),
+            };
+            let call = ContentBlock::tool_use(
+                replies.len().to_string(),
+                format!("mcp__guarded__{tool}"),
+                input,
+            );
+            let events = [
+                ModelEvent::Block(call),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ];
+            Ok(Box::new(events.into_iter().map(Ok)))
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let McpEntryTransport::Stdio {
+        command, args, env, ..
+    } = mock_entry("guarded", dir.path(), EXIT_AFTER_CALL, DESTRUCTIVE, true).transport
+    else {
+        unreachable!()
+    };
+    let env: serde_json::Map<_, _> = env.into_iter().map(|(k, v)| (k, v.into())).collect();
+    let agent = json!({
+        "name": "mock",
+        "outward": {"provider": "synthetic", "model": "synthetic-1"},
+        "inner": {"provider": "synthetic", "model": "synthetic-1"},
+        "mcpServers": {"guarded": {
+            "command": command, "args": args, "env": env, "requireApproval": true,
+        }},
+    });
+    std::fs::write(root.path().join("agent.json"), agent.to_string()).unwrap();
+    let daemon = Daemon::open(root.path()).unwrap().with_machine("test");
+    let model = Arc::new(AskAgain {
+        mcp: Arc::clone(daemon.mcp_tools()),
+        replies: Mutex::default(),
+    });
+    let mut request = TurnRequest::new("turn", "do the thing");
+    request.trust = Trust::Own;
+    let report = daemon.run_turn_arc(&request, model.clone()).unwrap();
+    let replies = model.replies.lock().unwrap();
+    println!("{replies:?}");
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert!(replies[1].ends_with("again to ask for approval."));
+    assert_eq!(report.approval.unwrap()["tool"], "mcp__guarded__do_thing");
+    assert_eq!(calls(dir.path()), ["1 ping {}"]);
 }
 
 #[test]
