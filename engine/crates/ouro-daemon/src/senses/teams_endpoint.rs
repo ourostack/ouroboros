@@ -1210,18 +1210,10 @@ mod tests {
         for gone in ["502 Bad Gateway", "530 Origin Unreachable", "404 Not Found"] {
             assert_eq!(probe(answering(gone)), Probe::Fails, "{gone}");
         }
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = closed.local_addr().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let at = near.local_addr().unwrap();
         let url = format!("http://{at}/api/messages");
-        drop(closed);
-        // A process another test is starting holds a copy of the listener until it runs its
-        // program, and the port answers until then.
-        // 10 s: Claude 2026-12-28, far longer than starting a program takes; guess.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while std::net::TcpStream::connect(at).is_ok() {
-            assert!(std::time::Instant::now() < deadline, "{at} still answers");
-            std::thread::sleep(Duration::from_millis(1));
-        }
         assert_eq!(probe(url), Probe::Fails);
     }
 
