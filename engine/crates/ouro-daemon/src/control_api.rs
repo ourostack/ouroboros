@@ -3442,7 +3442,7 @@ mod turn_watchdog;
 
 #[cfg(test)]
 #[path = "../../../test-support/patience.rs"]
-mod patience;
+pub(crate) mod patience;
 
 #[cfg(test)]
 #[allow(
