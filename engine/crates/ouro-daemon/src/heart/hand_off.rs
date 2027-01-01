@@ -1043,7 +1043,14 @@ fn request_words(
             None,
         ));
     };
+    let native_topic = |p: &InboundParams| {
+        p.thread_id.is_some()
+            && !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&p.transport.as_str())
+    };
     let thread = |p: &InboundParams| {
+        if native_topic(p) {
+            return p.thread_id.clone();
+        }
         text(&p.transport_meta["reply_to"], "message_id")
             .map(str::to_owned)
             .or_else(|| p.thread_id.clone())
@@ -1072,12 +1079,15 @@ fn request_words(
         if messages.is_empty() {
             // News opened the turn. The person who joined it made the request.
             first_thread = thread(&next);
-            let mut to = json!({"sense": sense, "conversation_id":chat});
-            if let Some(parent) = &first_thread {
-                to["in_reply_to"] =
-                    json!(text(&next.transport_meta, "message_id").unwrap_or(parent));
+            // A topic with its own session is already addressed by the host's thread_id.
+            if !native_topic(&next) {
+                let mut to = json!({"sense": sense, "conversation_id":chat});
+                if let Some(parent) = &first_thread {
+                    to["in_reply_to"] =
+                        json!(text(&next.transport_meta, "message_id").unwrap_or(parent));
+                }
+                joined_to = Some(to);
             }
-            joined_to = Some(to);
         } else if first_thread != thread(&next) {
             return Err(if named {
                 "Several threads are open. Give `words` from the request you're handing off."
@@ -4761,6 +4771,39 @@ mod turn_tests {
         let (words, to) = request_words(&arc, "news", None, false).unwrap();
         assert_eq!(words.as_deref(), Some("Compare the bus."));
         assert_eq!(to.unwrap()["in_reply_to"], "west");
+    }
+
+    #[test]
+    fn an_inherited_telegram_topic_is_not_an_inline_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for (key, meta) in [
+            ("news", json!({"relay":{"from":"scheduled:trams"}})),
+            (
+                "question",
+                json!({"message_id":"24","reply_to":{"message_id":"23"}}),
+            ),
+        ] {
+            let payload = json!({"sense_id":"telegram","params":{
+                "idempotency_key":key, "transport":"telegram", "conversation_id":"room",
+                "thread_id":"9","sender_external_id":"nora","sent_at":1,
+                "content_blocks":[{"kind":"text","text":"Check the fare."}],
+                "transport_meta":meta
+            }});
+            arc.record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "telegram",
+                    idempotency_key: key,
+                    payload: &payload,
+                },
+                1,
+            )
+            .unwrap();
+        }
+        arc.join_turn("news", "question", 2).unwrap();
+        let (words, override_to) = request_words(&arc, "news", None, false).unwrap();
+        assert_eq!(words.as_deref(), Some("Check the fare."));
+        assert_eq!(override_to, None);
     }
 
     #[test]

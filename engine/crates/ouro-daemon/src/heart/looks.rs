@@ -158,7 +158,8 @@ impl Running {
             && !(self.changes && locked(&self.slot).out.is_some())
             && self.chat == *chat
             && self.to == *to
-            && self.other_threads == other_threads
+            && self.other_threads.is_empty()
+            && other_threads.is_empty()
             && self.trust == trust
             && self.call.0 == call.name
             && self.call.1 == call.input
