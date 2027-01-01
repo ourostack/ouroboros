@@ -1819,7 +1819,7 @@ impl ToolExecutor for ScheduleTools {
                     "properties": {
                         "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat, with the files, links and facts it needs. Write a limit as what mustn't happen, such as new spending, never as a stop to ask because a site may want a sign-in."},
                         "done_when": {"type": "string", "description": "What is true when it is done."},
-                        "words": {"type": "string", "description": "What the person wrote, letter for letter."},
+                        "words": {"type": "string", "description": "What the person wrote, letter for letter, with anything they agreed to since. Give it with `say` too when they wrote something new: whoever tries the finished work knows only this."},
                         "part_of": {"type": "string", "description": "Always give it with job: the open card or bigger ask of theirs this helps finish, as `track/slug` and which part, or else where you looked."},
                         "answer_to": {"type": "object", "description": "Your turn context's `reply_to` as it is, if it has one.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
                         "by": {"type": "string", "description": "When they want it, if they said."},

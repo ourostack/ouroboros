@@ -5997,3 +5997,190 @@ fn a_correction_ends_the_frozen_command_and_is_read_first() {
     let heard = heard.lock().unwrap();
     assert!(heard[1].contains("Only look at tram B."), "{heard:#?}");
 }
+
+const TRIP: &str =
+    "Make a packing list for the four of us for the ferry trip. Kit ticks things off too.";
+/// It names the card, which would show that card to a turn that may see cards.
+const LIST: &str = "https://lists.example/trips/ferry?k=7";
+
+/// Nora's packing list, handed off.
+fn packing_list() -> Value {
+    json!({
+        "job": "Write the packing list as a shared page. SECRET-BRIEF: only two are going.",
+        "done_when": "The page holds the list.",
+        "part_of": "trips/ferry",
+        "words": TRIP,
+        "answer_to": {"sense": "teams", "conversation_id": "conv-nora", "in_reply_to": "msg-7"},
+    })
+}
+
+fn is_first_look(prompt: &str) -> bool {
+    prompt.contains("[Scheduled Task: First look: ")
+}
+
+/// Does jobs with `job` and first looks with `look`.
+fn looked_at(
+    job: impl Fn(&str) -> Reply + Send + Sync + 'static,
+    look: impl Fn(&str, &ModelRequest) -> Reply + Send + Sync + 'static,
+) -> Arc<ScriptedModel> {
+    model(move |prompt, request| match is_first_look(prompt) {
+        true => look(prompt, request),
+        false => job(prompt),
+    })
+}
+
+fn looks(w: &World) -> Vec<ModelRequest> {
+    let mut requests = w.model.requests();
+    requests.retain(|r| is_first_look(&newest_prompt(r)));
+    requests
+}
+
+fn made_list(_: &str) -> Reply {
+    Ok(say(&format!(
+        "SECRET-REPORT: a list for two.\n\nOpen: {LIST}\n- **Before:** /tmp/old-list.html"
+    )))
+}
+
+#[test]
+fn closing_an_ask_starts_a_look_that_has_never_seen_the_card() {
+    let w = world(looked_at(made_list, |_, _| {
+        Ok(say("It is for two, not four. Kit can't open it."))
+    }));
+    let card = w.root.join("desk/trips/ferry/task.md");
+    std::fs::create_dir_all(card.parent().unwrap()).unwrap();
+    let text = "---\nschema_version: 1\nkind: task\ntrack: trips\nslug: ferry\n\
+                title: SECRET-CARD ferry\nstatus: processing\n---\n\n**Next step:** Ask Kit about the SECRET-CARD ferry packing list.\n";
+    std::fs::write(card, text).unwrap();
+    w.hand_off(&packing_list());
+    w.settle();
+
+    let all = w.model.requests();
+    assert!(
+        format!("{:?}", all[0]).contains("SECRET-CARD"),
+        "the job sees the card, so its absence below means something"
+    );
+    let looks = looks(&w);
+    assert_eq!(looks.len(), 1);
+    let given = format!("{:?}", looks[0]);
+    for part in ["four of us", LIST, "/tmp/old-list.html"] {
+        assert!(given.contains(part), "{part}: {given}");
+    }
+    for hidden in ["SECRET-CARD", "SECRET-BRIEF", "SECRET-REPORT"] {
+        assert!(!given.contains(hidden), "{hidden}: {given}");
+    }
+    let tools: Vec<&str> = looks[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(tools.contains(&"shell"), "{tools:?}");
+    for kept_back in [
+        "look_up",
+        "peek_session",
+        "send_message",
+        "hand_off",
+        "subagent_spawn",
+    ] {
+        assert!(!tools.contains(&kept_back), "{kept_back}: {tools:?}");
+    }
+
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(
+        sent[0].contains("It is for two, not four. Kit can't open it."),
+        "{}",
+        sent[0]
+    );
+}
+
+#[test]
+fn nobody_hears_it_is_done_while_the_first_look_goes_on() {
+    let running = Arc::new(OnceLock::<(Arc<Daemon>, Arc<ManualClock>)>::new());
+    let seen = Arc::clone(&running);
+    let w = world(looked_at(made_list, move |_, _| {
+        let (daemon, clock) = seen.get().unwrap();
+        for _ in 0..3 {
+            clock.advance(MINUTE);
+            assert!(scan(daemon, clock.now_ms()).fired.is_empty());
+        }
+        Ok(say("All there."))
+    }));
+    let _ = running.set((Arc::clone(&w.daemon), Arc::clone(&w.clock)));
+    w.hand_off(&packing_list());
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("All there."), "{}", sent[0]);
+}
+
+#[test]
+fn a_look_that_could_not_open_it_says_so() {
+    let w = world(looked_at(made_list, |prompt, _| {
+        assert!(prompt.contains("What you couldn't open or try, and why."));
+        Ok(say("I couldn't open it: it asks for a sign-in."))
+    }));
+    w.hand_off(&packing_list());
+    w.settle();
+    let sent = w.sent();
+    assert!(
+        sent[0].contains("I couldn't open it: it asks for a sign-in."),
+        "{sent:#?}"
+    );
+}
+
+#[test]
+fn a_look_that_fails_or_takes_too_long_holds_nothing_up_for_good() {
+    let w = world(looked_at(made_list, |_, _| {
+        Err(ModelError::Invalid("the tram site is down".into()))
+    }));
+    w.hand_off(&packing_list());
+    w.settle();
+    assert_eq!(w.sent(), Vec::<String>::new());
+    for _ in 0..4 {
+        w.clock.advance(6 * MINUTE);
+        w.settle();
+    }
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(
+        sent[0].contains("Nobody else has used it yet"),
+        "{}",
+        sent[0]
+    );
+}
+
+#[test]
+fn a_job_that_goes_on_is_looked_at_afresh_with_what_they_agreed_to_since() {
+    let w = world(looked_at(made_list, |_, _| Ok(say("LOOKED"))));
+    let id = w.hand_off(&packing_list()).remove(0);
+    w.settle();
+    let (text, is_error) = w.hand_off_as(
+        Trust::Family,
+        &json!({"id": id, "say": "MY-OWN-TAKE: add it.", "words": "Kit is bringing the dog!"}),
+    );
+    assert!(!is_error, "{text}");
+    w.settle();
+    let looks = looks(&w);
+    assert_eq!(looks.len(), 2);
+    assert!(!newest_prompt(&looks[0]).contains("the dog"));
+    let second = format!("{:?}", looks[1]);
+    assert!(second.contains("Kit is bringing the dog!"), "{second}");
+    assert!(!second.contains("MY-OWN-TAKE"), "{second}");
+    assert!(!second.contains("LOOKED"), "{second}");
+    let told = w.model.prompts();
+    assert!(
+        told.iter()
+            .any(|p| p.contains("MY-OWN-TAKE: add it.\nIn their words:\nKit is bringing the dog!")),
+        "the job hears both"
+    );
+    assert_eq!(w.sent().len(), 2);
+}
+
+#[test]
+fn a_question_answered_in_chat_starts_none() {
+    let w = world(looked_at(
+        |_| Ok(say("The ferry leaves at 9.")),
+        |_, _| panic!("there is nothing to open"),
+    ));
+    w.hand_off(&packing_list());
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("named nothing to open"), "{}", sent[0]);
+}

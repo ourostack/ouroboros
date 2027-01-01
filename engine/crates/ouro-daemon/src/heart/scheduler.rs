@@ -25,6 +25,7 @@ use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
 use crate::credentials::CredentialWait;
 use crate::heart::copies::turn_of;
+use crate::heart::fresh_look;
 use crate::heart::hand_off::{self, InTurn, Went};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
@@ -1246,8 +1247,12 @@ fn build_scheduled_task_prompt(
         ),
         None => String::new(),
     };
-    // The prompt is as old as this; what people said and what cards hold may have moved on.
-    let written = task.created_at_ms.map_or(String::new(), |at| {
+    // The prompt is as old as this; what people said and what cards hold may have moved on. A first
+    // look is to know neither.
+    let dated = task
+        .created_at_ms
+        .filter(|_| !fresh_look::is_look(&task.id));
+    let written = dated.map_or(String::new(), |at| {
         format!(
             "Prompt written at (UTC): {}. If a person or a card has said otherwise since, follow \
              that; before asking someone for something it names, check what they last said on it.\n",
@@ -2267,7 +2272,7 @@ impl BackgroundScheduler {
         req.trust = resolve_task_trust(&claimed.task);
         req.transport = Some("scheduler".into());
         req.clean_context = claimed.task.id.starts_with(REFUSAL);
-        req.expects_result = job.is_some();
+        req.expects_result = job.is_some() || fresh_look::is_look(&claimed.task.id);
         let key = occurrence_key(arc, &run_session, occurrence_ms);
         req.inbound_key = Some(key.clone());
 
@@ -2530,8 +2535,9 @@ impl BackgroundScheduler {
             }
         }
         // It isn't done, and the agent is woken to hear so once it won't run again. A handed-off
-        // job says so itself. A job's wake is left to the board, unless it was cut off. A peer's
-        // warning is given again while it holds, and messages that failed stay owed.
+        // job says so itself, and of the first look at what it made. A job's wake is left to the
+        // board, unless it was cut off. A peer's warning is given again while it holds, and messages
+        // that failed stay owed.
         let id = &claimed.task.id;
         let refused = outcome_str == "refused";
         // One somebody stopped isn't lost.
@@ -2542,22 +2548,24 @@ impl BackgroundScheduler {
         let failed_or_early = task_outcome == "failed" || stopped_early(&task_outcome);
         let told_elsewhere =
             hand_off::goes_on_board(arc, id) || claimed.task.peer_warnings.is_some() || unanswered;
-        let lost = if !claimed.task.one_shot || job.is_some() || scan_has_it {
-            None
-        } else if let Some(tells_of) = id.strip_prefix(LOST) {
-            // A model wouldn't read what was lost, so the agent hears of it without its words.
-            (refused && !told_elsewhere && !tells_of.starts_with(REFUSED)).then_some(Lost::Refused)
-        } else if tells_of_lost(id) {
-            None
-        } else if task_outcome == GIVEN_UP || (cut_off && (failed_or_early || unsent)) {
-            Some(Lost::CutOff)
-        } else if told_elsewhere {
-            None
-        } else if refused {
-            Some(Lost::Refused)
-        } else {
-            (failed_or_early || unsent).then_some(Lost::Failed)
-        };
+        let lost =
+            if !claimed.task.one_shot || job.is_some() || fresh_look::is_look(id) || scan_has_it {
+                None
+            } else if let Some(tells_of) = id.strip_prefix(LOST) {
+                // A model wouldn't read what was lost, so the agent hears of it without its words.
+                (refused && !told_elsewhere && !tells_of.starts_with(REFUSED))
+                    .then_some(Lost::Refused)
+            } else if tells_of_lost(id) {
+                None
+            } else if task_outcome == GIVEN_UP || (cut_off && (failed_or_early || unsent)) {
+                Some(Lost::CutOff)
+            } else if told_elsewhere {
+                None
+            } else if refused {
+                Some(Lost::Refused)
+            } else {
+                (failed_or_early || unsent).then_some(Lost::Failed)
+            };
         let (target_sense, target_conv) = target.clone().unwrap_or_default();
         let refusal = (outcome_str == "refused").then(|| hand_off::Refusal {
             model: (self.daemon.live_lanes().agent.lane(req.lane).model.clone())
