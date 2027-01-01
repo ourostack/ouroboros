@@ -68,7 +68,8 @@ use ouro_daemon::credentials::{
 };
 use ouro_daemon::heart::launchd;
 use ouro_daemon::nerves::surface_usage::{
-    Surface, dropped_usage, ledger_since, usage_from_counters, usage_report,
+    Surface, dropped_usage, ledger_since, step_times, step_times_since, usage_from_counters,
+    usage_report,
 };
 use ouro_daemon::{
     ControlClient, ControlConfig, ControlServer, Daemon, DaemonError, SYNTHETIC_PROVIDER,
@@ -722,7 +723,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "ax usage",
         aliases: &[],
-        summary: "Show how this agent used each of its surfaces (tools, MCP tools, CLI commands, skills, prompt sections): calls, errors, retries, abandonments and time to success, least-used first",
+        summary: "Show how this agent used each of its surfaces (tools, MCP tools, CLI commands, skills, prompt sections): calls, errors, retries, abandonments and time to success, least-used first; and how long its steps take",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -6129,6 +6130,7 @@ fn execute_for_bundle(
                         usage_report(&store, now_ms, days, &declared)?,
                         ledger_since(&store)?,
                         dropped_usage(&store, now_ms, days)?,
+                        (step_times(&store, now_ms, days)?, step_times_since(&store)?),
                     ))
                 })
             } else {
@@ -6136,10 +6138,11 @@ fn execute_for_bundle(
                     usage_from_counters(Vec::new(), now_ms, days, &declared),
                     None,
                     Vec::new(),
+                    (Vec::new(), None),
                 ))
             };
             match report {
-                Ok((surfaces, since, dropped)) => {
+                Ok((surfaces, since, dropped, (steps, steps_since))) => {
                     let unused = surfaces.iter().filter(|u| u.calls == 0).count();
                     let failing = surfaces.iter().filter(|u| u.errors > 0).count();
                     let mut text = format!(
@@ -6174,9 +6177,28 @@ fn execute_for_bundle(
                             ));
                         }
                     }
+                    for times in steps.iter().filter(|t| t.part == "step") {
+                        text.push_str(&format!(
+                            "\n{} steps: {}, {} s on average, {} s the longest; {} of 10 minutes or more, {} of an hour or more",
+                            times.who,
+                            times.count,
+                            times.mean_ms / 1000,
+                            times.longest_ms / 1000,
+                            times.over_10_min,
+                            times.over_1_h
+                        ));
+                    }
+                    if let Some(since) = &steps_since {
+                        text.push_str(&format!(
+                            "\nSteps are timed since {since}. {STEP_TIMES_NOTE}"
+                        ));
+                    }
                     out.data = Some(json!({
                         "days": days,
                         "since": since,
+                        "step_times": steps,
+                        "step_times_since": steps_since,
+                        "step_times_note": STEP_TIMES_NOTE,
                         "surfaces": surfaces,
                         "dropped_model_requests": dropped,
                     }));
@@ -7607,6 +7629,9 @@ fn render_outcome(outcome: &OutcomeBuilder, text: String, json_mode: bool) -> Ou
         }
     }
 }
+
+/// What a reader of step times has to know.
+const STEP_TIMES_NOTE: &str = "Steps include waiting for sub-agents, whose own steps are counted too, so don't add the two together. What runs after an approval or a refusal is a step of its own. A step still running, or cut off by a restart, isn't counted.";
 
 fn usage_output(u: Usage, json_mode: bool) -> Output {
     // A usage error repeats what was typed, so a secret typed in the wrong place is redacted.

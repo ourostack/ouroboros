@@ -24,9 +24,10 @@
 // shows that the person is asked, so the census reports a consequential card as weak.
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { join, relative, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import ts from "typescript";
 import type { Door, DoorCard, WalkerOptions, WalkResult } from "../types.mts";
+import { repoPath } from "./source-files.mts";
 
 interface Schema {
   name?: unknown;
@@ -148,13 +149,13 @@ async function gatesConsequential(root: string, spec: string): Promise<true | st
 
 export async function walkDeclaredTools(opts: WalkerOptions): Promise<WalkResult> {
   const sourcePath = resolve(opts.root, opts.source);
-  const file = relative(opts.root, sourcePath);
+  const file = repoPath(opts.root, sourcePath);
   const server = opts.server;
   if (typeof server !== "string" || server === "") {
     return { doors: [], errors: [`${file}: the declared-tools source needs server, the name agent.json gives the server under mcpServers`] };
   }
   const modulePath = resolve(opts.root, opts.module);
-  const moduleFile = relative(opts.root, modulePath);
+  const moduleFile = repoPath(opts.root, modulePath);
   const require = createRequire(join(opts.root, "package.json"));
   const loaded = require(modulePath) as { getToolSchemas?: unknown; listTools?: unknown };
   if (typeof loaded.getToolSchemas !== "function") {
