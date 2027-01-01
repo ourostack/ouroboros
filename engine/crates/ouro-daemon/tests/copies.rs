@@ -857,6 +857,10 @@ fn check_peer_in(copy: &Copy, areas: &[&str], fleet: &Path) {
 }
 
 fn check_peer_lines(copy: &Copy, lines: Vec<Value>, fleet: &Path) {
+    check_peer_read(copy, Ok(lines), fleet);
+}
+
+fn check_peer_read(copy: &Copy, read: Result<Vec<Value>, String>, fleet: &Path) {
     let dir = copy.daemon.bundle().root().join("state/senses/a2a");
     std::fs::create_dir_all(&dir).unwrap();
     let peer = json!({"name":"A Friendly Alias", "did":"did:example:other", "url":"http://box"});
@@ -868,7 +872,7 @@ fn check_peer_lines(copy: &Copy, lines: Vec<Value>, fleet: &Path) {
         &|_, _| None,
         &|_| Some(String::new()),
         &|_| false,
-        &|_, _| Ok(lines.clone()),
+        &|_, _| read.clone(),
         &|| Err("local status unavailable in this test".into()),
         fleet,
     )
@@ -2066,7 +2070,7 @@ fn peer_warnings_share_one_reminder_per_line_and_a_green_read_ends_the_streak() 
 
     w.clock.advance(30 * MINUTE);
     check_peer(&a, &[]);
-    w.clock.advance(30 * MINUTE);
+    w.clock.advance(peers::STAYS_GREEN.as_millis() as u64);
     b.copies.beat();
     a.copies.beat();
     check_peer(&a, &["mail"]);
@@ -2107,6 +2111,50 @@ fn a_peers_line_in_hand_for_an_hour_reaches_the_agent_again_when_the_hour_is_ove
     a.store.cancel_scheduled_task(&waiting.id).unwrap();
     w.clock.advance(30 * MINUTE);
     assert_eq!([read(), read()], [3, 3]);
+}
+
+#[test]
+fn a_peers_line_that_comes_and_goes_starts_one_turn_across_the_copies() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&a, &b]);
+    let look = |copy: &Copy, areas: &[&str]| {
+        w.clock.advance(30 * MINUTE);
+        a.copies.beat();
+        b.copies.beat();
+        check_peer(copy, areas);
+        w.pass(3 * MINUTE, &[&a, &b]);
+    };
+    look(&b, &[]);
+    look(&a, &["mail"]);
+    assert_eq!(total(&[&a, &b], "mail: down"), 1);
+    look(&a, &[]);
+    look(&b, &[]);
+    look(&a, &["mail"]);
+    look(&b, &["mail"]);
+    assert_eq!(total(&[&a, &b], "mail: down"), 1);
+    look(&b, &["mail", "sync"]);
+    assert_eq!(total(&[&a, &b], "sync: down"), 1);
+    assert_eq!(total(&[&a, &b], "mail: down"), 1);
+}
+
+#[test]
+fn time_in_which_a_peers_doctor_could_not_be_read_is_not_green() {
+    let w = World::new();
+    let a = w.start("mini");
+    let look = |read: Result<Vec<Value>, String>| {
+        w.clock.advance(30 * MINUTE);
+        check_peer_read(&a, read, Path::new("no-fleet-here.json"));
+        w.pass(3 * MINUTE, &[&a]);
+    };
+    let down = json!({"area":"mail", "ok":false, "says":"down for 3 h", "problem":"offline"});
+    look(Ok(vec![down.clone()]));
+    look(Ok(vec![]));
+    for _ in 0..7 {
+        look(Err("synthetic ssh failure".into()));
+    }
+    look(Ok(vec![down]));
+    assert_eq!(a.asked("mail: down"), 1);
 }
 
 #[test]
@@ -12940,4 +12988,164 @@ mod only_one_has {
             "{neither}"
         );
     }
+}
+
+/// Who writes in these chats is Family from now on, on both machines.
+fn asker_is_family(w: &World) {
+    for machine in ["mini", "studio"] {
+        let file = w.root(machine).join("friends/asker.json");
+        let asker = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, asker.replace("acquaintance", "family")).unwrap();
+    }
+}
+
+fn write_card(w: &World, machine: &str, ask: &str) {
+    let dir = w.root(machine).join("desk/home/van");
+    std::fs::create_dir_all(&dir).unwrap();
+    let card = format!("---\ntitle: The van\nstatus: processing\n---\n\n**Next step:** {ask}\n");
+    std::fs::write(dir.join("task.md"), card).unwrap();
+}
+
+const CARDS_MISSING: &str = "may be missing cards that changed lately";
+
+#[test]
+fn a_fresh_card_reaches_the_other_copy_before_its_desk_does() {
+    let w = World::new();
+    asker_is_family(&w);
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let there = w.teams_on(&b);
+    a.copies.beat();
+    b.copies.beat();
+    write_card(&w, "mini", "Book the violet van");
+    a.copies.beat();
+    let asked = in_teams_chat(&w, &b, &there, "other", "what did I ask for?");
+    assert!(asked.contains("Book the violet van"), "{asked}");
+    assert!(asked.contains("home/van"), "{asked}");
+    assert!(!asked.contains(CARDS_MISSING), "{asked}");
+    // Once the desk here has it, it isn't told twice.
+    write_card(&w, "studio", "Book the violet van");
+    let asked = in_teams_chat(&w, &b, &there, "other", "and now?");
+    assert!(!asked.contains("changed on another copy"), "{asked}");
+}
+
+#[test]
+fn a_card_from_another_copy_is_shown_to_family_only() {
+    let w = World::new();
+    // The same turns as Family's in `a_fresh_card_reaches_the_other_copy_before_its_desk_does`.
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let there = w.teams_on(&b);
+    a.copies.beat();
+    b.copies.beat();
+    write_card(&w, "mini", "Book the violet van");
+    a.copies.beat();
+    let asked = in_teams_chat(&w, &b, &there, "guest", "what is open?");
+    assert!(
+        !asked.contains("violet van") && !asked.contains("home/van"),
+        "{asked}"
+    );
+    assert!(!asked.contains(CARDS_MISSING), "{asked}");
+}
+
+#[test]
+fn a_card_that_could_not_be_told_of_is_said_to_be_maybe_missing() {
+    let w = World::with_remote();
+    asker_is_family(&w);
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let there = w.teams_on(&b);
+    a.copies.beat();
+    b.copies.beat();
+    w.lose_remote();
+    write_card(&w, "mini", "Book the violet van");
+    a.copies.beat();
+    let asked = in_teams_chat(&w, &b, &there, "other", "what did I ask for?");
+    assert!(!asked.contains("violet van"), "{asked}");
+    assert!(asked.contains(CARDS_MISSING), "{asked}");
+    w.find_remote();
+    a.copies.beat();
+    b.copies.beat();
+    let asked = in_teams_chat(&w, &b, &there, "other", "and now?");
+    assert!(
+        asked.contains("violet van") && !asked.contains(CARDS_MISSING),
+        "{asked}"
+    );
+}
+
+#[test]
+fn a_card_outlives_a_daemon_that_a_signal_ended() {
+    let w = World::with_remote();
+    asker_is_family(&w);
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let there = w.teams_on(&b);
+    a.copies.beat();
+    b.copies.beat();
+    write_card(&w, "mini", "Book the violet van");
+    a.copies.beat();
+    let stop = || {
+        let place = w.place("mini", "mini", "host-mini");
+        say_stopped_from(place, a.store.clone(), w.clock.clone(), &|| true)
+    };
+    assert_eq!(stop(), Ok(true));
+    let asked = in_teams_chat(&w, &b, &there, "other", "what did I ask for?");
+    assert!(asked.contains("violet van"), "{asked}");
+    assert!(!asked.contains(CARDS_MISSING), "{asked}");
+    // What it changed after its last note is known to be missing.
+    a.copies.beat();
+    write_card(&w, "mini", "Book the green van");
+    assert_eq!(stop(), Ok(true));
+    let asked = in_teams_chat(&w, &b, &there, "other", "and now?");
+    assert!(
+        !asked.contains("green van") && asked.contains(CARDS_MISSING),
+        "{asked}"
+    );
+}
+
+#[test]
+fn an_older_version_of_a_card_is_not_news() {
+    let w = World::new();
+    asker_is_family(&w);
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let there = w.teams_on(&b);
+    write_card(&w, "mini", "Book the violet van");
+    write_card(&w, "studio", "Book the violet van");
+    let git = |args: &[&str]| {
+        let mut git = Command::new("git");
+        git.arg("-C").arg(w.root("studio")).args(args);
+        let out = git.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["add", "desk"]);
+    let who = ["-c", "user.name=twin", "-c", "user.email=twin@example.test"];
+    git(&[&who[..], &["commit", "-qm", "card"]].concat());
+    write_card(&w, "studio", "Collect the violet van");
+    a.copies.beat();
+    b.copies.beat();
+    let asked = in_teams_chat(&w, &b, &there, "other", "what is open?");
+    assert!(!asked.contains("changed on another copy"), "{asked}");
+    assert!(!asked.contains(CARDS_MISSING), "{asked}");
+}
+
+/// A chat's last turn can end between a daemon's last note and the signal that ends it.
+#[test]
+fn a_turn_that_a_stopped_daemon_never_told_of_is_said_to_be_missing() {
+    let w = World::with_remote();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let (here, there) = (w.teams_on(&a), w.teams_on(&b));
+    a.copies.beat();
+    b.copies.beat();
+    in_teams_chat(&w, &a, &here, "chat", "the van is violet");
+    a.copies.beat();
+    let stop = || {
+        let place = w.place("mini", "mini", "host-mini");
+        say_stopped_from(place, a.store.clone(), w.clock.clone(), &|| true)
+    };
+    assert_eq!(stop(), Ok(true));
+    let asked = in_teams_chat(&w, &b, &there, "chat", "which van?");
+    assert!(asked.contains("the van is violet"), "{asked}");
+    assert!(!asked.contains("history may be missing"), "{asked}");
+    a.copies.beat();
+    in_teams_chat(&w, &a, &here, "chat", "no, the green one");
+    assert_eq!(stop(), Ok(true));
+    let asked = in_teams_chat(&w, &b, &there, "chat", "so which?");
+    assert!(!asked.contains("the green one"), "{asked}");
+    assert!(asked.contains("history may be missing"), "{asked}");
 }

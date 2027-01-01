@@ -3718,6 +3718,12 @@ impl Daemon {
 
     /// Tells the scheduler about the agent's other copies.
     pub fn set_copies(&self, copies: Arc<heart::copies::Copies>) {
+        let told = Arc::downgrade(&copies);
+        self.mcp_tools.on_desk_change(Box::new(move || {
+            if let Some(copies) = told.upgrade().filter(|copies| copies.cards_news()) {
+                copies.kick();
+            }
+        }));
         let _ = self.copies.set(copies);
     }
 
@@ -3737,6 +3743,7 @@ impl Daemon {
         session: &str,
         trust: Trust,
         call: &ouro_core::ToolCall,
+        action_key: Option<String>,
     ) -> Result<ouro_core::ToolOutcome> {
         let granted = match self.clears_unattended(trust, call)? {
             Ok(granted) => granted,
@@ -3749,7 +3756,7 @@ impl Daemon {
             trust,
             approved: false,
             subagent_depth: 0,
-            action_key: None,
+            action_key,
         };
         let handle = CancelToken::new().for_call(granted);
         Ok(tools.execute_cancellable(call, &ctx, &handle))
@@ -7997,9 +8004,15 @@ impl Daemon {
 
     /// What was said in the chat of `req` on the agent's other copies, and whether any of it may
     /// be missing.
-    fn quotes(&self, req: &TurnRequest, history: &[Message]) -> Option<String> {
-        let words = self.copies()?.conversation(req, history)?;
-        Some(self.redactor.redact(&words))
+    /// With `whole`, when only Family reads the chat, also which cards changed there.
+    fn quotes(&self, req: &TurnRequest, history: &[Message], whole: bool) -> Option<String> {
+        let copies = self.copies()?;
+        // The chat first: it reads the newest notes.
+        let mut missed = false;
+        let words = copies.conversation(req, history, whole, &mut missed);
+        let cards = whole.then(|| copies.cards_elsewhere(missed)).flatten();
+        let words: Vec<_> = words.into_iter().chain(cards).collect();
+        (!words.is_empty()).then(|| self.redactor.redact(&words.join("\n")))
     }
 
     fn build_user_message(&self, req: &TurnRequest) -> Message {
@@ -8221,7 +8234,11 @@ impl Daemon {
         preparation.next(Phase::Evidence);
         // First, because it reads the other copies' notes, and the rest of the evidence tells what
         // they hold too.
-        let quotes = self.quotes(req, &history);
+        let whole = self
+            .view(req, &shared.arc, &req.session)
+            .for_board(req)
+            .whole;
+        let quotes = self.quotes(req, &history, whole);
         mailbox.beat();
         let mut evidence = if private_notice {
             self.volatile_context(req)
@@ -9326,6 +9343,8 @@ impl Daemon {
             },
             ..self.view(req, &shared.arc, &req.session)
         };
+        // Outside a group `whole` is from before the approval was asked for.
+        let only_family = view.whole && req.trust == Trust::Family;
         let history_trust = if group {
             view.history_trust(req.trust)
         } else {
@@ -9442,7 +9461,7 @@ impl Daemon {
                 .or_else(|| Some(req.session.split_once(':')?.0.into())),
             ..req.clone()
         };
-        if let Some(quotes) = self.quotes(&asked, &history) {
+        if let Some(quotes) = self.quotes(&asked, &history, only_family) {
             looped.only_in_requests(opened, quotes);
         }
         let rng = OsRng;
@@ -10172,7 +10191,7 @@ mod approval_durability_tests {
                     input: json!({"session": session, "guidance": "LIVE_BEFORE_APPROVAL"}),
                 };
                 let result = helper
-                    .run_tool_unattended("helper", Trust::Family, &steer)
+                    .run_tool_unattended("helper", Trust::Family, &steer, None)
                     .unwrap();
                 assert!(!result.is_error, "{}", result.content);
                 let receipt: Value = serde_json::from_str(&result.content).unwrap();
@@ -10249,6 +10268,7 @@ mod approval_durability_tests {
                     name: "peek_session".into(),
                     input: json!({"session":session}),
                 },
+                None,
             )
             .unwrap();
         assert!(
@@ -11981,7 +12001,7 @@ mod skill_usage_tests {
                 input: json!({}),
             };
             let out = daemon
-                .run_tool_unattended("s1", Trust::Family, &call)
+                .run_tool_unattended("s1", Trust::Family, &call, None)
                 .unwrap();
             let answer: Value = serde_json::from_str(&out.content).unwrap();
             let why = answer
@@ -11993,7 +12013,7 @@ mod skill_usage_tests {
                 "{answer}"
             );
             let told = daemon
-                .run_tool_unattended("s1", Trust::Friend, &call)
+                .run_tool_unattended("s1", Trust::Friend, &call, None)
                 .unwrap();
             assert!(!told.is_error, "{}", told.content);
             assert!(!told.content.contains("No Such"), "{}", told.content);
