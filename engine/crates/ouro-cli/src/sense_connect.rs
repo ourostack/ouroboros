@@ -268,6 +268,7 @@ fn on_this<T>(
         hears_limit: HEARS,
         holds: HOLDS,
         bringing: None,
+        stopped_there: false,
     };
     what(&here)
 }
@@ -309,6 +310,8 @@ struct Connect<'a> {
     holds: Duration,
     /// Set while [`bring`] sets up several channels: what the one restart they share needs.
     bringing: Option<&'a RefCell<Option<Ready>>>,
+    /// A person's word, given to [`bring`], that no other computer runs the agent any more.
+    stopped_there: bool,
 }
 
 /// The other machine that has a channel.
@@ -1110,7 +1113,7 @@ impl Connect<'_> {
                     ),
                     format!(
                         "fix that and restart it, then run `{}` again; or, if no other machine has it, run `{}`",
-                        carry::command(self.bundle),
+                        self.bring_again(),
                         self.command()
                     ),
                 )),
@@ -1462,10 +1465,7 @@ impl Connect<'_> {
 
     fn again(&self) -> String {
         if self.bringing.is_some() {
-            return format!(
-                "run `{}` again; it goes on from here",
-                carry::command(self.bundle)
-            );
+            return format!("run `{}` again; it goes on from here", self.bring_again());
         }
         format!(
             "run `{}{}` again; it goes on from here",
@@ -2066,6 +2066,7 @@ mod tests {
                 wait_for_mail_key: |limit, pause, attempt| wait(limit, pause, attempt),
                 holds: Duration::from_millis(5),
                 bringing: None,
+                stopped_there: false,
             };
             let out = how(&here).unwrap_or_else(|stop| here.failed(stop));
             let ExecResult::Outcome { outcome, .. } = out else {

@@ -3344,6 +3344,9 @@ pub fn report_at(place: &Place, now: u64) -> Value {
                 "clock_ahead": n.at_ms > now + CLOCK_SLACK,
                 "acted_s_ago": n.acted_ms.map(ago),
                 "senses": n.senses,
+                "senses_worked": n.worked.iter().flat_map(BTreeMap::keys)
+                    .filter_map(|key| key.strip_prefix(Kind::Sense.prefix()))
+                    .collect::<Vec<_>>(),
                 "answers": n.answers,
                 "given_up": n.given_up.iter().map(|g| {
                     json!({"what": g.what, "due": format_iso8601_utc(g.due_ms)})

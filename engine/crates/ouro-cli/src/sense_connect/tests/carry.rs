@@ -36,7 +36,7 @@ impl Mac {
                 .collect::<BTreeMap<_, _>>())
         };
         let brought = bring_to(&on, channels, &records);
-        let out = told("ada", &self.bundle(), brought);
+        let out = told("ada", command(&self.bundle()), brought);
         let ExecResult::Outcome { outcome, .. } = out else {
             panic!("it answers an outcome")
         };
@@ -468,6 +468,15 @@ fn a_machine_gone_quiet_keeps_its_channel_until_it_is_known_to_have_stopped() {
     new.untouched();
 
     new.copies = without_gone(copies, true, &BTreeMap::new(), 0);
+    new.needs_a_restart(2);
+    let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
+    assert_eq!(states, ["telegram here"], "{said}");
+    assert!(said.contains("remove `ada` from Old Mac"), "{said}");
+
+    // One that was stopped has closed its senses, and starts them again at its next login.
+    let mut new = Mac::new().alone();
+    new.copies = json!([{"name": "Old Mac", "here": false, "stopped": true, "seen_s_ago": 300,
+        "senses": [], "senses_worked": ["telegram"]}, new.copies[0]]);
     new.needs_a_restart(2);
     let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
     assert_eq!(states, ["telegram here"], "{said}");
