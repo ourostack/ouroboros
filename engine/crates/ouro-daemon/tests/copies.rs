@@ -4721,6 +4721,108 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
     assert_eq!(turn(None, w.dir.path()), Turn::Alone, "not synced");
 }
 
+/// The commits that the copies have on the remote, each with the address it was made under.
+fn commits_on_remote(w: &World) -> HashMap<String, String> {
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.notes_remote())
+        .args(["for-each-ref", "--format=%(objectname) %(authoremail)"])
+        .arg("refs/ouro/")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8(out.stdout).unwrap();
+    let commits = said.lines().filter_map(|line| line.split_once(' '));
+    commits.map(|(id, by)| (id.into(), by.into())).collect()
+}
+
+/// Whether there is a commit that wasn't there `before`, and all of the new ones are by `address`.
+fn new_ones_are_by(
+    w: &World,
+    before: &HashMap<String, String>,
+    address: &str,
+) -> HashMap<String, String> {
+    let now = commits_on_remote(w);
+    let new = now.iter().filter(|(id, _)| !before.contains_key(*id));
+    let by: Vec<_> = new.map(|(_, by)| by.trim_matches(['<', '>'])).collect();
+    assert!(
+        !by.is_empty() && by.iter().all(|by| *by == address),
+        "{by:?}"
+    );
+    now
+}
+
+/// Keeps git from saying anything of the bundle at `root`, whose settings can still be read.
+fn hide_bundle_from_git(root: &Path) {
+    std::fs::rename(root.join(".git/HEAD"), root.join(".git/away")).unwrap();
+}
+
+fn show_bundle_to_git(root: &Path) {
+    std::fs::rename(root.join(".git/away"), root.join(".git/HEAD")).unwrap();
+}
+
+/// A note of a copy on its own is due after this long.
+const NOTE_DUE: u64 = 16 * MINUTE;
+
+#[test]
+fn a_note_waits_until_git_can_say_the_address() {
+    let w = World::with_remote();
+    let root = w.root("mini");
+    git(&root, &["config", "user.email", "twin@work"]);
+    let a = w.start("mini");
+    a.copies.beat();
+    let first = new_ones_are_by(&w, &HashMap::new(), "twin@work");
+
+    git(&root, &["config", "user.email", "twin@new"]);
+    hide_bundle_from_git(&root);
+    w.clock.advance(NOTE_DUE);
+    a.copies.beat();
+    assert_eq!(commits_on_remote(&w), first);
+
+    show_bundle_to_git(&root);
+    w.clock.advance(MINUTE);
+    a.copies.beat();
+    new_ones_are_by(&w, &first, "twin@new");
+}
+
+#[test]
+fn git_is_not_asked_for_the_address_before_every_note() {
+    let w = World::with_remote();
+    let root = w.root("mini");
+    git(&root, &["config", "user.email", "twin@work"]);
+    let a = w.start("mini");
+    a.copies.beat();
+    let first = new_ones_are_by(&w, &HashMap::new(), "twin@work");
+
+    hide_bundle_from_git(&root);
+    w.clock.advance(NOTE_DUE);
+    a.copies.beat();
+    let second = new_ones_are_by(&w, &first, "twin@work");
+
+    // It may have come from a commit, so it isn't kept for good.
+    w.clock.advance(60 * MINUTE);
+    a.copies.beat();
+    assert_eq!(commits_on_remote(&w), second);
+}
+
+#[test]
+fn a_note_has_a_made_up_address_only_until_there_is_one() {
+    let w = World::with_remote();
+    let root = w.root("mini");
+    git(&root, &["config", "--unset", "user.email"]);
+    let a = w.start("mini");
+    a.copies.beat();
+    let first = new_ones_are_by(&w, &HashMap::new(), "twin@ouro.local");
+
+    let who = ["-c", "user.name=twin", "-c", "user.email=twin@work"];
+    let commit = ["commit", "-q", "--allow-empty", "-m", "taken"];
+    git(&root, &[&who[..], &commit].concat());
+    git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    w.clock.advance(NOTE_DUE);
+    a.copies.beat();
+    new_ones_are_by(&w, &first, "twin@work");
+}
+
 /// How many notes `machine`'s own repository of them holds.
 fn notes_kept(w: &World, machine: &str) -> usize {
     let out = Command::new("git")

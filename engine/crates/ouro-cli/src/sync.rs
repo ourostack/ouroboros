@@ -458,6 +458,19 @@ impl Repo<'_> {
         format!("refs/remotes/{}/{}", self.to.remote, self.to.branch)
     }
 
+    /// The commit that `theirs`, the tracking ref, is at, or empty when it was never fetched. Git
+    /// passes over a damaged ref as if it weren't there, so that is asked too.
+    fn fetched(&self, theirs: &str) -> Result<String, String> {
+        let commit = self.git(&["rev-parse", "--revs-only", theirs])?;
+        if commit.trim().is_empty() {
+            let file = self.git(&["rev-parse", "--git-path", theirs])?;
+            if self.root.join(file.trim()).is_file() {
+                return Err(format!("git: {theirs} is damaged"));
+            }
+        }
+        Ok(commit)
+    }
+
     fn state_files(&self, revision: &str) -> Result<Vec<String>, String> {
         self.list(&[
             "ls-tree",
@@ -2038,7 +2051,9 @@ fn cycle(
         now,
     };
     let theirs = repo.tracking_ref();
-    repo.email = Some(address(|args| repo.git(args), &to.agent, &theirs));
+    // No commit there when it was never fetched.
+    let taken = || repo.fetched(&theirs);
+    repo.email = Some(address(|args| repo.git(args), &to.agent, taken)?.email);
     clear_dead_lock(root);
     repo.settle_held()?;
     repo.ready()?;
@@ -4105,6 +4120,31 @@ esac"#
         assert!(!w.sync(), "a first push is its owner's");
         let here = "git -C twin.ouro log -1 --format=%ae";
         assert_eq!(w.sh(here), "twin@ouro.local");
+    }
+
+    #[test]
+    fn nothing_is_committed_while_git_cant_say_the_address() {
+        let w = World::new();
+        let here = "git -C twin.ouro -c log.date=iso log -1 --format='%an %ae' main";
+        let before = w.sh("git -C twin.ouro rev-parse main");
+        // None is set, and with this one, `git log` can't say which the remote took.
+        w.sh("echo hi > twin.ouro/diary.md && git -C twin.ouro config log.date unknown");
+        assert!(!w.sync());
+        assert_eq!(w.sh("git -C twin.ouro rev-parse main"), before);
+        assert!(w.line().1.contains("unknown"), "{:?}", w.line());
+        w.sh("git -C twin.ouro config --unset log.date");
+        // Git passes over a damaged ref as if the branch was never fetched.
+        let theirs = "twin.ouro/.git/refs/remotes/origin/main";
+        w.sh(&format!(
+            "git -C twin.ouro rev-parse origin/main > was && : > {theirs}"
+        ));
+        assert!(!w.sync());
+        assert_eq!(w.sh("git -C twin.ouro rev-parse main"), before);
+        assert!(w.line().1.contains("damaged"), "{:?}", w.line());
+        w.sh(&format!("mv was {theirs}"));
+        assert!(w.sync());
+        assert_eq!(w.sh(here), "twin o@x");
+        assert_eq!(w.sh("git -C remote.git show main:diary.md"), "hi");
     }
 
     #[test]
