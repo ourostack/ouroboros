@@ -1,5 +1,5 @@
-//! A person's feedback stays with the occasion. Nothing here adds words to a prompt,
-//! the searchable diary or a peer's board.
+//! A person's feedback stays with the occasion. Nothing here adds words to the searchable diary or
+//! a peer's board. [`super::applies`] shows them to a turn they bear on.
 
 use super::peer_board::is_agent;
 use crate::friend_context::FriendRoster;
