@@ -7519,7 +7519,9 @@ impl Daemon {
         // A scheduled turn's text is kept in its receipt, and its news has the reasons already.
         let text = match matches!(turn_sense(req), "scheduler" | "habit") {
             true => REFUSAL_REPLY.to_string(),
-            false => (self.redactor).redact(&ouro_sense_host::runner::refusal_reply(reason)),
+            false => {
+                (self.redactor).redact(&ouro_sense_host::runner::refusal_reply(reason.asked()))
+            }
         };
         let mut result = report(key, "refused", &text);
         result.refusal_code = ModelError::refusal_category(reason).map(str::to_owned);
@@ -9233,7 +9235,7 @@ impl Daemon {
                     self.settle_refusal(req, key, reason, &history, listing.as_mut(), true)
                 } else {
                     // The host closes the original and the approval reply in one transaction.
-                    let text = ouro_sense_host::runner::refusal_reply(reason);
+                    let text = ouro_sense_host::runner::refusal_reply(reason.asked());
                     let mut result = report(key, "refused", &self.redactor.redact(&text));
                     result.refusal_code = ModelError::refusal_category(reason).map(str::to_owned);
                     result.models_tried = tried;

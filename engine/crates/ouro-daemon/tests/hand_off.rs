@@ -3046,9 +3046,18 @@ fn a_jobs_question_is_put_to_its_chat_once() {
 
 #[test]
 fn news_waits_for_its_sense_and_a_refused_turn_leaves_the_chat_told() {
-    let mut w = nora_asked(
-        |_, _| Err(ModelError::Refused("safety".into())),
-        |_| Err(ModelError::Refused("safety".into())),
+    let refused = || Err(ModelError::Refused("safety".into()));
+    let mut w = nora_asked_with(
+        move |_, _| refused(),
+        move |request| {
+            let prompt = newest_prompt(request);
+            if prompt.contains(NEWS) {
+                return Some(refused());
+            }
+            prompt
+                .contains("[blocked here; the person here didn't write this]")
+                .then(|| Ok(say("The comparison was blocked.")))
+        },
     );
     w.teams.take().unwrap().close(&w.daemon);
     w.run_on();
@@ -3078,7 +3087,39 @@ fn news_waits_for_its_sense_and_a_refused_turn_leaves_the_chat_told() {
         assert!(!news[0].contains(stop), "{stop}: {}", news[0]);
     }
     // The sense started anew, so this is all that was sent since.
-    assert_eq!(w.texts().len(), 1, "{:?}", w.texts());
+    assert_eq!(w.texts(), ["The comparison was blocked."]);
+    no_reminders(&w);
+}
+
+/// The job failed, and no model reads that or tells it. The chat still hears which job stopped.
+#[test]
+fn a_chat_hears_once_that_its_job_stopped_when_no_model_will_tell_it() {
+    let w = nora_asked_with(
+        |_, _| Err(ModelError::InvalidRequest("no such route".into())),
+        |request| {
+            let prompt = newest_prompt(request);
+            let ours = [NEWS, "[blocked here; the person here didn't write this]"];
+            (ours.iter().any(|start| prompt.contains(start)))
+                .then(|| Err(ModelError::Refused("cyber".into())))
+        },
+    );
+    for _ in 0..3 {
+        w.run_on();
+        w.clock.advance(60 * MINUTE);
+    }
+    let texts = w.texts();
+    // That it went quiet was news too, before it was given up.
+    let [_, quiet, stopped] = texts.as_slice() else {
+        panic!("{texts:?}");
+    };
+    let ended = |told: &str| told.contains("That job stopped before it was done.");
+    assert!(!ended(quiet) && ended(stopped), "{texts:?}");
+    for told in [quiet, stopped] {
+        assert!(told.contains("news of the job I started on "), "{told}");
+        for not in ["your message", "tram"] {
+            assert!(!told.contains(not), "{not}: {told}");
+        }
+    }
     no_reminders(&w);
 }
 

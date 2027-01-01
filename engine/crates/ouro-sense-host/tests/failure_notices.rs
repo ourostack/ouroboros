@@ -535,10 +535,14 @@ fn refusal_during_recovery_closes_an_exhausted_attempt() {
         .send_inbound(&inbound("chat-dm", OWNER_CHAT, "alice-ext", "one", "snag"))
         .unwrap();
     assert!(rig.host.wait_idle(T));
-    assert_eq!(seen.lock().unwrap().len(), 2);
-    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        3,
+        "one more turn tells the chat"
+    );
+    assert_eq!(rec.texts().len(), 1);
+    assert!(rec.texts()[0].starts_with("echo: "), "{:?}", rec.texts());
     assert!(rig.store.turn_refused("chat:chat-dm:one").unwrap());
-    assert_eq!(rig.store.list_scheduled_tasks().unwrap().len(), 1);
     assert_eq!(rig.host.replay_owed("chat"), 0);
     client.shutdown();
 }
@@ -556,7 +560,7 @@ fn a_model_refusal_answers_once_without_recovery_or_an_owed_replay() {
                 already_sent: false,
             }
         } else {
-            TurnReply::Text("ok".into())
+            TurnReply::Text("That one was blocked.".into())
         }
     });
     let rig = rig_with(runner, |_| {});
@@ -566,12 +570,12 @@ fn a_model_refusal_answers_once_without_recovery_or_an_owed_replay() {
     assert!(rig.host.wait_idle(T));
     client.send_inbound(&message).unwrap();
     assert_eq!(rig.host.replay_owed("chat"), 0);
-    let replies = rec.texts();
-    assert_eq!(replies.len(), 1);
-    assert!(replies[0].contains("refused") && !replies[0].contains("PRIVATE_REQUEST"));
-    let tasks = rig.store.list_scheduled_tasks().unwrap();
-    assert_eq!(tasks.len(), 1);
-    assert!(!tasks[0].prompt.contains("PRIVATE_REQUEST"));
+    assert_eq!(
+        rec.texts(),
+        ["That one was blocked."],
+        "its own words, once"
+    );
+    assert!(rig.store.list_scheduled_tasks().unwrap().is_empty());
     assert_eq!(
         rig.store
             .turn_attempt("chat:chat-dm:b1")
@@ -586,8 +590,188 @@ fn a_model_refusal_answers_once_without_recovery_or_an_owed_replay() {
         .unwrap();
     assert!(rig.host.wait_idle(T));
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 2);
-    assert!(!seen[1].contains("PRIVATE_REQUEST"));
+    assert_eq!(seen.len(), 3);
+    assert!(seen[1].contains("refused your turn on the message they sent here at "));
+    assert!(seen[1].contains("its category `safety`"), "{}", seen[1]);
+    assert!(!seen[1].contains("PRIVATE_REQUEST") && !seen[2].contains("PRIVATE_REQUEST"));
+    client.shutdown();
+}
+
+/// Refuses `PRIVATE_REQUEST` and, when it is to refuse `both`, the telling too. A model gives `why`
+/// as its own reason unless that is empty. It says "told" otherwise.
+fn refusing(why: &'static str, both: bool) -> (Arc<FnRunner>, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    let runner = FnRunner::new(move |req, _| {
+        let first = req.text.contains("PRIVATE_REQUEST");
+        kept.lock().unwrap().push(req.text.clone());
+        if !first && !both {
+            return TurnReply::Text("told".into());
+        }
+        let said = match first {
+            true => why,
+            false => "the second time",
+        };
+        let said = (!said.is_empty()).then(|| ouro_core::Said::Model(said.into()));
+        TurnReply::Refused {
+            reason: ouro_core::Refusal::from("cyber").of_all(&[ouro_core::TriedModel {
+                model: "model-a".into(),
+                outcome: "cyber".into(),
+                said,
+            }]),
+            already_sent: false,
+        }
+    });
+    (runner, seen)
+}
+
+#[test]
+fn when_telling_is_refused_too_one_fixed_line_gives_the_first_reasons() {
+    let (runner, seen) = refusing("not this", true);
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig);
+    let message = inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "PRIVATE_REQUEST");
+    client.send_inbound(&message).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(seen.lock().unwrap().len(), 2, "nothing goes round again");
+    let line = format!(
+        "{}\n\nAsked: Model A: blocked, category cyber, in its own words: “not this”.",
+        ouro_sense_host::runner::REFUSAL_REPLY
+    );
+    assert_eq!(rec.texts(), [line]);
+    client.shutdown();
+}
+
+#[test]
+fn when_the_telling_turn_says_nothing_the_fixed_line_does() {
+    let runner = FnRunner::new(|req, _| match req.text.contains("PRIVATE_REQUEST") {
+        true => TurnReply::Refused {
+            reason: ouro_core::Refusal::from("cyber"),
+            already_sent: false,
+        },
+        false => TurnReply::Silent,
+    });
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig);
+    let message = inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "PRIVATE_REQUEST");
+    client.send_inbound(&message).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    client.shutdown();
+}
+
+/// What they wrote meanwhile is answered first, so the facts name the refused one by its time. They
+/// don't join that turn, whose answer would then pass for the telling.
+#[test]
+fn the_telling_names_the_refused_message_when_a_newer_one_was_waiting() {
+    let gate = Arc::<Gate>::default();
+    let held = gate.clone();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    let runner = FnRunner::new(move |req, _| {
+        kept.lock().unwrap().push(req.text.clone());
+        if !req.text.contains("PRIVATE_REQUEST") {
+            assert!(req.cancel.take_steering().is_empty());
+            return TurnReply::Text("ok".into());
+        }
+        held.pass();
+        TurnReply::Refused {
+            reason: ouro_core::Refusal::from("cyber"),
+            already_sent: false,
+        }
+    });
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig);
+    let mut first = inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "PRIVATE_REQUEST");
+    first.sent_at = 1_798_761_600_000;
+    client.send_inbound(&first).unwrap();
+    gate.wait_reached(1);
+    let mut newer = inbound("chat-dm", "dm;-;bob", "bob-ext", "b2", "another thing");
+    newer.sent_at = first.sent_at + 60_000;
+    client.send_inbound(&newer).unwrap();
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    let seen = seen.lock().unwrap();
+    assert!(seen[1].contains("another thing"), "{seen:?}");
+    let named = "the message they sent here at 2027-01-01T00:00:00";
+    assert!(seen[2].contains(named), "{seen:?}");
+    assert_eq!(rec.texts(), ["ok", "ok"]);
+    client.shutdown();
+}
+
+/// A caller waits for the answer to what they asked, which goes by that message's key.
+#[test]
+fn a_caller_hears_the_fixed_line_at_once() {
+    let (runner, seen) = refusing("", false);
+    let mut everyone = friends();
+    everyone.push(owner_friend("alice", Trust::Family, "phone", "+15550199"));
+    let rig = rig_with_friends(runner, |_| {}, everyone);
+    let (client, rec) = connect(&rig.host, "voice", "tok-voice", text_caps());
+    assert!(client.wait_connected(T));
+    let message = inbound("phone", "call-1", "+15550199", "v1", "PRIVATE_REQUEST");
+    client.send_inbound(&message).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    client.shutdown();
+}
+
+/// It answers what somebody just wrote, which a pause never holds.
+#[test]
+fn a_pause_does_not_hold_that_a_persons_message_was_refused() {
+    let (runner, seen) = refusing("not this", false);
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig);
+    rig.host.notices().set_paused(true, 1).unwrap();
+    let message = inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "PRIVATE_REQUEST");
+    client.send_inbound(&message).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["told"]);
+    assert!(seen.lock().unwrap()[1].contains("in its own words: “not this”"));
+    client.shutdown();
+}
+
+/// The host stopped after it wrote down what to tell and before it wrote down the refusal.
+#[test]
+fn a_refused_message_is_told_of_and_not_asked_again_after_a_crash() {
+    let (runner, _) = refusing("", false);
+    let rig = rig_with(runner, |_| {});
+    let (client, _) = connected(&rig);
+    let message = inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "PRIVATE_REQUEST");
+    client.send_inbound(&message).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+    let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+    let was = |key: &str| rig.store.find_payload(sql, &[key]).unwrap().unwrap();
+    let rows = ["chat:chat-dm:b1", "chat:chat-dm:b1#refused"].map(|key| (key, was(key)));
+    let (runner, seen) = refusing("", false);
+    let rig = rig_with(runner, |_| {});
+    for (key, payload) in &rows {
+        let event = ouro_arc::InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: key,
+            payload,
+        };
+        rig.store.record_inbound(&event, 1).unwrap();
+    }
+    // Another message had joined that turn, and goes with it.
+    let mut with = rows[0].1.clone();
+    with["key"] = "chat:chat-dm:b2".into();
+    with["params"]["idempotency_key"] = "b2".into();
+    let event = ouro_arc::InboundEvent {
+        transport: "chat-dm",
+        idempotency_key: "chat:chat-dm:b2",
+        payload: &with,
+    };
+    rig.store.record_inbound(&event, 1).unwrap();
+    rig.store
+        .join_turn("chat:chat-dm:b1", "chat:chat-dm:b2", 1)
+        .unwrap();
+    let (client, rec) = connected(&rig);
+    wait_for("the chat to be told", || rec.texts() == ["told"]);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(rig.store.turn_refused("chat:chat-dm:b1").unwrap());
     client.shutdown();
 }
 

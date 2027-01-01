@@ -1449,6 +1449,42 @@ fn a_hand_off_still_goes_when_another_copy_answers_the_person() {
     client.shutdown();
 }
 
+/// Nobody hears that they were blocked when another copy has answered them.
+#[test]
+fn a_refused_message_another_copy_answered_is_not_told_of() {
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ran = turns.clone();
+    let hold = Arc::new(Hold::default());
+    let h = hold.clone();
+    let run = move |_: &TurnRequest, _: &mut dyn FnMut(&str)| {
+        ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        h.arrive_and_wait();
+        TurnReply::Refused {
+            reason: ouro_core::Refusal::from("cyber"),
+            already_sent: false,
+        }
+    };
+    let rig = rig_with(FnRunner::new(run), |c| {
+        let transports = vec![TransportBinding {
+            transport: "imessage".into(),
+            trust_ceiling: Trust::Family,
+        }];
+        c.senses
+            .push(SenseBinding::new("imessage", "tok-im", transports, true));
+    });
+    rig.host.set_copies(Arc::new(AnswersFirst));
+    let (client, rec) = connect(&rig.host, "imessage", "tok-im", text_caps());
+    assert!(client.wait_connected(T));
+    let asked = inbound("imessage", "c1", "dana-ext", "k1", "is it done?");
+    client.send_inbound(&asked).unwrap();
+    hold.wait_arrived();
+    hold.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turns.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+    client.shutdown();
+}
+
 #[test]
 fn a_hand_off_held_by_a_pause_goes_out_after_it() {
     let chat = Chat::running(false, Box::new(|_, _| TurnReply::Silent));

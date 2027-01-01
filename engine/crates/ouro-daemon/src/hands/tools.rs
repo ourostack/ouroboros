@@ -1557,8 +1557,9 @@ impl DaemonTools {
             if let Some(id) = to.in_reply_to {
                 asked.transport_meta["reply_to"] = json!({"message_id": id});
             }
-            let (from, trust) = (&ctx.session_id, ctx.trust);
-            host.put_in_chat(sense, &asked, from, trust, &idempotency_key, text)?;
+            let about = crate::heart::hand_off::about_job_in(host.store(), &ctx.session_id);
+            let from = (ctx.session_id.as_str(), ctx.trust);
+            host.put_in_chat(sense, &asked, from, about, &idempotency_key, text)?;
             let note = "it goes in that chat, and what's said there is decided there";
             return Ok(handed_over(sense, conversation_id, note));
         }

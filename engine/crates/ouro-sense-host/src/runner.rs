@@ -4,7 +4,7 @@
 use crate::host::{Host, Said};
 use crate::identity::{BoundSender, GroupChat};
 use crate::media::StagedMedia;
-use crate::relay::Handed;
+use crate::relay::{About, Handed};
 use ouro_core::exec::{
     CancelToken, Clock, ModelExecutor, OsRng, Rng, SystemClock, ToolExecutor, Trust,
 };
@@ -129,12 +129,61 @@ pub enum TurnReply {
 /// it claims neither.
 pub const REFUSAL_REPLY: &str = "The AI model I run on refused to continue, so I stopped before finishing with your message, and I won’t try it again by myself. Anything I’d already said, done or started still stands.";
 
-/// [`REFUSAL_REPLY`], with what each model answered when any of them gave its own reason.
-pub fn refusal_reply(why: &ouro_core::Refusal) -> String {
-    match why.asked() {
+/// [`REFUSAL_REPLY`], with what each model `asked` answered when any of them gave its own reason.
+pub fn refusal_reply(asked: Option<&str>) -> String {
+    match asked {
         Some(asked) => format!("{REFUSAL_REPLY}\n\n{asked}"),
         None => REFUSAL_REPLY.to_string(),
     }
+}
+
+/// How [`news_refusal_reply`] starts.
+const NEWS_REFUSAL_REPLY: &str =
+    "The AI model I run on refused to continue, so I couldn’t pass on ";
+
+/// What a chat is told when no model would tell it the news another session had for it. `about` is
+/// the job the news is of. Nobody here wrote it, so it speaks of no message of theirs.
+pub(crate) fn news_refusal_reply(about: Option<About>, asked: Option<&str>) -> String {
+    let (what, state) = match about {
+        Some(About { asked_ms, stopped }) => (
+            format!("news of the job I started on {}", day_and_time(asked_ms)),
+            match stopped {
+                true => " That job stopped before it was done.",
+                false => "",
+            },
+        ),
+        None => ("something I had for this chat".to_string(), ""),
+    };
+    let line = format!(
+        "{NEWS_REFUSAL_REPLY}{what}.{state} I won’t try to tell you again by myself. Anything already \
+         done still stands, so check what was before asking for it again."
+    );
+    match asked {
+        Some(asked) => format!("{line}\n\n{asked}"),
+        None => line,
+    }
+}
+
+/// Such as `1 January 2027 at 01:15 UTC`.
+fn day_and_time(ms: u64) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let at = ouro_arc::format_iso8601_utc(ms);
+    let number = |part: &str| part.parse::<usize>().unwrap_or(1);
+    let (month, day) = (MONTHS[number(&at[5..7]) - 1], number(&at[8..10]));
+    format!("{day} {month} {} at {} UTC", &at[..4], &at[11..16])
 }
 
 /// What older builds say, which another agent may still run.
@@ -142,7 +191,9 @@ const OLD_REFUSAL_REPLY: &str = "Your message was received, but the model refuse
 
 /// Whether `text` is an agent's own notice of a refusal, which wants no answer.
 pub(crate) fn is_refusal_reply(text: &str) -> bool {
-    text.starts_with(REFUSAL_REPLY) || text == OLD_REFUSAL_REPLY
+    text.starts_with(REFUSAL_REPLY)
+        || text.starts_with(NEWS_REFUSAL_REPLY)
+        || text == OLD_REFUSAL_REPLY
 }
 
 /// One message a turn sent to its chat.
