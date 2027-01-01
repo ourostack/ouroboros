@@ -113,7 +113,7 @@ export async function rollBack(command: RollbackCommand, deps: OuroCliDeps): Pro
     texts.push(text)
     if (!ok) deps.setExitCode?.(1)
   }
-  const forV2 = version?.startsWith("v2-") === true
+  const forV2 = version === "v2" || version?.startsWith("v2-") === true
   const v2 = version ? null : await v2Build(deps)
   const target = forV2 ? null : version ?? earlierOuro(deps)
   let ouro: Part | null = null
@@ -133,14 +133,14 @@ export async function rollBack(command: RollbackCommand, deps: OuroCliDeps): Pro
   // ouro-v2 goes last: going back restarts the agents, and one of them may be what runs this.
   let missing: Error | null = null
   if (forV2 || v2?.earlier) {
-    const args = version ? ["update", "--version", version] : ["rollback"]
+    const args = version && version !== "v2" ? ["update", "--version", version] : ["rollback"]
     /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
     const exitCode = await (deps.runV2Command ?? runV2Command)(args[0], args)
     if (exitCode === null) missing = v2Missing(`${args.at(-1)} needs ouro-v2`, "ouro-v2 wasn't rolled back")
     else if (exitCode !== 0) {
       // One made from source has no release to name.
       const release = /^v2-\S+/.exec(v2?.earlier ?? "")?.[0]
-      if (target) say({ ok: false, text: `ouro-v2: not rolled back. To try it again, run ${release ? `ouro rollback ${release}` : "ouro-v2 rollback"}. A plain ouro rollback would act on ouro too.` })
+      if (target) say({ ok: false, text: `ouro-v2: not rolled back. To try it again, run ${release ? `ouro rollback ${release}` : "ouro rollback v2"}. A plain ouro rollback would act on ouro too.` })
       deps.setExitCode?.(exitCode)
     }
   } else if (v2) {

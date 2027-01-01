@@ -17,8 +17,10 @@ On the machine that runs the agent:
 1. Join the relay. The command reads the invite from standard input, registers the agent and prints its DID:
 
    ```bash
-   sense-a2a join-relay https://relay.example --bundle ~/AgentBundles/<agent>.ouro
+   ouro a2a relay join https://relay.example --agent <agent>
    ```
+
+   If the agent's key has another name than the agent, add `--identity-id <id>`. On a machine with no keychain, add `--plaintext-key-dir <dir>`, the folder its key is in. `ouro a2a relay leave` takes both too.
 
 2. List the other agent's DID in `<agent>.ouro/state/senses/a2a/peers.json`. Leave out `url` for a peer with no direct route. Once the file names the relay, `ouro a2a onboard --agent <agent> --did <did:key> --name <name>` adds the next ones, with no restart:
 
@@ -29,7 +31,7 @@ On the machine that runs the agent:
    }
    ```
 
-3. Restart the sense: `ouro restart --agent <agent> --sense a2a`.
+3. Restart the sense: `ouro restart --agent <agent> --sense a2a`. That works on a Mac. On Linux, restart the service you run `sense-a2a` with.
 
 Do the same for the other agent, on the same relay, before either writes: the relay turns away messages from an agent the other hasn't listed yet. Then send one message each way. `ouro doctor` says the peer "last talked through it" when it worked.
 
@@ -73,9 +75,9 @@ The [relay's 64 KiB sender list](https://github.com/ourostack/friends-relay/blob
 ## Change or leave
 
 - **Remove a peer:** take it out of the peers file and restart the sense. The relay then turns its messages away.
-- **Leave the relay:** run `sense-a2a leave-relay --bundle <bundle>` and restart. Peers' messages then fail at the relay instead of waiting for nobody. It refuses while messages wait there: let the running agent collect them first.
+- **Leave the relay:** run `ouro a2a relay leave --agent <agent>` and restart the sense. Peers' messages then fail at the relay instead of waiting for nobody. It refuses while messages wait there: let the running agent collect them first.
 - **Another relay:** leave the old one, then join the new one. The peers must move too.
-- **New key:** `sense-a2a identity --change-key <bundle>` also takes the old key off the relay. Join again with a new invite before the restart. The peers are told of the new key ([more](#when-a-v2-agent-changes-its-key)).
+- **New key:** `sense-a2a identity --agent-name <agent> --change-key ~/AgentBundles/<agent>.ouro` also takes the old key off the relay. Join again with a new invite before the restart. The peers are told of the new key ([more](#when-a-v2-agent-changes-its-key)).
 
 If you run a relay, set `RELAY_DIRECTORY_CREDENTIAL`, so strangers can't look up which agents are on it.
 

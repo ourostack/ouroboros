@@ -8,7 +8,7 @@ import { CLI_COMMANDS } from "../../../heart/daemon/cli-manifest"
 import { V2_COMMANDS as DECLARED } from "../../../heart/daemon/cli-commands/v2"
 import { runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
 import { parseOuroCommand } from "../../../heart/daemon/cli-parse"
-import { runV2Command } from "../../../heart/daemon/v2-daemon"
+import { runA2AProgram, runV2Command } from "../../../heart/daemon/v2-daemon"
 import { guardInvocation } from "../../../repertoire/guardrails"
 
 const V2_COMMANDS = DECLARED.filter((command) => command.v2)
@@ -466,6 +466,19 @@ describe("commands ouro-v2 does", () => {
     expect(await runV2Command("memory search", ["memory", "search", "a b"], { searchPath: homeDir, homeDir })).toBe(3)
     expect(fs.readFileSync(seen, "utf-8")).toBe("memory\nsearch\na b\n")
     expect(await runV2Command("sessions", ["sessions"], { searchPath: "", homeDir })).toBeNull()
+  })
+
+  it("runs the A2A program beside the installed ouro-v2, or says there is none", async () => {
+    const homeDir = path.dirname(home({}))
+    const seen = path.join(homeDir, "args")
+    const here = { searchPath: homeDir, homeDir }
+    const program = (name: string) => fs.writeFileSync(path.join(homeDir, name), `#!/bin/sh\nprintf '%s ' "$0" "$@" > '${seen}'\nexit 3\n`, { mode: 0o755 })
+    expect(await runA2AProgram(["leave-relay"], here)).toBeNull()
+    program("ouro-v2")
+    expect(await runA2AProgram(["leave-relay"], here)).toBeNull()
+    program("sense-a2a")
+    expect(await runA2AProgram(["leave-relay"], here)).toBe(3)
+    expect(fs.readFileSync(seen, "utf-8")).toBe(`${path.join(homeDir, "sense-a2a")} leave-relay `)
   })
 
   it("gives the program its input on stdin, and takes its exit code when it ends without reading", async () => {

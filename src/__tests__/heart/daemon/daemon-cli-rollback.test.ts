@@ -56,7 +56,7 @@ describe("ouro rollback: parsing", () => {
   })
 
   it.each([[["latest"]], [["0.1.0-alpha.74", "v2-alpha.70"]], [["--froce"]]])("refuses %j", (words) => {
-    expect(() => parseOuroCommand(["rollback", ...words])).toThrow("Usage: ouro rollback [<version>] [--force]")
+    expect(() => parseOuroCommand(["rollback", ...words])).toThrow("Usage: ouro rollback [<version> | v2] [--force]")
   })
 })
 

@@ -61,7 +61,7 @@ describe("outbox and escalation CLI parsing", () => {
     for (const args of [[], ["bless"], ["grant"], ["grant", "--friend", "f"], ["list", "--friend", "f"], ["revoke", "--friend", "f", "--source", "s"], ["revoke", "--friend", "f", "--did", "did:key:z"], ["list", "--did", "did:key:z"], ["grant", "--friend"], ["grant", "--friend", "f", "--did", "d", "--nope"]]) {
       expect(() => parseOuroCommand(["a2a", "escalation", ...args]), args.join(" ")).toThrow("Usage")
     }
-    expect(() => parseOuroCommand(["a2a", "wat"])).toThrow("outbox|escalation")
+    expect(() => parseOuroCommand(["a2a", "wat"])).toThrow("outbox|relay|escalation")
   })
 })
 

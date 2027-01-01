@@ -216,6 +216,15 @@ export async function runV2Command(name: string, args: string[], lookup: OuroV2L
   return await runInTerminal(binary, args, lookup.input, lookup.aboutAgent === undefined ? suggestsFor(args) : { agent: lookup.aboutAgent, errorsOnly: false })
 }
 
+/** Runs `sense-a2a`, which every ouro-v2 release installs beside it, in this terminal; null when it isn't there. */
+export async function runA2AProgram(args: string[], lookup: OuroV2Lookup = {}): Promise<number | null> {
+  const binary = findOuroV2Binary(lookup)
+  const program = binary && path.join(path.dirname(binary), `sense-a2a${path.extname(binary)}`)
+  if (!program || !isExecutableFile(program)) return null
+  emitNervesEvent({ component: "daemon", event: "daemon.a2a_program_run", message: "handed a command to sense-a2a", meta: { command: args[0], program } })
+  return await runInTerminal(program, args)
+}
+
 /** How a captured `ouro-v2` command ended. */
 export interface V2Answer {
   /** Null when it took too long: it was stopped, so what it did is unknown, or left running when that was asked for. */

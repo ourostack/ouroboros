@@ -302,7 +302,7 @@ describe("launchd daemon management", () => {
 
       expect(() => writeLaunchAgentPlist(deps, defaultPlistOptions)).toThrow(ForeignDaemonJobError)
       expect(() => writeLaunchAgentPlist(deps, defaultPlistOptions)).toThrow(
-        "bot.ouro.daemon runs /Users/someone/.local/bin/ouro-v2, not the ouro daemon, so ouro leaves it alone. To run both, move that job to its own label (ouro-v2 uses bot.ouro.v2.<agent>); `ouro-v2 doctor` shows how.",
+        "bot.ouro.daemon runs /Users/someone/.local/bin/ouro-v2, not the ouro daemon, so ouro leaves it alone. To run both, move that job to its own label (ouro-v2 uses bot.ouro.v2.<agent>); `ouro doctor` shows how.",
       )
       expect(fs.readFileSync(plistPath, "utf-8")).toBe(v2Plist)
     })

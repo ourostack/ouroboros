@@ -181,11 +181,17 @@ describe("ouro rollback with ouro-v2 here", () => {
     const { deps, exitCodes } = machine({ previous: EARLIER, hold: null }, { runV2Command: async () => 3 })
     expect(await runOuroCli(["rollback"], deps)).toContain("ouro-v2: not rolled back. To try it again, run ouro rollback v2-alpha.87. A plain ouro rollback would act on ouro too.")
     const fromSource = machine({ previous: { commit: "aaaaaaaaaaaaaaaa" }, hold: null }, { runV2Command: async () => 3 })
-    expect(await runOuroCli(["rollback"], fromSource.deps)).toContain("To try it again, run ouro-v2 rollback.")
+    expect(await runOuroCli(["rollback"], fromSource.deps)).toContain("To try it again, run ouro rollback v2.")
     expect(exitCodes).toEqual([1, 3])
     exitCodes.length = 0
     await runOuroCli(["rollback", "v2-alpha.70"], deps)
     expect(exitCodes).toEqual([3])
+  })
+
+  it("takes ouro-v2 alone back to the build it had before", async () => {
+    const { deps, did } = machine({ previous: EARLIER, hold: null })
+    await runOuroCli(["rollback", "v2"], deps)
+    expect(did).toEqual(["ouro-v2 rollback"])
   })
 
   it("takes ouro-v2 back alone when ouro has nothing earlier", async () => {

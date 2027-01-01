@@ -114,6 +114,7 @@ export type OuroCliCommand =
   | { kind: "a2a.outbox"; action: "list" | "ack" | "resolve"; to: string; since?: string; ids?: string[]; reportId?: string; version?: string; note?: string; identityFile?: string; json?: boolean }
   | { kind: "a2a.escalation"; action: "grant" | "revoke" | "list"; agent?: string; friendId?: string; did?: string; source?: string }
   | { kind: "a2a.delegatedCommands"; action: "grant" | "revoke" | "list"; agent?: string; friendId?: string; did?: string; expires?: string; source?: string; json?: boolean }
+  | { kind: "a2a.relay"; agent?: string; /** The relay to join; left out to leave the one the agent is on. */ join?: string; /** Flags that name the agent's key, as sense-a2a takes them. */ keyArgs: string[] }
   | { kind: "a2a.serve"; agent?: string; host?: string; port?: number; baseUrl?: string; path?: string }
   | { kind: "gateway.serve"; keysDir: string; host?: string; port?: number; statePath?: string; upstream?: string; cooldownMinutes?: number }
   | { kind: "changelog"; from?: string; agent?: string }
@@ -251,6 +252,8 @@ export interface OuroCliDeps {
   startV2Chat?: (agentName: string, bundleRoot: string) => Promise<number | null>
   /** Runs a command ouro-v2 does and resolves with its exit code, or null when ouro-v2 isn't installed; the real one is runV2Command in v2-daemon.ts. */
   runV2Command?: (name: string, args: string[], options?: { input?: string; aboutAgent?: string }) => Promise<number | null>
+  /** Runs the A2A program installed with ouro-v2 and resolves with its exit code, or null when there is none; the real one is runA2AProgram in v2-daemon.ts. */
+  runA2AProgram?: (args: string[]) => Promise<number | null>
   /** Signs in to a model provider and resolves with the credential, stored nowhere; the real one is collectRuntimeAuthCredentials in auth-flow.ts. */
   collectAuthCredentials?: (input: import("../auth/auth-flow").RuntimeAuthInput) => Promise<import("../hatch/hatch-flow").HatchCredentialsInput>
   /** Saves a provider's credential in the agent's vault; the real one is storeProviderCredentials in auth-flow.ts. */
@@ -436,7 +439,7 @@ export interface DiscoveredCredential {
 // ── Command group type aliases (used in toDaemonCommand exclusion) ──
 export type FriendCliCommand = Extract<OuroCliCommand, { kind: "friend.list" } | { kind: "friend.show" } | { kind: "friend.create" } | { kind: "friend.update" } | { kind: "friend.link" } | { kind: "friend.unlink" } | { kind: "friend.linkCode" } | { kind: "friend.merge" } | { kind: "friend.dedupe" }>
 export type GatewayServeCliCommand = Extract<OuroCliCommand, { kind: "gateway.serve" }>
-export type A2ACliCommand = Extract<OuroCliCommand, { kind: "a2a.card" } | { kind: "a2a.onboard" } | { kind: "a2a.serve" } | { kind: "a2a.escalation" } | { kind: "a2a.delegatedCommands" }>
+export type A2ACliCommand = Extract<OuroCliCommand, { kind: "a2a.card" } | { kind: "a2a.onboard" } | { kind: "a2a.serve" } | { kind: "a2a.escalation" } | { kind: "a2a.delegatedCommands" } | { kind: "a2a.relay" }>
 /** Client-side A2A commands: this machine talks to an agent as a verified friend (no agent, no daemon). */
 export type A2AClientCliCommand = Extract<OuroCliCommand, { kind: "a2a.message" } | { kind: "a2a.identity" } | { kind: "a2a.outbox" }>
 export type WhoamiCliCommand = Extract<OuroCliCommand, { kind: "whoami" }>
