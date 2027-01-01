@@ -6242,7 +6242,7 @@ fn drive_on(
                 && (continuing || text.trim().is_empty() || !crate::is_silent_reply(&text))
                 && !breaker.is_last_cut(&text)
         };
-        let (mut written, mut overtaken);
+        let (mut written, mut overtaken, mut gives_way);
         let mut response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             // A tool's own model, such as a memory search, may have left its list there.
@@ -6251,7 +6251,7 @@ fn drive_on(
             // writes, the news would never be said, so an answer begun this long after the first
             // goes out, and only what came before it was begun is read first.
             let now_ms = deps.clock.now_ms();
-            let gives_way = deps.cancel.person_before_news(usize::MAX)
+            gives_way = deps.cancel.person_before_news(usize::MAX)
                 || written_since.is_none_or(|t| now_ms.saturating_sub(t) < NEWS_GIVES_WAY_MS);
             let sent = match deps.model.complete(&request, deps.cancel) {
                 // The older model gets the blocked request as it is or not at all.
@@ -6263,6 +6263,7 @@ fn drive_on(
                     );
                     // Blocked next, it is this one the older model gets.
                     request = request.repaired();
+                    gives_way |= deps.cancel.person_before_news(usize::MAX);
                     deps.model.complete(&request, deps.cancel)
                 }
                 other => other,
@@ -6341,7 +6342,7 @@ fn drive_on(
                     overtaken = written && gives_way;
                     if checking
                         && !overtaken
-                        && resp.as_ref().is_ok_and(|resp| !keeps(resp))
+                        && resp.as_ref().is_ok_and(|resp| !gives_way || !keeps(resp))
                         && (continuing || !crate::is_silent_reply(&pending))
                     {
                         emit(without_restart(so_far.as_deref(), &pending));
@@ -6410,7 +6411,7 @@ fn drive_on(
                 .attr("step", breaker.steps())
                 .attr("output_tokens", response.usage.output_tokens),
         );
-        kept_back = keeps(&response) || overtaken && kept_back;
+        kept_back = gives_way && keeps(&response) || overtaken && kept_back;
         written_since = written.then(|| written_since.unwrap_or_else(|| deps.clock.now_ms()));
         if overtaken {
             deps.telemetry

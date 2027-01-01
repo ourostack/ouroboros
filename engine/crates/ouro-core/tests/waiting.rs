@@ -15,7 +15,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 /// Each scripted step moves the clock to its time (ms since the turn started) before replying. One
-/// with nothing in it is refused, for another model to answer.
+/// with nothing in it is refused, for another model to answer, and one that only stops is a
+/// request to repair.
 struct Steps {
     clock: Arc<ManualClock>,
     /// When they send each message that joins the turn, during the step after it.
@@ -46,6 +47,9 @@ impl ModelExecutor for Steps {
                     then: Vec::new(),
                 }),
             });
+        }
+        if let [ModelEvent::Stop(_)] = events[..] {
+            return Err(ModelError::InvalidRequest("a stored block".into()));
         }
         Ok(Box::new(events.into_iter().map(Ok)))
     }
@@ -615,44 +619,64 @@ fn news_is_said_in_a_room_where_people_never_pause() {
     }
 }
 
-/// News that is looked up first, or whose first answer was cut off, is said as soon, and whole.
+/// News that is looked up first is said as soon.
 #[test]
-fn news_that_takes_two_steps_is_said_in_a_room_where_people_never_pause() {
-    let told = "The bridge is closed.";
+fn news_that_is_looked_up_is_said_in_a_room_where_people_never_pause() {
     for streaming in [false, true] {
-        for first in [calls("", &[("r1", "look", json!({}))]), cut("The bridge ")] {
-            let mut steps: Vec<_> = (1..=5).map(|n| (n * 2_000, says("It's closed."))).collect();
-            steps.extend([
-                (12_000, first),
-                (14_000, says(told)),
-                (16_000, says("Late.")),
-            ]);
-            let heard: Vec<u64> = (1..=26).map(|n| n * 800).collect();
-            let (history, _, shown) = run_opened(true, None, streaming, steps, &heard);
-            assert_eq!(history.last().unwrap().text(), told);
-            let shown = shown.replace(ouro_core::turn::STEP_END, "");
-            assert_eq!(shown.trim(), if streaming { told } else { "" });
-        }
+        let mut steps: Vec<_> = (1..=5)
+            .map(|n| (n * 2_000, says("It may be closed.")))
+            .collect();
+        steps.extend([
+            (12_000, calls("", &[("r1", "look", json!({}))])),
+            (14_000, says("It's closed.")),
+            (16_000, says("Late.")),
+        ]);
+        let heard: Vec<u64> = (1..=26).map(|n| n * 800).collect();
+        let (history, _, shown) = run_opened(true, None, streaming, steps, &heard);
+        assert_eq!(history.last().unwrap().text(), "It's closed.");
+        let shown = shown.replace(ouro_core::turn::STEP_END, "");
+        assert_eq!(shown.trim(), if streaming { "It's closed." } else { "" });
     }
 }
 
-/// In a busy room too, a stop that was there before the model was asked is read.
+/// So is news too long for one reply, in parts as any answer is.
 #[test]
-fn a_stop_that_came_before_another_model_was_asked_is_read_before_news_goes_out() {
-    let mut steps: Vec<_> = (1..=5)
-        .map(|n| (n * 2_000, says("The code is 4711.")))
-        .collect();
-    steps.extend([
-        (11_000, Vec::new()),
-        (13_000, says("The code is 4711.")),
-        (15_000, says("Not saying it.")),
-    ]);
-    let heard: Vec<u64> = (0..6).map(|n| n * 2_000 + 500).collect();
+fn news_too_long_for_one_reply_is_said_in_a_room_where_people_never_pause() {
     for streaming in [false, true] {
-        let (history, _, shown) = run_opened(true, None, streaming, steps.clone(), &heard);
-        let said: Vec<_> = history.iter().map(Message::text).collect();
-        assert!(said[1].starts_with("Not saying it."), "{said:?}");
-        assert!(!shown.contains("4711"), "{shown}");
+        let mut steps: Vec<_> = (1..=5).map(|n| (n * 2_000, cut("The bridge "))).collect();
+        steps.extend([
+            (12_000, cut("The bridge is ")),
+            (14_000, cut("closed until ")),
+            (16_000, says("nine.")),
+        ]);
+        let heard: Vec<u64> = (1..=26).map(|n| n * 800).collect();
+        let (history, _, shown) = run_opened(true, None, streaming, steps, &heard);
+        assert_eq!(history.last().unwrap().text(), "nine.");
+        let told = "The bridge is closed until nine.";
+        assert_eq!(shown, if streaming { told } else { "" });
+    }
+}
+
+/// In a busy room too, a stop that was there before the model was asked again is read.
+#[test]
+fn a_stop_that_came_before_a_request_was_sent_again_is_read_before_news_goes_out() {
+    let invalid = vec![ModelEvent::Stop(StopReason::EndTurn)];
+    for failed in [Vec::new(), invalid] {
+        let mut steps: Vec<_> = (1..=5)
+            .map(|n| (n * 2_000, says("The code is 4711.")))
+            .collect();
+        steps.extend([
+            (11_000, failed),
+            (13_000, says("The code is 4711.")),
+            (15_000, says("Not saying it.")),
+        ]);
+        let heard: Vec<u64> = (0..6).map(|n| n * 2_000 + 500).collect();
+        for streaming in [false, true] {
+            let (history, _, shown) = run_opened(true, None, streaming, steps.clone(), &heard);
+            let said: Vec<_> = history.iter().map(Message::text).collect();
+            assert!(said[1].starts_with("Not saying it."), "{said:?}");
+            assert!(!shown.contains("4711"), "{shown}");
+        }
     }
 }
 
