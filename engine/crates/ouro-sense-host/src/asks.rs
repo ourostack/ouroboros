@@ -396,7 +396,7 @@ impl Host {
 
     /// Whether the turn that says a question or card ended has reached the chat, or is over.
     pub(super) fn told_ended(&self, checkpoint_id: &str) -> Result<bool, String> {
-        let Some(turn) = self.ask_fact::<String>(&told_key(checkpoint_id))? else {
+        let Some(turn) = fact_in::<String>(&self.inner.store, &told_key(checkpoint_id))? else {
             return Ok(false);
         };
         let over = self.inner.store.turn_attempt(&turn);
