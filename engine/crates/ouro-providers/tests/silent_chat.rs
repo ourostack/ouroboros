@@ -302,9 +302,11 @@ fn what_a_request_let_go_for_a_first_word_used_is_recorded() {
         session: "cli:robin".into(),
         began_ms: 0,
     }));
-    rig.cancel = turn.child_until(std::time::Instant::now() + WATCHDOG / 5);
+    rig.cancel = turn.first_request();
     let stream = rig.stream(true);
     rig.start();
+    // The word was the whole answer.
+    rig.cancel.cancel();
     assert_eq!(collect_response(stream).unwrap_err(), ModelError::Cancelled);
     rig.events[0]
         .send(Some(Err(ModelError::Cancelled)))
@@ -314,6 +316,57 @@ fn what_a_request_let_go_for_a_first_word_used_is_recorded() {
     assert_eq!(discarded.attrs["usage_complete"], false);
     assert_eq!(discarded.attrs["turn_id"], 42);
     assert_eq!(discarded.attrs["session_id"], "cli:robin");
+}
+
+/// The turn may go on with its answer, so what it used isn't known to be wasted before that.
+#[test]
+fn what_a_request_used_is_recorded_once_it_is_known_whether_its_answer_is() {
+    for taken in [false, true] {
+        let mut rig = Rig::new(None);
+        rig.cancel = CancelToken::new().first_request();
+        let stream = rig.stream(true);
+        rig.start();
+        rig.send(1, ModelEvent::TextDelta("At 4.".into()));
+        rig.usage(1);
+        rig.end(1);
+        collect_response(stream).unwrap();
+        assert!(rig.discarded.try_recv().is_err());
+        if taken {
+            rig.cancel.take();
+            rig.cancel.cancel();
+            let (_, used) = (drop(rig.executor), rig.discarded);
+            assert!(used.recv_timeout(Duration::from_millis(200)).is_err());
+        } else {
+            rig.cancel.cancel();
+            let used = rig.discarded.recv_timeout(WATCHDOG).unwrap();
+            assert_eq!(used.attrs["output_tokens"], 7);
+        }
+    }
+}
+
+/// A turn never has three requests out for one step.
+#[test]
+fn a_silent_request_is_asked_again_only_in_the_place_of_its_word() {
+    for begun in [false, true] {
+        let mut rig = Rig::new(None);
+        let turn = CancelToken::new();
+        rig.cancel = turn.first_request();
+        let word = turn.word_beside(&rig.cancel);
+        assert!(!begun || word.begin());
+        let stream = rig.stream(true);
+        rig.start();
+        rig.clock.set(30_000);
+        if begun {
+            assert!(rig.started.try_recv().is_err());
+            word.take();
+        }
+        rig.start();
+        assert!(word.is_cancelled() != begun);
+        rig.send(2, ModelEvent::TextDelta("At 4.".into()));
+        rig.end(2);
+        assert_eq!(collect_response(stream).unwrap().text(), "At 4.");
+        rig.end(1);
+    }
 }
 
 /// The same request, told that it goes out beside another.

@@ -13,6 +13,7 @@ pub mod effort;
 pub mod exec;
 pub mod family_review;
 pub mod friend_files;
+mod going_on;
 pub mod hooks;
 pub mod macos_keychain;
 pub mod message;

@@ -755,7 +755,9 @@ struct TurnSignals {
     /// Every model asked since one was last blocked ([`CancelToken::models_tried`]).
     tried: Mutex<Vec<TriedModel>>,
     parent: Option<Arc<TurnSignals>>,
-    runs_out: Option<RunsOut>,
+    beside: Option<Beside>,
+    /// Whether the turn goes on with what this request says ([`CancelToken::take`]).
+    taken: AtomicBool,
     /// The number of the turn in its records, which a sub-agent's has too.
     turn_id: Mutex<Option<i64>>,
     ask: Mutex<Ask>,
@@ -780,31 +782,40 @@ impl std::fmt::Debug for Ask {
     }
 }
 
-/// When a token cancels itself, unless [`CancelToken::keep`] comes first.
-#[derive(Debug)]
-struct RunsOut {
-    at: Instant,
-    state: AtomicU8,
+/// One of the two requests a turn may have out at once: the one it would have had anyway, and a
+/// short word for somebody who waits, asked for beside it. Only one of them gets to speak first.
+#[derive(Debug, Clone)]
+struct Beside {
+    both: Arc<AtomicU8>,
+    is_word: bool,
 }
 
-const TIMED: u8 = 0;
-const KEPT: u8 = 1;
-const RAN_OUT: u8 = 2;
+/// The first request began to answer.
+const FIRST_BEGAN: u8 = 1;
+/// The word began, so it goes out whatever the first request does.
+const WORD_BEGAN: u8 = 2;
+/// The first request was asked a second time, which takes the word's place.
+const ASKED_TWICE: u8 = 4;
+const FIRST_ENDED: u8 = 8;
 
-impl RunsOut {
-    /// Leaves [`TIMED`] for `to`, unless it has already left it. Says where it stands then.
-    fn settle(&self, to: u8) -> u8 {
-        let was = (self.state).compare_exchange(TIMED, to, Ordering::SeqCst, Ordering::SeqCst);
-        was.map_or_else(|stands| stands, |_| to)
+impl Beside {
+    fn stands(&self) -> u8 {
+        self.both.load(Ordering::SeqCst)
     }
 
-    fn ran_out(&self) -> bool {
-        let to = if Instant::now() < self.at {
-            self.state.load(Ordering::SeqCst)
-        } else {
-            self.settle(RAN_OUT)
-        };
-        to == RAN_OUT
+    /// Adds `mark`, unless one of `unless` is there. Says whether `mark` is there now.
+    fn mark(&self, mark: u8, unless: u8) -> bool {
+        let add = |now| (now & unless == 0).then_some(now | mark);
+        let was = self
+            .both
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, add);
+        was.is_ok() || self.stands() & mark != 0
+    }
+
+    /// Whether this is a word that the first request left no room for before it began.
+    fn let_go(&self) -> bool {
+        let now = self.stands();
+        self.is_word && now & WORD_BEGAN == 0 && now & (FIRST_BEGAN | ASKED_TWICE) != 0
     }
 }
 
@@ -908,17 +919,28 @@ impl TurnSignals {
 
     fn is_cancelled(&self) -> bool {
         self.line()
-            .any(|s| s.cancelled.load(Ordering::SeqCst) || s.ran_out())
+            .any(|s| s.cancelled.load(Ordering::SeqCst) || s.let_go())
     }
 
-    fn ran_out(&self) -> bool {
-        self.runs_out.as_ref().is_some_and(RunsOut::ran_out)
+    fn let_go(&self) -> bool {
+        !self.taken.load(Ordering::SeqCst) && self.beside.as_ref().is_some_and(Beside::let_go)
+    }
+
+    /// The request this is part of, when the turn may have another beside it.
+    fn request(&self) -> Option<&TurnSignals> {
+        self.line().find(|s| s.beside.is_some())
     }
 
     /// Whether this part of the turn was cancelled while the turn itself went on.
     fn dropped(&self) -> bool {
         self.line()
-            .any(|s| s.dropped.load(Ordering::SeqCst) || s.ran_out())
+            .any(|s| s.dropped.load(Ordering::SeqCst) || s.let_go())
+    }
+
+    /// Where who was asked is kept: with the request until the turn takes its answer.
+    fn asks_for(&self) -> &TurnSignals {
+        let own = self.request().filter(|r| !r.taken.load(Ordering::SeqCst));
+        own.unwrap_or_else(|| self.root())
     }
 
     fn root(&self) -> &TurnSignals {
@@ -1034,32 +1056,99 @@ impl CancelToken {
         WeakTurn(Arc::downgrade(root))
     }
 
-    /// A [`child`](Self::child) that cancels itself at `at`, unless [`keep`](Self::keep) comes
-    /// first.
-    pub fn child_until(&self, at: Instant) -> Self {
+    /// A [`child`](Self::child) for a request that a word may be asked for beside.
+    pub fn first_request(&self) -> Self {
+        self.requesting(Beside {
+            both: Arc::default(),
+            is_word: false,
+        })
+    }
+
+    /// A [`child`](Self::child) for the word asked for beside `first`. It is cancelled once
+    /// `first` begins to answer, unless the word [began](Self::begin) before.
+    pub fn word_beside(&self, first: &Self) -> Self {
+        let Some(beside) = &first.0.beside else {
+            return self.child();
+        };
+        self.requesting(Beside {
+            is_word: true,
+            ..beside.clone()
+        })
+    }
+
+    fn requesting(&self, beside: Beside) -> Self {
         let mut child = self.child();
         if let Some(signals) = Arc::get_mut(&mut child.0) {
-            let state = AtomicU8::new(TIMED);
-            signals.runs_out = Some(RunsOut { at, state });
+            signals.beside = Some(beside);
         }
         child
     }
 
-    /// Takes the time limit off: what it was for has begun. False when the time ran out first.
-    pub fn keep(&self) -> bool {
-        let mut timed = self.0.line().filter_map(|s| s.runs_out.as_ref());
-        timed.all(|time| !time.ran_out() && time.settle(KEPT) == KEPT)
+    fn beside(&self) -> Option<&Beside> {
+        self.0.request()?.beside.as_ref()
     }
 
-    /// Whether it may still run out of time.
-    pub fn is_timed(&self) -> bool {
-        let mut timed = self.0.line().filter_map(|s| s.runs_out.as_ref());
-        timed.any(|time| time.state.load(Ordering::SeqCst) == TIMED)
+    /// This request begins to answer, with words or a call. False for a word that was let go.
+    pub fn begin(&self) -> bool {
+        self.beside().is_none_or(|beside| match beside.is_word {
+            true => beside.mark(WORD_BEGAN, FIRST_BEGAN | ASKED_TWICE),
+            false => beside.mark(FIRST_BEGAN, 0),
+        })
     }
 
-    /// Whether its time ran out, or that of one it came from.
-    pub fn ran_out(&self) -> bool {
-        self.0.line().any(TurnSignals::ran_out)
+    /// Says that the first request ended, whatever it came to.
+    pub fn end(&self) {
+        if let Some(beside) = self.beside() {
+            beside.mark(FIRST_ENDED, 0);
+        }
+    }
+
+    /// Whether a word can still be asked for beside this first request.
+    pub fn leaves_room(&self) -> bool {
+        self.beside()
+            .is_none_or(|beside| beside.stands() & (FIRST_BEGAN | ASKED_TWICE) == 0)
+    }
+
+    /// Whether this request may now be asked a second time beside itself, so that a turn never
+    /// has three out. The first request then takes the place of a word that hasn't begun, and a
+    /// word waits until the first has ended.
+    pub fn may_ask_twice(&self) -> bool {
+        self.beside().is_none_or(|beside| match beside.is_word {
+            true => beside.stands() & FIRST_ENDED != 0,
+            false => beside.mark(ASKED_TWICE, WORD_BEGAN),
+        })
+    }
+
+    /// The turn goes on with what this request says, and with whom it asked.
+    pub fn take(&self) {
+        if let Some(request) = self.0.request()
+            && !request.is_cancelled()
+            && !request.taken.swap(true, Ordering::SeqCst)
+        {
+            // Another word may be asked for, should this one come to nothing.
+            if let Some(beside) = request.beside.as_ref().filter(|beside| beside.is_word) {
+                beside.both.fetch_and(!WORD_BEGAN, Ordering::SeqCst);
+            }
+            let tried = request.tried.lock();
+            let tried = std::mem::take(&mut *tried.unwrap_or_else(PoisonError::into_inner));
+            self.set_models_tried(tried);
+        }
+    }
+
+    /// Whether the turn went on without this request's answer. `None` until that is known.
+    pub fn was_let_go(&self) -> Option<bool> {
+        let Some(request) = self.0.request() else {
+            return Some(false);
+        };
+        if request.taken.load(Ordering::SeqCst) {
+            return Some(false);
+        }
+        request.is_cancelled().then(|| request.dropped())
+    }
+
+    /// Whether this part of the turn was cancelled while the turn itself went on.
+    pub fn is_dropped(&self) -> bool {
+        self.0.dropped()
     }
 
     /// Says which turn this is in its records.
@@ -1261,13 +1350,18 @@ impl CancelToken {
     pub fn heard(&self) {
         if !self.0.dropped() {
             self.0.root().heard.fetch_add(1, Ordering::SeqCst);
+            if let Some(request) = self.0.request() {
+                request.heard.fetch_add(1, Ordering::SeqCst);
+            }
             self.beat();
         }
     }
 
-    /// How many times the turn has heard from a model's provider.
+    /// How many times the turn has heard from a model's provider. For a request that may have
+    /// another beside it, only that one's count.
     pub fn times_heard(&self) -> u64 {
-        self.0.root().heard.load(Ordering::SeqCst)
+        let of = self.0.request().unwrap_or_else(|| self.0.root());
+        of.heard.load(Ordering::SeqCst)
     }
 
     /// Says that a request under this token now asks `model`.
@@ -1648,7 +1742,7 @@ impl CancelToken {
         if self.0.dropped() {
             return;
         }
-        let kept = self.0.root().tried.lock();
+        let kept = self.0.asks_for().tried.lock();
         *kept.unwrap_or_else(PoisonError::into_inner) = tried;
     }
 
@@ -1658,7 +1752,7 @@ impl CancelToken {
         if self.0.dropped() {
             return Vec::new();
         }
-        let kept = self.0.root().tried.lock();
+        let kept = self.0.asks_for().tried.lock();
         kept.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
@@ -1878,9 +1972,11 @@ mod cancelled_model_tests {
     }
 
     #[test]
-    fn a_model_whose_time_ran_out_no_longer_keeps_its_turn_alive() {
+    fn a_word_that_was_let_go_no_longer_keeps_its_turn_alive() {
         let turn = CancelToken::new();
-        let model = turn.child_until(std::time::Instant::now()).child();
+        let first = turn.first_request();
+        let model = turn.word_beside(&first).child();
+        first.begin();
         let _open = model.alive_while(Alive::ModelOpen);
         model.heard();
         assert_eq!(turn.alive_inside(), Alive::Nothing);
@@ -2125,8 +2221,8 @@ pub struct ModelRequest {
     /// Which responses with no answer in them the turn can't go on from. Execution metadata too.
     #[serde(skip)]
     pub ends_turn: EndsTurn,
-    /// Whether this is the second asking, beside one that has gone silent. It then waits for
-    /// nothing it can do without, since the first may be stuck on just that.
+    /// Whether it is asked beside one that has gone silent. It then waits for nothing it can do
+    /// without, since the first may be stuck on just that.
     #[serde(skip)]
     pub beside_another: bool,
 }
