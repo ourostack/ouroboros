@@ -165,6 +165,12 @@ impl Table {
         self.targets.is_empty()
     }
 
+    /// Keep a paired reading to one writer, as in the follow-up trial.
+    #[allow(dead_code)]
+    pub fn first_writer(&mut self) {
+        self.targets.truncate(1);
+    }
+
     /// The first live model, to judge what the others said. A run for stand-ins has none.
     #[allow(dead_code)] // Not every moment needs a judge.
     pub fn first_model(&self) -> Ask {

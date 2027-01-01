@@ -22,7 +22,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, mixed-replies, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, busy-group, heard-once, wait]
+        options: [moments, mixed-replies, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, busy-group, heard-once, wait, chat-replies]
         default: moments
       release:
         description: "mixed-replies, follow-up-read, room, busy-group: published v2 tag to test; empty tests this branch"
@@ -61,6 +61,8 @@ on:
       - engine/crates/ouro-daemon/examples/asks/**
       - engine/tools/lived-in/mixed_replies.py
       - engine/tools/lived-in/test_mixed_replies.py
+      - engine/crates/ouro-daemon/examples/chat_replies.rs
+      - engine/crates/ouro-daemon/src/chat_reply_words.txt
 
 permissions:
   contents: read
@@ -203,6 +205,38 @@ jobs:
         with:
           name: passing-asks
           path: ${{ runner.temp }}/passing-asks.jsonl
+
+  chat-replies:
+    if: github.event_name == 'pull_request' || inputs.play == 'chat-replies'
+    name: Chat replies before and after
+    runs-on: ubuntu-latest
+    # Tooling drain, Jan 1 2027: allow a cold build and 42 answers per round, estimated as for shown-lessons.
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check the paired prompts without a provider
+        run: |
+          echo "Engine: \`$(git rev-parse HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
+          cargo run --locked -p ouro-daemon --example chat_replies -- --label wiring --rounds 1
+      - name: Compare the first live model's replies to fictional messages
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/chat-replies-secrets.json"
+          trap 'rm -f "$file"' EXIT
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          target/debug/examples/chat_replies --label branch --rounds "$ROUNDS" --secrets-file "$file" | tee -a "$GITHUB_STEP_SUMMARY"
 
   follow-up-read:
     if: github.event_name == 'pull_request' || inputs.play == 'follow-up-read'
