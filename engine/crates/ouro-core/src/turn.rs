@@ -6327,6 +6327,8 @@ fn drive_on<'scope>(
     let mut in_question: Option<ModelResponse> = None;
     // The request that had said nothing when a first word became due. It goes on meanwhile.
     let mut kept: Option<Running> = None;
+    // Since when what it has to say is held up like that, and how many times it was asked.
+    let mut held_up: Option<(u64, u32)> = None;
     // A resumed reply is streamed again from its start.
     if let (false, Some(so_far), Some(cb)) = (
         wrote || kept_back,
@@ -6418,7 +6420,10 @@ fn drive_on<'scope>(
         // The last step there may be writes what goes out, with what they wrote in front of it.
         in_question = in_question.filter(|_| steps_left);
         if let Some(step) = &in_question {
-            let question = ContentBlock::text(still_goes(step));
+            let (since, times) = held_up.get_or_insert((now_ms, 0));
+            *times += 1;
+            let waited = now_ms.saturating_sub(*since);
+            let question = ContentBlock::text(still_goes(step, *times, waited));
             push_user_blocks(&mut req_messages, vec![question]);
         }
         // A streaming chat shows plain text as it is written, where the message that opened the
@@ -6817,8 +6822,11 @@ fn drive_on<'scope>(
             deps.telemetry
                 .emit(event(deps, cfg, "news_reply_overtaken", Level::Info));
             match goes {
-                Some(StillGoes::Again | StillGoes::Silence) => {
+                Some(said @ (StillGoes::Again | StillGoes::Silence)) => {
                     in_question = None;
+                    if said == StillGoes::Silence {
+                        held_up = None;
+                    }
                     answer_ended(crate::Reached::Nothing);
                 }
                 // It hasn't ended: it may still go out.
@@ -6831,6 +6839,10 @@ fn drive_on<'scope>(
                 Some(StillGoes::Yes | StillGoes::Now) => {}
             }
             continue;
+        }
+        // A word on their message leaves the news as unsaid as it was.
+        if !(word_step && held) {
+            held_up = None;
         }
         match (goes, in_question.take()) {
             (Some(StillGoes::Yes | StillGoes::Now), Some(step)) => response = step,
