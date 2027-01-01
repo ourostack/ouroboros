@@ -3,7 +3,7 @@ import * as path from "path"
 import type { WebSocket } from "ws"
 import { closeWebSocketServer, loopbackWebSocketServer } from "../../test-helpers/loopback-websocket-server"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { VOICE_EVENT_TIMEOUT_MS, voiceTestOptions, waitForVoice } from "./voice-waits"
+import { PATIENCE_MS } from "../../test-helpers/patient-waits"
 import { registerGlobalLogSink } from "../../../nerves"
 import { loadSession } from "../../../mind/context"
 import { disclosureTimings } from "../../../senses/voice/local-audio-disclosure"
@@ -74,7 +74,7 @@ let localSessionCount = 0
  * Resolves when the fake Realtime server receives the session.update, not on a poll. The limit runs from arm().
  * `annotate` appends evidence to a rejection after its original message; `settled` runs once, on any outcome.
  */
-function sessionUpdateGate(limitMs = VOICE_EVENT_TIMEOUT_MS, hooks: { annotate?: () => string, settled?: () => void } = {}) {
+function sessionUpdateGate(limitMs = PATIENCE_MS, hooks: { annotate?: () => string, settled?: () => void } = {}) {
   let settle: (error?: Error) => void = () => {}
   let timer: ReturnType<typeof setTimeout> | undefined
   let done = false
@@ -195,13 +195,13 @@ const echoMark = (fake: ReturnType<typeof fakeSocket>, name: string): void => {
 const systemNotes = (events: Array<Record<string, unknown>>) =>
   events.filter((e) => e.type === "conversation.item.create" && (e.item as { role?: string }).role === "system")
 
-describe("local audio session storage", voiceTestOptions, () => {
+describe("local audio session storage", () => {
   it("opens the room without a system-only write and saves the instructions with the first transcript", async () => {
     const { sessionPath, fromOpenAI, sockets, fake, session } = await localSession({}, undefined, undefined, () => "silent")
     expect(sessionUpdate(fromOpenAI).instructions).toContain("trust=acquaintance")
     await expect(fs.stat(sessionPath)).rejects.toMatchObject({ code: "ENOENT" })
     respond(sockets[0]!, () => "complete", 1)
-    await waitForVoice(() => expect(marksSent(fake)).toHaveLength(1))
+    await vi.waitFor(() => expect(marksSent(fake)).toHaveLength(1))
     const saved = loadSession(sessionPath)
     expect(saved?.messages).toEqual([
       { role: "system", content: expect.stringContaining("trust=acquaintance") },
@@ -221,23 +221,23 @@ describe("local audio session storage", voiceTestOptions, () => {
 
   it("keeps the first transcript available when reconnecting to the same room", async () => {
     const { f, fake, session, callSid } = await localSession()
-    await waitForVoice(() => expect(marksSent(fake)).toHaveLength(1))
+    await vi.waitFor(() => expect(marksSent(fake)).toHaveLength(1))
     await session.end()
     const reconnect = await localSessionIn(f, { disclosure: "silent", consentStatement: "Everyone agreed." }, "local-audio-room", callSid)
     expect(sessionUpdate(reconnect).instructions).toContain("assistant: I'm slugger, an AI assistant; I'm transcribing.")
   })
 })
 
-describe("local audio disclosure is guaranteed", voiceTestOptions, () => {
+describe("local audio disclosure is guaranteed", () => {
   it("counts the notice as spoken only once its audio has played out, then tells the model it announced itself", async () => {
     const spoken: number[] = []
     const { fake, fromOpenAI } = await localSession({}, undefined, undefined, undefined, { onDisclosureSpoken: (at) => { spoken.push(at) } })
-    await waitForVoice(() => expect(marksSent(fake)).toHaveLength(1))
+    await vi.waitFor(() => expect(marksSent(fake)).toHaveLength(1))
     expect(spoken).toEqual([])
     expect(systemNotes(fromOpenAI)).toHaveLength(0)
     echoMark(fake, marksSent(fake)[0]!)
     expect(spoken).toHaveLength(1)
-    await waitForVoice(() => expect(systemNotes(fromOpenAI)).toHaveLength(1))
+    await vi.waitFor(() => expect(systemNotes(fromOpenAI)).toHaveLength(1))
     expect(JSON.stringify(systemNotes(fromOpenAI)[0])).toContain("You have announced yourself")
     // The instructions did not claim it beforehand.
     expect(sessionUpdate(fromOpenAI).instructions).not.toMatch(/You have announced yourself/)
@@ -250,7 +250,7 @@ describe("local audio disclosure is guaranteed", voiceTestOptions, () => {
   it("sends no playout mark once the socket has gone away", async () => {
     const spoken: number[] = []
     const { fake, fromOpenAI, sockets } = await localSession({}, undefined, undefined, () => "silent", { onDisclosureSpoken: (at) => { spoken.push(at) } })
-    await waitForVoice(() => expect(fromOpenAI.some((e) => e.type === "response.create")).toBe(true))
+    await vi.waitFor(() => expect(fromOpenAI.some((e) => e.type === "response.create")).toBe(true))
     fake.state.open = false
     respond(sockets[0]!, () => "complete", 9)
     await settle()
@@ -262,7 +262,7 @@ describe("local audio disclosure is guaranteed", voiceTestOptions, () => {
     disclosureTimings.retryDelayMs = 20
     const spoken: number[] = []
     const { fake, fromOpenAI } = await localSession({}, undefined, undefined, (_ws, attempt) => (attempt === 1 ? "cancel" : "complete"), { onDisclosureSpoken: (at) => { spoken.push(at) } })
-    await waitForVoice(() => expect(marksSent(fake)).toHaveLength(1))
+    await vi.waitFor(() => expect(marksSent(fake)).toHaveLength(1))
     const creates = fromOpenAI.filter((e) => e.type === "response.create").map((e) => (e.response as { instructions: string }).instructions)
     expect(creates).toHaveLength(2)
     expect(creates[0]).toBe(creates[1])
@@ -275,18 +275,18 @@ describe("local audio disclosure is guaranteed", voiceTestOptions, () => {
     disclosureTimings.retryDelayMs = 20
     const spoken: number[] = []
     const { fake, fromOpenAI, sockets } = await localSession({}, undefined, undefined, undefined, { onDisclosureSpoken: (at) => { spoken.push(at) } })
-    await waitForVoice(() => expect(marksSent(fake)).toHaveLength(1))
+    await vi.waitFor(() => expect(marksSent(fake)).toHaveLength(1))
     // Reliable caller speech (loud frames), then the server's speech_started: the session clears playback.
     const loud = Buffer.alloc(160, 0x10).toString("base64")
     for (let i = 0; i < 20; i++) fake.handlers.message!(JSON.stringify({ event: "media", media: { payload: loud } }) as never)
     sockets[0]!.send(JSON.stringify({ type: "input_audio_buffer.speech_started" }))
-    await waitForVoice(() => expect(fake.sent.some((raw) => JSON.parse(raw).event === "clear")).toBe(true))
+    await vi.waitFor(() => expect(fake.sent.some((raw) => JSON.parse(raw).event === "clear")).toBe(true))
     echoMark(fake, marksSent(fake)[0]!)
     expect(spoken).toEqual([])
     // The caller stops talking, which releases the floor so the repeated notice can go out.
     sockets[0]!.send(JSON.stringify({ type: "input_audio_buffer.speech_stopped" }))
-    await waitForVoice(() => expect(fromOpenAI.filter((e) => e.type === "response.create").length).toBeGreaterThanOrEqual(2))
-    await waitForVoice(() => expect(marksSent(fake)).toHaveLength(2))
+    await vi.waitFor(() => expect(fromOpenAI.filter((e) => e.type === "response.create").length).toBeGreaterThanOrEqual(2))
+    await vi.waitFor(() => expect(marksSent(fake)).toHaveLength(2))
     echoMark(fake, marksSent(fake)[1]!)
     expect(spoken).toHaveLength(1)
   })
@@ -296,7 +296,7 @@ describe("local audio disclosure is guaranteed", voiceTestOptions, () => {
     disclosureTimings.createWaitMs = 40
     let failed = 0
     const { session } = await localSession({}, undefined, undefined, () => "silent", { onDisclosureFailed: () => { failed++ } })
-    await waitForVoice(() => expect(failed).toBe(1))
+    await vi.waitFor(() => expect(failed).toBe(1))
     await session.end()
   })
 
@@ -305,7 +305,7 @@ describe("local audio disclosure is guaranteed", voiceTestOptions, () => {
     disclosureTimings.deadlineMs = 250
     let failed = 0
     const { fromOpenAI } = await localSession({}, undefined, undefined, () => "silent", { onDisclosureFailed: () => { failed++ } })
-    await waitForVoice(() => expect(failed).toBe(1))
+    await vi.waitFor(() => expect(failed).toBe(1))
     expect(fromOpenAI.filter((e) => e.type === "response.create")).toHaveLength(1)
   })
 
@@ -319,7 +319,7 @@ describe("local audio disclosure is guaranteed", voiceTestOptions, () => {
 const advertisedToolNames = (events: Array<Record<string, unknown>>): string[] =>
   ((events.filter((e) => e.type === "session.update").at(-1)!.session as { tools?: Array<{ name: string }> }).tools ?? []).map((t) => t.name).sort()
 
-describe("local audio tools in the Realtime session", voiceTestOptions, () => {
+describe("local audio tools in the Realtime session", () => {
   it("advertises only voice_end_call and voice_play_audio to a room at acquaintance trust", async () => {
     const { fromOpenAI } = await localSession({}, "ari", "family")
     expect(advertisedToolNames(fromOpenAI)).toEqual(["voice_end_call", "voice_play_audio"])
@@ -333,13 +333,13 @@ describe("local audio tools in the Realtime session", voiceTestOptions, () => {
   it("refuses a tool call for anything that was not advertised, even for family", async () => {
     const { fromOpenAI, sockets } = await localSession({ ownerAlone: true }, "ari", "family")
     sockets[0]!.send(JSON.stringify({ type: "response.function_call_arguments.done", name: "read_file", arguments: JSON.stringify({ path: "/etc/hosts" }), call_id: "c1", response_id: "r1" }))
-    await waitForVoice(() => expect(fromOpenAI.some((e) => e.type === "conversation.item.create")).toBe(true))
+    await vi.waitFor(() => expect(fromOpenAI.some((e) => e.type === "conversation.item.create")).toBe(true))
     const output = (fromOpenAI.find((e) => e.type === "conversation.item.create") as { item: { output: string } }).item.output
     expect(output).toContain("not advertised in this voice session")
   })
 })
 
-describe("local audio identity in the Realtime session", voiceTestOptions, () => {
+describe("local audio identity in the Realtime session", () => {
   it("sends transport-aware instructions with the room, participants and acquaintance trust", async () => {
     const { fromOpenAI } = await localSession()
     const { instructions } = sessionUpdate(fromOpenAI)
@@ -405,7 +405,7 @@ async function localSessionIn(f: Awaited<ReturnType<typeof fixture>>, local: Par
   closers.push(async () => session.end())
   session.attach()
   fake.handlers.message!(start(callSid, {}) as never)
-  await waitForVoice(() => expect(fromOpenAI.some((e) => e.type === "session.update")).toBe(true))
+  await vi.waitFor(() => expect(fromOpenAI.some((e) => e.type === "session.update")).toBe(true))
   await settle(120)
   return fromOpenAI
 }
@@ -422,7 +422,7 @@ describe("tonesOnly", () => {
   })
 })
 
-describe("session.update gate", voiceTestOptions, () => {
+describe("session.update gate", () => {
   it("accepts an event that lands after the last poll but before the deadline, which vi.waitFor misses", async () => {
     // Scaled 1000ms/50ms -> 200ms/100ms on the real timers vi.waitFor itself uses: polls at 100, event at 150, deadline 200.
     const schedule = (fire: () => void) => { setTimeout(fire, 150) }

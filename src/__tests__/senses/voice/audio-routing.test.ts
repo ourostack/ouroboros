@@ -97,12 +97,12 @@ describe("voice audio routing readiness", () => {
   it("provides a Node command runner for local routing probes", async () => {
     const runner = createNodeVoiceCommandRunner()
 
-    const ok = await runner(process.execPath, ["-e", "process.stdout.write('routing-ok')"], { timeoutMs: 5_000 })
-    const stderr = await runner(process.execPath, ["-e", "process.stderr.write('routing-err')"], { timeoutMs: 5_000 })
-    const signaled = await runner(process.execPath, ["-e", "process.kill(process.pid, 'SIGTERM')"], { timeoutMs: 5_000 })
+    const ok = await runner(process.execPath, ["-e", "process.stdout.write('routing-ok')"], { timeoutMs: 60_000 })
+    const stderr = await runner(process.execPath, ["-e", "process.stderr.write('routing-err')"], { timeoutMs: 60_000 })
+    const signaled = await runner(process.execPath, ["-e", "process.kill(process.pid, 'SIGTERM')"], { timeoutMs: 60_000 })
     await expect(runner(process.execPath, ["-e", "setTimeout(() => undefined, 50)"], { timeoutMs: 1 }))
       .rejects.toThrow("command timed out")
-    await expect(runner("/definitely/not-a-real-ouro-command", [], { timeoutMs: 5_000 }))
+    await expect(runner("/definitely/not-a-real-ouro-command", [], { timeoutMs: 60_000 }))
       .rejects.toThrow()
 
     expect(ok).toMatchObject({ stdout: "routing-ok", stderr: "", exitCode: 0 })

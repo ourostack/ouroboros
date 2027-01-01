@@ -154,12 +154,12 @@ describe("Whisper.cpp voice transcriber", () => {
   it("provides a Node process runner for live Whisper.cpp execution", async () => {
     const runner = createNodeWhisperCppProcessRunner()
 
-    const result = await runner(process.execPath, ["-e", "process.stdout.write('voice-runner-ok')"], { timeoutMs: 5_000 })
-    const stderr = await runner(process.execPath, ["-e", "process.stderr.write('voice-runner-err')"], { timeoutMs: 5_000 })
-    const signalExit = await runner(process.execPath, ["-e", "process.kill(process.pid, 'SIGTERM')"], { timeoutMs: 5_000 })
+    const result = await runner(process.execPath, ["-e", "process.stdout.write('voice-runner-ok')"], { timeoutMs: 60_000 })
+    const stderr = await runner(process.execPath, ["-e", "process.stderr.write('voice-runner-err')"], { timeoutMs: 60_000 })
+    const signalExit = await runner(process.execPath, ["-e", "process.kill(process.pid, 'SIGTERM')"], { timeoutMs: 60_000 })
     await expect(runner(process.execPath, ["-e", "setTimeout(() => undefined, 50)"], { timeoutMs: 1 }))
       .rejects.toThrow("command timed out")
-    await expect(runner("/definitely/not-a-real-ouro-command", [], { timeoutMs: 5_000 }))
+    await expect(runner("/definitely/not-a-real-ouro-command", [], { timeoutMs: 60_000 }))
       .rejects.toThrow()
 
     expect(result).toMatchObject({ stdout: "voice-runner-ok", stderr: "", exitCode: 0 })

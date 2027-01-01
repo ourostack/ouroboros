@@ -2,7 +2,6 @@ import * as fs from "fs/promises"
 import * as os from "os"
 import * as path from "path"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { voiceTestOptions, waitForVoice } from "./voice-waits"
 import { buildVoiceTranscript } from "../../../senses/voice"
 import * as nerves from "../../../nerves/runtime"
 import { PendingVoiceCalls, mintVoiceCallToken, newVoiceCallNonce } from "../../../senses/voice/call-auth"
@@ -69,7 +68,7 @@ async function fixture(overrides: Partial<TwilioPhoneBridgeOptions> = {}) {
   let hook = 0
   return {
     options, pending, requests, outputDir, bridge, actions,
-    waitForAccept: () => waitForVoice(() => expect(actions()).toContain("accept")),
+    waitForAccept: () => vi.waitFor(() => expect(actions()).toContain("accept")),
     async twilio(route: string, params: Record<string, string>) {
       return bridge.handle({
         method: "POST", path: route, body: new URLSearchParams(params).toString(),
@@ -103,7 +102,7 @@ function refusals(spy: ReturnType<typeof vi.spyOn>): string[] {
     .map((event) => event.meta?.reason ?? "")
 }
 
-describe("authenticated OpenAI SIP calls", voiceTestOptions, () => {
+describe("authenticated OpenAI SIP calls", () => {
   it("dials the SIP URI with the agent, CallSid and token and no identity headers", async () => {
     const f = await fixture()
     const response = await f.twilio("/voice/twilio/incoming", { CallSid: "CAsip", From: CALLER, To: LINE })

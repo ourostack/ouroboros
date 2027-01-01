@@ -6,7 +6,6 @@ import { closeWebSocketServer, loopbackWebSocketServer } from "../../test-helper
 import type { TwilioPhoneBridgeOptions } from "../../../senses/voice/twilio-phone"
 import { computeOpenAIWebhookSignature, writeTwilioOutboundCallJob } from "../../../senses/voice/twilio-phone"
 import { CALLER, LINE, cleanupFixtures, closers, fixture, start, tokenFrom } from "./twilio-auth-fixture"
-import { voiceTestOptions, waitForVoice } from "./voice-waits"
 
 afterEach(cleanupFixtures)
 
@@ -90,7 +89,7 @@ const PATHS: Record<string, Path> = {
         method: "POST", path: "/voice/sip", body: payload,
         headers: { "webhook-id": webhookId, "webhook-timestamp": timestamp, "webhook-signature": `v1,${computeOpenAIWebhookSignature({ secret: SIP_SECRET, webhookId, timestamp, payload })}` },
       })
-      await waitForVoice(() => expect(accepts).toHaveLength(1))
+      await vi.waitFor(() => expect(accepts).toHaveLength(1))
       return fromInstructions(accepts[0]!)
     },
   },
@@ -109,7 +108,7 @@ const PATHS: Record<string, Path> = {
       const twiml = (await incoming(f, call)).body
       const socket = await f.connect()
       socket.send(start(call.callSid, { OuroToken: tokenFrom(twiml) }))
-      await waitForVoice(() => expect(updates.some((session) => String(session.instructions).includes("friendId="))).toBe(true))
+      await vi.waitFor(() => expect(updates.some((session) => String(session.instructions).includes("friendId="))).toBe(true))
       return fromInstructions(updates.find((session) => String(session.instructions).includes("friendId="))!)
     },
   },
@@ -117,7 +116,7 @@ const PATHS: Record<string, Path> = {
     options: async () => ({ greetingPrebufferMs: 0 }),
     heard: async (f, call) => {
       const twiml = (await incoming(f, call)).body
-      await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalledTimes(1))
+      await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalledTimes(1))
       const greeted = fromTurn(f)
       f.runSenseTurn.mockClear()
       // The stream has no greeting of its own here, so it runs a turn as whoever it takes the caller for.
@@ -125,7 +124,7 @@ const PATHS: Record<string, Path> = {
       const { nonce, mint } = await pendingCall(f, call)
       socket.send(start(call.callSid, { OuroToken: mint(nonce) }))
       expect(tokenFrom(twiml)).toBeTruthy()
-      await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalled())
+      await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalled())
       expect(fromTurn(f)).toEqual(greeted)
       return greeted
     },
@@ -151,7 +150,7 @@ async function pendingCall(f: Phone, call: Call) {
   return { nonce, mint: (value: string) => mint({ callSid: call.callSid, nonce: value }) }
 }
 
-describe.each(Object.entries(PATHS))("who a call is with: %s", voiceTestOptions, (_name, route) => {
+describe.each(Object.entries(PATHS))("who a call is with: %s", (_name, route) => {
   it.each([undefined, "TN-Validation-Passed-B", "TN-Validation-Passed-A-Diverted", "TN-Validation-Failed-A"])("keeps its own context when the carrier says %s", async (stir) => {
     const f = await phone(await route.options())
     const heard = await route.heard(f, { callSid: "CAone", stir })
@@ -172,7 +171,7 @@ describe.each(Object.entries(PATHS))("who a call is with: %s", voiceTestOptions,
   })
 })
 
-describe("a call that isn't with a friend on file", voiceTestOptions, () => {
+describe("a call that isn't with a friend on file", () => {
   const recorded = PATHS["recorded turns"]!
 
   it("gives an unconfirmed number nobody has a stranger's record and stores nothing", async () => {
