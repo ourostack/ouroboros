@@ -1,0 +1,31 @@
+name: independent Intel release output 6233
+on:
+  push:
+    branches:
+      - probe/release-list-6233-44a6682b-attempt-1
+    paths:
+      - .github/workflows/probe-release-output-6233.yml
+      - probes/release-output-6233/**
+permissions:
+  contents: read
+jobs:
+  installed:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [v2-2.0.564, v2-2.0.720]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify official Intel programs and close real output pipes
+        run: node probes/release-output-6233/installed.cjs "${{ matrix.tag }}"
+      - name: Preserve actual observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: receipt-macos-15-intel-${{ matrix.tag }}
+          path: probes/release-output-6233/receipt.json
+          if-no-files-found: error
