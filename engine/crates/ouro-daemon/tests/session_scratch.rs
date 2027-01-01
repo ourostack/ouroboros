@@ -1,10 +1,10 @@
 //! Synthetic sessions use the real shell and a local stand-in publisher, never GitHub.
 
+use crate::patience::until_some;
 use ouro_core::{CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, Trust};
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use serde_json::{Value, json};
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 struct SeesScratchGuidance;
 
@@ -164,10 +164,8 @@ fn two_sessions_publish_their_own_scratch_after_background_work_and_restart() {
     }
     drop(daemon);
     let restarted = Daemon::open(&root).unwrap();
-    // #5691 trial, 2027-01-01: allow slow CI hosts 20 s for a tiny local publisher to exit.
-    let deadline = Instant::now() + Duration::from_secs(20);
     for ((session, text, job), original_path) in jobs.iter().zip(&paths) {
-        loop {
+        let result = until_some("background stand-in publisher to exit", || {
             let result = run(
                 &restarted,
                 &root,
@@ -175,18 +173,14 @@ fn two_sessions_publish_their_own_scratch_after_background_work_and_restart() {
                 "job_status",
                 json!({"job_id": job}),
             );
-            if result["status"] == "exited" {
-                assert_eq!(result["exit_code"], 0, "{result}");
-                assert_eq!(
-                    result["log_tail"].as_str().unwrap().trim_end(),
-                    *text,
-                    "{result}"
-                );
-                break;
-            }
-            assert!(Instant::now() < deadline, "{result}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+            (result["status"] == "exited").then_some(result)
+        });
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert_eq!(
+            result["log_tail"].as_str().unwrap().trim_end(),
+            *text,
+            "{result}"
+        );
         let reopened_path = shell(&restarted, &root, session, show_temp);
         assert_eq!(
             reopened_path["stdout"].as_str().unwrap().trim(),
