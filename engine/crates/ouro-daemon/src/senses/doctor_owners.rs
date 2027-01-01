@@ -286,6 +286,23 @@ pub fn listed_in(
     Ok((fleet, at, true))
 }
 
+/// The file `path` leads to, there yet or not. Each link is read for the name it holds. Windows
+/// answers `canonicalize` on a file that is being replaced with its place among deleted files.
+fn behind_links(path: &Path) -> PathBuf {
+    let mut file = path.to_path_buf();
+    // 64: Claude 2027-01-01, one more than Windows follows, and Linux and macOS follow fewer; documented. So
+    // whatever is still a link after these can't be read either, and `take` stops there.
+    for _ in 0..64 {
+        let Ok(to) = std::fs::read_link(&file) else {
+            break;
+        };
+        // What a link says starts from the folder it is really in. Nothing replaces that folder.
+        let dir = file.parent().unwrap_or(Path::new(""));
+        file = dir.canonicalize().unwrap_or(dir.into()).join(to);
+    }
+    file
+}
+
 /// Writes in the fleet file at `path` that `reference` has this red line of `agent` on `host`
 /// until `until_ms`, in place of what it said about the same problem. Gives whether the agent was
 /// listed for it. The file is read again under a lock, so of two at once neither is lost.
@@ -298,7 +315,7 @@ pub fn take(
     until_ms: u64,
 ) -> Result<bool, String> {
     // A link to the file stays a link.
-    let file = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let file = behind_links(path);
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
     }
@@ -395,6 +412,66 @@ mod tests {
         let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
         assert!(text.contains("site"), "{text}");
         assert!(declared(&path, "someone-else", "box").is_null());
+        Ok(())
+    }
+
+    /// A fleet file kept in another folder, and the link to it where the fleet is looked for.
+    fn linked(home: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+        let real = home.join("kept/fleet.json");
+        let link = fleet_path(home);
+        for folder in [real.parent(), link.parent()].into_iter().flatten() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let to = Path::new("..").join("kept").join("fleet.json");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&to, &link)?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&to, &link)?;
+        Ok((real, link))
+    }
+
+    fn take_one(path: &Path, problem: &str) -> Result<bool, String> {
+        let line = Red {
+            area: "copies",
+            problem: Some(problem),
+            says: "one copy",
+        };
+        take(path, "pip", Some("box"), line, problem, 1_000)
+    }
+
+    /// Each side takes line after line, so that one is often finding the file as the other replaces it.
+    #[test]
+    fn two_takes_at_once_both_get_in_by_a_link_and_by_the_file() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (real, link) = linked(dir.path())?;
+        std::fs::write(&real, r#"{"agents": []}"#)?;
+        let side = |path: &Path, name: &str| -> Vec<String> {
+            (0..100)
+                .filter_map(|n| take_one(path, &format!("{name}-{n}")).err())
+                .collect()
+        };
+        let lost = std::thread::scope(|s| {
+            let one = s.spawn(|| side(&link, "link"));
+            let other = s.spawn(|| side(&real, "file"));
+            [one.join(), other.join()]
+        });
+        assert!(
+            lost.iter().all(|l| l.as_ref().is_ok_and(Vec::is_empty)),
+            "{lost:?}"
+        );
+        let said = declared(&real, "pip", "box");
+        assert_eq!(said.as_array().map(Vec::len), Some(200));
+        assert!(std::fs::symlink_metadata(&link)?.is_symlink());
+        Ok(())
+    }
+
+    #[test]
+    fn a_link_to_a_file_not_there_yet_makes_the_file_and_stays_a_link() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (real, link) = linked(dir.path())?;
+        assert_eq!(take_one(&link, "few"), Ok(true));
+        assert!(std::fs::symlink_metadata(&link)?.is_symlink());
+        assert_eq!(declared(&real, "pip", "box")[0]["ref"], "few");
         Ok(())
     }
 

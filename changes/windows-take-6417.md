@@ -1,0 +1,1 @@
+On Windows, when an agent takes two red doctor lines at once, both are now recorded. Before, one could fail with "can't make \\?\D:\$Extend\$Deleted: Access is denied". On every system, if `fleet.json` is a link to a file that isn't there yet, taking a line now makes that file and keeps the link.
