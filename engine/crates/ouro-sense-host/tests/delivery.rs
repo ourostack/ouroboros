@@ -2067,6 +2067,7 @@ fn a_pause_holds_what_the_agent_starts_and_not_its_answers() {
         ("notice:telegram:telegram:question:1", false),
         ("stream:telegram:telegram:question:1", false),
         (owed.as_str(), true),
+        ("owner-notice:telegram:telegram:question:1:1", true),
         ("tool:send_message:1", true),
         ("check-in", true),
     ] {

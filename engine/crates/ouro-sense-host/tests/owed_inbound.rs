@@ -601,6 +601,46 @@ fn a_reply_held_by_a_second_pause_goes_out_once_at_the_next_resume() {
 }
 
 #[test]
+fn a_question_sent_in_a_pause_is_answered_apart_from_an_owed_turn_still_running() {
+    let (came, hears) = std::sync::mpsc::channel();
+    let hears = std::sync::Mutex::new(hears);
+    let (d, client, rec, seen) = held_by_a_pause_on(model(move |req| {
+        if !req.text.contains("[harness: owed]") {
+            return TurnReply::Text("At the library.".into());
+        }
+        // Were the question to join this turn, it would be here soon after it came.
+        if hears.lock().unwrap().recv_timeout(T).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            req.cancel.take_steering();
+        }
+        TurnReply::Text("Yes, still here.".into())
+    }));
+    d.rig
+        .store
+        .set_flag("paused", false, T15 + HOUR + 1)
+        .unwrap();
+    d.rig.host.notify_pause(false);
+    d.rig.host.poll_outage_replays();
+    wait_for("the owed turn runs", || {
+        let turns = d.rig.host.active_turns_snapshot();
+        turns.iter().any(|t| t.steerable)
+    });
+    d.rig
+        .store
+        .set_flag("paused", true, T15 + HOUR + 2)
+        .unwrap();
+    *rec.holding.lock().unwrap() = true;
+    client
+        .send_inbound(&in_group("e2", "juno-ext", "Where do we meet?"))
+        .unwrap();
+    came.send(()).unwrap();
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(sent_to(&rec, GROUP), ["At the library."]);
+    assert_eq!(seen.lock().unwrap().len(), 2, "a turn of its own");
+    stop(d, client);
+}
+
+#[test]
 fn a_reply_held_by_a_second_pause_outlives_a_restart_during_it() {
     // A restart soon after, and one so long after that the turn itself is too old to go on.
     for later in [1, 2 * HOUR] {

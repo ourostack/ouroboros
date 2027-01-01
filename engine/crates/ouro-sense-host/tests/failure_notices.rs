@@ -84,7 +84,7 @@ fn a_failed_group_turn_tells_the_owner_in_their_chat_and_says_nothing_in_the_gro
          I'll keep trying."
     );
     let notice = rec.outbound.lock().unwrap()[1].clone();
-    assert_eq!(notice.idempotency_key, "notice:chat:chat-dm:g1:1:1");
+    assert_eq!(notice.idempotency_key, "owner-notice:chat:chat-dm:g1:1:1");
     assert_eq!(notice.transport, "chat-dm");
     // Journaled under its key, so a replay never sends it twice.
     let journaled = rig.store.get_side_effect(&notice.idempotency_key).unwrap();
