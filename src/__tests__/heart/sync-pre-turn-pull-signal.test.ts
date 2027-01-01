@@ -3,12 +3,12 @@
  * its hard timeout. Real git: an abort must kill the fetch's whole process
  * group, and an abort before the start runs no git.
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { execFileSync } from "child_process"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
-import { preTurnPullAsync } from "../../heart/sync"
+import { __testHooks, preTurnPullAsync } from "../../heart/sync"
 import { tryAcquireSyncLockSync } from "../../heart/sync-lock"
 
 const CONFIG = { enabled: true, remote: "origin", branch: "main" }
@@ -50,6 +50,7 @@ beforeEach(() => {
 afterEach(() => {
   if (savedSsh === undefined) delete process.env.GIT_SSH_COMMAND
   else process.env.GIT_SSH_COMMAND = savedSsh
+  __testHooks.fetchTimeoutMs = undefined
   fs.rmSync(root, { recursive: true, force: true })
 })
 
@@ -80,26 +81,23 @@ describe("preTurnPullAsync (signal-aware)", () => {
   })
 
   it("when the signal aborts mid-fetch, the fetch's process group is killed", async () => {
+    // Neither the fetch's own limit nor the script's sleep may end the fetch before the test's 60 s are up.
+    __testHooks.fetchTimeoutMs = 300_000
     const { bundle } = bundleWithRemote()
     const pidFile = path.join(root, "pids")
     const script = path.join(root, "ssh.sh")
-    fs.writeFileSync(script, `#!/bin/sh\nsleep 30 &\necho $! >> "${pidFile}"\necho $$ >> "${pidFile}"\nwait\n`, { mode: 0o755 })
+    fs.writeFileSync(script, `#!/bin/sh\nsleep 300 &\necho $! >> "${pidFile}"\necho $$ >> "${pidFile}"\nwait\n`, { mode: 0o755 })
     process.env.GIT_SSH_COMMAND = script
     git(bundle, ["remote", "set-url", "origin", "ssh://git@hang.invalid/repo.git"])
     const controller = new AbortController()
 
     const pending = preTurnPullAsync(bundle, CONFIG, { signal: controller.signal })
-    const until = Date.now() + 5000
-    while ((!fs.existsSync(pidFile) || fs.readFileSync(pidFile, "utf-8").trim().split("\n").length < 2) && Date.now() < until) {
-      await new Promise((r) => setTimeout(r, 25))
-    }
+    await vi.waitFor(() => expect(fs.readFileSync(pidFile, "utf-8").trim().split("\n")).toHaveLength(2))
     controller.abort()
     expect(await pending).toEqual({ ok: false, error: "git fetch aborted" })
 
     const pids = fs.readFileSync(pidFile, "utf-8").trim().split("\n").map(Number)
-    const deadline = Date.now() + 3000
-    while (pids.some(alive) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50))
-    expect(pids.filter(alive)).toEqual([])
+    await vi.waitFor(() => expect(pids.filter(alive)).toEqual([]))
   })
 
   it("an abort while waiting for the lock ends the wait", async () => {

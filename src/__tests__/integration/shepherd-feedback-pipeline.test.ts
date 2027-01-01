@@ -4,7 +4,7 @@ import * as path from "node:path"
 import * as net from "node:net"
 import { spawn, type ChildProcess } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { FileFriendStore, getChannelCapabilities, type FriendRecord } from "@ouro.bot/friends"
 import { getAgentRoot, resetIdentity } from "../../heart/identity"
 import { cacheMachineRuntimeCredentialConfig, resetRuntimeCredentialConfigCache } from "../../heart/runtime-credentials"
@@ -96,11 +96,9 @@ async function nativeCaller(home: string, agent: string, friendId: string, socke
   }
 }
 async function viWait(ready: () => boolean): Promise<void> {
-  const deadline = Date.now() + 15000
-  while (!ready()) {
-    if (Date.now() >= deadline) throw new Error("Owned feedback fixture timed out")
-    await new Promise(resolve => setTimeout(resolve, 20))
-  }
+  await vi.waitFor(() => {
+    if (!ready()) throw new Error("Owned feedback fixture timed out")
+  })
 }
 function owner(id: string, aadObjectId: string): FriendRecord {
   return { id, name: "Fixture owner", role: "friend", trustLevel: "family", connections: [],

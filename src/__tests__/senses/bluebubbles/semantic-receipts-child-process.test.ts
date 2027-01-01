@@ -2,7 +2,7 @@ import * as fs from "node:fs"
 import * as path from "node:path"
 
 import Database from "better-sqlite3"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import {
   acquireBlueBubblesSemanticClaim,
@@ -18,11 +18,8 @@ async function enterStartBarrier(): Promise<void> {
   const readyPath = process.env.BB_SEMANTIC_CHILD_READY!
   const startPath = process.env.BB_SEMANTIC_CHILD_START!
   fs.writeFileSync(readyPath, "ready", "utf8")
-  const startedAt = Date.now()
-  while (!fs.existsSync(startPath)) {
-    if (Date.now() - startedAt >= 5_000) throw new Error("semantic child start barrier timed out")
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
+  // The parent starts every child before it says go, so this has to last as long as its test.
+  await vi.waitUntil(() => fs.existsSync(startPath), { timeout: 60_000, interval: 10 })
 }
 
 function coordinateRaceFs(coordinateHash: string): {

@@ -1,7 +1,7 @@
 import * as fs from "node:fs"
 
 import Database from "better-sqlite3"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import {
   HABIT_LIFECYCLE_POLL_MS,
@@ -24,15 +24,20 @@ function writeResultAtomically(resultPath: string, content: string): void {
 
 const childMode = process.env.HABIT_LIFECYCLE_CHILD_MODE
 
+// The parent can have other children to start first, so this has to last as long as its test.
+const PARENT_MS = 60_000
+
+async function waitForParent(filePath: string): Promise<void> {
+  await vi.waitFor(() => {
+    if (!fs.existsSync(filePath)) throw new Error(`the parent never wrote ${filePath}`)
+  }, { timeout: PARENT_MS, interval: 10 })
+}
+
 async function enterStartBarrier(): Promise<void> {
   const readyPath = process.env.HABIT_LIFECYCLE_CHILD_READY!
   const startPath = process.env.HABIT_LIFECYCLE_CHILD_START!
   fs.writeFileSync(readyPath, "ready\n", "utf8")
-  const startedAt = Date.now()
-  while (!fs.existsSync(startPath)) {
-    if (Date.now() - startedAt >= 10_000) throw new Error("habit lifecycle child start barrier timed out")
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
+  await waitForParent(startPath)
 }
 
 function publicationRaceFs(): typeof fs {
@@ -44,7 +49,7 @@ function publicationRaceFs(): typeof fs {
     const startedAt = Date.now()
     const waitCell = new Int32Array(new SharedArrayBuffer(4))
     while (!fs.existsSync(peerPrecommitPath)) {
-      if (Date.now() - startedAt >= 10_000) throw new Error("habit lifecycle receipt precommit barrier timed out")
+      if (Date.now() - startedAt >= PARENT_MS) throw new Error("habit lifecycle receipt precommit barrier timed out")
       Atomics.wait(waitCell, 0, 0, 10)
     }
     return Reflect.apply(fs.linkSync, fs, args)
@@ -69,12 +74,7 @@ describe.skipIf(!childMode || !["lock", "abandon"].includes(childMode))(
       writeResultAtomically(resultPath, JSON.stringify({ pid: process.pid, lease: result.lease }))
       if (childMode === "abandon") return
 
-      const releasePath = process.env.HABIT_LIFECYCLE_CHILD_RELEASE!
-      const startedAt = Date.now()
-      while (!fs.existsSync(releasePath)) {
-        if (Date.now() - startedAt >= 10_000) throw new Error("habit lifecycle release barrier timed out")
-        await new Promise((resolve) => setTimeout(resolve, 10))
-      }
+      await waitForParent(process.env.HABIT_LIFECYCLE_CHILD_RELEASE!)
       const releaseStartedAt = Date.now()
       while (!releaseHabitLifecycleLock(result.lease)) {
         if (Date.now() - releaseStartedAt >= HABIT_LIFECYCLE_TIMEOUT_MS) {
@@ -99,12 +99,7 @@ describe.skipIf(childMode !== "coordination")(
       database.pragma("busy_timeout = 0")
       database.exec("BEGIN IMMEDIATE")
       fs.writeFileSync(process.env.HABIT_LIFECYCLE_CHILD_RESULT!, "held\n", "utf8")
-      const releasePath = process.env.HABIT_LIFECYCLE_CHILD_RELEASE!
-      const startedAt = Date.now()
-      while (!fs.existsSync(releasePath)) {
-        if (Date.now() - startedAt >= 10_000) throw new Error("habit lifecycle coordination release timed out")
-        await new Promise((resolve) => setTimeout(resolve, 10))
-      }
+      await waitForParent(process.env.HABIT_LIFECYCLE_CHILD_RELEASE!)
       // COMMIT needs exclusive access, so it must wait out a contender that still holds a read lock.
       database.pragma("busy_timeout = 5000")
       database.exec("COMMIT")
