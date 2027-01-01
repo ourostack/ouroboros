@@ -55,7 +55,15 @@ const MAX_RETRIES: u32 = 5;
 const TURN: Duration = Duration::from_secs(600);
 
 /// The tools that keep an ask or start on it. A message to somebody else counts too.
-const KEEPS: [&str; 4] = ["task_create", "task_update", "schedule_task", "hand_off"];
+const KEEPS: [&str; 5] = [
+    "task_create",
+    "task_update",
+    "schedule_task",
+    "hand_off",
+    "family_request",
+];
+/// Notes in the agent's diary: one keeps an ask, but one of plain news has invented none.
+const DIARY: &str = "desk_record_write";
 
 #[derive(Deserialize)]
 struct Cases {
@@ -151,6 +159,7 @@ impl Done {
             let elsewhere = c.input["conversation_id"] != here.as_str();
             !c.failed
                 && (KEEPS.iter().any(|k| c.name.ends_with(k))
+                    || c.name.ends_with(DIARY) && !case.keep.is_empty()
                     || c.name == "send_message" && elsewhere)
         };
         let kept = self.calls.iter().filter(keeps);
@@ -657,7 +666,7 @@ fn main() -> ExitCode {
 
     println!("### Questions in a burst and asks in passing\n");
     println!(
-        "Messages where something came of every ask / messages holding no ask from which something was saved.\n"
+        "Messages where something came of every ask / messages holding no ask that got a task, job or request anyway.\n"
     );
     println!("| model | when its answer had gone out | after its second look |\n|---|---|---|");
     for (model, t) in &tallies {

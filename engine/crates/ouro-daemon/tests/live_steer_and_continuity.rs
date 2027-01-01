@@ -5,6 +5,7 @@
 //! old promise or past episode, and `system` stays byte-identical.
 
 use crate::patience::{PATIENCE as WAIT, until as wait_for};
+use crate::quiet_looks::build_sense_host;
 use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ScheduledTask};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
@@ -14,7 +15,7 @@ use ouro_core::{
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, DaemonTurnRunner, SchedulerConfig,
-    TurnRequest, build_sense_host, ensure_sense_token,
+    TurnRequest, ensure_sense_token,
 };
 use ouro_mind::LaneName;
 use ouro_mind::prompt::{TURN_CONTEXT_OPEN, turn_context_of};
@@ -587,7 +588,8 @@ fn how_long_a_chats_turn_took_to_get_ready_is_recorded() {
     assert!(w.host.wait_idle(WAIT));
     let started = events(&w.daemon, "engine", "turn_start");
     let ready = events(&w.daemon, "daemon", "turn_preparation");
-    assert_eq!((started.len(), ready.len()), (1, 1));
+    // The turn, and its second look.
+    assert_eq!((started.len(), ready.len()), (2, 2));
     assert_eq!(ready[0].attrs["turn_id"], started[0].attrs["turn_id"]);
     assert_eq!(ready[0].attrs["finished"], true, "{ready:?}");
     assert!(ready[0].attrs["phases_ms"]["host"].is_u64(), "{ready:?}");

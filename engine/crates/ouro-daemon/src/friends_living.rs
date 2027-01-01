@@ -202,6 +202,8 @@ pub struct ToldSoFar {
     pub wrote: usize,
     /// Whether the turn may have read a message after the last of those.
     pub read_since: bool,
+    /// Whether the turn read a message of theirs, which a second look may not.
+    pub heard: bool,
 }
 
 /// The messages in `delivered` that went to the room of `req`.
@@ -273,7 +275,8 @@ pub fn sent_observation(
 /// while the turn ran: each `send_message` it delivered there. Its reply, the turn's own text, is
 /// told only once the sense says it arrived. A finished turn that said nothing there is `rest`, the agent
 /// choosing to stay quiet, with the reason it gave the `rest` tool; a tapback it confirmed sending
-/// is also a `reaction` on the message it went on. A turn that didn't
+/// is also a `reaction` on the message it went on. A second look that found nothing is no answer to
+/// what is still owed there, so it is no `rest`. A turn that didn't
 /// finish has no answer (see [`sent_observation`]).
 pub fn outbound_observation(
     req: &TurnRequest,
@@ -311,13 +314,18 @@ pub fn outbound_observation(
             {
                 events.push(json!({ "type": "reaction", "from": "agent", "reaction": reaction, "replyTo": on }));
             }
-            let mut event = json!({ "type": "rest", "from": "agent" });
-            if let Some(reason) = rest.map(|r| r.reason.trim()).filter(|r| !r.is_empty()) {
-                event["text"] = json!(reason);
+            if told.heard || !ouro_core::waiting::is_look(&req.message) {
+                let mut event = json!({ "type": "rest", "from": "agent" });
+                if let Some(reason) = rest.map(|r| r.reason.trim()).filter(|r| !r.is_empty()) {
+                    event["text"] = json!(reason);
+                }
+                events.push(answering(event));
             }
-            events.push(answering(event));
         }
         _ => {}
+    }
+    if events.is_empty() {
+        return None;
     }
     Some(room_args(req, room, events))
 }
@@ -504,6 +512,7 @@ mod tests {
             let told = ToldSoFar {
                 wrote,
                 read_since: true,
+                heard: true,
             };
             sent_observation(&turn(true), delivered, &told, NOW)
                 .map(|args| args["events"].as_array().unwrap().len())
@@ -659,7 +668,11 @@ mod tests {
         let quiet = rested("nothing to add", None);
         let sends = [sent("chat1", Some("a1")), sent("chat1", Some("a2"))];
         let events = |wrote, read_since, rest| {
-            let told = ToldSoFar { wrote, read_since };
+            let told = ToldSoFar {
+                wrote,
+                read_since,
+                heard: true,
+            };
             outbound_observation(&turn(true), "completed", "", &sends, rest, &told, NOW)
                 .map(|args| args["events"].clone())
         };
@@ -682,6 +695,23 @@ mod tests {
                 json!([{ "type": "rest", "from": "agent", "text": "nothing to add", "replyTo": "m1" }])
             )
         );
+    }
+
+    #[test]
+    fn a_second_look_that_finds_nothing_settles_nothing() {
+        let mut look = turn(true);
+        look.message = ouro_core::waiting::look_again("Theo", &["can you look at this?".into()]);
+        let quiet = rested("nothing missed", None);
+        let observed = |heard, rest| {
+            let told = ToldSoFar {
+                heard,
+                ..ToldSoFar::default()
+            };
+            outbound_observation(&look, "completed", "", &[], Some(rest), &told, NOW)
+        };
+        assert_eq!(observed(false, &quiet), None);
+        let args = observed(true, &quiet).unwrap();
+        assert_eq!(args["events"][0]["type"], "rest");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //!
 //! The daemon that dies is a real second process: this test binary, run again on its own helper.
 
+use crate::quiet_looks::QuietLooks;
 use ouro_arc::{ArcStore, InboundEvent, ScheduledTask, TurnStatus};
 use ouro_core::exec::Alive;
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore};
@@ -31,7 +32,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Longer than any check here should take; a wait this long means the test is broken.
@@ -866,7 +867,7 @@ fn connected_in(
         friends: Arc::new(BundleFriends::new(root)),
         runner: Arc::new(DaemonTurnRunner::new(
             Arc::clone(&daemon),
-            model,
+            Arc::new(QuietLooks(model)),
             LaneName::Outward,
         )),
         clock: daemon.clock(),
@@ -4805,7 +4806,22 @@ struct SlowStart {
     took: Duration,
 }
 
-/// Sam writes twice. The first message shows how many times a turn lists its tools; of the
+/// Notes how often the tools had been listed when the model was first asked.
+struct CountsListings(Arc<Scene>, Arc<SlowToList>, OnceLock<usize>);
+
+impl ModelExecutor for CountsListings {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        self.2.get_or_init(|| self.1.asked.load(Ordering::SeqCst));
+        self.0.complete(request, cancel)
+    }
+}
+
+/// Sam writes twice. The first message shows how many times a turn lists its tools before it asks
+/// the model; of the
 /// second's listings, those `slow` picks from that number take `each`. Every turn runs `hooks`.
 fn slow_start(slow: impl Fn(usize) -> Vec<usize>, each: Duration, hooks: Value) -> SlowStart {
     let dir = tempfile::tempdir().unwrap();
@@ -4813,8 +4829,10 @@ fn slow_start(slow: impl Fn(usize) -> Vec<usize>, each: Duration, hooks: Value) 
     let tools = Arc::new(SlowToList::default());
     let model = Scene::new(vec![Act::Say(REPLY)]);
     let hands = Arc::clone(&tools) as Arc<dyn ToolExecutor>;
-    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
-    let (daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    let counts = CountsListings(Arc::clone(&model), Arc::clone(&tools), OnceLock::new());
+    let brain = Arc::new(counts);
+    let (daemon, host, sense, outbox, _) =
+        connected_with(&root, hands, brain.clone(), NOON, Some(STALL));
     let sent = || outbox.0.lock().unwrap().clone();
     tools.asked.store(0, Ordering::SeqCst);
     say(&sense, "m0", "hello", NOON);
@@ -4823,7 +4841,8 @@ fn slow_start(slow: impl Fn(usize) -> Vec<usize>, each: Duration, hooks: Value) 
 
     let hooks = json!({ "hooks": hooks }).to_string();
     std::fs::write(root.join("hooks.json"), hooks).unwrap();
-    *tools.slow.lock().unwrap() = (slow(tools.asked.swap(0, Ordering::SeqCst)), each);
+    tools.asked.store(0, Ordering::SeqCst);
+    *tools.slow.lock().unwrap() = (slow(*brain.2.get().unwrap()), each);
     let began = Instant::now();
     say(&sense, "m1", "note it", NOON);
     until("the second reply", &root, || sent().len() == 2);

@@ -5,6 +5,7 @@
 //! "One answer per message").
 
 use crate::copy_repos::{git, init_bundle, init_remote};
+use crate::quiet_looks::build_sense_host;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chacha20poly1305::aead::{Aead, KeyInit};
@@ -30,7 +31,7 @@ use ouro_daemon::senses::doctor_owners::{Red, fleet_path, take};
 use ouro_daemon::senses::peers;
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
-    TurnRequest, build_sense_host, ensure_sense_token,
+    TurnRequest, ensure_sense_token,
 };
 use ouro_mind::LaneName;
 use ouro_sense_host::friends::BundleFriends;
@@ -8711,12 +8712,11 @@ fn conversation_keeps_what_a_turn_sent_before_it_was_cut_off_and_went_on() {
         id.is_some_and(|id| id.ends_with("teams:chat:what is the code?"))
     };
     let opening = history.iter().find(|m| opening(m)).unwrap().clone();
-    let last = history.len() - 1;
-    assert!(
-        history[last].tool_uses().is_empty(),
-        "the send came before this"
-    );
-    history.insert(last, opening);
+    let answered = |m: &ouro_core::Message| m.role == ouro_core::Role::Assistant;
+    let ends = |m: &ouro_core::Message| answered(m) && m.tool_uses().is_empty();
+    // The turn's own end: its second look rests, and so ends with a tool's result.
+    let end = history.iter().rposition(ends).unwrap();
+    history.insert(end, opening);
     let generation = a.store.session_history_generation(session).unwrap();
     a.store
         .put_session_history_blob_cas(

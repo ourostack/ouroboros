@@ -99,6 +99,9 @@ pub(super) struct Exchange {
     answers: Vec<String>,
 }
 
+/// The chat and saved history of each session read so far.
+type Chats = BTreeMap<String, (String, Vec<Message>)>;
+
 /// The sense's own evidence, never a session name or the trust of the person speaking.
 fn inbound(store: &ArcStore, key: &str) -> ouro_arc::Result<Option<InboundParams>> {
     let sql = "SELECT json_extract(payload, '$.params') FROM inbound_journal
@@ -437,6 +440,9 @@ impl Copies {
             }
             let (chat, key) = (t.chat.clone(), t.key.clone());
             recent.insert(key.clone());
+            if self.found_nothing(&t, &mut chats)? {
+                continue;
+            }
             if t.state == "done"
                 && let Some(exchange) = self.exchange(daemon, t, &mut chats)?
             {
@@ -464,12 +470,51 @@ impl Copies {
         Ok(result)
     }
 
+    /// The saved history of session `id`, in the chat `chat`, if it can be read.
+    fn history<'c>(
+        &self,
+        id: &str,
+        chat: &str,
+        chats: &'c mut Chats,
+    ) -> ouro_arc::Result<Option<&'c [Message]>> {
+        let (_, history) = match chats.entry(id.to_string()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let Some(body) = self.store.session_history_blob(id)? else {
+                    return Ok(None);
+                };
+                // One chat's spoilt history must not keep the others' words from every copy.
+                let Ok(mut history) = serde_json::from_str::<Vec<Message>>(&body) else {
+                    return Ok(None);
+                };
+                resume::hide_refused(&self.store, &mut history)?;
+                entry.insert((chat.to_string(), history))
+            }
+        };
+        Ok(Some(history))
+    }
+
+    /// Whether turn `t` is a second look that no message joined and that wrote to nobody, so
+    /// another copy misses nothing of it.
+    fn found_nothing(&self, t: &RecentTurn, chats: &mut Chats) -> ouro_arc::Result<bool> {
+        if !ouro_sense_host::host::is_look(&t.key)
+            || t.state != "done"
+            || t.went_out.is_some()
+            || !self.store.joined_to(&t.key)?.is_empty()
+        {
+            return Ok(false);
+        }
+        let history = self.history(&t.chat, &t.chat, chats)?;
+        let turn = resume::every_attempt(history.unwrap_or_default(), &t.key);
+        Ok(!turn.is_empty() && crate::send_calls(&turn).next().is_none())
+    }
+
     /// What turn `t` may show of itself, if it can tell who was there and what went out.
     fn exchange(
         &self,
         daemon: &Daemon,
         t: RecentTurn,
-        chats: &mut BTreeMap<String, (String, Vec<Message>)>,
+        chats: &mut Chats,
     ) -> ouro_arc::Result<Option<Exchange>> {
         let redactor = daemon.redactor();
         let (Some(at_ms), Some(opening)) = (t.started_ms, opening(&self.store, &t.key)?) else {
@@ -481,19 +526,8 @@ impl Copies {
             joined,
         } = opening;
         let id = session(&p);
-        let (_, history) = match chats.entry(id.clone()) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let Some(body) = self.store.session_history_blob(&id)? else {
-                    return Ok(None);
-                };
-                // One chat's spoilt history must not keep the others' words from every copy.
-                let Ok(mut history) = serde_json::from_str::<Vec<Message>>(&body) else {
-                    return Ok(None);
-                };
-                resume::hide_refused(&self.store, &mut history)?;
-                entry.insert((t.chat.clone(), history))
-            }
+        let Some(history) = self.history(&id, &t.chat, chats)? else {
+            return Ok(None);
         };
         // One that was cut off and went on may have sent something before the cut.
         let turn = resume::every_attempt(history, &t.key);

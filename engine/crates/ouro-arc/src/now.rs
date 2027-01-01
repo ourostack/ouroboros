@@ -156,6 +156,8 @@ WITH moments AS (
   LEFT JOIN runtime_blobs check_note ON check_note.key = 'send-check:' || j.idempotency_key
   LEFT JOIN control_flags refused ON refused.name = 'refused:' || j.idempotency_key AND refused.value = 1
   WHERE (j.action IN ('sense.outbound', 'rest') OR j.action = 'steer' AND NOT ?6)
+    -- Why a second look at the chat found nothing more is no news of it.
+    AND NOT (j.action = 'rest' AND j.idempotency_key LIKE '%#look')
     AND (j.status = 'receipt' OR (NOT ?6 AND j.status IN ('unknown', 'cleared') AND check_note.key IS NOT NULL))
     AND at BETWEEN ?2 AND ?4
     AND max(coalesce(j.resolved_at_ms, j.attempted_at_ms), j.attempted_at_ms) >= ?2
@@ -180,6 +182,7 @@ WITH moments AS (
          json_array_length(payload, '$.params.attachments'), received_at_ms
   FROM inbound_journal
   WHERE NOT ?6 AND idempotency_key NOT LIKE 'owed:%' AND received_at_ms BETWEEN ?2 AND ?4
+    AND json_type(payload, '$.params.transport_meta.relay.look') IS NULL
   UNION ALL
   SELECT 'answer', substr(answer.key, length('answer:') + 1) || ':answer', NULL,
          json_extract(answer.body, '$.session'), NULL, NULL, NULL, NULL,

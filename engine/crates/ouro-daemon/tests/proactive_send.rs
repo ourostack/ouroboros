@@ -2,14 +2,14 @@
 //! knows what the agent said. Covers `send_message` and the Control API's send endpoint, over a
 //! real sense host with a plugin connected to it.
 
+use crate::quiet_looks::build_sense_host;
 use crate::turn_watchdog::{self, step};
 use ouro_core::{
     CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream, Role, Trust,
 };
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
 use ouro_daemon::{
-    ControlConfig, ControlServer, Daemon, SyntheticModel, TurnRequest, build_sense_host,
-    ensure_sense_token,
+    ControlConfig, ControlServer, Daemon, SyntheticModel, TurnRequest, ensure_sense_token,
 };
 use ouro_mind::LaneName;
 use ouro_sense_host::host::Host;
@@ -2193,6 +2193,7 @@ fn a_workers_message_to_a_quiet_chat_is_sent_and_starts_no_turn_there() {
     let (world, _) = World::at_send_time();
     world.deliver_from(FAMILY_PHONE, "chat-9", "free for the npm sign-in?");
     world.outbox.wait_for(1);
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
 
     let worker = "mcp:friend-ari:worker-1";
     let text = "Here's the sign-in link: https://x/1";
@@ -2320,6 +2321,7 @@ fn only_other_sessions_read_a_private_link_without_its_key() {
     let (world, _) = World::at_send_time();
     world.deliver_from(FAMILY_PHONE, "chat-16", "Where is the plan?");
     world.outbox.wait_for(1);
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
     let text = format!("Here it is: https://plans.example/s/{KEY}/week");
     let shown = "Here it is: https://plans.example/s/[REDACTED:link-key]/week";
     world.send_message("cli:writer", "chat-16", &text);

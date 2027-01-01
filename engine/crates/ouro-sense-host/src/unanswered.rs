@@ -91,6 +91,8 @@ struct Reader {
     goes_on: bool,
     /// Which of the asked messages come from the person it answers.
     theirs: HashSet<String>,
+    /// It is a second look that no message of theirs joined.
+    only_looks: bool,
 }
 
 impl Reader {
@@ -300,6 +302,7 @@ impl Host {
                 ran: conv.turn.ran,
                 goes_on: conv.turn.goes_on,
                 theirs,
+                only_looks: conv.turn.only_looks(),
             }
         })
     }
@@ -402,8 +405,8 @@ impl Host {
     }
 
     /// The chat's turn is over. What it read and left goes to that person's next turn there, and
-    /// so does what an earlier turn left, unless this one was told of it and `settled`. One that
-    /// died and goes on isn't over. Its answer is a word to what was written where it opened, or in
+    /// so does what an earlier turn left, unless this one was told of it and `settled`. A second
+    /// look alone isn't their next turn, and one that died and goes on isn't over. Its answer is a word to what was written where it opened, or in
     /// the main chat when it opened with messages from more than one place.
     pub(super) fn carry_over(&self, ck: &str, settled: bool) {
         let Some(turn) = self.reader(ck) else {
@@ -425,7 +428,7 @@ impl Host {
         self.forget_asked(ck, |asked| {
             let shown = std::mem::take(&mut asked.shown);
             if !turn.has.contains(&asked.job.key) {
-                return settled && asked.carried && shown;
+                return settled && asked.carried && shown && !turn.only_looks;
             }
             asked.carried = turn.read(asked);
             // One that settles without a model, such as a stranger's, is owed nothing.

@@ -816,6 +816,11 @@ struct Unseen {
 }
 
 impl Turn {
+    /// Whether it is a second look that no message of theirs joined.
+    fn only_looks(&self) -> bool {
+        self.opening.is_look() && !self.absorbed.iter().any(Job::is_their_words)
+    }
+
     fn new(job: &Job, ck: &str, now_ms: u64) -> Self {
         let p = &job.params;
         Self {
@@ -1748,6 +1753,11 @@ const TELLS: &str = "#refused";
 
 /// Ends the key of a second look ([`Host::look_again`]).
 const LOOKS: &str = "#look";
+
+/// Whether the turn `key` is a second look at what a person wrote.
+pub fn is_look(key: &str) -> bool {
+    key.ends_with(LOOKS)
+}
 
 /// Where a second look's relay mark keeps the key of the message it follows.
 const LOOK: &str = "look";
@@ -5160,7 +5170,7 @@ impl Host {
     /// ask in passing (ouroboros#4111). Their answer has gone out by then, so nobody waits for it.
     fn look_again(&self, ctx: &Ctx<'_>, ck: &str) {
         let job = ctx.job;
-        if self.group_of(job).is_some() {
+        if identity::is_group(&job.params.transport, &job.params.transport_meta) {
             return;
         }
         let due = self.on_conv(ck, |conv| {
@@ -5199,8 +5209,7 @@ impl Host {
     /// Whether the turn of `ctx` is a second look that no message of theirs joined, so nobody waits
     /// for what it comes to.
     fn only_looks(&self, ctx: &Ctx<'_>, ck: &str) -> bool {
-        let joined = |conv: &mut Conv| conv.turn.absorbed.iter().any(Job::is_their_words);
-        ctx.job.is_look() && self.on_conv(ck, joined) == Some(false)
+        ctx.job.is_look() && self.on_conv(ck, |conv| conv.turn.only_looks()) == Some(true)
     }
 
     /// Reads who people in iMessage chats are from `contacts`. A message nobody can be found for
@@ -6065,12 +6074,16 @@ impl Host {
                 Level::Info,
                 &[("key", json!(ctx.job.key)), ("outcome", json!(outcome))],
             );
-            // They have their answer, so a look that came to nothing is no news to them.
-            if matches!(outcome, "quiet" | "failed") {
+            // They have their answer, so a look that came to nothing is no news to them. Nor is it
+            // an answer to the owed messages it was shown. A refused one is recorded below, so that
+            // no later turn reads it.
+            if matches!(outcome, "quiet" | "failed") && !matches!(reply, TurnReply::Refused { .. })
+            {
                 if let Some(id) = stream_id {
                     self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
                 }
-                return true;
+                let marked = self.inner.store.mark_unanswered(&ctx.job.key, self.now());
+                return marked.is_ok();
             }
         }
         match reply {
@@ -6125,11 +6138,16 @@ impl Host {
                     && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if crate::runner::is_refusal_reply(text));
                 // In a group nobody waits for an answer to what wasn't for the agent. A turn that
                 // also answers owed messages isn't judged by its own: one of them may have been.
-                let overheard = stream_id.is_none()
-                    && !ctx.with_owed
-                    && !owed::is_owed_replay(&ctx.job.key)
-                    && !(already_sent || decided || ctx.job.is_news() || ctx.job.tells_refused())
-                    && self.only_overheard(ck, &key, &ctx.job.params);
+                let look = self.only_looks(ctx, ck);
+                let overheard = look
+                    || stream_id.is_none()
+                        && !ctx.with_owed
+                        && !owed::is_owed_replay(&ctx.job.key)
+                        && !(already_sent
+                            || decided
+                            || ctx.job.is_news()
+                            || ctx.job.tells_refused())
+                        && self.only_overheard(ck, &key, &ctx.job.params);
                 // The agent tells the chat itself, in one more turn. When that is refused too, or the
                 // person already sees part of an answer, the harness's own line ends it. So it does for
                 // another agent, and on a call, where the caller waits for an answer by its key.
@@ -6143,7 +6161,7 @@ impl Host {
                     self.alert("refusal_not_told", &key, &e);
                     None
                 });
-                let notice = (!receipt && !split && tell.is_none())
+                let notice = (!receipt && !split && !look && tell.is_none())
                     .then(|| {
                         crate::runner::refusal_notice(
                             store,
@@ -8036,7 +8054,8 @@ impl Host {
             read.cloned().collect::<Vec<_>>()
         });
         let mut read = read.unwrap_or_default();
-        read.retain(|job| !job.is_handed() && !job.key.ends_with(ALONE));
+        // Nobody waits for a second look, and a person's message read with it gets one of its own.
+        read.retain(|job| !job.is_handed() && !job.key.ends_with(ALONE) && !job.is_look());
         let mut first = None;
         for job in &mut read {
             let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";

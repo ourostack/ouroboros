@@ -29,7 +29,7 @@ fn runner(gate: &Arc<Gate>, look: fn() -> TurnReply) -> (Arc<FnRunner>, Log) {
             kept.lock().unwrap().push(more.clone());
             asked += &more;
         }
-        match asked.starts_with(LOOK) {
+        match asked.contains(LOOK) {
             true => look(),
             false => TurnReply::Text(format!("re: {asked}")),
         }
@@ -196,4 +196,55 @@ fn a_pause_holds_no_look() {
         "{log:?}"
     );
     client.shutdown();
+}
+
+/// A look is shown what the chat is still owed, but only one that writes there answers it. A
+/// refused one is on record, so that no later turn reads it, and nobody hears of it.
+#[test]
+fn what_is_owed_stays_owed_after_a_look_that_writes_nothing() {
+    for look in [
+        (|| TurnReply::Rested) as fn() -> TurnReply,
+        || TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: "the model broke".into(),
+        },
+        || TurnReply::Refused {
+            reason: "safety".into(),
+            already_sent: false,
+        },
+    ] {
+        let gate = Arc::<Gate>::default();
+        let (run, log) = runner(&gate, look);
+        let rig = rig_with(run, |_| {});
+        let (client, rec) = open(&rig);
+        client.send_inbound(&dm("k1", "wait")).unwrap();
+        gate.wait_reached(1);
+        // A message of the chat whose turn failed meanwhile.
+        let key = "chat:chat-dm:k0";
+        let payload = json!({"sense_id": "chat", "key": key, "params": dm("k0", "is it on?")});
+        let event = ouro_arc::InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        let now = ouro_core::exec::Clock::now_ms(&ouro_core::exec::SystemClock);
+        rig.store.record_inbound(&event, now).unwrap();
+        rig.store.begin_turn(key, 1, now).unwrap();
+        rig.store.fail_turn(key, "broke", 1).unwrap();
+        gate.release();
+        idle(&rig);
+        let refused = matches!(look(), TurnReply::Refused { .. });
+        let log = log.lock().unwrap();
+        let shown = log.iter().filter(|l| l.contains("> is it on?")).count();
+        assert_eq!((log.len(), shown), (3, 1), "{log:?}");
+        assert_eq!(rec.texts().len(), 1);
+        let owed = rig.store.owed_in_chat("chat-dm", "c1", 0).unwrap();
+        let owed: Vec<_> = owed.into_iter().map(|m| m.inbound_key).collect();
+        assert_eq!(owed, [key]);
+        let looked = rig.store.turn_refused("chat:chat-dm:k1#look").unwrap();
+        assert_eq!(looked, refused);
+        assert!(rig.store.list_scheduled_tasks().unwrap().is_empty());
+        client.shutdown();
+    }
 }
