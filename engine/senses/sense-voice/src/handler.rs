@@ -309,6 +309,8 @@ const LAST_MESSAGE: Duration = Duration::from_secs(3);
 
 /// Why a call ended that nobody here hung up.
 const STREAM_CLOSED: &str = "stream_closed";
+/// What ended a call that the host left waiting too long.
+const UNREACHED: &str = "unreached";
 
 /// How long `voice_follow` waits for news before the daemon asks again: inside the 60 seconds an
 /// action has. Chosen by the agent on issue 5606 on 2026-12-31; fairly sure.
@@ -561,15 +563,17 @@ impl VoiceHandler {
 
     /// The call is over: on a call to the agent, the caller's session gets all that was said.
     pub(crate) fn tell_the_end(&self, client: &Arc<SenseClient>, call_id: &str) {
-        let over = {
-            let mut talks = lock(&self.talks);
-            // The words of a call the agent made wait for whoever follows it.
-            let theirs = |talk: &Talk| talk.caller().is_some();
-            match talks.get(call_id).is_some_and(theirs) {
-                true => talks.remove(call_id),
-                false => None,
-            }
-        };
+        // The words of a call the agent made wait for whoever follows it.
+        let theirs = |talk: &Talk| talk.caller().is_some();
+        if !lock(&self.talks).get(call_id).is_some_and(theirs) {
+            return;
+        }
+        // The line can still be open while the sense stops, and nothing may say after this that
+        // the call has just begun.
+        if let Some(call) = lock(&self.calls).get_mut(call_id) {
+            (call.opening, call.let_in) = (None, None);
+        }
+        let over = lock(&self.talks).remove(call_id);
         let news = over.as_ref().and_then(|talk| talk.news(Instant::now()));
         let (Some(news), Some(caller)) = (news, over.as_ref().and_then(Talk::caller)) else {
             return;
@@ -577,6 +581,7 @@ impl VoiceHandler {
         let how = match news["ended_by"].as_str() {
             Some(THEM) => "they hung up",
             Some("you") => "you hung up",
+            Some(UNREACHED) => "you couldn't be reached, so the line was ended",
             _ => "the connection was lost",
         };
         let unheard = match news["unheard"].as_str().unwrap_or_default() {
@@ -601,6 +606,8 @@ impl VoiceHandler {
         let key = format!("voice:over:{call_id}");
         let said = strings(&news["said"]);
         let message = voice_says(call_id, caller, key, text, &said, now_ms());
+        // Kept first, so that this is kept after it: it is what says how the call went.
+        self.outbox.over(call_id);
         self.outbox.send(client, message);
     }
 
@@ -836,6 +843,25 @@ impl VoiceHandler {
         self.outbox.send(client, params);
     }
 
+    /// Gives up on a call the host has left waiting too long, and says whether it did: the line is
+    /// to end then. They hear the greeting out first.
+    pub(crate) fn give_up(&self, client: &Arc<SenseClient>, call_id: &str) -> bool {
+        let greeted = lock(&self.calls)
+            .get(call_id)
+            .and_then(|call| call.opening.as_ref())
+            .is_none_or(|opening| opening.is_over().is_some());
+        let gave_up = greeted && self.outbox.give_up(client, call_id);
+        if gave_up {
+            self.talk(call_id, |talk| talk.ended(UNREACHED, Instant::now()));
+        }
+        gave_up
+    }
+
+    /// Sends what an earlier run of the sense couldn't, and keeps what this one can't in `folder`.
+    pub(crate) fn resume(&self, client: &Arc<SenseClient>, folder: std::path::PathBuf) {
+        self.outbox.resume(client, folder);
+    }
+
     /// Lets the model talk to a caller once the host has let them in. One it doesn't is a call
     /// without the model from then on: the host hears all they say, and ends it. So is one it failed
     /// on before it let them in. Failing on a later question says nothing about who they are.
@@ -1023,7 +1049,9 @@ impl VoiceHandler {
 
     /// The line is closing: what was held for the agent goes to it, so no words are lost.
     pub(crate) fn hand_over(&self, client: &Arc<SenseClient>, call_id: &str) {
+        // A call the voice holds is told of by [`Self::tell_the_end`].
         if lock(&self.talks).contains_key(call_id) {
+            self.outbox.over(call_id);
             return;
         }
         let mut calls = lock(&self.calls);
@@ -1031,6 +1059,8 @@ impl VoiceHandler {
         if let Some(message) = opening.and_then(|mut o| o.hung_up()) {
             self.outbox.send(client, message);
         }
+        drop(calls);
+        self.outbox.over(call_id);
     }
 
     fn opening_over(&self, call_id: &str, said: bool) {
