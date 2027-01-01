@@ -1,13 +1,16 @@
 //! A job that waits for a yes: its question goes to the chat that made it, and the job goes on in
 //! its own session with the answer, or with none once its time is up.
 
+use super::hand_off;
 use super::scheduler::scheduler_lane;
 use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnRequest};
-use ouro_arc::{ArcStore, ScheduledTask, SideEffectStatus, TurnStatus};
-use ouro_core::policy::{ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError};
+use ouro_arc::{ArcError, ArcStore, ScheduledTask, SideEffectStatus, TurnStatus};
+use ouro_core::policy::{
+    ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStage,
+};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{TurnError, is_execution_owner_live_default};
-use ouro_sense_host::host::{Host, ask_send_key, asked_by, is_out};
+use ouro_sense_host::host::{Host, answer_in, ask_send_key, asked_by, asked_in, is_out};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
@@ -142,19 +145,148 @@ pub(super) fn session_behind(arc: &ArcStore, mut made_by: String) -> Option<(Str
 
 /// The title of the job `cp` belongs to, and the chat its question goes to. The turn that reviews a
 /// request left for Family asks the owner: whoever left the request is trusted less, and may not
-/// see what a Family turn is about to do.
+/// see what a Family turn is about to do. Without `host` that one's chat isn't known, and `None`.
 fn question_chat(
     arc: &ArcStore,
-    host: &Host,
+    host: Option<&Host>,
     cp: &ApprovalCheckpoint,
 ) -> Option<(String, String, String)> {
     let id = cp.session_id.strip_prefix(JOB)?;
     let task = arc.get_scheduled_task(id).ok()??.body;
     let (sense, chat) = match arc.reviews_family_request(id) {
-        true => host.owners_own_chat()?,
+        true => host?.owners_own_chat()?,
         false => chat_of(arc, &task)?,
     };
     Some((task.title, sense, chat))
+}
+
+/// Whether the turn with this key goes on with a job in place of one that needed a yes.
+pub(crate) fn goes_on(key: Option<&str>) -> bool {
+    key.is_some_and(|key| key.starts_with(OWED))
+}
+
+/// Whether a question of job `id` is still open or its answer still to be used, by a turn other than
+/// one that has just finished. One that can't be read counts.
+pub(super) fn is_open(arc: &ArcStore, id: &str, now: u64) -> bool {
+    let asked = arc.list_session_approvals(&format!("{JOB}{id}"));
+    asked.map_or(true, |all| all.iter().any(|cp| keeps_waiting(arc, cp, now)))
+}
+
+/// Whether the job behind `cp` waits for its answer, or runs the call it was about.
+fn keeps_waiting(arc: &ArcStore, cp: &ApprovalCheckpoint, now: u64) -> bool {
+    match cp.stage.is_pending() {
+        true => {
+            cp.expires_at_ms > now
+                || !asked_in(arc, &cp.id).is_ok_and(|ask| ask.is_none())
+                || can_ask(arc, None, cp, now)
+        }
+        false => is_execution_owner_live_default(&cp.stage, now),
+    }
+}
+
+/// What a job that needs a yes still waits for. The last of these is what counts.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum WaitsFor {
+    /// Only to go on, after an answer or after the time for one.
+    Turn,
+    /// For the call they approved, which runs before anything else.
+    Call,
+    /// For its question to reach them.
+    Question,
+    /// For their answer, which can still be given.
+    Answer,
+}
+
+/// What job `id` waits for. Another job's question that can't be read doesn't matter here.
+pub(super) fn waits_for(arc: &ArcStore, id: &str, now: u64) -> ouro_arc::Result<Option<WaitsFor>> {
+    let session = format!("{JOB}{id}");
+    if cancelled(arc, &session) {
+        return Ok(None);
+    }
+    let owed = || -> ouro_arc::Result<Option<WaitsFor>> {
+        let owed = arc
+            .counters_with_prefix(OWED)?
+            .into_iter()
+            .any(|(name, _)| {
+                let job = name.strip_prefix(OWED).map(|cp| owed_job(arc, cp));
+                matches!(job, Some(Ok(Some(job))) if job == id)
+            });
+        Ok(owed.then_some(WaitsFor::Turn))
+    };
+    // Before the approvals and after them: a job that asks again opens the next before it is owed
+    // nothing, and one whose question is used up is owed a turn before that is gone.
+    let mut waits = owed()?;
+    for cp in arc.list_session_approvals(&session)? {
+        if keeps_waiting(arc, &cp, now) {
+            waits = waits.max(Some(waits_at(arc, &cp, now)));
+        }
+    }
+    Ok(waits.max(owed()?))
+}
+
+/// The open approval of job `id` that nobody can be asked for, because no chat made the job.
+pub(super) fn unasked(
+    arc: &ArcStore,
+    id: &str,
+    now: u64,
+) -> ouro_arc::Result<Option<ApprovalCheckpoint>> {
+    let mut open = arc.list_session_approvals(&format!("{JOB}{id}"))?;
+    open.retain(|cp| cp.stage.is_pending() && cp.expires_at_ms > now);
+    Ok(open
+        .into_iter()
+        .find(|cp| question_chat(arc, None, cp).is_none()))
+}
+
+/// Whether job `id`, which waits for nothing any more, was left without an answer to what it asked
+/// since `began_ms`. `asked` is the approval its asker was told of since.
+pub(super) fn ran_out(
+    arc: &ArcStore,
+    id: &str,
+    began_ms: u64,
+    asked: Option<&str>,
+) -> ouro_arc::Result<bool> {
+    let left = arc.list_session_approvals(&format!("{JOB}{id}"))?;
+    let how = asked.map_or(Ok(None), |cp| arc.approval_disposition(cp))?;
+    // An older one that nobody answered stays there, and says nothing of this stretch of work.
+    let unanswered = |cp: &ApprovalCheckpoint| {
+        cp.stage.is_pending() && cp.created_at_ms.is_none_or(|at| at >= began_ms)
+    };
+    Ok(left.iter().any(unanswered) || how == Some(ApprovalDisposition::Expired))
+}
+
+/// How far the question of `cp` has come.
+fn waits_at(arc: &ArcStore, cp: &ApprovalCheckpoint, now: u64) -> WaitsFor {
+    let approved = match &cp.stage {
+        ApprovalStage::Executing { approved: true, .. } => return WaitsFor::Call,
+        ApprovalStage::Pending if cp.expires_at_ms > now => {
+            let answer = answer_in(arc, &cp.id).unwrap_or_default();
+            answer.map(|answer| answer.approved)
+        }
+        _ => Some(false),
+    };
+    match approved {
+        Some(true) => WaitsFor::Call,
+        Some(false) => WaitsFor::Turn,
+        None if !attempted(arc, &cp.id) && question_chat(arc, None, cp).is_some() => {
+            WaitsFor::Question
+        }
+        None => WaitsFor::Answer,
+    }
+}
+
+/// The job that has still to go on after the approval `checkpoint_id`.
+fn owed_job(arc: &ArcStore, checkpoint_id: &str) -> ouro_arc::Result<Option<String>> {
+    let ask = asked_in(arc, checkpoint_id).map_err(|detail| ArcError::Invalid {
+        what: "question",
+        detail,
+    })?;
+    Ok(ask.and_then(|ask| Some(ask.session.strip_prefix(JOB)?.to_string())))
+}
+
+/// Whether the question of `cp`, which hasn't been put yet, still goes to a chat. A job no chat
+/// made stays with `approvals`.
+fn can_ask(arc: &ArcStore, host: Option<&Host>, cp: &ApprovalCheckpoint, now: u64) -> bool {
+    now < cp.expires_at_ms.saturating_add(STILL_WANTED_MS) && question_chat(arc, host, cp).is_some()
 }
 
 /// The sessions whose turn stopped for a yes that can still come, or that is still to hear what
@@ -212,11 +344,7 @@ impl Asks {
                 }
                 let expired = cp.expires_at_ms <= now;
                 match host.asked(&cp.id) {
-                    // A job no chat made stays with `approvals`.
-                    Ok(None) => {
-                        now < cp.expires_at_ms.saturating_add(STILL_WANTED_MS)
-                            && question_chat(arc, &host, cp).is_some()
-                    }
+                    Ok(None) => can_ask(arc, Some(&host), cp, now),
                     Ok(Some(_)) => {
                         expired
                             || cancelled(arc, &cp.session_id)
@@ -331,6 +459,12 @@ fn never_ran(arc: &ArcStore, checkpoint_id: &str) -> Result<bool, Again> {
     ))
 }
 
+/// Whether an answer that came in time found its call dropped before it ran.
+fn found_dropped(arc: &ArcStore, checkpoint_id: &str) -> Result<bool, Again> {
+    let how = arc.approval_disposition(checkpoint_id);
+    Ok(how.map_err(|e| e.to_string())? == Some(ApprovalDisposition::Cancelled))
+}
+
 fn step(
     daemon: &Daemon,
     arc: &ArcStore,
@@ -361,7 +495,7 @@ fn step(
         return dropped(arc, &cp.id);
     }
     if pending && answer.is_none() {
-        let (title, sense, chat) = question_chat(arc, &host, cp).ok_or("its job is gone")?;
+        let (title, sense, chat) = question_chat(arc, Some(&host), cp).ok_or("its job is gone")?;
         let ask = host.put_question(cp, &title, &sense, &chat)?;
         if cp.expires_at_ms > daemon.clock().now_ms() {
             if ask.text.is_empty() {
@@ -403,6 +537,26 @@ fn step(
         Err(DaemonError::Turn(TurnError::Approval(ApprovalError::Expired))) => {
             return go_on(daemon, arc, lanes, &host, &cp.id);
         }
+        // Another turn ran in its session since it asked, so the call can't run however often this
+        // is tried.
+        Err(DaemonError::Turn(TurnError::NotResumable(why))) if pending => {
+            let now = arc.get_approval_with_generation(&cp.id);
+            let now = now.map_err(|e| e.to_string())?;
+            let Some(now) = now.filter(|now| {
+                now.checkpoint.stage.is_pending() && now.checkpoint.pending_hold.is_none()
+            }) else {
+                return Err(Again::Slower(daemon.redactor().redact(&why)));
+            };
+            let retired = arc.retire_approval_if_generation_with_disposition(
+                &cp.id,
+                now.generation,
+                ApprovalDisposition::Cancelled,
+            );
+            if !retired.map_err(|e| e.to_string())? {
+                return Err("its approval was just used".into());
+            }
+            return go_on(daemon, arc, lanes, &host, &cp.id);
+        }
         Err(e) => return Err(Again::Slower(daemon.redactor().redact(&e.to_string()))),
     };
     daemon.telemetry_sink().emit(
@@ -436,8 +590,14 @@ fn go_on(
         return dropped(arc, checkpoint_id);
     }
     let what = format!("request {} ({})", ask.number, ask.summary);
-    let message = match host.ask_answer(checkpoint_id)? {
+    let job = ask.session.strip_prefix(JOB).unwrap_or_default();
+    let answer = host.ask_answer(checkpoint_id)?;
+    let message = match answer {
         Some(answer) if !never_ran(arc, checkpoint_id)? => {
+            // The daemon stopped after the turn ended and before that was kept.
+            if hand_off::finished(arc, job) {
+                return dropped(arc, checkpoint_id);
+            }
             let did = match answer.approved {
                 true => "approved",
                 false => "denied",
@@ -448,15 +608,29 @@ fn go_on(
                  again if it ran or may have."
             )
         }
+        Some(answer) if found_dropped(arc, checkpoint_id)? => match answer.approved {
+            true => format!(
+                "[A person approved {what}, but it didn't run: this session had moved on by \
+                 then.]\nGo on with the job from there. If it still needs that, ask for it again."
+            ),
+            false => format!(
+                "[A person denied {what}, so it didn't run.]\nFinish the job without it. Don't ask \
+                 for it again."
+            ),
+        },
         answer => {
             let why = match (answer, attempted(arc, checkpoint_id)) {
                 (Some(_), _) => "The answer came too late to use",
                 (None, true) => "Nobody answered in time",
                 (None, false) => "Nobody could be asked in time",
             };
+            let tell = match hand_off::of(arc, job) {
+                Some(_) => "End with",
+                None => "Tell the chat you work for",
+            };
             format!(
                 "[{why}, so {what} didn't run.]\nFinish the job without it. Don't ask for it again \
-                 now. Tell the chat you work for what is left undone."
+                 now. {tell} what is left undone."
             )
         }
     };
@@ -483,14 +657,27 @@ fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) ->
     emit(daemon, "ask_given_up", checkpoint_id, "every try failed");
     if let Some(ask) = host.asked(checkpoint_id)? {
         let approved = host.ask_answer(checkpoint_id)?.is_some_and(|a| a.approved);
-        let ran = match approved && !never_ran(arc, checkpoint_id)? {
+        let may_have_run = approved && !never_ran(arc, checkpoint_id)?;
+        let job = ask.session.strip_prefix(JOB).unwrap_or_default();
+        let ran = match may_have_run {
+            true => ", though what they approved may already have run",
+            false => "",
+        };
+        let what = format!("request {} ({})", ask.number, ask.summary);
+        // The chat that handed it off gives the news of it, with what is done and what is left.
+        if hand_off::gave_up(
+            arc,
+            job,
+            &format!("every try to go on after {what} failed{ran}"),
+        )? {
+            return settled(arc, checkpoint_id);
+        }
+        let ran = match may_have_run {
             true => " What you approved may already have run.",
             false => "",
         };
         let text = format!(
-            "The job that asked request {} ({}) stopped before it was done: every try to go on \
-             failed.{ran}",
-            ask.number, ask.summary
+            "The job that asked {what} stopped before it was done: every try to go on failed.{ran}"
         );
         let key = format!("ask_stopped:{checkpoint_id}");
         let told = daemon
@@ -506,7 +693,7 @@ fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) ->
     settled(arc, checkpoint_id)
 }
 
-/// The job behind `checkpoint_id` was cancelled, or needs no more turns. A turn of it that a restart
+/// The job behind `checkpoint_id` was cancelled, has ended, or needs no more turns. A turn of it that a restart
 /// or a failure left to be run again is over first: once nothing is owed, the next start would run
 /// it as any other.
 fn dropped(arc: &ArcStore, checkpoint_id: &str) -> Result<(), Again> {

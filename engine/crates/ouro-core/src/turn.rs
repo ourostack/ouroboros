@@ -59,6 +59,11 @@ pub const GO_ON: &str = "[You were cut off before you finished. The steps you co
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
 const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with it";
 
+/// Result text for a change skipped because the job was told something its turn hasn't read.
+const TOLD_SKIP: &str = "this did not run: the conversation this job came from said something new. \
+    Read it when it comes, then re-plan. If you are a sub-agent it won't come to you: change \
+    nothing more, and end with what is done and what is left";
+
 /// Added when the skipped call could have said it is safe to finish first.
 const STEERED_FINISH: &str = "If it still stands, run it now; with `repeatable: true` a call that is safe to run twice is finished before new guidance is read";
 
@@ -7182,6 +7187,20 @@ fn process_calls(
             }
         } else {
             let tool = descriptors.iter().find(|d| d.name == calls[i].name);
+            if tool.is_some_and(|d| d.yields_to_warning(&calls[i].input))
+                && deps.cancel.has_unread_words()
+            {
+                deps.telemetry.emit(
+                    event(deps, cfg, "tool_calls_preempted", Level::Info)
+                        .attr("tool", calls[i].name.as_str())
+                        .attr("skipped", calls.len() - i),
+                );
+                skipped(calls, i, &mut results, TOLD_SKIP);
+                return CallStep {
+                    step: Step::Steered(results),
+                    forced_disposition,
+                };
+            }
             let yielding = tool.filter(|d| {
                 d.yields_to_guidance(&calls[i].input) && deps.cancel.has_steering()
                     || d.yields_to_warning(&calls[i].input) && deps.cancel.holds_changes()
