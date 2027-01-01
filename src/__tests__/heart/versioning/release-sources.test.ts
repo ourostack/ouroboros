@@ -18,12 +18,13 @@ import {
   NPMJS_DIST_TAGS_URL,
   NPMJS_REGISTRY,
   readGhToken,
+  ReleaseTimeout,
   selfUpdateE2eOverrides,
   type ReleaseSourceDeps,
 } from "../../../heart/versioning/release-sources"
 import { writeHostSelfUpdateConfig } from "../../../heart/versioning/host-self-update"
 import { runSelfUpdate } from "../../../heart/versioning/self-update"
-import { createDefaultSelfUpdateDeps } from "../../../heart/versioning/self-update-defaults"
+import { createDefaultSelfUpdateDeps, releaseSourceDeps } from "../../../heart/versioning/self-update-defaults"
 
 const LEAN = { schemaVersion: 1 as const, enabled: true, lean: true, minMemAvailableMb: 0, reserveMb: 0 }
 
@@ -586,6 +587,70 @@ describe("installRelease beside a version with the same dependencies", () => {
     fs.renameSync(path.join(m.cliHome, "versions", INSTALLED), path.join(m.cliHome, "versions", VERSION))
     await installRelease(VERSION, m.github, m.cliHome, m.deps)
     expect(m.npm).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(["", lock(VERSION, "14.0.0")])("ignores an absent or different dependency lock when npm times out (%#)", async shrinkwrap => {
+    const m = machine({ lock: shrinkwrap })
+    m.npm.mockRejectedValue(new ReleaseTimeout("npm install deadline"))
+    await expect(installRelease(VERSION, m.npmjs, m.cliHome, m.deps)).rejects.toMatchObject({ allTimedOut: true })
+    expect(fs.readFileSync(path.join(root(m.cliHome, INSTALLED), "dist", "ouro.js"), "utf8")).toBe("old")
+  })
+
+  it("keeps an extraction error when the archive contains the lock and npm times out", async () => {
+    const m = machine({ ink: true })
+    m.deps.execFile.mockRejectedValueOnce(new Error("cannot extract shrinkwrap: disk full"))
+    m.npm.mockRejectedValue(new ReleaseTimeout("npm install deadline"))
+    await expect(installRelease(VERSION, m.npmjs, m.cliHome, m.deps)).rejects.toMatchObject({
+      allTimedOut: false, firstHardFailure: expect.stringContaining("disk full"),
+    })
+  })
+
+  it("preserves the extraction error when tar cannot list the archive either", async () => {
+    const m = machine()
+    m.deps.execFile.mockRejectedValueOnce(new Error("corrupt archive")).mockRejectedValueOnce(new Error("cannot list"))
+    m.npm.mockRejectedValue(new ReleaseTimeout("npm deadline"))
+    await expect(installRelease(VERSION, m.npmjs, m.cliHome, m.deps)).rejects.toMatchObject({
+      allTimedOut: false, firstHardFailure: expect.stringContaining("corrupt archive"),
+    })
+  })
+
+  it("counts a deadline while extracting the lock with the npm deadlines", async () => {
+    const m = machine()
+    m.deps.execFile.mockRejectedValueOnce(new ReleaseTimeout("tar deadline"))
+    m.npm.mockRejectedValue(new ReleaseTimeout("npm deadline"))
+    await expect(installRelease(VERSION, m.npmjs, m.cliHome, m.deps)).rejects.toMatchObject({ allTimedOut: true })
+  })
+
+  it.each([["UND_ERR_CONNECT_TIMEOUT", true], ["ECONNREFUSED", false], [undefined, false]] as const)(
+    "counts a download that fetch gave up on with %s as slow: %s", async (code, allTimedOut) => {
+      const m = machine()
+      m.deps.download.mockRejectedValue(new TypeError("fetch failed", { cause: code && { code } }))
+      m.npm.mockRejectedValue(new ReleaseTimeout("npm deadline"))
+      await expect(installRelease(VERSION, m.npmjs, m.cliHome, m.deps)).rejects.toMatchObject({ allTimedOut })
+    },
+  )
+
+  it.each([new ReleaseTimeout("download deadline"), new Error("digest mismatch")])(
+    "does not mistake a shared install failure followed by npm ETARGET for a publishing delay (%#)", async error => {
+      const m = machine()
+      m.deps.download.mockRejectedValue(error)
+      m.npm.mockRejectedValue(new Error("npm error code ETARGET"))
+      await expect(installRelease(VERSION, m.npmjs, m.cliHome, m.deps)).rejects.toMatchObject({
+        notServedYet: false, allTimedOut: false, firstHardFailure: expect.stringContaining(error.message),
+      })
+    },
+  )
+
+  it.each([[404, true], [503, false]] as const)("keeps a selected tarball HTTP %i distinct from an install timeout", async (status, notServedYet) => {
+    const m = machine()
+    m.npm.mockRejectedValue(new Error("npm error code ETARGET"))
+    vi.stubGlobal("fetch", async () => new Response(null, { status }))
+    try {
+      await expect(installRelease(VERSION, m.github, m.cliHome, { ...m.deps, download: releaseSourceDeps.download }))
+        .rejects.toMatchObject({ notServedYet, allTimedOut: false })
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it("does not start npm when there is no room for it", async () => {

@@ -53,6 +53,7 @@ impl From<ArcError> for JobError {
 pub(crate) fn mode(profile: &str) -> String {
     match profile.split(':').next().unwrap_or(profile) {
         "none" => "none: ran like the owner's own terminal (Family trust)".into(),
+        "windows" => "windows: AppContainer, no bundle files or network".into(),
         backend => format!("{backend}: workspace files only, no network"),
     }
 }
@@ -288,6 +289,10 @@ impl JobManager {
             CommandSpec::new("/bin/sh", &["-c", RUN, "ouro-shell", command], cwd)
         };
         let id = self.store.shell_session_id(&ctx.session_id)?;
+        #[cfg(windows)]
+        if ctx.trust != Trust::Family {
+            cmd.deadline = limit_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        }
         let until_ms = limit_ms.map(|limit| SystemClock.now_ms().saturating_add(limit));
         cmd.env.push(("OURO_SESSION_ID".into(), id));
         cmd.env
@@ -305,6 +310,16 @@ impl JobManager {
         cwd: &Path,
         ctx: &ToolContext,
     ) -> Result<String, JobError> {
+        // Native confinement is foreground-only. Don't run its probes to refuse a job.
+        #[cfg(windows)]
+        if !spec.unsandboxed
+            && (matches!(spec.container, ouro_sandbox::ContainerPolicy::Never)
+                || self.sandbox.select(spec)?.backend == ouro_sandbox::BackendKind::Windows)
+        {
+            return Err(SandboxError::Unavailable {
+                missing: vec!["Windows AppContainer commands must run in the foreground; omit background and wake_on".into()],
+            }.into());
+        }
         let id = format!("job-{}", random_hex(&OsRng, 6));
         let job_dir = self.dir.join(&id);
         ouro_core::private_files::create_dir(&self.dir).map_err(|e| JobError::Io(e.to_string()))?;

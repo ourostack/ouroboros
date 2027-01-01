@@ -1,0 +1,1 @@
+- When you stop an agent on one Mac with `ouro-v2 down`, its other machines now hear that it stopped, so `ouro-v2 senses --bring` on the new Mac works about 3 minutes later instead of up to 20. If `down` can't leave that word, it says so and what to do. If the old Mac only went quiet, `--bring` says when it was last heard from and how long to wait.

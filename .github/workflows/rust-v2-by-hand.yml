@@ -15,9 +15,11 @@ on:
         options: [linux, windows, macos, all]
         default: linux
 
+# rust-v2.yml's merge queue jobs ask for these. They never run by hand, but GitHub starts no run whose caller grants less.
 permissions:
   contents: read
-  actions: read
+  actions: write
+  checks: write
 
 jobs:
   engine:

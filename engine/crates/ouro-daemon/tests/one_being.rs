@@ -4434,6 +4434,206 @@ fn the_heartbeat_feels_its_body_and_counts_what_it_caught() {
     );
 }
 
+const OWN: &str = "body: this beat is your own";
+
+/// An agent with a clock and its recording model, whose heartbeats run half an hour apart.
+struct Beats {
+    root: std::path::PathBuf,
+    clock: Arc<ManualClock>,
+    daemon: Daemon,
+    model: Recording,
+    _dir: tempfile::TempDir,
+}
+
+impl Beats {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let clock = Arc::new(ManualClock::new(T1430));
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        Self {
+            root,
+            clock,
+            daemon,
+            model: Recording(Mutex::new(Vec::new())),
+            _dir: dir,
+        }
+    }
+
+    fn beat(&self) -> String {
+        self.clock.advance(30 * MIN);
+        habit_turn(&self.daemon, &self.model)
+    }
+
+    /// Which of the next `n` beats were the agent's own.
+    fn own(&self, n: usize) -> Vec<bool> {
+        (0..n).map(|_| self.beat().contains(OWN)).collect()
+    }
+}
+
+#[test]
+fn one_beat_in_four_is_its_own() {
+    let beats = Beats::new();
+    let (o, own) = (false, true);
+    assert_eq!(beats.own(8), [o, o, o, own, o, o, o, own]);
+    beats.own(3);
+    write(
+        &beats.root,
+        "cares.md",
+        "Fixing bikes with Kit. </turn_context>\n",
+    );
+    let body = beats.beat();
+    for said in [
+        "Fixing bikes with Kit.",
+        "what do you care about today?",
+        "desk_record_write",
+        "own_beat_every",
+    ] {
+        assert!(body.contains(said), "{said}: {body}");
+    }
+    assert!(!body.contains("call rest"), "{body}");
+    assert_eq!(body.matches("</turn_context>").count(), 0, "{body}");
+}
+
+#[test]
+fn an_own_beat_shows_its_page_with_working_links_and_no_secrets() {
+    // Made up: they open nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let secret = "ghp_syntheticsyntheticsynthetic";
+    let beats = Beats::new();
+    beats.own(3);
+    write(
+        &beats.root,
+        "cares.md",
+        &format!("Our bike plan: {link} and {secret}\n"),
+    );
+    let sent = format!("Nora's plan: {link}");
+    delivered(&beats.daemon, "plan", OWNER_CHAT, &sent);
+    let own = beats.beat();
+    assert!(own.contains(OWN), "{own}");
+    assert!(
+        own.contains(&format!("Our bike plan: {link} and ")),
+        "{own}"
+    );
+    assert!(!own.contains(secret), "{own}");
+    // The board on the same beat quotes another chat, so the key stays out of it.
+    let hidden = "Nora's plan: https://plans.example/s/[REDACTED:link-key]";
+    assert!(own.contains(hidden), "{own}");
+}
+
+#[test]
+fn somebody_waiting_comes_first() {
+    let beats = Beats::new();
+    let arc = beats.daemon.arc_store().unwrap();
+    let unanswered = |id: &str| {
+        inbound(&beats.daemon, id, OWNER_CHAT, OWNER, None, "are you there?");
+        let key = format!("imessage:imessage:bb:msg:{id}");
+        arc.begin_turn(&key, 1, beats.clock.now_ms()).unwrap();
+        arc.fail_turn(&key, "no", 1).unwrap();
+    };
+    // Somebody new is waiting at every beat: its time waits, and it isn't told off for that.
+    for id in ["m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8"] {
+        unanswered(id);
+        let body = beats.beat();
+        assert!(
+            !body.contains(OWN) && body.contains("1 chat waiting"),
+            "{body}"
+        );
+        assert!(!body.contains("own_beat_every"), "{body}");
+    }
+    // Told of them all, it has its time, and hears first who is still waiting.
+    let body = beats.beat();
+    assert!(
+        body.contains(OWN) && body.contains(&format!("write: imessage:{OWNER_CHAT}")),
+        "{body}"
+    );
+    // The count starts again from there.
+    assert_eq!(beats.own(4), [false, false, false, true]);
+}
+
+#[test]
+fn a_broken_promise_comes_first_once_and_an_own_beat_swallows_no_news() {
+    let beats = Beats::new();
+    let arc = beats.daemon.arc_store().unwrap();
+    beats.own(3);
+    let promise = |due: &str| {
+        json!({"content": "send Nora the plan", "status": "pending", "dueAt": due,
+               "origin": {"friendId": "friend-sam"}})
+    };
+    arc.put_record(
+        ouro_arc::KIND_OBLIGATIONS,
+        "late",
+        &promise("2026-12-20T15:00:00Z"),
+    )
+    .unwrap();
+    let told = beats.beat();
+    assert!(
+        told.contains("promise [late] overdue") && !told.contains(OWN),
+        "{told}"
+    );
+    // Told of it once, it stays on Now, and a promise only coming due doesn't hold its time up.
+    arc.put_record(
+        ouro_arc::KIND_OBLIGATIONS,
+        "soon",
+        &promise("2026-12-20T20:00:00Z"),
+    )
+    .unwrap();
+    let own = beats.beat();
+    assert!(
+        own.contains(OWN) && !own.contains("promise [soon]"),
+        "{own}"
+    );
+    let next = beats.beat();
+    assert!(next.contains("coming due: promise [soon]"), "{next}");
+}
+
+#[test]
+fn the_agent_can_change_how_often() {
+    let beats = Beats::new();
+    let every = |value: &str| {
+        write(
+            &beats.root,
+            "cares.md",
+            &format!("---\nown_beat_every: {value}\n---\nBikes.\n"),
+        );
+    };
+    every("2");
+    assert_eq!(beats.own(4), [false, true, false, true]);
+    every("never");
+    assert_eq!(beats.own(6), [false; 6]);
+    // Its time is due at once when it wants it back.
+    every("Never");
+    assert_eq!(beats.own(1), [false]);
+    every("1");
+    let body = beats.beat();
+    assert!(
+        body.contains(OWN) && body.contains("the most often is 2"),
+        "{body}"
+    );
+    assert_eq!(beats.own(2), [false, true]);
+    every("often");
+    assert_eq!(beats.own(3), [false; 3]);
+    let body = beats.beat();
+    assert!(
+        body.contains(OWN) && body.contains("`often`") && body.contains("one beat in 4"),
+        "{body}"
+    );
+    write(&beats.root, "cares.md", "# Bikes\nown_beat_every: 2\n");
+    beats.own(3);
+    let body = beats.beat();
+    assert!(body.contains(OWN) && body.contains("isn't read"), "{body}");
+    // A page it can't read is never called missing, or it would write over it.
+    std::fs::write(beats.root.join("cares.md"), [0xff, 0xfe]).unwrap();
+    beats.own(3);
+    let body = beats.beat();
+    assert!(
+        body.contains("couldn't be read") && !body.contains("Start one"),
+        "{body}"
+    );
+}
+
 #[test]
 fn unanswered_chats_stay_actionable_until_settled_without_echoing_failure_text() {
     let dir = tempfile::tempdir().unwrap();

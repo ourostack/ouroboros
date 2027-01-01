@@ -95,7 +95,7 @@ const server = new WebSocketServer({ port: 0, host: "127.0.0.1" }, () => setTime
 }, 200))
 server.on("connection", (socket) => socket.on("message", (data) => {
   const message = JSON.parse(data)
-  socket.send(JSON.stringify({ id: message.id, result: { pid: process.pid } }))
+  socket.send(JSON.stringify({ id: message.id, result: { pid: process.pid, args: process.argv.slice(2) } }))
   if (message.method === "Test.disconnect") socket.close()
 }))
 `
@@ -119,6 +119,15 @@ describe("launchEdge", () => {
     expect(new Set(pids).size).toBe(2)
 
     await expect(launchEdge({ profile, app: path.join(dir, "missing") })).rejects.toThrow("could not start Microsoft Edge")
+  })
+
+  it("keeps its unseen page off macOS's lowest priority, where GitHub's sign-in never finished loading on a full Mac", async () => {
+    const app = path.join(dir, "edge")
+    fs.writeFileSync(app, FAKE_EDGE, { mode: 0o755 })
+    const browser = await launchEdge({ profile: path.join(dir, "profile"), app })
+    const { args } = await browser.send("Browser.getVersion")
+    await browser.close()
+    expect(args).toEqual(expect.arrayContaining(["--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"]))
   })
 
   it("runs shutdown once and rejects commands after DevTools disconnects", async () => {

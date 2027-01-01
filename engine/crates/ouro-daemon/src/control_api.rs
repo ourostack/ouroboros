@@ -539,6 +539,9 @@ impl ControlServer {
             turns: ApiTurns::default(),
         });
 
+        // It has kept nobody waiting yet.
+        state.daemon.progress.answered(started_at_ms);
+
         // Notes a grant, so a build that loses it can tell.
         state.full_disk_access();
 
@@ -563,6 +566,9 @@ impl ControlServer {
                 DaemonError::ControlApi(format!("failed writing daemon descriptor: {e}"))
             })?;
             daemon.begin_run(started_at_ms);
+            // A minder can look from here on.
+            let shown = Arc::downgrade(&state);
+            std::thread::spawn(move || show_progress(&shown));
         }
 
         let sched_handle =
@@ -603,12 +609,13 @@ impl ControlServer {
             }
         });
 
-        let conn_state = Arc::clone(&state);
+        let (conn_state, busy) = (Arc::clone(&state), Arc::clone(&state));
         let accept = AcceptLoop::start(
             listener,
             stop,
             MAX_CONNECTIONS,
-            |stream| {
+            move |stream| {
+                busy.daemon.progress.answered(busy.daemon.clock().now_ms());
                 let _ = write_http(
                     &stream,
                     &HttpResp::json(
@@ -662,6 +669,32 @@ impl ControlServer {
 impl Drop for ControlServer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Keeps `state/progress.json` up to date until the daemon stops.
+fn show_progress(shown: &Weak<ServerState>) {
+    let mut failed = false;
+    while let Some(state) = shown.upgrade() {
+        if state.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let daemon = &state.daemon;
+        let (bundle, clock) = (daemon.bundle(), daemon.clock());
+        let wrote = daemon
+            .progress
+            .write(bundle.root(), state.started_at_ms, || clock.now_ms());
+        // Told once, not at every try. A minder sees by the record's age that it is behind.
+        if let (Err(error), false) = (&wrote, failed) {
+            let now = clock.now_ms();
+            daemon.telemetry_sink().emit(
+                TelemetryEvent::new("control_api", "progress_not_written", Level::Warn, now)
+                    .attr("error", error.to_string()),
+            );
+        }
+        failed = wrote.is_err();
+        drop(state);
+        std::thread::sleep(crate::heart::progress::WRITE_EVERY);
     }
 }
 
@@ -986,6 +1019,11 @@ fn handle_connection(state: &Arc<ServerState>, stream: Arc<TcpStream>) {
         return;
     }
     let resp = dispatch_http(state, &req, &stream);
+    // Before it is sent: an asker that gave up is why a minder needs to know.
+    state
+        .daemon
+        .progress
+        .answered(state.daemon.clock().now_ms());
     let _ = write_http(&stream, &resp);
 }
 
@@ -1137,7 +1175,7 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                     "uptime_ms": now.saturating_sub(state.started_at_ms),
                     "paused": state.daemon.is_paused(),
                     // A minder outside asks whether the timers still move (`ouro-v2 mind`).
-                    "scheduler_tick_ms_ago": crate::heart::scheduler::ticked_ms_ago(now),
+                    "scheduler_tick_ms_ago": state.daemon.progress.ticked_ms_ago(now),
                 }),
             )
         }
@@ -2591,14 +2629,22 @@ const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn build_control_agent(read_timeout: Option<Duration>) -> control_ureq::Agent {
+    control_agent(CONTROL_CONNECT_TIMEOUT, read_timeout, CONTROL_WRITE_TIMEOUT)
+}
+
+fn control_agent(
+    connect: Duration,
+    read: Option<Duration>,
+    write: Duration,
+) -> control_ureq::Agent {
     control_ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
         // ureq 3 reads HTTP_PROXY by default, which would send the daemon's token to the proxy.
         .proxy(None)
-        .timeout_connect(Some(CONTROL_CONNECT_TIMEOUT))
-        .timeout_per_read(read_timeout)
-        .timeout_per_write(Some(CONTROL_WRITE_TIMEOUT))
+        .timeout_connect(Some(connect))
+        .timeout_per_read(read)
+        .timeout_per_write(Some(write))
         .build()
         .into()
 }
@@ -2675,6 +2721,13 @@ impl ControlClient {
     pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = timeout;
         self.agent = build_control_agent(Some(timeout));
+        self
+    }
+
+    /// Gives connecting, each write and each read `limit`, for a request nobody waits on.
+    pub fn within(mut self, limit: Duration) -> Self {
+        self.read_timeout = limit;
+        self.agent = control_agent(limit, Some(limit), limit);
         self
     }
 
@@ -3334,6 +3387,61 @@ mod tests {
         )
         .unwrap();
         (root, clock, daemon, server)
+    }
+
+    #[test]
+    fn an_answer_whose_asker_gave_up_still_shows_as_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, clock, daemon, server) = serve(dir.path());
+        let shown = || {
+            daemon.progress.write(&root, T0, || T0).unwrap();
+            crate::heart::progress::read(&root, T0).unwrap()
+        };
+        assert_eq!(shown().answered_ms, T0, "it has kept nobody waiting yet");
+        clock.advance(1_000);
+        let mut asker = TcpStream::connect(server.local_addr()).unwrap();
+        write!(
+            asker,
+            "GET /v1/health HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\r\n",
+            server.local_addr(),
+            server.bearer_token()
+        )
+        .unwrap();
+        drop(asker);
+        let began = std::time::Instant::now();
+        while shown().answered_ms == T0 && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(shown().answered_ms, T0 + 1_000);
+        assert!(shown().moves >= 2, "{:?}", shown());
+    }
+
+    #[test]
+    fn progress_that_cannot_be_written_is_reported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("keeper.ouro");
+        write_bundle(&root);
+        // In the way of the file.
+        fs::create_dir_all(root.join("state/progress.json/taken")).unwrap();
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        daemon.capture_test_telemetry();
+        let _server = ControlServer::start(
+            Arc::clone(&daemon),
+            Arc::new(SyntheticModel),
+            None,
+            ControlConfig::default(),
+        )
+        .unwrap();
+        let told = || {
+            let events = daemon.telemetry();
+            let told = events.iter().filter(|e| e.name == "progress_not_written");
+            told.count()
+        };
+        let began = Instant::now();
+        while told() == 0 && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(told(), 1);
     }
 
     #[test]

@@ -1,0 +1,1 @@
+- An agent now has time of its own. One heartbeat in four is for what it cares about, however much is on its list, and it ends with something that exists or two lines in its diary. A new message nobody has answered comes first. The agent keeps what it cares about in `cares.md` in its bundle, and changes how often there: `own_beat_every: 2` for every other beat, or `never`.

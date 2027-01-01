@@ -1,0 +1,4 @@
+# The longest tests go first, so none is left running alone at the end of a slice. `copies` tests run two whole agents.
+[[profile.default.overrides]]
+filter = 'test(/^copies::/) | test(/^search_pile::/)'
+priority = 50

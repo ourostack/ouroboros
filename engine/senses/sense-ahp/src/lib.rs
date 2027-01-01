@@ -266,8 +266,8 @@ impl AhpSense {
 }
 
 fn deliver_loop(hub: &Hub, client: &SenseClient, work: &Receiver<Delivery>, timeout: Duration) {
-    // The last prompt turn per chat that reached the host.
-    let mut reached: HashMap<String, String> = HashMap::new();
+    // The last prompt turn per chat that reached the host, and its message's key.
+    let mut reached: HashMap<String, (String, String)> = HashMap::new();
     while let Ok(item) = work.recv() {
         match item {
             Delivery::Inbound(job) => {
@@ -275,7 +275,7 @@ fn deliver_loop(hub: &Hub, client: &SenseClient, work: &Receiver<Delivery>, time
                 if deliver(hub, client, &job, timeout)
                     && let Some(turn) = job.turn_id
                 {
-                    reached.insert(job.chat, turn);
+                    reached.insert(job.chat, (turn, job.params.idempotency_key));
                 }
             }
             Delivery::Cancel {
@@ -285,10 +285,13 @@ fn deliver_loop(hub: &Hub, client: &SenseClient, work: &Receiver<Delivery>, time
             } => {
                 // A prompt that never reached the host has nothing to stop. Any other turn is
                 // the host's own output (or a tool call it made), so the host is running it.
-                if !prompt || reached.get(&chat) == Some(&turn_id) {
+                let stopped = reached.get(&chat).filter(|(turn, _)| *turn == turn_id);
+                if !prompt || stopped.is_some() {
+                    let message = stopped.map(|(_, key)| key.clone());
                     let _ = client.send_barge_in(&BargeIn {
                         transport: TRANSPORT.into(),
                         call_id: chat,
+                        message,
                     });
                 }
             }

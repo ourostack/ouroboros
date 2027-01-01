@@ -1082,6 +1082,77 @@ fn a_message_whose_sense_gives_no_id_is_told_again_under_the_same_one() {
     host.shutdown();
 }
 
+/// Re-entered by the test below: a daemon killed in a chat turn that read one message, wrote, and
+/// only then read another, sent before it wrote.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_dies_after_reading_a_message_late() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(line.trim());
+    let note = || vec![("note", json!({}))];
+    let steps = vec![note(), vec![sends("sam", ANSWER)], note()];
+    let model = Script::new(steps, Ok("NO_REPLY"));
+    model.let_on(0);
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_host, sense, outbox, clock) = chatting(root, Arc::new(Stuck(None)), brain, NOON);
+    let asked = |requests: usize| {
+        until("the turn stopped", root, || {
+            model.asked.load(Ordering::SeqCst) == requests
+        });
+        clock.advance(MIN);
+    };
+    say(&sense, "m1", "note it", NOON);
+    asked(1);
+    say(&sense, "m2", READ[0], NOON + MIN);
+    model.let_on(1);
+    asked(2);
+    model.let_on(2);
+    asked(3);
+    assert_eq!(*outbox.0.lock().unwrap(), [ANSWER]);
+    say(&sense, "m3", UNREAD, NOON + MIN);
+    model.let_on(3);
+    asked(4);
+    println!("{STUCK}");
+    std::thread::sleep(PATIENCE);
+}
+
+/// friends goes by the order it is told. A turn that went on after a restart told it all it had read
+/// and then what it had written, so what it read last looked answered (ouroboros#3981).
+#[test]
+#[cfg(unix)]
+fn a_message_read_after_the_answer_is_still_owed_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let heard = listened_on(&root, "0.1.0-alpha.62");
+    killed_once_stuck(
+        "restart_resumes_turns::daemon_that_dies_after_reading_a_message_late",
+        &root,
+    );
+    // As when friends was down until the restart.
+    let path = root.join("heard.jsonl");
+    std::fs::write(&path, "").unwrap();
+
+    let model = Script::new(vec![], Ok("NO_REPLY"));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let alive = Arc::new(Stuck(None));
+    let (host, sense, _outbox, _) = chatting(&root, alive, brain, NOON + 6 * MIN);
+    until_over(&ArcStore::open_bundle(&root).unwrap(), &[CHAT]);
+    assert!(host.wait_idle(PATIENCE));
+    let heard = heard();
+    let heard: Vec<_> = heard.iter().map(|(_, id, _)| id.as_str()).collect();
+    assert_eq!(heard[..4], ["m1", "m2", "sent-1", "m3"]);
+    assert_eq!(model.owed.lock().unwrap()[0], "\"m3\"");
+    let events = std::fs::read_to_string(&path).unwrap();
+    let answer: Value = serde_json::from_str(events.lines().nth(2).unwrap()).unwrap();
+    assert_eq!(answer["replyTo"], "m2", "the last it had read by then");
+    sense.shutdown();
+    host.shutdown();
+}
+
 /// friends heard what a turn sent only once the turn was over (ouroboros#3695).
 #[test]
 fn friends_hears_an_answer_while_the_turn_that_sent_it_still_runs() {
@@ -3680,13 +3751,28 @@ fn the_new_strand_is_told_which_files_the_old_one_had_changed() {
 
 #[test]
 fn the_fourth_start_in_one_place_is_clean_and_is_told_what_failed() {
-    let (sent, asked, _, _) = played(vec![
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Scene::new(vec![
         Act::Halfway("It is"),
         Act::Halfway("It is"),
         Act::Halfway("It is"),
         Act::Say(REPLY),
     ]);
-    assert_eq!(sent, [REPLY]);
+    let hands = QuietTools::new(&root) as Arc<dyn ToolExecutor>;
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_daemon, host, sense, outbox, clock) =
+        connected_with(&root, hands, brain, NOON, Some(STALL));
+    say(&sense, "m1", "note it", NOON);
+    until("the second start", &root, || model.asked().len() == 2);
+    assert!(host.wait_idle(PATIENCE));
+    clock.advance(15_000);
+    until("a reply", &root, || !outbox.0.lock().unwrap().is_empty());
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(*outbox.0.lock().unwrap(), [REPLY]);
+    sense.shutdown();
+    host.shutdown();
+    let asked = model.asked();
     assert_eq!(asked.len(), 4);
     assert!(!asked[2].contains("stood still"), "{}", asked[2]);
     assert!(
@@ -3694,4 +3780,112 @@ fn the_fourth_start_in_one_place_is_clean_and_is_told_what_failed() {
         "{}",
         asked[3]
     );
+}
+
+/// Each step it saved let it start again, so it was asked again for ever, with no wait and nobody
+/// told (ouroboros#4308).
+#[test]
+fn a_turn_that_keeps_dying_a_step_further_on_waits_longer_each_time_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    // Sam owns the agent.
+    let sam = json!({"id": "sam", "name": "Sam", "kind": "human", "trustLevel": "family",
+        "externalIds": [{"provider": "imessage", "externalId": SAM},
+            {"provider": "local", "externalId": "sam"}]});
+    std::fs::write(root.join("friends/sam.json"), sam.to_string()).unwrap();
+    let tools = QuietTools::new(&root);
+    let (note, hang) = (Act::Call("note", json!({})), Act::Call("hang", json!({})));
+    let model = Scene::new(vec![
+        note.clone(),
+        hang.clone(),
+        note.clone(),
+        hang.clone(),
+        Act::Say("No news."),
+        note,
+        hang,
+        Act::Say(REPLY),
+    ]);
+    let hands = Arc::clone(&tools) as Arc<dyn ToolExecutor>;
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (daemon, host, sense, outbox, clock) =
+        connected_with(&root, hands, brain, NOON, Some(STALL));
+    let store = daemon.arc_store().unwrap();
+    let sent = || outbox.0.lock().unwrap().clone();
+    let starts = || store.turn_attempt(CHAT).unwrap().unwrap().attempts;
+    let stuck = "My answer has got stuck 2 times, so I haven't finished it yet. \
+                 I'm still trying, with a wait between tries.";
+
+    say(&sense, "m1", "note it", NOON);
+    until("the second hang", &root, || model.asked().len() == 4);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!((starts(), model.asked().len()), (2, 4), "it waits");
+    assert_eq!(sent(), [stuck]);
+
+    // Meanwhile the chat is free.
+    say(&sense, "m2", "any news?", NOON);
+    until("the newer answer", &root, || sent().len() == 2);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(sent(), [stuck, "No news."]);
+
+    clock.advance(15_000);
+    until("the third hang", &root, || model.asked().len() == 7);
+    assert!(host.wait_idle(PATIENCE));
+    clock.advance(59_000);
+    host.poll_outage_replays();
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(
+        (starts(), sent().len()),
+        (3, 2),
+        "the next wait is a minute"
+    );
+    clock.advance(1_000);
+    until("the answer", &root, || sent().len() == 3);
+    until_over(&store, &[CHAT]);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(sent(), [stuck, "No news.", REPLY]);
+    assert_eq!(starts(), 4);
+    tools.release();
+    sense.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn a_text_read_before_the_second_stall_is_not_read_again_after_the_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let tools = QuietTools::new(&root);
+    let model = Scene::new(vec![
+        Act::Call("note", json!({})),
+        Act::Halfway("It is"),
+        Act::Call("command", json!({})),
+        Act::Call("note", json!({})),
+        Act::Halfway("It is"),
+        Act::Say(REPLY),
+    ]);
+    let hands = Arc::clone(&tools) as Arc<dyn ToolExecutor>;
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (daemon, host, sense, outbox, clock) =
+        connected_with(&root, hands, brain, NOON, Some(STALL));
+    let store = daemon.arc_store().unwrap();
+    say(&sense, "m1", "note it", NOON);
+    until("the command", &root, || tools.noted().len() == 2);
+    say(&sense, "m2", READ[0], NOON);
+    until("the second stall", &root, || model.asked().len() == 5);
+    assert!(host.wait_idle(PATIENCE));
+    assert!(model.asked()[4].contains(READ[0]), "{}", model.asked()[4]);
+    clock.advance(15_000);
+    until_over(&store, &[CHAT, "imessage:imessage:m2"]);
+    assert!(host.wait_idle(PATIENCE));
+    let asked = model.asked();
+    assert_eq!(asked.len(), 6);
+    assert_eq!(asked[5].matches(READ[0]).count(), 1, "{}", asked[5]);
+    assert_eq!(tools.noted(), ["note", "command", "note"]);
+    let sent = outbox.0.lock().unwrap().clone();
+    assert_eq!(
+        sent.iter().filter(|text| *text == REPLY).count(),
+        1,
+        "one answer for both: {sent:?}"
+    );
+    sense.shutdown();
+    host.shutdown();
 }

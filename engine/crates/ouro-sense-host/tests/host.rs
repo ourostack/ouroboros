@@ -1043,6 +1043,7 @@ fn call_control_actions_need_a_trusted_approver_and_barge_in_cancels() {
         .send_barge_in(&BargeIn {
             transport: "phone".into(),
             call_id: "call-1".into(),
+            message: None,
         })
         .unwrap();
     wait_for("response cancel executed", || {

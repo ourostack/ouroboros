@@ -34,7 +34,7 @@ use crate::{
     load_session_history_authoritative, persist_session_history_cas, sanitize,
 };
 use ouro_arc::{
-    ArcStore, ClaimedScheduledTask, DebouncedSnapshotExporter, HabitInput, HabitReceipt,
+    ArcStore, ClaimedScheduledTask, DebouncedSnapshotExporter, HabitDue, HabitInput, HabitReceipt,
     KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_SCHEDULED_TASKS, Record, ReminderRelay, ScheduleExpr,
     ScheduledTask, bundle_db_path, extract_habit_status, format_iso8601_utc,
 };
@@ -62,14 +62,6 @@ pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(30);
 /// How often the scheduler thread reads job monitors between ticks.
 const MONITOR_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
-/// When this process's scheduler thread last went round, by the daemon's clock; 0 before it runs.
-static TICKED_MS: AtomicU64 = AtomicU64::new(0);
-
-/// How long ago the scheduler last went round, for `/v1/health`; `None` when none runs here.
-pub fn ticked_ms_ago(now_ms: u64) -> Option<u64> {
-    let at = TICKED_MS.load(Ordering::Relaxed);
-    (at > 0).then(|| now_ms.saturating_sub(at))
-}
 const DEFAULT_MAX_RUNS_PER_TICK: usize = 8;
 /// How long after the host took up a person's turn new background turns still wait for it to get
 /// ready. Turns on one very busy Mac took 38 s at the median and 101 s at most, 30 December 2026.
@@ -759,18 +751,40 @@ pub(crate) fn writing_for(
     ]))
 }
 
+/// What a run is told when the runs before it were too long for `rhythm`.
+fn slower_than_set(arc: &ArcStore, session: &str, rhythm: &str, now_ms: u64) -> String {
+    match arc.held_up_by_its_runs(session, rhythm, now_ms) {
+        Ok(Some(why)) => format!(
+            "Slower than set: it's set to {rhythm}, but {why}. One runs at a time. If somebody \
+             asked for this rhythm and doesn't know, tell them. Long work passed to a job of its \
+             own would keep it on time.\n"
+        ),
+        _ => String::new(),
+    }
+}
+
 fn build_habit_prompt(
+    arc: &ArcStore,
     rec: &Record,
-    cadence: Option<&str>,
+    due: &HabitDue,
     now_ms: u64,
     trust: Trust,
 ) -> TurnRequest {
     let habit_id = &rec.id;
     let title = rec.body["title"].as_str().unwrap_or(habit_id);
     let body = rec.body["body"].as_str().unwrap_or("");
-    let cadence_line = cadence
+    let mut cadence_line = due
+        .rhythm()
         .map(|c| format!("Rhythm: {c} (yours to change with tune_habit)\n"))
         .unwrap_or_default();
+    if let (Some(cadence), None) = (&due.cadence, due.after_activity_ms) {
+        cadence_line.push_str(&slower_than_set(
+            arc,
+            &format!("habit:{habit_id}"),
+            cadence,
+            now_ms,
+        ));
+    }
     let prompt = format!(
         "[Habit: {title} (id: {habit_id})]\n\
          {cadence_line}\
@@ -939,8 +953,8 @@ pub fn run_habit_now_on_daemon(
     let trust = manual_habit_trust(&rec).map_err(DaemonError::InvalidActionInput)?;
 
     let now_ms = daemon.clock().now_ms();
-    let cadence = arc.habit_due(&rec, now_ms).rhythm();
-    let mut req = build_habit_prompt(&rec, cadence.as_deref(), now_ms, trust);
+    let due = arc.habit_due(&rec, now_ms);
+    let mut req = build_habit_prompt(&arc, &rec, &due, now_ms, trust);
     req.lane = scheduler_lane(daemon);
     req.inbound_key = Some(format!(
         "habit-manual:{habit_id}:{now_ms}-{}",
@@ -1144,10 +1158,13 @@ impl BackgroundScheduler {
     /// when there is one ([`Self::run_tasks`]).
     fn tick_tasks(&self, start: Option<StartRun>) -> TickReport {
         self.daemon.refresh_bundle();
+        self.went_on();
         self.sweep_state();
+        self.went_on();
         let now_ms = self.daemon.clock().now_ms();
         self.start_auto_update(now_ms);
         let monitors = crate::heart::monitors::scan(&self.daemon, now_ms);
+        self.went_on();
         let mut report = TickReport {
             monitors_fired: monitors.fired,
             errors: monitors.errors,
@@ -1158,7 +1175,15 @@ impl BackgroundScheduler {
         } else {
             self.waits(TASKS, None);
         }
+        self.went_on();
         report
+    }
+
+    /// The scheduler got through a step of its round. On a Mac short of memory a whole round can
+    /// take minutes, and a minder takes a scheduler that stands still for a frozen daemon.
+    fn went_on(&self) {
+        self.daemon.progress.ticked(self.daemon.clock().now_ms());
+        self.daemon.progress.moved();
     }
 
     /// The half that runs due habits, on a thread of its own in [`BackgroundScheduler::spawn`].
@@ -1447,6 +1472,7 @@ impl BackgroundScheduler {
                 Err(e) => report.errors.push(e.to_string()),
             }
             self.undo_quiet_hours(arc, now_ms, report);
+            self.went_on();
         }
 
         let tasks = match arc.list_scheduled_tasks() {
@@ -1458,6 +1484,7 @@ impl BackgroundScheduler {
         };
         let mut due = 0;
         for task in &tasks {
+            self.went_on();
             if task.status == "running"
                 && let Err(e) = self.settle_handoff(arc, task, false, report)
             {
@@ -1499,6 +1526,7 @@ impl BackgroundScheduler {
         // A task is claimed once a pass: one released because its session is busy is still due.
         let mut seen_task_ids: Vec<String> = Vec::new();
         while runs < max_runs {
+            self.went_on();
             if self.daemon.is_paused() {
                 report.skipped_paused = true;
                 return;
@@ -1519,6 +1547,7 @@ impl BackgroundScheduler {
                     return;
                 }
             }
+            self.went_on();
             let claim_token = format!("sched-{now_ms}-{}", random_hex(&OsRng, 4));
             let mut claimed = match arc.claim_due_scheduled_task(
                 now_ms,
@@ -1836,7 +1865,7 @@ impl BackgroundScheduler {
                 Some(said)
             })
             .or_else(|| job.as_ref().map(|job| job.answers(&claimed.task.id)))
-            .unwrap_or_default();
+            .unwrap_or_else(|| slower_than_set(arc, &run_session, &claimed.task.schedule, now_ms));
         let prompt = build_scheduled_task_prompt(
             &claimed.task,
             now_ms,
@@ -2387,7 +2416,7 @@ impl BackgroundScheduler {
                 });
             }
 
-            let mut req = build_habit_prompt(&rec, due.rhythm().as_deref(), now_ms, trust);
+            let mut req = build_habit_prompt(arc, &rec, &due, now_ms, trust);
             let mut inbound_key = occurrence_key(arc, &run_session, due_ms);
             if given_up.contains(&inbound_key) {
                 // With no receipt of it, the habit is still due when that run was: this is the
@@ -2565,7 +2594,9 @@ impl BackgroundScheduler {
             .spawn(move || {
                 let (lock, cvar) = &*bg_pair;
                 // Waits up to `time`, or until `woken` or stopped; false once stopped.
+                // Each loop comes back here when its round is done.
                 let wait = |time: Duration, woken: &AtomicBool| {
+                    self.daemon.progress.moved();
                     let stopped = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     let (stopped, _) = cvar
                         .wait_timeout_while(stopped, time, |stopped| {
@@ -2653,12 +2684,9 @@ impl BackgroundScheduler {
                             })
                             .map(|_| ())
                     };
-                    let ticked =
-                        || TICKED_MS.store(this.daemon.clock().now_ms(), Ordering::Relaxed);
-                    ticked();
+                    this.went_on();
                     while wait(interval, &kicked) {
                         this.tick_tasks(Some(&start));
-                        ticked();
                     }
                 });
             })
@@ -2840,8 +2868,8 @@ impl HabitRunner for LiveHabitRunner {
         };
 
         let now_ms = self.clock.now_ms();
-        let cadence = self.store.habit_due(&rec, now_ms).rhythm();
-        let mut req = build_habit_prompt(&rec, cadence.as_deref(), now_ms, trust);
+        let due = self.store.habit_due(&rec, now_ms);
+        let mut req = build_habit_prompt(&self.store, &rec, &due, now_ms, trust);
         let prompt = std::mem::take(&mut req.message);
 
         let mut cfg = TurnConfig::new(&bundle.agent.name, &session, lane.as_str(), &model_name);
@@ -2876,8 +2904,9 @@ impl HabitRunner for LiveHabitRunner {
             &view,
             (lane == LaneName::Inner && !trust.is_guest()).then_some(model.as_ref()),
             now_ms,
+            &self.redactor,
         ) {
-            crate::push_line(&mut evidence, &self.redactor.redact_elsewhere(&text));
+            crate::push_line(&mut evidence, &text);
         }
         let instructions = crate::instructions_for(&self.instructions, trust);
         let instructions = crate::with_skills(instructions, &version.extensions.skills);
@@ -3082,8 +3111,10 @@ impl HabitRunner for LiveHabitRunner {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use ouro_core::ManualClock;
     use std::cell::RefCell;
 
     #[test]
@@ -3104,7 +3135,7 @@ mod tests {
                 .unwrap();
             }
             let now = 1_800_000;
-            let clock = Arc::new(ouro_core::ManualClock::new(now));
+            let clock = Arc::new(ManualClock::new(now));
             let daemon = Arc::new(Daemon::open(root).unwrap().with_clock(clock.clone()));
             let arc = daemon.arc_store().unwrap();
             let session = format!("habit:{held_id}");
@@ -3211,5 +3242,40 @@ mod tests {
             assert_eq!(arc.list_habit_receipts(Some(held_id)).unwrap().len(), 1);
             assert_eq!(arc.list_habit_receipts(Some("beta")).unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn a_round_that_takes_long_shows_each_step_it_gets_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("keeper.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+        let agent = json!({"name": "keeper", "outward": lane, "inner": lane});
+        std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "I keep promises.").unwrap();
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let daemon = Arc::new(
+            crate::Daemon::open(&root)
+                .unwrap()
+                .with_clock(Arc::clone(&clock) as Arc<dyn Clock>),
+        );
+        for title in ["one", "two"] {
+            daemon.wake_agent(title.into(), "Look.".into()).unwrap();
+        }
+        let scheduler = BackgroundScheduler::new(
+            Arc::clone(&daemon),
+            Arc::new(crate::SyntheticModel),
+            SchedulerConfig::default(),
+        );
+        let ago = || daemon.progress.ticked_ms_ago(clock.now_ms());
+        let seen = Mutex::new(Vec::new());
+        scheduler.tick_tasks(Some(&|_, _, _| {
+            seen.lock().unwrap().push(ago());
+            // Six minutes for each: this round alone is past the minder's five.
+            clock.advance(6 * 60_000);
+            Ok(())
+        }));
+        assert_eq!(*seen.lock().unwrap(), [Some(0), Some(0)]);
+        assert_eq!(ago(), Some(0));
     }
 }

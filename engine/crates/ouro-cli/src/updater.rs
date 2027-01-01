@@ -17,7 +17,7 @@ use std::cmp::Ordering;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -57,6 +57,51 @@ impl ReleaseTarget {
 
     pub fn main_binary_name(&self) -> String {
         format!("ouro-v2{}", self.exe_suffix)
+    }
+}
+
+/// The native file to replace; release archives keep their shipping name.
+fn installed_binary_name(executable: &Path, exe_suffix: &str) -> String {
+    let ouro = format!("ouro{exe_suffix}");
+    if executable
+        .file_name()
+        .is_some_and(|name| name == ouro.as_str())
+    {
+        ouro
+    } else {
+        format!("ouro-v2{exe_suffix}")
+    }
+}
+
+fn current_executable() -> Result<PathBuf, String> {
+    // Resolve compatibility links once; on Linux our inode follows self-replacement renames.
+    static EXECUTABLE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    EXECUTABLE
+        .get_or_init(|| {
+            let executable = std::env::current_exe()
+                .map_err(|e| format!("cannot locate the running native binary: {e}"))?;
+            executable
+                .canonicalize()
+                .map_err(|e| format!("cannot resolve the running native binary: {e}"))
+        })
+        .clone()
+}
+
+pub(crate) fn current_main_binary() -> Result<String, String> {
+    current_executable()
+        .map(|executable| installed_binary_name(&executable, std::env::consts::EXE_SUFFIX))
+}
+
+fn verify_native_destination(dir: &Path, main: &str) -> Result<(), String> {
+    if main != format!("ouro{}", std::env::consts::EXE_SUFFIX) {
+        return Ok(());
+    }
+    let path = dir.join(main);
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot inspect {}: {e}", path.display())),
+        Ok(_) if ouro_daemon::installation::Record::read(&path).is_some() => Ok(()),
+        Ok(_) => Err("the destination ouro is not a verified native v2 binary; leave v1 and unrelated programs in place and update the native ouro-v2 install instead".into()),
     }
 }
 
@@ -1014,6 +1059,8 @@ pub struct UnpackedInstall {
     pub version: String,
     pub from: PathBuf,
     pub install_dir: PathBuf,
+    /// The main program's file name there.
+    pub main: String,
     pub installed_binaries: Vec<String>,
     /// Why GitHub couldn't be asked.
     pub lookup_problem: String,
@@ -1324,7 +1371,14 @@ pub fn install_binaries_atomically(
     if staged_binaries.is_empty() {
         return Err("no binaries staged for installation".into());
     }
-    let main = format!("{}{}", crate::TOOL_NAME, std::env::consts::EXE_SUFFIX);
+    let main = staged_binaries
+        .iter()
+        .find(|(name, _)| {
+            name == &format!("ouro{}", std::env::consts::EXE_SUFFIX)
+                || name == &format!("ouro-v2{}", std::env::consts::EXE_SUFFIX)
+        })
+        .map(|(name, _)| name.clone())
+        .unwrap_or_else(|| format!("ouro-v2{}", std::env::consts::EXE_SUFFIX));
     let staged_main = staged_binaries.iter().find(|(name, _)| *name == main);
     let new = staged_main.and_then(|(_, staged)| Record::read(staged));
     let old = Record::read(&install_dir.join(&main));
@@ -1439,8 +1493,7 @@ pub fn install_binaries_atomically(
 }
 
 pub fn default_install_dir() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("cannot locate current ouro-v2 binary: {e}"))?;
+    let exe = current_executable()?;
     exe.parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| "cannot determine install directory from current executable path".into())
@@ -1533,6 +1586,8 @@ fn stage_main_binary(
 /// far main has moved on; the info's `commits_behind_main` says how far.
 /// Only the snapshot's output can be installed. The caller's build cache may predate its stamp.
 pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
+    let main_destination = current_main_binary()?;
+    verify_native_destination(dir, &main_destination)?;
     let build = ouro_daemon::installation::current();
     let commit = ouro_core::build::commit();
     if build["dirty"] != false {
@@ -1595,7 +1650,11 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
         .ok_or("could not count the commits since this build")
     };
     let holds = |name: &&str| {
-        let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        let path = dir.join(if *name == "ouro-v2" {
+            main_destination.clone()
+        } else {
+            format!("{name}{}", std::env::consts::EXE_SUFFIX)
+        });
         ouro_daemon::installation::Record::read_binary(&path, name)
             .is_some_and(|b| b.commit == commit && b.dirty == Some(false) && b.tag.is_none())
     };
@@ -1638,13 +1697,21 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
         if name == "ouro-v2" {
             info = Some(candidate.info());
         }
-        binaries.push((binary, stage));
+        binaries.push((
+            if name == "ouro-v2" {
+                main_destination.clone()
+            } else {
+                binary
+            },
+            stage,
+        ));
     }
     let mut info = info.ok_or("the release list does not include ouro-v2")?;
     if snapshot_inputs(&engine, commit)? != inputs {
         return Err("the isolated build does not match its pre-compile snapshot".into());
     }
     info["commits_behind_main"] = main_moved()?.into();
+    verify_native_destination(dir, &main_destination)?;
     Ok((install_binaries_atomically(dir, &binaries, true)?, info))
 }
 
@@ -1844,10 +1911,21 @@ fn unpacked_release(from: &Path, target: ReleaseTarget) -> Option<String> {
     release.map(|(tag, _)| tag)
 }
 
+/// Names the release's main program after the file it replaces. Reading a build needs the shipping
+/// name, so this comes after every check of what was staged.
+fn name_main(staged: &mut [(String, PathBuf)], shipped: &str, destination: &str) {
+    for (name, _) in staged {
+        if name == shipped {
+            *name = destination.to_owned();
+        }
+    }
+}
+
 fn install_unpacked(
     from: &Path,
     version: String,
     install_dir: &Path,
+    main_destination: &str,
     target: ReleaseTarget,
     lookup_problem: String,
 ) -> Result<UpdateResult, String> {
@@ -1868,11 +1946,13 @@ fn install_unpacked(
             from.display()
         ));
     }
+    name_main(&mut staged, &target.main_binary_name(), main_destination);
     require_fresh(install_dir, &staged)?;
     Ok(UpdateResult::InstalledUnpacked(UnpackedInstall {
         version,
         from: from.to_owned(),
         install_dir: install_dir.to_owned(),
+        main: main_destination.to_owned(),
         installed_binaries: install_binaries_atomically(install_dir, &staged, true)?,
         lookup_problem,
     }))
@@ -1910,6 +1990,7 @@ fn run_update_beside(
     pinned: Option<(&str, &str)>,
 ) -> Result<UpdateResult, String> {
     validate_repo(&opts.repo)?;
+    let main_destination = current_main_binary()?;
     if let Some(tag) = &opts.requested_version {
         validate_tag(tag)?;
     }
@@ -1925,7 +2006,7 @@ fn run_update_beside(
         let Some(dir) = &install_dir else {
             return Some(opts.current_version.clone());
         };
-        let path = dir.join(opts.target.main_binary_name());
+        let path = dir.join(&main_destination);
         match std::fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(if default_dir {
                 opts.current_version.clone()
@@ -1939,6 +2020,9 @@ fn run_update_beside(
         }
     };
     let current = installed();
+    if let Some(dir) = &install_dir {
+        verify_native_destination(dir, &main_destination)?;
+    }
     if current.is_none() && !opts.check_only && opts.requested_version.is_none() {
         return Err(UNVERIFIED.into());
     }
@@ -1955,7 +2039,7 @@ fn run_update_beside(
             && let Some(from) = beside
             && let Some(version) = unpacked_release(from, opts.target)
         {
-            return install_unpacked(from, version, dir, opts.target, problem);
+            return install_unpacked(from, version, dir, &main_destination, opts.target, problem);
         }
         Err(problem)
     };
@@ -2067,6 +2151,7 @@ fn run_update_beside(
             }
         }
     }
+    name_main(&mut staged_binaries, &main_bin, &main_destination);
 
     // Another install may have finished during the download; an older answer never replaces it.
     let now = installed();
@@ -2087,12 +2172,15 @@ fn run_update_beside(
     if current_version == NOT_INSTALLED && opts.requested_version.is_none() {
         require_fresh(&install_dir, &staged_binaries)?;
     }
+    // Even an explicit version must not replace a v1 shim that appeared during the download.
+    verify_native_destination(&install_dir, &main_destination)?;
     let installed_binaries = install_binaries_atomically(&install_dir, &staged_binaries, true)?;
-    let held = previous::hold_if_older(
+    let held = previous::hold_if_older_named(
         &install_dir,
         current.as_deref(),
         Some(&release.tag_name),
         SystemClock.now_ms(),
+        &main_destination,
     );
 
     Ok(UpdateResult::Installed(InstallReport {
@@ -2117,6 +2205,283 @@ mod tests {
     fn release_bytes(tag: &str) -> Vec<u8> {
         let sha = "1".repeat(40);
         format!("\x1eouro-v2-build:{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e").into_bytes()
+    }
+
+    /// On Unix only a child opens the copy for writing. Otherwise a parallel test's fork can
+    /// inherit the writer until exec, and Linux refuses to run the copy (ETXTBSY).
+    fn copy_this_program(to: &Path) {
+        let this = std::env::current_exe().unwrap();
+        #[cfg(unix)]
+        {
+            let copied = Command::new("/bin/cp").arg(&this).arg(to).status().unwrap();
+            assert!(
+                copied.success(),
+                "copying to {} failed: {copied}",
+                to.display()
+            );
+        }
+        #[cfg(not(unix))]
+        std::fs::copy(&this, to).unwrap();
+    }
+
+    #[test]
+    fn either_native_update_name_replaces_and_rolls_back_only_itself() {
+        const CHILD: &str = "OURO_EITHER_NAME_UPDATE_FIXTURE";
+        const SELF: &str = "OURO_EITHER_NAME_SELF_REPLACEMENT";
+        if let Ok(expected) = std::env::var(CHILD) {
+            assert_eq!(current_main_binary().unwrap(), expected);
+            let target = current_target().unwrap();
+            let temporary = tempfile::tempdir().unwrap();
+            let executable = std::env::current_exe().unwrap();
+            let native_dir = default_install_dir().unwrap();
+            assert_eq!(
+                native_dir,
+                executable.canonicalize().unwrap().parent().unwrap()
+            );
+            let self_replacement = std::env::var_os(SELF).is_some();
+            let dir = if self_replacement {
+                native_dir.as_path()
+            } else {
+                temporary.path()
+            };
+            let destination = dir.join(&expected);
+            let old = if self_replacement {
+                std::fs::read(&executable).unwrap()
+            } else {
+                release_bytes("v2-2.0.1")
+            };
+            let new = release_bytes("v2-2.0.2");
+            if !self_replacement {
+                std::fs::write(&destination, &old).unwrap();
+            }
+            let other = if expected == target.main_binary_name() {
+                format!("ouro{}", target.exe_suffix)
+            } else {
+                target.main_binary_name()
+            };
+            let neighbour = dir.join(other);
+            std::fs::write(&neighbour, b"unrelated neighbouring program").unwrap();
+            let tag = "v2-2.0.2";
+            let archive_name = target.archive_name(tag);
+            let archive = build_mock_archive(
+                target,
+                tag,
+                &[("ouro-v2", &new), ("sense-mail", b"new sense")],
+            );
+            let sums_url = "https://example.invalid/SHA256SUMS.txt";
+            let asset_url = "https://example.invalid/archive";
+            let release = json!({
+                "tag_name": tag, "draft": false, "prerelease": false,
+                "assets": [
+                    {"name": archive_name, "browser_download_url": asset_url},
+                    {"name": CHECKSUMS_ASSET_NAME, "browser_download_url": sums_url}
+                ]
+            });
+            let transport = MockTransport {
+                json_map: {
+                    let mut releases = published(std::slice::from_ref(&release));
+                    releases.insert(
+                        format!("https://api.github.com/repos/{DEFAULT_REPO}/releases/tags/{tag}"),
+                        release.clone(),
+                    );
+                    releases
+                },
+                bytes_map: BTreeMap::from([
+                    (
+                        sums_url.into(),
+                        format!("{}  {archive_name}\n", sha256_hex(&archive)).into_bytes(),
+                    ),
+                    (asset_url.into(), archive),
+                ]),
+            };
+            // A first install from the unpacked release goes in under the running name too.
+            let unpacked = temporary.path().join("unpacked");
+            std::fs::create_dir(&unpacked).unwrap();
+            let sha = "1".repeat(40);
+            for name in ouro_core::build::release_binaries() {
+                let sense = match name {
+                    "ouro-v2" => String::new(),
+                    sense => format!("{sense}:"),
+                };
+                std::fs::write(
+                    unpacked.join(format!("{name}{}", target.exe_suffix)),
+                    format!(
+                        "\x1eouro-v2-build:{sense}{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e"
+                    ),
+                )
+                .unwrap();
+            }
+            let first = temporary.path().join("first");
+            let fresh = UpdateOptions {
+                current_version: tag.into(),
+                repo: DEFAULT_REPO.into(),
+                requested_version: None,
+                check_only: false,
+                install_dir: Some(first.clone()),
+                target,
+            };
+            let refusing = RunsOut(std::cell::Cell::new(0));
+            let UpdateResult::InstalledUnpacked(done) =
+                run_update_beside(&fresh, &refusing, Some(&unpacked), None).unwrap()
+            else {
+                panic!("the unpacked release should be installed");
+            };
+            assert_eq!(done.main, expected);
+            assert_eq!(
+                std::fs::read(first.join(&expected)).unwrap(),
+                std::fs::read(unpacked.join(target.main_binary_name())).unwrap()
+            );
+            assert_eq!(
+                first.join(target.main_binary_name()).exists(),
+                expected == target.main_binary_name()
+            );
+
+            let mut opts = UpdateOptions {
+                current_version: "v2-2.0.1".into(),
+                repo: DEFAULT_REPO.into(),
+                requested_version: self_replacement.then(|| tag.to_owned()),
+                check_only: true,
+                install_dir: Some(dir.to_path_buf()),
+                target,
+            };
+            let UpdateResult::Check(check) = run_update(&opts, &transport).unwrap() else {
+                panic!("expected check");
+            };
+            if !self_replacement {
+                assert_eq!(check.current_version, "v2-2.0.1");
+            }
+            assert!(check.update_available);
+            assert_eq!(std::fs::read(&destination).unwrap(), old);
+            opts.check_only = false;
+            let UpdateResult::Installed(installed) = run_update(&opts, &transport).unwrap() else {
+                panic!("expected install");
+            };
+            assert!(installed.installed_binaries.contains(&expected));
+            assert_eq!(std::fs::read(&destination).unwrap(), new);
+            assert_eq!(
+                std::fs::read(&neighbour).unwrap(),
+                b"unrelated neighbouring program"
+            );
+            assert_eq!(
+                std::fs::read(previous::folder(dir).join(&expected)).unwrap(),
+                old
+            );
+            assert_eq!(current_main_binary().unwrap(), expected);
+            assert_eq!(default_install_dir().unwrap(), native_dir);
+            if !self_replacement {
+                assert_eq!(
+                    previous::kept(dir).unwrap().tag.as_deref(),
+                    Some("v2-2.0.1")
+                );
+            }
+            previous::put_back(dir, true).unwrap();
+            assert_eq!(std::fs::read(&destination).unwrap(), old);
+            assert_eq!(current_main_binary().unwrap(), expected);
+            if self_replacement {
+                assert!(
+                    previous::hold_if_older(dir, Some("v2-2.0.2"), Some("v2-2.0.1"), 1000)
+                        .unwrap()
+                        .is_some()
+                );
+            }
+            previous::put_back(dir, true).unwrap();
+            assert_eq!(std::fs::read(&destination).unwrap(), new);
+            assert_eq!(
+                std::fs::read(&neighbour).unwrap(),
+                b"unrelated neighbouring program"
+            );
+            if expected == format!("ouro{}", target.exe_suffix) {
+                std::fs::write(&destination, b"v1 shim or unrelated program").unwrap();
+                opts.requested_version = Some(tag.into());
+                let mut transport = transport;
+                transport.json_map.insert(
+                    format!("https://api.github.com/repos/{DEFAULT_REPO}/releases/tags/{tag}"),
+                    release,
+                );
+                assert!(
+                    run_update(&opts, &transport)
+                        .unwrap_err()
+                        .contains("not a verified native v2")
+                );
+                assert_eq!(
+                    std::fs::read(&destination).unwrap(),
+                    b"v1 shim or unrelated program"
+                );
+                std::fs::write(&destination, &old).unwrap();
+                let racing = Racing(
+                    &transport,
+                    destination.clone(),
+                    b"new unrelated program".to_vec(),
+                );
+                assert!(
+                    run_update(&opts, &racing)
+                        .unwrap_err()
+                        .contains("not a verified native v2")
+                );
+                assert_eq!(
+                    std::fs::read(&destination).unwrap(),
+                    b"new unrelated program"
+                );
+            }
+            return;
+        }
+        for (name, self_replacement) in [
+            ("ouro", false),
+            ("ouro-v2", false),
+            ("ouro", true),
+            ("ouro-v2", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let filename = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+            let executable = dir.path().join(&filename);
+            copy_this_program(&executable);
+            let mut child = Command::new(&executable);
+            child
+                .args([
+                    "--exact",
+                    "updater::tests::either_native_update_name_replaces_and_rolls_back_only_itself",
+                    "--nocapture",
+                ])
+                .env(CHILD, &filename);
+            if self_replacement {
+                child.env(SELF, "true");
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{filename}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let native = dir.path().join("native");
+            let links = dir.path().join("links");
+            std::fs::create_dir(&native).unwrap();
+            std::fs::create_dir(&links).unwrap();
+            let executable = native.join("ouro-v2");
+            copy_this_program(&executable);
+            let link = links.join("ouro");
+            std::os::unix::fs::symlink(&executable, &link).unwrap();
+            let output = Command::new(&link)
+                .args([
+                    "--exact",
+                    "updater::tests::either_native_update_name_replaces_and_rolls_back_only_itself",
+                ])
+                .env(CHILD, "ouro-v2")
+                .env(SELF, "true")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(std::fs::read_link(&link).unwrap(), executable);
+        }
     }
 
     struct MockTransport {
