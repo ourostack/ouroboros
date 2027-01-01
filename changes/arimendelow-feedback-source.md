@@ -1,0 +1,1 @@
+Agents can now save what someone corrected or loved with `record_feedback`. It keeps their exact message with the one thing they meant, who could read it and how long it applies. A slip leaves no lesson. If a tool, default or check can prevent the mistake, the agent opens a local issue instead.

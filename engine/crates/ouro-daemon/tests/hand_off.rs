@@ -2609,6 +2609,7 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
                 "send_message",
                 "voice_call",
                 "rest",
+                "record_feedback",
                 "schedule_task",
                 "read_file",
                 "grep",

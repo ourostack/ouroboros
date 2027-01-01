@@ -68,6 +68,11 @@ fn calls() -> Vec<(&'static str, Value)> {
         ("view_image", json!({"path": "dot.png"})),
         ("voice_call", json!({"to": "+15550142", "opening": "Hi!"})),
         ("whereabouts", json!({"friend_id": "friend-pat"})),
+        (
+            "record_feedback",
+            json!({"about":"The cover", "kind":"praise", "message":"cover",
+                "did":"Drew the cover", "lasts":"once"}),
+        ),
     ]
 }
 
@@ -104,7 +109,7 @@ fn bundle(dir: &Path) -> std::path::PathBuf {
     );
     write(
         "friends/friend-pat.json",
-        br#"{"id":"friend-pat","name":"Pat","trustLevel":"family","kind":"human"}"#,
+        br#"{"id":"friend-pat","name":"Pat","trustLevel":"family","kind":"human","externalIds":[{"provider":"imessage","externalId":"pat@example.test"}]}"#,
     );
     root
 }
@@ -138,13 +143,38 @@ fn answers<'a>(calls: impl Iterator<Item = (&'a str, &'a Value)>) -> Vec<String>
     let answer = |(n, (tool, input)): (usize, (&str, &Value))| {
         clock.advance(1_000);
         let session = format!("pat-{n}");
+        if tool == "record_feedback" {
+            let store = daemon.arc_store().unwrap();
+            let payload = json!({"session":session, "params":{
+                "idempotency_key":"cover", "transport":"imessage", "conversation_id":session,
+                "sender_external_id":"pat@example.test", "sent_at":clock.now_ms(),
+                "content_blocks":[{"kind":"text","text":"I love the cover!"}],
+                "transport_meta":{"message_id":"cover"}
+            }});
+            store
+                .record_inbound(
+                    &ouro_arc::InboundEvent {
+                        idempotency_key: "imessage:imessage:cover",
+                        transport: "imessage",
+                        payload: &payload,
+                    },
+                    clock.now_ms(),
+                )
+                .unwrap();
+            store.complete_turn("imessage:imessage:cover").unwrap();
+        }
         let mut req = TurnRequest::new(&session, &format!("/tool {tool} {input}"));
         req.transport = Some("imessage".into());
         req.friend_id = Some("friend-pat".into());
         req.trust = Trust::Family;
         daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
         // The stand-in's reply shows only the start of what the tool said.
-        let (said, _) = crate::scheduler::last_tool_result_for_session(&root, &session);
+        let (said, failed) = crate::scheduler::last_tool_result_for_session(&root, &session);
+        if tool == "record_feedback" {
+            assert!(!failed, "{said}");
+            let receipt: Value = serde_json::from_str(&said).unwrap();
+            assert!(root.join(receipt["saved"].as_str().unwrap()).is_file());
+        }
         // A tool that reads the chat back quotes the call itself.
         let quoted = json!(input.to_string()).to_string();
         let said = said
