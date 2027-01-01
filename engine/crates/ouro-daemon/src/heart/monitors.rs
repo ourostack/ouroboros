@@ -1339,8 +1339,12 @@ pub(crate) fn assigned_steps(arc: &ArcStore, task: &ScheduledTask) -> Vec<String
         _ if super::hand_off::is_job(&task.id) => task
             .prompt
             .split_once("\n\nThe job:")
-            .and_then(|(_, job)| job.split_once("\nDone means: "))
-            .map_or(task.prompt.as_str(), |(job, _)| job),
+            .map_or(task.prompt.as_str(), |(_, envelope)| {
+                let job = envelope
+                    .split_once("\nWhat they asked, in their words:\n")
+                    .map_or(envelope, |(job, _)| job);
+                job.rsplit_once("\nDone means: ").map_or(job, |(job, _)| job)
+            }),
         _ => &task.prompt,
     };
     obligations::step_refs(brief).map(str::to_owned).collect()

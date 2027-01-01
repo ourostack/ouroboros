@@ -660,16 +660,20 @@ fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
     // The executed request, not today's editable task prompt, proves what the helper took on.
     let past = arc.find_payload(
         "SELECT json_group_array(json_object(
-            'key', t.inbound_key,
+            'stepped', json_extract(i.payload, '$.stepped'),
+            'refused', f.value,
             'session', json_extract(i.payload, '$.session'),
             'trust', json_extract(i.payload, '$.trust'),
             'message', json_extract(i.payload, '$.message'),
             'assigned', json_extract(i.payload, '$.scheduled_steps')))
          FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+         LEFT JOIN control_flags f ON f.name = 'turn-refused:' || t.inbound_key
+             AND f.value = 1 AND t.status = 'completed'
          WHERE t.status != 'pending'
-           AND json_extract(i.payload, '$.stepped') > 0
-           AND (instr(json_extract(i.payload, '$.message'), 'Promise-Step: ') > 0
-                OR json_array_length(i.payload, '$.scheduled_steps') > 0)
+           AND ((json_extract(i.payload, '$.stepped') > 0
+                 AND (instr(json_extract(i.payload, '$.message'), 'Promise-Step: ') > 0
+                      OR json_array_length(i.payload, '$.scheduled_steps') > 0))
+                OR (f.value = 1 AND json_extract(i.payload, '$.session') GLOB 'scheduled:handoff-*'))
            AND (instr(json_extract(i.payload, '$.session'), ':') = 0
              OR json_extract(i.payload, '$.session') GLOB 'scheduled:*')
            AND json_extract(i.payload, '$.session') NOT GLOB 'scheduled:promise-carry-*'
@@ -680,9 +684,18 @@ fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
         .as_ref()
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    let keys: Vec<_> = turns.iter().filter_map(|t| t["key"].as_str()).collect();
-    let refused = arc.refused_keys(&keys)?;
+    // One job can run several times. A refusal before the next tool still stops the
+    // work it began earlier, but cannot establish a new assignment.
+    let refused_jobs: BTreeSet<_> = turns
+        .iter()
+        .filter(|t| t["refused"] == 1)
+        .filter_map(|t| t["session"].as_str())
+        .filter(|s| s.starts_with("scheduled:handoff-"))
+        .collect();
     for turn in turns {
+        if turn["stepped"].as_u64().unwrap_or(0) == 0 {
+            continue;
+        }
         let (Some(session), Some(brief), Some(trust)) = (
             turn["session"].as_str(),
             turn["message"].as_str(),
@@ -690,7 +703,7 @@ fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
         ) else {
             continue;
         };
-        let stopped = turn["key"].as_str().is_some_and(|k| refused.contains(k));
+        let stopped = turn["refused"] == 1;
         let assignments = if let Some(assigned) = turn["assigned"].as_array() {
             assigned
                 .iter()
@@ -725,6 +738,12 @@ fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
                 .or_default()
                 .add(trust, session.into(), stopped);
         }
+    }
+    for proof in begun.values_mut() {
+        proof.refused |= proof
+            .sessions
+            .iter()
+            .any(|session| refused_jobs.contains(session.as_str()));
     }
     Ok(begun)
 }
@@ -997,7 +1016,10 @@ fn covered(
             .values()
             .any(|turn| turn.promise_steps.iter().any(|key| keys.contains(key)))
         || daemon.copies().is_some_and(|copies| {
-            copies.handoffs().iter().any(|(_, key)| keys.contains(key))
+            copies
+                .handoffs(over)
+                .iter()
+                .any(|(_, key)| keys.contains(key))
                 || sessions
                     .iter()
                     .any(|session| copies.session_running(session))
@@ -1207,13 +1229,14 @@ pub(crate) fn bind_reminder(
     Ok(())
 }
 
-/// A receipt on another copy can precede the local promise update.
+/// A receipt or a superseding revision retires only the warning for the old result.
 pub(crate) fn reported(arc: &ArcStore, reports: &BTreeMap<String, u64>) -> ouro_arc::Result<bool> {
     for (id, version) in reports {
         if let Some(ask) = arc.get_record(KIND_OBLIGATIONS, id)?
-            && report_version(&ask) == *version
-            && ask.body["status"] == "kept"
-            && ask.body["told"].is_string()
+            && (report_version(&ask) > *version
+                || (report_version(&ask) == *version
+                    && ask.body["status"] == "kept"
+                    && ask.body["told"].is_string()))
         {
             continue;
         }
@@ -1221,7 +1244,7 @@ pub(crate) fn reported(arc: &ArcStore, reports: &BTreeMap<String, u64>) -> ouro_
             return Ok(false);
         };
         let state: Carry = serde_json::from_value(record.body)?;
-        if !state.closed || state.report_version != *version {
+        if state.report_version < *version || (state.report_version == *version && !state.closed) {
             return Ok(false);
         }
     }
@@ -3217,6 +3240,7 @@ mod tests {
             );
             job.status = "completed".into();
             w.arc.create_scheduled_task(&job).unwrap();
+            assert_eq!(monitors::assigned_steps(&w.arc, &job), ["proof#1"]);
             w.arc
                 .put_record(
                     ouro_arc::KIND_HAND_OFFS,
@@ -3251,6 +3275,40 @@ mod tests {
         peer.take_from(&w);
         assert_eq!(scan(&peer.daemon).unwrap(), 0);
         assert!(peer.wakes().is_empty());
+    }
+
+    #[test]
+    fn handoff_refusal_on_resuming_stops_the_work_on_both_copies() {
+        let w = World::new();
+        let peer = World::new();
+        let session = "scheduled:handoff-print";
+        let task = w.task("handoff-print", "running", Some(NOW));
+        w.began(session, Trust::Family);
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        peer.take_from(&w);
+        let payload = json!({
+            "session":session, "trust":"family", "message":"The answer is here.",
+            "scheduled_steps":["proof#1"]
+        });
+        w.arc
+            .record_inbound(
+                &InboundEvent {
+                    transport: "scheduler",
+                    idempotency_key: "next-try",
+                    payload: &payload,
+                },
+                NOW,
+            )
+            .unwrap();
+        w.arc.begin_turn("next-try", 3, NOW).unwrap();
+        w.arc
+            .refuse_turn("next-try", "safety", None, &[], &Default::default(), NOW)
+            .unwrap();
+        w.arc.cancel_scheduled_task(&task.id).unwrap();
+        scan(&w.daemon).unwrap();
+        peer.take_from(&w);
+        scan(&peer.daemon).unwrap();
+        assert!(w.wakes().is_empty() && peer.wakes().is_empty());
     }
 
     #[test]
@@ -3354,6 +3412,29 @@ mod tests {
         scan(&w.daemon).unwrap();
         assert!(warning().is_none());
         assert!(hand_off::unheard(&w.arc).is_empty());
+        let mut correction = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        correction.body["told"] = json!(false);
+        correction.body["outcomeRevision"] = json!(1);
+        correction.body["latestNote"] = json!("Corrected fare");
+        w.arc
+            .cas_update(
+                KIND_OBLIGATIONS,
+                "proof",
+                correction.generation,
+                &correction.body,
+            )
+            .unwrap();
+        scan(&w.daemon).unwrap();
+        assert!(warning().is_none());
+        assert!(hand_off::unheard(&w.arc).is_empty());
+        let wakes = w.wakes();
+        let mut active = wakes.iter().filter(|task| task.enabled);
+        assert!(active.next().unwrap().prompt.contains("Corrected fare"));
+        assert!(active.next().is_none());
     }
 
     #[test]

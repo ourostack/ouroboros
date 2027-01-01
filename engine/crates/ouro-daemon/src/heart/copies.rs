@@ -158,6 +158,9 @@ struct Note {
     /// including while it waits for an answer without a running turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     handoff_steps: Vec<String>,
+    /// A future timer is not a running resolver when a step's wait has ended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    handoff_timers: Vec<(String, u64)>,
     /// Chats where it asked for an approval that is still open.
     #[serde(default)]
     asking: Vec<String>,
@@ -1196,17 +1199,24 @@ impl Copies {
         // The job's own timers stay here, but live assignments must reach the other copies.
         let owned = crate::heart::hand_off::owned(store, &tasks).map_err(err)?;
         let elsewhere = store.elsewhere();
-        let handoff_steps = tasks
-            .iter()
-            .filter(|task| {
-                (super::hand_off::is_untold(store, task) && task.status != "cancelled")
-                    || (owned.contains(&task.id)
-                        && !elsewhere(task.machine_id.as_deref())
-                        && !watches.contains(&task.id)
-                        && monitors::live_on_board(task, None, false))
-            })
-            .flat_map(|task| monitors::assigned_steps(store, task))
-            .collect();
+        let mut handoff_steps = Vec::new();
+        let mut handoff_timers = Vec::new();
+        for task in &tasks {
+            if super::hand_off::is_untold(store, task) && task.status != "cancelled" {
+                handoff_steps.extend(monitors::assigned_steps(store, task));
+            } else if owned.contains(&task.id)
+                && !elsewhere(task.machine_id.as_deref())
+                && !watches.contains(&task.id)
+                && monitors::live_on_board(task, None, false)
+            {
+                let steps = monitors::assigned_steps(store, task);
+                if task.status == "running" {
+                    handoff_steps.extend(steps);
+                } else if let Some(at) = task.next_run_ms {
+                    handoff_timers.extend(steps.into_iter().map(|key| (key, at)));
+                }
+            }
+        }
         // A watch or a handed-off job is told of only by its own machine.
         tasks.retain(|t| {
             !paused_here(t)
@@ -1274,6 +1284,7 @@ impl Copies {
             task_sources: store.task_sources(&tasks).map_err(err)?,
             promise_carries: super::obligations::carry::share(store).map_err(err)?,
             handoff_steps,
+            handoff_timers,
             tasks,
             handed,
             holding: store.held_reminders().map_err(err)?,
@@ -1790,16 +1801,23 @@ impl Copies {
         up.flat_map(on).collect()
     }
 
-    pub(crate) fn handoffs(&self) -> Vec<(String, String)> {
+    pub(crate) fn handoffs(&self, wait_over: bool) -> Vec<(String, String)> {
         let now = self.clock.now_ms();
         lock(&self.state)
             .peers
             .values()
             .filter(|peer| peer.alive(now))
             .flat_map(|peer| {
+                let timers = peer
+                    .note
+                    .handoff_timers
+                    .iter()
+                    .filter(move |(_, at)| !wait_over || *at <= now)
+                    .map(|(key, _)| key);
                 peer.note
                     .handoff_steps
                     .iter()
+                    .chain(timers)
                     .map(|key| (peer.note.name.clone(), key.clone()))
             })
             .collect()
@@ -2993,7 +3011,7 @@ fn a_job_waiting_for_an_answer_is_covered_only_while_its_home_is_live() {
         }
         assert_eq!(
             linked,
-            here.handoffs()
+            here.handoffs(false)
                 .contains(&("studio".into(), "paper#1".into()))
         );
         linked

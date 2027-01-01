@@ -519,7 +519,7 @@ impl View<'_> {
         }
         let mut remote_jobs = BTreeMap::<_, BTreeSet<_>>::new();
         if let Some(copies) = self.copies {
-            for (on, key) in copies.handoffs() {
+            for (on, key) in copies.handoffs(false) {
                 let job = format!("job on {on}");
                 if let Some(id) = mark(&key, job.clone()) {
                     remote_jobs.entry(id).or_default().insert(job);

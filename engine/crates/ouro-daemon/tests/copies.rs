@@ -2053,6 +2053,64 @@ fn two_copies_start_one_follow_up_without_using_the_resolvers_only_thread_slot()
 }
 
 #[test]
+fn two_copies_start_one_follow_up_when_a_row_expires_before_a_job_timer() {
+    let w = World::new();
+    let (home, peer) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&home, &peer]);
+    let timer = home.store.wake_task(
+        "fare-check".into(),
+        "Check".into(),
+        "Promise-Step: proof#1".into(),
+        "own",
+        T0 + 90 * MINUTE,
+    );
+    home.store.create_scheduled_task(&timer).unwrap();
+    home.store
+        .put_record(
+            ouro_arc::KIND_HAND_OFFS,
+            "handoff-compare",
+            &json!({"own":[timer.id]}),
+        )
+        .unwrap();
+    for _ in 0..4 {
+        w.clock.advance(15 * SECOND);
+        home.copies.beat();
+        peer.copies.beat();
+    }
+    peer.copies.take_in_tasks().unwrap();
+    assert!(peer.store.get_scheduled_task(&timer.id).unwrap().is_none());
+    peer.store
+        .put_record(
+            ouro_arc::KIND_OBLIGATIONS,
+            "proof",
+            &json!({
+                "status":"asked", "words":"Check fares.",
+                "steps":[{"step":"compare","keptBy":"prints/check-proof#proof"}]
+            }),
+        )
+        .unwrap();
+    let card = w.root("studio").join("desk/prints/check-proof");
+    std::fs::create_dir_all(&card).unwrap();
+    let check = |date: &str| {
+        std::fs::write(card.join("task.md"), format!(
+            "---\nstatus: processing\n---\n## Steps\n\n| Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n| proof | - | - | blocked | waits for {date} |\n"
+        )).unwrap();
+        let mut turn = TurnRequest::new("fare-helper", "Promise-Step: proof#1");
+        turn.trust = Trust::Own;
+        peer.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        peer.store
+            .list_scheduled_tasks()
+            .unwrap()
+            .iter()
+            .filter(|t| t.id.starts_with("promise-carry-"))
+            .count()
+    };
+    assert_eq!(check("2028-01-01"), 0);
+    assert_eq!(check("2026-12-01"), 1);
+    assert_eq!(check("2026-12-01"), 1);
+}
+
+#[test]
 fn two_copies_start_one_follow_up_only_after_a_remote_expiry_resolver_is_lost() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
