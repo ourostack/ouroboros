@@ -1017,9 +1017,9 @@ fn covered(
             .any(|turn| turn.promise_steps.iter().any(|key| keys.contains(key)))
         || daemon.copies().is_some_and(|copies| {
             copies
-                .handoffs(over)
+                .handoffs()
                 .iter()
-                .any(|(_, key)| keys.contains(key))
+                .any(|(_, key, at)| keys.contains(key) && (!over || at.is_none_or(|t| t <= now)))
                 || sessions
                     .iter()
                     .any(|session| copies.session_running(session))

@@ -2085,6 +2085,7 @@ fn two_copies_start_one_follow_up_when_a_row_expires_before_a_job_timer() {
             "proof",
             &json!({
                 "status":"asked", "words":"Check fares.",
+                "origin":{"friendId":"asker", "key":"imessage:synthetic-chat"},
                 "steps":[{"step":"compare","keptBy":"prints/check-proof#proof"}]
             }),
         )
@@ -2095,9 +2096,11 @@ fn two_copies_start_one_follow_up_when_a_row_expires_before_a_job_timer() {
         std::fs::write(card.join("task.md"), format!(
             "---\nstatus: processing\n---\n## Steps\n\n| Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n| proof | - | - | blocked | waits for {date} |\n"
         )).unwrap();
+        w.clock.advance(SECOND);
         let mut turn = TurnRequest::new("fare-helper", "Promise-Step: proof#1");
         turn.trust = Trust::Own;
-        peer.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        let result = peer.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        assert_eq!(result.status, "completed");
         peer.store
             .list_scheduled_tasks()
             .unwrap()

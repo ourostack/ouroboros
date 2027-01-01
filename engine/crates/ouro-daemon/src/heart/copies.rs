@@ -1801,7 +1801,8 @@ impl Copies {
         up.flat_map(on).collect()
     }
 
-    pub(crate) fn handoffs(&self, wait_over: bool) -> Vec<(String, String)> {
+    /// The home, step and, for a timer that has not started, the time it is due.
+    pub(crate) fn handoffs(&self) -> Vec<(String, String, Option<u64>)> {
         let now = self.clock.now_ms();
         lock(&self.state)
             .peers
@@ -1812,13 +1813,13 @@ impl Copies {
                     .note
                     .handoff_timers
                     .iter()
-                    .filter(move |(_, at)| !wait_over || *at <= now)
-                    .map(|(key, _)| key);
+                    .map(|(key, at)| (key, Some(*at)));
                 peer.note
                     .handoff_steps
                     .iter()
+                    .map(|key| (key, None))
                     .chain(timers)
-                    .map(|key| (peer.note.name.clone(), key.clone()))
+                    .map(|(key, at)| (peer.note.name.clone(), key.clone(), at))
             })
             .collect()
     }
@@ -3011,8 +3012,8 @@ fn a_job_waiting_for_an_answer_is_covered_only_while_its_home_is_live() {
         }
         assert_eq!(
             linked,
-            here.handoffs(false)
-                .contains(&("studio".into(), "paper#1".into()))
+            here.handoffs()
+                .contains(&("studio".into(), "paper#1".into(), None))
         );
         linked
     };
@@ -3032,6 +3033,87 @@ fn a_job_waiting_for_an_answer_is_covered_only_while_its_home_is_live() {
         )
         .unwrap();
     assert!(!hearing(false));
+}
+
+#[test]
+fn a_remote_job_timer_is_still_set_not_running_when_the_row_wait_ends() {
+    use crate::proprioception::{now_board::View, steering::Steering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_797_777_000_000;
+    let (here, peer) = test_copies(&dir, now);
+    let card = here.place.bundle.join("desk/print/leaflet");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(
+        card.join("task.md"),
+        "---\nstatus: processing\n---\n## Steps\n\n| Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n| proof | - | - | blocked | waits for 2026-12-01 |\n",
+    )
+    .unwrap();
+    here.store
+        .put_record(
+            ouro_arc::KIND_OBLIGATIONS,
+            "paper",
+            &json!({
+                "status":"asked", "words":"Print it", "origin":{"friendId":"pat"},
+                "steps":[{"step":"print","keptBy":"print/leaflet#proof"}]
+            }),
+        )
+        .unwrap();
+    let mut timer = peer.store.wake_task(
+        "print-check".into(),
+        "Check".into(),
+        "Promise-Step: paper#1".into(),
+        "family",
+        now + 60_000,
+    );
+    let generation = peer.store.create_scheduled_task(&timer).unwrap();
+    peer.store
+        .put_record(
+            ouro_arc::KIND_HAND_OFFS,
+            "handoff-paper",
+            &json!({"own":[timer.id]}),
+        )
+        .unwrap();
+    let steering = Steering::new(Default::default(), Default::default());
+    let view = View {
+        arc: &here.store,
+        bundle_root: &here.place.bundle,
+        steering: &steering,
+        session: "cli:reader",
+        friend_id: None,
+        whole: true,
+        copies: Some(&here),
+        hours: 3,
+    };
+    for running in [false, true] {
+        if running {
+            timer.status = "running".into();
+            peer.store
+                .cas_update(KIND_SCHEDULED_TASKS, &timer.id, generation, &json!(timer))
+                .unwrap();
+        }
+        {
+            let note = peer.note(now, false).unwrap();
+            let mut state = lock(&here.state);
+            state.read_ms = now;
+            state.settle_until = now;
+            state
+                .peers
+                .insert("studio".into(), Peer::new(note, now, None));
+        }
+        for text in [
+            view.board(now, None).render().unwrap(),
+            view.every_promise(Some("pat"), now).unwrap(),
+        ] {
+            assert!(text.contains("what this waited for has happened"), "{text}");
+            assert_eq!(text.contains("On it: job on studio"), running, "{text}");
+            assert_eq!(
+                text.contains("still set: task on studio"),
+                !running,
+                "{text}"
+            );
+        }
+    }
 }
 
 #[test]
