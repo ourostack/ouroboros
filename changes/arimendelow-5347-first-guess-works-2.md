@@ -1,0 +1,3 @@
+- Command-specific help and refusal guidance make sessions, obligations, and friction reports easier to use; familiar session and obligation selectors also work through `ouro`.
+- `ouro-v2 memory search` and `ouro memory search` also find words in the messages people sent an agent and those it sent on a channel, and say how to read each one whole and, if known, who sent it. They used to search only what the agent had written down. Its answers in a terminal or coding tool still aren't searched.
+- Obligation lists accept limits up to 200 and say when more promises remain. Showing a specific message still takes precedence over showing a session.

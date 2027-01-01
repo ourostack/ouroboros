@@ -2,7 +2,7 @@
 //! bundles: what each prints as text and as `outcome/1` JSON, how each refuses, and that a secret
 //! in a memory, a promise, a conversation or a typed word never reaches the output.
 
-use ouro_arc::{ArcStore, InboundEvent, MEMORY_KINDS, bundle_db_path};
+use ouro_arc::{ArcStore, InboundEvent, MEMORY_KINDS, SideEffectAttempt, bundle_db_path};
 use ouro_cli::ax::validate_outcome;
 use ouro_cli::{EXIT_DONE, EXIT_ERROR, EXIT_USAGE, Output, run};
 use ouro_core::{ContentBlock, Message};
@@ -281,7 +281,7 @@ fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
     let obligations = command("obligations");
     assert_eq!(
         obligations["usage"],
-        "ouro-v2 obligations [--bundle <bundle>] [--agent <agent>] [--show <promise-id>] [--status pending|closed|all] [--friend <friend>] [--limit <N>]"
+        "ouro-v2 obligations [--bundle <bundle>] [--agent <agent>] [--show <promise-id>] [--status pending|closed|all] [--friend <friend>] [--to <friend>] [--all] [--limit <N>]"
     );
     assert_eq!(obligations["aliases"], json!(["promises"]));
     assert_eq!(obligations["readOnly"], true);
@@ -304,7 +304,7 @@ fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
     let sessions = command("sessions");
     assert_eq!(
         sessions["usage"],
-        "ouro-v2 sessions [--bundle <bundle>] [--agent <agent>] [--show <session-id>] [--message <message-id>] [--limit <N>]"
+        "ouro-v2 sessions [<session-id>] [--bundle <bundle>] [--agent <agent>] [--show <session-id>] [--session <session-id>] [--message <message-id>] [--limit <N>]"
     );
     assert_eq!(sessions["readOnly"], true);
     assert_eq!(
@@ -343,6 +343,37 @@ fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
                 .any(|line| line.starts_with(&format!("{name} "))),
             "{text}"
         );
+    }
+}
+
+#[test]
+fn first_guess_session_and_obligation_selectors_work_and_reject_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    seed_memory(&root);
+    save_session(&root, "texts-sam", &coffee_chat(), JUN_2026);
+    let b = root.to_str().unwrap();
+    let (_, expected) = call_json(&["sessions", "--show", "texts-sam", "--bundle", b]);
+    for selector in [&["texts-sam"][..], &["--session", "texts-sam"]] {
+        let mut args = vec!["sessions"];
+        args.extend_from_slice(selector);
+        args.extend_from_slice(&["--bundle", b]);
+        let (out, result) = call_json(&args);
+        assert_eq!(out.exit, EXIT_DONE);
+        assert_eq!(result["data"], expected["data"]);
+    }
+    let (out, result) = call_json(&["obligations", "--all", "--to", "Sam", "--bundle", b]);
+    assert_eq!(out.exit, EXIT_DONE);
+    assert_eq!(ids(&result["data"]["obligations"]), ["obl-book"]);
+    for args in [
+        &["sessions", "texts-sam", "--show", "other"][..],
+        &["sessions", "--session", "texts-sam", "--show", "other"],
+        &["obligations", "--all", "--status", "pending"],
+        &["obligations", "--all=false"],
+        &["obligations", "--all=garbage"],
+        &["obligations", "--to", "Sam", "--friend", "jordan"],
+    ] {
+        assert_eq!(call(args).exit, EXIT_USAGE, "{args:?}");
     }
 }
 
@@ -458,6 +489,193 @@ fn memory_search_ranks_cites_and_redacts_as_look_up_does() {
     );
 }
 
+/// Sam's text about the hens arrives over A2A, as in the job where agents searched for `hens` and
+/// were told nothing matched.
+#[test]
+fn memory_search_finds_words_anywhere_in_a_message_and_says_how_to_read_it_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    write(
+        &root,
+        "friends/sam.json",
+        &json!({
+            "id": "sam",
+            "name": "Sam",
+            "trustLevel": "friend",
+            "externalIds": [{"provider": "a2a", "externalId": "sam-phone", "linkedAt": "2026-01-01T00:00:00Z"}],
+        })
+        .to_string(),
+    );
+    let b = root.to_str().unwrap();
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let deliver = |id: &str, chat: &str, sender: &str, text: &str, secs: u64| {
+        let key = format!("a2a:{chat}:{id}");
+        let payload = json!({"session": chat, "params": {
+            "transport": "a2a",
+            "conversation_id": chat,
+            "sender_external_id": sender,
+            "content_blocks": [{"kind": "text", "text": text}],
+            "transport_meta": {"message_id": id},
+        }});
+        let event = InboundEvent {
+            idempotency_key: &key,
+            transport: "a2a",
+            payload: &payload,
+        };
+        store.record_inbound(&event, secs * 1000).unwrap();
+    };
+    let long = format!(
+        "Notes for the week.\n\n{}Please shut the Hens in before dark.\n",
+        "Water the tomatoes, then sweep the porch.\n".repeat(200)
+    );
+    deliver("m1", "sam-chat", "sam-phone", &long, JAN_2026);
+
+    let (out, v) = call_json(&["memory", "search", "hens", "--bundle", b]);
+    assert_eq!(out.exit, EXIT_DONE);
+    assert_eq!(v["summary"], "1 message matches `hens`");
+    let data = &v["data"];
+    assert_eq!(data["hit_count"], 0);
+    assert_eq!(data["message_count"], 1);
+    assert_eq!(data["more_messages"], false);
+    let message = &data["messages"][0];
+    assert_eq!(message["session"], "sam-chat");
+    assert_eq!(message["from"], "Sam");
+    assert_eq!(message["at"], "2026-01-01T00:00:00Z");
+    let excerpt = message["excerpt"].as_str().unwrap();
+    assert!(
+        excerpt.starts_with("...") && excerpt.ends_with("Please shut the Hens in before dark."),
+        "{excerpt}"
+    );
+    let whole = message["whole"].as_str().unwrap();
+    // A Windows path is quoted for the shell.
+    let words: Vec<&str> = whole
+        .split(' ')
+        .skip(1)
+        .map(|word| word.trim_matches('\''))
+        .collect();
+    assert_eq!(call(&words).stdout, long);
+    let text = call(&["memory", "search", "hens", "--bundle", b]).stdout;
+    assert!(
+        text.starts_with("1 message matches `hens`, newest first:\n  [message 2026-01-01] from Sam in session `sam-chat`\n"),
+        "{text}"
+    );
+    assert!(text.contains(excerpt), "{text}");
+    assert!(text.contains(&format!("      whole: {whole}\n")), "{text}");
+
+    // What the agent sent counts, and a sender no friend has goes by their id.
+    store
+        .begin_side_effect_with_payload(
+            &SideEffectAttempt {
+                idempotency_key: "out:reply",
+                action: "sense.outbound",
+                digest: "d",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &json!({"transport": "a2a", "conversation_id": "sam-chat", "text": "The hens are in.", "kind": "message"}),
+            None,
+            JAN_2026 * 1000 + 1,
+        )
+        .unwrap();
+    let receipt = json!({"delivered_at": JAN_2026 * 1000 + 1, "external_message_id": "r1"});
+    store
+        .record_receipt("out:reply", &receipt, JAN_2026 * 1000 + 1)
+        .unwrap();
+    deliver(
+        "m2",
+        "pat-chat",
+        "pat-phone",
+        &format!("The hens' door code is {GITHUB_TOKEN}"),
+        JUN_2026,
+    );
+    let (_, v) = call_json(&["memory", "search", "HENS", "--bundle", b]);
+    let messages = v["data"]["messages"].as_array().unwrap();
+    let from: Vec<&str> = messages
+        .iter()
+        .map(|m| m["from"].as_str().unwrap())
+        .collect();
+    assert_eq!(from, ["pat-phone", "mem-agent", "Sam"]);
+    assert_eq!(
+        messages[0]["excerpt"],
+        "The hens' door code is [REDACTED:github]"
+    );
+    assert_no_secret(&v.to_string());
+    let (_, v) = call_json(&["memory", "search", "abcdefghijkl", "--bundle", b]);
+    assert_no_secret(&v.to_string());
+
+    // --limit caps messages too, and the reply says there are more.
+    let (_, v) = call_json(&["memory", "search", "hens", "--limit", "1", "--bundle", b]);
+    assert_eq!(v["data"]["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(v["data"]["more_messages"], true);
+    let text = call(&["memory", "search", "hens", "--limit", "1", "--bundle", b]).stdout;
+    assert!(
+        text.contains("  … and more messages; `--limit 30` shows up to 30\n"),
+        "{text}"
+    );
+    for i in 0..30 {
+        deliver(
+            &format!("n{i}"),
+            "pat-chat",
+            "pat-phone",
+            "hens again",
+            JUN_2026 + i,
+        );
+    }
+    let text = call(&["memory", "search", "hens", "--limit", "30", "--bundle", b]).stdout;
+    assert!(
+        text.contains("  … and more messages; add a word to narrow them\n"),
+        "{text}"
+    );
+
+    // Every word has to be there, and only where a word starts.
+    let text = call(&["memory", "search", "hens", "kayak", "--bundle", b]).stdout;
+    assert_eq!(
+        text,
+        "nothing matches `hens kayak`; try other words, or fewer, since a message is found only when it has them all\n"
+    );
+    let text = call(&["memory", "search", "ens", "--bundle", b]).stdout;
+    assert_eq!(text, "nothing matches `ens`; try other words\n");
+
+    // A coding tool's message has no sender's id, but its session says whose it is.
+    let payload = json!({"session": "mcp:sam:tool", "message": "Is the canoe dry?"});
+    let event = InboundEvent {
+        idempotency_key: "cli:canoe",
+        transport: "cli",
+        payload: &payload,
+    };
+    store.record_inbound(&event, JUN_2026 * 1000).unwrap();
+    let (_, v) = call_json(&["memory", "search", "canoe", "--bundle", b]);
+    assert_eq!(v["data"]["messages"][0]["from"], "Sam", "{v}");
+
+    // A memory and a message answer together; --kind keeps to that memory.
+    drop(store);
+    seed_memory(&root);
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let payload = json!({"session": "sam-chat", "message": "Where is the tasting?"});
+    let event = InboundEvent {
+        idempotency_key: "cli:sam-chat:t1",
+        transport: "cli",
+        payload: &payload,
+    };
+    store.record_inbound(&event, JUN_2026 * 1000).unwrap();
+    drop(store);
+    let (_, v) = call_json(&["memory", "search", "tasting", "--bundle", b]);
+    assert_eq!(v["summary"], "1 memory and 1 message match `tasting`");
+    assert_eq!(v["data"]["messages"][0]["from"], Value::Null);
+    let text = call(&["memory", "search", "tasting", "--bundle", b]).stdout;
+    assert!(
+        text.contains(
+            "  [message 2026-06-01] in session `sam-chat`\n      Where is the tasting?\n"
+        ),
+        "{text}"
+    );
+    let (_, v) = call_json(&[
+        "memory", "search", "tasting", "--kind", "diary", "--bundle", b,
+    ]);
+    assert_eq!(v["summary"], "1 memory in diary matches `tasting`");
+    assert_eq!(v["data"]["messages"], json!([]));
+}
+
 #[test]
 fn memory_search_and_obligations_without_a_store_say_so_and_create_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -532,12 +750,12 @@ fn memory_search_refuses_missing_words_and_bad_limits_as_usage() {
     );
     assert_eq!(
         v["error"]["fix"],
-        "pass a whole number from 1 to 30, e.g. `--limit 30`"
+        "pass a whole number from 1 to 30, e.g. `--limit 30`; see `ouro-v2 memory search --help` for usage"
     );
     let (_, v) = call_json(&["memory", "search", "coffee", "--limit", "0", "--bundle", b]);
     assert_eq!(
         v["error"]["fix"],
-        "pass a whole number from 1 to 30, e.g. `--limit 1`"
+        "pass a whole number from 1 to 30, e.g. `--limit 1`; see `ouro-v2 memory search --help` for usage"
     );
 
     // The query is words, not a flag.
@@ -703,9 +921,61 @@ fn obligations_lists_open_promises_by_default_and_filters_by_status_and_friend()
     assert_eq!(v["data"]["more"], true);
     let next = v["next"][0]["command"].as_str().unwrap();
     assert!(
-        next.starts_with("ouro-v2 obligations --status all --limit 30 --bundle "),
+        next.starts_with("ouro-v2 obligations --status all --limit 200 --bundle "),
         "{next}"
     );
+}
+
+#[test]
+fn obligations_large_limits_return_requested_filtered_promises_and_report_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    for i in 0..205 {
+        store
+            .put_record(
+                "obligations",
+                &format!("promise-{i:03}"),
+                &json!({
+                    "id": format!("promise-{i:03}"),
+                    "origin": {"friendId": "sam"},
+                    "content": format!("Promise {i}"),
+                    "status": "pending",
+                    "createdAt": "2026-12-01T10:00:00Z",
+                }),
+            )
+            .unwrap();
+    }
+    drop(store);
+    let b = root.to_str().unwrap();
+    for n in [100, 200] {
+        let value = n.to_string();
+        let args = [
+            "obligations",
+            "--friend",
+            "Sam",
+            "--status",
+            "all",
+            "--limit",
+            &value,
+            "--bundle",
+            b,
+        ];
+        let (out, v) = call_json(&args);
+        assert_eq!(out.exit, EXIT_DONE, "{v}");
+        assert_eq!(v["data"]["limit"], n);
+        assert_eq!(v["data"]["count"], n);
+        assert_eq!(v["data"]["more"], true);
+        assert_eq!(v["data"]["obligations"].as_array().unwrap().len(), n);
+        assert!(call(&args).stdout.contains("and more"));
+        assert!(!v["next"].as_array().unwrap().is_empty());
+    }
+    for value in ["0", "-1", "many", "201"] {
+        assert_eq!(
+            call(&["obligations", "--limit", value, "--bundle", b]).exit,
+            EXIT_USAGE
+        );
+    }
 }
 
 #[test]
@@ -1813,6 +2083,16 @@ fn a_long_message_is_passed_on_exactly_as_it_was_sent() {
     let (_, v) = call_json(&["sessions", "--message", "m1", "--bundle", b]);
     assert_eq!(v["data"]["text"], sent);
     assert_eq!(v["data"]["session"], "sam-chat");
+    let (_, shown) = call_json(&[
+        "sessions",
+        "--show",
+        "other",
+        "--message",
+        "m1",
+        "--bundle",
+        b,
+    ]);
+    assert_eq!(shown["data"], v["data"]);
 
     // Two messages can share an id: the refusal gives the exact ones.
     deliver("m1", "pat-chat", json!([text("Hi"), text("there\n")]));
@@ -1908,7 +2188,7 @@ fn a_command_missing_its_word_says_how_to_give_it() {
     assert_eq!(
         v["error"]["fix"],
         format!(
-            "run `ouro-v2 backup list --bundle {0}` to list them, then `ouro-v2 backup verify --bundle {0} <path>`",
+            "run `ouro-v2 backup list --bundle {0}` to list them, then `ouro-v2 backup verify --bundle {0} <path>`; see `ouro-v2 backup verify --help` for usage",
             shown(&root)
         )
     );
@@ -1917,7 +2197,7 @@ fn a_command_missing_its_word_says_how_to_give_it() {
     assert!(
         fix.starts_with(
             "give it as a word, not as --query: `ouro-v2 memory search coffee --bundle "
-        ) && fix.ends_with(" --json`"),
+        ) && fix.ends_with(" --json`; see `ouro-v2 memory search --help` for usage"),
         "{fix}"
     );
     let (_, v) = call_json(&["backup", "verify", "x.db", "extra", "--bundle", b]);

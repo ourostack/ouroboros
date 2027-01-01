@@ -394,18 +394,18 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   sessions: {
     category: "Agents",
     description: "List an ouro-v2 agent's saved conversations, or show one's messages",
-    usage: "ouro sessions [--agent <name>] [--show <session-id>] [--message <message-id>] [--limit <n>] [--json]",
+    usage: "ouro sessions [<session-id>] [--agent <name>] [--show <session-id>] [--session <session-id>] [--message <message-id>] [--limit <n>] [--json]",
     example: "ouro sessions --limit 5",
   },
   obligations: {
     category: "Agents",
-    description: "List the promises an ouro-v2 agent made, open ones unless --status says otherwise, or show one in full",
-    usage: "ouro obligations [--agent <name>] [--show <promise-id>] [--status pending|closed|all] [--friend <id or name>] [--limit <n>] [--json]",
+    description: "List the promises an ouro-v2 agent made, open ones unless --status says otherwise and up to 200 at once, or show one in full",
+    usage: "ouro obligations [--agent <name>] [--show <promise-id>] [--status pending|closed|all] [--friend <id or name>] [--to <friend>] [--all] [--limit <n>] [--json]",
     example: "ouro obligations --status all",
   },
   memory: {
     category: "Agents",
-    description: "Search what an ouro-v2 agent remembers",
+    description: "Search what an ouro-v2 agent remembers, the messages people sent it and those it sent on a channel",
     usage: "ouro memory search [--agent <name>] <words> [--kind <kind>] [--limit <n>] [--json]",
     example: "ouro memory search coffee order",
     subcommands: ["search"],
@@ -579,7 +579,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
 const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
   ...mailboxHelp().commands,
   "friction add": {
-    description: "Record something that got in an ouro-v2 agent's way; repeats join the first report",
+    description: "Record something that got in an ouro-v2 agent's way; repeats join the first report. It is saved with the agent, and a maintainer may not see it",
     usage: "ouro friction add --component <what> --severity low|medium|high|critical [--agent <name>] <what got in the way>",
     example: "ouro friction add --component desk:disk-floor --severity high the sweep held its lock",
   },
@@ -594,7 +594,7 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro db compact --retain-days 30",
   },
   "memory search": {
-    description: "Search what an ouro-v2 agent remembers, newest first",
+    description: "Search what an ouro-v2 agent remembers, the messages people sent it and those it sent on a channel; --kind searches one kind of memory and no messages. Its answers in a terminal or coding tool aren't searched: ouro sessions shows them",
     usage: "ouro memory search [--agent <name>] <words> [--kind <kind>] [--limit <n>] [--json]",
     example: "ouro memory search coffee order",
   },

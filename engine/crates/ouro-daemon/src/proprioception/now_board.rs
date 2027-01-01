@@ -699,6 +699,23 @@ pub fn who_sessions_are_with(
     sessions.iter().map(with).collect()
 }
 
+/// Who sent each of `messages`, all of them received, in their order: the friend's name, or the
+/// sender's id on the channel when no friend has it; `None` where nothing recorded says.
+pub fn who_sent(arc: &ArcStore, bundle_root: &Path, messages: &[&Moment]) -> Vec<Option<String>> {
+    let labels = Labels::new(arc, bundle_root);
+    let sender = |message: &&Moment| {
+        let id = message.sender.as_deref()?;
+        // A session can go by a bare name; the key a message arrived under starts with its channel.
+        let (transport, _) = message.key.split_once(':')?;
+        Some(
+            labels
+                .person(transport, id)
+                .unwrap_or_else(|| id.to_string()),
+        )
+    };
+    messages.iter().map(sender).collect()
+}
+
 /// What [`Labels::resolve`] says of a part that several ids share, here or on another machine.
 pub(crate) const SEVERAL: &str = "is part of several sessions' ids";
 

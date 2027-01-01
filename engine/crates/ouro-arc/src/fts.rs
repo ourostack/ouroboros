@@ -41,6 +41,9 @@ pub const DEFAULT_MEMORY_LIMIT: usize = 10;
 /// 30 hits: slugger 12-27, the first thirty are what ourostack/ouroboros#4118 counts; guess, the reply's
 /// length was not measured.
 pub const MAX_MEMORY_LIMIT: usize = 30;
+/// 201 records: ourostack/ouroboros#5324 12-30, agents asked for lists of 100 and 200 promises and one more
+/// says whether there are others; guess, the reply's length was not measured.
+pub const MAX_LISTED_RECORDS: usize = 201;
 
 pub const KIND_DIARY: &str = "diary";
 pub const KIND_NOTES: &str = "notes";
@@ -1555,7 +1558,7 @@ fn effective_limit(limit: usize) -> usize {
     if limit == 0 {
         DEFAULT_MEMORY_LIMIT
     } else {
-        limit.min(MAX_MEMORY_LIMIT)
+        limit.min(MAX_LISTED_RECORDS)
     }
 }
 
@@ -1850,6 +1853,38 @@ fn query_words(query: &str) -> Vec<String> {
         words.retain(|w| w.chars().count() > 1);
     }
     words
+}
+
+/// The part of a message around the words of `query`, or `None` unless it has every one of them.
+/// A word is found where one starts, so `hen` finds `hens` and not `then`; in a script that
+/// joins words together, anywhere. Redact the text first: with no space near the match, the
+/// excerpt starts in the middle of a word.
+pub fn message_excerpt(text: &str, query: &str) -> Option<String> {
+    // One character for each, so a place in the folded text is the same place in the text.
+    let fold = |text: &str| -> String {
+        text.chars()
+            .map(|c| c.to_lowercase().next().unwrap_or(c))
+            .collect()
+    };
+    let folded = fold(text);
+    let mut longest: Option<(usize, usize)> = None;
+    for word in query_words(query) {
+        let word = fold(&word);
+        let at = folded.match_indices(&word).map(|(at, _)| at).find(|&at| {
+            !word.is_ascii() || !folded[..at].ends_with(|c: char| c.is_alphanumeric())
+        })?;
+        if longest.is_none_or(|(len, _)| word.len() > len) {
+            longest = Some((word.len(), at));
+        }
+    }
+    let (len, at) = longest?;
+    let before = folded[..at].chars().count();
+    let excerpt = around(text, before);
+    if fold(&excerpt).contains(&folded[at..at + len]) {
+        return Some(excerpt);
+    }
+    let near: String = text.chars().skip(before.saturating_sub(80)).collect();
+    Some(clean_snippet(&format!("...{near}"), "", ""))
 }
 
 /// Whether a text, or the title it is under, has a word.
@@ -2756,6 +2791,29 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_message_is_found_by_every_word_where_one_starts() {
+        let found = |text: &str, query: &str| message_excerpt(text, query);
+        assert_eq!(
+            found("Feed the HENS\nand then go", "hen go").as_deref(),
+            Some("Feed the HENS and then go")
+        );
+        assert_eq!(found("Feed them, then go", "hen"), None);
+        assert_eq!(found("Feed the hens", "hens kayak"), None);
+        assert_eq!(found("Feed the hens", "?!"), None);
+        // Scripts that join words together match anywhere in them.
+        assert_eq!(
+            found("记得关鸡舍的门", "鸡舍").as_deref(),
+            Some("记得关鸡舍的门")
+        );
+        let text = format!("早安 {}鸡舍的门要关好", "浇花".repeat(400));
+        let excerpt = found(&text, "鸡舍").unwrap();
+        assert!(excerpt.starts_with("...浇花") && excerpt.ends_with("鸡舍的门要关好"));
+        // A letter that grows when lowercased doesn't move the excerpt off the match.
+        let text = format!("{}the hens are out", "İ ".repeat(900));
+        assert!(found(&text, "hens").unwrap().ends_with("the hens are out"));
     }
 
     #[test]

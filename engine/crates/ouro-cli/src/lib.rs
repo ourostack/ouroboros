@@ -1077,7 +1077,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "memory search",
         aliases: &[],
-        summary: "Search what the agent remembers by its words, as its look_up tool does before a model reads the closest: every word newest first, then warnings and close matches, cited, secrets redacted",
+        summary: "Search what the agent remembers, and the messages people sent it and it sent on a channel: memories as its look_up tool ranks them before a model reads the closest, then each message that has every word, with who sent it, if known, and the command that prints it whole; secrets redacted. Its answers in a terminal or coding tool aren't searched: `sessions` shows them",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -1094,13 +1094,13 @@ const COMMANDS: &[Command] = &[
             Flag::enum_opt(
                 "kind",
                 ouro_arc::MEMORY_KINDS,
-                "Search only this kind of memory (default: every kind)",
+                "Search only this kind of memory (default: every kind, and messages)",
             ),
             Flag::number(
                 "limit",
                 1,
                 ouro_arc::MAX_MEMORY_LIMIT as u64,
-                "Most memories to show, 1 to 30 (default: 10)",
+                "Most memories to show, and most messages, 1 to 30 (default: 10)",
             ),
         ],
         refusals: &["agent_not_found", "bundle_unreadable", "arc_store_error"],
@@ -1131,11 +1131,13 @@ const COMMANDS: &[Command] = &[
                 "friend",
                 "Only promises to this friend: a friend id, or a name only one friend has",
             ),
+            Flag::str_opt("to", "Alias for --friend").shown_as("friend"),
+            Flag::bool_opt("all", "Include closed promises, like --status all"),
             Flag::number(
                 "limit",
                 1,
-                ouro_arc::MAX_MEMORY_LIMIT as u64,
-                "Most promises to show, 1 to 30 (default: 30)",
+                memory_cli::OBLIGATIONS_MAX_LIMIT as u64,
+                "Most promises to show, 1 to 200 (default: 30)",
             ),
         ],
         refusals: &[
@@ -1155,7 +1157,13 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
-        args: &[],
+        args: &[Arg {
+            name: "session-id",
+            description: "Show this saved session, like --show",
+            required: false,
+            rest: false,
+            listed_by: None,
+        }],
         flags: &[
             BUNDLE,
             AGENT,
@@ -1164,6 +1172,7 @@ const COMMANDS: &[Command] = &[
                 "Show this session's most recent messages instead of the list",
             )
             .shown_as("session-id"),
+            Flag::str_opt("session", "Alias for --show").shown_as("session-id"),
             Flag::str_opt(
                 "message",
                 "Print only this message's text, whole and as it was sent, to pipe or pass on",
@@ -1275,7 +1284,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "friction add",
         aliases: &[],
-        summary: "Record friction in desk/_friction/ as the agent's report_friction tool does: deduplicated by fingerprint, reopened if it was closed, secrets redacted",
+        summary: "Record friction locally in desk/_friction/ as the agent's report_friction tool does. A maintainer is not guaranteed to receive it; the receipt says whether a worker accepted it.",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -1782,7 +1791,9 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, (Usage, &'static str)> 
                 raw_flags.push((name.to_string(), Some(val.to_string())));
             } else {
                 let next = args.get(i + 1).map(String::as_str);
-                if any_flag_takes_value(rest) && next.is_some_and(|n| !n.starts_with("--")) {
+                if any_flag_takes_value(rest)
+                    && next.is_some_and(|n| !n.starts_with("--") && n != "-h")
+                {
                     raw_flags.push((rest.to_string(), next.map(str::to_string)));
                     i += 1;
                 } else {
@@ -1882,9 +1893,7 @@ fn parse_command(
             return Err(Usage {
                 thing: typed.clone(),
                 problem: format!("unknown command `{typed}`"),
-                fix: format!(
-                    "run `{TOOL_NAME} {s}` (or `{TOOL_NAME} help --json` to list all commands)"
-                ),
+                fix: format!("run `{TOOL_NAME} {s}`"),
                 valid: COMMANDS.iter().map(|c| c.name.to_string()).collect(),
             });
         }
@@ -1930,10 +1939,7 @@ fn parse_command(
                     command.example
                 ),
                 (None, None) if !valid.is_empty() => {
-                    format!(
-                        "use one of {} (see `{TOOL_NAME} help --json`)",
-                        valid.join(", ")
-                    )
+                    format!("use one of {}", valid.join(", "))
                 }
                 (None, None) => format!("remove `--{name}`; `{}` takes no flags", command.name),
             };
@@ -1984,6 +1990,61 @@ fn parse_command(
             });
         }
         flags.insert(name, value);
+    }
+
+    if command.name == "obligations" {
+        if let Some(to) = flags.remove("to") {
+            if flags.contains_key("friend") {
+                return Err(Usage {
+                    thing: "--to".into(),
+                    problem: "--to and --friend both select a friend".into(),
+                    fix: "pass only one of --to and --friend".into(),
+                    valid: vec!["--friend <friend>".into()],
+                });
+            }
+            flags.insert("friend".into(), to);
+        }
+        if let Some(all) = flags.remove("all") {
+            if all.is_some() {
+                return Err(Usage {
+                    thing: "--all".into(),
+                    problem: "--all does not take a value".into(),
+                    fix: "use --all to include closed promises, or omit it".into(),
+                    valid: vec!["--all".into()],
+                });
+            }
+            if flags
+                .get("status")
+                .is_some_and(|s| s.as_deref() != Some("all"))
+            {
+                return Err(Usage {
+                    thing: "--all".into(),
+                    problem: "--all conflicts with --status".into(),
+                    fix: "drop --all or use --status all".into(),
+                    valid: vec!["--status all".into()],
+                });
+            }
+            flags.insert("status".into(), Some("all".into()));
+        }
+    }
+    if command.name == "sessions" {
+        let positional = args.remove("session-id");
+        let alias = flags.remove("session").flatten();
+        if usize::from(positional.is_some())
+            + usize::from(alias.is_some())
+            + usize::from(flags.contains_key("show"))
+            > 1
+        {
+            return Err(Usage {
+                thing: "sessions".into(),
+                problem: "more than one session selector was given".into(),
+                fix: "pass one session id, --session or --show".into(),
+                valid: vec!["--show <session-id>".into()],
+            });
+        }
+        if let Some(session) = positional.or(alias) {
+            flags.insert("show".into(), Some(session));
+        }
     }
 
     // Check required flags declared in the catalog.
@@ -8084,7 +8145,15 @@ fn render_outcome(outcome: &OutcomeBuilder, text: String, json_mode: bool) -> Ou
 /// What a reader of step times has to know.
 const STEP_TIMES_NOTE: &str = "Steps include waiting for sub-agents, whose own steps are counted too, so don't add the two together. What runs after an approval or a refusal is a step of its own. A step still running, or cut off by a restart, isn't counted.";
 
-fn usage_output(u: Usage, json_mode: bool) -> Output {
+fn usage_output(mut u: Usage, json_mode: bool, command: &str) -> Output {
+    let help = if COMMANDS.iter().any(|c| c.name == command) && command != "help" {
+        format!("{TOOL_NAME} {command} --help")
+    } else {
+        format!("{TOOL_NAME} --help")
+    };
+    if command != UNKNOWN_COMMAND && command != "help" {
+        u.fix.push_str(&format!("; see `{help}` for usage"));
+    }
     // A usage error repeats what was typed, so a secret typed in the wrong place is redacted.
     let redactor = ouro_core::redact::SecretRedactor::new();
     let shape = AxErrorShape {
@@ -8100,7 +8169,7 @@ fn usage_output(u: Usage, json_mode: bool) -> Output {
     let text = error_line(TOOL_NAME, &shape);
     let mut outcome = OutcomeBuilder::failed("usage", shape);
     outcome.next = vec![NextStep {
-        command: format!("{TOOL_NAME} help --json"),
+        command: help,
         why: "inspect valid commands and flags".into(),
     }];
     render_outcome(&outcome, text, json_mode)
@@ -8175,7 +8244,7 @@ pub fn run_printing(
             if let Some(who) = agent_for_follow_ups(&refused) {
                 u.fix = name_agent_in_commands(&u.fix, &who);
             }
-            let out = usage_output(u, json_mode);
+            let out = usage_output(u, json_mode, command);
             print(&out);
             // It never got as far as looking for its agent.
             if about_default_agent(command, args) {
@@ -8223,7 +8292,7 @@ pub fn run_printing(
             if let Some(who) = agent_for_follow_ups(&parsed) {
                 u.fix = name_agent_in_commands(&u.fix, &who);
             }
-            usage_output(u, parsed.json)
+            usage_output(u, parsed.json, &parsed.command)
         }
     };
     print(&out);
