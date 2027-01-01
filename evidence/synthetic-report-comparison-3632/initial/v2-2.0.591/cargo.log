@@ -1,0 +1,326 @@
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded aead v0.5.2
+  Downloaded ascii v1.1.0
+  Downloaded autocfg v1.5.1
+  Downloaded rand_core v0.10.1
+  Downloaded aes v0.8.4
+  Downloaded foldhash v0.2.0
+  Downloaded percent-encoding v2.3.2
+  Downloaded aho-corasick v1.1.5
+  Downloaded rusqlite v0.39.0
+  Downloaded log v0.4.35
+  Downloaded crypto-common v0.1.7
+  Downloaded opaque-debug v0.3.1
+  Downloaded pem-rfc7468 v1.0.0
+  Downloaded regex-syntax v0.8.12
+  Downloaded chacha20 v0.9.1
+  Downloaded base16ct v1.0.0
+  Downloaded fallible-streaming-iterator v0.1.9
+  Downloaded num-traits v0.2.19
+  Downloaded proc-macro2 v1.0.107
+  Downloaded cfg-if v1.0.5
+  Downloaded cpubits v0.1.1
+  Downloaded cpufeatures v0.2.17
+  Downloaded pkcs8 v0.11.0
+  Downloaded displaydoc v0.2.7
+  Downloaded idna_adapter v1.2.2
+  Downloaded inout v0.1.4
+  Downloaded semver v1.0.28
+  Downloaded crypto-common v0.2.2
+  Downloaded errno v0.3.15
+  Downloaded cmov v0.5.4
+  Downloaded digest v0.10.7
+  Downloaded quote v1.0.47
+  Downloaded utf_types v1.0.0
+  Downloaded block-padding v0.3.3
+  Downloaded potential_utf v0.1.6
+  Downloaded block-buffer v0.12.3
+  Downloaded form_urlencoded v1.2.3
+  Downloaded httpdate v1.0.3
+  Downloaded digest v0.11.3
+  Downloaded hmac v0.13.0
+  Downloaded block-buffer v0.10.4
+  Downloaded chunked_transfer v1.5.0
+  Downloaded jiff-static v1.1.1
+  Downloaded stable_deref_trait v1.2.1
+  Downloaded fallible-iterator v0.3.0
+  Downloaded hashlink v0.11.1
+  Downloaded rand_core v0.6.4
+  Downloaded sha1 v0.10.7
+  Downloaded universal-hash v0.5.1
+  Downloaded utf8-zero v0.8.1
+  Downloaded utf8_iter v1.1.0
+  Downloaded zerofrom v0.1.8
+  Downloaded zerofrom-derive v0.1.8
+  Downloaded fastrand v2.5.0
+  Downloaded generic-array v0.14.7
+  Downloaded pkg-config v0.3.34
+  Downloaded serdect v0.4.3
+  Downloaded shlex v2.0.1
+  Downloaded synstructure v0.14.0
+  Downloaded thiserror-impl v2.0.21
+  Downloaded tinystr v0.8.5
+  Downloaded yoke v0.8.4
+  Downloaded base64ct v1.8.3
+  Downloaded cbc v0.1.2
+  Downloaded cipher v0.4.4
+  Downloaded cpufeatures v0.3.2
+  Downloaded httparse v1.10.1
+  Downloaded hybrid-array v0.4.16
+  Downloaded icu_provider v2.4.0
+  Downloaded itoa v1.0.19
+  Downloaded litemap v0.8.3
+  Downloaded once_cell v1.21.4
+  Downloaded pkcs1 v0.8.0
+  Downloaded poly1305 v0.8.0
+  Downloaded rustls-pki-types v1.16.0
+  Downloaded smallvec v1.16.6
+  Downloaded zeroize v1.9.2
+  Downloaded base64 v0.22.1
+  Downloaded bitflags v2.13.2
+  Downloaded const-oid v0.10.3
+  Downloaded find-msvc-tools v0.1.17
+  Downloaded getrandom v0.2.17
+  Downloaded getrandom v0.4.4
+  Downloaded jiff-tzdb v1.0.0
+  Downloaded memchr v2.8.4
+  Downloaded rustls-webpki v0.103.17
+  Downloaded serde_core v1.0.230
+  Downloaded tiny_http v0.12.2
+  Downloaded yoke-derive v0.8.4
+  Downloaded bytes v1.12.2
+  Downloaded chacha20poly1305 v0.10.1
+  Downloaded ctutils v0.4.9
+  Downloaded getrandom v0.3.4
+  Downloaded base64 v0.23.1
+  Downloaded icu_locale_core v2.4.0
+  Downloaded icu_normalizer_data v2.4.0
+  Downloaded pulldown-cmark v0.13.6
+  Downloaded ureq-proto v0.7.3
+  Downloaded cc v1.13.0
+  Downloaded der v0.8.3
+  Downloaded icu_collections v2.4.0
+  Downloaded rsa v0.10.0
+  Downloaded version_check v0.9.5
+  Downloaded http v1.6.0
+  Downloaded icu_properties v2.4.0
+  Downloaded idna v1.1.0
+  Downloaded jiff-core v1.1.1
+  Downloaded spki v0.8.1
+  Downloaded url v2.5.9
+  Downloaded zerotrie v0.2.5
+  Downloaded hashbrown v0.16.1
+  Downloaded regex v1.13.2
+  Downloaded serde_json v1.0.157
+  Downloaded icu_properties_data v2.4.0
+  Downloaded webpki-roots v1.0.12
+  Downloaded zerovec v0.11.9
+  Downloaded typenum v1.20.1
+  Downloaded crypto-primes v0.7.2
+  Downloaded untrusted v0.9.0
+  Downloaded webpki-roots v0.26.11
+  Downloaded crypto-bigint v0.7.12
+  Downloaded rustls v0.23.48
+  Downloaded rustix v1.1.6
+  Downloaded serde_derive v1.0.230
+  Downloaded unicase v2.10.0
+  Downloaded icu_normalizer v2.4.0
+  Downloaded regex-automata v0.4.19
+  Downloaded jiff v1.1.1
+  Downloaded sha1 v0.11.0
+  Downloaded libc v0.2.191
+  Downloaded serde v1.0.230
+  Downloaded signature v3.0.0
+  Downloaded writeable v0.6.4
+  Downloaded sha2 v0.11.3
+  Downloaded subtle v2.6.1
+  Downloaded ureq v2.12.1
+  Downloaded syn v3.0.10
+  Downloaded zerovec-derive v0.11.7
+  Downloaded zmij v1.0.23
+  Downloaded sha2 v0.10.9
+  Downloaded tempfile v3.27.0
+  Downloaded thiserror v2.0.21
+  Downloaded ureq v3.6.1
+  Downloaded unicode-ident v1.0.27
+  Downloaded ring v0.17.14
+  Downloaded vcpkg v0.2.15
+  Downloaded linux-raw-sys v0.12.1
+  Downloaded libsqlite3-sys v0.37.0
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling typenum v1.20.1
+   Compiling zeroize v1.9.2
+   Compiling version_check v0.9.5
+   Compiling generic-array v0.14.7
+   Compiling find-msvc-tools v0.1.17
+   Compiling getrandom v0.4.4
+   Compiling syn v3.0.10
+   Compiling shlex v2.0.1
+   Compiling cc v1.13.0
+   Compiling getrandom v0.2.17
+   Compiling rand_core v0.6.4
+   Compiling crypto-common v0.1.7
+   Compiling rand_core v0.10.1
+   Compiling stable_deref_trait v1.2.1
+   Compiling smallvec v1.16.6
+   Compiling cpufeatures v0.2.17
+   Compiling memchr v2.8.4
+   Compiling vcpkg v0.2.15
+   Compiling pkg-config v0.3.34
+   Compiling bitflags v2.13.2
+   Compiling itoa v1.0.19
+   Compiling serde_core v1.0.230
+   Compiling block-buffer v0.10.4
+   Compiling libsqlite3-sys v0.37.0
+   Compiling once_cell v1.21.4
+   Compiling zmij v1.0.23
+   Compiling rustix v1.1.6
+   Compiling foldhash v0.2.0
+   Compiling synstructure v0.14.0
+   Compiling hashbrown v0.16.1
+   Compiling digest v0.10.7
+   Compiling aho-corasick v1.1.5
+   Compiling zerofrom-derive v0.1.8
+   Compiling zerofrom v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling zerovec-derive v0.11.7
+   Compiling yoke v0.8.4
+   Compiling displaydoc v0.2.7
+   Compiling getrandom v0.3.4
+   Compiling serde v1.0.230
+   Compiling thiserror v2.0.21
+   Compiling linux-raw-sys v0.12.1
+   Compiling zerovec v0.11.9
+   Compiling utf_types v1.0.0
+   Compiling litemap v0.8.3
+   Compiling regex-syntax v0.8.12
+   Compiling tinystr v0.8.5
+   Compiling serde_json v1.0.157
+   Compiling writeable v0.6.4
+   Compiling icu_locale_core v2.4.0
+   Compiling regex-automata v0.4.19
+   Compiling potential_utf v0.1.6
+   Compiling utf8_iter v1.1.0
+   Compiling zerotrie v0.2.5
+   Compiling thiserror-impl v2.0.21
+   Compiling serde_derive v1.0.230
+   Compiling hashlink v0.11.1
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling base64 v0.22.1
+   Compiling fastrand v2.5.0
+   Compiling fallible-iterator v0.3.0
+   Compiling jiff-tzdb v1.0.0
+   Compiling const-oid v0.10.3
+   Compiling jiff-core v1.1.1
+   Compiling icu_normalizer_data v2.4.0
+   Compiling icu_properties_data v2.4.0
+   Compiling tempfile v3.27.0
+   Compiling rusqlite v0.39.0
+   Compiling jiff v1.1.1
+   Compiling regex v1.13.2
+   Compiling icu_provider v2.4.0
+   Compiling icu_collections v2.4.0
+   Compiling sha2 v0.10.9
+   Compiling ring v0.17.14
+   Compiling cmov v0.5.4
+   Compiling ctutils v0.4.9
+   Compiling hybrid-array v0.4.16
+   Compiling rustls-pki-types v1.16.0
+   Compiling log v0.4.35
+   Compiling subtle v2.6.1
+   Compiling icu_properties v2.4.0
+   Compiling icu_normalizer v2.4.0
+   Compiling untrusted v0.9.0
+   Compiling percent-encoding v2.3.2
+   Compiling block-buffer v0.12.3
+   Compiling crypto-common v0.2.2
+   Compiling ouro-core v0.1.0 (/home/runner/work/ouroboros/ouroboros/release/engine/crates/ouro-core)
+   Compiling idna_adapter v1.2.2
+   Compiling block-padding v0.3.3
+   Compiling autocfg v1.5.1
+   Compiling rustls v0.23.48
+   Compiling base64ct v1.8.3
+   Compiling num-traits v0.2.19
+   Compiling pem-rfc7468 v1.0.0
+   Compiling inout v0.1.4
+   Compiling idna v1.1.0
+   Compiling digest v0.11.3
+   Compiling form_urlencoded v1.2.3
+   Compiling webpki-roots v1.0.12
+   Compiling cpufeatures v0.3.2
+   Compiling webpki-roots v0.26.11
+   Compiling url v2.5.9
+   Compiling der v0.8.3
+   Compiling rustls-webpki v0.103.17
+   Compiling cipher v0.4.4
+   Compiling spki v0.8.1
+   Compiling httparse v1.10.1
+   Compiling cpubits v0.1.1
+   Compiling crypto-bigint v0.7.12
+   Compiling bytes v1.12.2
+   Compiling http v1.6.0
+   Compiling ouro-arc v0.1.0 (/home/runner/work/ouroboros/ouroboros/release/engine/crates/ouro-arc)
+   Compiling ureq v2.12.1
+   Compiling crypto-primes v0.7.2
+   Compiling sha2 v0.11.3
+   Compiling pkcs8 v0.11.0
+   Compiling pkcs1 v0.8.0
+   Compiling hmac v0.13.0
+   Compiling signature v3.0.0
+   Compiling universal-hash v0.5.1
+   Compiling ascii v1.1.0
+   Compiling base64 v0.23.1
+   Compiling opaque-debug v0.3.1
+   Compiling chunked_transfer v1.5.0
+   Compiling pulldown-cmark v0.13.6
+   Compiling httpdate v1.0.3
+   Compiling ureq-proto v0.7.3
+   Compiling poly1305 v0.8.0
+   Compiling tiny_http v0.12.2
+   Compiling rsa v0.10.0
+   Compiling ouro-sense-sdk v0.1.0 (/home/runner/work/ouroboros/ouroboros/release/engine/crates/ouro-sense-sdk)
+   Compiling ouro-sandbox v0.1.0 (/home/runner/work/ouroboros/ouroboros/release/engine/crates/ouro-sandbox)
+   Compiling sha1 v0.11.0
+   Compiling chacha20 v0.9.1
+   Compiling cbc v0.1.2
+   Compiling aes v0.8.4
+   Compiling aead v0.5.2
+   Compiling utf8-zero v0.8.1
+   Compiling unicase v2.10.0
+   Compiling ouro-sense-host v0.1.0 (/home/runner/work/ouroboros/ouroboros/release/engine/crates/ouro-sense-host)
+   Compiling ureq v3.6.1
+   Compiling chacha20poly1305 v0.10.1
+   Compiling ouro-hands v0.1.0 (/home/runner/work/ouroboros/ouroboros/release/engine/crates/ouro-hands)
+   Compiling ouro-vault v0.1.0 (/home/runner/work/ouroboros/ouroboros/release/engine/crates/ouro-vault)
+   Compiling ouro-mcp v0.1.0 (/home/runner/work/ouroboros/ouroboros/release/engine/crates/ouro-mcp)
+   Compiling ouro-providers v0.1.0 (/home/runner/work/ouroboros/ouroboros/release/engine/crates/ouro-providers)
+   Compiling ouro-mind v0.1.0 (/home/runner/work/ouroboros/ouroboros/release/engine/crates/ouro-mind)
+   Compiling sha1 v0.10.7
+   Compiling semver v1.0.28
+   Compiling ouro-cli v0.1.0 (/home/runner/work/ouroboros/ouroboros/release/engine/crates/ouro-cli)
+   Compiling ouro-daemon v0.1.0 (/home/runner/work/ouroboros/ouroboros/release/engine/crates/ouro-daemon)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 09s
+     Running unittests src/lib.rs (target/debug/build/ouro-cli/87e39fe687e9333e/out/ouro_cli-87e39fe687e9333e)
+
+running 2 tests
+test doctor_custody::independent_3632::independent_3632_concurrent_reporting_is_not_a_save_safety_proof ... RECEIPT_3632 {"auth_postcondition":{"checked":true,"holds":true,"how":"verified against live state"},"auth_provider_tested":null,"auth_summary":"Credential for `github-copilot` is configured (source: vault).","auth_text":"auth github-copilot: configured\n","automatic_replacement_safety":"not exercised or authorized; hold unchanged","backup_requests":0,"backup_store_unchanged_by_reporter":true,"case":"concurrent-reporting-write-isolation","compiled_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","compiled_package_version":"0.1.0","concurrent_writer_joined":true,"custody_rendered":"fable: all green\n  custody  green  read from the agent's vault: github-copilot","custody_status":"green-unchecked","elapsed_ms":25,"lane_answers":2,"lane_request_count":4,"local_store_unchanged":true,"release_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","reporter_saves":0,"scope":"real release-source reporting code; in-memory stores and HTTP transport; no live service","tag":"v2-2.0.591"}
+ok
+test doctor_custody::independent_3632::independent_3632_reporting_walk ... RECEIPT_3632 {"auth_postcondition":{"checked":true,"holds":true,"how":"verified against live state"},"auth_provider_tested":null,"auth_summary":"Credential for `github-copilot` is configured (source: vault).","auth_text":"auth github-copilot: configured\n","automatic_replacement_safety":"not exercised or authorized; hold unchanged","backup_requests":0,"backup_store_unchanged_by_reporter":true,"case":"accepted","compiled_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","compiled_package_version":"0.1.0","concurrent_writer_joined":false,"custody_rendered":"fable: all green\n  custody  green  read from the agent's vault: github-copilot","custody_status":"green-unchecked","elapsed_ms":25,"lane_answers":2,"lane_request_count":4,"local_store_unchanged":true,"release_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","reporter_saves":0,"scope":"real release-source reporting code; in-memory stores and HTTP transport; no live service","tag":"v2-2.0.591"}
+RECEIPT_3632 {"auth_postcondition":{"checked":true,"holds":true,"how":"verified against live state"},"auth_provider_tested":null,"auth_summary":"Credential for `github-copilot` is configured (source: vault).","auth_text":"auth github-copilot: configured\n","automatic_replacement_safety":"not exercised or authorized; hold unchanged","backup_requests":0,"backup_store_unchanged_by_reporter":true,"case":"refused","compiled_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","compiled_package_version":"0.1.0","concurrent_writer_joined":false,"custody_rendered":"fable: all green\n  custody  green  read from the agent's vault: github-copilot","custody_status":"green-unchecked","elapsed_ms":23,"lane_answers":2,"lane_request_count":4,"local_store_unchanged":true,"release_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","reporter_saves":0,"scope":"real release-source reporting code; in-memory stores and HTTP transport; no live service","tag":"v2-2.0.591"}
+RECEIPT_3632 {"auth_postcondition":{"checked":true,"holds":true,"how":"verified against live state"},"auth_provider_tested":null,"auth_summary":"Credential for `github-copilot` is configured (source: vault).","auth_text":"auth github-copilot: configured\n","automatic_replacement_safety":"not exercised or authorized; hold unchanged","backup_requests":0,"backup_store_unchanged_by_reporter":true,"case":"unavailable","compiled_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","compiled_package_version":"0.1.0","concurrent_writer_joined":false,"custody_rendered":"fable: all green\n  custody  green  read from the agent's vault: github-copilot","custody_status":"green-unchecked","elapsed_ms":23,"lane_answers":2,"lane_request_count":4,"local_store_unchanged":true,"release_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","reporter_saves":0,"scope":"real release-source reporting code; in-memory stores and HTTP transport; no live service","tag":"v2-2.0.591"}
+RECEIPT_3632 {"auth_postcondition":{"checked":true,"holds":true,"how":"verified against live state"},"auth_provider_tested":null,"auth_summary":"Credential for `github-copilot` is configured (source: vault).","auth_text":"auth github-copilot: configured\n","automatic_replacement_safety":"not exercised or authorized; hold unchanged","backup_requests":0,"backup_store_unchanged_by_reporter":true,"case":"empty-listing","compiled_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","compiled_package_version":"0.1.0","concurrent_writer_joined":false,"custody_rendered":"fable: all green\n  custody  green  read from the agent's vault: github-copilot","custody_status":"green-unchecked","elapsed_ms":22,"lane_answers":2,"lane_request_count":4,"local_store_unchanged":true,"release_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","reporter_saves":0,"scope":"real release-source reporting code; in-memory stores and HTTP transport; no live service","tag":"v2-2.0.591"}
+RECEIPT_3632 {"auth_postcondition":{"checked":true,"holds":true,"how":"verified against live state"},"auth_provider_tested":null,"auth_summary":"Credential for `github-copilot` is configured (source: vault).","auth_text":"auth github-copilot: configured\n","automatic_replacement_safety":"not exercised or authorized; hold unchanged","backup_requests":0,"backup_store_unchanged_by_reporter":true,"case":"malformed-listing","compiled_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","compiled_package_version":"0.1.0","concurrent_writer_joined":false,"custody_rendered":"fable: all green\n  custody  green  read from the agent's vault: github-copilot","custody_status":"green-unchecked","elapsed_ms":22,"lane_answers":2,"lane_request_count":4,"local_store_unchanged":true,"release_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","reporter_saves":0,"scope":"real release-source reporting code; in-memory stores and HTTP transport; no live service","tag":"v2-2.0.591"}
+RECEIPT_3632 {"auth_postcondition":{"checked":true,"holds":true,"how":"verified against live state"},"auth_provider_tested":null,"auth_summary":"Credential for `github-copilot` is configured (source: vault).","auth_text":"auth github-copilot: configured\n","automatic_replacement_safety":"not exercised or authorized; hold unchanged","backup_requests":0,"backup_store_unchanged_by_reporter":true,"case":"policy-denied","compiled_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","compiled_package_version":"0.1.0","concurrent_writer_joined":false,"custody_rendered":"fable: all green\n  custody  green  read from the agent's vault: github-copilot","custody_status":"green-unchecked","elapsed_ms":22,"lane_answers":2,"lane_request_count":4,"local_store_unchanged":true,"release_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","reporter_saves":0,"scope":"real release-source reporting code; in-memory stores and HTTP transport; no live service","tag":"v2-2.0.591"}
+RECEIPT_3632 {"auth_postcondition":{"checked":true,"holds":true,"how":"verified against live state"},"auth_provider_tested":null,"auth_summary":"Credential for `github-copilot` is configured (source: vault).","auth_text":"auth github-copilot: configured\n","automatic_replacement_safety":"not exercised or authorized; hold unchanged","backup_requests":0,"backup_store_unchanged_by_reporter":true,"case":"rate-limited","compiled_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","compiled_package_version":"0.1.0","concurrent_writer_joined":false,"custody_rendered":"fable: all green\n  custody  green  read from the agent's vault: github-copilot","custody_status":"green-unchecked","elapsed_ms":22,"lane_answers":2,"lane_request_count":4,"local_store_unchanged":true,"release_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","reporter_saves":0,"scope":"real release-source reporting code; in-memory stores and HTTP transport; no live service","tag":"v2-2.0.591"}
+RECEIPT_3632 {"auth_postcondition":{"checked":true,"holds":true,"how":"verified against live state"},"auth_provider_tested":null,"auth_summary":"Credential for `github-copilot` is configured (source: vault).","auth_text":"auth github-copilot: configured\n","automatic_replacement_safety":"not exercised or authorized; hold unchanged","backup_requests":0,"backup_store_unchanged_by_reporter":true,"case":"timeout","compiled_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","compiled_package_version":"0.1.0","concurrent_writer_joined":false,"custody_rendered":"fable: all green\n  custody  green  read from the agent's vault: github-copilot","custody_status":"green-unchecked","elapsed_ms":22,"lane_answers":2,"lane_request_count":4,"local_store_unchanged":true,"release_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","reporter_saves":0,"scope":"real release-source reporting code; in-memory stores and HTTP transport; no live service","tag":"v2-2.0.591"}
+RECEIPT_3632 {"auth_postcondition":{"checked":true,"holds":true,"how":"verified against live state"},"auth_provider_tested":null,"auth_summary":"Credential for `github-copilot` is configured (source: vault).","auth_text":"auth github-copilot: configured\n","automatic_replacement_safety":"not exercised or authorized; hold unchanged","backup_requests":0,"backup_store_unchanged_by_reporter":true,"case":"offline","compiled_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","compiled_package_version":"0.1.0","concurrent_writer_joined":false,"custody_rendered":"fable: all green\n  custody  green  read from the agent's vault: github-copilot","custody_status":"green-unchecked","elapsed_ms":22,"lane_answers":2,"lane_request_count":4,"local_store_unchanged":true,"release_commit":"11275612a74b2b7844cd3e2a9e1a93fdef4a1dc3","reporter_saves":0,"scope":"real release-source reporting code; in-memory stores and HTTP transport; no live service","tag":"v2-2.0.591"}
+RETENTION_3632 {"accepted_clears_refusal":null,"automatic_replacement_hold":"unchanged","inconclusive_does_not_clear_refusal":null,"refusal_detected":false,"tag":"v2-2.0.591"}
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 799 filtered out; finished in 0.24s
+

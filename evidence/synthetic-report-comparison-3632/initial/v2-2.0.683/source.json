@@ -1,0 +1,15 @@
+{
+  "tag": "v2-2.0.683",
+  "release_commit": "906d88de1600ccaafbc91b22dcc692c5b063e6ad",
+  "kind": "source-built release code with append-only test module, not an installed archive",
+  "probe_commit": "86e8ff4234034cc3fd7301588949dc7d342d773a",
+  "original_source_sha256": "9a7494644b1c3181abbee95f68acf846554d66ac0de59b318037f504c2e4575a",
+  "evaluated_source_sha256": "55a0b7eb5b6f857c51d3373ccee06c8b8797718d453a89288b43e8916d6e12f6",
+  "harness_sha256": "0cb5ac5d839fedb21c0671456606b585c8138388bb8f0b0067eaa7b7e5a28932",
+  "lockfile_sha256": "3989557686e13afceb2d75ccd506d41b3c29e8f478b403f518365399fc68728b",
+  "toolchain_sha256": "77dc22d16ad4eee400d0f656e5ec71c596daafa0e150111a035c69224958cb64",
+  "source_delta": [
+    "engine/crates/ouro-cli/src/doctor_custody.rs"
+  ],
+  "limits": "No real stores, credentials, provider endpoints, sign-in or model services. No installation."
+}
