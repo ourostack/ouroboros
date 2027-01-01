@@ -31,17 +31,15 @@ export interface InstallOuroV2Deps {
 // What the Linux programs ask of the system, read from the version tables of v2-2.0.467.
 const GLIBC: Readonly<Record<string, number>> = { arm64: 39, x64: 34 }
 
-/** The glibc 2.x this Node runs on, as x; undefined on a system without it, such as Alpine. */
-function glibcHere(): number | undefined {
-  const { header } = process.report.getReport() as { header: { glibcVersionRuntime?: string } }
-  const minor = /^2\.(\d+)/.exec(header.glibcVersionRuntime ?? "")?.[1]
-  return minor === undefined ? undefined : Number(minor)
+/** The glibc this Node runs on, such as "2.39"; undefined on a system without it, such as Alpine. */
+function glibcHere(): string | undefined {
+  return (process.report.getReport() as { header: { glibcVersionRuntime?: string } }).header.glibcVersionRuntime
 }
 
 /** Whether there is an ouro-v2 this can install and that runs here. Windows has one, which its own steps install. */
 export function canInstallOuroV2(platform: NodeJS.Platform = process.platform, arch: string = process.arch, glibc = glibcHere): boolean {
   if (!(`${platform}-${arch}` in FILES)) return false
-  return platform !== "linux" || (glibc() ?? 0) >= GLIBC[arch]!
+  return platform !== "linux" || Number(glibc()?.split(".")[1]) >= GLIBC[arch]!
 }
 
 /** Where the steps are for doing it by hand. */

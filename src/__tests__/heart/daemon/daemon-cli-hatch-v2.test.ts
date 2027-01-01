@@ -231,6 +231,7 @@ describe("ouro hatch on a machine whose agents run on ouro-v2", () => {
     const { done, deps } = run(["hatch", "--answers", answersFile(answers), "--no-chat"])
     await expect(done).rejects.toMatchObject({ code, message: expect.stringContaining(says) })
     expect(fs.readdirSync(bundlesRoot)).toEqual([])
+    await expect(run(["hatch", "--answers", answersFile(ANSWERS)], { findOuroV2: () => null, installOuroV2: async () => { throw new Error("disk full") } }).done).rejects.toThrow("so no agent was made: disk full.\nTry again")
     expect(deps.runV2Command).not.toHaveBeenCalled()
   })
 
