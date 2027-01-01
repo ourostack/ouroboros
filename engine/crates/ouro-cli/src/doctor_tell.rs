@@ -1182,6 +1182,7 @@ fn arrived(root: &Path, key: &str) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    const STAYS_GREEN: std::time::Duration = std::time::Duration::from_secs(3 * 60 * 60);
     use super::*;
 
     /// Where what slugger was told is kept, with this as its home.
@@ -1462,7 +1463,7 @@ mod tests {
 
         assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
         let since = age(3 * hour);
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         assert_eq!(
             runs.sent.borrow()[1],
             format!(
@@ -1479,7 +1480,7 @@ mod tests {
         let kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let at = kept.as_object().unwrap().values().next().unwrap()["at_ms"].clone();
         let at = ouro_arc::format_iso8601_utc(at.as_u64().unwrap());
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         let sent = runs.sent.borrow();
         let line = format!(
             "- slugger work: green now. You were first told at {since}. It said at {at}: {says}\n"
@@ -1504,7 +1505,7 @@ mod tests {
         std::fs::write(&path, kept.to_string()).unwrap();
         // A reminder by this version doesn't make one up either.
         assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         let sent = runs.sent.borrow();
         let says = "- slugger mail: green now. Doctor last noted it at ";
         assert!(sent[1].contains(says), "{}", sent[1]);
@@ -1545,7 +1546,7 @@ mod tests {
         assert_eq!(did["sent"], true);
         assert_eq!(did["recorded"], false);
         let green = read(line("mail", true, "mail works"));
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         let sent = runs.sent.borrow();
         let says = "- slugger mail: green now. You were first told at ";
         let told = sent.iter().filter(|text| text.contains(says)).count();
@@ -1597,7 +1598,7 @@ mod tests {
         // No daemon runs, so nobody could be asked about its tool servers.
         let down = vec![(member("slugger"), vec![lanes])];
         assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
-        assert_eq!(runs.run(None, &down, &down)["cleared"], 1);
+        assert_eq!(settled(&runs, &down)["cleared"], 1);
         let sent = runs.sent.borrow();
         assert!(
             sent[1].contains("- slugger mcp: no longer listed. You were first told at "),
@@ -1626,7 +1627,7 @@ mod tests {
             unknown.problem = Some(LOGIN_AT_BOOT.into());
             unknown.unread = true;
             let left = read(if unread { vec![unknown] } else { vec![] });
-            assert_eq!(runs.run(None, &left, &left)["cleared"], 1);
+            assert_eq!(settled(&runs, &left)["cleared"], 1);
             let sent = runs.sent.borrow();
             let says = "- slugger custody: no longer red for this, but not proven green. You were ";
             assert!(sent[1].contains(says), "{}", sent[1]);
@@ -1650,9 +1651,9 @@ mod tests {
         let both = read(vec![failed("a"), failed("b")]);
         runs.run(None, &both, &both);
         let one = read(vec![failed("b")]);
-        assert_eq!(runs.run(None, &one, &one)["cleared"], 1);
+        assert_eq!(settled(&runs, &one)["cleared"], 1);
         let green = read(vec![line("work", true, "nothing stuck")]);
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         let sent = runs.sent.borrow();
         assert!(
             sent[1].contains(
@@ -1699,15 +1700,19 @@ mod tests {
             let runs = runs();
             assert_eq!(runs.run(None, &before, &before)["new_red"], 1);
             let did = runs.run(None, &after, &after);
-            assert_eq!((&did["new_red"], &did["cleared"]), (&json!(1), &json!(1)));
+            assert_eq!(did["new_red"], 1);
+            if did["cleared"] == 0 {
+                assert_eq!(turns(&runs, 3 * HOUR, &after), 1);
+            }
             let sent = runs.sent.borrow();
+            let last = sent.last().unwrap();
             assert!(
-                sent[1].contains("teams: still red, but no longer for this. ")
-                    || sent[1].contains("work: still red, but no longer for this. "),
+                last.contains("teams: still red, but no longer for this. ")
+                    || last.contains("work: still red, but no longer for this. "),
                 "{}",
-                sent[1]
+                last
             );
-            assert!(!sent[1].contains("green now"), "{}", sent[1]);
+            assert!(!last.contains("green now"), "{}", last);
         }
     }
 
@@ -1904,9 +1909,48 @@ mod tests {
         let path = said(runs.home.path());
         let mut kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         for told in kept.as_object_mut().unwrap().values_mut() {
-            told["at_ms"] = json!(told["at_ms"].as_u64().unwrap() - by);
+            for time in ["at_ms", "since_ms", "green_ms"] {
+                if let Some(at) = told[time].as_u64() {
+                    told[time] = json!(at - by);
+                }
+            }
         }
         std::fs::write(&path, kept.to_string()).unwrap();
+    }
+
+    const MINUTE: u64 = 60_000;
+    const HOUR: u64 = 60 * MINUTE;
+
+    /// The lanes answer, and `mail` is green, or red for `problem`.
+    fn mail(problem: Option<&str>) -> Read {
+        let mut mail = line("mail", problem.is_none(), problem.unwrap_or("connected"));
+        mail.problem = problem.map(str::to_string);
+        vec![(member("slugger"), vec![line("lanes", true, "ok"), mail])]
+    }
+
+    /// Runs over `found`, `later` after the run before, and answers how many turns that started.
+    fn turns(runs: &Runs, later: u64, found: &Read) -> usize {
+        if said(runs.home.path()).exists() {
+            age(runs, later);
+        }
+        let before = runs.sent.borrow().len();
+        runs.run(None, found, found);
+        runs.sent.borrow().len() - before
+    }
+
+    /// Runs over `green`, which must start no turn yet, and again once it has stayed so.
+    fn settled(runs: &Runs, green: &Read) -> Value {
+        let did = runs.run(None, green, green);
+        assert_eq!((&did["sent"], &did["cleared"]), (&json!(false), &json!(0)));
+        let path = said(runs.home.path());
+        let mut kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for told in kept.as_object_mut().unwrap().values_mut() {
+            if let Some(at) = told["green_ms"].as_u64() {
+                told["green_ms"] = json!(at - STAYS_GREEN.as_millis() as u64);
+            }
+        }
+        std::fs::write(&path, kept.to_string()).unwrap();
+        runs.run(None, green, green)
     }
 
     #[test]
@@ -1923,7 +1967,7 @@ mod tests {
         // Its replacement ends too.
         assert_eq!(new_red(ends + day), 1);
         let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         assert_eq!(runs.sent.borrow().len(), 3);
     }
 
@@ -2317,7 +2361,7 @@ mod tests {
             );
         }
         let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 3);
+        assert_eq!(settled(&runs, &green)["cleared"], 3);
         assert_eq!(runs.run(None, &red, &red)["new_red"], 3);
         // What an older version kept has no time: it was told by the file's last write,
         // and that file was elsewhere.
@@ -2331,7 +2375,7 @@ mod tests {
         // Nor whether only a run that probes could see it, so only one of those clears it.
         assert_eq!(runs.run(None, &green, &green)["cleared"], 0);
         runs.probe.set(true);
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 3);
+        assert_eq!(settled(&runs, &green)["cleared"], 3);
     }
 
     #[test]
@@ -3355,7 +3399,7 @@ mod tests {
         assert_eq!(resumed["cleared"], 0);
         assert!(runs.sent.borrow()[2].contains("still red, no answer for 2 h"));
         let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 3);
+        assert_eq!(settled(&runs, &green)["cleared"], 3);
         assert_eq!(runs.run(None, &open, &open)["new_red"], 3);
     }
 
@@ -3564,7 +3608,7 @@ mod tests {
         }
         // Doctor didn't tell it, so it can't say when the agent was told.
         let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         let sent = runs.sent.borrow();
         let says = "- slugger peers: no longer listed. Doctor last noted it at ";
         assert!(sent[0].contains(says), "{}", sent[0]);
@@ -3808,7 +3852,7 @@ mod tests {
         assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
         assert_eq!(runs.run(None, &green, &green)["cleared"], 0);
         runs.probe.set(true);
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
     }
 
     #[test]
@@ -3936,7 +3980,7 @@ mod tests {
             "{did}"
         );
         let passed = mail_mx(Some(true), "succeeded");
-        assert_eq!(runs.run(None, &passed, &passed)["cleared"], 2);
+        assert_eq!(settled(&runs, &passed)["cleared"], 2);
     }
 
     #[test]
@@ -3950,7 +3994,7 @@ mod tests {
         runs.read_ms.set(Some(before));
         assert_eq!(runs.run(None, &passed, &passed)["cleared"], 0);
         runs.read_ms.set(None);
-        assert_eq!(runs.run(None, &passed, &passed)["cleared"], 1);
+        assert_eq!(settled(&runs, &passed)["cleared"], 1);
     }
 
     #[test]
@@ -4080,7 +4124,7 @@ mod tests {
             (found(true, true, false), vec![end_key]),
             (found(true, true, true), Vec::new()),
         ] {
-            assert_eq!(runs.run(None, &state, &state)["cleared"], 1);
+            assert_eq!(settled(&runs, &state)["cleared"], 1);
             let kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             let keys: Vec<_> = kept.as_object().unwrap().keys().cloned().collect();
             let mut expected = remaining;
@@ -4104,5 +4148,301 @@ mod tests {
         let mut both = failed;
         both[0].1[0] = line("doctor", false, "no answer");
         assert_eq!(runs.run(None, &only_doctor, &both)["new_red"], 1);
+    }
+
+    #[test]
+    fn a_line_that_clears_and_soon_comes_back_red_for_the_same_problem_is_one_turn() {
+        let runs = runs();
+        let (red, green) = (mail(Some("off")), mail(None));
+        assert_eq!(turns(&runs, 0, &red), 1);
+        // The gaps seen were between 25 minutes and 2 hours.
+        for (later, found) in [
+            (30 * MINUTE, &green),
+            (25 * MINUTE, &red),
+            (30 * MINUTE, &green),
+            (2 * HOUR, &red),
+        ] {
+            assert_eq!(turns(&runs, later, found), 0, "{:?}", runs.sent.borrow());
+        }
+    }
+
+    #[test]
+    fn another_problem_on_a_line_that_comes_and_goes_is_told_at_once() {
+        let runs = runs();
+        assert_eq!(turns(&runs, 0, &mail(Some("off"))), 1);
+        assert_eq!(turns(&runs, 30 * MINUTE, &mail(None)), 0);
+        assert_eq!(turns(&runs, 30 * MINUTE, &mail(Some("refused"))), 1);
+        assert!(runs.sent.borrow()[1].contains("- slugger mail: refused"));
+    }
+
+    #[test]
+    fn a_red_after_a_long_quiet_spell_is_told_at_once() {
+        for heard_it_cleared in [true, false] {
+            let runs = runs();
+            let (red, green) = (mail(Some("off")), mail(None));
+            assert_eq!(turns(&runs, 0, &red), 1);
+            assert_eq!(turns(&runs, 30 * MINUTE, &green), 0);
+            if heard_it_cleared {
+                assert_eq!(turns(&runs, 3 * HOUR, &green), 1);
+                assert!(runs.sent.borrow()[1].contains("slugger mail: green now"));
+            }
+            assert_eq!(turns(&runs, 4 * HOUR, &red), 1);
+            let sent = runs.sent.borrow();
+            let last = sent.last().unwrap();
+            assert!(
+                last.contains("- slugger mail: ") && !last.contains("still red"),
+                "{last}"
+            );
+        }
+    }
+
+    #[test]
+    fn another_message_that_waits_is_told_however_soon_after_the_last_one() {
+        let sense = |code: &str, says: &str| json!({"senses": [{"sense": "mail", "ok": false, "code": code, "says": says}]});
+        let finding = |code: &str, says: &str| {
+            json!({"self_healing": {}, "diagnostics": [{"severity": "warning", "code": code,
+                "actor": "agent-runnable", "message": says}]})
+        };
+        let reported = |says: &str| sense("sense_reports_error", says);
+        for (area, data) in [
+            (
+                "mail",
+                sense(
+                    "sense_message_unanswered",
+                    "the latest message came in 12 min ago and has no reply; no turn started for it",
+                ),
+            ),
+            (
+                "mail",
+                sense(
+                    "sense_sends_unconfirmed",
+                    "1 reply was sent with no delivery receipt, so people may not have them",
+                ),
+            ),
+            (
+                "mail",
+                reported("3 mail sends failed in a row, so people aren't getting replies"),
+            ),
+            (
+                "mail",
+                reported(
+                    "3 sends to Teams failed in a row, so people on Teams aren't hearing back (last error: 502)",
+                ),
+            ),
+            (
+                "work",
+                finding(
+                    "outbound_send_unresolved",
+                    "1 outbound send(s) were attempted more than 5 min ago and never got a receipt",
+                ),
+            ),
+            (
+                "work",
+                finding(
+                    "turn_stuck",
+                    "1 turn(s) from senses have been incomplete for more than 10 min (the oldest for 12 min)",
+                ),
+            ),
+            (
+                "imessage",
+                finding(
+                    "imessage_send_failing",
+                    "sense-imessage has 1 consecutive outbound send failure(s)",
+                ),
+            ),
+        ] {
+            let mut red = mail(None);
+            red[0].1.truncate(1);
+            let lines = crate::doctor_report::lines(&data).into_iter();
+            red[0].1.extend(lines.filter(|l| l.area == area));
+            let mut green = red.clone();
+            green[0].1[1] = line(area, true, "fine");
+            let runs = runs();
+            assert_eq!(turns(&runs, 0, &red), 1);
+            assert_eq!(turns(&runs, 30 * MINUTE, &green), 0);
+            assert_eq!(turns(&runs, 30 * MINUTE, &red), 1);
+            let again = format!("- slugger {area}: red again after it was green at ");
+            assert!(runs.sent.borrow()[1].contains(&again));
+        }
+    }
+
+    #[test]
+    fn a_green_read_before_the_line_came_back_does_not_undo_that() {
+        let runs = runs();
+        let (red, green) = (mail(Some("off")), mail(None));
+        assert_eq!(turns(&runs, 0, &red), 1);
+        assert_eq!(turns(&runs, HOUR, &green), 0);
+        assert_eq!(turns(&runs, HOUR, &red), 0);
+        runs.read_ms.set(Some(now_ms() - MINUTE));
+        assert_eq!(turns(&runs, 0, &green), 0);
+        let kept: Value =
+            serde_json::from_slice(&std::fs::read(said(runs.home.path())).unwrap()).unwrap();
+        let mail = &kept["slugger mail: off"];
+        assert_eq!(
+            (&mail["reds"], &mail["green_ms"]),
+            (&json!(2), &Value::Null)
+        );
+    }
+
+    #[test]
+    fn a_peer_that_goes_dark_again_has_woken_the_agent_already() {
+        let runs = runs();
+        let peers = |ok: bool| {
+            let mut found = mail(None);
+            let mut peers = line("peers", ok, if ok { "both answer" } else { "dark: peer" });
+            peers.problem = (!ok).then(|| PEER_DARK.into());
+            found[0].1.push(peers);
+            found
+        };
+        assert_eq!(turns(&runs, 0, &peers(false)), 0);
+        for _ in 0..3 {
+            assert_eq!(turns(&runs, HOUR, &peers(true)), 0);
+            assert_eq!(turns(&runs, HOUR, &peers(false)), 0);
+        }
+        assert_eq!(turns(&runs, HOUR, &peers(true)), 0);
+        assert_eq!(turns(&runs, 4 * HOUR, &peers(false)), 0);
+        assert_eq!(turns(&runs, 6 * HOUR, &peers(false)), 1);
+    }
+
+    #[test]
+    fn a_line_that_came_back_while_a_notice_failed_is_not_red_again_later() {
+        let runs = runs();
+        assert_eq!(turns(&runs, 0, &mail(Some("off"))), 1);
+        assert_eq!(turns(&runs, HOUR, &mail(None)), 0);
+        age(&runs, HOUR);
+        let mut both = mail(Some("off"));
+        both[0].1.push(line("voice", false, "voice is off"));
+        let did = tell(
+            "slugger",
+            &[member("slugger")],
+            &mut both.clone(),
+            runs.home.path(),
+            Run {
+                read_ms: now_ms(),
+                ..Run::default()
+            },
+            &|_| both.clone(),
+            &|_| Err("it waits for a credential".into()),
+        );
+        assert_eq!(did["new_red"], 1);
+        // Red ever since, and `voice` has recovered.
+        assert_eq!(turns(&runs, 3 * HOUR, &mail(Some("off"))), 0);
+    }
+
+    #[test]
+    fn a_red_only_the_first_look_sees_has_not_come_back() {
+        let runs = runs();
+        let (red, green) = (mail(Some("off")), mail(None));
+        assert_eq!(turns(&runs, 0, &red), 1);
+        assert_eq!(turns(&runs, HOUR, &green), 0);
+        runs.run(None, &red, &green);
+        age(&runs, 3 * HOUR);
+        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert!(!runs.sent.borrow()[1].contains("turned red"));
+    }
+
+    #[test]
+    fn a_failed_service_is_kept_with_its_latest_failure_and_only_while_it_fails() {
+        let runs = runs();
+        let root = member("slugger").local_root(Some(runs.home.path()));
+        let failed = mail_mx(Some(false), FAILED);
+        runs.run(None, &failed, &failed);
+        assert_eq!(infra_told(&root).len(), 1);
+        let passed = mail_mx(Some(true), "succeeded");
+        runs.run(None, &passed, &passed);
+        assert!(infra_told(&root).is_empty());
+        let later = FAILED.replace("T05:30", "T07:30");
+        let failed = mail_mx(Some(false), &later);
+        assert_eq!(turns(&runs, HOUR, &failed), 0);
+        let told = infra_told(&root);
+        assert!(
+            told.values().all(|says| says.contains("T07:30")),
+            "{told:?}"
+        );
+        assert_eq!(told.len(), 1);
+        // Those words are from when it came back, which is later than when it was told.
+        assert_eq!(turns(&runs, HOUR, &passed), 0);
+        assert_eq!(turns(&runs, 3 * HOUR, &passed), 1);
+        let last = runs.sent.borrow()[1].clone();
+        assert!(
+            last.contains("It turned red 2 times. You were first told at "),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn a_line_that_stays_red_is_said_again_after_six_hours_though_it_once_came_back() {
+        let runs = runs();
+        let (red, green) = (mail(Some("off")), mail(None));
+        assert_eq!(turns(&runs, 0, &red), 1);
+        assert_eq!(turns(&runs, 5 * HOUR, &red), 0);
+        assert_eq!(turns(&runs, HOUR, &red), 1);
+        assert_eq!(turns(&runs, HOUR, &green), 0);
+        assert_eq!(turns(&runs, HOUR, &red), 0);
+        // Six hours after it came back, and not after it was last told.
+        assert_eq!(turns(&runs, 5 * HOUR, &red), 0);
+        assert_eq!(turns(&runs, HOUR, &red), 1);
+        assert!(!runs.sent.borrow()[1].contains("turned red"));
+        assert!(runs.sent.borrow()[2].contains("still red, after it turned red 2 times, "));
+    }
+
+    #[test]
+    fn a_line_a_probe_saw_come_back_is_cleared_by_a_probe() {
+        let runs = runs();
+        let (red, green) = (mail(Some("off")), mail(None));
+        assert_eq!(turns(&runs, 0, &red), 1);
+        assert_eq!(turns(&runs, HOUR, &green), 0);
+        runs.probe.set(true);
+        assert_eq!(turns(&runs, HOUR, &red), 0);
+        runs.probe.set(false);
+        assert_eq!(turns(&runs, HOUR, &green), 0);
+        assert_eq!(turns(&runs, 4 * HOUR, &green), 0);
+        runs.probe.set(true);
+        assert_eq!(turns(&runs, 0, &green), 0);
+        assert_eq!(turns(&runs, 4 * HOUR, &green), 1);
+        assert!(runs.sent.borrow()[1].contains("green now"));
+    }
+
+    #[test]
+    fn another_problem_that_only_waits_to_be_called_over_leaves_its_area_green() {
+        let runs = runs();
+        let read = |problems: &[&str]| {
+            let mut lines = vec![line("lanes", true, "ok")];
+            lines.extend(problems.iter().map(|says| line("mcp", false, says)));
+            if problems.is_empty() {
+                lines.push(line("mcp", true, "both run"));
+            }
+            vec![(member("slugger"), lines)]
+        };
+        assert_eq!(turns(&runs, 0, &read(&["`x` is down", "`y` is down"])), 1);
+        assert_eq!(turns(&runs, HOUR, &read(&["`y` is down"])), 0);
+        assert_eq!(turns(&runs, 2 * HOUR, &read(&[])), 0);
+        // The first has stayed green for three hours, and the second for one.
+        assert_eq!(turns(&runs, HOUR, &read(&[])), 1);
+        let sent = runs.sent.borrow();
+        assert!(
+            sent[1].contains("- slugger mcp: green now. "),
+            "{}",
+            sent[1]
+        );
+    }
+
+    /// The version before this one kept neither when a line was green nor how often it was red.
+    #[test]
+    fn what_an_older_version_told_is_neither_told_again_nor_lost() {
+        let (red, green) = (mail(Some("off")), mail(None));
+        for (found, later) in [(&red, 0), (&green, 1)] {
+            let runs = runs();
+            let path = said(runs.home.path());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let at = now_ms() - HOUR;
+            let kept = json!({"slugger mail: off": {"says": "slugger mail: off", "at_ms": at,
+                "since_ms": at, "probe": false}});
+            std::fs::write(&path, kept.to_string()).unwrap();
+            assert_eq!(turns(&runs, 0, found), 0);
+            let now: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(now["slugger mail: off"]["since_ms"], at);
+            assert_eq!(turns(&runs, 3 * HOUR, found), later);
+        }
     }
 }
