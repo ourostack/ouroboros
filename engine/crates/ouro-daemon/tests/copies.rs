@@ -11057,15 +11057,15 @@ mod only_one_has {
             w.pass(15 * SECOND, &up);
         }
 
-        // From here the clock runs as fast as time does, but for the wait before it asks.
+        // From here each look moves the clock by its own pause, however long a busy machine takes
+        // over it. The laptop asks and hands over on threads of its own, at real speed.
+        let pause = Duration::from_millis(100);
         let shown = w.clock.now_ms();
         w.clock.advance(10 * SECOND);
-        let mut last = std::time::Instant::now();
         while sent.lock().unwrap().len() < 2 {
             home.copies.make_calls();
-            std::thread::sleep(Duration::from_millis(100));
-            w.clock.advance(last.elapsed().as_millis() as u64);
-            last = std::time::Instant::now();
+            std::thread::sleep(pause);
+            w.clock.advance(pause.as_millis() as u64);
             let waited = w.clock.now_ms() - shown;
             // A daemon looks for calls every 10 s, and it takes two of them.
             assert!(
