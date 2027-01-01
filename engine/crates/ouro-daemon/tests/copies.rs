@@ -2461,6 +2461,58 @@ fn copies_started_together_run_each_habit_and_task_once() {
     assert_eq!(total(&[&a, &b], "Take the pulse"), 2);
 }
 
+/// Puts a card on the copy's desk that is finished except for telling them.
+fn finish_untold_card(copy: &Copy) {
+    let card = copy.daemon.bundle().root().join("desk/trips/boat/task.md");
+    std::fs::create_dir_all(card.parent().unwrap()).unwrap();
+    let text = "---\nstatus: processing\nupdated: '2026-01-02T10:00:00Z'\n---\n## Steps\n\n\
+         | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
+         | tell-the-person | — | — | pending | |\n";
+    std::fs::write(card, text).unwrap();
+    let store = copy.daemon.arc_store().unwrap();
+    assert!(copy.model.trace_turns.set(store).is_ok());
+}
+
+fn turns_to_tell(copies: &[&Copy]) -> Vec<String> {
+    let asked = copies.iter().flat_map(|copy| {
+        let asked = copy.model.asked.lock().unwrap();
+        let keys = asked.iter().filter_map(|call| call.turn.clone());
+        keys.map(|(key, _)| key).collect::<Vec<_>>()
+    });
+    asked
+        .filter(|key| key.starts_with("scheduled:tell-"))
+        .collect()
+}
+
+#[test]
+fn a_finished_card_nobody_was_told_about_starts_one_turn_on_one_copy() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    finish_untold_card(&a);
+    finish_untold_card(&b);
+    w.pass(20 * MINUTE, &[&a, &b]);
+    let turns = turns_to_tell(&[&a, &b]);
+    assert_eq!(turns.len(), 1, "{turns:?}");
+}
+
+#[test]
+fn a_copy_that_was_away_counts_the_turns_a_finished_card_had() {
+    for (up, away) in [("mini", "studio"), ("studio", "mini")] {
+        let w = World::new();
+        let a = w.start(up);
+        finish_untold_card(&a);
+        w.pass(20 * MINUTE, &[&a]);
+        w.clock.advance(25 * 60 * MINUTE);
+        w.pass(20 * MINUTE, &[&a]);
+        assert_eq!(turns_to_tell(&[&a]).len(), 2);
+        let b = w.start(away);
+        finish_untold_card(&b);
+        w.pass(30 * MINUTE, &[&a, &b]);
+        let turns = turns_to_tell(&[&a, &b]);
+        assert_eq!(turns.len(), 2, "{turns:?}");
+    }
+}
+
 fn wait_for_model_calls(copy: &Copy, count: usize) {
     let until = std::time::Instant::now() + crate::patience::PATIENCE;
     while copy.model.asked.lock().unwrap().len() < count {

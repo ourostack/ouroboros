@@ -57,12 +57,25 @@ pub(crate) fn find_card(bundle_root: &Path, id: &str) -> Option<Card> {
     })
 }
 
+fn folders(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.map(|e| e.path()).filter(|p| p.is_dir()).collect()
+}
+
+/// The file of every card on `desk` that isn't archived.
+pub(crate) fn live_card_files(desk: &Path) -> Vec<PathBuf> {
+    let live = |dir: &PathBuf| {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        !name.starts_with(['_', '.'])
+    };
+    let tracks = folders(desk).into_iter().filter(live);
+    let cards = tracks.flat_map(|track| folders(&track)).filter(live);
+    let files = cards.map(|dir| dir.join("task.md"));
+    files.filter(|file| file.is_file()).collect()
+}
+
 /// Every card's file on `desk`, archived or not.
 pub(crate) fn card_files(desk: &Path) -> Vec<PathBuf> {
-    let folders = |dir: &Path| -> Vec<PathBuf> {
-        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
-        entries.map(|e| e.path()).filter(|p| p.is_dir()).collect()
-    };
     let mut files = Vec::new();
     for root in [desk.to_path_buf(), desk.join("_archive")] {
         for track in folders(&root) {

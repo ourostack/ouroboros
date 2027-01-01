@@ -3390,3 +3390,120 @@ fn setting_a_repeat_says_it_is_the_soonest() {
         "null"
     );
 }
+
+mod finished_cards_nobody_was_told_about {
+    use super::*;
+
+    const MINUTE: u64 = 60 * 1000;
+    const DAY: u64 = 24 * 60 * MINUTE;
+
+    struct Desk {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        clock: Arc<ManualClock>,
+        model: Arc<RecordingModel>,
+        scheduler: BackgroundScheduler,
+    }
+
+    impl Desk {
+        /// At noon, with a card last changed at 11:58.
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = make_bundle(dir.path(), "untold", json!({}));
+            let noon = parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap();
+            let clock = Arc::new(ManualClock::new(noon));
+            let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+            let model = Arc::new(RecordingModel::new());
+            let scheduler =
+                BackgroundScheduler::new(daemon, model.clone(), SchedulerConfig::default());
+            Self {
+                _dir: dir,
+                root,
+                clock,
+                model,
+                scheduler,
+            }
+        }
+
+        fn card(&self, work: &str, tell: &str, note: &str) {
+            let card = format!(
+                "---\nstatus: processing\nupdated: '2026-12-10T11:58:00Z'\n---\n## Steps\n\n\
+                 | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
+                 | book | — | — | {work} | |\n| tell-the-person | — | — | {tell} | {note} |\n\n\
+                 ## Next step\n"
+            );
+            write_file(&self.root, "desk/trips/boat/task.md", &card);
+        }
+
+        /// How many turns start in `ms` from now.
+        fn turns_in(&self, ms: u64) -> usize {
+            let told = || {
+                let prompts = self.model.prompts();
+                prompts.iter().filter(|p| p.contains("trips/boat")).count()
+            };
+            let before = told();
+            for _ in 0..ms / (5 * MINUTE) {
+                self.clock.advance(5 * MINUTE);
+                let report = self.scheduler.tick();
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+            }
+            told() - before
+        }
+    }
+
+    #[test]
+    fn get_a_turn_once_the_work_is_done_and_no_other_for_a_new_note() {
+        let desk = Desk::new();
+        desk.card("in progress", "pending", "");
+        assert_eq!(desk.turns_in(DAY), 0);
+        desk.card("delivered", "pending", "");
+        assert_eq!(desk.turns_in(10 * MINUTE), 1);
+        let prompt = desk.model.prompts().pop().unwrap();
+        assert!(prompt.contains("trips/boat"), "{prompt}");
+        desk.card("delivered", "pending", "Looked for her chat");
+        assert_eq!(desk.turns_in(DAY / 2), 0);
+        desk.card("delivered", "delivered", "Told her");
+        assert_eq!(desk.turns_in(3 * DAY), 0);
+    }
+
+    #[test]
+    fn leave_the_turn_that_finished_the_work_time_to_tell_them() {
+        let desk = Desk::new();
+        desk.card("delivered", "pending", "");
+        desk.scheduler.tick();
+        assert_eq!(desk.turns_in(5 * MINUTE), 0);
+        assert_eq!(desk.turns_in(5 * MINUTE), 1);
+    }
+
+    #[test]
+    fn stop_after_three_turns_until_the_step_names_a_time() {
+        let desk = Desk::new();
+        desk.card("delivered", "pending", "");
+        assert_eq!(desk.turns_in(10 * DAY), 3);
+        desk.card("delivered", "pending", "Look again by: 2026-12-22T09:00Z");
+        assert_eq!(desk.turns_in(DAY), 0);
+        assert_eq!(desk.turns_in(DAY), 1);
+        assert_eq!(desk.turns_in(5 * DAY), 0);
+    }
+
+    #[test]
+    fn get_a_turn_when_the_time_a_blocked_step_names_has_come() {
+        let desk = Desk::new();
+        desk.card("delivered", "blocked", "Which chat is hers?");
+        assert_eq!(desk.turns_in(DAY), 0);
+        desk.card("delivered", "blocked", "Look again by: 2026-12-12T09:00Z");
+        assert_eq!(desk.turns_in(DAY / 2), 0);
+        assert_eq!(desk.turns_in(DAY / 2), 1);
+    }
+
+    #[test]
+    fn get_their_turns_again_when_the_step_is_opened_again() {
+        let desk = Desk::new();
+        desk.card("delivered", "pending", "");
+        assert_eq!(desk.turns_in(10 * DAY), 3);
+        desk.card("delivered", "delivered", "Told her");
+        assert_eq!(desk.turns_in(10 * MINUTE), 0);
+        desk.card("delivered", "pending", "She asked again");
+        assert_eq!(desk.turns_in(10 * DAY), 3);
+    }
+}

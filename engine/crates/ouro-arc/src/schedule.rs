@@ -205,7 +205,7 @@ pub fn parse_iso8601_utc_ms(raw: &str) -> Result<u64> {
                 parse_digits(h).ok_or_else(|| bad("invalid offset hour"))?,
                 parse_digits(m).ok_or_else(|| bad("invalid offset minute"))?,
             )
-        } else if tz_digits.len() == 4 {
+        } else if tz_digits.len() == 4 && tz_digits.is_ascii() {
             (
                 parse_digits(&tz_digits[..2]).ok_or_else(|| bad("invalid offset hour"))?,
                 parse_digits(&tz_digits[2..]).ok_or_else(|| bad("invalid offset minute"))?,
