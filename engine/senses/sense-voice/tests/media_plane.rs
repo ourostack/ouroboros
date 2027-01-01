@@ -3131,6 +3131,72 @@ fn whoever_picks_up_hears_the_agent_as_soon_as_they_have_said_hello() {
 }
 
 #[test]
+fn a_pause_refuses_new_dials_but_not_incoming_or_already_ringing_calls() {
+    use ouro_sense_sdk::SenseHandler;
+
+    let (cloud, host, sense, _audio) = phone_line();
+    sense.handler().pause(true);
+    let refused = act(
+        &host,
+        "paused",
+        ActionName::VoicePlaceCall,
+        json!({"to": "+15550142", "key": "paused"}),
+    );
+    assert_eq!(refused["status"], "error");
+    assert_eq!(refused["error"]["code"], code::TERMINAL);
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("resume")
+    );
+    assert!(placed_calls(&cloud).is_empty());
+
+    let listen = sense.local_addr().unwrap();
+    let mut caller = dial_in(listen, "CA-IN");
+    hears_it_out(&mut caller, "open:CA-IN");
+    assert_eq!(
+        cloud.speech.lock().unwrap()[0]["input"],
+        greeting("night-desk")
+    );
+    assert!(texts(&host).1[0].contains("Hi, this is Night Desk."));
+    assert!(host.push(
+        method::OUTBOUND,
+        &outbound(&host, "CA-IN", "answer", "Yes, I'm here."),
+        Some(1),
+    ));
+    assert!(recv_response(&host, 1, WAIT).is_ok());
+    hears_it_out(&mut caller, "resp:answer");
+    assert_eq!(cloud.speech.lock().unwrap()[1]["input"], "Yes, I'm here.");
+
+    sense.handler().pause(false);
+    let args = json!({"to": "+15550142", "key": "after-resume", "opening": "Hello."});
+    place_call(&host, "resumed", args.clone());
+    assert!(wait_until(WAIT, || sense
+        .handler()
+        .dialer()
+        .is_ringing("CA-OUT1")));
+    sense.handler().pause(true);
+    place_call(&host, "same-call", args);
+    let twiml = webhook(
+        listen,
+        "/incoming",
+        &[("CallSid", "CA-OUT1"), ("Direction", "outbound-api")],
+    );
+    let mut callee = stream(listen, "CA-OUT1", &twiml);
+    for _ in 0..2 {
+        let result = frames(&host, &[method::ACTION_RESULT])
+            .remove(method::ACTION_RESULT)
+            .unwrap();
+        assert_eq!(result["status"], "ok");
+        assert_eq!(result["result"]["outcome"], "answered");
+    }
+    assert_eq!(placed_calls(&cloud).len(), 1);
+    hears_it_out(&mut callee, "open:CA-OUT1");
+    sense.stop();
+}
+
+#[test]
 fn a_caller_hears_who_answered_at_once() {
     let (cloud, host, sense, _audio) = phone_line();
     cloud.has_read(1);

@@ -180,15 +180,8 @@ impl SenseLink {
         }
     }
 
-    /// Tells the plugin that sends are paused or resumed.
-    pub(crate) fn tell_pause(&self, paused: bool) {
-        let mut told = lock(&self.told_paused);
-        *told = paused;
-        self.notify_pause(paused);
-    }
-
     /// Tells the plugin what `now` reads, if it was last told otherwise. `now` is read under the
-    /// lock [`Self::tell_pause`] takes, so an older reading never follows a newer choice.
+    /// pause-state lock, so an older reading never follows a newer choice.
     pub(crate) fn catch_up_pause(&self, now: impl FnOnce() -> Option<bool>) {
         let mut told = lock(&self.told_paused);
         if let Some(paused) = now().filter(|paused| *paused != *told) {
