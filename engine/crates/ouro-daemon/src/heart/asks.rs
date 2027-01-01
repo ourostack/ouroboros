@@ -530,6 +530,9 @@ fn tell_chat(
         return Ok(false);
     };
     asked.thread_id = None;
+    if let Some(meta) = asked.transport_meta.as_object_mut() {
+        meta.remove("reply_to");
+    }
     let text = daemon.redactor().redact(text);
     host.put_in_chat(sense, &asked, from, trust, key, &text)?;
     Ok(true)
@@ -564,10 +567,10 @@ fn send(
 pub(crate) fn descriptor() -> ToolDescriptor {
     ToolDescriptor::new(
         TOOL,
-        "Ask the person in this chat for the yes that a job of yours waits for. They are sent \
-         exactly what would run, with a number and how to answer, and only their answer to that \
-         counts, so leave the yes or no to it. Say in your own words what it's for. You are told \
-         here when a job waits, with its `request`.",
+        "Ask, in this chat, for the yes that a job of yours waits for. They are sent exactly what \
+         would run, with a number and how to answer, and only their answer to that counts, so \
+         leave the yes or no to it. Say in your own words what it's for. You are told here when a \
+         job waits, with its `request`.",
         json!({
             "type": "object",
             "additionalProperties": false,
@@ -616,8 +619,14 @@ pub(crate) fn ask_for_yes(
     let Err(why) = sent else {
         return Ok("The request is on its way.".into());
     };
+    // One the chat refused, or that arrived only in part, isn't sent a second time.
+    let spent = |key: &str| -> Result<bool, String> {
+        let tried = arc.get_side_effect(key).map_err(|e| e.to_string())?;
+        let over = [SideEffectStatus::Cleared, SideEffectStatus::Unknown];
+        Ok(tried.is_some_and(|t| over.contains(&t.status)) && !is_out(arc, key)?)
+    };
     for (key, _) in ask.messages() {
-        if arc.arrived_in_part(&key).map_err(|e| e.to_string())? {
+        if spent(&key)? {
             return Err(why);
         }
     }
@@ -803,7 +812,7 @@ fn go_on(
             let why = match (answer, ask.is_out(arc)?) {
                 (Some(_), _) => "The answer came too late to use",
                 (None, true) => "Nobody answered in time",
-                (None, false) => "Nobody could be asked in time",
+                (None, false) => "Nobody was asked in time",
             };
             let tell = match hand_off::of(arc, job) {
                 Some(_) => "End with",

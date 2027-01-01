@@ -2419,7 +2419,8 @@ impl Host {
 
     /// Who in a chat of `sense` another session's request for a yes is put to: `asker`, by friend
     /// id, or the last to write who may ask there. Somebody trusted too little to have their turn
-    /// ask comes after everybody who can. With nobody's message kept, as [`Self::person_in`].
+    /// ask comes after everybody who can. An AHP client keeps its chats while nobody has them open,
+    /// so it's put there too. With nobody's message kept, as [`Self::person_in`].
     pub fn person_to_ask(
         &self,
         sense: &str,
@@ -2440,7 +2441,7 @@ impl Host {
         let wrote = wrote.and_then(|all| all.as_array().cloned());
         let people = (wrote.into_iter().flatten())
             .filter_map(|put| serde_json::from_value(put["params"].clone()).ok())
-            .filter(|person| self.may_hear(sense, person, Trust::Acquaintance));
+            .filter(|person| sense != "voice" && self.knows(sense, person, Trust::Acquaintance));
         let binding = self.inner.config.binding(sense)?;
         let first = people.max_by_key(|person: &InboundParams| {
             let friends = &self.inner.friends;
