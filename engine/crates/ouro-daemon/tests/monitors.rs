@@ -1434,18 +1434,16 @@ fn a_wake_says_how_many_matching_lines_it_leaves_out() {
     let prompt = w.model.all().pop().unwrap();
     let job = w.record(&id).job_id;
     let left_out = format!(
-        "hit 31\n12 more lines matched before these and can't be shown here. The job's whole \
-         output is in the log that `job_status` with id `{job}` names.\n"
+        "hit 31\n12 more lines matched before these and can't be shown here. `job_status` with \
+         job_id `{job}` shows the end of the job's output, and names the file with all of it when \
+         there is more.\n"
     );
     assert!(prompt.contains("Matched lines:\nhit 12\n"), "{prompt}");
     assert!(prompt.contains(&left_out), "{prompt}");
-    let (log, failed) = w.call("job_status", json!({"job_id": job}));
-    let log = log["job"]["log_path"].as_str().or(log["log_path"].as_str());
+    let (said, failed) = w.call("job_status", json!({"job_id": job}));
     assert!(
-        !failed
-            && std::fs::read_to_string(log.unwrap())
-                .unwrap()
-                .contains("hit 11\n")
+        !failed && said["log_tail"].as_str().unwrap().contains("hit 11\n"),
+        "{said}"
     );
     let (answer, _) = w.call("cancel_scheduled_task", json!({"id": id}));
     assert!(answer.get("unsent_left_out").is_none(), "{answer}");

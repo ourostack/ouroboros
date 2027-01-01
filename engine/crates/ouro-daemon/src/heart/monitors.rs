@@ -1747,7 +1747,8 @@ fn earlier(monitor: &JobMonitor, n: usize) -> String {
         "Look at where the events come from for what you missed.".to_string()
     } else {
         format!(
-            "The job's whole output is in the log that `job_status` with id `{}` names.",
+            "`job_status` with job_id `{}` shows the end of the job's output, and names the file \
+             with all of it when there is more.",
             monitor.job_id
         )
     };
