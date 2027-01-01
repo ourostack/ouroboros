@@ -50,6 +50,7 @@ use crate::hands::tools::{
 use crate::heart::refused_sign_in::{SignIns, Waiter, WaitsForSignIn};
 use crate::heart::schedule_tools::HabitRunnerSlot;
 use crate::heart::scheduler::LiveHabitRunner;
+use crate::proprioception::applies::{Applies, Audience};
 use crate::proprioception::peer_board;
 use crate::proprioception::receipts;
 use crate::proprioception::related::{Desk, Shelf, Topic};
@@ -69,7 +70,7 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::NarrowedTools;
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
-    ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps,
+    ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, Remind, TurnConfig, TurnDeps,
     TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
 };
 use ouro_core::{
@@ -949,6 +950,8 @@ pub fn end_commands(bundle: &Path) {
 }
 
 struct SharedState {
+    /// Picks what was said before that applies now. Its rests are its own, not those of searches.
+    picker: Arc<hands::memory_reader::MemoryReader>,
     /// Where a turn's own file writers write; see [`heart::scheduler::writing_for`].
     files: ouro_hands::Place,
     arc: Arc<ArcStore>,
@@ -3643,7 +3646,12 @@ impl Daemon {
         let _ = jobs.reconcile();
         let _ = DaemonSubagentSpawner::reconcile_interrupted(&arc);
         let base_tools = self.custom_tools.clone().unwrap_or(built_tools);
+        let picker = Arc::new(hands::memory_reader::MemoryReader::new(
+            lane_sampler(&self.live_lanes, &self.lanes, self.telemetry_sink()),
+            self.telemetry_sink(),
+        ));
         let runner = Arc::new(LiveHabitRunner {
+            picker: Arc::clone(&picker),
             versions: Arc::clone(&self.versions),
             instructions: Arc::clone(&self.instructions),
             store: Arc::clone(&arc),
@@ -3662,6 +3670,7 @@ impl Daemon {
         });
         self.habit_runner_slot.set(runner);
         let shared = Arc::new(SharedState {
+            picker,
             files,
             arc,
             jobs,
@@ -7207,6 +7216,31 @@ impl Daemon {
         }
     }
 
+    /// What was said before that this turn may be shown, `friend` being who asked and `whole` as in
+    /// its view.
+    fn applies(
+        &self,
+        req: &TurnRequest,
+        whole: bool,
+        friend: Option<&str>,
+    ) -> Option<Arc<Applies>> {
+        if req.trust.is_guest() {
+            return None;
+        }
+        let alone = req.reply_to.is_none()
+            && matches!(req.transport.as_deref(), Some("habit" | "scheduler"));
+        let (group, origin) = (req.group.as_ref(), req.habit_origin.as_ref());
+        let audience = Audience::of(whole && alone, friend, group, origin)?;
+        Some(Arc::new(Applies::new(
+            self.bundle().root().to_path_buf(),
+            audience,
+            &req.session,
+            Arc::clone(&self.redactor),
+            Arc::clone(&self.clock),
+            self.telemetry_sink(),
+        )))
+    }
+
     /// Whether `group` names who is in it and all of them are Family.
     fn all_family(&self, group: &ouro_sense_host::identity::GroupChat) -> bool {
         use ouro_sense_host::friends::FriendDirectory;
@@ -7545,6 +7579,7 @@ impl Daemon {
         let mut cfg = self.lane_turn_config(req, &turn.model);
         cfg.cause.clone_from(&turn.cause);
         cfg.message.clone_from(&turn.message);
+        cfg.remind.clone_from(&turn.remind);
         let instructions = instructions_for(&self.instructions, cfg.trust);
         let now = with_skills(&instructions, &self.extensions().skills);
         let mut input = self.prompt_input(&cfg);
@@ -8483,6 +8518,10 @@ impl Daemon {
         let hooks = Arc::new(self.hooks()?);
         let child_model = child_model.filter(|_| !hands_off(req));
         let mut cfg = self.conversation_turn_config(req, model_name);
+        let applies = (!private_notice && req.transport.as_deref() != Some("subagent"))
+            .then(|| self.applies(req, view.whole, req.friend_id.as_deref()))
+            .flatten();
+        cfg.remind = applies.clone().map(|a| a as Arc<dyn Remind>);
         preparation.next(Phase::Tools);
         // A clean turn isn't told what the failed one before it did or was shown.
         let answers = req.answers.as_deref().unwrap_or(key);
@@ -8557,6 +8596,9 @@ impl Daemon {
         if !private_notice {
             push_line(&mut evidence, &injected.join("\n"));
         }
+        // A phone call can't wait for a model to pick, and a turn that goes on was told as it opened.
+        let picks = applies.filter(|_| sense != "voice");
+        let goes_on = cut_off.is_some();
         let user_message = match cut_off {
             Some((_, mut ask)) => {
                 if let Some(notice) = self.copies().and_then(|c| c.takeover_notice(&req.session)) {
@@ -8592,6 +8634,23 @@ impl Daemon {
         }
         if !private_notice {
             push_line(&mut evidence, &started.injected_context.join("\n"));
+        }
+        let offered_names: Vec<String> = (offered_tools(active_tools.as_ref(), cfg.trust).iter())
+            .map(|tool| tool.name.clone())
+            .collect();
+        if let Some(applies) = picks.as_ref().filter(|_| !goes_on) {
+            preparation.next(Phase::SaidBefore);
+            let said = applies.opening(
+                &shared.picker,
+                &user_message,
+                &history,
+                &offered_names,
+                &self.extensions().skills,
+                &cancel,
+            );
+            push_line(&mut evidence, &said.unwrap_or_default());
+            cancel.beat();
+            preparation.next(Phase::Context);
         }
         // Only an admitted habit consumes a reading. A blocked turn or approval replay
         // must not advance the baseline or claim to have shown a notice.
@@ -8873,6 +8932,9 @@ impl Daemon {
             news.extend(handed_off.news(history));
             news.extend(related.into_iter().flatten());
             news.extend(own_jobs.news(history));
+            news.extend(picks.as_ref().and_then(|applies| {
+                applies.after_step(&shared.picker, history, &offered_names, &cancel)
+            }));
             Ok(news)
         };
         let running = shared.arc.poll_turn_attempt(key)?.map(|turn| turn.attempts);
@@ -9565,6 +9627,11 @@ impl Daemon {
         ));
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
+        // Who else is in a group is known only when the approval came from it.
+        let applies = (!group || req.group.is_some())
+            .then(|| self.applies(req, view.whole, friend.as_deref()))
+            .flatten();
+        cfg.remind = applies.clone().map(|a| a as Arc<dyn Remind>);
         // `req` is the approval's own message, which may be in another place than the question.
         if let Some(w) = &mut cfg.waiting {
             w.thread = None;
@@ -9813,8 +9880,15 @@ impl Daemon {
             req.trust,
             &cancel,
         );
+        let picks = applies.filter(|_| sense != "voice");
+        let offered_names: Vec<String> = (offered_tools(active_tools.as_ref(), cfg.trust).iter())
+            .map(|tool| tool.name.clone())
+            .collect();
         let mut news = |history: &[Message]| {
             let mut news = waiting(history)?;
+            news.extend(picks.as_ref().and_then(|applies| {
+                applies.after_step(&shared.picker, history, &offered_names, &cancel)
+            }));
             news.extend(own_jobs.news(history));
             let said = view.news(self.clock.now_ms());
             news.extend(said.map(|text| self.redactor.redact(&text)));

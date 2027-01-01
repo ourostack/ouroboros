@@ -327,8 +327,12 @@ impl MemoryReader {
 
     /// Logs a reading that was needed and skipped because the model is resting, and says so.
     pub fn skipped(&self, why: &str, now_ms: u64) -> String {
+        self.skipped_as("memory_read", why, now_ms)
+    }
+
+    fn skipped_as(&self, event: &str, why: &str, now_ms: u64) -> String {
         self.sink.emit(
-            TelemetryEvent::new("daemon", "memory_read", Level::Info, now_ms)
+            TelemetryEvent::new("daemon", event, Level::Info, now_ms)
                 .attr("model", self.model.model().as_str())
                 .attr("skipped", why),
         );
@@ -344,8 +348,23 @@ impl MemoryReader {
         limit: Duration,
         cancel: &CancelToken,
     ) -> Result<Vec<usize>, String> {
+        let event = TelemetryEvent::new("daemon", "memory_read", Level::Info, now_ms);
+        self.ask(event, text, lines, limit, cancel, named)
+    }
+
+    /// Which of the `lines` in `text` the model picks, as `picks` reads its answer, unless it is
+    /// resting. Reports what that used as `event`.
+    pub(crate) fn ask(
+        &self,
+        event: TelemetryEvent,
+        text: String,
+        lines: usize,
+        limit: Duration,
+        cancel: &CancelToken,
+        picks: fn(&str, usize) -> Option<Vec<usize>>,
+    ) -> Result<Vec<usize>, String> {
         if let Some(why) = self.resting() {
-            return Err(self.skipped(&why, now_ms));
+            return Err(self.skipped_as(&event.name, &why, event.ts_ms));
         }
         let (model, executor) = (self.model.model(), self.model.executor());
         let mut request = ModelRequest::new(
@@ -358,7 +377,7 @@ impl MemoryReader {
         let started = Instant::now();
         let answer = self.wait(request, started, limit, cancel);
         let took = started.elapsed();
-        let mut event = TelemetryEvent::new("daemon", "memory_read", Level::Info, now_ms)
+        let mut event = event
             .attr("model", model.as_str())
             .attr("lines", lines)
             .attr("ms", u64::try_from(took.as_millis()).unwrap_or(u64::MAX));
@@ -374,7 +393,7 @@ impl MemoryReader {
             Err("the turn was stopped".to_string())
         } else {
             answer.and_then(|answer| {
-                named(&answer.text(), lines).ok_or("its answer named none of them".into())
+                picks(&answer.text(), lines).ok_or("its answer named none of them".into())
             })
         };
         if let Err(why) = &picked {

@@ -28,6 +28,7 @@ use crate::heart::copies::turn_of;
 use crate::heart::hand_off::{self, InTurn, Went};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
+use crate::proprioception::applies::{Applies, Audience};
 use crate::recent_exchange::recent_exchange_elsewhere;
 use crate::{
     Daemon, DaemonError, Result, SYNTHETIC_PROVIDER, SessionMediaExecutor, SyntheticModel,
@@ -44,7 +45,7 @@ use ouro_core::policy::PolicyEngine;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
-    TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, run_turn_observed,
+    Remind, TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, run_turn_observed,
 };
 use ouro_core::{
     CancelToken, Clock, Message, ModelExecutor, OsRng, SystemBlock, ToolExecutor, Trust, random_hex,
@@ -3141,6 +3142,8 @@ impl Drop for SchedulerHandle {
 /// Live [`HabitRunner`] attached by `Daemon::ensure_state` using `Weak` handles to avoid `Arc`
 /// cycles with `SharedState`.
 pub(crate) struct LiveHabitRunner {
+    /// As [`crate::SharedState`]'s.
+    pub(crate) picker: Arc<crate::hands::memory_reader::MemoryReader>,
     /// The daemon's own, so a habit runs on the bundle as it is now.
     pub(crate) versions: Arc<crate::BundleVersion>,
     pub(crate) instructions: Arc<str>,
@@ -3314,6 +3317,21 @@ impl HabitRunner for LiveHabitRunner {
         ) {
             crate::push_line(&mut evidence, &text);
         }
+        let audience = Audience::of(view.whole, None, None, req.habit_origin.as_ref());
+        let applies = audience.filter(|_| !trust.is_guest()).map(|audience| {
+            Arc::new(Applies::new(
+                bundle.root().to_path_buf(),
+                audience,
+                &session,
+                Arc::clone(&self.redactor),
+                Arc::clone(&self.clock),
+                Arc::clone(&self.sink) as _,
+            ))
+        });
+        cfg.remind = applies.clone().map(|a| a as Arc<dyn Remind>);
+        let offered_names: Vec<String> = (crate::offered_tools(tools.as_ref(), trust).iter())
+            .map(|tool| tool.name.clone())
+            .collect();
         let instructions = crate::instructions_for(&self.instructions, trust);
         let instructions = crate::with_skills(&instructions, &version.extensions.skills);
         let prompt_input = ouro_mind::PromptInput::new(
@@ -3422,9 +3440,24 @@ impl HabitRunner for LiveHabitRunner {
             false,
         );
         let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
+        let prompt = Message::user_text(prompt);
+        let said = applies.as_ref().and_then(|applies| {
+            applies.opening(
+                &self.picker,
+                &prompt,
+                &history,
+                &offered_names,
+                &version.extensions.skills,
+                &cancel,
+            )
+        });
+        crate::push_line(&mut evidence, &said.unwrap_or_default());
         let mut news = |history: &[Message]| {
             let news = view.news(self.clock.now_ms());
             let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));
+            news.extend(applies.as_ref().and_then(|applies| {
+                applies.after_step(&self.picker, history, &offered_names, &cancel)
+            }));
             news.extend(own_jobs.news(history));
             news.extend(handed_off.news(history));
             Ok(news)
@@ -3438,7 +3471,7 @@ impl HabitRunner for LiveHabitRunner {
             &deps,
             &cfg,
             &mut history,
-            ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence),
+            ouro_mind::prompt::attach_turn_context(&prompt, &evidence),
             observer,
         );
         own_jobs.end(&history);

@@ -2,6 +2,7 @@
 //! running and how to reach one (the now board, steering), and the heartbeat's body sense of
 //! what is waiting, failing or due (`inner`).
 
+pub(crate) mod applies;
 pub(crate) mod card_words;
 pub mod inner;
 pub(crate) mod lessons;
