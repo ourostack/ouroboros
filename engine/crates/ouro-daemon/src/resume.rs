@@ -298,6 +298,13 @@ pub(crate) fn span(history: &[Message], key: &str) -> Option<(usize, usize, usiz
     Some((start, latest, later.map_or(history.len(), |n| latest + n)))
 }
 
+/// The key of the turn that made `call`. One not saved yet is of the last turn there.
+pub(crate) fn asked_in<'h>(history: &'h [Message], call: &str) -> Option<&'h str> {
+    let made = |m: &Message| m.tool_uses().iter().any(|c| c.0 == call);
+    let end = history.iter().rposition(made).unwrap_or(history.len());
+    history[..end].iter().rev().find_map(turn_key)
+}
+
 /// Turn `key`'s messages from every attempt, without the turns that ran in between.
 pub(crate) fn every_attempt(history: &[Message], key: &str) -> Vec<Message> {
     let mut own = false;

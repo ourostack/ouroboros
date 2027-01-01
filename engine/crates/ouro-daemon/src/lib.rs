@@ -2928,7 +2928,7 @@ fn ended_with_boot() -> Value {
 }
 
 /// Withdraws the question `cp` asks. Whether it did: one that somebody just answered stays.
-fn drop_approval(arc: &ArcStore, cp: &ApprovalCheckpoint) -> Result<bool> {
+fn drop_approval(arc: &ArcStore, cp: &ouro_core::policy::ApprovalCheckpoint) -> Result<bool> {
     let Some(now) = arc.get_approval_with_generation(&cp.id)? else {
         return Ok(true);
     };
@@ -4711,6 +4711,26 @@ impl Daemon {
         Ok(matches!(found, Found::Reply(_)))
     }
 
+    /// Before anybody can answer them: the message may have been given to somebody else
+    /// ([`TurnRequest::boot_id`]), and its turn is over, so nothing else looks at it at start.
+    fn drop_approvals_of_earlier_boots(&self, arc: &ArcStore) -> Result<()> {
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        for cp in arc.list_approvals(None)? {
+            // One whose chat can't be read stays as it is.
+            let Ok(history) = self.load_history(&cp.session_id) else {
+                continue;
+            };
+            let Some(key) = resume::asked_in(&history, &cp.tool_call.id) else {
+                continue;
+            };
+            let turn = arc.find_payload(sql, &[key])?.unwrap_or_default();
+            if earlier_boot(turn["boot_id"].as_str()) {
+                drop_approval(arc, &cp)?;
+            }
+        }
+        Ok(())
+    }
+
     fn recover_turns(&self, owner_stopped: impl Fn(&Value) -> bool) -> Result<Vec<TurnRequest>> {
         self.serves.store(true, Ordering::SeqCst);
         let arc = self.arc_store()?;
@@ -4731,6 +4751,7 @@ impl Daemon {
             );
         }
         ouro_sandbox::note_foreground(commands, hands::tools::child_registry::owner());
+        self.drop_approvals_of_earlier_boots(&arc)?;
         let mut in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
         let left = RefCell::new(BTreeMap::new());
         let elsewhere = arc.elsewhere();
@@ -4836,7 +4857,9 @@ impl Daemon {
             if !theirs
                 && earlier_boot(turn.payload["boot_id"].as_str())
                 && let Ok(req) = serde_json::from_value::<TurnRequest>(turn.payload.clone())
-                && !self.has_reply(&arc, &req, &turn.inbound_key)?
+                && !self
+                    .has_reply(&arc, &req, &turn.inbound_key)
+                    .unwrap_or(false)
             {
                 with_boot.push(turn.inbound_key);
                 continue;
