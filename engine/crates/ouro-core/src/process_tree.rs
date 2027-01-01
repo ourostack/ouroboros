@@ -153,18 +153,20 @@ impl Workers {
                 break;
             }
             // Discard the list if its parent changed hands while we were reading it.
-            let pids = match list(parent, deadline) {
-                Ok(pids) => match owner.map_or_else(
-                    || self.root_current(),
-                    |worker| self.known[worker].current(),
-                ) {
-                    Ok(true) => pids,
-                    Ok(false) => continue,
-                    Err(e) => {
-                        self.failed(e);
-                        continue;
-                    }
-                },
+            let pids = list(parent, deadline);
+            match owner.map_or_else(
+                || self.root_current(),
+                |worker| self.known[worker].current(),
+            ) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    self.failed(e);
+                    continue;
+                }
+            }
+            let pids = match pids {
+                Ok(pids) => pids,
                 Err(e) => {
                     self.failed(e);
                     continue;
@@ -255,11 +257,13 @@ fn signal_group(pid: u32, signal: Signal) -> io::Result<bool> {
 
 #[cfg(target_os = "macos")]
 fn group_runs(pid: u32) -> bool {
-    libproc::processes::pids_by_type(libproc::processes::ProcFilter::ByProgramGroup { pgrpid: pid })
-        .map_or(true, |pids| {
+    list_macos(libproc::processes::ProcFilter::ByProgramGroup { pgrpid: pid }).map_or(
+        true,
+        |pids| {
             pids.into_iter()
                 .any(|pid| inspect(pid).map_or(true, |info| info.is_some_and(|info| !info.zombie)))
-        })
+        },
+    )
 }
 
 struct Info {
@@ -554,6 +558,20 @@ mod tests {
         assert!(!refused && untouched);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn escaped_workers_empty_child_list_ignores_stale_errno() {
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("12");
+        crate::hooks::own_process_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        errno::set_errno(errno::Errno(2));
+        let empty = children(child.id(), Instant::now() + SEARCH);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(empty.unwrap().is_empty());
+    }
+
     #[test]
     fn invalid_roots_are_not_signalled() {
         for pid in [0, 1, u32::MAX] {
@@ -588,11 +606,16 @@ impl Worker {
 
 #[cfg(target_os = "macos")]
 fn children(parent: u32, deadline: Instant) -> io::Result<Vec<u32>> {
-    let pids = libproc::processes::pids_by_type(libproc::processes::ProcFilter::ByParentProcess {
-        ppid: parent,
-    })?;
+    let pids = list_macos(libproc::processes::ProcFilter::ByParentProcess { ppid: parent })?;
     check_deadline(deadline)?;
     Ok(pids)
+}
+
+#[cfg(target_os = "macos")]
+fn list_macos(filter: libproc::processes::ProcFilter) -> io::Result<Vec<u32>> {
+    // libproc checks errno on an empty result without clearing a previous operation's errno.
+    errno::set_errno(errno::Errno(0));
+    libproc::processes::pids_by_type(filter)
 }
 
 #[cfg(target_os = "macos")]

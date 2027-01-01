@@ -187,10 +187,12 @@ pub fn kill_tree(pid: u32, container: Option<&ContainerHandle>) {
 
 fn stop_tree(pid: u32, _same: impl FnOnce(&crate::ProcInfo) -> bool) -> std::io::Result<bool> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    return ouro_core::process_tree::Workers::stop_if(pid, || {
-        procinfo::inspect(pid).map(|info| info.as_ref().is_some_and(_same))
-    })
-    .finish_tree();
+    {
+        ouro_core::process_tree::Workers::stop_if(pid, || {
+            procinfo::inspect(pid).map(|info| info.as_ref().is_some_and(_same))
+        })
+        .finish_tree()
+    }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     procinfo::try_kill_group(pid)
 }
