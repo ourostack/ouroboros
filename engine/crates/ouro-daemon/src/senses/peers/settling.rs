@@ -23,7 +23,13 @@ pub(super) fn left(
     let long_ago = 2 * READ_EVERY.as_millis() as u64;
     let another_start = read_ms.is_none_or(|at| now_ms.saturating_sub(at) > long_ago);
     let young = up_ms.filter(|up| *up < most);
-    if another_start || young.is_none() {
+    // One that is down between two starts has no time up. That doesn't end its wait, unless it has
+    // been long enough for the next start to be another matter.
+    let over = match up_ms {
+        Some(_) => young.is_none(),
+        None => since.is_some_and(|at| now_ms.saturating_sub(at) > long_ago),
+    };
+    if another_start || over {
         *since = None;
     }
     let waited = since.map_or(0, |at| now_ms.saturating_sub(at));

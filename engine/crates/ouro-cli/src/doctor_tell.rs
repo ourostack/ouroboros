@@ -764,10 +764,11 @@ pub(crate) fn tell(
         .iter()
         .flat_map(|(m, areas)| areas.iter().map(|area| format!("{} {area}", m.agent)))
         .collect();
-    // Time in which a line is left alone isn't time it was green.
+    // Time in which a line is left alone isn't time it was green. One already green for long enough
+    // is news if it is still red after that.
     for (m, lines) in results {
         for line in lines.iter().filter(|l| left_alone(l)) {
-            if let Some(since) = green.get_mut(&key(&m.agent, line)) {
+            if let Some(since) = green.get_mut(&key(&m.agent, line)).filter(|s| !over(**s)) {
                 *since = now;
             }
         }
@@ -4969,6 +4970,41 @@ mod tests {
             let mut other = connecting();
             other.area = "voice".into();
             assert_eq!(sent(&runs, 15, &up(&m, 1, vec![other])), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn a_daemon_found_down_between_two_starts_gets_no_second_wait() {
+        for m in own_and_peer() {
+            let young = up(&m, 2, vec![connecting()]);
+            let mut down = up(&m, 0, vec![]);
+            down[0].1[0].up_ms = None;
+
+            let looping = runs();
+            assert_eq!(sent(&looping, 0, &young), [""; 0]);
+            assert_eq!(sent(&looping, 15, &down), [""; 0]);
+            assert_eq!(sent(&looping, 15, &young).len(), 1, "{}", m.agent);
+
+            // After more than an hour down, a start is another matter.
+            let stopped = runs();
+            assert_eq!(sent(&stopped, 0, &young), [""; 0]);
+            for _ in 0..5 {
+                assert_eq!(sent(&stopped, 15, &down), [""; 0]);
+            }
+            assert_eq!(sent(&stopped, 15, &young), [""; 0]);
+        }
+    }
+
+    /// Nothing looked between the end of its three green hours and the restart.
+    #[test]
+    fn a_line_back_after_three_green_hours_is_told_though_it_was_left_alone_first() {
+        for m in own_and_peer() {
+            let runs = runs();
+            let red = |minutes| up(&m, minutes, vec![connecting()]);
+            assert_eq!(sent(&runs, 0, &red(600)).len(), 1);
+            assert_eq!(sent(&runs, 15, &up(&m, 615, vec![])), [""; 0]);
+            assert_eq!(sent(&runs, 185, &red(3)), [""; 0]);
+            assert_eq!(sent(&runs, 15, &red(18)).len(), 1, "{}", m.agent);
         }
     }
 
