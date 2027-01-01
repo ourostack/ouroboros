@@ -2444,7 +2444,12 @@ fn less_detail_is_remembered_for_that_chat() {
             1,
         )
         .unwrap();
-        runner.run(&request(chat, &key, delivered), &mut |_| {});
+        let mut turn = request(chat, &key, delivered);
+        if chat == "channel" {
+            turn.session_id.push_str("#topic");
+            turn.reply_to = None;
+        }
+        runner.run(&turn, &mut |_| {});
         turn_context(model.seen.lock().unwrap().last().unwrap()).to_string()
     };
 
@@ -2468,6 +2473,10 @@ fn less_detail_is_remembered_for_that_chat() {
     let more = context_of("conv-42", "And the fares?", "And the fares?");
     assert!(more.contains("detail: more."), "{more}");
     assert!(!more.contains("detail: less."), "{more}");
+    context_of("channel", "Less detail", "Less detail");
+    let topic = context_of("channel", "Next?", "Next?");
+    assert!(topic.contains("detail: less."), "{topic}");
+    assert!(!topic.contains("reply_to:"), "{topic}");
 }
 
 #[test]

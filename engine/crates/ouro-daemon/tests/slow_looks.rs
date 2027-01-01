@@ -325,6 +325,48 @@ fn slow_looks_in_a_row_come_back_together() {
 }
 
 #[test]
+fn identical_looks_in_two_threads_report_back_to_each_thread() {
+    let w = world(|request| {
+        let last = request
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant);
+        if last.is_some_and(|m| m.has_tool_use()) {
+            Ok(say("I'm looking."))
+        } else {
+            tide_on("Sunday")
+        }
+    });
+    for thread in ["east", "west"] {
+        w.clock.advance(1_000);
+        let mut request = World::asks(Trust::Friend, thread);
+        request.reply_to.as_mut().unwrap().in_reply_to = Some(thread.into());
+        w.daemon.run_turn_arc(&request, w.model.clone()).unwrap();
+    }
+    w.tide.open();
+    assert_eq!(w.sent_later().len(), 2);
+    let sent = w.teams.as_ref().unwrap().sent();
+    for (thread, other) in [("east", "west"), ("west", "east")] {
+        let reply = sent
+            .iter()
+            .find(|p| p.in_reply_to.as_deref() == Some(thread))
+            .unwrap();
+        assert!(reply.text.contains("High at nine on Sunday."));
+        assert!(
+            reply
+                .text
+                .contains(&format!("What it opened with:\n{thread}\n"))
+        );
+        assert!(
+            !reply
+                .text
+                .contains(&format!("What it opened with:\n{other}\n"))
+        );
+    }
+}
+
+#[test]
 fn a_look_that_is_back_before_the_turn_ends_is_told_there_and_only_there() {
     let tide = Arc::new(Mutex::new(None::<(Arc<Tide>, Arc<Daemon>)>));
     let held = Arc::clone(&tide);

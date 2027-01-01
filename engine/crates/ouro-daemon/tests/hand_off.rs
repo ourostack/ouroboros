@@ -354,7 +354,7 @@ fn later_news_goes_back_to_the_thread_it_was_asked_in() {
     let w = world(hands_off_with(json!({})));
     w.daemon
         .run_turn_arc(
-            &noras_message("Compare the two trams."),
+            &noras_message("Compare the two trams. Don't buy a ticket."),
             Arc::clone(&w.model) as Arc<dyn ModelExecutor>,
         )
         .unwrap();
@@ -363,6 +363,10 @@ fn later_news_goes_back_to_the_thread_it_was_asked_in() {
         w.trams_answer_to(),
         json!({"sense": "teams", "conversation_id": "conv-nora", "in_reply_to": "msg-7"})
     );
+    assert!(w.arc().list_scheduled_tasks().unwrap().iter().any(|job| {
+        job.prompt
+            .contains("Compare the two trams. Don't buy a ticket.")
+    }));
     w.settle();
     assert_eq!(w.sent().len(), 1);
 }
@@ -402,6 +406,13 @@ impl ToolExecutor for ChatStep {
 
 #[test]
 fn news_of_a_job_handed_off_after_a_yes_goes_to_the_thread_that_asked() {
+    after_approval(None);
+    after_approval(Some(
+        json!({"sense":"teams","conversation_id":"conv-fares","in_reply_to":"blue"}),
+    ));
+}
+
+fn after_approval(destination: Option<Value>) {
     use ouro_core::policy::ApprovalAnswer;
 
     let effects = Arc::new(AtomicUsize::new(0));
@@ -430,7 +441,10 @@ fn news_of_a_job_handed_off_after_a_yes_goes_to_the_thread_that_asked() {
         actor_trust: Trust::Family,
     };
     // The yes comes without a chat of its own, so only the saved opening knows the thread.
-    let resumed = ScriptedModel::new(|n, _| {
+    let expected = destination
+        .clone()
+        .unwrap_or_else(|| comparison()["answer_to"].clone());
+    let resumed = ScriptedModel::new(move |n, _| {
         Ok(if n == 0 {
             call(
                 "start",
@@ -438,7 +452,7 @@ fn news_of_a_job_handed_off_after_a_yes_goes_to_the_thread_that_asked() {
                 json!({
                     "job": "Compare tram A and tram B.",
                     "done_when": "Every fare is in the table.",
-                    "words": WORDS,
+                    "answer_to": destination,
                 }),
             )
         } else {
@@ -455,11 +469,13 @@ fn news_of_a_job_handed_off_after_a_yes_goes_to_the_thread_that_asked() {
         .unwrap();
 
     assert_eq!(effects.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        w.trams_answer_to(),
-        json!({"sense": "teams", "conversation_id": "conv-nora", "in_reply_to": "msg-7"})
-    );
+    assert_eq!(w.trams_answer_to(), expected);
+    assert!(w.arc().list_scheduled_tasks().unwrap().iter().any(|job| {
+        job.prompt
+            .contains("File the step, then compare the two trams.")
+    }));
 }
+
 fn progress_with_a_side_effect() -> Vec<ouro_core::ModelEvent> {
     let mut step = call(
         "follow-up",
@@ -3128,6 +3144,7 @@ fn a_hand_off_it_cannot_carry_is_refused_with_why() {
             "put the question in your reply",
         ),
         (Trust::Family, json!({}), "pass one of these"),
+        (Trust::Family, without("words"), "`words` is required"),
         (
             Trust::Family,
             without("done_when"),
@@ -3617,6 +3634,25 @@ fn a_backup_reporting_for_family_is_mentioned_once_across_jobs_and_chat() {
         );
         w.teams.take().unwrap().close(&w.daemon);
     }
+}
+
+#[test]
+fn the_latest_preference_in_a_burst_reaches_the_next_turn() {
+    let w = nora_asked_with(
+        |_, _| Ok(say("Tram A.")),
+        |request| {
+            let prompt = newest_prompt(request);
+            (!prompt.contains("compare the trams") && !has_result(request))
+                .then(|| Ok(say("Understood.")))
+        },
+    );
+    w.teams().nora_sends("msg-8", "Less detail");
+    w.teams().nora_writes("msg-9", "More");
+    w.teams().nora_writes("msg-10", "And the return trip?");
+    let requests = w.model.requests();
+    let prompt = newest_prompt(requests.last().unwrap());
+    assert!(prompt.contains("detail: more."), "{prompt}");
+    assert!(!prompt.contains("detail: less."), "{prompt}");
 }
 
 /// The chat can only put it back on its card if it knows which one that is.
