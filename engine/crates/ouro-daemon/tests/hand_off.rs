@@ -3897,6 +3897,28 @@ fn a_cut_off_send_that_is_in_its_chat_is_not_read_from_its_file_again() {
     assert_eq!(w.teams().sent().len(), 1);
 }
 
+/// The daemon died before the message was in the chat, and the chat got what its file held by then.
+#[test]
+fn a_cut_off_send_with_a_file_is_left_to_the_agent_who_can_look_at_it() {
+    for by_id in [false, true] {
+        let w = world(ScriptedModel::new(|_, _| Ok(say("Done."))));
+        let file = w.root.join("fares.txt");
+        std::fs::write(&file, "Newer fares.").unwrap();
+        let mut send = halfway_for_oli();
+        send["attachments"] = match by_id {
+            true => json!([{"id": "fares-0"}]),
+            false => json!([{"path": file}]),
+        };
+        let again = (!by_id).then_some(&send);
+        let told = goes_on_after(&w, "cli:one", &[&[("send_message", &send)]], again);
+        assert!(told[0].contains("`send_message` did not run"), "{told:?}");
+        assert!(told[0].contains("Look at its files first"), "{told:?}");
+        assert_eq!(told.len(), 1 + usize::from(!by_id), "{told:?}");
+        assert!(by_id || told[1].contains("handed"), "{told:?}");
+        assert_eq!(w.teams().sent().len(), usize::from(!by_id));
+    }
+}
+
 /// Said twice on purpose, the saved calls don't tell which of the two is in the chat.
 #[test]
 fn the_second_of_two_sends_alike_is_not_taken_for_the_first() {

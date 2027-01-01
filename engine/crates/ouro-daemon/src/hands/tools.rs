@@ -3929,6 +3929,8 @@ pub(crate) enum CutOff {
     InChat(String),
     /// No try of it got anywhere. Making it puts it in that chat.
     NotBegun,
+    /// The same of one with files, which may hold something else by now.
+    WithFiles,
 }
 
 /// What a restart left of the `send_message` call in `session`, or `None` when it may have gone out
@@ -3967,7 +3969,12 @@ pub(crate) fn cut_off_send(
     })?;
     let asked = || crate::heart::hand_off::asked_in(host.store(), session, sense, chat);
     let goes = begun.is_none() && asked().or_else(|| host.person_in(sense, chat)).is_some();
-    Ok(goes.then_some(CutOff::NotBegun))
+    let files = &call.input["attachments"];
+    let left = match files.as_array().is_some_and(Vec::is_empty) || files.is_null() {
+        true => CutOff::NotBegun,
+        false => CutOff::WithFiles,
+    };
+    Ok(goes.then_some(left))
 }
 
 fn receipt_in(

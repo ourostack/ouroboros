@@ -36,6 +36,10 @@ pub(crate) fn never_began(tool: &str) -> String {
     )
 }
 
+/// Added to [`never_began`] for a message with files.
+const LOOK_AT_ITS_FILES: &str =
+    " Nothing of it is in that chat. Look at its files first: they may have changed since.";
+
 /// Which of `calls`, in the order they run, can't have begun when their step was cut off: those that
 /// change something, after a wait for a sub-agent that hadn't ended. Such a call runs alone once all
 /// before it have ended. A missing result alone says less, since keeping one can fail, so any other
@@ -314,7 +318,7 @@ pub(crate) fn waited(history: &[Message], key: &str) -> Option<ouro_core::waitin
 /// Whether the call `id` of `tool` was skipped or held, or its turn never came, as `results` say.
 fn never_ran(results: &Message, id: &str, tool: &str) -> bool {
     results.content.iter().any(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, content, is_error: true, .. }
-        if tool_use_id == id && (content.starts_with(SKIPPED_TOOL_RESULT_PREFIX) || *content == never_began(tool))))
+        if tool_use_id == id && (content.starts_with(SKIPPED_TOOL_RESULT_PREFIX) || content.starts_with(&never_began(tool)))))
 }
 
 /// Counts the calls turn `key` already made whose number matters: its messages, and its calls of
@@ -797,7 +801,8 @@ pub(crate) struct CutOffSend {
 /// The calls `history` was cut off in that were putting a message in another chat: nobody else has
 /// that message, so it can't wait for the agent to guess that it is lost. Until
 /// [`settle_sends`], their results in `added` ([`Found::Steps`]) say that they did not run. One
-/// behind another call that may have run keeps that result: the agent decides once it knows.
+/// behind another call that may have run keeps that result: the agent decides once it knows. So does
+/// one with files: nobody kept what they held.
 pub(crate) fn cut_off_sends(
     host: Option<&Host>,
     cfg: &TurnConfig,
@@ -831,6 +836,7 @@ pub(crate) fn cut_off_sends(
         earlier.sum::<usize>() + alike(calls, &results[0]) == 1
     };
     let mut first = true;
+    let mut not_run = Vec::new();
     let mut found = Vec::new();
     for (id, name, input) in calls.tool_uses_in_execution_order() {
         let unknown = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { tool_use_id, content, .. } if tool_use_id == id && content == OUTCOME_UNKNOWN);
@@ -849,18 +855,24 @@ pub(crate) fn cut_off_sends(
         let Ok(Some(left)) = tools::cut_off_send(host, &cfg.session_id, cause, &call) else {
             continue;
         };
-        let said = match left {
-            CutOff::InChat(said) => Some(said),
-            CutOff::NotBegun => None,
+        let mut told = never_began(name);
+        let (said, goes) = match left {
+            CutOff::InChat(said) => (Some(said), true),
+            CutOff::NotBegun => (None, first),
+            CutOff::WithFiles => {
+                told.push_str(LOOK_AT_ITS_FILES);
+                (None, false)
+            }
         };
-        found.push((at, first, CutOffSend { call, said, added }));
+        not_run.push((at, ContentBlock::tool_result(id, told, true)));
+        if goes {
+            found.push(CutOffSend { call, said, added });
+        }
     }
-    for (at, _, send) in &found {
-        let said = never_began(&send.call.name);
-        results[0].content[*at] = ContentBlock::tool_result(&send.call.id, said, true);
+    for (at, result) in not_run {
+        results[0].content[at] = result;
     }
-    found.retain(|(_, first, send)| *first || send.said.is_some());
-    found.into_iter().map(|(.., send)| send).collect()
+    found
 }
 
 /// Makes each of `sends` once more, unless its chat has it, and puts what came of it in `history`.
@@ -1138,6 +1150,8 @@ mod tests {
         };
         let first = ouro_core::turn::Cause::new("k").action_key("mcp__shop__buy", &pay);
         assert_eq!(key(never_began("mcp__shop__buy")), first);
+        let with_files = never_began("mcp__shop__buy") + LOOK_AT_ITS_FILES;
+        assert_eq!(key(with_files), first);
         assert_ne!(key("sold out".into()), first, "that one was made");
     }
 

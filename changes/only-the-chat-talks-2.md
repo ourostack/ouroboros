@@ -4,6 +4,6 @@ News that arrives while the agent is answering somebody is shown to it there and
 
 An iMessage chat with one person is now one conversation even when Messages calls it by two different names. Before, a "stop" that came in under one name could be missed by an answer going out under the other. What was said under each name before the update is put together in order.
 
-A message for another chat is no longer lost when the agent's process dies just before it is in that chat. After the restart it is put there once, and the turn that sent it is told so. Before, that turn only heard that the message may or may not have gone.
+A message for another chat is no longer lost when the agent's process dies just before it is in that chat. After the restart it is put there once, and the turn that sent it is told so. A message with a file isn't put there by itself, because the file may have changed since: the turn is told that it didn't go and to look at the file first. Before, that turn only heard that the message may or may not have gone.
 
 A chat's turn that stands still is no longer spoken past. For a short time, a message from another conversation went straight to the person when that turn had stood still, or when they had waited 30 seconds without a word. Now it waits in the chat for the turn to go on or end, as it did before that, so the person hears one voice.
