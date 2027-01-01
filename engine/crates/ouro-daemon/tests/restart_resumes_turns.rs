@@ -2280,6 +2280,82 @@ fn a_turn_every_restart_cut_off_is_given_up_and_told() {
     assert_eq!(told(&store).len(), 1);
 }
 
+/// Where the system names its starts: a caller that gave the message to somebody else when the
+/// machine went down names the start it was for.
+#[cfg(not(windows))]
+#[test]
+fn a_message_for_an_earlier_start_of_the_machine_neither_goes_on_nor_starts() {
+    const EARLIER: &str = "00000000-0000-4000-8000-000000000000";
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let now = ouro_sandbox::boot_session_id().unwrap();
+    let body = |key: &str, boot: &str| json!({"message": "note it", "inbound_key": key, "transport": "mcp", "boot_id": boot});
+    const ANSWERED: &str = "mcp-v1:hall:1";
+    const FAILED: &str = "mcp-v1:porch:1";
+    const ASKS: &str = "mcp-v1:shed:1";
+    save(
+        &store,
+        "hall",
+        &[asked(ANSWERED), Message::assistant_text(REPLY)],
+    );
+    save(&store, "shed", &[asked(ASKS), call("note", json!({}))]);
+    wait_for_approval(&store, "shed");
+    for (session, key, boot, starts) in [
+        ("desk", AFTER_CALL, EARLIER, 1),
+        ("hall", ANSWERED, EARLIER, 1),
+        ("porch", FAILED, EARLIER, 1),
+        ("shed", ASKS, EARLIER, 1),
+        // Given up for its many restarts, the agent would be woken to answer it after all.
+        ("attic", "mcp-v1:attic:1", EARLIER, 3),
+        ("kitchen", IN_CALL, now.as_str(), 1),
+    ] {
+        let mut req = TurnRequest::new(session, "note it");
+        req.inbound_key = Some(key.into());
+        req.boot_id = Some(boot.into());
+        let mut payload = json!(req);
+        payload["owner"] = json!({"boot": "gone", "owner_pid": u32::MAX, "owner_start": 0});
+        let event = InboundEvent {
+            transport: "mcp",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        store.record_inbound(&event, 1).unwrap();
+        for _ in 0..starts {
+            store.recover_incomplete(9).unwrap();
+            store.begin_turn(key, 9, 1).unwrap();
+        }
+    }
+    store.fail_turn(FAILED, "provider unreachable", 9).unwrap();
+    store.complete_turn(ASKS).unwrap();
+
+    let (_daemon, model, server) = start(&root, Arc::new(Stuck(None)));
+    until_over(
+        &store,
+        &[AFTER_CALL, "mcp-v1:attic:1", IN_CALL, ANSWERED, FAILED],
+    );
+    let post = |session: &str, key: &str, boot: &str| {
+        let answer = server.client().post_message(session, &body(key, boot));
+        answer.unwrap()["status"].clone()
+    };
+    assert_eq!(post("kitchen", IN_CALL, &now), "duplicate");
+    assert_eq!(post("desk", AFTER_CALL, EARLIER), "cancelled");
+    assert_eq!(post("porch", FAILED, EARLIER), "cancelled");
+    // Its answer was saved before the machine went down.
+    assert_eq!(post("hall", ANSWERED, EARLIER), "duplicate");
+    // Nobody is asked to approve what somebody else may have done, not even before it is sent again.
+    assert!(store.list_approvals(None).unwrap().is_empty());
+    assert_eq!(post("shed", ASKS, EARLIER), "cancelled");
+    // One the machine went down with before it got here.
+    assert_eq!(post("desk", "mcp-v1:desk:2", EARLIER), "cancelled");
+    assert_eq!(post("desk", "mcp-v1:desk:2", EARLIER), "cancelled");
+
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    assert_eq!(notes, "kitchen\n");
+    assert_eq!(model.1.lock().unwrap().len(), 2);
+    assert!(told(&store).is_empty());
+}
+
 /// Finishes one call each time its daemon starts, then is cut off. With nothing to cut it off, it
 /// replies.
 struct StepModel(Arc<Stuck>, AtomicUsize);

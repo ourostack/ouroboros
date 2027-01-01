@@ -383,12 +383,17 @@ fn wants_files(tool: For, input: &Value) -> bool {
     tool == For::ReadChat && input["files"].is_string()
 }
 
+const ABROAD: &str = " on another machine";
+
 /// `session` as another machine knows it, never taken for one of its own.
 pub(crate) fn abroad(session: &str) -> String {
     format!("{session}{ABROAD}")
 }
 
-const ABROAD: &str = " on another machine";
+/// Whether a call in `session` was made here for another machine.
+pub(super) fn is_abroad(session: &str) -> bool {
+    session.ends_with(ABROAD)
+}
 
 /// The same whichever machine asks, even after a different one takes over the turn.
 fn call_id(session: &str, key: &str) -> String {
@@ -860,9 +865,18 @@ impl Copies {
         !matches!(self.unanswered(&abroad(session), key, input), Ok(None))
     }
 
+    /// Whether this send may have gone out already for a machine whose turn this one took over.
+    pub(crate) fn may_be_out(&self, session: &str, key: &str, input: &Value) -> bool {
+        lock(&self.calls.held).contains_key(key)
+            || self.left_already(session, key, input)
+            || !matches!(self.as_receiver(session, key, input), Ok(None))
+    }
+
     /// Whether to consult [`Self::send_through_another`]: the sense isn't connected here,
     /// or a previous call must be accounted for before either machine can send.
     pub fn carries(&self, connected: bool, session: &str, key: &str, input: &Value) -> bool {
+        // One a warning stopped before it was read says nothing of this try.
+        lock(&self.calls.held).remove(key);
         // Keep a pending call on its original path. send_through_another checks both keys
         // before leaving anything, and reports a call record it cannot read.
         if self.left_already(session, key, input) {
@@ -1531,6 +1545,7 @@ impl Copies {
         let mut over = keep(&call.key, &receipt);
         if call.key != key {
             receipt["receipt_of"] = json!(OF_AN_EARLIER);
+            self.was_earlier(key, &call.key);
             over = keep(key, &receipt) && over;
         }
         if over {
@@ -1598,8 +1613,8 @@ impl Copies {
     ///
     /// When the remote can't be asked, this tries for as long as a call waits if it is to
     /// `insist`. Otherwise that fails it only when a turn in `session` was cut off elsewhere, or
-    /// this same send may be out already: any other message is taken for a new one, and goes out here
-    /// without the remote.
+    /// this same send may be out already, as another copy's note can say: any other message is taken
+    /// for a new one, and goes out here without the remote.
     fn left_by_another(
         &self,
         session: &str,
@@ -1610,8 +1625,9 @@ impl Copies {
     ) -> Result<Option<Call>, String> {
         let doubts = self.doubts(session, key, input);
         let (wake, now) = (self.wake_of(session), self.clock.now_ms());
-        let cut_off =
-            !doubts.is_empty() || self.was_cut_off_elsewhere(session, wake.as_deref(), now);
+        let cut_off = !doubts.is_empty()
+            || self.leaves_open(key)
+            || self.was_cut_off_elsewhere(session, wake.as_deref(), now);
         let found = match self.look_for_left(cut_off, insist, cancel) {
             Ok(Some(left)) => self.pick_left((session, wake.as_deref()), key, input, left),
             Ok(None) => return Ok(None),
@@ -1832,6 +1848,40 @@ impl Copies {
             let name = peers.get(machine).map_or(machine, |p| &p.note.name);
             (machine.to_string(), name.to_string())
         }))
+    }
+
+    /// Whether making this send brings the receipt of one that another machine left, or that this
+    /// one made for it. Fails when one may be out and the remote can't be asked; to `insist`, it
+    /// tries that for as long as a call waits.
+    pub(crate) fn was_left(
+        &self,
+        session: &str,
+        key: &str,
+        input: &Value,
+        insist: bool,
+        cancel: &CancelToken,
+    ) -> Result<bool, String> {
+        let unknown = |why: String| For::SendMessage.unknown(why).why;
+        if let Some(why) = lock(&self.calls.held).remove(key) {
+            return Err(unknown(why));
+        }
+        if self.left_already(session, key, input)
+            || matches!(self.as_receiver(session, key, input), Ok(Some(_)))
+        {
+            return Ok(true);
+        }
+        let limit = Duration::from_millis(WAIT) + GIT_LIMIT;
+        let _within = cancel.within(limit, Alive::WaitingFor("another machine"));
+        let left = self.left_by_another(session, key, input, insist, cancel);
+        if left.map_err(unknown)?.is_some() {
+            return Ok(true);
+        }
+        // One taken back before its answer came is no longer among the calls.
+        let withdrawn = match insist {
+            true => self.left_before(&call_id(session, key), true, cancel),
+            false => Ok(None),
+        };
+        Ok(withdrawn.map_err(unknown)?.is_some())
     }
 
     /// Whether a call waited as long as one does. The clock may be set back meanwhile.

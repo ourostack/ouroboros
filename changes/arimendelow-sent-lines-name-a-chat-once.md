@@ -1,0 +1,1 @@
+The list of what an agent's other sessions sent, which opens each of its turns, now gives each chat's id once and says at the top how to read any of them. Messages sent in phone calls that are over are counted on one line that names the calls. A made-up list with six chats takes 581 tokens instead of 841.

@@ -5,7 +5,8 @@
 //! error when the bundle's `.gitignore` doesn't keep that folder out. A script that is still being
 //! changed waits (see `sync/unfinished.rs`).
 //!
-//! What happened last is in `state/bundle-sync.json`, which `ouro-v2 doctor` reads.
+//! What happened last is in `state/bundle-sync.json`, and the step a running try is at in
+//! `state/bundle-sync-now.json`. `ouro-v2 doctor` reads both.
 
 use ouro_mind::origins::unowned_limits;
 use std::cell::{Cell, RefCell};
@@ -20,6 +21,7 @@ use std::{fs, thread};
 use ouro_arc::not_live_db;
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::heart::git::{SYNC_STALE_MS, address, bytes_until, git_in};
+use ouro_daemon::heart::sync_now::{self, SyncNow};
 use serde_json::{Value, json};
 
 mod unfinished;
@@ -292,9 +294,19 @@ struct Repo<'a> {
     index: Option<PathBuf>,
     /// The scripts that the last commit here left for later, or the last pass before one.
     unfinished: &'a RefCell<Unfinished>,
+    /// Whether each deleted file looked at starts as a script, by the id of what it held.
+    scripts: RefCell<BTreeMap<String, bool>>,
+    now: Option<&'a SyncNow>,
 }
 
 impl Repo<'_> {
+    /// Notes what this try does next, for `doctor`.
+    fn at(&self, step: &'static str) {
+        if let Some(Err(e)) = self.now.map(|now| now.at(step)) {
+            crate::printing::say_err!("bundle sync: could not record that it is {step}: {e}");
+        }
+    }
+
     fn run(
         &self,
         args: &[&str],
@@ -314,6 +326,10 @@ impl Repo<'_> {
         limit: Duration,
         stop: &AtomicBool,
     ) -> Result<Vec<u8>, String> {
+        bytes_until(self.command(env, args)?, stdin, limit, stop)
+    }
+
+    fn command(&self, env: &[(&str, &str)], args: &[&str]) -> Result<Command, String> {
         if self.stopped.load(Ordering::SeqCst) {
             return Err("the daemon stopped before this was done".into());
         }
@@ -338,7 +354,7 @@ impl Repo<'_> {
             c.env("GIT_INDEX_FILE", index);
         }
         c.envs(env.iter().copied());
-        bytes_until(c, stdin, limit, stop)
+        Ok(c)
     }
 
     /// Runs `step`, which changes the index, again until no other git command holds it. That
@@ -382,6 +398,25 @@ impl Repo<'_> {
     /// stops: git killed in the middle leaves files half changed or its lock behind.
     fn whole(&self, args: &[&str]) -> Result<(), String> {
         self.run(args, None, LONG, &AtomicBool::new(false))
+            .map(drop)
+    }
+
+    /// Runs `args` on these paths. Git reads them from its input, since a command line can't hold
+    /// thousands.
+    fn on_paths<P: AsRef<str>>(
+        &self,
+        args: &[&str],
+        paths: impl IntoIterator<Item = P>,
+        limit: Duration,
+    ) -> Result<(), String> {
+        let mut listed = String::new();
+        for path in paths {
+            listed.push_str(path.as_ref());
+            listed.push('\0');
+        }
+        let from = ["--pathspec-from-file=-", "--pathspec-file-nul", "--"];
+        let args = [args, &from].concat();
+        self.run(&args, Some(&listed), limit, &AtomicBool::new(false))
             .map(drop)
     }
 
@@ -659,6 +694,7 @@ impl Repo<'_> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("could not read the pending bundle update: {e}")),
         };
+        self.at("finishing a merge that was cut short");
         let mut pending = pending.split('\0');
         let what = pending.next().unwrap_or_default();
         let held: Vec<&str> = pending.collect();
@@ -729,7 +765,7 @@ impl Repo<'_> {
         let changed = self.list(&["ls-files", "-z", "-m", "-o", "--exclude-standard"])?;
         let mut maybe = self.list(&["diff", "--cached", "--name-only", "-z", "--no-renames"])?;
         maybe.extend(changed.iter().cloned());
-        let waiting = self.find_unfinished(&maybe);
+        let waiting = self.find_unfinished(&maybe)?;
         // Only added to until the commit is made: one tried again, now or in a later pass, still
         // has to know when a deletion was first seen.
         self.unfinished.borrow_mut().extend(waiting.clone());
@@ -748,8 +784,9 @@ impl Repo<'_> {
         let before = self.settled(again)?.unwrap_or(before);
         let mut left_out = Vec::from_iter(self.new_limits());
         let unowned = !left_out.is_empty();
-        let mut add = vec!["add".to_string(), "-A".into(), "--".into(), ".".into()];
+        let mut add = vec![".".to_string()];
         let (changed, maybe, waiting) = self.note_unfinished()?;
+        self.at("staging what changed");
         for path in waiting.keys() {
             add.push(format!(":(exclude,literal){path}"));
         }
@@ -766,7 +803,7 @@ impl Repo<'_> {
             }
         }
         self.ready()?;
-        self.whole(&add.iter().map(String::as_str).collect::<Vec<_>>())?;
+        self.on_paths(&["add", "-A"], &add, LONG)?;
         Ok((before, left_out, unowned, maybe))
     }
 
@@ -820,32 +857,43 @@ impl Repo<'_> {
         )?;
         // Asked again: one could have been saved since.
         maybe.extend(staged.iter().map(|(_, _, path)| path.to_string()));
-        let unfinished = self.find_unfinished(&maybe);
-        let mut unstage = vec!["--literal-pathspecs", "reset", "--quiet", &base, "--"];
-        let paths = unstage.len();
+        let unfinished = self.find_unfinished(&maybe)?;
+        self.at("committing what changed");
+        let mut unstage = BTreeSet::new();
         for ((mode, _, path), size) in staged.iter().zip(sizes.lines()) {
             let nested = *mode == "160000";
             if unfinished.contains_key(*path) || (unowned && *path == "agent.json") {
-                unstage.push(path);
+                unstage.insert(*path);
             } else if nested || size.parse().is_ok_and(big) {
-                unstage.push(path);
+                unstage.insert(*path);
                 let said = why_out(path, nested);
                 if !left_out.contains(&said) {
                     left_out.push(said);
                 }
             }
         }
-        let unstaged = unstage.len() - paths;
+        // A file and a folder of the same name can't both be staged, so they go back together.
+        let above = |path: &str| -> Vec<String> {
+            let above = Path::new(path).ancestors().skip(1);
+            above.map(|p| p.to_string_lossy().into_owned()).collect()
+        };
+        let folders: BTreeSet<String> = unstage.iter().flat_map(|path| above(path)).collect();
+        let paths = || staged.iter().map(|(_, _, path)| *path);
+        unstage.extend(paths().filter(|path| folders.contains(*path)));
+        let beneath = |path: &&str| above(path).iter().any(|p| unstage.contains(p.as_str()));
+        let beneath: Vec<&str> = paths().filter(beneath).collect();
+        unstage.extend(beneath);
         if self.staged_tree()? != tree {
             return self.start_over(&before, again, RESTAGED.into());
         }
-        if unstaged > 0 {
+        if !unstage.is_empty() {
             let same = self.unheld(|| {
                 self.ready()?;
                 let same = self.git(&["rev-parse", "--revs-only", &branch])? == before
                     && self.git(&["write-tree"])? == tree;
                 if same {
-                    self.git(&unstage)?;
+                    let reset = ["--literal-pathspecs", "reset", "--quiet", &base];
+                    self.on_paths(&reset, &unstage, SHORT)?;
                 }
                 Ok(same)
             })?;
@@ -859,14 +907,14 @@ impl Repo<'_> {
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .filter(|[_, path]| !unstage[paths..].contains(&path.as_str()))
+                .filter(|[_, path]| !unstage.contains(path.as_str()))
                 .flatten();
             if !changes(&kept)?.iter().eq(expected) {
                 return self.start_over(&before, again, RESTAGED.into());
             }
             tree = kept;
         }
-        if staged.len() == unstaged {
+        if staged.len() == unstage.len() {
             self.unfinished.replace(unfinished);
             return Ok(left_out);
         }
@@ -920,11 +968,9 @@ impl Repo<'_> {
         if theirs.is_empty() {
             return Ok(());
         }
-        let mut reset = vec!["--literal-pathspecs", "reset", "--quiet", now, "--"];
-        reset.extend(theirs.iter().map(String::as_str));
         self.ready()?;
-        self.git(&reset)?;
-        Ok(())
+        let reset = ["--literal-pathspecs", "reset", "--quiet", now];
+        self.on_paths(&reset, &theirs, SHORT)
     }
 
     /// The merge of two commits, made beside the files, and every path the two sides clash on.
@@ -1289,6 +1335,7 @@ impl Repo<'_> {
         again: &mut u8,
         left_out: &mut Vec<String>,
     ) -> Result<(), String> {
+        self.at("merging what the git remote has");
         let state = self.state_files(theirs)?;
         if !state.is_empty() {
             return Err(format!(
@@ -1956,6 +2003,7 @@ fn cycle(
     to: &Settings,
     stopped: &AtomicBool,
     unfinished: &RefCell<Unfinished>,
+    now: Option<&SyncNow>,
     mut again: u8,
 ) -> Result<Value, String> {
     let (remote, branch) = (to.remote.as_str(), to.branch.as_str());
@@ -1972,6 +2020,8 @@ fn cycle(
         email: None,
         index: None,
         unfinished,
+        scripts: RefCell::default(),
+        now,
     };
     let theirs = repo.tracking_ref();
     repo.email = Some(address(|args| repo.git(args), &to.agent, &theirs));
@@ -1984,6 +2034,7 @@ fn cycle(
     let own = to.machine.as_deref().map(unfinished::own_ref);
     let mut ask = vec!["ls-remote", remote, &head];
     ask.extend(own.as_deref());
+    repo.at("asking the git remote what it has");
     let refs = repo.long(&ask)?;
     let has = |name: &str| {
         let mut refs = refs.lines().filter_map(|line| line.split_once('\t'));
@@ -1995,6 +2046,7 @@ fn cycle(
             "the remote has no `{branch}` yet, and a first push puts the whole bundle there. Once its owner agrees, run `git push {remote} {branch}` in the bundle"
         ));
     }
+    repo.at("fetching from the git remote and tidying the repository");
     // The one step that also tidies the repository, and not behind this process's back.
     repo.long(&[
         "-c",
@@ -2014,6 +2066,7 @@ fn cycle(
     let mut unsaved = None;
     if !repo.unfinished.borrow().is_empty() {
         // Before the merge, which may have to wait.
+        repo.at("saving the scripts that wait on the git remote");
         unsaved = repo.save_unfinished(&theirs, saved).err();
     }
     let behind = format!("{head}..{theirs}");
@@ -2033,6 +2086,7 @@ fn cycle(
     let ahead = format!("{fetched}..{commit}");
     let commits = repo.count(&ahead)?;
     if commits > 0 {
+        repo.at("pushing to the git remote");
         repo.check_outgoing_state(Some(&fetched), &commit, &[])?;
         let bytes = repo
             .long(&["rev-list", "--objects", "--disk-usage", &ahead])?
@@ -2045,7 +2099,7 @@ fn cycle(
                 .long(&["ls-remote", remote, &head])
                 .is_ok_and(|now| !now.starts_with(&fetched));
             if moved && again > 0 {
-                return cycle(root, to, stopped, unfinished, again - 1);
+                return cycle(root, to, stopped, unfinished, now, again - 1);
             }
             return Err(why);
         }
@@ -2086,7 +2140,12 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     let before = last(root);
     let unfinished =
         RefCell::new(serde_json::from_value(before["unfinished"].clone()).unwrap_or_default());
-    let done = cycle(root, to, stopped, &unfinished, 3);
+    let going = SyncNow::begin(root)
+        .map_err(|e| {
+            crate::printing::say_err!("bundle sync: could not record that it is running: {e}");
+        })
+        .ok();
+    let done = cycle(root, to, stopped, &unfinished, going.as_ref(), 3);
     if stopped.load(Ordering::SeqCst) {
         // Cut short, not failed: the next daemon says how it stands.
         return false;
@@ -2136,12 +2195,17 @@ pub(crate) fn report(root: &Path, now_ms: u64) -> Option<Value> {
     settings(root)?;
     let mut last = last(root);
     let age = last["at_ms"].as_u64().map(|at| now_ms.saturating_sub(at));
+    let now = sync_now::says(root);
     if age.is_none_or(|age| age > SYNC_STALE_MS) {
+        let going = now.is_some();
         last = json!({"pushed": last["pushed"], "problem": match age {
+            None if going => "its first sync hasn't finished yet".to_string(),
+            Some(age) if going => format!("no sync has finished since {} h ago", age / 3_600_000),
             None => "it has not run yet: the daemon syncs when it starts and every 15 minutes".to_string(),
             Some(age) => format!("it last ran {} h ago", age / 3_600_000),
-        }, "stopped": true});
+        }, "stopped": !going, "unfinished_for_long": going});
     }
+    last["now"] = json!(now);
     last["kept"] = json!(fs::read_dir(kept_path(root)).is_ok_and(|mut d| d.next().is_some()));
     Some(last)
 }
@@ -2159,15 +2223,19 @@ fn size(bytes: &Value) -> String {
 /// left out or one failed try that may pass is said, but is not a failure.
 pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
     let trying_again = report["trying_again"] == json!(true);
+    let now = report["now"].as_str().map(|now| format!(". Now {now}"));
+    let now = now.unwrap_or_default();
     if let Some(why) = report["problem"].as_str().filter(|_| !trying_again) {
         let fix = if report["stopped"] == json!(true) {
             "check the daemon is up and on this build (`ouro-v2 status`)"
+        } else if report["unfinished_for_long"] == json!(true) {
+            "leave the daemon running, since a restart begins the sync again, and run `ouro-v2 doctor` later. If it still names the same step since the same time, that step is stuck: report it with this line"
         } else {
             "fix what it says in the bundle's git repository; the daemon tries again within 3 minutes"
         };
         return (
             false,
-            format!("the bundle is not reaching its git remote: {why}"),
+            format!("the bundle is not reaching its git remote: {why}{now}"),
             Some(fix.into()),
         );
     }
@@ -2191,6 +2259,7 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
             size(&report["repo_bytes"])
         ),
     };
+    said.push_str(&now);
     let mut fix = None;
     if pushed["bytes"].as_u64().is_some_and(|b| b > BIG_PUSH) {
         said.push_str(". Warning: that push was over 200 MB, and GitHub refuses one over 2 GB");
@@ -2305,6 +2374,70 @@ mod tests {
             assert_eq!(self.sh("git -C remote.git show main:b.md"), "remote");
             assert_eq!(self.sh("git -C twin.ouro status --porcelain"), "");
         }
+    }
+
+    #[test]
+    fn doctor_says_a_sync_is_running_only_while_its_process_runs_it() {
+        let w = World::new();
+        let root = w.bundle();
+        let record = root.join("state/bundle-sync-now.json");
+        let stopped = |now_ms| {
+            let (ok, said, fix) = says(&report(&root, now_ms).unwrap());
+            assert!(!ok && !said.contains("has been running"), "{said}");
+            assert!(fix.unwrap().contains("check the daemon is up"));
+        };
+        let running = |now_ms, why: &str| {
+            let (ok, said, fix) = says(&report(&root, now_ms).unwrap());
+            let step = "it has been merging what the git remote has";
+            assert!(!ok && said.contains(why) && said.contains(step), "{said}");
+            let since = serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap();
+            for at in ["since_ms", "step_since_ms"] {
+                let at = ouro_arc::format_iso8601_utc(since[at].as_u64().unwrap());
+                assert!(said.contains(&at), "{said}");
+            }
+            assert!(fix.unwrap().starts_with("leave the daemon running"));
+        };
+        let now_ms = SystemClock.now_ms();
+        stopped(now_ms);
+        let now = SyncNow::begin(&root).unwrap();
+        now.at("merging what the git remote has").unwrap();
+        running(now_ms, "its first sync hasn't finished yet");
+        let finished = |ms: u64| {
+            let text = json!({"at_ms": ms, "pushed": null}).to_string();
+            fs::write(record_path(&root), text).unwrap();
+        };
+        finished(now_ms - 3 * 3_600_000);
+        running(now_ms, "no sync has finished since 3 h ago");
+
+        // One that is not late is no fault.
+        finished(now_ms);
+        let (ok, said, fix) = w.line();
+        assert!(ok && said.contains("is level") && fix.is_none(), "{said}");
+        assert!(
+            said.contains(". Now a sync has been running since"),
+            "{said}"
+        );
+        finished(now_ms - 3 * 3_600_000);
+
+        let left = fs::read_to_string(&record).unwrap();
+        drop(now);
+        stopped(now_ms);
+        // What a daemon that was killed leaves, also when another process has its id since.
+        let mut gone = Command::new("git").arg("version").spawn().unwrap();
+        gone.wait().unwrap();
+        let me: Value = serde_json::from_str(&left).unwrap();
+        let token = me["start_token"].as_u64().unwrap();
+        for (key, other) in [
+            ("pid", json!(gone.id())),
+            ("start_token", json!(token.wrapping_add(1))),
+        ] {
+            let mut left = me.clone();
+            left[key] = other;
+            fs::write(&record, left.to_string()).unwrap();
+            stopped(now_ms);
+        }
+        fs::write(&record, left).unwrap();
+        running(now_ms, "no sync has finished since 3 h ago");
     }
 
     #[test]
@@ -2982,7 +3115,17 @@ exec cat
         let w = while_checking_out("desk.md");
         let root = w.bundle();
         let to = settings(&root).unwrap();
-        assert!(cycle(&root, &to, &AtomicBool::new(false), &RefCell::default(), 0).is_err());
+        assert!(
+            cycle(
+                &root,
+                &to,
+                &AtomicBool::new(false),
+                &RefCell::default(),
+                None,
+                0
+            )
+            .is_err()
+        );
         assert!(root.join("state/writer").exists());
         w.sh("cd other && git revert --no-edit HEAD && git push -q");
         assert!(w.sync(), "{:?}", w.line());

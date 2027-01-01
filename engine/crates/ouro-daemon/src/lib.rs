@@ -483,6 +483,11 @@ pub struct TurnRequest {
     pub(crate) waited_context: Vec<waiting::Attribution>,
     /// Transport idempotency key. A replay of the same key never runs the model twice.
     pub inbound_key: Option<String>,
+    /// The start of this machine the message is for. Once the machine has started again, the turn is
+    /// over as `cancelled` instead of starting or going on: its caller may have given the message to
+    /// somebody else meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     /// Active sense / transport identifier (e.g. `teams`, `imessage`, `cli`, `mcp`).
     pub transport: Option<String>,
     /// Bound sender display name resolved through the friend directory.
@@ -527,6 +532,7 @@ impl TurnRequest {
             caller_why: None,
             waited_context: Vec::new(),
             inbound_key: None,
+            boot_id: None,
             transport: None,
             sender_name: None,
             friend_id: None,
@@ -2909,6 +2915,31 @@ fn models_tried(
     tried
 }
 
+/// Whether `boot_id` names an earlier start of this machine. On Windows, which names none, never.
+fn earlier_boot(boot_id: Option<&str>) -> bool {
+    boot_id.is_some_and(|id| {
+        ouro_sandbox::boot_session_id().is_some_and(|now| !now.eq_ignore_ascii_case(id))
+    })
+}
+
+/// How a turn for an earlier start of this machine ended ([`TurnRequest::boot_id`]).
+fn ended_with_boot() -> Value {
+    json!({"status": "cancelled", "text": ""})
+}
+
+/// Withdraws the question `cp` asks. Whether it did: one that somebody just answered stays.
+fn drop_approval(arc: &ArcStore, cp: &ouro_core::policy::ApprovalCheckpoint) -> Result<bool> {
+    let Some(now) = arc.get_approval_with_generation(&cp.id)? else {
+        return Ok(true);
+    };
+    Ok(now.checkpoint.stage.is_pending()
+        && arc.retire_approval_if_generation_with_disposition(
+            &cp.id,
+            now.generation,
+            ApprovalDisposition::Cancelled,
+        )?)
+}
+
 fn report(key: &str, status: &str, text: &str) -> TurnReport {
     TurnReport {
         refusal_code: None,
@@ -3534,6 +3565,7 @@ impl Daemon {
             steering: Arc::clone(&self.steering),
             copies: Arc::clone(&self.copies),
             files: self.custom_tools.is_none().then(|| files.clone()),
+            sense_host: Arc::clone(&self.sense_host),
         });
         self.habit_runner_slot.set(runner);
         let shared = Arc::new(SharedState {
@@ -4672,6 +4704,39 @@ impl Daemon {
         self.recover_turns(hands::tools::child_registry::owner_stopped)
     }
 
+    /// Whether turn `key` saved its reply before it was cut off. Running it again only hands that over.
+    fn has_reply(&self, arc: &ArcStore, req: &TurnRequest, key: &str) -> Result<bool> {
+        let mut history = self.load_history(&req.session)?;
+        let found = resume::find(arc, req, key, &mut history)?;
+        Ok(matches!(found, Found::Reply(_)))
+    }
+
+    /// Before anybody can answer them: the message may have been given to somebody else
+    /// ([`TurnRequest::boot_id`]), and its turn is over, so nothing else looks at it at start.
+    fn drop_approvals_of_earlier_boots(&self, arc: &ArcStore) -> Result<()> {
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        let mut outcome = Ok(());
+        for cp in arc.list_approvals(None)? {
+            // One whose chat can't be read stays as it is.
+            let Ok(history) = self.load_history(&cp.session_id) else {
+                continue;
+            };
+            let Some(key) = resume::asked_in(&history, &cp.tool_call.id) else {
+                continue;
+            };
+            // One that fails doesn't keep the others.
+            let dropped = (|| -> Result<()> {
+                let turn = arc.find_payload(sql, &[key])?.unwrap_or_default();
+                if earlier_boot(turn["boot_id"].as_str()) {
+                    drop_approval(arc, &cp)?;
+                }
+                Ok(())
+            })();
+            outcome = outcome.and(dropped);
+        }
+        outcome
+    }
+
     fn recover_turns(&self, owner_stopped: impl Fn(&Value) -> bool) -> Result<Vec<TurnRequest>> {
         self.serves.store(true, Ordering::SeqCst);
         let arc = self.arc_store()?;
@@ -4692,6 +4757,14 @@ impl Daemon {
             );
         }
         ouro_sandbox::note_foreground(commands, hands::tools::child_registry::owner());
+        if let Err(error) = self.drop_approvals_of_earlier_boots(&arc) {
+            // A row that can't be read keeps them all, but never keeps the engine from starting.
+            let now = self.clock.now_ms();
+            self.sink.emit(
+                TelemetryEvent::new("daemon", "approvals_not_looked_at", Level::Warn, now)
+                    .attr("error", error.to_string()),
+            );
+        }
         let mut in_doubt = self.in_doubt.lock().unwrap_or_else(PoisonError::into_inner);
         let left = RefCell::new(BTreeMap::new());
         let elsewhere = arc.elsewhere();
@@ -4740,6 +4813,7 @@ impl Daemon {
         // A turn an earlier process left failed is run by nobody: it is over, with why it failed.
         let failed = RefCell::new(BTreeSet::new());
         let untold = RefCell::new(Vec::new());
+        let with_boot = RefCell::new(Vec::new());
         let owner_boot = hands::tools::child_registry::owner()["boot"].clone();
         let wakes = Self::unanswered_wake_waits(&arc)?;
         let owed_jobs = heart::asks::owed(&arc)?;
@@ -4757,6 +4831,11 @@ impl Daemon {
             let known = waiting::sender_sees_to_it(&t.payload, why);
             // Another machine tells of its own.
             let theirs = elsewhere(t.machine_id.as_deref());
+            // The agent, told of this one, might answer it after all.
+            if !theirs && earlier_boot(t.payload["boot_id"].as_str()) {
+                with_boot.borrow_mut().push(t.inbound_key.clone());
+                return false;
+            }
             // The scheduler goes on with that job after its question.
             if !theirs && heart::asks::still_goes_on(&t.inbound_key, &owed_jobs) {
                 return false;
@@ -4784,9 +4863,20 @@ impl Daemon {
         let mut untold = untold.into_inner();
         let mut turns = Vec::new();
         let mut lost: Vec<(String, String)> = Vec::new();
+        let mut with_boot = with_boot.into_inner();
         for turn in found.replay {
             let command = turn.payload["command"] == true;
             let theirs = elsewhere(turn.machine_id.as_deref());
+            if !theirs
+                && earlier_boot(turn.payload["boot_id"].as_str())
+                && let Ok(req) = serde_json::from_value::<TurnRequest>(turn.payload.clone())
+                && !self
+                    .has_reply(&arc, &req, &turn.inbound_key)
+                    .unwrap_or(false)
+            {
+                with_boot.push(turn.inbound_key);
+                continue;
+            }
             // Run here as well, one that failed would be told of, and run again by the scheduler.
             if !theirs && heart::asks::still_goes_on(&turn.inbound_key, &owed_jobs) {
                 continue;
@@ -4836,6 +4926,9 @@ impl Daemon {
                 untold.push((turn.inbound_key.clone(), why.into()));
             }
             lost.push((turn.inbound_key, why.into()));
+        }
+        for key in &with_boot {
+            arc.complete_turn_early(key, &ended_with_boot())?;
         }
         // Told first: stopped in between, the next start tells of them again rather than never.
         let settled = self.tell_unanswered(&untold).and_then(|()| {
@@ -6824,6 +6917,12 @@ impl Daemon {
         if let Some(text) = picture.flatten() {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
+        // What other copies sent from this chat, shown only here and never to a guest.
+        let sessions = [req.session.as_str(), &self.canonical_session(&req.session)];
+        let sends = self.copies().filter(|_| !req.trust.is_guest());
+        if let Some(text) = sends.and_then(|copies| copies.sends_from(&sessions)) {
+            push_line(&mut evidence, &self.redactor.redact(&text));
+        }
         if let Some(arc) = arc_ref {
             let session = self.canonical_session(&req.session);
             let view = self.view(req, arc, &session).for_board(req);
@@ -6855,6 +6954,7 @@ impl Daemon {
             whole: req.trust == Trust::Family
                 && req.group.as_ref().is_none_or(|g| self.all_family(g)),
             hours: self.bundle().agent.context.now_board_hours,
+            no_calls: proprioception::now_board::no_calls(&self.sense_host),
         }
     }
 
@@ -7427,14 +7527,31 @@ impl Daemon {
         // sent before it was cut off.
         let ended = |status: &str, text: &str| {
             let mut history = self.load_history(&req.session)?;
-            if let Found::Approval(cp) = resume::find(arc, req, &key, &mut history)? {
-                return Ok(self.render(&key, TurnOutcome::AwaitingApproval(cp), 0));
+            let over = earlier_boot(req.boot_id.as_deref());
+            let mut status = status;
+            let mut text = text;
+            match resume::find(arc, req, &key, &mut history)? {
+                Found::Approval(cp) if !over || !drop_approval(arc, &cp)? => {
+                    return Ok(self.render(&key, TurnOutcome::AwaitingApproval(cp), 0));
+                }
+                // Its question is withdrawn, now or by an earlier look: that leaves its call without a result.
+                Found::Approval(_) | Found::Steps { added: Some(_), .. } if over => {
+                    (status, text) = ("cancelled", "");
+                }
+                _ => {}
             }
             let mut ended = report(&key, status, text);
             ended.delivered = resume::delivered(&history, &key);
             Ok(ended)
         };
         let attempt = match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
+            TurnStart::Started { .. }
+                if earlier_boot(req.boot_id.as_deref()) && !self.has_reply(arc, req, &key)? =>
+            {
+                preparation.discard();
+                arc.complete_turn_early(&key, &ended_with_boot())?;
+                return ended("cancelled", "");
+            }
             TurnStart::Started { attempt } => attempt,
             TurnStart::AlreadyRunning => {
                 preparation.discard();

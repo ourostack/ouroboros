@@ -2153,4 +2153,13 @@ fn asked_about_itself_the_agent_reads_live_settings_and_a_guest_gets_nothing_pri
     let (_, late) = status(Trust::Friend);
     let problem = late["where_it_goes"]["sync"]["problem"].as_str().unwrap();
     assert!(problem.starts_with("it stopped"), "{problem}");
+    assert_eq!(late["where_it_goes"]["sync"]["now"], Value::Null);
+
+    let _now = ouro_daemon::heart::sync_now::SyncNow::begin(&w.root).unwrap();
+    let (_, late) = status(Trust::Friend);
+    let sync = &late["where_it_goes"]["sync"];
+    let problem = sync["problem"].as_str().unwrap();
+    assert!(problem.starts_with("no sync has finished"), "{problem}");
+    let now = sync["now"].as_str().unwrap();
+    assert!(now.ends_with("it has been getting ready"), "{now}");
 }

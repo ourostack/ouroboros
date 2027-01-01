@@ -1876,7 +1876,8 @@ impl SenseHandler for VoiceHandler {
     }
 
     fn live(&self) -> usize {
-        self.active_calls() + self.dialer().ringing(now_ms())
+        // Ringing first: one answered between the two looks is in both, never in neither.
+        self.dialer().ringing(now_ms()) + self.active_calls()
     }
 
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {

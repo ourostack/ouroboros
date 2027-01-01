@@ -819,6 +819,33 @@ impl ArcStore {
         Ok(found.map(|raw| serde_json::from_str(&raw)).transpose()?)
     }
 
+    /// Each send since `since_ms` whose key starts with `prefix`, with its payload, oldest first.
+    pub fn sends_since(
+        &self,
+        prefix: &str,
+        since_ms: u64,
+    ) -> Result<Vec<(SideEffectRecord, Value)>> {
+        let since = to_i64(since_ms, "since_ms")?;
+        self.read_transaction(|tx| {
+            let mut rows = tx.conn().prepare(
+                "SELECT j.idempotency_key, p.payload FROM side_effect_journal j
+                 JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
+                 WHERE j.attempted_at_ms >= ?1 AND substr(j.idempotency_key, 1, length(?2)) = ?2
+                 ORDER BY j.attempted_at_ms, j.idempotency_key",
+            )?;
+            let found = rows
+                .query_map(params![since, prefix], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+            let mut sends = Vec::new();
+            for (key, payload) in found {
+                if let Some(row) = load_side_effect(tx, &key)? {
+                    sends.push((row, serde_json::from_str(&payload)?));
+                }
+            }
+            Ok(sends)
+        })
+    }
+
     /// When this machine last sent something to `conversation_id`, of what it sent since
     /// `since_ms`.
     pub fn last_sent(&self, conversation_id: &str, since_ms: u64) -> Result<Option<u64>> {

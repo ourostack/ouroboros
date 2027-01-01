@@ -70,8 +70,8 @@ pub use probe::{
     windows_report,
 };
 pub use procinfo::{
-    ProcInfo, boot_session_id, booted_at, holds_lock, inspect as inspect_process, is_alive,
-    kill_group, parse_linux_stat, parse_ps,
+    ProcInfo, boot_session_id, booted_at, holds_lock, inspect as inspect_process, inspect_exactly,
+    is_alive, kill_group, parse_linux_stat, parse_ps,
 };
 pub use seatbelt::{GUEST_PROGRAMS, profile as seatbelt_profile};
 pub use seccomp::{

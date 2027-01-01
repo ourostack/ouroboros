@@ -1248,7 +1248,8 @@ struct Inner {
     /// Senses refused since they last got in. A refused one tries again every second, so each is
     /// said once: saying it every time would push all else out of the daemon's diagnostics.
     refused: Mutex<HashSet<String>>,
-    health: Mutex<HashMap<String, HealthReport>>,
+    /// Each sense's last report, and when it came.
+    health: Mutex<HashMap<String, (HealthReport, u64)>>,
     convs: Mutex<Conversations>,
     /// What people wrote that may have had no word yet, by chat. Locked after `convs`.
     asked: Mutex<HashMap<String, Vec<unanswered::Asked>>>,
@@ -1959,7 +1960,15 @@ impl Host {
     }
 
     pub fn health(&self, sense_id: &str) -> Option<HealthReport> {
-        lock(&self.inner.health).get(sense_id).cloned()
+        Some(lock(&self.inner.health).get(sense_id)?.0.clone())
+    }
+
+    /// When `sense_id` last said it had no live conversation, if it has said nothing since: any it
+    /// had before then is over.
+    pub fn none_live_at(&self, sense_id: &str) -> Option<u64> {
+        let health = lock(&self.inner.health);
+        let (report, at) = health.get(sense_id)?;
+        (report.live == 0).then_some(*at)
     }
 
     /// Live capacity and the work holding it, without any message text. A join is not a
@@ -2327,9 +2336,13 @@ impl Host {
 
     /// Whether [`Self::relay`] has handed over the message with this `key`.
     pub fn was_handed(&self, sense_id: &str, key: &str) -> ouro_arc::Result<bool> {
-        let transport = self.unprompted_transport(sense_id);
-        let key = relay::turn_key(sense_id, &transport, key);
+        let key = self.handed_key(sense_id, key);
         Ok(self.inner.store.turn_attempt(&key)?.is_some())
+    }
+
+    /// The journal key of the message with this `key` once [`Self::relay`] has handed it over.
+    pub fn handed_key(&self, sense_id: &str, key: &str) -> String {
+        relay::turn_key(sense_id, &self.unprompted_transport(sense_id), key)
     }
 
     /// The hand-off's worker still owns the send and will record either its receipt or
@@ -2558,7 +2571,8 @@ impl Host {
     /// `asked` there and where they asked. It is journaled, joins the turn running there or gets
     /// one of its own, waits for its sense and is owed like anything a person writes; only that
     /// turn decides what to say. `from` is the session it comes from and its trust, and `about` the
-    /// job it is of. The same `key` again brings nothing new.
+    /// job it is of. The same `key` again brings nothing new. Returns the key its turn is
+    /// journaled by, so the caller can follow it.
     pub fn put_in_chat(
         &self,
         sense_id: &str,
@@ -2567,7 +2581,7 @@ impl Host {
         about: Option<relay::About>,
         key: &str,
         text: &str,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         self.put(sense_id, asked, from, key, text, json!({"about": about}))
     }
 
@@ -2596,7 +2610,7 @@ impl Host {
         key: &str,
         text: &str,
         mut meta: Value,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         if !self.has_sense(sense_id) {
             return Err(format!("no sense `{sense_id}` is set up here"));
         }
@@ -2627,9 +2641,9 @@ impl Host {
             InboundOutcome::Fresh { .. }
         );
         if fresh && !self.held_by_pause(&key, sense_id) {
-            self.start(self.news(sense_id, key, params));
+            self.start(self.news(sense_id, key.clone(), params));
         }
-        Ok(())
+        Ok(key)
     }
 
     fn news(&self, sense_id: &str, key: String, params: InboundParams) -> Job {
@@ -3922,7 +3936,8 @@ impl Host {
                         .is_some_and(|active| Arc::ptr_eq(active, link))
                         && let Ok(report) = serde_json::from_value::<HealthReport>(params)
                     {
-                        lock(&self.inner.health).insert(link.sense_id.clone(), report);
+                        let at = self.inner.clock.now_ms();
+                        lock(&self.inner.health).insert(link.sense_id.clone(), (report, at));
                     }
                     drop(links);
                     // Tells the plugin this daemon still runs: a frozen one keeps its socket open.

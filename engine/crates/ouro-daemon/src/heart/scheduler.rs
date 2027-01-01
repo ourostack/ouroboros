@@ -3143,6 +3143,7 @@ pub(crate) struct LiveHabitRunner {
     pub(crate) copies: crate::hands::tools::CopiesSlot,
     /// `None` when the daemon runs on tools of its caller's.
     pub(crate) files: Option<ouro_hands::Place>,
+    pub(crate) sense_host: Arc<Mutex<Option<ouro_sense_host::host::Host>>>,
 }
 
 impl LiveHabitRunner {
@@ -3287,6 +3288,7 @@ impl HabitRunner for LiveHabitRunner {
             friend_id: None,
             whole: trust == Trust::Family,
             hours: bundle.agent.context.now_board_hours,
+            no_calls: crate::proprioception::now_board::no_calls(&self.sense_host),
         };
         let limits = crate::proprioception::limits::told(&view, "", now_ms, &self.redactor);
         crate::push_line(&mut evidence, &limits.unwrap_or_default());
