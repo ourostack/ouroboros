@@ -22,8 +22,8 @@ const WORKER = `
 const { spawn } = require("node:child_process")
 const fs = require("node:fs")
 process.on("SIGTERM", () => {})
-const detached = spawn("sh", ["-c", "trap '' TERM; sleep 60 & wait"], { detached: true, stdio: "ignore" })
-const plain = spawn("sleep", ["60"], { stdio: "ignore" })
+const detached = spawn("sh", ["-c", "trap '' TERM; sleep 300 & wait"], { detached: true, stdio: "ignore" })
+const plain = spawn("sleep", ["300"], { stdio: "ignore" })
 fs.writeFileSync(process.argv[1], JSON.stringify({ detached: detached.pid, plain: plain.pid }))
 setInterval(() => {}, 1000)
 `
@@ -50,19 +50,19 @@ describe("stopping a worker that ignores SIGTERM", () => {
     })
     try {
       await manager.startAgent("stuck")
-      const started = await vi.waitFor(() => JSON.parse(fs.readFileSync(pidsFile, "utf-8")) as { detached: number; plain: number }, { timeout: 10_000, interval: 50 })
+      const started = await vi.waitFor(() => JSON.parse(fs.readFileSync(pidsFile, "utf-8")) as { detached: number; plain: number }, { interval: 50 })
       spawned.push(started.detached, -started.detached, started.plain)
       const grandchild = await vi.waitFor(() => {
         const row = listProcesses().find((candidate) => candidate.ppid === started.detached)
         expect(row).toBeDefined()
         return row!.pid
-      }, { timeout: 10_000, interval: 50 })
+      }, { interval: 50 })
 
       await manager.stopAgent("stuck")
 
       await vi.waitFor(() => {
         for (const pid of [workerPid, started.detached, grandchild, started.plain]) expect(alive(pid), `pid ${pid}`).toBe(false)
-      }, { timeout: 5_000, interval: 50 })
+      }, { interval: 50 })
       // All gone: their pids may now belong to someone else, so the cleanup below must not signal them.
       spawned.length = 0
     } finally {

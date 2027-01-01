@@ -13,7 +13,7 @@ describe("waits in tests", () => {
   })
 
   it("keep a limit the test gives", async () => {
-    await expect(vi.waitFor(() => expect(false).toBe(true), 20)).rejects.toThrow()
-    await expect(vi.waitUntil(() => false, { timeout: 20 })).rejects.toThrow()
+    await expect(vi.waitFor(() => expect(false).toBe(true), 20)).rejects.toThrow() // meant to run out
+    await expect(vi.waitUntil(() => false, { timeout: 20 })).rejects.toThrow() // meant to run out
   })
 })

@@ -159,7 +159,7 @@ describe("report/resolve and the fix confirmation", () => {
     let attempts = 0
     const ctx = await filed({ runningVersion: "0.1.0-alpha.9", confirmIntervalMs: 15, notifyOwner: async () => { attempts += 1; if (attempts < 3) throw new Error("telegram down") } })
     await callOutboxMethod({ cardUrl: ctx.cardUrl, method: "report/resolve", params: await signed(ctx.peers.claude!.client, ctx.id), identity: ctx.peers.claude!.client, sodium })
-    await vi.waitFor(() => expect(readFailureReport(ctx.agentRoot, ctx.id)).toMatchObject({ status: "closed" }), { timeout: 2000 })
+    await vi.waitFor(() => expect(readFailureReport(ctx.agentRoot, ctx.id)).toMatchObject({ status: "closed" }))
     expect(attempts).toBe(3)
   })
 })

@@ -428,7 +428,7 @@ describe("session.update gate", () => {
     const schedule = (fire: () => void) => { setTimeout(fire, 150) }
     let flag = false
     schedule(() => { flag = true })
-    await expect(vi.waitFor(() => expect(flag).toBe(true), { timeout: 200, interval: 100 })).rejects.toThrow()
+    await expect(vi.waitFor(() => expect(flag).toBe(true), { timeout: 200, interval: 100 })).rejects.toThrow() // meant to run out
     const gate = sessionUpdateGate(200)
     const armed = gate.arm()
     schedule(() => gate.seen())

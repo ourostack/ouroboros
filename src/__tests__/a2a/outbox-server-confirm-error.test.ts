@@ -21,7 +21,7 @@ describe("the fix-confirmation pass", () => {
       escalation: { runningVersion: "0.1.0-alpha.1", confirmIntervalMs: 10, notifyOwner: async () => undefined },
       turnRunner: async () => ({ response: "ok" }),
     })
-    await vi.waitFor(() => expect(confirm.calls).toBeGreaterThanOrEqual(2), { timeout: 2000 })
+    await vi.waitFor(() => expect(confirm.calls).toBeGreaterThanOrEqual(2))
     expect((await fetch(new URL("/.well-known/agent-card.json", server.url))).status).toBe(200)
   })
 })

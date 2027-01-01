@@ -1763,7 +1763,7 @@ describe("Teams adapter - startTeamsApp (DevtoolsPlugin mode)", () => {
       send: vi.fn(),
     })
 
-    await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { timeout: 5000, interval: 1 })
+    await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { interval: 1 })
     expect(runAgentFn).toHaveBeenCalledTimes(1)
 
     await capturedHandler!({
@@ -1867,7 +1867,7 @@ describe("Teams adapter - startTeamsApp (DevtoolsPlugin mode)", () => {
       send: vi.fn(),
     })
 
-    await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { timeout: 5000, interval: 1 })
+    await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { interval: 1 })
 
     await capturedHandler!({
       stream: stream2,
@@ -1956,7 +1956,7 @@ describe("Teams adapter - startTeamsApp (DevtoolsPlugin mode)", () => {
       send: vi.fn(),
     })
 
-    await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { timeout: 5000, interval: 1 })
+    await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { interval: 1 })
 
     await capturedHandler!({
       stream: stream2,
@@ -2058,7 +2058,7 @@ describe("Teams adapter - startTeamsApp (DevtoolsPlugin mode)", () => {
     })
 
     try {
-      await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { timeout: 5000, interval: 1 })
+      await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { interval: 1 })
 
       await capturedHandler!({
         stream: stream2,
@@ -2183,7 +2183,7 @@ describe("Teams adapter - startTeamsApp (DevtoolsPlugin mode)", () => {
       send: vi.fn(),
     })
 
-    await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { timeout: 5000, interval: 1 })
+    await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { interval: 1 })
 
     await capturedHandler!({
       stream: stream2,
@@ -2663,7 +2663,7 @@ describe("Teams adapter - startTeamsApp (DevtoolsPlugin mode)", () => {
       send: vi.fn(),
     })
 
-    await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { timeout: 5000, interval: 1 })
+    await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { interval: 1 })
 
     await capturedHandler!({
       stream: stream2,
@@ -2757,7 +2757,7 @@ describe("Teams adapter - startTeamsApp (DevtoolsPlugin mode)", () => {
       send: vi.fn(),
     })
 
-    await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { timeout: 5000, interval: 1 })
+    await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { interval: 1 })
 
     await capturedHandler!({
       stream: stream2,
@@ -4763,7 +4763,7 @@ describe("Teams adapter - session persistence", () => {
     const stream2 = { emit: vi.fn(), update: vi.fn(), close: vi.fn() }
 
     const firstMessage = teams.handleTeamsMessage("first", stream1 as any, "conv-1")
-    await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { timeout: 5000, interval: 1 })
+    await vi.waitFor(() => expect(runAgentFn).toHaveBeenCalledTimes(1), { interval: 1 })
     expect(runAgentFn).toHaveBeenCalledTimes(1)
 
     const secondMessage = teams.handleTeamsMessage("second", stream2 as any, "conv-2")

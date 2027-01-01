@@ -15,9 +15,9 @@ afterEach(() => {
 async function command(children = 0): Promise<{ child: ChildProcess; pids: number[] }> {
   const child = spawn(process.execPath, ["-e", `
     const { spawn } = require("node:child_process")
-    const pids = Array.from({ length: ${children} }, () => spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { detached: true, stdio: "ignore" }).pid)
+    const pids = Array.from({ length: ${children} }, () => spawn(process.execPath, ["-e", "setTimeout(() => {}, 300000)"], { detached: true, stdio: "ignore" }).pid)
     console.log([process.pid, ...pids].join(" "))
-    setTimeout(() => {}, 60000)
+    setTimeout(() => {}, 300000)
   `], { detached: true, stdio: ["ignore", "pipe", "inherit"] })
   started.push(child)
   const [line] = await once(child.stdout!, "data")
@@ -30,9 +30,9 @@ describe.skipIf(process.platform === "win32")("stopping a command and what it st
   it("ends children in sessions of their own and leaves an unrelated process alone", async () => {
     const [{ child, pids }, other] = await Promise.all([command(2), command()])
     await stopProcessTree(child.pid!)
-    await vi.waitFor(() => expect(pids.map(gone)).toEqual([true, true, true]), { timeout: 5000 })
+    await vi.waitFor(() => expect(pids.map(gone)).toEqual([true, true, true]))
     // The group is empty once Node has collected the stopped process.
-    await vi.waitFor(() => expect(groupRemains(child.pid!)).toBe(false), { timeout: 5000 })
+    await vi.waitFor(() => expect(groupRemains(child.pid!)).toBe(false))
     expect(groupRemains(other.child.pid!)).toBe(true)
   })
 
@@ -47,7 +47,7 @@ describe.skipIf(process.platform === "win32")("stopping a command and what it st
     ["lets a command tidy up", "process.exit(7)", [7, null]],
     ["kills one that won't end", "", [null, "SIGKILL"]],
   ])("%s", async (_, onAsked, ended) => {
-    const child = spawn(process.execPath, ["-e", `process.on("SIGTERM", () => { ${onAsked} }); console.log("ready"); setTimeout(() => {}, 60000)`], { detached: true, stdio: ["ignore", "pipe", "inherit"] })
+    const child = spawn(process.execPath, ["-e", `process.on("SIGTERM", () => { ${onAsked} }); console.log("ready"); setTimeout(() => {}, 300000)`], { detached: true, stdio: ["ignore", "pipe", "inherit"] })
     started.push(child)
     await once(child.stdout!, "data")
     const exit = once(child, "exit")

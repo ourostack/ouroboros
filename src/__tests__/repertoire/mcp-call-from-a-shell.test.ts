@@ -108,7 +108,7 @@ describe("ouro mcp call from a turn's shell", () => {
   it("gives a background command its turn too, with no end time, since nothing stops it", async () => {
     const given = path.join(root, "turn.json")
     await shell.handler({ command: `printf %s "$${TURN_ENV}" > turn.json.tmp && mv turn.json.tmp turn.json`, background: true } as never, turn("friend"))
-    await vi.waitFor(() => expect(fs.existsSync(given)).toBe(true), { timeout: 10_000 })
+    await vi.waitFor(() => expect(fs.existsSync(given)).toBe(true))
     const details = fs.readFileSync(given, "utf8")
     expect(JSON.parse(details)).toEqual({ trust: "friend", rung: "friend", replay: false, group: false, id: "f-1", name: "Maya" })
     expect((await call(details, "media_quality_profile")).ok).toBe(false)

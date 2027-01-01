@@ -75,7 +75,7 @@ describe("foreground shell process boundary", () => {
 
   it.skipIf(process.platform === "win32").each(["", "exec "])("Stop ends a program that starts its own session as the whole command: %ssetsid", async (exec) => {
     const home = mkdtempSync(join(tmpdir(), "shell-setsid-"))
-    writeFileSync(join(home, "own.cjs"), 'require("node:fs").writeFileSync("ready", process.pid + "."); setTimeout(() => {}, 60000)')
+    writeFileSync(join(home, "own.cjs"), 'require("node:fs").writeFileSync("ready", process.pid + "."); setTimeout(() => {}, 300000)')
     // macOS has no setsid: this does the same, which is to fork only when it leads its group.
     writeFileSync(join(home, "setsid.pl"), "use POSIX; if (getpgrp() == $$) { exit 0 if fork } POSIX::setsid(); exec @ARGV")
     const controller = new AbortController()
@@ -87,10 +87,10 @@ describe("foreground shell process boundary", () => {
       const ready = readFileSync(join(home, "ready"), "utf8")
       expect(ready).toMatch(/^[1-9]\d*\.$/)
       return parseInt(ready, 10)
-    }, { timeout: 10000 })
+    })
     controller.abort()
     await stopped
-    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" })), { timeout: 3000 })
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" })))
   })
 
   it("does not launch a foreground command if the turn stopped before dispatch", async () => {
@@ -108,7 +108,7 @@ describe("foreground shell process boundary", () => {
     const job = getShellSession(id, owner)!
     expect(job.status).toBe("running")
     controller.abort()
-    await vi.waitFor(() => expect(getShellSession(id, owner)).toMatchObject({ status: "exited", exitCode: 0 }), { timeout: 3000 })
+    await vi.waitFor(() => expect(getShellSession(id, owner)).toMatchObject({ status: "exited", exitCode: 0 }))
     expect(tailShellSession(id, owner)).toBe("finished")
     expect(() => process.kill(job.pid!, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }))
   })

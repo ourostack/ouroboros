@@ -638,7 +638,7 @@ describe("coding tools and an agent on ouro-v2", () => {
     Object.defineProperty(process.stdin, "isTTY", { value: terminal, configurable: true })
     try {
       const running = runV2Command("mcp-serve", [], { searchPath: homeDir, homeDir })
-      await vi.waitFor(() => expect(fs.existsSync(started)).toBe(true), 5_000)
+      await vi.waitFor(() => expect(fs.existsSync(started)).toBe(true))
       process.emit(signal, signal)
       if (terminal) {
         await new Promise((resolve) => setTimeout(resolve, 200))

@@ -27,12 +27,12 @@ describe.skipIf(process.platform === "win32")("stopping the daemon while an agen
     vi.stubEnv("HOME", home)
     writeFileSync(join(home, "long.cjs"), `
       const { spawn } = require("node:child_process")
-      const start = (source, detached) => spawn(process.execPath, ["-e", source + "; setTimeout(() => {}, 60000); console.log('up')"], { detached, stdio: ["ignore", "pipe", "ignore"] })
+      const start = (source, detached) => spawn(process.execPath, ["-e", source + "; setTimeout(() => {}, 300000); console.log('up')"], { detached, stdio: ["ignore", "pipe", "ignore"] })
       const children = [start("", false), start("process.on('SIGTERM', () => {}); process.on('SIGHUP', () => {})", false), start("", true)]
       Promise.all(children.map((child) => new Promise((up) => child.stdout.once("data", up)))).then(() => {
         require("node:fs").writeFileSync(process.argv[2], [process.pid, ...children.map(({ pid }) => pid)].join(" ") + ".")
       })
-      setTimeout(() => {}, 60000)
+      setTimeout(() => {}, 300000)
     `)
     const call = (id: string, args: Record<string, unknown>) => ({
       content: "", outputItems: [], toolCalls: [{ id, name: "shell", arguments: JSON.stringify(args) }],
@@ -67,7 +67,7 @@ describe.skipIf(process.platform === "win32")("stopping the daemon while an agen
     } as never)
     await daemon.start()
     const turn = service.runTurn({ agent: "shell-fixture", friendId: "fixture", channel: "cli", sessionKey: "chat", ephemeral: true, turnId: "long", message: "Run the long command" })
-    await vi.waitFor(() => expect(["back", "front"].every((name) => existsSync(join(home, name)) && readFileSync(join(home, name), "utf8").endsWith("."))).toBe(true), { timeout: 20_000 })
+    await vi.waitFor(() => expect(["back", "front"].every((name) => existsSync(join(home, name)) && readFileSync(join(home, name), "utf8").endsWith("."))).toBe(true))
     const pids = ["back", "front"].flatMap((name) => readFileSync(join(home, name), "utf8").slice(0, -1).split(" ").map(Number))
     left.push(...pids)
     const running = () => listProcesses().filter((row) => pids.includes(row.pid) && !row.ended).map((row) => row.pid)
@@ -77,5 +77,5 @@ describe.skipIf(process.platform === "win32")("stopping the daemon while an agen
     // The daemon exits as soon as this returns, so nothing may be left to do.
     expect(running()).toEqual([])
     expect((await turn).outcome).toBe("aborted")
-  }, 60_000)
+  })
 })

@@ -16,10 +16,11 @@ beforeEach(() => {
   folder = path.join(home, ".ouro-cli", "daemon", "habit-commands")
   vi.stubEnv("HOME", home)
 })
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
-  for (const child of started.splice(0)) child.kill("SIGKILL")
+  const running = started.splice(0).filter((child) => child.exitCode === null && child.signalCode === null)
+  await Promise.all(running.map((child) => stopProcessTree(child.pid!)))
   fs.rmSync(home, { recursive: true, force: true })
 })
 
@@ -29,7 +30,7 @@ async function fresh() {
   return import("../../repertoire/habit-commands")
 }
 
-const SLEEP = "setTimeout(() => {}, 60000)"
+const SLEEP = "setTimeout(() => {}, 300000)"
 const WITH_CHILD = `const { spawn } = require("node:child_process"); const child = spawn(process.execPath, ["-e", "${SLEEP}"], { detached: true, stdio: "ignore" }); console.log(process.pid, child.pid); ${SLEEP}`
 
 /** A command in a group of its own, with a child in a session of its own. */
@@ -40,7 +41,7 @@ async function command() {
   return { pid: child.pid!, pids: String(line).trim().split(" ").map(Number) }
 }
 const alive = (pid: number) => listProcesses().some((row) => row.pid === pid && !row.ended)
-const allGone = (pids: number[]) => vi.waitFor(() => expect(pids.filter(alive)).toEqual([]), { timeout: 5000 })
+const allGone = (pids: number[]) => vi.waitFor(() => expect(pids.filter(alive)).toEqual([]))
 const recordOf = (pid: number) => path.join(folder, `${pid}.json`)
 
 describe.skipIf(process.platform === "win32")("the commands habits run", () => {
@@ -56,7 +57,7 @@ describe.skipIf(process.platform === "win32")("the commands habits run", () => {
       { signin: async () => undefined, habitSession: { habitName: "daily" } } as never,
     )
     const ended = expect(run).rejects.toThrow("command-cancelled")
-    await vi.waitFor(() => expect(fs.readFileSync(out, "utf8")).toContain("\n"), { timeout: 10_000 })
+    await vi.waitFor(() => expect(fs.readFileSync(out, "utf8")).toContain("\n"))
     const pids = fs.readFileSync(out, "utf8").trim().split(" ").map(Number)
     expect(fs.readdirSync(folder)).toHaveLength(1)
 

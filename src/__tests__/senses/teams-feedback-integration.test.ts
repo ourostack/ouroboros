@@ -947,8 +947,8 @@ describe("Teams messages whose turn never finished", () => {
     return receiptId
   }
 
-  /** Waits for work nothing here can await, such as a replay after a restart. A busy CI machine needs more than vitest's default second. */
-  const eventually = (check: () => void) => vi.waitFor(check, { timeout: 15_000 })
+  /** Waits for work nothing here can await, such as a replay after a restart. */
+  const eventually = (check: () => void) => vi.waitFor(check)
 
   async function restart(): Promise<void> {
     vi.resetModules()

@@ -24,9 +24,9 @@ describe("saying more to an agent while it works", () => {
     const who = { agent: harness.agentName, friendId: "owner", sessionKey: "talk" }
     await client.request("session.subscribe", who)
     await client.request("turn.start", { ...who, turnId: "job", channel: "cli", message: "do all three" })
-    await vi.waitFor(() => expect(did()).toEqual([1]), { timeout: 30_000, interval: 50 })
+    await vi.waitFor(() => expect(did()).toEqual([1]), { interval: 50 })
     expect(await client.request("turn.say", { turnId: "job", messageId: "m1", message: "STOP-NOW" })).toEqual({ accepted: true })
-    await vi.waitFor(() => expect(events.some((event) => event.event === "turn.completed")).toBe(true), { timeout: 30_000 })
+    await vi.waitFor(() => expect(events.some((event) => event.event === "turn.completed")).toBe(true))
 
     expect(did()).toEqual([1])
     expect(events.find((event) => event.messageId === "m1")).toMatchObject({ event: "user.message", turnId: "job", text: "STOP-NOW" })
