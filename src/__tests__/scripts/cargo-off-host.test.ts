@@ -936,17 +936,20 @@ fi
     const { base, bare, cargo, trace } = setUp({ answers: ["queued"] })
     const other = git(bare, "rev-parse", "refs/heads/main")
     git(bare, "update-ref", "refs/run/other", other)
-    // 15s: test author 2026-12-24, allow slow Git cleanup but never wait a full poll; guess.
-    const watchdogMs = 15_000
+    // 60 s: a guess, far longer than a busy machine holds up the signal. Only a launcher that ignores it waits this long.
+    const watchdogMs = 60_000
     fs.writeFileSync(path.join(base, "bin/sleep"), `#!/usr/bin/env node
 const fs = require("node:fs")
-fs.writeFileSync("${base}/sleeper", JSON.stringify({ pid: process.pid, sent: Date.now() }))
+fs.writeFileSync("${base}/sleeper", String(process.pid))
 process.kill(process.ppid, "SIGTERM")
-setTimeout(() => process.exit(1), ${watchdogMs})
+setTimeout(() => {
+  fs.writeFileSync("${base}/overslept", "")
+  process.exit(1)
+}, ${watchdogMs})
 `)
     const run = cargo(["--remote-only", "check"])
-    const { pid, sent } = JSON.parse(fs.readFileSync(path.join(base, "sleeper"), "utf8"))
-    expect(Date.now() - sent).toBeLessThan(watchdogMs)
+    const pid = Number(fs.readFileSync(path.join(base, "sleeper"), "utf8"))
+    expect(fs.existsSync(path.join(base, "overslept"))).toBe(false)
     expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }))
     expect(run.status).toBe(130)
     expect(trace()).toEqual(["dispatch 0 30", "status 0 30", "cancel 0 30"])

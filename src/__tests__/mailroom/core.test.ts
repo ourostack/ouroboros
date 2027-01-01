@@ -18,6 +18,7 @@ import {
 } from "../../mailroom/core"
 import { decryptMessages, FileMailroomStore, ingestRawMailToStore } from "../../mailroom/file-store"
 import { buildSenderPolicy } from "../../mailroom/policy"
+import { expectLinearTime } from "../test-helpers/linear-time"
 
 const tempRoots: string[] = []
 
@@ -56,11 +57,15 @@ describe("mailroom core", () => {
   })
 
   it("reads long addresses in linear time", () => {
-    const started = performance.now()
-    for (const part of ["x", "@", "."]) expect(() => normalizeMailAddress(`a@${part.repeat(5_000)}@ b`)).toThrow("Invalid email address")
-    expect(normalizeMailAddress(`Alex <${"x".repeat(100_000)}@example.test>`)).toBe(`${"x".repeat(100_000)}@example.test`)
-    expect(() => normalizeMailAddress(`a@${".".repeat(100_000)}@`)).toThrow("Invalid email address")
-    expect(performance.now() - started).toBeLessThan(1_000)
+    for (const part of ["x", "@", "."]) expectLinearTime((length) => {
+      expect(() => normalizeMailAddress(`a@${part.repeat(length)}@ b`)).toThrow("Invalid email address")
+    }, 5_000)
+    expectLinearTime((length) => {
+      expect(normalizeMailAddress(`Alex <${"x".repeat(length)}@example.test>`)).toBe(`${"x".repeat(length)}@example.test`)
+    }, 100_000)
+    expectLinearTime((length) => {
+      expect(() => normalizeMailAddress(`a@${".".repeat(length)}@`)).toThrow("Invalid email address")
+    }, 100_000)
   })
 
   it("encrypts payloads for vault-held private keys", () => {

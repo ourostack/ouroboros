@@ -237,8 +237,11 @@ describe("MCP check_response tool", () => {
     )
   })
 
-  it("check_response is non-blocking (returns immediately)", async () => {
+  it("check_response answers without waiting for the daemon", async () => {
     const { createMcpServer } = await import("../../../heart/mcp/mcp-server")
+    const { sendDaemonCommand } = await import("../../../heart/daemon/socket-client")
+    // A daemon that never answers: if check_response waited for it, no answer would come.
+    vi.mocked(sendDaemonCommand).mockReturnValueOnce(new Promise(() => {}))
     const server = createMcpServer({
       agent: "test-agent",
       friendId: "friend-1",
@@ -247,8 +250,7 @@ describe("MCP check_response tool", () => {
       stdout,
     })
 
-    const start = Date.now()
-    const outputPromise = collectOutput(stdout)
+    const answer = new Promise<string>((resolve) => stdout.once("data", (chunk) => resolve(String(chunk))))
     server.start()
 
     writeJsonRpc(stdin, {
@@ -258,15 +260,9 @@ describe("MCP check_response tool", () => {
       params: { name: "check_response", arguments: {} },
     })
 
-    await new Promise((r) => setTimeout(r, 200))
-    await outputPromise
+    expect(parseResponse(await answer).result.content[0].text).toBe("no pending messages")
     server.stop()
-    const elapsed = Date.now() - start
-
-    // Should complete quickly (within timeout buffer), not wait for agent turn
-    expect(elapsed).toBeLessThan(1000)
     // check_response reads pending dir directly, no daemon senseTurn call
-    const { sendDaemonCommand } = await import("../../../heart/daemon/socket-client")
     expect(sendDaemonCommand).not.toHaveBeenCalled()
   })
 })

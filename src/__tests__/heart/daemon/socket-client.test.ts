@@ -265,18 +265,24 @@ describe("daemon socket client", () => {
 
     try {
       const { DEFAULT_DAEMON_STATUS_TIMEOUT_MS, sendDaemonCommand } = await import("../../../heart/daemon/socket-client")
-      const startedAt = Date.now()
-      const error = await sendDaemonCommand(
+      const connected = new Promise<void>((resolve) => server.once("connection", () => resolve()))
+      // Only the deadline's clock is made up: the socket stays real.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+      let settled = false
+      const outcome = sendDaemonCommand(
         socketPath,
         { kind: "daemon.status" },
         { timeoutMs: DEFAULT_DAEMON_STATUS_TIMEOUT_MS },
-      ).catch((caught: unknown) => caught)
-      const durationMs = Date.now() - startedAt
+      ).catch((caught: unknown) => caught).finally(() => { settled = true })
+      await connected
 
-      expect((error as NodeJS.ErrnoException).code).toBe("ETIMEDOUT")
-      expect(durationMs).toBeGreaterThanOrEqual(4_900)
-      expect(durationMs).toBeLessThanOrEqual(6_000)
+      vi.advanceTimersByTime(4_999)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(settled).toBe(false)
+      vi.advanceTimersByTime(1)
+      expect((await outcome as NodeJS.ErrnoException).code).toBe("ETIMEDOUT")
     } finally {
+      vi.useRealTimers()
       for (const client of clients) client.destroy()
       await new Promise<void>((resolve) => server.close(() => resolve()))
       fs.rmSync(root, { recursive: true, force: true })
@@ -291,18 +297,18 @@ describe("daemon socket client", () => {
     const socketPath = path.join(root, "daemon.sock")
     const clients = new Set<net.Socket>()
     const response = JSON.stringify({ ok: true, message: "eventually" })
+    let sent = 0
     const server = net.createServer((socket) => {
       clients.add(socket)
       socket.once("data", () => {
-        let offset = 0
         const interval = setInterval(() => {
-          if (offset >= response.length) {
+          if (sent >= response.length) {
             clearInterval(interval)
             socket.end()
             return
           }
-          socket.write(response[offset])
-          offset += 1
+          socket.write(response[sent])
+          sent += 1
         }, 15)
         socket.once("close", () => clearInterval(interval))
       })
@@ -315,17 +321,15 @@ describe("daemon socket client", () => {
 
     try {
       const { sendDaemonCommand } = await import("../../../heart/daemon/socket-client")
-      const startedAt = Date.now()
       const error = await sendDaemonCommand(
         socketPath,
         { kind: "daemon.status" },
         { timeoutMs: 60 },
       ).catch((caught: unknown) => caught)
-      const durationMs = Date.now() - startedAt
 
       expect((error as NodeJS.ErrnoException).code).toBe("ETIMEDOUT")
-      expect(durationMs).toBeGreaterThanOrEqual(40)
-      expect(durationMs).toBeLessThanOrEqual(180)
+      // The bytes are the clock. They come from this process too, so a stall holds them up as long as the deadline.
+      expect(sent).toBeLessThan(12)
     } finally {
       for (const client of clients) client.destroy()
       await new Promise<void>((resolve) => server.close(() => resolve()))

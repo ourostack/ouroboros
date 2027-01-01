@@ -426,16 +426,14 @@ describe("bundle sync merges and never rebases or stashes", () => {
     const { agent } = setup()
     const pidFile = path.join(root, "ssh-pids")
     const script = path.join(root, "slow-ssh.sh")
-    fs.writeFileSync(script, `#!/bin/sh\nsleep 30 &\necho $! >> "${pidFile}"\necho $$ >> "${pidFile}"\nwait\n`, { mode: 0o755 })
+    fs.writeFileSync(script, `#!/bin/sh\nsleep 300 &\necho $! >> "${pidFile}"\necho $$ >> "${pidFile}"\nwait\n`, { mode: 0o755 })
     process.env.GIT_SSH_COMMAND = script
     git(agent, ["remote", "set-url", "origin", "ssh://git@hang.invalid/repo.git"])
     __testHooks.fetchTimeoutMs = 1500
 
-    const started = Date.now()
     const result = await fetchRemote(agent, CONFIG)
     expect(result.ok).toBe(false)
     expect(result.error).toContain("timed out")
-    expect(Date.now() - started).toBeLessThan(10_000)
 
     const pids = fs.readFileSync(pidFile, "utf-8").trim().split("\n").map(Number)
     expect(pids).toHaveLength(2)

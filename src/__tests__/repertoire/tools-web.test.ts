@@ -217,9 +217,10 @@ describe("fetch_url", () => {
   it("times out a request that never answers, using the real abort path", async () => {
     webTestHooks.timeoutMs = 30
     replies.push("hang")
-    const started = Date.now()
+    const limit = vi.spyOn(AbortSignal, "timeout")
     expect(await run({ url: "https://slow.example.com/" })).toBe("error: timed out after 0.03 seconds fetching https://slow.example.com/ (code: fetch-failed)")
-    expect(Date.now() - started).toBeLessThan(2000)
+    expect(limit.mock.calls).toEqual([[30]])
+    limit.mockRestore()
   })
 
   it("times out while reading a body that stalls", async () => {

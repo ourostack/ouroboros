@@ -6,26 +6,9 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { configureDaemonRuntimeLogger } from "../../../heart/daemon/runtime-logging"
 import { emitNervesEvent, setRuntimeLogger } from "../../../nerves/runtime"
 
-function waitFor(predicate: () => boolean): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const start = Date.now()
-    const timer = setInterval(() => {
-      if (predicate()) {
-        clearInterval(timer)
-        resolve()
-        return
-      }
-      if (Date.now() - start > 1000) {
-        clearInterval(timer)
-        reject(new Error("timed out"))
-      }
-    }, 10)
-  })
-}
-
 async function waitForLogContent(filePath: string, needle: string): Promise<string> {
   let body = ""
-  await waitFor(() => {
+  await vi.waitUntil(() => {
     if (!fs.existsSync(filePath)) return false
     body = fs.readFileSync(filePath, "utf-8")
     return body.includes(needle)

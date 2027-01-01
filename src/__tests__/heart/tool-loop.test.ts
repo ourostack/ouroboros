@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { expectLinearTime } from "../test-helpers/linear-time"
 
 const emitNervesEvent = vi.fn()
 
@@ -336,9 +337,9 @@ describe("tool loop guard", () => {
 
   it("reads a long answer without spaces at once, whatever time was asked for", async () => {
     const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
-    const from = Date.now()
-    recordToolOutcome(createToolLoopState(), "shell", { command: "date +%A%B%a%b%d%M; cat bundle.min.js" }, "Abcdefgh".repeat(20_000), true, false)
-    expect(Date.now() - from).toBeLessThan(5_000)
+    expectLinearTime((length) => {
+      recordToolOutcome(createToolLoopState(), "shell", { command: "date +%A%B%a%b%d%M; cat bundle.min.js" }, "Abcdefgh".repeat(length), true, false)
+    }, 20_000)
   })
 
   it.each([
