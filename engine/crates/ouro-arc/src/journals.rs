@@ -2298,6 +2298,13 @@ impl ArcStore {
         })
     }
 
+    /// Whether the sense said that only part of the message sent under `key` arrived.
+    pub fn arrived_in_part(&self, key: &str) -> Result<bool> {
+        let sql = "SELECT body FROM runtime_blobs WHERE key = 'send-check:' || ?1";
+        let note = self.find_payload(sql, &[key])?;
+        Ok(note.is_some_and(|note| matches!(note["partial"].as_u64(), Some(1))))
+    }
+
     pub fn get_side_effect(&self, key: &str) -> Result<Option<SideEffectRecord>> {
         self.read_transaction(|tx| load_side_effect(tx, key))
     }

@@ -7,7 +7,7 @@ use ouro_arc::{ArcStore, ScheduledTask, SideEffectStatus};
 use ouro_core::policy::{ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{TurnError, is_execution_owner_live_default};
-use ouro_sense_host::host::{Host, ask_send_key, asked_by};
+use ouro_sense_host::host::{Host, ask_send_key, asked_by, is_out};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
@@ -343,9 +343,22 @@ fn step(
         let (title, sense, chat) = question_chat(arc, &host, cp).ok_or("its job is gone")?;
         let ask = host.put_question(cp, &title, &sense, &chat)?;
         if cp.expires_at_ms > daemon.clock().now_ms() {
-            daemon
-                .outbound_recorder("a job of yours that waits for a yes")
-                .send(&host, &sense, &chat, &ask.text, &ask_send_key(&cp.id), None)?;
+            if ask.text.is_empty() {
+                return Err("the arguments of its call can't be read".into());
+            }
+            let to = daemon.outbound_recorder("a job of yours that waits for a yes");
+            // Each waits until the one before it is out, so the number comes after all the rest.
+            for (key, text) in ask.messages() {
+                let last = key == ask_send_key(&cp.id);
+                if !last && is_out(arc, &key)? {
+                    continue;
+                }
+                if let Err(why) = to.send(&host, &sense, &chat, text, &key, None)
+                    && (last || !is_out(arc, &key)?)
+                {
+                    return Err(why.into());
+                }
+            }
             return Ok(());
         }
     }

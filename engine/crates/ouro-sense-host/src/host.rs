@@ -69,7 +69,7 @@ pub use copies::{Copies, Say};
 
 #[path = "asks.rs"]
 mod asks;
-pub use asks::{Ask, AskAnswer, ask_send_key, asked_by};
+pub use asks::{Ask, AskAnswer, ask_send_key, asked_by, is_out};
 
 #[path = "decisions.rs"]
 mod decisions;
@@ -7003,19 +7003,19 @@ impl Host {
     }
 
     /// What the call waiting on `p` would run with, read from the stored request its digest binds,
-    /// so the card can't show another call's.
+    /// so the card can't show another call's. Secrets are hidden.
+    fn stored_arguments(&self, p: &ApprovalPrompt) -> Option<String> {
+        let store = &self.inner.store;
+        let stored = store.get_approval_with_generation(&p.checkpoint_id);
+        let a = stored.ok().flatten()?.checkpoint;
+        (a.recompute_digest() == p.digest)
+            .then(|| self.inner.config.redactor.redact_json(&a.tool_call.input))
+    }
+
     fn asked_arguments(&self, p: &ApprovalPrompt) -> String {
-        match self
-            .inner
-            .store
-            .get_approval_with_generation(&p.checkpoint_id)
-        {
-            Ok(Some(a)) if a.checkpoint.recompute_digest() == p.digest => {
-                let redactor = &self.inner.config.redactor;
-                let json = redactor.redact_json(&a.checkpoint.tool_call.input);
-                arguments_block(&json, &p.checkpoint_id)
-            }
-            _ => format!(
+        match self.stored_arguments(p) {
+            Some(json) => arguments_block(&json, &p.checkpoint_id),
+            None => format!(
                 "Its arguments couldn't be read here. {}",
                 where_to_read(&p.checkpoint_id)
             ),
@@ -9899,13 +9899,46 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 /// The most characters of a call's arguments a card shows before it leaves out the middle.
 const MAX_CARD_ARGUMENTS: usize = 1500;
 
+/// What is said above arguments from `redact_json` that hide a secret.
+fn hidden_note(json: &str) -> &'static str {
+    match json.contains("[REDACTED:") {
+        true => "Parts that look like secrets are hidden.\n\n",
+        false => "",
+    }
+}
+
+/// Arguments from `redact_json`, all of them, as a job's request shows them. When they are too
+/// long for it they go in messages before it, each short enough that no sense splits it, and it
+/// says so.
+fn whole_arguments(json: &str) -> (Vec<String>, String) {
+    let shown: Vec<char> = json.chars().collect();
+    if shown.len() <= MAX_CARD_ARGUMENTS {
+        let said = format!("{}```\n{json}\n```", hidden_note(json));
+        return (Vec::new(), said);
+    }
+    let parts = shown.chunks(MAX_CARD_ARGUMENTS);
+    let count = parts.len();
+    let messages = (parts.enumerate())
+        .map(|(nth, part)| {
+            format!(
+                "Part {} of {count} of what a job waits for a yes to run:\n\n```\n{}\n```",
+                nth + 1,
+                part.iter().collect::<String>()
+            )
+        })
+        .collect();
+    let said = format!(
+        "{}What it would run is in the {count} parts above. If you can't see every part, don't \
+         approve it.",
+        hidden_note(json)
+    );
+    (messages, said)
+}
+
 /// Arguments from `redact_json`, in a code block so no channel reads a command as formatting.
 fn arguments_block(json: &str, checkpoint_id: &str) -> String {
     let mut shown = json.to_owned();
-    let mut notes = String::new();
-    if shown.contains("[REDACTED:") {
-        notes.push_str("Parts that look like secrets are hidden.\n\n");
-    }
+    let mut notes = hidden_note(json).to_owned();
     let count = shown.chars().count();
     if count > MAX_CARD_ARGUMENTS {
         let part = MAX_CARD_ARGUMENTS / 2;
@@ -10152,6 +10185,19 @@ mod card_tests {
         );
         let chained = serde_json::json!("https://x.test/?key=a;rm${IFS}-rf");
         assert!(redactor.redact_json(&chained).contains(";rm${IFS}-rf"));
+    }
+
+    #[test]
+    fn a_long_request_shows_every_character_in_messages_no_sense_splits() {
+        let json = format!("{{\"to\":\"[REDACTED:vault]{}é\"}}", "x".repeat(5000));
+        let (messages, said) = whole_arguments(&json);
+        let shown: String = (messages.iter())
+            .map(|m| m.split("```").nth(1).unwrap().trim_matches('\n'))
+            .collect();
+        assert_eq!(shown, json);
+        assert!(messages[1].starts_with("Part 2 of 4 of what a job"));
+        assert!(messages.iter().all(|m| m.chars().count() < 2000));
+        assert!(said.starts_with("Parts that look like secrets are hidden."));
     }
 
     #[test]

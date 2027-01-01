@@ -439,47 +439,70 @@ pub(crate) fn keeps_record(arc: &ArcStore, id: &str) -> bool {
     monitors::of(arc, id).is_some() || of(arc, id).is_some() || arc.reviews_family_request(id)
 }
 
-/// `hand_off` from a turn that would give a habit it makes `origin`. The jobs keep it.
-struct HandingOff {
+/// The tools that make a job, from a turn that would give a habit it makes `origin`. A handed-off
+/// job keeps that, and every job keeps `friend`, who asked for it, by id.
+struct Asked {
     origin: HabitOrigin,
+    friend: Option<String>,
     store: Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 }
 
-/// `tools`, with a job handed off through them keeping `origin`.
+/// `tools`, with the jobs made through them keeping who asked.
 pub(crate) fn asked_by(
     origin: Option<HabitOrigin>,
+    friend: Option<String>,
     store: &Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 ) -> Arc<dyn ToolExecutor> {
     let Some(origin) = origin else {
         return tools;
     };
-    let handing = HandingOff {
+    let asked = Asked {
         origin,
+        friend,
         store: Arc::clone(store),
         tools: Arc::clone(&tools),
     };
-    Arc::new(CompositeTools::new(vec![Arc::new(handing), tools]))
+    Arc::new(CompositeTools::new(vec![Arc::new(asked), tools]))
 }
 
-impl ToolExecutor for HandingOff {
+impl ToolExecutor for Asked {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let mut tools = self.tools.descriptors();
-        tools.retain(|d| d.name == "hand_off");
+        tools.retain(|d| matches!(&*d.name, "hand_off" | "schedule_task" | "shell"));
         tools
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
-        let done = self.tools.execute(call, ctx);
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        let done = self.tools.execute_cancellable(call, ctx, cancel);
+        // A command that isn't watched makes no job, whatever it prints.
+        if call.name == "shell" && call.input["wake_on"].as_str().is_none_or(str::is_empty) {
+            return done;
+        }
         let made: Value = serde_json::from_str(&done.content).unwrap_or_default();
-        let ids = made["handed_off"].as_array().into_iter().flatten();
-        for id in ids.filter_map(Value::as_str) {
+        let handed_off = made["handed_off"].as_array().into_iter().flatten();
+        for id in handed_off.clone().filter_map(Value::as_str) {
             // The job runs without it too: only who asked would be missing from its habits.
             let _ = update(&self.store, id, |job, _| {
                 job.origin = Some(self.origin.clone());
                 Ok(())
             });
+        }
+        if let Some(friend) = &self.friend {
+            for id in handed_off.chain([&made["task"]["id"], &made["watch_id"]]) {
+                // Without it a group can't answer for the job, and `approvals` still can.
+                let _ = id.as_str().map(|id| self.store.task_asked_by(id, friend));
+            }
         }
         done
     }
