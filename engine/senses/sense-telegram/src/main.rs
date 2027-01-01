@@ -112,10 +112,12 @@ fn run() -> Result<(), String> {
         _ => return Err("choose either --bot-token-file or --bot-token-keychain".into()),
     };
     // With `--offset-file` the record goes beside that; a webhook has only its secret's file.
+    // The bot's id, which its token starts with, keeps two bots there apart.
     let sent_file = a.sent_file.or_else(|| {
         let secret = a.webhook_secret_file.as_ref()?;
-        let stem = secret.file_stem()?.to_string_lossy();
-        Some(secret.with_file_name(format!("{stem}-sent.json")))
+        let name = secret.file_name()?.to_string_lossy();
+        let bot = bot_token.split_once(':').map_or("bot", |(id, _)| id);
+        Some(secret.with_file_name(format!("{name}-{bot}-sent.json")))
     });
     let mode = match (a.listen, a.webhook_secret_file, a.offset_file) {
         (Some(listen), Some(sec_file), None) => IngressMode::Webhook {

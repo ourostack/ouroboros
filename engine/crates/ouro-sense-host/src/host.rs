@@ -8963,6 +8963,7 @@ impl Host {
         } else {
             None
         };
+        let _sending = self.sending(idempotency_key);
         let seen = self.note_sending(params, None);
         // Two fresh call IDs can race. Keep the check and journal entry together, never
         // the wait for a receipt: the other caller must see the in-flight attempt.
@@ -9083,7 +9084,6 @@ impl Host {
         self.inner.runner.sending(sense_id);
         self.catch_up_pause(link);
         let patience = receipt_timeout(&params.transport, &params.attachments);
-        let _sending = self.sending(idempotency_key);
         let send = |link: &SenseLink| {
             if imessage {
                 link.send_imessage(params, patience)
@@ -9816,17 +9816,21 @@ impl Host {
         let mut retries = Vec::new();
         let mut replays = Vec::new();
         let effects = {
-            // What can't be asked for again is settled by the call still waiting for its answer.
-            let mut going = lock(&self.inner.sending).clone();
-            going.retain(|key| {
+            let going = lock(&self.inner.sending).clone();
+            let repeatable = |key: &String| {
                 let sent = store.get_side_effect(key);
-                key.starts_with(OWN_SEND)
-                    && matches!(sent, Ok(Some(rec)) if !rec.supports_idempotency)
-            });
+                matches!(sent, Ok(Some(rec)) if rec.supports_idempotency)
+            };
+            let repeatable: HashSet<String> = going.into_iter().filter(repeatable).collect();
             let live = lock(&self.inner.idle.0);
-            store.recover_side_effects_where(now, |key| {
-                !live.contains(key) && !going.iter().any(|k| k == key)
-            })
+            // A send of the agent's own that can't be asked for again is settled by the call still
+            // waiting for its answer.
+            let waited_for = |key: &str| {
+                key.starts_with(OWN_SEND)
+                    && !repeatable.contains(key)
+                    && lock(&self.inner.sending).iter().any(|k| k == key)
+            };
+            store.recover_side_effects_where(now, |key| !live.contains(key) && !waited_for(key))
         };
         if let Ok(effects) = effects {
             // A phone call is never made again, and it may be ringing now.
@@ -9868,6 +9872,13 @@ impl Host {
                 {
                     continue;
                 }
+                // Its own sense may never come back: the sweep sees to it then.
+                if eff.idempotency_key.starts_with(OWN_SEND)
+                    && !self.owns_transport(sense_id, &params.transport)
+                {
+                    self.inner.replays.request_sweep();
+                    self.start_replay_thread();
+                }
                 if sense_id == "imessage" && matches!(eff.decision, RecoveryDecision::RetrySameKey)
                 {
                     if self.owns_transport(sense_id, &params.transport)
@@ -9902,11 +9913,6 @@ impl Host {
                     continue;
                 }
                 if !self.owns_transport(sense_id, &params.transport) {
-                    // Its own sense may never come back: the sweep sees to it then.
-                    if eff.idempotency_key.starts_with(OWN_SEND) {
-                        self.inner.replays.request_sweep();
-                        self.start_replay_thread();
-                    }
                     continue;
                 }
                 match eff.decision {
