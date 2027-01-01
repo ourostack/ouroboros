@@ -24,8 +24,8 @@ export RUST_TEST_THREADS=12
 rustup show active-toolchain || rustup toolchain install
 # PIECE is k/n: queue_macos.py cuts one build's tests into n pieces, so n Macs share them. cargo-nextest cuts the ordinary tests by
 # each test's name, so together the others run every one of them once. The last piece is the lived-in gate alone, which waits five
-# minutes for an agent's own clocks. What else isn't an ordinary test goes to the pieces that ended soonest on 31 December 2026, one
-# each (#6223). Without PIECE this runs it all, and needs cargo-nextest as well.
+# minutes for an agent's own clocks. What else isn't an ordinary test goes to the pieces whose slowest runs
+# were shortest on 1 January 2027 (#6223). Without PIECE this runs it all, and needs cargo-nextest as well.
 lint() { cargo clippy --workspace --all-targets --locked -- -D warnings; }
 doc_tests() { cargo test --locked --workspace --doc; }
 # Only this test uses SQLite's file layer that doesn't sync. A target of its own keeps that SQLite out of the other builds.
@@ -67,8 +67,10 @@ else
     --partition "hash:${piece%/*}/$((${piece#*/} - 1))"
   case "${piece%/*}" in
     2) keychain_tests ;;
-    4) lint ;;
-    5) sqlite_test ;;
-    6) doc_tests ;;
+    5) lint ;;
+    6)
+      sqlite_test
+      doc_tests
+      ;;
   esac
 fi
