@@ -743,7 +743,7 @@ impl Connect<'_> {
 
     fn then_again(&self, other: &str) -> String {
         match self.bringing {
-            Some(_) => format!("then run `{}` again", carry::command(self.bundle)),
+            Some(_) => format!("then run `{}` again", self.bring_again()),
             None => format!(
                 "then run this again; give `{}` another {other}",
                 self.command()

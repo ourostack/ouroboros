@@ -1100,6 +1100,9 @@ impl Coming {
         if !channels.waiting.is_empty() {
             summary += &format!(" Not answering here yet: {}.", channels.waiting.join(", "));
         }
+        if let Some(warning) = &channels.warning {
+            summary += &format!(" {warning}");
+        }
         let mut out = OutcomeBuilder::done("clone", summary);
         let mut abilities = data["abilities"].as_array().into_iter().flatten();
         out.findings = channels.findings || abilities.any(|a| a["state"] == "not_here");
@@ -1120,6 +1123,7 @@ impl Coming {
             "compared": notes == Notes::Read,
             "channels": channels.data,
             "channels_problem": channels.problem,
+            "channels_warning": channels.warning,
             "moved": data,
         }));
         out.next = next;
@@ -1132,7 +1136,10 @@ impl Coming {
         if !cfg!(target_os = "macos") || AgentVault::of(&self.bundle).is_none() {
             return Channels::default();
         }
-        let command = format!("{TOOL_NAME} senses --bring {}", shortest_name(&self.bundle));
+        let mut command = format!("{TOOL_NAME} senses --bring {}", shortest_name(&self.bundle));
+        if self.stopped_there {
+            command += " --stopped-there";
+        }
         let daemon = match Daemon::open(&self.bundle) {
             Ok(daemon) => daemon,
             Err(e) => {
@@ -1207,6 +1214,8 @@ struct Channels {
     data: Vec<Value>,
     /// Why none could be set up.
     problem: Option<Value>,
+    /// What has to be done on the computer they came from.
+    warning: Option<String>,
     /// Those that don't answer here.
     waiting: Vec<String>,
     findings: bool,
@@ -1232,8 +1241,11 @@ impl Channels {
                 ..Self::default()
             };
         }
-        let data = brought.data.map(|mut data| data["channels"].take());
-        let Some(Value::Array(data)) = data.filter(|data| data != &json!([])) else {
+        let mut told = brought.data.unwrap_or_default();
+        let warning = told["warning"].as_str().map(String::from);
+        let Some(Value::Array(data)) =
+            Some(told["channels"].take()).filter(|data| data != &json!([]))
+        else {
             return Self::default();
         };
         let waiting = data.iter().filter(|c| c["state"] != "here");
@@ -1243,6 +1255,7 @@ impl Channels {
             text: format!("Its channels:\n{}", lines.collect::<String>()),
             waiting: waiting.collect(),
             problem: None,
+            warning,
             data,
             findings: brought.findings,
             next: brought.next,

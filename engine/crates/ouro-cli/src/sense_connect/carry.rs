@@ -32,6 +32,16 @@ pub(super) fn command(bundle: &Path) -> String {
     format!("ouro-v2 senses --bring --agent {}", agent_word(bundle))
 }
 
+/// [`command`], with a person's word that no other computer runs the agent when it was given.
+fn again(bundle: &Path, stopped_there: bool) -> String {
+    let word = if stopped_there {
+        " --stopped-there"
+    } else {
+        ""
+    };
+    command(bundle) + word
+}
+
 /// The copies of [`copies::report`], where `gone` marks each that no longer has its channels: one
 /// declared lost since it was last heard from, and with `stopped_there`, a person's word that no
 /// other computer runs the agent, each that has gone quiet.
@@ -244,7 +254,7 @@ pub(crate) fn bring(daemon: &Daemon, stopped_there: bool) -> ExecResult {
                 format!("the agent's vault, which keeps its channels, can't be read: {e}"),
                 format!(
                     "if it is locked, run `ouro vault unlock --agent {word}`; then run `{}` again",
-                    command(bundle)
+                    again(bundle, stopped_there)
                 ),
             )
         })?;
@@ -263,13 +273,14 @@ pub(crate) fn bring(daemon: &Daemon, stopped_there: bool) -> ExecResult {
             what(&Connect {
                 asked: String::new(),
                 copies: &copies,
+                stopped_there,
                 ..*here
             });
         });
     };
     told(
         &daemon.bundle().agent.name,
-        bundle,
+        again(bundle, stopped_there),
         bring_to(&on, &wanted, &records),
     )
 }
@@ -308,11 +319,14 @@ fn set_up_all(
     records: &dyn Fn(Vec<&'static str>) -> Result<Records, Stop>,
 ) -> Result<Vec<Brought>, Stop> {
     let later = RefCell::new(None);
+    let began = Instant::now();
     let with = |channel: &'static Channel, what: &mut dyn FnMut(&Connect)| {
         on(channel, &mut |here| {
             what(&Connect {
                 asked: String::new(),
                 bringing: Some(&later),
+                // One wait for the other machines' notes serves every channel.
+                hears_limit: here.hears_limit.saturating_sub(began.elapsed()),
                 ..*here
             });
         });
@@ -364,7 +378,7 @@ fn set_up_all(
     Ok(all)
 }
 
-pub(super) fn told(agent: &str, bundle: &Path, brought: Result<Vec<Brought>, Stop>) -> ExecResult {
+pub(super) fn told(agent: &str, again: String, brought: Result<Vec<Brought>, Stop>) -> ExecResult {
     let brought = match brought {
         Ok(brought) => brought,
         Err((problem, fix)) => {
@@ -413,7 +427,7 @@ pub(super) fn told(agent: &str, bundle: &Path, brought: Result<Vec<Brought>, Sto
         out.state = OutcomeState::Queued;
     }
     if out.findings || is("restarting") || is("elsewhere") {
-        out.next = vec![next_step(command(bundle), "bring what isn't here yet")];
+        out.next = vec![next_step(again, "bring what isn't here yet")];
     }
     let channels = brought
         .iter()
@@ -525,12 +539,21 @@ impl Connect<'_> {
         Brought::new(self.channel, "here", text.into())
     }
 
-    /// The other computers whose last note says they have this channel or stopped with it.
+    /// What a person runs to go on with [`bring`].
+    pub(super) fn bring_again(&self) -> String {
+        again(self.bundle, self.stopped_there)
+    }
+
+    /// The other computers whose last note says they have this channel or had it.
     fn was_on(&self) -> Vec<String> {
         let copies = (self.copies)();
         let others = copies.as_array().into_iter().flatten().filter(|c| {
-            let mut senses = c["senses"].as_array().into_iter().flatten();
-            c["here"] == false && senses.any(|s| s == self.channel.id)
+            // One that stopped has closed its senses, and still says what worked there.
+            let mut had = ["senses", "senses_worked"]
+                .into_iter()
+                .filter_map(|of| c[of].as_array())
+                .flatten();
+            c["here"] == false && had.any(|s| s == self.channel.id)
         });
         others
             .filter_map(|c| c["name"].as_str().map(String::from))
@@ -546,7 +569,7 @@ impl Connect<'_> {
                 let silent = holder.silent();
                 let Holder { machine, seen_s } = holder;
                 let ago = minutes(seen_s);
-                let (agent, again) = (self.agent, command(self.bundle));
+                let (agent, again) = (self.agent, self.bring_again());
                 let word = agent_word(self.bundle);
                 let text = if silent {
                     format!(
@@ -575,7 +598,7 @@ impl Connect<'_> {
                     format!(
                         "run `{}` here, or run `ouro update` on the computer that had it, wait two minutes, and run `{}` here again",
                         self.command(),
-                        command(self.bundle)
+                        self.bring_again()
                     ),
                 ),
             );
@@ -594,7 +617,7 @@ impl Connect<'_> {
                         format!("the login keychain can't be used: {e}; nothing was changed"),
                         format!(
                             "unlock the login keychain, then run `{}`",
-                            command(self.bundle)
+                            self.bring_again()
                         ),
                     )
                 })?,
