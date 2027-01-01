@@ -7211,14 +7211,31 @@ impl Daemon {
         req: &TurnRequest,
         whole: bool,
         friend: Option<&str>,
+        arc: &ArcStore,
     ) -> Option<Arc<Applies>> {
         if req.trust.is_guest() {
             return None;
         }
-        let alone = req.reply_to.is_none()
-            && matches!(req.transport.as_deref(), Some("habit" | "scheduler"));
-        let (group, origin) = (req.group.as_ref(), req.habit_origin.as_ref());
-        let audience = Audience::of(whole && alone, friend, group, origin)?;
+        let root = self.bundle().root();
+        let audience = if let Some(id) = heart::hand_off::job_in(&req.session) {
+            // A task's turn doesn't say who asked for it. Its record does.
+            match heart::hand_off::of(arc, id).and_then(|job| job.origin) {
+                Some(origin) => Audience::of_run(arc, root, whole, &origin),
+                None => {
+                    let source = arc.record_source(ouro_arc::KIND_SCHEDULED_TASKS, id).ok()?;
+                    let ouro_arc::Place::Chat(chat) = source.place else {
+                        return None;
+                    };
+                    Audience::in_chat(arc, root, &source.said_by?, &chat)
+                }
+            }
+        } else if let Some(id) = req.session.strip_prefix("habit:") {
+            Audience::of_habit(arc, root, whole, id, req.habit_origin.as_ref())
+        } else if req.group.is_some() {
+            Audience::in_chat(arc, root, friend?, &req.session)
+        } else {
+            Audience::one(friend?)
+        }?;
         Some(Arc::new(Applies::new(
             self.bundle().root().to_path_buf(),
             audience,
@@ -8499,7 +8516,7 @@ impl Daemon {
         let child_model = child_model.filter(|_| !hands_off(req));
         let mut cfg = self.conversation_turn_config(req, model_name);
         let applies = (!private_notice && req.transport.as_deref() != Some("subagent"))
-            .then(|| self.applies(req, view.whole, req.friend_id.as_deref()))
+            .then(|| self.applies(req, view.whole, req.friend_id.as_deref(), &shared.arc))
             .flatten();
         cfg.remind = applies.clone().map(|a| a as Arc<dyn Remind>);
         preparation.next(Phase::Tools);
@@ -9579,7 +9596,7 @@ impl Daemon {
         let mut cfg = self.conversation_turn_config(req, &model_name);
         // Who else is in a group is known only when the approval came from it.
         let applies = (!group || req.group.is_some())
-            .then(|| self.applies(req, view.whole, friend.as_deref()))
+            .then(|| self.applies(req, view.whole, friend.as_deref(), &shared.arc))
             .flatten();
         cfg.remind = applies.clone().map(|a| a as Arc<dyn Remind>);
         // `req` is the approval's own message, which may be in another place than the question.

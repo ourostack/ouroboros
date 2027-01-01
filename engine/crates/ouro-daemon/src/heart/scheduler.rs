@@ -3317,8 +3317,11 @@ impl HabitRunner for LiveHabitRunner {
         ) {
             crate::push_line(&mut evidence, &text);
         }
-        let audience = Audience::of(view.whole, None, None, req.habit_origin.as_ref());
-        let applies = audience.filter(|_| !trust.is_guest()).map(|audience| {
+        let origin = req.habit_origin.as_ref();
+        let audience = (!trust.is_guest())
+            .then(|| Audience::of_habit(&self.store, bundle.root(), view.whole, habit_id, origin))
+            .flatten();
+        let applies = audience.map(|audience| {
             Arc::new(Applies::new(
                 bundle.root().to_path_buf(),
                 audience,
