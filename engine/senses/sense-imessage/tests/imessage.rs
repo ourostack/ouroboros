@@ -1060,8 +1060,16 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
     );
     drop(calls);
 
-    // Idempotent replay returns cached receipt without hitting BlueBubbles again.
-    let before = bb_calls.lock().unwrap().len();
+    // Idempotent replay returns cached receipt without sending again.
+    // Only sends count: the sense also looks for new messages every half second.
+    let sends = || {
+        let calls = bb_calls.lock().unwrap();
+        calls
+            .iter()
+            .filter(|(u, _)| u.starts_with("/api/v1/message/text"))
+            .count()
+    };
+    let before = sends();
     assert!(matches!(
         outbound(52, &out),
         Frame::Response {
@@ -1069,7 +1077,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
             outcome: Ok(_)
         }
     ));
-    assert_eq!(bb_calls.lock().unwrap().len(), before);
+    assert_eq!(sends(), before);
 
     // Stream start -> final edits the message cleanly via BlueBubbles private API.
     let s_start = OutboundParams {
