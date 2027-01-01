@@ -14,20 +14,50 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-/// How long a call can wait for the host to take it before the caller is told the agent can't talk
-/// and the line ends. The agent that fixed ourostack/ouroboros#5656 chose it on 31 December 2026.
-/// It is a guess: a dropped connection is back well within it, and nobody listens to silence for
-/// much longer.
-const HOST_WAIT: Duration = Duration::from_secs(5);
+/// How long a caller can wait for a host that doesn't take their words, or is gone, before they are
+/// told the agent can't talk and the line ends. The agent that fixed ourostack/ouroboros#5656 chose
+/// it on 31 December 2026. It is a guess: a dropped connection is back well within it, and nobody
+/// listens to silence for much longer.
+pub(crate) const HOST_WAIT: Duration = Duration::from_secs(5);
 
 /// A message, and who waits to hear whether the host accepts it.
 type Waiting = (InboundParams, Option<Sender<bool>>);
 
+/// A call going on, from its first message to its end.
+struct Line {
+    first: InboundParams,
+    /// The keys of what the host hasn't taken, oldest first, and since when each waits.
+    untaken: VecDeque<(Instant, String)>,
+    away: Option<Away>,
+}
+
+/// The host is out of reach.
+struct Away {
+    since: Instant,
+    tried: Instant,
+}
+
+impl Line {
+    fn new(first: &InboundParams) -> Self {
+        Self {
+            first: first.clone(),
+            untaken: VecDeque::from([(Instant::now(), first.idempotency_key.clone())]),
+            away: None,
+        }
+    }
+
+    /// Since when the host hasn't taken the call itself.
+    fn unopened_since(&self) -> Option<Instant> {
+        let opened = &self.first.idempotency_key;
+        let first = self.untaken.iter().find(|(_, key)| key == opened);
+        first.map(|(since, _)| *since)
+    }
+}
+
 pub(crate) struct Outbox {
     /// Words not yet sent, by call. A call is here exactly while a thread is sending for it.
     waiting: Mutex<HashMap<String, VecDeque<Waiting>>>,
-    /// The first message of each call the host hasn't taken, and when it was given to us.
-    untaken: Mutex<HashMap<String, (Instant, InboundParams)>>,
+    lines: Mutex<HashMap<String, Line>>,
     /// Where messages wait until the host has answered for them, in a file for each call, because an
     /// update that keeps the host away starts the sense again too.
     folder: OnceLock<PathBuf>,
@@ -43,7 +73,7 @@ impl Outbox {
     pub(crate) fn new(telemetry: Arc<dyn TelemetrySink>, shutdown: Arc<ShutdownSignal>) -> Self {
         Self {
             waiting: Mutex::new(HashMap::new()),
-            untaken: Mutex::new(HashMap::new()),
+            lines: Mutex::new(HashMap::new()),
             folder: OnceLock::new(),
             kept: Mutex::new(HashMap::new()),
             settled: Condvar::new(),
@@ -76,7 +106,10 @@ impl Outbox {
     ) {
         let call_id = &params.conversation_id;
         if opens_call(&params) {
-            lock(&self.untaken).insert(call_id.clone(), (Instant::now(), params.clone()));
+            lock(&self.lines).insert(call_id.clone(), Line::new(&params));
+        } else if let Some(line) = lock(&self.lines).get_mut(call_id) {
+            let key = params.idempotency_key.clone();
+            line.untaken.push_back((Instant::now(), key));
         }
         self.keep(&params);
         self.queue(client, (params, accepts));
@@ -94,21 +127,60 @@ impl Outbox {
         std::thread::spawn(move || outbox.drain(&client, &call_id));
     }
 
-    /// Gives up on a call the host has left waiting too long, so its line can end, and says whether
-    /// it did. The agent is told so in a message of its own, because the host may have had the first
-    /// one and lost only the answer, and it ignores a key it has seen.
-    pub(crate) fn give_up(self: &Arc<Self>, client: &Arc<SenseClient>, call_id: &str) -> bool {
-        let first = {
-            let mut untaken = lock(&self.untaken);
-            match untaken.get(call_id) {
-                Some((since, _)) if since.elapsed() >= HOST_WAIT => untaken.remove(call_id),
-                _ => None,
+    /// How long the caller has had nobody to answer them, because the host is gone or hasn't taken
+    /// what they said. On a call that is `held`, the model answers them by itself once the host has
+    /// taken the call, so only that counts.
+    pub(crate) fn alone_for(
+        &self,
+        client: &SenseClient,
+        call_id: &str,
+        held: bool,
+    ) -> Option<Duration> {
+        let connected = client.wait_connected(Duration::ZERO);
+        let mut lines = lock(&self.lines);
+        let line = lines.get_mut(call_id)?;
+        if connected {
+            line.away = None;
+        } else {
+            let now = Instant::now();
+            let away = line.away.get_or_insert(Away {
+                since: now,
+                tried: now,
+            });
+            // Somebody is waiting, so don't sit out the back-off.
+            if now - away.tried >= ReconnectPolicy::default().base {
+                away.tried = now;
+                client.connect_now();
             }
+        }
+        let since = if held {
+            line.unopened_since()
+        } else {
+            let untaken = line.untaken.front().map(|(since, _)| *since);
+            let away = line.away.as_ref().map(|away| away.since);
+            untaken.into_iter().chain(away).min()
         };
-        let Some((_, first)) = first else {
-            return false;
+        since.map(|since| since.elapsed())
+    }
+
+    /// Gives up on a call, because the host left it alone or the sense is `stopping`: its line is to
+    /// end. The agent is told so in a message of its own, because the host may have had the others
+    /// and lost only the answer, and it ignores a key it has seen.
+    pub(crate) fn give_up(
+        self: &Arc<Self>,
+        client: &Arc<SenseClient>,
+        call_id: &str,
+        stopping: bool,
+    ) {
+        let Some(line) = lock(&self.lines).remove(call_id) else {
+            return;
         };
-        let mut told = first;
+        let why = match (stopping, line.unopened_since()) {
+            (true, _) => "This call broke off because your voice sense was stopping:",
+            (_, Some(_)) => "You couldn't be reached when this call connected, so",
+            (_, None) => "This call broke off because you couldn't be reached:",
+        };
+        let mut told = line.first;
         told.idempotency_key = format!("voice:unreached:{call_id}");
         told.sent_at = now_ms();
         if let Some(meta) = told.transport_meta.as_object_mut() {
@@ -116,19 +188,34 @@ impl Outbox {
         }
         told.content_blocks = vec![ContentBlock::Text {
             text: format!(
-                "[You couldn't be reached when this call connected, so they were told \
-                 \"{CANT_TALK_LINE}\" and the line ended. Nobody hears a reply on it.]"
+                "[{why} they were told \"{CANT_TALK_LINE}\" and the line ended. Nobody hears a \
+                 reply on it.]"
             ),
         }];
         self.keep(&told);
         self.queue(client, (told, None));
-        true
     }
 
-    /// The call is over. If the host hasn't taken it, nobody is waiting any more, so there is no
-    /// hurry.
+    /// The call is over, so nobody is waiting any more and there is no hurry.
     pub(crate) fn over(&self, call_id: &str) {
-        lock(&self.untaken).remove(call_id);
+        lock(&self.lines).remove(call_id);
+    }
+
+    /// The host won't be asked for this message again.
+    fn taken(&self, params: &InboundParams) {
+        if let Some(line) = lock(&self.lines).get_mut(&params.conversation_id) {
+            let key = &params.idempotency_key;
+            line.untaken.retain(|(_, waits)| waits != key);
+        }
+    }
+
+    /// The host asked for this message again later: it is there and busy, not gone.
+    fn wanted_later(&self, params: &InboundParams) {
+        if let Some(line) = lock(&self.lines).get_mut(&params.conversation_id) {
+            for (since, _) in &mut line.untaken {
+                *since = Instant::now();
+            }
+        }
     }
 
     /// Keeps a message until the host has answered for it.
@@ -268,8 +355,8 @@ impl Outbox {
                 }
                 Err(error) => {
                     // Whoever hears of it tells the host again, and that has a time of its own.
-                    if accepts.is_some() && !is_passing(&error) {
-                        lock(&self.untaken).remove(call_id);
+                    if accepts.is_some() && opens_call(&params) && !is_passing(&error) {
+                        self.over(call_id);
                     }
                     let (event, level) = match is_passing(&error) {
                         true => ("inbound_left", Level::Warn),
@@ -292,15 +379,23 @@ impl Outbox {
         loop {
             let error = match client.upgrade().map(|c| c.send_inbound(params)) {
                 Some(Ok(ack)) => {
-                    if opens_call(params) {
-                        lock(&self.untaken).remove(&params.conversation_id);
-                    }
+                    self.taken(params);
                     self.settle(params);
                     return Ok(ack);
                 }
                 Some(Err(error)) => error,
                 None => return Err(ClientError::NotConnected),
             };
+            // A call the host won't take has nobody to answer it, so it stays untaken and ends.
+            if !opens_call(params) {
+                match error {
+                    _ if !is_passing(&error) => self.taken(params),
+                    ClientError::Rejected(_) | ClientError::Backpressure => {
+                        self.wanted_later(params);
+                    }
+                    _ => {}
+                }
+            }
             if !is_passing(&error) {
                 self.settle(params);
                 return Err(error);
@@ -308,12 +403,6 @@ impl Outbox {
             if !told {
                 self.log("inbound_waiting", Level::Warn, params, &error.to_string());
                 told = true;
-            }
-            // The caller hears nothing until the host is back.
-            if lock(&self.untaken).contains_key(&params.conversation_id)
-                && let Some(client) = client.upgrade()
-            {
-                client.connect_now();
             }
             if self.shutdown.wait(ReconnectPolicy::default().base) {
                 return Err(error);

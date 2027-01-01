@@ -217,6 +217,14 @@ impl MockHost {
         }
     }
 
+    /// Turns the plugin's request `id` down, for a host made without `auto_ack`.
+    pub fn refuse(&self, id: u64, error: RpcError) -> bool {
+        match lock(&self.to_plugin).as_mut() {
+            Some(w) => w.send(&Frame::err(id, error)).is_ok(),
+            None => false,
+        }
+    }
+
     /// The next frame the plugin sent, oldest first, passing heartbeats by: one can come at any
     /// moment on a busy machine. Waits [`PATIENCE`] for it, as do [`MockHost::next_method`] and
     /// [`MockHost::next_response`]: use these for what should come.

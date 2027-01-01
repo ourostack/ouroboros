@@ -229,6 +229,7 @@ pub fn handle_realtime_event(
                 words.trim().to_string()
             };
             if transcript.is_empty() {
+                handler.words_queued(call_id, item_id);
                 return RealtimeEventOutcome::Noop;
             }
             if let Some(c) = client
@@ -238,6 +239,7 @@ pub fn handle_realtime_event(
                 said.transport = transport;
                 handler.deliver(c, &said);
             }
+            handler.words_queued(call_id, item_id);
             RealtimeEventOutcome::TranscriptForwarded(transcript)
         }
         _ => RealtimeEventOutcome::Noop,

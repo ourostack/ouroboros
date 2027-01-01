@@ -21,7 +21,7 @@ pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(6);
 /// How long the opening can wait for them to stop talking, or for Twilio to say it has played.
 /// Noise the model never hears the end of, or a lost mark, must not keep the call from the agent.
 /// Chosen by the agent on issue 5606 on 2026-12-31; fairly sure: no greeting or opening is as long.
-const LIMIT: Duration = Duration::from_secs(30);
+pub(crate) const LIMIT: Duration = Duration::from_secs(30);
 
 /// `Hi, this is <Name>.` for the agent `agent_id`.
 pub fn greeting(agent_id: &str) -> String {
