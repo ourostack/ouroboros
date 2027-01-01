@@ -1529,8 +1529,8 @@ fn start_of(params: &OutboundParams) -> String {
         None => files(),
     };
     let start = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    // told: the ellipsis, after "It began"
     if start.chars().count() > 80 {
+        // told: the ellipsis, in a note that says "It began"
         return start.chars().take(79).collect::<String>() + "\u{2026}";
     }
     start
@@ -8116,7 +8116,7 @@ impl Host {
                 );
                 std::thread::sleep(Duration::from_millis(wait_ms));
                 let store = &self.inner.store;
-                if !self.holds_notice(&link.sense_id, key)
+                if !self.holds_unasked(&link.sense_id, key)
                     && let Ok(attempt) = store.retry_with_same_key(key, self.now())
                 {
                     // The sense has no record of a send it refused for a pause or as too late, so
@@ -9662,18 +9662,47 @@ impl Host {
         self.send_and_settle(link, &params, approval, Some(next))
     }
 
-    /// Whether a pause holds the notice `key`, which answers nobody. A sense isn't told when it
-    /// alone is paused, so the host asks before each new try.
-    fn holds_notice(&self, sense_id: &str, key: &str) -> bool {
-        key.starts_with(OWNER_NOTICE) && self.check_unprompted(sense_id).is_err()
+    /// Whether a pause holds `key`, a notice or a send of the agent's own, which answers nobody. A
+    /// sense isn't told when it alone is paused, so the host asks before each new try.
+    fn holds_unasked(&self, sense_id: &str, key: &str) -> bool {
+        let unasked =
+            key.starts_with(OWNER_NOTICE) || key.starts_with(OWN_SEND) && sense_id != "imessage";
+        unasked && self.check_unprompted(sense_id).is_err()
+    }
+
+    /// Settles a send of the agent's own whose sense is away once it is too old to go out, so the
+    /// agent hears of it even when that sense never comes back. Whether it is settled; `None`
+    /// when it isn't such a send.
+    fn give_up_on_absent(
+        &self,
+        rec: &SideEffectRecord,
+        params: &OutboundParams,
+        now: u64,
+    ) -> Option<bool> {
+        let key = rec.idempotency_key.as_str();
+        if !key.starts_with(OWN_SEND) || params.transport == "imessage" {
+            return None;
+        }
+        let going = lock(&self.inner.sending).iter().any(|k| k == key)
+            || (self.inner.config.senses.iter()).any(|s| self.handing_off(&s.sense_id, params));
+        let why = self.too_late_to_resend(rec, now).filter(|_| !going);
+        Some(why.is_some_and(|why| {
+            let settled = self.inner.store.expire_attempt(key, rec.attempts, now);
+            let settled = matches!(settled, Ok(true));
+            if settled {
+                self.alert("outbound_unknown", key, why);
+                self.tell_agent(params, why);
+            }
+            settled
+        }))
     }
 
     /// Settles answers left `attempted` while their sense stayed connected: a send that timed
     /// out, or whose retries were cut short. Each is resent under its own key or given up and
     /// told to the agent, so no row stays `attempted` for good. The host's own thread calls
     /// this every [`crate::outage_replay::OutageReplayPolicy::tick`] while any may be left;
-    /// rows of a sense that is away wait for its reconnect's recovery. Returns how many it
-    /// settled or resent.
+    /// rows of a sense that is away wait for its reconnect's recovery, or until a send of the
+    /// agent's own is too old. Returns how many it settled or resent.
     pub fn sweep_stuck_outbound(&self) -> usize {
         let requests = self.inner.replays.sweep_requests();
         let receipt_waiting = self.retry_saved_receipts();
@@ -9704,6 +9733,11 @@ impl Host {
                 .iter()
                 .find(|l| self.owns_transport(&l.sense_id, &params.transport))
             else {
+                match self.give_up_on_absent(rec, &params, now) {
+                    Some(true) => handled += 1,
+                    Some(false) => waiting = true,
+                    None => {}
+                }
                 continue;
             };
             // Still in flight, or a reconnect's recovery is settling it: look again next tick.
@@ -9712,7 +9746,7 @@ impl Host {
             if now.saturating_sub(rec.attempted_at_ms) < in_flight_ms
                 || self.inner.recovering.load(Ordering::SeqCst) > 0
                 || self.handing_off(&link.sense_id, &params)
-                || self.holds_notice(&link.sense_id, key)
+                || self.holds_unasked(&link.sense_id, key)
                 || lock(&self.inner.sending).iter().any(|k| k == key)
             {
                 waiting = true;
@@ -9782,8 +9816,17 @@ impl Host {
         let mut retries = Vec::new();
         let mut replays = Vec::new();
         let effects = {
+            // What can't be asked for again is settled by the call still waiting for its answer.
+            let mut going = lock(&self.inner.sending).clone();
+            going.retain(|key| {
+                let sent = store.get_side_effect(key);
+                key.starts_with(OWN_SEND)
+                    && matches!(sent, Ok(Some(rec)) if !rec.supports_idempotency)
+            });
             let live = lock(&self.inner.idle.0);
-            store.recover_side_effects_where(now, |key| !live.contains(key))
+            store.recover_side_effects_where(now, |key| {
+                !live.contains(key) && !going.iter().any(|k| k == key)
+            })
         };
         if let Ok(effects) = effects {
             // A phone call is never made again, and it may be ringing now.
@@ -9859,6 +9902,11 @@ impl Host {
                     continue;
                 }
                 if !self.owns_transport(sense_id, &params.transport) {
+                    // Its own sense may never come back: the sweep sees to it then.
+                    if eff.idempotency_key.starts_with(OWN_SEND) {
+                        self.inner.replays.request_sweep();
+                        self.start_replay_thread();
+                    }
                     continue;
                 }
                 match eff.decision {
@@ -9975,7 +10023,7 @@ impl Host {
         let store = &self.inner.store;
         let now = self.now();
         for retry in retries {
-            if self.holds_notice(&link.sense_id, &retry.key) {
+            if self.holds_unasked(&link.sense_id, &retry.key) {
                 self.inner.replays.request_sweep();
                 self.start_replay_thread();
                 continue;
