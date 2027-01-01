@@ -35,9 +35,10 @@
 //! messages, which ACP over stdio never sends, and its turns cannot be cancelled.
 
 use ouro_core::policy::ApprovalAnswer;
-use ouro_core::{CancelToken, ModelExecutor, Role, Trust};
+use ouro_core::turn::TurnError;
+use ouro_core::{CancelToken, ModelError, ModelExecutor, Role, Trust};
 use ouro_daemon::hands::mcp_client::{McpEntryTransport, McpServerEntry, exposed_name};
-use ouro_daemon::{Daemon, McpClientTools, TurnReport, TurnRequest};
+use ouro_daemon::{Daemon, DaemonError, McpClientTools, TurnReport, TurnRequest};
 use ouro_mcp::jsonrpc::{INTERNAL_ERROR, INVALID_PARAMS};
 use ouro_mcp::{
     AcpMcpServer, AcpStopReason, AgentDriver, ApprovalRequest, DriverEvent, DriverOutcome,
@@ -392,10 +393,10 @@ impl AcpDriver {
             if !_resume.checkpoint_retired
                 && let Err(error) = _resume.result
             {
-                use ouro_core::{policy::ApprovalError, turn::TurnError};
+                use ouro_core::policy::ApprovalError;
                 if !matches!(
                     error,
-                    ouro_daemon::DaemonError::Turn(TurnError::Approval(ApprovalError::Unknown(_)))
+                    DaemonError::Turn(TurnError::Approval(ApprovalError::Unknown(_)))
                 ) {
                     return Err(error);
                 }
@@ -482,7 +483,7 @@ impl AgentDriver for AcpDriver {
         session: &NewSession,
         emit: &mut dyn FnMut(DriverEvent),
     ) -> Result<Option<Value>, RpcError> {
-        let unreadable = |e: ouro_daemon::DaemonError| {
+        let unreadable = |e: DaemonError| {
             RpcError::new(
                 INTERNAL_ERROR,
                 format!("the saved chat `{session_id}` could not be read: {e}"),
@@ -567,6 +568,7 @@ impl AgentDriver for AcpDriver {
             // A model stopped by the cancel fails the turn; the client asked for that.
             Err(_) if cancel.is_cancelled() => DriverOutcome::done(AcpStopReason::Cancelled),
             Err(e) => {
+                let e = why(&daemon, &e);
                 let lead = if streamed.is_empty() { "" } else { "\n\n" };
                 // Nothing saved means the prompt is not part of the conversation any more:
                 // what `refusal` tells the client. The steps a turn finished are kept with it.
@@ -632,7 +634,7 @@ impl AgentDriver for AcpDriver {
             // The prompt that led here is already in the daemon's history, so this is not a
             // `refusal`: the turn ends with the reason it stopped.
             Err(e) => {
-                let why = format!("The turn could not continue: {e}");
+                let why = format!("The turn could not continue: {}", why(&daemon, &e));
                 if allowed {
                     emit(update(ToolStatus::Failed, Some(&why)));
                 }
@@ -640,6 +642,17 @@ impl AgentDriver for AcpDriver {
                 DriverOutcome::done(AcpStopReason::EndTurn)
             }
         }
+    }
+}
+
+/// What stopped a turn, with what the models said when they refused it.
+fn why(daemon: &Daemon, e: &DaemonError) -> String {
+    match e {
+        DaemonError::Turn(TurnError::Model(ModelError::Refused(why))) => match why.said() {
+            Some(said) => format!("{e}\n\n{}", daemon.redactor().redact(said)),
+            None => e.to_string(),
+        },
+        _ => e.to_string(),
     }
 }
 
@@ -705,10 +718,10 @@ mod tests {
     use super::*;
     use ouro_core::policy::ApprovalStage;
     use ouro_core::{
-        ContentBlock, Effect, ModelError, ModelEvent, ModelRequest, ModelStream, StopReason,
-        ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Usage,
+        ContentBlock, Effect, ModelEvent, ModelRequest, ModelStream, StopReason, ToolCall,
+        ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Usage,
     };
-    use ouro_daemon::{DaemonError, SyntheticModel};
+    use ouro_daemon::SyntheticModel;
     use std::io::{BufRead, BufReader};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1429,6 +1442,19 @@ mod tests {
             assert!(said.starts_with("The turn could not run: "), "{said}");
             assert!(said.contains("synthetic bad request"), "{said}");
             assert_eq!(saved_messages(&driver, editor), 0, "nothing of it was kept");
+        });
+    }
+
+    #[test]
+    fn a_refused_turn_says_what_the_model_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let why = ouro_core::Refusal::from("cyber").saying("This asks for a password.");
+        let model = ouro_mind::testing::ScriptedModel::failing(ModelError::Refused(why));
+        let driver = driver_in(dir.path(), model);
+        with_editor(&driver, |editor| {
+            let id = editor.prompt("hello");
+            let said = texts(&editor.until(id).1).concat();
+            assert!(said.contains("“This asks for a password.”"), "{said}");
         });
     }
 

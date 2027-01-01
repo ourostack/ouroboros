@@ -421,5 +421,13 @@ Run every item in order and record the command output before marking a bundle cu
 
 1. Stop `ouro-v2` daemon and v2 sense processes (`agent-runnable`).
 2. Restore the `bundle-meta.json` engine marker to v1 and remove (or archive outside the bundle) `state/ouro.db`, `state/ouro.db-wal`, and `state/ouro.db-shm` (`agent-runnable`).
-3. Note any records created exclusively on v2 from the deterministic JSON snapshots under `arc/` if manual re-import is desired (`agent-runnable`).
-4. Start the v1 daemon (`ouro up`) and verify `ouro status --json` (`agent-runnable`). Because v2 never modifies or deletes original v1 `arc/`, `rsvp/`, `trips/`, `house/`, or `state/commerce/` files, rollback is lossless while those originals stay in place.
+3. If the agent's folder syncs to a git remote, take ouro-v2's notes off it, so `ouro clone` on another computer doesn't take the agent for one on ouro-v2. Push the restored marker too (`agent-runnable`):
+
+   ```sh
+   cd ~/AgentBundles/<agent>.ouro &&
+     git ls-remote origin 'refs/ouro/copies/*' | cut -f2 | while read -r ref; do git push origin --delete "$ref"; done
+   ```
+
+   If `sync.remote` in its `agent.json` names another remote, use that name for `origin`.
+4. Note any records created exclusively on v2 from the deterministic JSON snapshots under `arc/` if manual re-import is desired (`agent-runnable`).
+5. Start the v1 daemon (`ouro up`) and verify `ouro status --json` (`agent-runnable`). Because v2 never modifies or deletes original v1 `arc/`, `rsvp/`, `trips/`, `house/`, or `state/commerce/` files, rollback is lossless while those originals stay in place.

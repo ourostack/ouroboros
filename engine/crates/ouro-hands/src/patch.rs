@@ -176,7 +176,7 @@ impl PatchTools {
                     let Some(existing) = current_state(&staged, &target, ctx.trust)? else {
                         return Err(format!(
                             "patch failed at `{path}`: cannot delete file that does not exist{}",
-                            self.missing_hint(&staged, &target, path, ctx.trust)
+                            self.missing_hint(&staged, &target, path, ctx)
                         ));
                     };
                     if !hunks.is_empty() {
@@ -211,7 +211,7 @@ impl PatchTools {
                     let Some(existing) = current_state(&staged, &src, ctx.trust)? else {
                         return Err(format!(
                             "patch failed at `{path}`: target file does not exist{}",
-                            self.missing_hint(&staged, &src, path, ctx.trust)
+                            self.missing_hint(&staged, &src, path, ctx)
                         ));
                     };
                     if dst != src && current_state(&staged, &dst, ctx.trust)?.is_some() {
@@ -354,12 +354,12 @@ impl PatchTools {
         staged: &BTreeMap<PathBuf, StagedContent>,
         target: &Path,
         requested: &str,
-        trust: Trust,
+        ctx: &ToolContext,
     ) -> String {
         if matches!(staged.get(target), Some(StagedContent::Deleted(_))) {
             " (an earlier operation in this patch deletes or moves it)".into()
         } else {
-            same_name_hint(&self.place, trust, requested)
+            same_name_hint(&self.place, ctx, requested)
         }
     }
 
@@ -1219,6 +1219,7 @@ impl ToolExecutor for PatchTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ouro_core::Trust;
 
     fn ctx(trust: Trust) -> ToolContext {
         ToolContext {

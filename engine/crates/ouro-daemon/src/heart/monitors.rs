@@ -38,7 +38,7 @@ use crate::heart::obligations;
 use crate::proprioception::card_words::CardDesks;
 use crate::senses::events::{heard_to_ms, undated};
 use ouro_arc::{
-    ArcStore, JobMonitor, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, MonitorEnd,
+    ArcStore, JobMonitor, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, LeftOut, MonitorEnd,
     MonitorWake, Record, ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition,
     bundle_db_path, format_iso8601_utc,
 };
@@ -144,6 +144,10 @@ fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
         let quiet_ms = quiet.saturating_mul(60_000);
         let (host, redactor) = (daemon.sense_host(), daemon.redactor());
         super::hand_off::scan(arc, host.as_ref(), &redactor, now_ms, quiet_ms, &mut scan)?;
+        let taken = |session: &str| daemon.is_session_taken(session);
+        if let Err(e) = super::looks::scan(arc, taken, now_ms, &mut scan) {
+            scan.errors.push(format!("slow looks: {e}"));
+        }
     }
     Ok(scan)
 }
@@ -776,6 +780,7 @@ pub(super) struct Unsent {
     pub(super) lines: Vec<String>,
     /// Those an earlier run of the command had printed too, so they may be old news.
     pub(super) repeats: Vec<String>,
+    pub(super) left_out: LeftOut,
 }
 
 /// Ends the monitor of a task just cancelled here, whose record was `task` until then, and returns
@@ -799,6 +804,7 @@ pub(super) fn end_cancelled(
         return Unsent {
             lines: monitor.matched,
             repeats: monitor.repeats,
+            left_out: monitor.left_out,
         };
     }
     let stopped = stop_paused_job(jobs, &monitor).is_ok();
@@ -817,6 +823,9 @@ pub(super) fn end_cancelled(
         monitor.matched = wake.lines;
         wake.repeats.append(&mut monitor.repeats);
         monitor.repeats = wake.repeats;
+        // Its jobs aren't carried over: the answer to a cancel names none.
+        monitor.left_out.matched += wake.left_out.matched;
+        monitor.left_out.repeats += wake.left_out.repeats;
     }
     let keep = MAX_LAST_MATCHED;
     match monitor.wake_on {
@@ -839,8 +848,8 @@ pub(super) fn end_cancelled(
         }
         WakeOn::Exit => {}
     }
-    keep_latest(&mut monitor.matched, MAX_LAST_BYTES);
-    keep_latest(&mut monitor.repeats, MAX_LAST_BYTES);
+    monitor.left_out.matched += keep_latest(&mut monitor.matched, MAX_LAST_BYTES);
+    monitor.left_out.repeats += keep_latest(&mut monitor.repeats, MAX_LAST_BYTES);
     // A job that couldn't be stopped is tried again by the next scan.
     if stopped {
         monitor.done = true;
@@ -852,12 +861,13 @@ pub(super) fn end_cancelled(
     Unsent {
         lines: monitor.matched,
         repeats: monitor.repeats,
+        left_out: monitor.left_out,
     }
 }
 
 /// Keeps the latest of `lines` that are at most `max` bytes together, and of a latest one longer
-/// than that, its start.
-fn keep_latest(lines: &mut Vec<String>, max: usize) {
+/// than that, its start, marked as cut. Returns how many it let go of.
+fn keep_latest(lines: &mut Vec<String>, max: usize) -> usize {
     let mut left = max;
     let fit = lines.iter().rev().take_while(|line| {
         let fits = line.len() <= left;
@@ -865,17 +875,22 @@ fn keep_latest(lines: &mut Vec<String>, max: usize) {
         fits
     });
     let kept = fit.count().max(1);
-    lines.drain(..lines.len().saturating_sub(kept));
+    let over = lines.len().saturating_sub(kept);
+    // told: the caller counts them, and the wake or the cancel's answer says how many
+    lines.drain(..over);
     if let Some(line) = lines.first_mut().filter(|line| line.len() > max) {
         let cut = (0..=max).rev().find(|at| line.is_char_boundary(*at));
+        // told: the mark after it
         line.truncate(cut.unwrap_or_default());
+        line.push(ouro_core::cut::MARK);
     }
+    over
 }
 
 /// Reads the whole lines written to `log` since the last scan (all of it once its writer is no
 /// longer `running`), keeping each that matches the monitor's pattern, and says whether it read
-/// to the end. The latest `keep` matches are kept. A log that can't be read counts as read; one cut
-/// shorter (rotated) is read again from its start.
+/// to the end. The latest `keep` matches are kept and those before them counted. A log that can't be
+/// read counts as read; one cut shorter (rotated) is read again from its start.
 fn read_lines(
     redactor: &SecretRedactor,
     monitor: &mut JobMonitor,
@@ -910,9 +925,19 @@ fn read_lines(
         }
         monitor.matched_since_ms.get_or_insert(now_ms);
     }
-    for unsaid in [&mut monitor.matched, &mut monitor.repeats] {
+    let left_out = &mut monitor.left_out;
+    let before = left_out.total();
+    for (unsaid, left_out) in [
+        (&mut monitor.matched, &mut left_out.matched),
+        (&mut monitor.repeats, &mut left_out.repeats),
+    ] {
         let over = unsaid.len().saturating_sub(keep);
+        // told: the count goes with the lines kept, and `earlier` says it
         unsaid.drain(..over);
+        *left_out += over;
+    }
+    if left_out.total() > before && !left_out.jobs.contains(&monitor.job_id) {
+        left_out.jobs.push(monitor.job_id.clone());
     }
     monitor.offset += read.bytes;
     read.caught_up
@@ -1015,6 +1040,7 @@ pub(super) fn next_wake(monitor: &mut JobMonitor, now_ms: u64) -> Option<Monitor
         reason,
         lines: std::mem::take(&mut monitor.matched),
         repeats: std::mem::take(&mut monitor.repeats),
+        left_out: std::mem::take(&mut monitor.left_out),
         exit_code: ended.as_ref().and_then(|e| e.exit_code),
         tail: String::new(),
         last: ended.is_some() || monitor.wakes >= monitor.max_wakes,
@@ -1587,6 +1613,7 @@ pub(crate) fn watch_look(
         offset: 0,
         matched: Vec::new(),
         repeats: Vec::new(),
+        left_out: Default::default(),
         to_repeat: Vec::new(),
         matched_since_ms: None,
         ended: None,
@@ -1671,12 +1698,14 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
     }
     if !wake.lines.is_empty() {
         text.push_str(&format!("Matched lines:\n{}\n", wake.lines.join("\n")));
+        text.push_str(&earlier(monitor, wake, wake.left_out.matched));
     }
     if !wake.repeats.is_empty() {
         text.push_str(&format!(
             "An earlier run of the command had already printed these, so they're maybe old news:\n{}\n",
             wake.repeats.join("\n")
         ));
+        text.push_str(&earlier(monitor, wake, wake.left_out.repeats));
         if wake.lines.is_empty() && !wake.last {
             text.push_str("This wake isn't counted.\n");
         }
@@ -1716,6 +1745,25 @@ pub(crate) fn found_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &st
     wake_lines(&monitor, wake, task_id)
 }
 
+/// Says that `n` more lines matched before those a wake shows, and where they may still be.
+fn earlier(monitor: &JobMonitor, wake: &MonitorWake, n: usize) -> String {
+    let lines = match n {
+        0 => return String::new(),
+        1 => "1 more line matched".to_string(),
+        n => format!("{n} more lines matched"),
+    };
+    let find = if monitor.wake_on == WakeOn::Event {
+        "Look at where the events come from for what you missed.".to_string()
+    } else {
+        format!(
+            "`job_status` with job_id `{}` shows the end of that job's output, and names the file \
+             with all of it except to guests.",
+            wake.left_out.jobs.join("` or `")
+        )
+    };
+    format!("{lines} before these and can't be shown here. {find}\n")
+}
+
 /// What an event monitor's wake says: like a message from the sense that heard it.
 fn event_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str) -> String {
     let pattern = monitor.pattern.as_deref().unwrap_or_default();
@@ -1726,8 +1774,9 @@ fn event_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str) -> Strin
         )
     } else {
         format!(
-            "Event (you watch for `{pattern}`):\n{}\n",
-            wake.lines.join("\n")
+            "Event (you watch for `{pattern}`):\n{}\n{}",
+            wake.lines.join("\n"),
+            earlier(monitor, wake, wake.left_out.matched)
         )
     };
     text.push_str(&still_watching(

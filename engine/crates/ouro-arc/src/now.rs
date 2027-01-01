@@ -50,6 +50,17 @@ pub struct Moment {
     pub at_ms: u64,
 }
 
+impl Moment {
+    /// Whether these words stand in for ones a model refused.
+    /// [`ArcStore::open_moments`] gives the words themselves.
+    pub fn is_hidden(&self) -> bool {
+        matches!(
+            self.text.as_str(),
+            "[model refused this turn]" | "[guidance for a refused turn]"
+        )
+    }
+}
+
 /// A point in the timeline: a time, or one moment in it. Two moments in the same millisecond
 /// stay apart, so paging from one never skips or repeats the other.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -107,8 +118,9 @@ pub struct Answer {
 pub const UNIFIED_THREAD_TRANSPORTS: &[&str] = &["imessage"];
 
 /// Every moment in the span `?1` (session) `?2`-`?5` (since, until) `?6` (own); `?8` is
-/// [`UNIFIED_THREAD_TRANSPORTS`] as JSON. A `cleared` send reached nobody only if its target refused
-/// it: older builds cleared one that may have arrived, once it was a day old.
+/// [`UNIFIED_THREAD_TRANSPORTS`] as JSON, and `?9` shows the words a model refused too. A `cleared`
+/// send reached nobody only if its target refused it: older builds cleared one that may have
+/// arrived, once it was a day old.
 ///
 /// The later of a send's two times is never earlier than `at`, so the bound on it drops nothing. It
 /// lets SQLite use the index `side_effect_at`.
@@ -129,7 +141,7 @@ WITH moments AS (
                    ELSE coalesce((SELECT group_concat('[' || json_extract(a.value, '$.name') || ']', char(10))
                                   FROM json_each(p.payload, '$.attachments') a) || char(10), '') END ||
               coalesce(json_extract(p.payload, '$.text'), '')
-              WHEN j.action = 'steer' AND EXISTS (SELECT 1 FROM control_flags f
+              WHEN j.action = 'steer' AND NOT ?9 AND EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name = 'steer-read:' || j.idempotency_key)
               THEN '[guidance for a refused turn]'
               ELSE coalesce(json_extract(p.payload, '$.text'), json_extract(j.receipt, '$.reason'),
@@ -153,7 +165,7 @@ WITH moments AS (
          json_extract(payload, '$.params.thread_id'),
          coalesce(json_extract(payload, '$.params.transport_meta.relay.from'),
                   json_extract(payload, '$.params.sender_external_id')),
-         CASE WHEN EXISTS (SELECT 1 FROM control_flags f
+         CASE WHEN NOT ?9 AND EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name = 'turn-refused:' || inbound_journal.idempotency_key AND f.value = 1)
               THEN '[model refused this turn]'
               ELSE coalesce((SELECT group_concat(json_extract(b.value, '$.text'), char(10))
@@ -237,6 +249,37 @@ WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
     OR CAST(json_extract(payload, '$.params.transport_meta.reply_to.message_id') AS TEXT) IN ids)
 ORDER BY seq DESC LIMIT 1";
 
+const NAMED: &str =
+    "SELECT * FROM spanned WHERE key = ?7 OR message_id = ?7 ORDER BY at DESC, key DESC";
+
+fn moment(r: &Row<'_>) -> rusqlite::Result<Moment> {
+    let kind = match r.get::<_, String>(0)?.as_str() {
+        "received" => MomentKind::Received,
+        "handed" => MomentKind::Handed,
+        "rest" => MomentKind::Rested,
+        "steer" => MomentKind::Steered,
+        "unconfirmed" => MomentKind::Unconfirmed,
+        "not_sent" => MomentKind::NotSent,
+        _ => MomentKind::Sent,
+    };
+    let mut text: String = r.get(5)?;
+    // Its first line tells the turn it was handed to what to do with it.
+    if kind == MomentKind::Handed
+        && let Some((_, said)) = text.split_once('\n')
+    {
+        text = said.to_string();
+    }
+    Ok(Moment {
+        kind,
+        key: r.get(1)?,
+        message_id: r.get(2)?,
+        session: r.get(3)?,
+        sender: r.get(4)?,
+        text,
+        at_ms: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+    })
+}
+
 impl ArcStore {
     /// Sends originally reported as uncertain, including any later verdict.
     /// The same journal key, chat and time survive that change of verdict.
@@ -270,11 +313,28 @@ impl ArcStore {
             session,
             ..Span::default()
         };
-        self.moments(
-            &span,
-            "SELECT * FROM spanned WHERE key = ?7 OR message_id = ?7 ORDER BY at DESC, key DESC",
-            &id,
-        )
+        self.moments(&span, NAMED, &id)
+    }
+
+    /// [`Self::moments_named`] with the words of a message or note a model refused, and whether it
+    /// did. Everything else leaves those words out, because a model that meets them by chance
+    /// refuses that turn too.
+    pub fn open_moments(&self, id: &str, session: Option<&str>) -> Result<Vec<(Moment, bool)>> {
+        let span = Span {
+            session,
+            ..Span::default()
+        };
+        let opened = self.spanned(&span, true, NAMED, &id, moment)?;
+        // Read second: a refusal that lands between the two still shows.
+        let hidden = self.moments_named(id, session)?;
+        let refused = |m: &Moment| hidden.iter().any(|h| h.key == m.key && h.is_hidden());
+        Ok(opened
+            .into_iter()
+            .map(|m| {
+                let refused = refused(&m);
+                (m, refused)
+            })
+            .collect())
     }
 
     /// Steers the waiting board can still count, newest first.
@@ -307,6 +367,7 @@ impl ArcStore {
     pub fn sessions(&self) -> Result<Vec<String>> {
         self.spanned(
             &Span::default(),
+            false,
             "SELECT session FROM (
                SELECT session, at FROM spanned
                UNION ALL
@@ -323,6 +384,7 @@ impl ArcStore {
     pub fn saved_history_times(&self) -> Result<Vec<(String, u64)>> {
         self.spanned(
             &Span::default(),
+            false,
             "SELECT substr(b.key, length('session_history:') + 1), coalesce(latest.at, 0)
              FROM runtime_blobs b
              LEFT JOIN (SELECT session, max(at) AS at FROM spanned GROUP BY session) latest
@@ -334,38 +396,13 @@ impl ArcStore {
     }
 
     fn moments(&self, span: &Span<'_>, tail: &str, arg: &dyn ToSql) -> Result<Vec<Moment>> {
-        self.spanned(span, tail, arg, |r| {
-            let kind = match r.get::<_, String>(0)?.as_str() {
-                "received" => MomentKind::Received,
-                "handed" => MomentKind::Handed,
-                "rest" => MomentKind::Rested,
-                "steer" => MomentKind::Steered,
-                "unconfirmed" => MomentKind::Unconfirmed,
-                "not_sent" => MomentKind::NotSent,
-                _ => MomentKind::Sent,
-            };
-            let mut text: String = r.get(5)?;
-            // Its first line tells the turn it was handed to what to do with it.
-            if kind == MomentKind::Handed
-                && let Some((_, said)) = text.split_once('\n')
-            {
-                text = said.to_string();
-            }
-            Ok(Moment {
-                kind,
-                key: r.get(1)?,
-                message_id: r.get(2)?,
-                session: r.get(3)?,
-                sender: r.get(4)?,
-                text,
-                at_ms: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
-            })
-        })
+        self.spanned(span, false, tail, arg, moment)
     }
 
     fn spanned<T>(
         &self,
         span: &Span<'_>,
+        open: bool,
         tail: &str,
         arg: &dyn ToSql,
         read: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
@@ -387,7 +424,8 @@ impl ArcStore {
                     until.key,
                     span.own,
                     arg,
-                    unified
+                    unified,
+                    open
                 ],
                 &read,
             )?;
@@ -746,7 +784,7 @@ mod tests {
                 let sql = format!("EXPLAIN QUERY PLAN {MOMENTS_SQL}SELECT * FROM spanned ORDER BY at DESC, key DESC LIMIT ?7");
                 let mut stmt = tx.conn().prepare(&sql)?;
                 let steps = stmt
-                    .query_map(params![None::<&str>, 4, "", 9, "", true, -1, "[]"], |r| {
+                    .query_map(params![None::<&str>, 4, "", 9, "", true, -1, "[]", false], |r| {
                         r.get(3)
                     })?;
                 Ok(steps.collect::<rusqlite::Result<_>>()?)

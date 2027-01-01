@@ -356,11 +356,16 @@ fn prompt_blocks_flatten_to_text() {
         json!({"type":"resource","resource":{"uri":"file:///b.txt","text":"body"}}),
         json!({"type":"resource","resource":{"uri":"file:///c.bin","blob":"AAAA"}}),
         json!({"type":"image","data":"x","mimeType":"image/png"}),
+        json!({"type":"drawing","strokes":[]}),
+        json!({"body":"no type"}),
     ];
     let text = flatten_prompt(&blocks);
     assert!(text.starts_with("first"));
     assert!(text.contains("file:///a"));
     assert!(text.contains("file:///b.txt:\nbody"));
     assert!(text.contains("[binary resource: file:///c.bin]"));
-    assert!(text.contains("[image omitted]"));
+    for left_out in ["image", "drawing", "something of no known kind"] {
+        let line = format!("[{left_out} left out: only text reaches you through this editor]");
+        assert!(text.contains(&line), "{text}");
+    }
 }

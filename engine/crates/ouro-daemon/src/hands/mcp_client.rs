@@ -515,6 +515,8 @@ impl ServerSlot {
 /// checked and sent under. A restarted server may list a different one, or none.
 #[derive(Debug, Clone, PartialEq)]
 struct ToolContract {
+    /// It isn't marked read-only.
+    changes: bool,
     /// The tool's name on its server.
     name: String,
     input_schema: Value,
@@ -598,6 +600,7 @@ impl ToolContract {
         let look_up = look_up.filter(|_| changes).map(String::from);
         let destroys = changes && tool.destructive_hint() && !tool.idempotent_hint();
         Self {
+            changes,
             once: buys || destroys || number_field.is_some() || look_up.is_some(),
             buys,
             number_field,
@@ -606,16 +609,7 @@ impl ToolContract {
             input_schema: normalize_input_schema(&tool.input_schema),
             repeatable: tool.read_only_hint() || tool.idempotent_hint(),
             needs_approval: classify_tool_effect(tool, require_approval).1,
-            needs_family: if tool.name == "browser_run_code_unsafe" {
-                // This runs in the MCP server, outside the Own turn's sandbox (#5043).
-                Value::Bool(true)
-            } else {
-                tool.meta
-                    .as_ref()
-                    .and_then(|meta| meta.get(NEEDS_FAMILY))
-                    .cloned()
-                    .unwrap_or_default()
-            },
+            needs_family: needs_family(tool),
             wants_turn: (tool.meta.as_ref()).is_some_and(|meta| meta[WANTS_TURN] == true),
         }
     }
@@ -2087,12 +2081,34 @@ fn own_description(tool: &Tool) -> String {
     }
 }
 
+/// Tools kept to Family on every server, whatever its own list says. The first runs code in the
+/// MCP server, outside the Own turn's sandbox (#5043). The others are Desk's browser, which opens
+/// what the person is signed in to. Desk has served it from more than one program, so the tools'
+/// names say which they are (#5222).
+const FAMILY_TOOLS: [&str; 3] = [
+    "browser_run_code_unsafe",
+    "browser_context",
+    "browser_command",
+];
+
+/// Which calls of `tool` need Family trust, as [`NEEDS_FAMILY`] says it.
+fn needs_family(tool: &Tool) -> Value {
+    if FAMILY_TOOLS.contains(&tool.name.as_str()) {
+        return Value::Bool(true);
+    }
+    tool.meta
+        .as_ref()
+        .and_then(|meta| meta.get(NEEDS_FAMILY))
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// Who may call the tool, as [`ToolContext::needs_own`] and [`ToolContract::below_family`] decide it.
 fn trust_needed(tool: &Tool, needs_approval: bool) -> String {
     let own = "Needs Own or Family trust";
-    let mut needed = match tool.meta.as_ref().and_then(|meta| meta.get(NEEDS_FAMILY)) {
-        None | Some(Value::Null | Value::Bool(false)) => own.to_string(),
-        Some(Value::Array(names)) if names.iter().all(Value::is_string) => {
+    let mut needed = match needs_family(tool) {
+        Value::Null | Value::Bool(false) => own.to_string(),
+        Value::Array(names) if names.iter().all(Value::is_string) => {
             let names: Vec<_> = (names.iter().filter_map(Value::as_str))
                 .map(|name| format!("`{name}`"))
                 .collect();
@@ -2102,7 +2118,7 @@ fn trust_needed(tool: &Tool, needs_approval: bool) -> String {
                 format!("{own}, and Family trust with {}", names.join(" or "))
             }
         }
-        Some(_) => "Needs Family trust".to_string(),
+        _ => "Needs Family trust".to_string(),
     };
     if needs_approval {
         needed.push_str("; a call that waits for approval runs with its approver's trust");
@@ -2553,6 +2569,8 @@ fn when(ms: u64) -> String {
 enum Breach {
     /// The server no longer lists the tool.
     Gone,
+    /// The tool now changes something, and the call may only look ([`CancelToken::is_look`]).
+    Changes,
     /// The tool now needs approval, and the call has none.
     NeedsApproval,
     /// The arguments don't fit the tool's input schema there.
@@ -2564,6 +2582,7 @@ impl Breach {
     fn reason(&self, server: &str, tool: &str) -> String {
         match self {
             Breach::Gone => format!("{server} no longer offers {tool}"),
+            Breach::Changes => format!("{server} no longer marks {tool} read-only"),
             Breach::NeedsApproval => {
                 format!("{server} now marks {tool} destructive, so calling it needs approval")
             }
@@ -2581,13 +2600,17 @@ impl Breach {
 /// its tool (`None` when it leaves the tool out), unless that refuses a call with `args`.
 /// `cleared` says the call was approved, or a standing grant covers it. Without that, the policy
 /// let it run because its tool needed no approval then, and the server may have come back with a
-/// new tool list since, for this call or for one before it.
+/// new tool list since, for this call or for one before it. `look` says the call may only look.
 fn recheck(
     listed: Option<ToolContract>,
     args: &Value,
     cleared: bool,
+    look: bool,
 ) -> Result<ToolContract, Breach> {
     let listed = listed.ok_or(Breach::Gone)?;
+    if listed.changes && look {
+        return Err(Breach::Changes);
+    }
     if listed.needs_approval && !cleared {
         return Err(Breach::NeedsApproval);
     }
@@ -2617,6 +2640,7 @@ fn not_sent(
     };
     let next = match breach {
         Breach::Gone => "Your tool list shows what the server offers now.".to_string(),
+        Breach::Changes => format!("Call `{call}` again if you still want it."),
         Breach::NeedsApproval => format!("Call `{call}` again to ask for approval."),
         Breach::Arguments(_) => {
             format!("Call `{call}` again with arguments that fit its new input schema.")
@@ -2635,7 +2659,9 @@ fn not_run_again(head: &str, call: &str, revival: Revival, breach: &Breach) -> S
         Breach::Gone => {
             "Check whether it took effect; your tool list shows what the server offers now."
         }
-        Breach::NeedsApproval => "Check whether it took effect before you call it again.",
+        Breach::Changes | Breach::NeedsApproval => {
+            "Check whether it took effect before you call it again."
+        }
         Breach::Arguments(_) => {
             "Check whether it took effect before you call it again with arguments that fit its new input schema."
         }
@@ -3768,7 +3794,7 @@ impl McpClientTools {
         };
         // A server that came back since the call was planned may list the tool differently,
         // or not at all: the call is sent only under what this connection lists.
-        let contract = match recheck(first.contract.take(), &args, cleared) {
+        let contract = match recheck(first.contract.take(), &args, cleared, cancel.is_look()) {
             Ok(contract) => contract,
             Err(breach) => {
                 return self.failure(&not_sent(
@@ -4158,7 +4184,12 @@ impl McpClientTools {
                     revival.done, call.name
                 ));
             }
-            listed => match recheck(listed, args, ctx.approved || cancel.is_granted()) {
+            listed => match recheck(
+                listed,
+                args,
+                ctx.approved || cancel.is_granted(),
+                cancel.is_look(),
+            ) {
                 Ok(again) => again,
                 Err(breach) => {
                     return unknown(&not_run_again(&head, &call.name, revival, &breach));
@@ -4522,6 +4553,7 @@ mod tests {
                 input_schema: json!({"type": "object"}),
                 repeatable: true,
                 needs_approval: false,
+                changes: false,
                 needs_family: Value::Null,
                 wants_turn: false,
                 buys: false,
@@ -5221,6 +5253,7 @@ mod tests {
             input_schema: by_id(&["id"]),
             repeatable: true,
             needs_approval: false,
+            changes: false,
             needs_family: Value::Null,
             wants_turn: false,
             buys: false,
@@ -5231,7 +5264,7 @@ mod tests {
         let args = json!({"id": "a"});
         // Unchanged, or changed in ways the call still fits: sent under what is listed now.
         assert_eq!(
-            recheck(Some(planned.clone()), &args, false),
+            recheck(Some(planned.clone()), &args, false, false),
             Ok(planned.clone())
         );
         let unsafe_now = ToolContract {
@@ -5239,24 +5272,38 @@ mod tests {
             ..planned.clone()
         };
         assert_eq!(
-            recheck(Some(unsafe_now.clone()), &args, false),
+            recheck(Some(unsafe_now.clone()), &args, false, false),
             Ok(unsafe_now)
         );
 
-        assert_eq!(recheck(None, &args, false), Err(Breach::Gone));
+        assert_eq!(recheck(None, &args, false, false), Err(Breach::Gone));
 
         let guarded = ToolContract {
             needs_approval: true,
             ..planned.clone()
         };
         assert_eq!(
-            recheck(Some(guarded.clone()), &args, false),
+            recheck(Some(guarded.clone()), &args, false, false),
             Err(Breach::NeedsApproval)
         );
         // Not when a person approved the call, or a standing grant covers it.
         assert_eq!(
-            recheck(Some(guarded.clone()), &args, true),
+            recheck(Some(guarded.clone()), &args, true, false),
             Ok(guarded.clone())
+        );
+
+        // A look is never sent to a tool that changes something, whatever cleared it.
+        let writes = ToolContract {
+            changes: true,
+            ..planned.clone()
+        };
+        assert_eq!(
+            recheck(Some(planned.clone()), &args, true, true),
+            Ok(planned.clone())
+        );
+        assert_eq!(
+            recheck(Some(writes), &args, true, true),
+            Err(Breach::Changes)
         );
 
         let stricter = ToolContract {
@@ -5264,7 +5311,7 @@ mod tests {
             ..planned.clone()
         };
         assert_eq!(
-            recheck(Some(stricter.clone()), &args, false),
+            recheck(Some(stricter.clone()), &args, false, false),
             Err(Breach::Arguments(vec![
                 "$.version: missing required field".into()
             ]))
@@ -5273,6 +5320,7 @@ mod tests {
             recheck(
                 Some(stricter.clone()),
                 &json!({"id": "a", "version": 2}),
+                false,
                 false
             ),
             Ok(stricter)

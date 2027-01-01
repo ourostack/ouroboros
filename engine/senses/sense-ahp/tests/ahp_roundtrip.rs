@@ -233,6 +233,116 @@ fn user_message(text: &str, model_text: Option<&str>) -> Value {
     m
 }
 
+#[test]
+fn stop_reaches_the_host_before_the_next_queued_message_exactly_once() {
+    for paused in [false, true] {
+        let (host, connector) = MockHost::new("ahp-token", Limits::default(), true);
+        let cfg = AhpSenseConfig::new("ahp-token", "127.0.0.1:0".parse().unwrap());
+        let sense = AhpSense::start(cfg, Arc::new(connector), Arc::new(NullSink)).unwrap();
+        assert!(sense.client().wait_connected(T));
+        let chat = sense.hub().primary_chat_uri().to_string();
+        let mut app = Ws::connect(sense.local_addr());
+        app.ok(
+            "initialize",
+            json!({"channel": "ahp-root://", "protocolVersions": ["1.0.0"],
+                "clientId": "stop-test"}),
+        );
+        app.ok("subscribe", json!({"channel": chat}));
+        app.ok(
+            "dispatchAction",
+            json!({"channel": chat, "clientSeq": 1, "action": {
+                "type": "chat/turnStarted", "turnId": "first",
+                "startedAt": "2025-01-01T00:00:00.000Z",
+                "message": user_message("first message", None)}}),
+        );
+        let first = next_inbound(&host);
+        assert_eq!(first.idempotency_key, format!("ahp:{chat}:first"));
+        app.action("chat/turnStarted");
+        app.ok(
+            "dispatchAction",
+            json!({"channel": chat, "clientSeq": 2, "action": {
+                "type": "chat/pendingMessageSet", "kind": "queued", "id": "second",
+                "message": user_message("second message", None)}}),
+        );
+        app.action("chat/pendingMessageSet");
+        if paused {
+            sense.hub().set_paused(true);
+        }
+        app.ok(
+            "dispatchAction",
+            json!({"channel": chat, "clientSeq": 3, "action": {
+                "type": "chat/turnCancelled", "turnId": "first", "duration": 0}}),
+        );
+        let stopped = app.action("chat/turnCancelled");
+        assert_eq!(stopped["action"]["turnId"], "first");
+        let stop = loop {
+            match host.recv(T).expect("Stop reaches the host") {
+                Frame::Notification { method: m, params } if m == method::BARGE_IN => {
+                    break params;
+                }
+                Frame::Request {
+                    method: m, params, ..
+                } if m == method::INBOUND => {
+                    panic!("queued message reached the host before Stop: {params}");
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(stop["call_id"], chat);
+        assert_eq!(stop["message"], first.idempotency_key);
+        if paused {
+            let snapshot = app.ok("subscribe", json!({"channel": chat}));
+            assert_eq!(
+                snapshot["snapshot"]["state"]["queuedMessages"][0]["id"],
+                "second"
+            );
+            sense.hub().set_paused(false);
+        }
+        let removed = app.action("chat/pendingMessageRemoved");
+        assert_eq!(removed["action"]["id"], "second");
+        let started = app.action("chat/turnStarted");
+        assert_eq!(started["action"]["queuedMessageId"], "second");
+        let second_turn = started["action"]["turnId"].as_str().unwrap();
+        let second = next_inbound(&host);
+        assert_eq!(second.idempotency_key, format!("ahp:{chat}:pending:second"));
+        assert_eq!(
+            second.content_blocks,
+            vec![ContentBlock::Text {
+                text: "second message".into()
+            }]
+        );
+        let mut reply = outbound(&chat, "second-reply", "message", None, "second finished");
+        host.stamp(&mut reply, &host.meta());
+        assert!(host.push_raw(method::OUTBOUND, reply, Some(900)));
+        assert!(host.recv_response(900, T).unwrap().is_ok());
+        let completed = app.action("chat/turnComplete");
+        assert_eq!(completed["action"]["turnId"], second_turn);
+        let snapshot = app.ok("subscribe", json!({"channel": chat}));
+        let turns = &snapshot["snapshot"]["state"];
+        assert_eq!(turns["turns"].as_array().unwrap().len(), 2);
+        assert_eq!(turns["turns"][0]["state"], "cancelled");
+        assert_eq!(turns["turns"][1]["state"], "complete");
+        println!(
+            "synthetic AHP Stop: paused={paused}, stopped={}, queued={} once, states=cancelled/complete",
+            first.idempotency_key, second.idempotency_key
+        );
+        sense.shutdown();
+        while let Some(frame) = host.recv(Duration::ZERO) {
+            match frame {
+                Frame::Request {
+                    method: m, params, ..
+                } if m == method::INBOUND => {
+                    panic!("queued message delivered again: {params}");
+                }
+                Frame::Notification { method: m, params } if m == method::BARGE_IN => {
+                    panic!("unexpected additional Stop: {params}");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "child fixture, run by a_short_pause_preserves_the_ahp_connection"]

@@ -2823,7 +2823,9 @@ fn a_watch_whose_machine_died_still_wakes_the_agent_from_the_other() {
     let (w, first, second) = watch_before_loss(true);
     w.pass(2 * MINUTE, &[&second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
-    w.pass(4 * MINUTE, &[&second]);
+    w.pass(3 * MINUTE, &[&second]);
+    until_printed(&[&second], "orphan-watch", "READY fictional delivery");
+    w.pass(MINUTE, &[&second]);
     assert_eq!(first.requests_with(|b| matches!(b, ouro_core::ContentBlock::Text { text, .. } if text.contains("remember fictional delivery"))), 0);
     assert_eq!(total(&[&second], "remember fictional delivery"), 1);
     assert_eq!(second.asked("READY fictional delivery"), 1);
@@ -2845,7 +2847,9 @@ fn a_watch_that_cannot_move_wakes_the_agent_once_and_says_why() {
 #[test]
 fn a_machine_that_comes_back_does_not_wake_the_agent_for_the_same_thing_again() {
     let (w, first, second) = watch_before_loss(true);
-    w.pass(6 * MINUTE, &[&second]);
+    w.pass(5 * MINUTE, &[&second]);
+    until_printed(&[&second], "orphan-watch", "READY fictional delivery");
+    w.pass(MINUTE, &[&second]);
     assert_eq!(total(&[&second], "remember fictional delivery"), 1);
     w.pass(4 * MINUTE, &[&first, &second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
@@ -2885,7 +2889,9 @@ fn a_paused_or_unready_copy_takes_no_orphaned_command_watch() {
             .set_flag("paused", false, w.clock.now_ms())
             .unwrap();
         second.model.unready.store(false, SeqCst);
-        w.pass(3 * MINUTE, &[&second]);
+        w.pass(2 * MINUTE, &[&second]);
+        until_printed(&[&second], "orphan-watch", "READY fictional delivery");
+        w.pass(MINUTE, &[&second]);
         assert_eq!(total(&[&second], "remember fictional delivery"), 1);
     }
 }
@@ -3033,6 +3039,31 @@ impl FictionalCondition {
     }
 }
 
+/// Waits until the command of watch `id` has printed `line` on one of `copies`. It runs in real time,
+/// and a made-up minute takes a moment, so without this the clock can run out before it printed.
+fn until_printed(copies: &[&Copy], id: &str, line: &str) {
+    let printed = |copy: &&Copy| {
+        let monitor = (copy.store)
+            .get_record(ouro_arc::KIND_JOB_MONITORS, id)
+            .unwrap();
+        let Some(job) = monitor.map(|monitor| monitor.body["job_id"].clone()) else {
+            return false;
+        };
+        let job = tool_on(copy, "job_status", json!({"job_id": job}));
+        job.is_ok_and(|job| {
+            job["log_tail"].as_str().is_some_and(|log| {
+                log.split_inclusive('\n')
+                    .any(|printed| printed.ends_with('\n') && printed.contains(line))
+            })
+        })
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !copies.iter().any(printed) {
+        assert!(std::time::Instant::now() < until, "it never printed {line}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 impl Drop for FictionalCondition {
     fn drop(&mut self) {
         self.stop.store(true, SeqCst);
@@ -3054,7 +3085,9 @@ fn a_command_event_in_the_missed_interval_is_found_on_the_other_copy() {
     condition.ready.store(true, SeqCst);
     w.pass(MINUTE, &[&second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 0);
-    w.pass(4 * MINUTE, &[&second]);
+    w.pass(3 * MINUTE, &[&second]);
+    until_printed(&[&second], &id, "READY fictional delivery");
+    w.pass(MINUTE, &[&second]);
     assert_eq!(second.asked("READY fictional delivery"), 1);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
     w.pass(3 * MINUTE, &[&first, &second]);
@@ -3121,6 +3154,7 @@ fn a_returning_copy_stops_only_its_obsolete_command_before_the_event() {
         "running"
     );
     condition.ready.store(true, SeqCst);
+    until_printed(&[&second], &id, "READY fictional delivery");
     w.pass(3 * MINUTE, &[&first, &second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
 }
@@ -3422,7 +3456,9 @@ fn a_pause_not_yet_published_survives_takeover_and_return_until_explicit_resume(
         json!({"id": "orphan-watch", "status": "watching"}),
     )
     .unwrap();
-    w.pass(2 * MINUTE, &[&first, &second]);
+    w.pass(MINUTE, &[&first, &second]);
+    until_printed(&[&first, &second], "orphan-watch", "READY");
+    w.pass(MINUTE, &[&first, &second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 1);
 }
 
@@ -3439,12 +3475,15 @@ fn a_portable_standing_watch_replays_missed_history_without_repeating_an_answere
         "wake_on": "line", "match": "^READY", "portable": true, "max_wakes": 2,
         "prompt": "remember fictional delivery"
     })).unwrap();
-    w.pass(MINUTE, &[&first, &second]);
     let id = result["watch_id"].as_str().unwrap();
+    until_printed(&[&first], id, "READY event A");
+    w.pass(MINUTE, &[&first, &second]);
     assert_eq!(total(&[&first], "remember fictional delivery"), 1);
     w.pass(MINUTE, &[&second]);
     condition.later.as_ref().unwrap().store(true, SeqCst);
-    w.pass(5 * MINUTE, &[&second]);
+    w.pass(4 * MINUTE, &[&second]);
+    until_printed(&[&second], id, "READY event B");
+    w.pass(MINUTE, &[&second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 2);
     assert_eq!(second.asked("Matched lines:\nREADY event A"), 0);
     assert_eq!(second.asked("Matched lines:\nREADY event B"), 1);
@@ -5460,6 +5499,119 @@ fn turn_for(copy: &Copy, id: &str) -> Option<String> {
         .find(|key| key.ends_with(id))
 }
 
+/// Teams on the real adapter, with stand-ins for Teams and for the model: a refused sign-in shows
+/// on the copy that has it and nowhere else, until a renewed one answers what waited.
+#[test]
+fn a_refused_sign_in_shows_in_teams_health_on_its_own_copy_until_the_wait_is_answered() {
+    use ouro_daemon::nerves::sense_checks::{check_senses, codes};
+    use sense_teams::{StaticKeySet, TeamsConfig, TeamsSense};
+
+    // Heartbeats, which carry the news, are 15 s apart.
+    const LONG: Duration = Duration::from_secs(60);
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    for copy in [&a, &b] {
+        // As in the agent's daemon, where turns wait, and with a stored credential to change.
+        copy.daemon
+            .deferred_lane_executor(LaneName::Outward, &CredentialLookup::default());
+        copy.daemon.interrupted_turns().unwrap();
+    }
+    let reach = w.reach(&[]);
+    let connect = |copy: &Copy, message: &Activity| {
+        let state = w.root(copy.machine).join("state");
+        let routes = state.join("conversations.json");
+        let hub = Hub::with_conversations_file(routes.clone(), true, Some(BOT)).unwrap();
+        let answer_at = ConversationRef {
+            service_url: message.service_url.clone(),
+            bot: message.recipient.clone(),
+            user: message.from.clone(),
+        };
+        hub.remember_verified(&message.conversation.id, answer_at, None)
+            .unwrap();
+        let (_, token) = ensure_sense_token(&w.root(copy.machine), "teams").unwrap();
+        let mut cfg = TeamsConfig::new(BOT, "127.0.0.1:0", state);
+        cfg.allow_loopback_http = true;
+        cfg.conversations_file = Some(routes);
+        let sense = TeamsSense::start(
+            cfg,
+            &token,
+            Arc::new(Wire(copy.host.clone(), None)),
+            Arc::new(StaticKeySet::new(vec![])),
+            Arc::new(StaticToken("bot-token".into())),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        assert!(sense.client().wait_connected(LONG));
+        sense
+    };
+    let health = |sense: &TeamsSense| -> (u16, Value) {
+        let url = format!("http://{}/health", sense.local_addr().unwrap());
+        let said = match ureq::get(&url).timeout(LONG).call() {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => panic!("health: {e}"),
+        };
+        let status = said.status();
+        let body = serde_json::from_str(&said.into_string().unwrap()).unwrap();
+        (status, body)
+    };
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let from = std::time::Instant::now();
+        while !done() {
+            assert!(from.elapsed() < LONG, "never: {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let doctor = |copy: &Copy| {
+        let live = json!({"senses": copy.daemon.senses_snapshot(Some(&copy.host))});
+        let mut all = check_senses(&copy.daemon, Some(&live)).into_iter();
+        all.find(|s| s.sense == "teams").unwrap()
+    };
+    let send = |sense: &TeamsSense, message: &Activity| {
+        let inbound =
+            build_inbound(message, &Hub::new(), w.clock.now_ms(), vec![], vec![]).unwrap();
+        assert!(sense.client().send_inbound(&inbound).unwrap().accepted);
+    };
+
+    let (first, other) = (reach.teams_message("first"), reach.teams_message("other"));
+    let (sense, peer) = (connect(&a, &first), connect(&b, &other));
+    assert_eq!(health(&sense).0, 200);
+    assert!(doctor(&a).ok());
+
+    a.model.refused.store(true, SeqCst);
+    send(&sense, &first);
+    until("the refusal in health", &|| health(&sense).0 == 503);
+    let (_, body) = health(&sense);
+    assert_eq!(body["model_login_rejected"], true);
+    assert_eq!(
+        (&body["ok"], &body["connected"], &body["teams_ok"]),
+        (&json!(false), &json!(true), &json!(true))
+    );
+    let line = doctor(&a);
+    assert_eq!(line.problem.unwrap().code, codes::SENSE_MODEL_REJECTED);
+    assert!(reach.teams().is_empty());
+    // A send that works says nothing of the model.
+    sense.send_health().record_ok(now_ms());
+    assert_eq!(health(&sense).0, 503);
+
+    // The other copy answers its own message, and has no refusal to show.
+    send(&peer, &other);
+    until("the other copy's answer", &|| reach.teams().len() == 1);
+    assert_eq!(health(&peer).0, 200);
+    assert!(doctor(&b).ok());
+    assert_eq!(health(&sense).0, 503);
+
+    // A renewed sign-in answers the message that waited, once.
+    a.daemon.reload_credential("synthetic");
+    until("the answer that waited", &|| reach.teams().len() == 2);
+    until("health back", &|| health(&sense).0 == 200);
+    assert!(a.host.wait_idle(LONG));
+    assert_eq!(reach.teams().len(), 2);
+    assert!(doctor(&a).ok());
+    assert_eq!(health(&sense).1["model_login_rejected"], false);
+    sense.stop();
+    peer.stop();
+}
+
 /// Said once for a kind of work, it holds for a card made later, and for a lesson or a limit about
 /// the same thing; the message itself always goes.
 #[test]
@@ -7401,6 +7553,24 @@ fn an_answer_sent_just_before_its_copy_stops_is_given_again_by_the_other_copy() 
 }
 
 #[test]
+fn a_failed_message_wake_does_not_wait_for_another_copys_task() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(5 * MINUTE, &[&a, &b]);
+    let due = w.clock.now_ms() + MINUTE;
+    a.remind("bins", due);
+    a.remind("unanswered-1", due + 1);
+    w.clock.advance(2 * MINUTE);
+    for _ in 0..8 {
+        a.copies.beat();
+        b.copies.beat();
+        let leave = a.copies.tasks_to_leave(&[]).unwrap();
+        assert!(!leave.contains(&"unanswered-1".to_string()), "{leave:?}");
+        w.clock.advance(15 * SECOND);
+    }
+}
+
+#[test]
 fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
@@ -7484,10 +7654,18 @@ fn tool_in(chat: &str, daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Resul
         .find(|b| b["type"] == "tool_result")
         .unwrap();
     let text = result["content"].as_str().unwrap();
+    // On a slow machine a result also says how long its call took.
+    let text = text
+        .rsplit_once("\n\n[took ")
+        .map_or(text, |(said, _)| said);
     if result["is_error"] == true {
         return Err(text.into());
     }
-    Ok(serde_json::from_str(text).unwrap_or_else(|_| text.into()))
+    let mut out = serde_json::from_str(text).unwrap_or_else(|_| text.into());
+    if let Value::Object(out) = &mut out {
+        out.remove("took_seconds");
+    }
+    Ok(out)
 }
 
 #[cfg(unix)]
@@ -8719,6 +8897,37 @@ mod reading {
             why.contains("mini said") && why.contains("teams group \"Book club\" (teams:a:chat)"),
             "{why}"
         );
+    }
+
+    #[test]
+    fn a_folder_opens_only_on_the_machine_that_has_the_chat() {
+        let (w, first, second, teams) = teams_on_the_first();
+        book_club(&w, &teams, &[&first, &second]);
+        for copy in [&first, &second] {
+            std::fs::create_dir_all(w.root(copy.machine).join("site")).unwrap();
+        }
+        let ask = |on: &Copy, input: Value| {
+            let said = tool_in("teams:a:chat", &on.daemon, "open_folder", &input);
+            said.map_or_else(|why| format!("refused: {why}"), |said| said.to_string())
+        };
+        let site = json!({"folder": "site"});
+        let said = ask(&second, site.clone());
+        assert!(
+            said.starts_with("refused") && said.contains("turns run on `mini`"),
+            "{said}"
+        );
+        let said = ask(&first, site);
+        assert!(said.contains("`site` is open to"), "{said}");
+        // Neither the other machine's list nor its close passes for this one's.
+        let said = ask(&second, json!({}));
+        assert!(said.contains("on this machine now: none"), "{said}");
+        let said = ask(&second, json!({"folder": "site", "close": true}));
+        assert!(
+            said.contains("on this machine. Any other machine"),
+            "{said}"
+        );
+        let said = ask(&first, json!({"chat": ""}));
+        assert!(said.contains("`site` to "), "{said}");
     }
 
     /// `copy` runs a turn of `session`, which has no sense.

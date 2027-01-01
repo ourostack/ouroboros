@@ -138,7 +138,9 @@ pub use heart::scheduler::{
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
 };
-pub use ouro_sandbox::{booted_at, holds_lock, stop_foreground, stop_if_told, watch_for_stop};
+pub use ouro_sandbox::{
+    booted_at, holds_lock, stop_foreground, stop_if_told, stop_self, watch_for_stop,
+};
 #[cfg(windows)]
 pub use ouro_sandbox::{install_windows_shell, observe_foreground_exit, uninstall_windows_shell};
 pub use ouro_sense_sdk::ActionName;
@@ -295,7 +297,7 @@ fn hands_off(req: &TurnRequest) -> bool {
 
 /// The `tools` a turn for `req` holds. One in a chat has those that read and those marked for it.
 fn chat_tools(req: &TurnRequest, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
-    if !hands_off(req) {
+    if !hands_off(req) && !heart::looks::is_reminder(&req.session) {
         return tools;
     }
     held_in_chat(tools, None)
@@ -523,6 +525,8 @@ impl TurnRequest {
 pub struct TurnReport {
     /// Private bridge metadata; never part of the public reply or JSON.
     pub(crate) refusal_code: Option<String>,
+    /// For a refused turn, every model its provider asked and what each answered.
+    pub(crate) models_tried: Vec<ouro_core::TriedModel>,
     /// `completed`, `awaiting_approval`, `loop_broken`, `cancelled`,
     /// `budget_exceeded`, `timed_out`, `duplicate`, `in_progress`, `refused` or `abandoned`.
     pub status: String,
@@ -1243,6 +1247,22 @@ impl Drop for OwnTurnListing<'_> {
 
 type PluginFetcher = Arc<dyn Fn(&Path, &[String]) -> std::result::Result<(), String> + Send + Sync>;
 
+/// Counts a turn until it is settled, however it ends.
+struct Unsettled<'a>(&'a AtomicUsize);
+
+impl<'a> Unsettled<'a> {
+    fn one_more(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Unsettled<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct Daemon {
     /// The bundle versions the daemon has run on, oldest first; [`Daemon::bundle`] is the
     /// newest.
@@ -1271,6 +1291,8 @@ pub struct Daemon {
     extra_tools: Vec<Arc<dyn ToolExecutor>>,
     /// The home folder of the person whose Messages this Mac may have; `None` off a Mac.
     messages_home: Option<PathBuf>,
+    /// How long a chat's turn that has said nothing yet waits for its reads.
+    looks_soon: std::time::Duration,
     /// Whether a [`BackgroundScheduler`] of this process wakes its sessions.
     wakes: Arc<AtomicBool>,
     policy: PolicyEngine,
@@ -1316,6 +1338,11 @@ pub struct Daemon {
     foreground: Option<Arc<interruptions::Foreground>>,
     /// Cancelled once the daemon starts to stop, so a turn waiting to start ends its wait.
     stopping: CancelToken,
+    /// Cancelled once the daemon is about to be replaced ([`Self::let_turns_go`]).
+    leaving: CancelToken,
+    /// How many turns of its own (not the sense host's), and approved calls that go on without one,
+    /// the daemon has taken and not yet settled in the journal. A turn's listing ends before that.
+    unsettled: AtomicUsize,
     /// How often each sense was restarted for being silent, when it last was, and whether the agent
     /// was told.
     silent_restarts: Mutex<HashMap<String, (u32, u64, bool)>>,
@@ -1324,6 +1351,8 @@ pub struct Daemon {
     /// The running turns whose process wasn't gone for certain when [`Self::interrupted_turns`]
     /// last looked, each with its session. `None` until it first does.
     in_doubt: Mutex<Option<BTreeMap<String, Value>>>,
+    /// Held while the one task that wakes the agent for failed messages is made, listed or settled.
+    unanswered_wake: Mutex<waiting::UnansweredWake>,
     #[cfg(windows)]
     foreground_exits: ouro_sandbox::ForegroundExits,
     #[cfg(windows)]
@@ -2786,9 +2815,27 @@ impl ModelExecutor for TrimmingExecutor<'_> {
     }
 }
 
+/// Every model a refused turn asked, or its own alone when nobody kept a list.
+fn models_tried(
+    cancel: &ouro_core::CancelToken,
+    model: &str,
+    why: &ouro_core::Refusal,
+) -> Vec<ouro_core::TriedModel> {
+    let mut tried = cancel.models_tried();
+    if tried.is_empty() {
+        tried.push(ouro_core::TriedModel {
+            model: model.to_string(),
+            outcome: why.to_string(),
+            said: why.said().map(str::to_owned),
+        });
+    }
+    tried
+}
+
 fn report(key: &str, status: &str, text: &str) -> TurnReport {
     TurnReport {
         refusal_code: None,
+        models_tried: Vec::new(),
         status: status.into(),
         text: text.into(),
         steps: 0,
@@ -2879,6 +2926,7 @@ impl Daemon {
             last_words: friends_living::LastWords::default(),
             custom_tools: None,
             extra_tools: Vec::new(),
+            looks_soon: heart::looks::SOON,
             messages_home: ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")),
             wakes: Arc::default(),
             policy: PolicyEngine::default(),
@@ -2901,9 +2949,12 @@ impl Daemon {
             serves: AtomicBool::new(false),
             foreground: None,
             stopping: CancelToken::new(),
+            leaving: CancelToken::new(),
+            unsettled: AtomicUsize::new(0),
             silent_restarts: Mutex::default(),
             logs_providers: AtomicBool::new(false),
             in_doubt: Mutex::default(),
+            unanswered_wake: Mutex::default(),
             #[cfg(windows)]
             foreground_exits: ouro_sandbox::ForegroundExits::default(),
             #[cfg(windows)]
@@ -3018,6 +3069,13 @@ impl Daemon {
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Waits this long for a chat's reads before its turn goes on without them, for a caller that
+    /// holds one on purpose.
+    pub fn with_looks_waited_for(mut self, soon: std::time::Duration) -> Self {
+        self.looks_soon = soon;
         self
     }
 
@@ -4605,6 +4663,7 @@ impl Daemon {
         let failed = RefCell::new(BTreeSet::new());
         let untold = RefCell::new(Vec::new());
         let owner_boot = hands::tools::child_registry::owner()["boot"].clone();
+        let wakes = Self::unanswered_wake_waits(&arc)?;
         let owed_jobs = heart::asks::owed(&arc)?;
         arc.recover_incomplete_where(0, |t| {
             let Some(why) = &t.last_error else {
@@ -4617,15 +4676,15 @@ impl Daemon {
             if !t.payload["sense_id"].is_null() {
                 return false;
             }
-            // Whoever ran a command or stopped a turn knows, and of one that stood still the agent
-            // was told then.
-            let known = t.payload["command"] == true
-                || why == imessage_health::STOPPED_ON_REQUEST
-                || why.starts_with(imessage_health::STOOD_STILL);
+            let known = waiting::sender_sees_to_it(&t.payload, why);
             // Another machine tells of its own.
             let theirs = elsewhere(t.machine_id.as_deref());
             // The scheduler goes on with that job after its question.
             if !theirs && heart::asks::still_goes_on(&t.inbound_key, &owed_jobs) {
+                return false;
+            }
+            // The task that waits to tell of it still does, unless its sender gets through first.
+            if wakes && !known && !theirs {
                 return false;
             }
             if theirs || owner_stopped(&t.payload["owner"]) {
@@ -4762,26 +4821,43 @@ impl Daemon {
         if turns.is_empty() {
             return Ok(());
         }
-        let arc = self.arc_store()?;
+        let list = self.unanswered_list(&self.arc_store()?, turns)?;
+        self.wake_agent("Messages were left unanswered".into(), list)?;
+        Ok(())
+    }
+
+    /// What wakes the agent for `turns`, each a failed message's key and why it failed.
+    fn unanswered_list(&self, arc: &ArcStore, turns: &[(String, String)]) -> Result<String> {
         let mut list = Vec::new();
         for (key, why) in turns {
-            list.push(format!("- `{key}`: {why}"));
+            // The key stays whole: it says which messages the agent was told of.
+            let why = self.redactor.redact(why);
+            list.push(format!("{}{why}", waiting::listed(key)));
             for with in arc.joined_to(key)? {
                 list.push(format!("- `{with}`: it was read together with `{key}`"));
             }
         }
-        self.wake_agent(
-            "Messages were left unanswered".into(),
-            self.redactor.redact(&format!(
-                "These messages failed and won't run again by themselves:\n{}\n\nEach is in \
-                 `inbound_journal` under its key: read it with `arc_query`. A turn may have acted \
-                 before it failed, so check before you repeat anything. Answer what still matters, \
-                 leave what was replaced or is out of date, and tell a sender who still waits if \
-                 you won't do what they asked.",
-                list.join("\n")
-            )),
-        )?;
-        Ok(())
+        Ok(format!(
+            "These messages failed and won't run again by themselves:\n{}\n\nEach is in \
+             `inbound_journal` under its key: read it with `arc_query`. A turn may have acted \
+             before it failed, so check before you repeat anything. Answer what still matters, \
+             leave what was replaced or is out of date, and tell a sender who still waits if \
+             you won't do what they asked.",
+            list.join("\n")
+        ))
+    }
+
+    /// Has every turn leave at the end of the step it is in, for the daemon that replaces this one
+    /// to go on with, and starts no other. It can't be taken back. Sub-agents and approved calls
+    /// run on, since nothing could go on with those.
+    pub(crate) fn let_turns_go(&self) {
+        self.leaving.cancel();
+    }
+
+    /// How many turns this process runs or hasn't settled yet, the sense host's among them.
+    pub(crate) fn turns_unsettled(&self, sense_host: Option<&Host>) -> usize {
+        let chats = sense_host.map_or(0, |host| host.active_turns_snapshot().len());
+        self.unsettled.load(Ordering::SeqCst) + chats
     }
 
     /// Whether [`Self::interrupted_turns`] left turns whose process may still live.
@@ -5905,6 +5981,61 @@ impl Daemon {
         }
     }
 
+    /// Keeps what `cfg`'s turn carried before the person's message, for doctor. `context` is the
+    /// now board's bytes and the rest of the turn's own.
+    fn save_opening(
+        &self,
+        cfg: &TurnConfig,
+        tools: &[ouro_core::ToolDescriptor],
+        context: (usize, usize),
+        measure: Measure,
+    ) {
+        use nerves::opening::{Kind, Opening, prose_tokens, tool_tokens};
+        let mut engine = 0;
+        let mut parts = Vec::new();
+        for (name, bytes) in self.prompt_sections(cfg.trust) {
+            match name.as_str() {
+                "instructions" | "turn-context" => engine += bytes,
+                "skills" => parts.push((Kind::Skills, name, prose_tokens(bytes))),
+                _ => parts.push((Kind::Own, name, prose_tokens(bytes))),
+            }
+        }
+        parts.push((Kind::Engine, "engine text".into(), prose_tokens(engine)));
+        parts.push((Kind::Board, "now board".into(), prose_tokens(context.0)));
+        parts.push((Kind::Turn, "turn context".into(), prose_tokens(context.1)));
+        let loaded: Vec<_> = tools.iter().filter(|t| !t.defer_loading).collect();
+        let sent: f64 = loaded.iter().map(|t| tool_tokens(t)).sum();
+        parts.extend(
+            loaded
+                .iter()
+                .map(|t| (Kind::Tools, t.name.clone(), tool_tokens(t))),
+        );
+        let tools_bytes = serde_json::to_string(&loaded).map_or(0, |s| s.len());
+        let text = (measure.estimated_tokens * 4).saturating_sub(tools_bytes);
+        let own: f64 = parts.iter().map(|p| p.2).sum();
+        let opening = Opening::new(
+            self.clock.now_ms(),
+            &cfg.model,
+            self.bundle().agent.front_tools.is_some(),
+            parts,
+            measure.prompt_tokens,
+            (sent + prose_tokens(text) - own).max(0.0),
+            Opening::read(self.bundle().root()),
+        );
+        if let Err(e) = opening.save(self.bundle().root()) {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "opening_unsaved",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", cfg.session_id.as_str())
+                .attr("error", e),
+            );
+        }
+    }
+
     fn load_history_with_generation(&self, session: &str) -> Result<LoadedHistory> {
         let path = self.history_path(session);
         if self.state.get().is_some() || ouro_arc::bundle_db_path(self.bundle().root()).exists() {
@@ -6224,6 +6355,7 @@ impl Daemon {
             clock: Arc::clone(&self.clock),
             sink: self.log_sink(),
             stopping: self.stopping.clone(),
+            leaving: self.leaving.clone(),
         }
     }
 }
@@ -6312,7 +6444,7 @@ impl SignIns {
 
 impl Daemon {
     /// The lanes a turn starts on now.
-    fn live_lanes(&self) -> Arc<providers::LiveLanes> {
+    pub(crate) fn live_lanes(&self) -> Arc<providers::LiveLanes> {
         Arc::clone(
             &self
                 .live_lanes
@@ -6350,6 +6482,12 @@ impl Daemon {
             .then(|| self.lane_sign_ins())
     }
 
+    /// Whether the last call on `lane` found the agent's sign-in turned away or missing, as status
+    /// tells it.
+    pub(crate) fn sign_in_refused(&self, lane: LaneName) -> bool {
+        (self.live_lanes().notes_of(lane)).is_some_and(|known| known.needs_sign_in())
+    }
+
     /// A sub-agent's model, waited for as its parent's is.
     fn child_waits(
         &self,
@@ -6377,11 +6515,15 @@ impl Daemon {
     /// Waits while `lane`'s model can't be asked yet, however long that takes, and looks again at
     /// an edited `agent.json` too. Called before a turn starts, so the wait uses none of its
     /// attempts and a restart takes it up as new. Over at once when the turn is stopped. False when
-    /// the daemon stops first.
+    /// the daemon stops first, or lets its turns go.
     pub(crate) fn wait_for_model(&self, lane: LaneName, model: &dyn ModelExecutor) -> bool {
         // Dropping the last look's wait only after the next one is noted keeps when it began.
         let mut _waiting = None;
         while !model.stopped() {
+            // It is for the next daemon, which finds it as it came in. One somebody stopped isn't.
+            if self.leaving.is_cancelled() {
+                return false;
+            }
             let Some(unread) = self.not_yet(lane, model) else {
                 break;
             };
@@ -7098,6 +7240,7 @@ impl Daemon {
                 TurnMailbox::Caller(cancel),
                 on_delta,
                 preparation,
+                false,
             )
         })?;
         self.after_turn();
@@ -7168,6 +7311,7 @@ impl Daemon {
         }
         preparation.next(Phase::Journal);
         let arc = &shared.arc;
+        let _unsettled = Unsettled::one_more(&self.unsettled);
         let now = self.clock.now_ms();
         let key = req
             .inbound_key
@@ -7276,6 +7420,7 @@ impl Daemon {
                 TurnMailbox::own(req, by, Some(attempt)),
                 on_delta,
                 preparation,
+                true,
             )
         });
         match ran {
@@ -7331,14 +7476,14 @@ impl Daemon {
         &self,
         req: &TurnRequest,
         key: &str,
-        reason: &str,
+        reason: &ouro_core::Refusal,
         history: &[Message],
         listing: Option<&mut OwnTurnListing<'_>>,
         settled_at_retirement: bool,
     ) -> Result<TurnReport> {
         let Some(listing) = listing else {
             // The host settles a sense turn, its mailbox and absorbed messages together.
-            return Err(TurnError::Model(ModelError::Refused(reason.into())).into());
+            return Err(TurnError::Model(ModelError::Refused(reason.clone())).into());
         };
         let (missed, notes) = listing.close();
         let arc = self.arc_store()?;
@@ -7361,7 +7506,13 @@ impl Daemon {
             arc.refuse_turn(key, reason, notice.as_ref(), &[], &notes, now)?;
             self.mark_snapshots_dirty();
         }
-        let mut result = report(key, "refused", REFUSAL_REPLY);
+        // A scheduled turn's text is kept in its receipt, and its news has the reasons already.
+        let text = match matches!(turn_sense(req), "scheduler" | "habit") {
+            true => REFUSAL_REPLY.to_string(),
+            false => (self.redactor).redact(&ouro_sense_host::runner::refusal_reply(reason)),
+        };
+        let mut result = report(key, "refused", &text);
+        result.refusal_code = ModelError::refusal_category(reason).map(str::to_owned);
         result.delivered = resume::delivered(history, key);
         result.undelivered_guidance = missed;
         Ok(result)
@@ -7376,7 +7527,7 @@ impl Daemon {
     ) -> Result<Option<ouro_arc::ScheduledTask>> {
         use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
         if matches!(sense.as_str(), "scheduler" | "habit" | "subagent")
-            || req.session == "mcp:local:doctor"
+            || req.session == waiting::DOCTOR
         {
             return Ok(None);
         }
@@ -7616,6 +7767,7 @@ impl Daemon {
         mailbox: TurnMailbox,
         on_delta: Option<&mut dyn FnMut(&str)>,
         mut preparation: Preparation<'_>,
+        show_failed: bool,
     ) -> Result<TurnReport> {
         preparation.next(Phase::History);
         if shared.arc.turn_refused(key)? {
@@ -7684,12 +7836,18 @@ impl Daemon {
             }
             Found::Approval(checkpoint) => {
                 preparation.discard();
+                if show_failed {
+                    shared.arc.hold_failed_turns(key, &checkpoint.id)?;
+                }
                 let steps = resume::with_cut_step(&history, &checkpoint);
                 let mut waits = self.render(key, TurnOutcome::AwaitingApproval(checkpoint), 0);
                 waits.delivered = resume::delivered(&steps, key);
                 return Ok(waits);
             }
         };
+        if show_failed {
+            shared.arc.note_failed_turns(key, &[])?;
+        }
         let private_notice = req.transport.as_deref() == Some("scheduler")
             && req.session.starts_with("scheduled:refusal-");
         // Another turn may have sent something in this chat between two attempts of this one.
@@ -7719,7 +7877,7 @@ impl Daemon {
         let imessage_sends =
             if req.session.starts_with("imessage:") || req.session.starts_with("a2a:") {
                 let sends = match self.sense_host() {
-                    Some(host) => host.check_sends(&req.session)?,
+                    Some(host) => host.check_sends_soon(&req.session, ouro_sandbox::alike())?,
                     None => shared.arc.checked_sends(&req.session)?,
                 };
                 // Judged by the whole chat, before a trim leaves any of it out.
@@ -7748,10 +7906,13 @@ impl Daemon {
         let (cancel, mut listing) = self.open_mailbox(req, Some(key), &req.message, mailbox);
         let inner_model =
             (!private_notice && req.inner_habit() && !req.trust.is_guest()).then_some(model);
+        let mut board_bytes = 0;
         if !private_notice && inner_model.is_none() {
             let board = view.board(now_ms, desk.as_ref());
             if let Some(text) = board.render() {
-                push_line(&mut evidence, &self.redactor.redact_elsewhere(&text));
+                let text = self.redactor.redact_elsewhere(&text);
+                board_bytes = text.len();
+                push_line(&mut evidence, &text);
             }
         }
         cancel.beat();
@@ -7798,6 +7959,10 @@ impl Daemon {
         } else {
             Answering::new(answers)
         }));
+        let lets_go = |tools| {
+            let asked = (req.reply_to.as_ref(), req.message.as_str());
+            self.letting_slow_looks_go(req, &cfg, shared, &hooks, asked, tools)
+        };
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
@@ -7807,7 +7972,7 @@ impl Daemon {
                 &req.session,
                 Arc::new(CompositeTools::new(vec![
                     rest.clone(),
-                    rest.watch(chat_tools(
+                    rest.watch(lets_go(chat_tools(
                         req,
                         self.tools_with_subagents(
                             self.new_habit_origin(
@@ -7820,11 +7985,15 @@ impl Daemon {
                             self.subagent_turn_config(req, &cfg, &evidence),
                             child_model,
                         ),
-                    )),
+                    ))),
                     Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
                 ])),
             )
         };
+        let active_tools: Arc<dyn ToolExecutor> = Arc::new(hands::last_calls::LastCalls::new(
+            active_tools,
+            self.leaving.clone(),
+        ));
         if cut_off.is_some() {
             resume::restore_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
@@ -7910,6 +8079,14 @@ impl Daemon {
         }
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
+        if show_failed {
+            let (text, keys) = match self.failed_before(&shared.arc, req, key)? {
+                Some(shown) => shown,
+                None => (String::new(), Self::listed_in(&shared.arc, req, key)?),
+            };
+            push_line(&mut evidence, &text);
+            shared.arc.note_failed_turns(key, &keys)?;
+        }
         self.append_caller_claims(req, &mut evidence);
         let turn_evidence = evidence;
         let with_late_skills = |history: &[Message]| {
@@ -8167,22 +8344,56 @@ impl Daemon {
         }
         let refused = match &outcome {
             Err(TurnError::Model(ModelError::Refused(reason))) => {
-                Some(self.settle_refusal(req, key, reason, &history, listing.as_mut(), false))
+                let tried = models_tried(&cancel, &cfg.model, reason);
+                let reason = reason.clone().of_all(&tried);
+                let settled =
+                    self.settle_refusal(req, key, &reason, &history, listing.as_mut(), false);
+                Some(settled.map(|mut report| {
+                    report.models_tried = tried;
+                    report
+                }))
             }
             _ => None,
         };
         own_jobs.end(&history);
-        handed_off.end(&history, outcome.as_ref(), self.clock.now_ms());
+        handed_off.end(
+            &history,
+            outcome.as_ref(),
+            (&cfg.model, &cancel),
+            self.clock.now_ms(),
+        );
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         if let Some(result) = refused {
             return result.map(|r| self.finish(&cfg, r));
         }
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         if outcome.is_err() && waits.left() {
+            // Being stopped kills the commands that run, so what a step made then isn't whole.
+            if self.leaving.is_cancelled()
+                && !self.stopping.is_cancelled()
+                && !ouro_sandbox::told_to_stop()
+                && let Err(error) = shared.arc.note_let_go(key)
+            {
+                // The next attempt is then told that it was cut off, and goes on all the same.
+                self.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "let_go_not_noted",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("inbound_key", key)
+                    .attr("error", error.to_string()),
+                );
+            }
             return Ok(report(key, "in_progress", ""));
         }
         let outcome = outcome
             .map_err(|e| self.name_refused_item(&req.session, e, &looped, before, on_disk.get()))?;
+        if show_failed && !answered_or_waits(&outcome) {
+            // It was stopped before it dealt with the failed messages it was shown.
+            shared.arc.note_failed_turns(key, &[])?;
+        }
         let dropped = trim.messages_dropped + looped.dropped();
         let mut saved = stored(looped.saved(&history), dropped);
         looped.keep_untold(&history, turn_opening(&mut saved, key));
@@ -8193,12 +8404,25 @@ impl Daemon {
                 self.keep_unsaved(&shared.arc, req, turn.unwrap_or_default());
             })?;
         history_gen.set(new_gen);
+        if show_failed && let TurnOutcome::AwaitingApproval(cp) = &outcome {
+            shared.arc.hold_failed_turns(key, &cp.id)?;
+        }
         self.view(req, &shared.arc, &req.session)
             .for_board(req)
             .saved(self.clock.now_ms());
         if !req.clean_context {
             // A clean turn's prompt left the stored history out, so it measures none of it.
             self.save_measure(&req.session, looped.measure());
+            let chat = req.reply_to.is_some() || turn_sense(req) == "cli";
+            if let Some(measure) = looped.measure()
+                && chat
+                && !private_notice
+                && inner_model.is_none()
+                && req.trust == Trust::Family
+            {
+                let context = (board_bytes, base_evidence.len().saturating_sub(board_bytes));
+                self.save_opening(&cfg, &offered, context, measure);
+            }
         }
         self.drain_outbound_records(&req.session);
         // The loop's own history keeps every message of the turn, trimmed or not.
@@ -8297,6 +8521,37 @@ impl Daemon {
             }
         };
         self.run_turn_journaled_inner(req, m_ref.as_ref(), Some(model), Some(&mut text_only))
+    }
+
+    /// `tools`, of which a chat's turn lets slow reads go while whoever wrote has had no word.
+    fn letting_slow_looks_go(
+        &self,
+        req: &TurnRequest,
+        cfg: &TurnConfig,
+        shared: &SharedState,
+        hooks: &Arc<Hooks>,
+        (to, asked): (Option<&ReplyTo>, &str),
+        tools: Arc<dyn ToolExecutor>,
+    ) -> Arc<dyn ToolExecutor> {
+        let Some(to) = to.filter(|_| hands_off(req)) else {
+            return tools;
+        };
+        let chat = heart::looks::Chat {
+            session: req.session.clone(),
+            trust: req.trust,
+            to: to.arguments(),
+            asked: asked.into(),
+            place: cfg.chat.clone(),
+        };
+        Arc::new(heart::looks::Looks::new(
+            tools,
+            chat,
+            Arc::clone(&shared.arc),
+            Arc::clone(&self.redactor),
+            Arc::clone(hooks),
+            Arc::clone(&self.clock),
+            self.looks_soon,
+        ))
     }
 
     fn deps<'a>(
@@ -8646,6 +8901,9 @@ impl Daemon {
             .get(opened)
             .and_then(resume::turn_key)
             .map(str::to_owned);
+        // Once the approval is used up, only this keeps the failed messages the turn was shown
+        // from being told again while it goes on.
+        let _going_on = original_key.as_deref().map(|key| self.goes_on_with(key));
         // The approver's chat and the session's latest board can have different
         // readers. Only the saved opening can establish a group's original audience.
         let opening = history.get(opened);
@@ -8708,6 +8966,13 @@ impl Daemon {
             let approved = checkpoint.as_ref().map(|cp| cp.tool_call.name.as_str());
             tools = held_in_chat(tools, approved);
         }
+        let to = req.reply_to.clone().map(|to| ReplyTo {
+            in_reply_to: None,
+            ..to
+        });
+        let brief = history.get(opened).map(spoken_text).unwrap_or_default();
+        let tools =
+            self.letting_slow_looks_go(req, &cfg, shared, &hooks, (to.as_ref(), &brief), tools);
         let active_tools = self.turn_tools(
             shared,
             &req.session,
@@ -8761,7 +9026,6 @@ impl Daemon {
             .and_then(|key| resume::span(&history, key))
             .map_or(opened, |(first, _, _)| first);
         let rng = OsRng;
-        let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
         let note_ran = |history: &[Message]| {
             let (before, new) = history.split_at(turn_start.min(history.len()));
@@ -8798,6 +9062,10 @@ impl Daemon {
         let approved = checkpoint
             .as_ref()
             .filter(|cp| answer.approved && cp.stage.is_pending());
+        // The next daemon takes the answer, rather than this one starting what the stop cuts off.
+        if self.leaving.is_cancelled() && !cancel.is_cancelled() {
+            return early_err(DaemonError::ApprovalStillWaits);
+        }
         let active_tools = match approved {
             Some(cp) => {
                 let ready = hands::approved_call::once_started(
@@ -8950,12 +9218,16 @@ impl Daemon {
             (Err(TurnError::Model(ModelError::Refused(reason))), Some(key))
                 if resume.checkpoint_retired =>
             {
+                let tried = models_tried(deps.cancel, &cfg.model, reason);
+                let reason = &reason.clone().of_all(&tried);
                 let result = if listing.is_some() {
                     self.settle_refusal(req, key, reason, &history, listing.as_mut(), true)
                 } else {
                     // The host closes the original and the approval reply in one transaction.
-                    let mut result = report(key, "refused", REFUSAL_REPLY);
+                    let text = ouro_sense_host::runner::refusal_reply(reason);
+                    let mut result = report(key, "refused", &self.redactor.redact(&text));
                     result.refusal_code = ModelError::refusal_category(reason).map(str::to_owned);
+                    result.models_tried = tried;
                     result.delivered = resume::delivered(&history, key);
                     Ok(result)
                 };
@@ -8963,8 +9235,16 @@ impl Daemon {
             }
             _ => None,
         };
+        if let Some(key) = original_key.as_deref() {
+            self.went_on_with(&shared.arc, key, &resume.result);
+        }
         own_jobs.end(&history);
-        handed_off.end(&history, resume.result.as_ref(), self.clock.now_ms());
+        handed_off.end(
+            &history,
+            resume.result.as_ref(),
+            (&cfg.model, deps.cancel),
+            self.clock.now_ms(),
+        );
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let disposition = resume.disposition;
@@ -9050,6 +9330,7 @@ impl Daemon {
         model: Arc<dyn ModelExecutor>,
         listed: impl FnOnce(&TurnMailbox),
     ) -> Result<TurnReport> {
+        let _unsettled = Unsettled::one_more(&self.unsettled);
         let mut req = TurnRequest::new(session, "");
         req.lane = lane;
         req.trust = answer.actor_trust;
@@ -9195,6 +9476,76 @@ mod approval_durability_tests {
         let text = std::fs::read_to_string(note.path()).unwrap();
         std::fs::write(note.path(), text.replace("unsaved:family:", "unsaved:")).unwrap();
         assert_eq!(held(), (Trust::Family, Some(Trust::Own)));
+    }
+
+    #[test]
+    fn once_turns_are_let_go_a_waiting_one_is_kept_and_a_stopped_one_is_over() {
+        struct Stopped(bool);
+        impl ModelExecutor for Stopped {
+            fn stopped(&self) -> bool {
+                self.0
+            }
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                _: &CancelToken,
+            ) -> std::result::Result<ModelStream, ModelError> {
+                unreachable!("nothing is asked")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(make_test_bundle(dir.path())).unwrap();
+        let goes_on = |stopped| daemon.wait_for_model(LaneName::Outward, &Stopped(stopped));
+        assert!(goes_on(false) && goes_on(true));
+        daemon.let_turns_go();
+        assert!(!goes_on(false), "the next daemon has it");
+        assert!(
+            goes_on(true),
+            "this one ends it, so that it never comes back"
+        );
+    }
+
+    #[test]
+    fn an_approval_given_once_turns_are_let_go_waits_for_the_next_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let daemon = Daemon::open(make_test_bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(runs.clone())));
+        let daemon = Arc::new(daemon);
+        let model = Arc::new(SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        });
+        let mut req = TurnRequest::new("sess-late", "ship v9");
+        req.trust = Trust::Family;
+        let asked = daemon
+            .run_turn_unjournaled_arc(&req, model.clone(), CancelToken::new())
+            .unwrap();
+        let approval = asked.approval.expect("approval payload");
+        let answer = ApprovalAnswer {
+            checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+            digest: approval["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        daemon.let_turns_go();
+        for approved in [true, false] {
+            let answer = ApprovalAnswer {
+                approved,
+                ..answer.clone()
+            };
+            let outward = LaneName::Outward;
+            let said = daemon.resume_approval(&answer, "sess-late", outward, model.clone(), |_| {});
+            assert!(matches!(said, Err(DaemonError::ApprovalStillWaits)));
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert_eq!(daemon.turns_unsettled(None), 0);
+        let store = daemon.arc_store().unwrap();
+        assert_eq!(
+            store.list_approvals(None).unwrap().len(),
+            1,
+            "it still waits"
+        );
     }
 
     #[test]

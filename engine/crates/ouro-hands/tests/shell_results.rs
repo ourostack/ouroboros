@@ -309,3 +309,40 @@ fn a_background_job_is_recorded_with_the_access_it_had() {
         }
     }
 }
+
+/// An agent told only the end of a log would take it for all the job said.
+#[test]
+fn a_job_whose_log_is_longer_than_shown_says_so_and_names_the_file() {
+    let Some((shell, _work, _state)) = sandboxed() else {
+        return;
+    };
+    for (trust, lines, cut) in [
+        (Trust::Family, 3000, true),
+        (Trust::Friend, 3000, true),
+        (Trust::Family, 3, false),
+    ] {
+        let ctx = ToolContext { trust, ..ctx() };
+        let command = format!("i=0; while [ $i -lt {lines} ]; do echo line $i; i=$((i+1)); done");
+        let started = shell_call(json!({"command": command, "background": true}));
+        let started = body(&shell.execute(&started, &ctx));
+        let status = ToolCall {
+            name: "job_status".into(),
+            ..shell_call(json!({"job_id": started["job_id"]}))
+        };
+        let deadline = Instant::now() + STOPPED_WITHIN;
+        let mut shown = body(&shell.execute(&status, &ctx));
+        while shown["status"] == "running" && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            shown = body(&shell.execute(&status, &ctx));
+        }
+        let first = shown["log_tail"].as_str().unwrap().contains("line 0\n");
+        assert_eq!(!first, cut, "{shown}");
+        assert_eq!(shown.get("log_note").is_some(), cut, "{shown}");
+        let full = shown["full_log"].as_str();
+        assert_eq!(full.is_some(), cut && trust == Trust::Family, "{shown}");
+        if let Some(full) = full {
+            let log = std::fs::read_to_string(full).unwrap();
+            assert!(log.starts_with("line 0\n"), "{full}");
+        }
+    }
+}

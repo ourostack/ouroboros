@@ -5,7 +5,7 @@
 
 use ouro_arc::{ArcStore, InboundEvent, ScheduledTask, TurnStatus};
 use ouro_core::exec::Alive;
-use ouro_core::policy::ApprovalStore;
+use ouro_core::policy::{ApprovalAnswer, ApprovalStore};
 use ouro_core::telemetry::MemorySink;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, Effort, ManualClock, Message, ModelError, ModelEvent,
@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -403,6 +403,261 @@ fn a_turn_that_crashes_a_good_build_is_given_up_though_a_release_was_on_trial_at
     let _running = start(&root, Arc::new(Stuck(None)));
     let started = started_until(&store, &[AFTER_CALL, IN_CALL], TurnStatus::Abandoned);
     assert_eq!(started, [4, 4]);
+}
+
+#[cfg(unix)]
+/// Notes what it is told, then stays in the call until it may return. One in `kitchen` never does.
+struct GatedNote(PathBuf, Arc<(Mutex<(usize, bool)>, Condvar)>);
+
+#[cfg(unix)]
+impl GatedNote {
+    fn new(root: &Path) -> Self {
+        Self(root.join("notes.txt"), Arc::default())
+    }
+}
+
+#[cfg(unix)]
+/// Waits until `calls` calls run.
+fn in_call(gate: &(Mutex<(usize, bool)>, Condvar), calls: usize) {
+    let (state, changed) = gate;
+    let state = state.lock().unwrap();
+    let waited = changed.wait_timeout_while(state, PATIENCE, |s| s.0 < calls);
+    assert!(!waited.unwrap().1.timed_out(), "the calls never began");
+}
+
+#[cfg(unix)]
+/// Lets the calls return.
+fn open(gate: &(Mutex<(usize, bool)>, Condvar)) {
+    gate.0.lock().unwrap().1 = true;
+    gate.1.notify_all();
+}
+
+#[cfg(unix)]
+impl ToolExecutor for GatedNote {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        NoteTool(self.0.clone(), Arc::new(Stuck(None))).descriptors()
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        let done = NoteTool(self.0.clone(), Arc::new(Stuck(None))).execute(call, ctx);
+        let (state, changed) = &*self.1;
+        let mut state = state.lock().unwrap();
+        state.0 += 1;
+        changed.notify_all();
+        let never = ctx.session_id == "kitchen";
+        drop(changed.wait_while(state, |s| never || !s.1).unwrap());
+        done
+    }
+}
+
+#[cfg(unix)]
+/// What a daemon that lets go prints before what it answered.
+const LET_GO_SAID: &str = "let go: ";
+#[cfg(unix)]
+const LATE: &str = "mcp-v1:late:1";
+#[cfg(unix)]
+/// Long enough for the other call to be saved on a busy machine. The test waits it out.
+const LET_GO_WITHIN: Duration = Duration::from_secs(15);
+
+#[cfg(unix)]
+/// Runs the helper `named` on `root` until it ends, and answers what it said when it let go.
+fn let_go_by(named: &str, root: &Path) -> Value {
+    let mut leaving = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", named, "--nocapture"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(leaving.stdin.as_mut().unwrap(), "{}", root.display()).unwrap();
+    let lines = BufReader::new(leaving.stdout.take().unwrap()).lines();
+    let said = lines
+        .map_while(Result::ok)
+        .find_map(|line| Some(line.split_once(LET_GO_SAID)?.1.to_string()));
+    leaving.wait().unwrap();
+    serde_json::from_str(&said.expect("the helper let go")).unwrap()
+}
+
+#[cfg(unix)]
+/// Re-entered by the test below: a daemon asked to let go while one call is about to return and
+/// another never does, and asked something new after that. It then ends as if it was killed.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_lets_go() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    // A failed check must end it: a call that never returns would keep it for ever.
+    std::panic::set_hook(Box::new(|why| {
+        eprintln!("{why}");
+        std::process::exit(101);
+    }));
+    let root = Path::new(line.trim());
+    let tool = GatedNote::new(root);
+    let gate = Arc::clone(&tool.1);
+    let daemon = Arc::new(Daemon::open(root).unwrap().with_tools(Box::new(tool)));
+    let model = Arc::new(NoteModel(Arc::new(Stuck(None)), Mutex::default()));
+    let config = ControlConfig::default();
+    let server = ControlServer::start(daemon, model.clone(), None, config).unwrap();
+    std::thread::scope(|s| {
+        for key in [AFTER_CALL, IN_CALL] {
+            let server = &server;
+            s.spawn(move || ask(server, key));
+        }
+        in_call(&gate, 2);
+        let asked = Instant::now();
+        let letting = s.spawn(|| server.client().let_go(LET_GO_WITHIN).unwrap());
+        while !server.is_letting_go() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!letting.is_finished(), "it waits for the call");
+        open(&gate);
+        let mut said = letting.join().unwrap();
+        assert!(asked.elapsed() >= LET_GO_WITHIN, "one never ends");
+        let before = model.1.lock().unwrap().len();
+        said["late"] = ask(&server, LATE).unwrap()["status"].clone();
+        said["asked_since"] = json!(model.1.lock().unwrap().len() - before);
+        println!("{LET_GO_SAID}{said}");
+        std::process::exit(0);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_daemon_that_lets_go_finishes_steps_and_the_next_one_goes_on_from_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let said = let_go_by("restart_resumes_turns::daemon_that_lets_go", &root);
+    assert_eq!((&said["ran"], &said["still"]), (&json!(2), &json!(1)));
+    // What comes after it is kept for the next daemon, and no model is asked.
+    assert_eq!(said["late"], "in_progress");
+    assert_eq!(said["asked_since"], 0);
+
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let turn = |key| store.poll_turn_attempt(key).unwrap().unwrap();
+    assert_eq!(turn(AFTER_CALL).status, TurnStatus::Pending);
+    assert_eq!(
+        turn(IN_CALL).status,
+        TurnStatus::Running,
+        "still in its call"
+    );
+    assert_eq!(
+        (turn(LATE).status, turn(LATE).attempts),
+        (TurnStatus::Pending, 0)
+    );
+
+    let (_daemon, model, _server) = start(&root, Arc::new(Stuck(None)));
+    let give_up = Instant::now() + PATIENCE;
+    for key in [AFTER_CALL, IN_CALL, LATE] {
+        while turn(key).status != TurnStatus::Completed {
+            assert!(Instant::now() < give_up, "{key}: {:?}", turn(key));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    let mut noted: Vec<&str> = notes.lines().collect();
+    noted.sort_unstable();
+    assert_eq!(noted, ["desk", "kitchen", "late"], "each call ran once");
+    // One more request for each that had called, and two for the one that hadn't begun.
+    assert_eq!(model.1.lock().unwrap().len(), 4);
+    let told = |session| store.session_history_blob(session).unwrap().unwrap();
+    let whole = "cut nothing off";
+    let cut = "You were cut off";
+    assert!(told("desk").contains(whole) && !told("desk").contains(cut));
+    assert!(told("kitchen").contains(cut) && !told("kitchen").contains(whole));
+    assert!(told("kitchen").contains("it may or may not have finished"));
+    assert!(!told("late").contains(cut) && !told("late").contains(whole));
+}
+
+#[cfg(unix)]
+/// Re-entered by the test below: a daemon asked to let go in the middle of a chat turn's call.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_lets_go_of_a_chat() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    // A failed check must end it: a call that never returns would keep it for ever.
+    std::panic::set_hook(Box::new(|why| {
+        eprintln!("{why}");
+        std::process::exit(101);
+    }));
+    let root = Path::new(line.trim());
+    let tool = GatedNote::new(root);
+    let gate = Arc::clone(&tool.1);
+    let model = Arc::new(NoteModel(Arc::new(Stuck(None)), Mutex::default()));
+    let (daemon, host, sense, outbox, _) =
+        connected_with(root, Arc::new(tool), model.clone(), NOON, None);
+    let config = ControlConfig::default();
+    let server = ControlServer::start(daemon, model, Some(host), config).unwrap();
+    say(&sense, "m1", "note it", NOON);
+    in_call(&gate, 1);
+    std::thread::scope(|s| {
+        let letting = s.spawn(|| server.client().let_go(PATIENCE).unwrap());
+        while !server.is_letting_go() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!letting.is_finished(), "it waits for the call");
+        // Another message comes while it does. It is taken in, and nothing answers it here.
+        say(&sense, "m2", "and the red one", NOON + MIN);
+        // This process ends once the first turn has left, so the message has to be saved by then.
+        let store = ArcStore::open_bundle(root).unwrap();
+        let give_up = Instant::now() + PATIENCE;
+        while store
+            .turn_attempt("imessage:imessage:m2")
+            .unwrap()
+            .is_none()
+        {
+            assert!(Instant::now() < give_up, "the message was never taken in");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        open(&gate);
+        let mut said = letting.join().unwrap();
+        said["sent"] = json!(outbox.0.lock().unwrap().len());
+        println!("{LET_GO_SAID}{said}");
+        std::process::exit(0);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_chat_turn_that_was_let_go_is_answered_once_by_the_next_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let said = let_go_by(
+        "restart_resumes_turns::daemon_that_lets_go_of_a_chat",
+        &root,
+    );
+    assert_eq!((&said["still"], &said["sent"]), (&json!(0), &json!(0)));
+
+    let alive = Arc::new(Stuck(None));
+    let model = Arc::new(NoteModel(Arc::clone(&alive), Mutex::default()));
+    let (host, sense, outbox, _) = chatting(&root, alive, model, NOON + 2 * MIN);
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let done = |id: &str| {
+        let turn = store
+            .turn_attempt(&format!("imessage:imessage:{id}"))
+            .unwrap();
+        turn.is_some_and(|t| t.status == TurnStatus::Completed)
+    };
+    let give_up = Instant::now() + PATIENCE;
+    while !(done("m1") && done("m2")) {
+        assert!(Instant::now() < give_up, "a message was never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(host.wait_idle(PATIENCE));
+    let answers = outbox.0.lock().unwrap().clone();
+    assert!(
+        (1..=2).contains(&answers.len()) && answers.iter().all(|a| a == REPLY),
+        "one answer for each message at most: {answers:?}"
+    );
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    assert_eq!(notes.lines().count(), 1, "its call ran once");
+    sense.shutdown();
+    host.shutdown();
 }
 
 /// When the message below comes in.
@@ -4268,4 +4523,731 @@ fn a_text_read_before_the_second_stall_is_not_read_again_after_the_wait() {
     );
     sense.shutdown();
     host.shutdown();
+}
+
+/// A provider that can't be reached until `up`, and rejects what says POISON, or everything while
+/// `broken`. It refuses what says TOUCHY. While `rambling` it never gets to the end of a reply, and
+/// while `signing` it asks for `sign`, which needs an approval. Keeps what each request it took ended
+/// with. A wake it answers waits for `go` when `held`, and so does a turn whose call was approved.
+#[derive(Default)]
+struct Outage {
+    up: AtomicBool,
+    broken: AtomicBool,
+    rambling: AtomicBool,
+    signing: AtomicBool,
+    held: AtomicBool,
+    go: AtomicBool,
+    answered: Mutex<Vec<String>>,
+}
+
+impl ModelExecutor for Outage {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        if !self.up.load(Ordering::SeqCst) {
+            return Err(ModelError::Unreachable("connection refused".into()));
+        }
+        let asked = format!("{:?}", req.messages.last().unwrap().content);
+        if asked.contains("POISON") || self.broken.load(Ordering::SeqCst) {
+            return Err(ModelError::InvalidRequest("unreadable".into()));
+        }
+        let wake = asked.contains("These messages failed");
+        let refuses = asked.contains("TOUCHY");
+        let signed = asked.contains("noted by");
+        let count = {
+            let mut answered = self.answered.lock().unwrap();
+            answered.push(asked);
+            answered.len()
+        };
+        let give_up = Instant::now() + PATIENCE;
+        while (wake || signed)
+            && self.held.load(Ordering::SeqCst)
+            && !self.go.load(Ordering::SeqCst)
+        {
+            assert!(Instant::now() < give_up);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if refuses {
+            return Err(ModelError::Refused("safety".into()));
+        }
+        if self.signing.load(Ordering::SeqCst) {
+            let sign = ContentBlock::tool_use(format!("call_{count}"), "sign", json!({"n": count}));
+            let events = [
+                ModelEvent::Block(sign),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ];
+            return Ok(Box::new(events.into_iter().map(Ok)));
+        }
+        let stop = match self.rambling.load(Ordering::SeqCst) {
+            true => StopReason::MaxTokens,
+            false => StopReason::EndTurn,
+        };
+        let events = [ModelEvent::TextDelta(REPLY.into()), ModelEvent::Stop(stop)];
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// How long after a failure its sender has to send the message again.
+const TRY_AGAIN_MS: u64 = 300_000;
+
+struct OutageWorld {
+    clock: Arc<ManualClock>,
+    model: Arc<Outage>,
+    daemon: Arc<Daemon>,
+    store: ArcStore,
+}
+
+impl OutageWorld {
+    fn on(root: &Path, clock: Arc<ManualClock>, model: Arc<Outage>) -> Self {
+        let hands = NoteTool(root.join("notes.txt"), Arc::new(Stuck(None)));
+        let daemon = Daemon::open(root).unwrap().with_clock(clock.clone());
+        let daemon = Arc::new(daemon.with_extra_tools(Arc::new(hands)));
+        let store = daemon.arc_store().unwrap();
+        Self {
+            clock,
+            model,
+            daemon,
+            store,
+        }
+    }
+
+    fn new(root: &Path) -> Self {
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        Self::on(root, clock, Arc::default())
+    }
+
+    fn server(&self) -> ControlServer {
+        let config = ControlConfig::default();
+        ControlServer::start(self.daemon.clone(), self.model.clone(), None, config).unwrap()
+    }
+
+    /// Lets the wake come due and runs it, unless the server's own scheduler got to it first.
+    fn wait_and_tick(&self) {
+        self.clock.advance(TRY_AGAIN_MS);
+        self.tick();
+    }
+
+    fn tick(&self) {
+        let config = SchedulerConfig::default();
+        BackgroundScheduler::new(self.daemon.clone(), self.model.clone(), config).tick();
+        let give_up = Instant::now() + PATIENCE;
+        while self.wakes().iter().any(|t| {
+            t.status == "running"
+                || t.status == "active" && t.next_run_ms <= Some(self.clock.now_ms())
+        }) {
+            assert!(Instant::now() < give_up, "{:?}", self.wakes());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wakes(&self) -> Vec<ScheduledTask> {
+        let mut tasks = self.store.list_scheduled_tasks().unwrap();
+        tasks.retain(|t| t.title == "Messages that failed");
+        tasks
+    }
+
+    /// Approves the one call that waits for it. Says how the turn that asked ended then.
+    fn approve(&self) -> String {
+        let waiting = self.store.list_approvals(None).unwrap();
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        let yes = ApprovalAnswer {
+            checkpoint_id: waiting[0].id.clone(),
+            digest: waiting[0].digest.clone(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let lane = TurnRequest::new("cli", "").lane;
+        let ended = self.daemon.decide_approval(&yes, None, lane, &*self.model);
+        ended.map_or_else(|e| e.to_string(), |report| report.status)
+    }
+
+    fn answered(&self) -> Vec<String> {
+        self.model.answered.lock().unwrap().clone()
+    }
+
+    /// The lists of failed messages the agent was woken with. Its habits come due as well.
+    fn lists(&self) -> Vec<String> {
+        let mut asked = self.answered();
+        asked.retain(|a| a.contains("These messages failed"));
+        asked
+    }
+
+    fn status(&self, key: &str) -> TurnStatus {
+        self.store.turn_attempt(key).unwrap().unwrap().status
+    }
+}
+
+fn post(server: &ControlServer, session: &str, key: &str, text: &str) -> Result<Value, String> {
+    let body = json!({"message": text, "inbound_key": key, "transport": "mcp"});
+    server.client().post_message(session, &body)
+}
+
+#[test]
+fn a_senders_next_message_brings_along_those_that_failed_and_nobody_is_woken_for_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    for (key, text) in [
+        ("disk-1", "The disk is 91% full."),
+        ("permit", "Please renew the parking permit."),
+        ("disk-2", "The disk is 91% full."),
+    ] {
+        assert!(post(&server, "disk-watch", key, text).is_err());
+    }
+    assert!(post(&server, "guests", "guests-1", "Four people come on Friday.").is_err());
+    assert_eq!(world.wakes().len(), 1, "one wake for all of them");
+
+    world.model.up.store(true, Ordering::SeqCst);
+    post(&server, "disk-watch", "disk-3", "The disk is 95% full.").unwrap();
+    let answered = world.answered();
+    assert_eq!(answered.len(), 1);
+    // The permit is another matter, so the agent has to see it as well.
+    assert!(answered[0].contains("Please renew the parking permit."));
+    assert!(answered[0].contains("connection refused"), "{answered:?}");
+    assert_eq!(answered[0].matches("The disk is 91% full.").count(), 1);
+    assert!(!answered[0].contains("Friday"), "{answered:?}");
+    for key in ["disk-1", "permit", "disk-2"] {
+        assert_eq!(world.status(key), TurnStatus::Abandoned, "{key}");
+    }
+    post(&server, "disk-watch", "disk-4", "The disk is fine again.").unwrap();
+    assert!(!world.answered()[1].contains("parking permit"), "told once");
+    post(&server, "guests", "guests-2", "Five people come on Friday.").unwrap();
+
+    world.wait_and_tick();
+    assert_eq!(world.answered().len(), 3, "{:?}", world.answered());
+    assert_eq!(world.wakes()[0].status, "completed");
+}
+
+#[test]
+fn a_turn_stopped_before_its_answer_leaves_the_failed_messages_it_was_shown_owed() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    assert!(
+        post(
+            &server,
+            "desk",
+            "permit",
+            "Please renew the parking permit."
+        )
+        .is_err()
+    );
+    world.model.up.store(true, Ordering::SeqCst);
+    world.model.rambling.store(true, Ordering::SeqCst);
+    let stopped = post(&server, "desk", "lunch", "What is for lunch?").unwrap();
+    assert_eq!(stopped["status"], "loop_broken", "{stopped}");
+    assert!(world.answered()[0].contains("parking permit"));
+    assert_eq!(world.status("lunch"), TurnStatus::Completed);
+    assert_eq!(world.status("permit"), TurnStatus::Pending);
+
+    world.model.rambling.store(false, Ordering::SeqCst);
+    world.wait_and_tick();
+    let lists = world.lists();
+    assert_eq!(lists.len(), 1, "{lists:?}");
+    assert!(lists[0].contains("`permit`: "), "{lists:?}");
+    assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+}
+
+/// A world in which `permit` failed in an outage, and the turn of its sender's next message, which
+/// showed it, waits for an approval.
+fn paused_after_permit(root: &Path) -> (OutageWorld, ControlServer) {
+    let world = OutageWorld::new(root);
+    let server = world.server();
+    assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.model.signing.store(true, Ordering::SeqCst);
+    let paused = post(&server, "desk", "lunch", "What is for lunch?").unwrap();
+    assert_eq!(paused["status"], "awaiting_approval", "{paused}");
+    assert!(world.answered()[0].contains("renew the permit"));
+    assert_eq!(world.status("permit"), TurnStatus::Pending);
+    (world, server)
+}
+
+#[test]
+fn a_turn_that_waits_for_an_approval_settles_the_failed_messages_it_was_shown_once_it_answers() {
+    for restarts in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let (mut world, server) = paused_after_permit(&root);
+        drop(server);
+        if restarts {
+            world = OutageWorld::on(&root, world.clock, world.model);
+            assert!(world.daemon.interrupted_turns().unwrap().is_empty());
+        }
+        world.wait_and_tick();
+        assert!(world.lists().is_empty(), "{:?}", world.lists());
+        // It asks for one more.
+        assert_eq!(world.approve(), "awaiting_approval");
+        world.wait_and_tick();
+        assert!(world.lists().is_empty(), "{:?}", world.lists());
+        assert_eq!(world.status("permit"), TurnStatus::Pending);
+
+        world.model.signing.store(false, Ordering::SeqCst);
+        assert_eq!(world.approve(), "completed");
+        assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+        world.wait_and_tick();
+        assert!(world.lists().is_empty(), "{:?}", world.lists());
+        assert_eq!(world.wakes()[0].status, "completed");
+    }
+}
+
+#[test]
+fn failed_messages_are_owed_again_when_the_turn_they_were_shown_to_never_answers() {
+    for end in ["expired", "stopped", "failed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (world, server) = paused_after_permit(&bundle(dir.path()));
+        world.model.signing.store(false, Ordering::SeqCst);
+        match end {
+            "expired" => world.clock.advance(15 * 60_000),
+            "stopped" => {
+                world.model.rambling.store(true, Ordering::SeqCst);
+                assert_eq!(world.approve(), "loop_broken");
+                world.model.rambling.store(false, Ordering::SeqCst);
+            }
+            _ => {
+                world.model.broken.store(true, Ordering::SeqCst);
+                let failed = world.approve();
+                assert!(failed.contains("unreadable"), "{failed}");
+                world.model.broken.store(false, Ordering::SeqCst);
+            }
+        }
+        assert_eq!(world.status("permit"), TurnStatus::Pending, "{end}");
+        world.wait_and_tick();
+        let lists = world.lists();
+        assert_eq!(lists.len(), 1, "{end}: {lists:?}");
+        assert!(lists[0].contains("`permit`: "), "{end}: {lists:?}");
+        assert_eq!(world.status("permit"), TurnStatus::Abandoned, "{end}");
+        drop(server);
+    }
+}
+
+#[test]
+fn failed_messages_are_not_told_again_while_the_turn_they_were_shown_to_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (world, _server) = paused_after_permit(&bundle(dir.path()));
+    world.model.signing.store(false, Ordering::SeqCst);
+    world.model.held.store(true, Ordering::SeqCst);
+    // The clock can't go further than this while the turn runs: its hold on the approval would end.
+    world.clock.advance(TRY_AGAIN_MS - 60_000);
+    std::thread::scope(|s| {
+        let approved = s.spawn(|| world.approve());
+        let give_up = Instant::now() + PATIENCE;
+        while !world.answered().iter().any(|a| a.contains("noted by")) {
+            assert!(Instant::now() < give_up);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Its approval is used up by now.
+        world.clock.advance(60_000);
+        s.spawn(|| world.tick()).join().unwrap();
+        let lists = world.lists();
+        world.model.go.store(true, Ordering::SeqCst);
+        assert!(lists.is_empty(), "{lists:?}");
+        assert_eq!(approved.join().unwrap(), "completed");
+    });
+    assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+}
+
+#[test]
+fn a_wake_that_waits_for_an_approval_has_told_the_agent_only_once_it_answers() {
+    for approved in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let world = OutageWorld::new(&bundle(dir.path()));
+        let server = world.server();
+        assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
+        drop(server);
+        world.model.up.store(true, Ordering::SeqCst);
+        world.model.signing.store(true, Ordering::SeqCst);
+        world.wait_and_tick();
+        assert_eq!(world.lists().len(), 1);
+        assert_eq!(world.status("permit"), TurnStatus::Pending);
+        world.model.signing.store(false, Ordering::SeqCst);
+        world.wait_and_tick();
+        assert_eq!(world.lists().len(), 1, "{:?}", world.lists());
+        if approved {
+            assert_eq!(world.approve(), "completed");
+            assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+        } else {
+            world.clock.advance(15 * 60_000);
+        }
+        world.wait_and_tick();
+        let told = if approved { 1 } else { 2 };
+        assert_eq!(world.lists().len(), told, "{:?}", world.lists());
+        assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+        assert_eq!(world.wakes()[0].status, "completed");
+    }
+}
+
+#[test]
+fn a_wake_that_a_restart_cut_off_settles_only_the_messages_it_started_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let world = OutageWorld::new(&root);
+    let server = world.server();
+    assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
+    let wake = &world.wakes()[0];
+    let session = format!("scheduled:{}", wake.id);
+    let run = format!("{session}:{}", wake.next_run_ms.unwrap());
+    let mut started = TurnRequest::new(&session, "These messages failed:\n- `permit`: no route");
+    started.inbound_key = Some(run.clone());
+    let event = InboundEvent {
+        transport: "scheduler",
+        idempotency_key: &run,
+        payload: &serde_json::to_value(&started).unwrap(),
+    };
+    let now = world.clock.now_ms();
+    world.store.record_inbound(&event, now).unwrap();
+    world.store.begin_turn(&run, 9, now).unwrap();
+    save(
+        &world.store,
+        &session,
+        &[asked(&run), call("note", json!({}))],
+    );
+    assert!(post(&server, "desk", "later", "Please water the plants.").is_err());
+    drop(server);
+
+    let world = OutageWorld::on(&root, world.clock, world.model);
+    world.store.recover_incomplete(9).unwrap();
+    world.model.up.store(true, Ordering::SeqCst);
+    world.wait_and_tick();
+    assert_eq!(world.status(&run), TurnStatus::Completed, "it went on");
+    assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+    assert_eq!(world.status("later"), TurnStatus::Pending);
+    world.wait_and_tick();
+    let lists = world.lists();
+    assert!(lists.last().unwrap().contains("`later`: "), "{lists:?}");
+    assert_eq!(world.status("later"), TurnStatus::Abandoned);
+}
+
+#[test]
+fn an_unsaved_failed_attempt_does_not_settle_messages_its_retry_cannot_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    let older = format!("Older request: {}", "a".repeat(5_000));
+    let newer = format!("Different request: {}", "b".repeat(5_000));
+    assert!(post(&server, "desk", "older", &older).is_err());
+    assert!(post(&server, "desk", "retry", "What still needs attention?").is_err());
+    assert!(post(&server, "desk", "newer", &newer).is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    post(&server, "desk", "retry", "What still needs attention?").unwrap();
+    let answered = world.answered();
+    assert_eq!(answered.len(), 1);
+    assert!(answered[0].contains(&newer), "{answered:?}");
+    assert!(!answered[0].contains(&older), "{answered:?}");
+    assert_eq!(world.status("newer"), TurnStatus::Abandoned);
+    assert_eq!(world.status("older"), TurnStatus::Pending);
+    world.wait_and_tick();
+    let lists = world.lists();
+    assert_eq!(lists.len(), 1);
+    assert!(lists[0].contains("`older`: "), "{lists:?}");
+    assert!(!lists[0].contains("`newer`: "), "{lists:?}");
+}
+
+#[test]
+fn a_saved_retry_reply_settles_its_failed_messages_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let world = OutageWorld::new(&root);
+    let server = world.server();
+    assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
+    drop(server);
+    // The sender's retry saved its reply, but its process died before settling the turn.
+    cut_off(&world.store, "desk", "retry", 1, false);
+    world
+        .store
+        .note_failed_turns("retry", &["permit".into()])
+        .unwrap();
+    save(
+        &world.store,
+        "desk",
+        &[asked("retry"), Message::assistant_text(REPLY)],
+    );
+    let next = OutageWorld::on(&root, world.clock, world.model);
+    let pending = next.daemon.interrupted_turns().unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    let reply = next
+        .daemon
+        .run_turn_arc(&pending[0], next.model.clone())
+        .unwrap();
+    assert_eq!(reply.status, "completed");
+    assert!(next.answered().is_empty(), "the saved reply needs no model");
+    assert_eq!(next.status("retry"), TurnStatus::Completed);
+    assert_eq!(next.status("permit"), TurnStatus::Abandoned);
+    next.model.up.store(true, Ordering::SeqCst);
+    next.wait_and_tick();
+    assert!(next.answered().is_empty(), "{:?}", next.answered());
+    assert!(told(&next.store).is_empty());
+}
+
+#[test]
+fn a_failed_message_nobody_sent_again_wakes_the_agent_once_the_model_is_back() {
+    for restarts in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let mut world = OutageWorld::new(&root);
+        let server = world.server();
+        assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
+        drop(server);
+        // An earlier process left this one, so a restart would tell of it.
+        cut_off(&world.store, "desk", "older", 1, false);
+        world.store.fail_turn("older", "no route", 3).unwrap();
+        if restarts {
+            world = OutageWorld::on(&root, world.clock, world.model);
+            assert!(world.daemon.interrupted_turns().unwrap().is_empty());
+            assert!(told(&world.store).is_empty(), "the wake it has tells it");
+        }
+        world.wait_and_tick();
+        assert_eq!(world.status("permit"), TurnStatus::Pending);
+        assert!(world.answered().is_empty());
+
+        world.model.up.store(true, Ordering::SeqCst);
+        world.wait_and_tick();
+        let answered = world.answered();
+        assert_eq!(answered.len(), 1, "restarts: {restarts}");
+        assert!(answered[0].contains("`permit`: turn failed: provider unavailable"));
+        assert!(answered[0].contains("`older`: no route"), "{answered:?}");
+        assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+
+        let next = OutageWorld::on(&root, world.clock, world.model);
+        assert!(next.daemon.interrupted_turns().unwrap().is_empty());
+        next.wait_and_tick();
+        assert!(told(&next.store).is_empty());
+        assert_eq!(next.answered().len(), 1, "restarts: {restarts}");
+    }
+}
+
+/// Doctor says it again itself while it still holds.
+#[test]
+fn what_doctor_could_not_tell_wakes_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    let doctor = "mcp:local:doctor";
+    assert!(post(&server, doctor, "doctor-1", "The vault is locked.").is_err());
+    assert!(world.wakes().is_empty());
+    world.model.up.store(true, Ordering::SeqCst);
+    post(&server, doctor, "doctor-2", "The mail sense is down.").unwrap();
+    assert!(world.answered()[0].contains("The vault is locked."));
+}
+
+#[test]
+fn a_message_that_fails_by_itself_or_is_too_long_stays_out_of_the_next_and_is_told_by_the_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    let long = "Tide table. ".repeat(1_000);
+    assert!(post(&server, "desk", "long", &long).is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    assert!(post(&server, "desk", "bad", "POISON").is_err());
+    post(&server, "desk", "next", "What time is high tide?").unwrap();
+    assert!(!world.answered()[0].contains("Tide table"));
+    world.wait_and_tick();
+    let answered = world.answered();
+    assert_eq!(answered.len(), 2, "{answered:?}");
+    assert!(answered[1].contains("`long`: ") && answered[1].contains("`bad`: "));
+}
+
+#[test]
+fn a_message_the_wake_is_telling_of_is_not_shown_again_to_its_senders_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.model.held.store(true, Ordering::SeqCst);
+    std::thread::scope(|s| {
+        s.spawn(|| world.wait_and_tick());
+        let give_up = Instant::now() + PATIENCE;
+        while world.answered().is_empty() {
+            assert!(Instant::now() < give_up);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        post(&server, "desk", "lunch", "What is for lunch?").unwrap();
+        world.model.go.store(true, Ordering::SeqCst);
+    });
+    let answered = world.answered();
+    assert_eq!(answered.len(), 2, "{answered:?}");
+    assert!(!answered[1].contains("renew the permit"), "{answered:?}");
+    assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+}
+
+#[test]
+fn a_wake_someone_stops_is_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.model.held.store(true, Ordering::SeqCst);
+    // The reply isn't over when the stop comes, so the turn ends between two steps.
+    world.model.rambling.store(true, Ordering::SeqCst);
+    let session = format!("scheduled:{}", world.wakes()[0].id);
+    std::thread::scope(|s| {
+        s.spawn(|| world.wait_and_tick());
+        let give_up = Instant::now() + PATIENCE;
+        while world.lists().is_empty() {
+            assert!(Instant::now() < give_up);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stopped = server.client().cancel_turn(&session).unwrap();
+        world.model.go.store(true, Ordering::SeqCst);
+        assert_eq!(stopped["cancelled"], true, "{stopped}");
+    });
+    assert_eq!(world.status("permit"), TurnStatus::Pending);
+    assert_eq!(world.wakes()[0].status, "active");
+    world.model.rambling.store(false, Ordering::SeqCst);
+    world.wait_and_tick();
+    assert_eq!(world.lists().len(), 2, "{:?}", world.lists());
+    assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+    assert_eq!(world.wakes()[0].status, "completed");
+}
+
+#[test]
+fn a_message_sent_under_one_key_until_it_is_given_up_is_told_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    for _ in 0..3 {
+        assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
+    }
+    assert_eq!(world.status("permit"), TurnStatus::Abandoned);
+    let told = told(&world.store);
+    assert_eq!(told.len(), 1);
+    assert!(told[0].contains("`permit`: "), "{told:?}");
+    world.model.up.store(true, Ordering::SeqCst);
+    world.wait_and_tick();
+    let give_up = Instant::now() + PATIENCE;
+    while world.answered().is_empty() {
+        assert!(Instant::now() < give_up);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(world.answered().len(), 1);
+}
+
+#[test]
+fn the_same_message_sent_again_settles_the_one_that_failed_however_long_or_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    let long = "Tide table. ".repeat(1_000);
+    assert!(post(&server, "desk", "long-1", &long).is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.model.broken.store(true, Ordering::SeqCst);
+    assert!(post(&server, "desk", "long-2", &long).is_err());
+    world.model.broken.store(false, Ordering::SeqCst);
+    post(&server, "desk", "long-3", &long).unwrap();
+    assert!(world.answered()[0].contains("It said the same as the new message."));
+    world.wait_and_tick();
+    assert_eq!(world.answered().len(), 1, "nothing is left to wake for");
+}
+
+#[test]
+fn the_wake_keeps_trying_when_it_fails_for_another_reason_than_an_outage() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.model.broken.store(true, Ordering::SeqCst);
+    for _ in 0..5 {
+        world.wait_and_tick();
+    }
+    assert_eq!(world.wakes()[0].status, "active");
+    world.model.broken.store(false, Ordering::SeqCst);
+    world.wait_and_tick();
+    let answered = world.lists();
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    assert!(answered[0].contains("`permit`: "), "{answered:?}");
+}
+
+#[test]
+fn a_list_the_model_refused_is_not_put_to_it_again_with_what_failed_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    assert!(post(&server, "desk", "TOUCHY-1", "Please renew the permit.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.wait_and_tick();
+    let asked = world.lists().len();
+    assert!(asked > 0 && world.wakes()[0].status == "completed");
+    world.model.up.store(false, Ordering::SeqCst);
+    assert!(post(&server, "guests", "guests-1", "Four people come on Friday.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.wait_and_tick();
+    let answered = world.lists();
+    assert_eq!(answered.len(), asked + 1, "{answered:?}");
+    assert!(answered[asked].contains("`guests-1`: "), "{answered:?}");
+    assert!(!answered[asked].contains("TOUCHY"), "{answered:?}");
+}
+
+/// The scheduler goes on with that job itself, so the agent mustn't do it as well.
+#[test]
+fn a_job_that_goes_on_after_its_question_is_not_told_as_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    let job = "asks_owed:cp-1:0";
+    cut_off(&world.store, "scheduled:bins", job, 1, false);
+    world.store.fail_turn(job, "no route", 3).unwrap();
+    assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.wait_and_tick();
+    let lists = world.lists();
+    assert_eq!(lists.len(), 1, "{lists:?}");
+    assert!(lists[0].contains("`permit`: "), "{lists:?}");
+    assert!(!lists[0].contains("asks_owed"), "{lists:?}");
+    assert_eq!(world.status(job), TurnStatus::Pending);
+}
+
+/// A restart leaves such a job to the scheduler while it is owed. With nobody to go on with it, the
+/// agent is told.
+#[test]
+fn a_restart_tells_of_a_job_after_its_question_only_when_nobody_goes_on_with_it() {
+    for owed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, _, store) = quiet(&bundle(dir.path()));
+        let job = "asks_owed:cp-1:0";
+        cut_off(&store, "scheduled:bins", job, 1, false);
+        store.fail_turn(job, "no route", 3).unwrap();
+        if owed {
+            store.incr_counter("asks_owed:cp-1", 1).unwrap();
+        }
+        assert!(daemon.interrupted_turns().unwrap().is_empty());
+        let status = store.turn_attempt(job).unwrap().unwrap().status;
+        let (left, notices) = match owed {
+            true => (TurnStatus::Pending, 0),
+            false => (TurnStatus::Abandoned, 1),
+        };
+        assert_eq!(status, left, "owed: {owed}");
+        assert_eq!(told(&store).len(), notices, "owed: {owed}");
+    }
+}
+
+#[test]
+fn more_failed_messages_than_one_list_takes_are_told_over_several_wakes() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    for n in 0..60 {
+        let key = format!("alert-{n:02}");
+        let payload = serde_json::to_value(TurnRequest::new("desk", "note it")).unwrap();
+        let event = InboundEvent {
+            transport: "test",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        world.store.record_inbound(&event, 1).unwrap();
+        world.store.begin_turn(&key, 9, 1).unwrap();
+        world.store.fail_turn(&key, "no route", 3).unwrap();
+    }
+    assert!(post(&server, "guests", "guests-1", "Four people come on Friday.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.wait_and_tick();
+    world.wait_and_tick();
+    let answered = world.answered();
+    let listed: Vec<usize> = answered
+        .iter()
+        .map(|a| a.matches("no route").count())
+        .collect();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert_eq!(listed.iter().sum::<usize>(), 60, "{listed:?}");
+    assert_eq!(world.wakes()[0].status, "completed");
 }

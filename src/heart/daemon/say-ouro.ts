@@ -36,7 +36,7 @@ const RENAMED: Readonly<Record<string, Translate>> = {
 /** What `ouro`'s own command of that name passes on to ouro-v2 as typed (V2_ONLY_FLAGS in cli-parse.ts). */
 const HANDED_OVER: Readonly<Record<string, RegExp>> = {
   auth: /^--provider \S+(?: --(?:second|check|delete|from-vault|replace|credential-stdin|json))+$/,
-  doctor: /^(?:--probe|--sense \S+)(?: --json)?$/,
+  doctor: /^(?:--probe|--moved|--sense \S+)(?: --json)?$/,
 }
 
 const SAME = new Set(V2_COMMANDS.filter((command) => command.v2 === "agent").map((command) => command.name))
@@ -53,6 +53,10 @@ function asOuro(typed: string, agent: string): string | null {
 }
 
 function asOuroFor(typed: string, agent: string): string | null {
+  // It names its remote, and `ouro` takes the same flags.
+  if (typed.startsWith("clone ")) return `ouro ${typed}`
+  // The name comes in the words after it.
+  if (typed === "down --agent") return "ouro stop --agent"
   const words: string[] = typed.match(WORD) ?? []
   let named = shellArg(agent)
   for (const flag of ["--agent", "--bundle"]) {
@@ -73,7 +77,8 @@ function asOuroFor(typed: string, agent: string): string | null {
   if (renamed) return renamed
   if (HANDED_OVER[name]?.test(rest)) return `ouro ${name} --agent ${named} ${rest}`
   // `ouro` puts other things in its JSON than ouro-v2 does, so a line that says what to look for there would be wrong.
-  // With --probe its doctor gives ouro-v2's own answer, which has all that one has.
+  // Its status for one agent holds all of ouro-v2's, and with --probe its doctor gives ouro-v2's own answer, which has all that one has.
+  if (name === "status" && rest === "--json") return `ouro status --agent ${named} --json`
   return name === "doctor" && rest === "--json" ? `ouro doctor --agent ${named} --probe --json` : null
 }
 
@@ -108,6 +113,7 @@ export function sayOuro(text: string, agent: string): string {
     // "`…` there" and "`…` on attic" are for another machine, which may be a container without `ouro`.
     .replace(/(`)ouro-v2 ([^`\n]+)(`)(?! (?:there|on)\b)/g, swap)
     .replace(/(: )ouro-v2 ([^`\n]+?)(\.?)$/gm, swap)
+    .replace(/`ouro-v2 (up|update)`( there| on (?:its machine|[\w.-]*\w))/g, "`ouro $1`$2 (in a container, `ouro-v2 $1`)")
   if (changed > 0) {
     emitNervesEvent({ component: "daemon", event: "daemon.v2_commands_said_as_ouro", message: "named ouro commands in ouro-v2's answer", meta: { agent, changed } })
   }

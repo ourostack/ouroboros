@@ -2091,25 +2091,37 @@ fn a_refused_job_reports_its_real_end_after_the_wait_was_reported() {
 
 #[test]
 fn a_job_refused_after_a_yes_is_not_put_to_a_model_again() {
-    let w = approval_world(model(|_, request| {
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&refusals);
+    let w = approval_world(model(move |_, request| {
         if has_result(request) {
-            Err(ModelError::Refused("safety".into()))
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(ModelError::Refused(
+                ouro_core::Refusal::from("cyber").saying("Whose table is this?"),
+            ))
         } else {
             Ok(call("reserve", "reserve", json!({})))
         }
     }));
     let id = w.hand_off(&comparison()).remove(0);
     w.settle();
+    w.say(&id, "Mind the night fares.");
     assert_eq!(decide(&w, &id, true).status, "refused");
     w.settle();
+    w.clock.advance(60 * MINUTE);
     w.settle();
+    assert_eq!(refusals.load(Ordering::SeqCst), 1, "it started again");
     let sent = w.sent();
     assert_eq!(sent.len(), 2, "{sent:#?}");
-    assert!(
-        sent[1].contains("the model refused its turn"),
-        "{}",
-        sent[1]
-    );
+    for part in [
+        "the model refused its turn",
+        "its category `cyber`",
+        "in its own words: “Whose table is this?”",
+        "Finished in that turn: `reserve` (1).",
+        "What it was told and didn't act on (1) is kept",
+    ] {
+        assert!(sent[1].contains(part), "{part}: {}", sent[1]);
+    }
     // The lines of the chat it shows are the chat's own.
     let own = sent[1].lines().filter(|line| !line.starts_with("- "));
     let own = own.collect::<Vec<_>>().join("\n");
@@ -2231,6 +2243,136 @@ fn a_try_that_waits_for_a_yes_holds_up_no_other() {
     for part in ["Second table checked.", "First table booked."] {
         assert_eq!(sent.matches(part).count(), 1, "{part} in {sent}");
     }
+}
+
+/// The try that waits may still do the work, so a refusal beside it must not have it handed off anew,
+/// and one that is refused after another gave its result leaves nothing undone.
+#[test]
+fn a_refused_try_says_whether_another_one_has_the_work() {
+    for first_refused in [true, false] {
+        let w = approval_world(model(move |_, request| {
+            let first = |m: &ouro_core::Message| m.text().contains("This is try 1 of 2");
+            let waits = request.messages.iter().any(first);
+            match (waits, has_result(request)) {
+                (true, false) => Ok(call("reserve", "reserve", json!({}))),
+                (false, _) if !first_refused => Ok(say("Second table checked.")),
+                (true, _) if first_refused => Ok(say("First table booked.")),
+                _ => Err(ModelError::Refused("cyber".into())),
+            }
+        }));
+        let mut job = comparison();
+        job["tries"] = json!(2);
+        let ids = w.hand_off(&job);
+        w.settle();
+        decide(&w, &ids[0], true);
+        w.settle();
+        w.settle();
+        let sent = w.sent();
+        let refusal = sent
+            .iter()
+            .find(|s| s.contains("the model refused its turn"));
+        let refusal = refusal.unwrap_or_else(|| panic!("{sent:#?}"));
+        let (told, other) = match first_refused {
+            true => ("Hand nothing off yet", "First table booked."),
+            false => ("this leaves nothing undone", "Second table checked."),
+        };
+        assert!(refusal.contains(told), "{refusal}");
+        assert!(!refusal.contains("Nobody is on this job"), "{refusal}");
+        assert!(sent.iter().any(|s| s.contains(other)), "{sent:#?}");
+    }
+}
+
+/// A reminder of its own tells of each try that waited, which still knows of the others.
+#[test]
+fn a_try_refused_after_its_yes_knows_what_the_others_that_waited_came_to() {
+    // Which try is refused, whether the first has the result, and what its news says.
+    for (refused, first_has_it, told) in [
+        (2, false, "Hand nothing off yet"),
+        (3, false, "this leaves nothing undone"),
+        (2, true, "this leaves nothing undone"),
+    ] {
+        for heard in [true, false] {
+            let told_alone = move |t: &str| t.contains(told) && !t.contains("tries are over");
+            let scripted = model(move |_, request| {
+                let is = |n: usize| {
+                    let opening = format!("This is try {n} of 3");
+                    request.messages.iter().any(|m| m.text().contains(&opening))
+                };
+                match has_result(request) {
+                    false if is(1) && first_has_it => Ok(say("The table is free.")),
+                    false if !is(1) => Ok(call("reserve", "reserve", json!({}))),
+                    true if !is(refused) => Ok(say("The table is booked.")),
+                    _ => Err(ModelError::Refused("cyber".into())),
+                }
+            });
+            let w = approval_world(ScriptedModel::new(move |_, request| {
+                if !heard && told_alone(&newest_prompt(request)) {
+                    return Err(ModelError::Refused("cyber".into()));
+                }
+                let reply = scripted.complete(request, &ouro_core::CancelToken::new())?;
+                reply.collect()
+            }));
+            let mut job = comparison();
+            job["tries"] = json!(3);
+            let ids = w.hand_off(&job);
+            w.settle();
+            // Telling one something doesn't make it forget the others.
+            w.say(&ids[1], "By the window, if there is one.");
+            for id in &ids[1..refused] {
+                let open = w.arc().list_approvals(None).unwrap();
+                let session = format!("scheduled:{id}");
+                let approval = open.iter().find(|cp| cp.session_id == session).unwrap();
+                let answer = ouro_core::policy::ApprovalAnswer {
+                    checkpoint_id: approval.id.clone(),
+                    digest: approval.digest.clone(),
+                    approved: true,
+                    actor_trust: Trust::Family,
+                };
+                // A refusal after the yes is this call's error, and the job's own news.
+                let _ = w
+                    .daemon
+                    .decide_approval(&answer, None, LaneName::Inner, w.model.as_ref());
+                for _ in 0..12 {
+                    w.clock.advance(1_000);
+                    w.scheduler.tick();
+                }
+            }
+            let sent = w.sent();
+            assert_eq!(sent.iter().any(|s| told_alone(s)), heard, "{sent:#?}");
+            if heard {
+                continue;
+            }
+            let board = w.board();
+            let row = format!("- job {} from ", ids[refused - 1]);
+            let line = board.lines().find(|l| l.starts_with(&row));
+            let line = line.unwrap_or_else(|| panic!("{board}"));
+            assert!(line.contains("Its news is in"), "{line}");
+        }
+    }
+}
+
+/// Each try can be told to do something else once all are over, which no other try then does.
+#[test]
+fn a_refused_follow_up_is_not_done_by_what_another_try_did() {
+    let w = world(model(|_, request| {
+        let told = |words: &str| request.messages.iter().any(|m| m.text().contains(words));
+        match told("Find a hotel") {
+            true => Err(ModelError::Refused("cyber".into())),
+            false => Ok(say("It is free.")),
+        }
+    }));
+    let mut job = comparison();
+    job["tries"] = json!(2);
+    let ids = w.hand_off(&job);
+    w.settle();
+    w.say(&ids[0], "Book a taxi");
+    w.say(&ids[1], "Find a hotel");
+    w.settle();
+    w.settle();
+    let sent = w.sent();
+    let refusal = sent.iter().find(|s| s.contains("the model refused"));
+    let refusal = refusal.unwrap_or_else(|| panic!("{sent:#?}"));
+    assert!(refusal.contains("Nobody is on this job now"), "{refusal}");
 }
 
 /// What nobody answered before says nothing of a yes that was given since.
@@ -2761,6 +2903,126 @@ fn a_chats_own_turn_says_what_came_of_the_job_it_handed_off() {
     assert_eq!(w.news().len(), 1, "a restart tells it no second time");
 }
 
+/// The chat can only put it back on its card if it knows which one that is.
+#[test]
+fn a_refused_job_names_its_card_and_what_it_had_finished() {
+    let w = world(model(|_, request| match has_result(request) {
+        true => Err(ModelError::Refused(
+            ouro_core::Refusal::from("cyber").saying("Whose sign-in is this?"),
+        )),
+        false => Ok(call("look", "list_scheduled_tasks", json!({}))),
+    }));
+    let mut job = comparison();
+    job["part_of"] = json!("trips/lisbon");
+    let id = w.hand_off(&job).remove(0);
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    for part in [
+        "Part of: trips/lisbon",
+        "its category `cyber`",
+        "blocked, category cyber, in its own words: “Whose sign-in is this?”. Nobody is left to ask.",
+        "Finished in that turn: `list_scheduled_tasks` (1).",
+        &format!("`scheduled:{id}` show what is left"),
+    ] {
+        assert!(sent[0].contains(part), "{part}: {}", sent[0]);
+    }
+    for refused in ["Compare tram A", "Compare the two trams"] {
+        assert!(!sent[0].contains(refused), "{}", sent[0]);
+    }
+}
+
+/// The third one's yes isn't everyone's: whoever waits for the job also hears the second one's no.
+#[test]
+fn a_job_that_a_third_model_finished_says_why_the_second_one_refused() {
+    let w = world(model(|_, request| {
+        let asked = match &request.fallback {
+            None => 1,
+            Some(f) if f.to == "b" => 2,
+            Some(_) => return Ok(say("Tram A is cheaper.")),
+        };
+        let tried = |model: &str, said: Option<&str>| ouro_core::TriedModel {
+            model: model.into(),
+            outcome: "cyber".into(),
+            said: said.map(str::to_owned),
+        };
+        let tried = [tried("a", None), tried("b", Some("Whose sign-in is this?"))];
+        Err(ModelError::RefusedForNow {
+            category: "cyber".into(),
+            fallback: Box::new(ouro_core::ModelFallback {
+                from: "a".into(),
+                to: ["b", "c"][asked - 1].into(),
+                answered: false,
+                tried: tried[..asked].to_vec(),
+                then: Vec::new(),
+            }),
+        })
+    }));
+    w.hand_off(&comparison());
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    for part in [
+        "Tram A is cheaper.",
+        "Answered by C",
+        "B: blocked, category cyber, in its own words: “Whose sign-in is this?”",
+    ] {
+        assert!(sent[0].contains(part), "{part}: {}", sent[0]);
+    }
+}
+
+/// A note from another session once started the same refused request over, which nobody had asked for.
+#[test]
+fn what_a_job_is_told_while_its_turn_is_refused_waits_until_it_is_told_to_go_on() {
+    let turns = Arc::new(AtomicUsize::new(0));
+    let (counted, told) = (
+        Arc::clone(&turns),
+        Arc::new(OnceLock::<(ArcStore, String)>::new()),
+    );
+    let late = Arc::clone(&told);
+    let w = world(model(move |prompt, _| {
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            let (arc, id) = late.get().unwrap();
+            let record = arc.get_record(ouro_arc::KIND_HAND_OFFS, id).unwrap();
+            let mut record = record.unwrap();
+            record.body["said_n"] = json!(1);
+            record.body["said"] = json!([{"n": 1, "text": "Mind the night fares."}]);
+            arc.cas_update(
+                ouro_arc::KIND_HAND_OFFS,
+                id,
+                record.generation,
+                &record.body,
+            )
+            .unwrap();
+            return Err(ModelError::Refused("cyber".into()));
+        }
+        assert!(prompt.contains("Mind the night fares."), "{prompt}");
+        assert!(prompt.contains("Use the printed timetable."), "{prompt}");
+        Ok(say("Tram A is 2 euros cheaper."))
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    assert!(told.set((w.arc(), id.clone())).is_ok());
+    w.settle();
+    w.clock.advance(60 * MINUTE);
+    w.settle();
+    assert_eq!(
+        turns.load(Ordering::SeqCst),
+        1,
+        "it started again by itself"
+    );
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(
+        sent[0].contains("What it was told and didn't act on (1) is kept"),
+        "{}",
+        sent[0]
+    );
+    w.say(&id, "Use the printed timetable.");
+    w.settle();
+    assert_eq!(turns.load(Ordering::SeqCst), 2);
+    assert!(w.sent()[1].contains("Tram A is 2 euros cheaper."));
+}
+
 #[test]
 fn a_jobs_question_is_put_to_its_chat_once() {
     let w = nora_asked(
@@ -2799,6 +3061,17 @@ fn news_waits_for_its_sense_and_a_refused_turn_leaves_the_chat_told() {
         "what was refused isn't put to a model again: {}",
         news[0]
     );
+    for part in [
+        "The safety check of the model's provider said no. The reason it gave is its category `safety`.",
+        "Nobody is on this job now",
+        "Write on its card that it was refused and what comes next",
+        "Only don't send the same request again",
+    ] {
+        assert!(news[0].contains(part), "{part}: {}", news[0]);
+    }
+    for stop in ["Don't read", "don't repeat", "retry what was refused"] {
+        assert!(!news[0].contains(stop), "{stop}: {}", news[0]);
+    }
     // The sense started anew, so this is all that was sent since.
     assert_eq!(w.texts().len(), 1, "{:?}", w.texts());
     no_reminders(&w);

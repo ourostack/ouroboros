@@ -16,6 +16,7 @@ use crate::jsonrpc::{
     classify, notification, request, response_err, response_ok,
 };
 use crate::util::lock;
+use ouro_core::cut::cut;
 use ouro_core::{CancelToken, OsRng, Rng, random_hex};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -513,7 +514,8 @@ fn is_absolute(path: &str) -> bool {
             && (b[2] == b'\\' || b[2] == b'/'))
 }
 
-/// Flattens ACP content blocks into the plain text the agent consumes.
+/// Flattens ACP content blocks into the plain text the agent consumes. A block that isn't text is
+/// named in its place.
 pub fn flatten_prompt(blocks: &[Value]) -> String {
     let mut parts = Vec::new();
     for b in blocks {
@@ -536,8 +538,10 @@ pub fn flatten_prompt(blocks: &[Value]) -> String {
                     });
                 }
             }
-            Some(kind @ ("image" | "audio")) => parts.push(format!("[{kind} omitted]")),
-            _ => {}
+            kind => parts.push(format!(
+                "[{} left out: only text reaches you through this editor]",
+                cut(kind.unwrap_or("something of no known kind"), 40)
+            )),
         }
     }
     parts.join("\n\n")

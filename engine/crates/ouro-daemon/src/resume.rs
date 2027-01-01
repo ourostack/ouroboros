@@ -10,7 +10,7 @@ use crate::{Delivered, TurnRequest, deliveries, hands::tools};
 use ouro_arc::ArcStore;
 use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
-use ouro_core::turn::GO_ON;
+use ouro_core::turn::{GO_ON, LET_GO};
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_sense_host::relay;
 
@@ -23,6 +23,8 @@ const OUTCOME_UNKNOWN: &str = "interrupted: this call was running when the turn 
 const MARK: &str = ouro_core::effort::TURN_MARK;
 const NOTE_MARK: &str = "note:";
 pub(crate) const REFUSED: &str = "model refused the turn";
+const CLOSED: &str = "You opened this message by its id earlier. What it said isn't kept \
+     here, in case a model refuses it. Make the same call to read it again.";
 
 /// A refusal can hide a whole span, including messages with no id. Use the full projection
 /// for affected histories and for notes, which have independent receipt rules.
@@ -49,7 +51,7 @@ pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_ar
     let keys: Vec<_> = history.iter().filter_map(turn_key).collect();
     let refused = store.refused_keys(&keys)?;
     let mut hidden = false;
-    for message in history {
+    for message in history.iter_mut() {
         if let Some(key) = turn_key(message) {
             hidden = refused.contains(key);
         }
@@ -61,7 +63,42 @@ pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_ar
             message.removed = Some(REFUSED.into());
         }
     }
+    close_opened(history);
     Ok(())
+}
+
+/// A message the agent opened by its id was for that turn. Left in, the words of a refused one
+/// could get every later turn of the chat refused. Goes by the call, because a hook can rewrite
+/// what the result says.
+fn close_opened(history: &mut [Message]) {
+    let mut opened: Vec<String> = Vec::new();
+    for message in history {
+        if message.role == Role::Assistant {
+            opened = message
+                .tool_uses()
+                .into_iter()
+                .filter(|(_, name, input)| {
+                    *name == "peek_session"
+                        && input["message"]
+                            .as_str()
+                            .is_some_and(|id| !id.trim().is_empty())
+                })
+                .map(|(id, ..)| id.to_owned())
+                .collect();
+        }
+        for block in &mut message.content {
+            if let ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: false,
+                ..
+            } = block
+                && opened.contains(tool_use_id)
+            {
+                *content = CLOSED.into();
+            }
+        }
+    }
 }
 
 pub(crate) fn turn_key(message: &Message) -> Option<&str> {
@@ -341,6 +378,9 @@ pub(crate) fn find(
     key: &str,
     history: &mut Vec<Message>,
 ) -> ouro_arc::Result<Found> {
+    // Read by every attempt, so that none finds what was noted before an earlier one. It only
+    // chooses the words, so a turn goes on without it.
+    let let_go = store.take_let_go(key).unwrap_or(false);
     // A clean turn answers for a turn that failed on its own steps, so it leaves them out.
     let found = span(history, key).filter(|_| !req.clean_context);
     let Some((start, latest, mut end)) = found else {
@@ -393,7 +433,9 @@ pub(crate) fn find(
     if let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end]) {
         return Ok(Found::Reply(reply));
     }
-    let mut ask = String::from(GO_ON);
+    // A call answered just above was cut off, whatever the last attempt noted.
+    let whole = let_go && added.is_none();
+    let mut ask = String::from(if whole { LET_GO } else { GO_ON });
     // The host left the turn what it was handed before it last wrote, and settles the rest itself.
     // Ask what it did: a turn can write in ways its history doesn't show going out.
     let texts = history[start..end]

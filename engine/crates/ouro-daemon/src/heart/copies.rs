@@ -2346,6 +2346,9 @@ impl Copies {
             let Some(due) = due.filter(|_| task.enabled && task.status == "active") else {
                 continue;
             };
+            if task.id.starts_with(ouro_arc::UNANSWERED_WAKE) {
+                continue;
+            }
             let key = task_run(&task.id, due);
             let chat = format!("scheduled:{}", task.id);
             if alone || crate::heart::hand_off::stays(&self.store, &task)? {
@@ -2526,7 +2529,13 @@ pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
     let has_teams = daemon.bundle().agent.senses.get("teams");
     let teams = has_teams.is_some_and(|s| s.enabled).then(|| {
         let (machine, name, clock) = (&place.machine, &place.name, daemon.clock());
-        teams_endpoint::Endpoint::on_machine(&bundle, machine, name, clock, Arc::clone(&log))
+        let host = connected.clone();
+        let refused = move || {
+            let host = host.as_ref().and_then(std::sync::Weak::upgrade);
+            host.is_some_and(|h| h.model_refused())
+        };
+        let (log, refused) = (Arc::clone(&log), Box::new(refused));
+        teams_endpoint::Endpoint::on_machine(&bundle, machine, name, clock, log, refused)
     });
     let says = teams.clone();
     let copies = Arc::new(Copies::new(

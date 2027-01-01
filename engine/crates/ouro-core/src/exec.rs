@@ -281,10 +281,21 @@ mod tool_path_tests {
     }
 }
 
+/// Whose words a piece of guidance is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Voice {
+    /// Somebody writing in the chat.
+    Person,
+    /// Another of the agent's sessions, for the chat.
+    News,
+    Harness,
+}
+
 /// One piece of guidance for a running turn.
 #[derive(Debug)]
 struct Guidance {
     text: String,
+    from: Voice,
     note_id: Option<String>,
     /// The pictures that go with the words.
     pictures: Vec<ContentBlock>,
@@ -300,8 +311,8 @@ struct Guidance {
 struct Steering {
     queued: Vec<Guidance>,
     read: Vec<String>,
-    /// Whether the turn has read only what another session brought, and no person's words yet.
-    only_news: bool,
+    /// Whether the turn has read anything another session brought.
+    read_news: bool,
 }
 
 impl Steering {
@@ -314,7 +325,7 @@ impl Steering {
     }
 
     fn take(&mut self, count: usize) -> impl Iterator<Item = (String, Vec<ContentBlock>)> + '_ {
-        self.only_news &= self.queued[..count].iter().all(|g| g.sent_ms.is_none());
+        self.read_news |= self.queued[..count].iter().any(|g| g.from == Voice::News);
         let read = &mut self.read;
         self.queued.drain(..count).filter_map(move |piece| {
             if let Some(id) = piece.note_id {
@@ -474,6 +485,10 @@ struct TurnSignals {
     steering: Mutex<Steering>,
     /// Whether what its next model request needs has been gathered.
     ready: AtomicBool,
+    /// Whether somebody waits on the turn and it hasn't written to them yet.
+    unheard: AtomicBool,
+    /// [`CancelToken::is_look`]
+    look: bool,
     beats: AtomicU64,
     /// How many times something came back from a model's provider.
     heard: AtomicU64,
@@ -743,6 +758,27 @@ impl CancelToken {
         handle
     }
 
+    /// A handle of its own for a call that may go on without its turn, because its tool was listed
+    /// as one that only looks. `granted` is as for [`CancelToken::for_call`].
+    pub fn for_look(granted: bool) -> Self {
+        let turn = TurnSignals {
+            look: true,
+            ..TurnSignals::default()
+        };
+        Self(
+            Arc::new(turn),
+            granted,
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    /// Whether the call may only look. It can outlive its turn and be made twice, so an executor
+    /// whose tool changes something by now must not run it.
+    pub fn is_look(&self) -> bool {
+        self.0.root().look
+    }
+
     /// Whether a standing grant covers the call this handle was made for. When it doesn't, and
     /// [`ToolContext::approved`] is false too, the policy saw a tool that needs no approval, so
     /// an executor whose tool needs it by now must not run the call.
@@ -813,6 +849,16 @@ impl CancelToken {
     /// Whether the turn is getting ready, step by step, to ask its model.
     pub fn getting_ready(&self) -> bool {
         !self.0.root().ready.load(Ordering::SeqCst)
+    }
+
+    /// Says whether somebody waits on the turn and has had no word since they wrote.
+    pub(crate) fn set_unheard(&self, unheard: bool) {
+        self.0.root().unheard.store(unheard, Ordering::SeqCst);
+    }
+
+    /// Whether somebody waits on the turn and has had no word since they wrote.
+    pub fn is_unheard(&self) -> bool {
+        self.0.root().unheard.load(Ordering::SeqCst)
     }
 
     /// Marks progress: the turn beats as each step of getting ready ends, the turn loop as each
@@ -1032,35 +1078,54 @@ impl CancelToken {
 
     /// [`Self::steer`], with the pictures the words describe.
     pub fn steer_with(&self, text: impl Into<String>, pictures: Vec<ContentBlock>) {
-        self.queue(text.into(), pictures, true, None, None);
+        self.queue(Voice::Harness, text.into(), pictures, true, None, None);
+    }
+
+    /// [`Self::steer_with`], for what another of the agent's sessions brought.
+    pub fn steer_news(&self, text: impl Into<String>, pictures: Vec<ContentBlock>) {
+        self.queue(Voice::News, text.into(), pictures, true, None, None);
+    }
+
+    /// [`Self::steer`], for what somebody wrote in the chat that gets a turn of its own.
+    pub fn steer_overheard(&self, text: impl Into<String>) {
+        self.queue(Voice::Person, text.into(), Vec::new(), true, None, None);
     }
 
     /// [`Self::steer_with`], for a message the person the turn answers sent at `sent_ms`.
     pub fn steer_said(&self, text: impl Into<String>, pictures: Vec<ContentBlock>, sent_ms: u64) {
-        self.queue(text.into(), pictures, true, None, Some(sent_ms));
+        self.queue(
+            Voice::Person,
+            text.into(),
+            pictures,
+            true,
+            None,
+            Some(sent_ms),
+        );
     }
 
-    /// Says that the turn opened with only what another of the agent's sessions brought.
+    /// Says that the turn opened with something another of the agent's sessions brought.
     pub fn opens_with_news(&self) {
-        self.steering().only_news = true;
+        self.steering().read_news = true;
     }
 
-    /// Whether what the turn is about to say answers only news.
-    pub(crate) fn only_news(&self) -> bool {
-        self.steering().only_news
+    /// Whether the turn has read anything another of the agent's sessions brought.
+    pub(crate) fn read_news(&self) -> bool {
+        self.steering().read_news
     }
 
-    /// Whether a person's words wait in a turn that has read only news: they may change what it
-    /// is about to say or do.
-    pub(crate) fn person_before_news(&self) -> bool {
+    /// Whether somebody's words are among the first `count` that wait in a turn that has read
+    /// news: they may change what it is about to say or do.
+    pub(crate) fn person_before_news(&self, count: usize) -> bool {
         let steering = self.steering();
-        steering.only_news && steering.queued.iter().any(|g| g.sent_ms.is_some())
+        let mut queued = steering.queued.iter().take(count);
+        steering.read_news && queued.any(|g| g.from == Voice::Person)
     }
 
     /// Queues a note, which skips the calls that haven't started only when `urgent`. False when
     /// the pending-file reader or another push already took this ID.
     pub fn steer_note(&self, text: &str, id: Option<&str>, urgent: bool) -> bool {
-        self.queue(text.into(), Vec::new(), urgent, id.map(str::to_owned), None)
+        let id = id.map(str::to_owned);
+        self.queue(Voice::Harness, text.into(), Vec::new(), urgent, id, None)
     }
 
     /// An urgent [`Self::steer_note`] that also skips messages and other writes, for news that
@@ -1068,6 +1133,7 @@ impl CancelToken {
     pub fn steer_warning(&self, text: &str, id: &str) -> bool {
         self.push(Guidance {
             text: text.into(),
+            from: Voice::Harness,
             note_id: Some(id.into()),
             pictures: Vec::new(),
             sent_ms: None,
@@ -1078,11 +1144,12 @@ impl CancelToken {
 
     /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
     pub fn note(&self, text: impl Into<String>) {
-        self.queue(text.into(), Vec::new(), false, None, None);
+        self.queue(Voice::Harness, text.into(), Vec::new(), false, None, None);
     }
 
     fn queue(
         &self,
+        from: Voice,
         text: String,
         pictures: Vec<ContentBlock>,
         urgent: bool,
@@ -1091,6 +1158,7 @@ impl CancelToken {
     ) -> bool {
         self.push(Guidance {
             text,
+            from,
             note_id,
             pictures,
             sent_ms,
@@ -1355,6 +1423,7 @@ mod cancelled_model_tests {
             let one = |model: &&str| TriedModel {
                 model: (*model).into(),
                 outcome: "cyber".into(),
+                said: None,
             };
             models.iter().map(one).collect()
         };
@@ -1657,6 +1726,9 @@ pub struct TriedModel {
     /// The category its provider gave ([`ModelError::refusal_category`]), [`Self::NOT_ASKED`] or
     /// [`Self::NOT_LISTED`].
     pub outcome: String,
+    /// Why, in the words that came with its refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 impl TriedModel {
@@ -1669,10 +1741,10 @@ impl TriedModel {
         self.outcome != Self::NOT_LISTED
     }
 
-    /// What became of it, as the agent is told.
+    /// What became of it, as the agent and whoever it writes to are told.
     pub fn describe(&self) -> String {
         let name = model_name(&self.model);
-        match self.outcome.as_str() {
+        let mut what = match self.outcome.as_str() {
             Self::NOT_ASKED => format!("{name}: couldn't take the request"),
             ModelError::NO_CATEGORY => {
                 format!("{name}: blocked, and the provider gave no category")
@@ -1681,7 +1753,11 @@ impl TriedModel {
                 format!("{name}: blocked, category not passed on")
             }
             category => format!("{name}: blocked, category {category}"),
+        };
+        if let Some(said) = &self.said {
+            what.push_str(&format!(", in its own words: “{said}”"));
         }
+        what
     }
 }
 
@@ -1692,6 +1768,7 @@ impl ModelFallback {
         self.tried.push(TriedModel {
             model: std::mem::take(&mut self.to),
             outcome: TriedModel::NOT_ASKED.into(),
+            said: None,
         });
         let tried = self.tried.clone();
         if self.then.is_empty() {
@@ -1701,13 +1778,24 @@ impl ModelFallback {
         (tried, Some(self))
     }
 
-    /// What whoever reads the answer is told, so that no model speaks for another in silence.
+    /// What whoever reads the answer is told, so that no model speaks for another in silence and
+    /// one answer isn't taken for everyone's.
     pub fn label(&self) -> String {
-        format!(
-            "[Answered by {}, because a safety check stopped {}.]",
+        let mut label = format!(
+            "[Answered by {}, because a safety check stopped {}.",
             model_name(&self.to),
             model_name(&self.from)
-        )
+        );
+        let mut asked = self.tried.iter().filter(|t| t.was_listed());
+        if let Some(said) = asked.next().and_then(|first| first.said.as_ref()) {
+            label.push_str(&format!(" It said, in its own words: “{said}”."));
+        }
+        let others: Vec<_> = asked.map(TriedModel::describe).collect();
+        if !others.is_empty() {
+            label.push_str(&format!(" Also asked: {}.", others.join("; ")));
+        }
+        label.push(']');
+        label
     }
 
     /// What the model that stands in is told.
@@ -1885,11 +1973,87 @@ pub enum ModelEvent {
     Stop(StopReason),
 }
 
+/// Why a model refused: its provider's category or code, which it reads as, and what came with it
+/// in words.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Refusal {
+    category: String,
+    said: Option<String>,
+}
+
+// 600: the split of #5653, 2027-01-01, room for a few sentences; a guess, not measured.
+const REASON_LIMIT: usize = 600;
+
+impl Refusal {
+    /// With the provider's or the model's own words, on one line. None leaves it as it is.
+    pub fn saying(mut self, words: &str) -> Self {
+        let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !words.is_empty() {
+            self.said = Some(words.chars().take(REASON_LIMIT).collect());
+        }
+        self
+    }
+
+    /// Every model that was asked with what it answered, in place of this one's own words.
+    pub fn of_all(mut self, tried: &[TriedModel]) -> Self {
+        let asked = || tried.iter().filter(|t| t.was_listed());
+        if asked().any(|t| t.said.is_some()) {
+            let all: Vec<_> = asked().map(TriedModel::describe).collect();
+            self.said = Some(format!("Asked: {}.", all.join("; ")));
+        }
+        self
+    }
+
+    pub fn said(&self) -> Option<&str> {
+        self.said.as_deref()
+    }
+}
+
+impl<S: Into<String>> From<S> for Refusal {
+    fn from(category: S) -> Self {
+        Self {
+            category: category.into(),
+            said: None,
+        }
+    }
+}
+
+impl std::ops::Deref for Refusal {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.category
+    }
+}
+
+impl PartialEq<str> for Refusal {
+    fn eq(&self, category: &str) -> bool {
+        self.category == category
+    }
+}
+
+impl PartialEq<&str> for Refusal {
+    fn eq(&self, category: &&str) -> bool {
+        self.category == *category
+    }
+}
+
+/// Errors are logged this way, and the words are only for those who are told of the refusal.
+impl std::fmt::Debug for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.category)?;
+        match self.said {
+            Some(_) => f.write_str(" with a reason"),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ModelError {
     /// A terminal content decision. The private reason is never part of a public error.
     #[error("the model refused the turn")]
-    Refused(String),
+    Refused(Refusal),
     /// Refused, and there is another model that may take the same request over. Each is asked once.
     /// To everyone further out it is [`Self::Refused`].
     #[error("the model refused the turn")]
@@ -1990,7 +2154,7 @@ impl ModelError {
             code,
             "refusal" | "content_filter" | "content_policy_violation"
         )
-        .then(|| Self::Refused(code.to_string()))
+        .then(|| Self::Refused(code.into()))
     }
 
     /// Outage-class errors where a deterministic non-LLM fallback beats failing the turn.

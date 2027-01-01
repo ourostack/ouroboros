@@ -49,22 +49,51 @@ pub(crate) fn report_in(home: Option<&Path>, daemon: &Daemon, agent: &str, probe
     )
 }
 
+fn installed_tag(
+    auto_update: bool,
+    job: crate::launchd_check::UpdateJob,
+    status: Option<&Value>,
+    local_tag: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    // A different CLI can ask about this agent. Only a matching job ties a health-only
+    // response to this executable; an explicitly unknown build stays unknown.
+    if !auto_update && let Some(status) = status {
+        if status["installed_build_unknown"] == true {
+            return None;
+        }
+        if status.get("installed_engine").is_some()
+            || job != crate::launchd_check::UpdateJob::Loaded
+        {
+            return status["installed_engine"]["version"]
+                .as_str()
+                .map(str::to_owned);
+        }
+    }
+    local_tag()
+}
+
 /// How `ouro-v2` and `ouro` keep themselves up to date on this machine.
 fn add_updates(
     daemon: &Daemon,
     home: Option<&Path>,
+    status: Option<&Value>,
+    update_job: crate::launchd_check::UpdateJob,
     launchctl: launchd::Runner<'_>,
     data: &mut Value,
 ) {
-    let installed = std::env::current_exe()
-        .ok()
-        .and_then(|exe| ouro_daemon::installation::Record::read(&exe))
-        .and_then(|record| record.tag);
+    let auto_update = daemon.bundle().agent.auto_update;
+    let installed = installed_tag(auto_update, update_job, status, || {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| ouro_daemon::installation::Record::read(&exe))
+            .and_then(|record| record.tag)
+    });
     let mut state = crate::auto_update::read_state(home);
     // Only what launchd's job is doing now, not what one that died left there.
     state.restarting = crate::auto_update::restarting(state.clone(), launchctl);
     let update = crate::auto_update::line(
-        daemon.bundle().agent.auto_update,
+        auto_update,
+        update_job,
         installed.as_deref(),
         &state,
         crate::updater::default_install_dir()
@@ -151,8 +180,10 @@ pub(super) fn report_with(
     let unasked = silent
         .as_ref()
         .map(|_| json!({"senses": {"daemon_silent": true}}));
-    imessage_health::extend_doctor(daemon, status.as_ref().or(unasked.as_ref()), &mut data);
-    crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
+    let live = status.as_ref().or(unasked.as_ref());
+    imessage_health::extend_doctor(daemon, live, &mut data);
+    let update_job =
+        crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), home, &mut data);
     crate::push_line_check::extend_doctor(&mut data);
     if let Some(failed) = crate::restart_cli::last_failure(daemon.bundle().root()) {
         if failed.severity == ouro_mind::Severity::Error {
@@ -160,7 +191,7 @@ pub(super) fn report_with(
         }
         crate::doctor_fix::add_findings(&mut data, &[failed]);
     }
-    add_updates(daemon, home, &launchd::system, &mut data);
+    add_updates(daemon, home, live, update_job, &launchd::system, &mut data);
     let held = status.as_ref().map(|s| &s["credentials_held"]);
     let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
     let unoffered: Vec<_> = offers(daemon)
@@ -256,6 +287,14 @@ pub(super) fn report_with(
             data["ok"] = json!(false);
         }
         data["sync"] = sync;
+    }
+    if let Some(opening) =
+        crate::doctor_opening::report(daemon.bundle().root(), daemon.clock().now_ms())
+    {
+        if crate::doctor_opening::line(&opening).is_some_and(|line| !line.ok) {
+            data["ok"] = json!(false);
+        }
+        data["opening"] = opening;
     }
     if let Some(memory) = crate::memory::read() {
         note_memory(&mut data, &memory);
@@ -689,7 +728,12 @@ fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Val
         s["ok"] == true
             || matches!(
                 s["code"].as_str(),
-                Some("sense_sends_unconfirmed" | "sense_message_unanswered" | "sense_answers_slow")
+                Some(
+                    "sense_sends_unconfirmed"
+                        | "sense_message_unanswered"
+                        | "sense_answers_slow"
+                        | "sense_model_rejected"
+                )
             )
     };
     let here = |s: &&mut Value| s["runs_on"].is_null();
@@ -1426,7 +1470,7 @@ fn copies_line(copies: &Value) -> Line {
     }
     let says = says.join("; ");
     let health = of::health(copies);
-    let add = "add a copy on another machine: clone the bundle there, update `ouro`, unlock the agent's vault and run `ouro-v2 up` there (the engine README's \"One agent on several machines\")";
+    let add = "add a copy on another machine: update `ouro` there and run `ouro clone` with that remote (the engine README's \"One agent on several machines\")";
     let Some(problem) = health.problem else {
         let (live, hosts) = (health.live.len(), health.hosts.len());
         return Line::green(
@@ -1565,6 +1609,9 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
             Some("controller_unknown") => "launchd there can't be asked about other jobs",
             Some("address_unproved") => "its address doesn't reach its sense-teams",
             Some("other_bot") => "its sense-teams serves another bot",
+            Some("sense_unhealthy") if w["model_login_rejected"] == true && w["proved"] == true => {
+                "the model provider refuses its sign-in, so messages there go unanswered"
+            }
             Some("sense_unhealthy") => "its sense-teams isn't linked or can't send",
             Some(_) => "its sense-teams' health can't be read",
             None if w["unread"] == true || !w["points_at"].is_string() => "can't read the bot",
@@ -1635,6 +1682,26 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
             ),
             agent,
         ));
+    };
+    // How another machine gets ready for `bot`. One that is set up and only has its model's sign-in
+    // refused needs no setup file. A holder found lost is no way out of its own loss.
+    let another_ready = |bot: &Value| {
+        let refused = words.iter().find(|c| {
+            let w = teams(c);
+            c["alive"] == true
+                && c["machine"] != teams(view)["verdict"]["holder_machine"]
+                && w["bot"] == *bot
+                && w["why"] == "sense_unhealthy"
+                && w["model_login_rejected"] == true
+                && w["proved"] == true
+        });
+        match refused {
+            Some(c) => format!(
+                "renew the model sign-in on {} (the `teams` line of `ouro-v2 doctor` there gives the command)",
+                name(c)
+            ),
+            None => format!("to have another machine ready, {setup}"),
+        }
     };
     let verdict = &teams(view)["verdict"];
     let (looker, holder) = (name(view), text(&verdict["holder"]));
@@ -1814,7 +1881,20 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
             ));
         }
         Some("lost") => {
+            let bot = &teams(view)["bot"];
+            // Its own note may be newer than the look that put it first.
+            let refused = (words.iter())
+                .filter(|c| c["machine"] == verdict["first_machine"])
+                .filter(|c| teams(c)["model_login_rejected"] == true)
+                .find_map(|c| cannot(c, bot));
             let (says, fix) = match verdict["first"].as_str() {
+                Some(first) if refused.is_some() => (
+                    format!(
+                        "{first} was first in line for a handoff, but {}",
+                        refused.unwrap_or_default()
+                    ),
+                    another_ready(bot),
+                ),
                 Some(first) => (
                     format!("{first} is first in line for a handoff"),
                     format!(
@@ -1823,7 +1903,7 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
                 ),
                 None => (
                     "no other copy is ready for a handoff".to_string(),
-                    format!("to have another machine ready, {setup}"),
+                    another_ready(bot),
                 ),
             };
             return Some(red(
@@ -1945,7 +2025,7 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
                 "{held_by} holds it; no other copy is ready for a handoff ({}), so Teams goes dark with it",
                 others.join("; ")
             ),
-            format!("to have another machine ready, {setup}"),
+            another_ready(bot),
             human,
         ));
     }
@@ -2027,6 +2107,21 @@ fn moving_off_a_tunnel_job(copy: &Value, bot_on_it: bool) -> Line {
             ),
             format!(
                 "make {n}'s stable address reach its sense-teams first; leave {job} as it is{leave} until this line says the address works"
+            ),
+        );
+    }
+    if w["model_login_rejected"] == true {
+        let leave = if bot_on_it {
+            "leave the bot and that job as they are until then"
+        } else {
+            "leave that job and the bot where it points until then"
+        };
+        return line(
+            format!(
+                "{n}'s stable address reaches its sense-teams, but the model provider refuses its sign-in, so messages there go unanswered; launchd there still has {job} loaded"
+            ),
+            format!(
+                "renew the sign-in on {n} (the `teams` line of `ouro-v2 doctor` there gives the command) before you go on with the move; {leave}"
             ),
         );
     }
@@ -2997,6 +3092,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     if data["sync"].is_object() {
         out.push(sync_line(&data["sync"]));
     }
+    out.extend(crate::doctor_opening::line(&data["opening"]));
     let detached = data["detached_turns"].as_array().unwrap_or(&empty);
     out.extend(detached.iter().map(detached_line));
     let waits = data["credential_waits"].as_array().unwrap_or(&empty);
@@ -3290,6 +3386,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn health_only_status_keeps_urgent_recovery_only_for_a_matching_install() {
+        use crate::auto_update::{Failure, State, line};
+        use crate::launchd_check::UpdateJob;
+
+        let state = State {
+            failed: Some(Failure {
+                tag: "v2-2.0.3".into(),
+                on: "v2-2.0.2".into(),
+                from: "v2-2.0.1".into(),
+                ..Failure::default()
+            }),
+            ..State::default()
+        };
+        let health = json!({"ok": true, "senses": {}});
+        let read = |job, status: &Value| {
+            let tag = installed_tag(false, job, Some(status), || Some("v2-2.0.2".into()));
+            line(false, job, tag.as_deref(), &state, None)
+        };
+        let red = read(UpdateJob::Loaded, &health);
+        assert!(!red.ok);
+        let fix = red.fix.unwrap();
+        assert!(
+            fix.contains("update --version v2-2.0.1") && fix.contains("wait 7 days"),
+            "{fix}"
+        );
+        assert!(read(UpdateJob::Mismatch, &health).unread);
+        assert!(read(UpdateJob::Loaded, &json!({"installed_build_unknown":true})).unread);
+    }
+
+    #[test]
     fn a_plugin_the_running_daemon_has_is_not_red_while_an_update_waits_to_restart_it() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("ada.ouro");
@@ -3409,7 +3535,21 @@ mod tests {
         let read = |home: &Path| {
             let mut data = json!({"ok": true});
             let no_job = |_: &str, _: &[&str]| Err("no such job".to_string());
-            add_updates(&daemon, Some(home), &no_job, &mut data);
+            add_updates(
+                &daemon,
+                Some(home),
+                None,
+                crate::launchd_check::UpdateJob::Missing,
+                &no_job,
+                &mut data,
+            );
+            assert_eq!(data["auto_update"]["unread"], true);
+            assert!(
+                data["auto_update"]["says"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no LaunchAgent plist")
+            );
             (data["ok"].clone(), data["auto_update_ouro"]["ok"].clone())
         };
         assert_eq!(read(failed.path()), (json!(false), json!(false)));
@@ -6204,6 +6344,90 @@ for line in sys.stdin:
             two.says,
             "the bot points at an address more than one copy offers"
         );
+    }
+
+    #[test]
+    fn the_teams_bot_line_says_when_a_copys_model_refuses_its_sign_in() {
+        let copy = |name: &str, teams: Value| {
+            json!({"machine": format!("m-{name}"), "name": name, "here": name == "mini",
+                "alive": true, "seen_s_ago": 5, "teams": teams})
+        };
+        let refused = |points_at: &str, why: &str, controller: &str, kind: &str| {
+            json!({"bot": "b1", "offers": "a-mini", "proved": true, "points_at": points_at,
+                "why": why, "model_login_rejected": true, "controller": controller,
+                "verdict": {"kind": kind}})
+        };
+        let line = |copies: Value| teams_bot_line(&copies).unwrap();
+        let studio = copy(
+            "studio",
+            json!({"bot": "b1", "offers": "a-studio", "proved": true, "points_at": "a-mini",
+                "controller": "none", "verdict": {"kind": "held", "holder": "mini",
+                "holder_machine": "m-mini", "answers": true}}),
+        );
+        let holds = refused("a-mini", "sense_unhealthy", "none", "here");
+        let red = line(json!([copy("mini", holds.clone()), studio.clone()]));
+        assert!(!red.ok);
+        assert!(
+            red.says
+                .starts_with("mini (here) holds it, but the model provider refuses its sign-in"),
+            "{}",
+            red.says
+        );
+        // A standby in that state has its setup file already, whether the holder works or is lost.
+        let mut standby = holds.clone();
+        standby["points_at"] = json!("a-studio");
+        standby["verdict"] = json!({"kind": "held", "holder": "studio",
+            "holder_machine": "m-studio", "answers": true});
+        let mut holder = studio;
+        holder["teams"]["points_at"] = json!("a-studio");
+        holder["teams"]["verdict"] = json!({"kind": "here"});
+        let waits = line(json!([copy("mini", standby.clone()), holder]));
+        standby["verdict"] = json!({"kind": "lost", "holder": "studio",
+            "holder_machine": "m-studio", "looks": 3});
+        let mut dead = holder;
+        dead["alive"] = json!(false);
+        let lost = line(json!([copy("mini", standby.clone()), dead.clone()]));
+        // Named by a look from before it was refused.
+        standby["verdict"]["first"] = json!("mini");
+        standby["verdict"]["first_machine"] = json!("m-mini");
+        let stale = line(json!([copy("mini", standby), dead]));
+        assert!(!stale.says.contains("is first in line"), "{}", stale.says);
+        for down in [&lost, &stale] {
+            assert!(down.says.starts_with("Teams is down"), "{}", down.says);
+        }
+        for red in [waits, lost, stale] {
+            assert!(!red.ok);
+            let fix = red.fix.unwrap();
+            assert!(fix.starts_with("renew the model sign-in on mini"), "{fix}");
+        }
+        // Its sends or its link failing is another fault, and the first to fix.
+        let mut both = holds;
+        both["proved"] = json!(false);
+        both["unproved"] = json!("sense_unhealthy");
+        let red = line(json!([copy("mini", both)]));
+        assert!(
+            red.says.contains("isn't linked or can't send"),
+            "{}",
+            red.says
+        );
+
+        // Nobody is told to cut over to a copy that would answer nobody, or to finish such a move.
+        for (points_at, kind) in [("a-tunnel", "unclaimed"), ("a-mini", "here")] {
+            let moving = refused(points_at, "other_controller", "v1", kind);
+            let red = line(json!([copy("mini", moving)]));
+            assert!(!red.ok);
+            assert!(
+                red.says.contains("refuses its sign-in"),
+                "{kind}: {}",
+                red.says
+            );
+            let fix = red.fix.unwrap();
+            assert!(fix.starts_with("renew the sign-in on mini (here)"), "{fix}");
+            assert!(
+                !fix.contains("retire") && !fix.contains("point the bot at"),
+                "{fix}"
+            );
+        }
     }
 
     #[test]

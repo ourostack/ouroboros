@@ -1174,7 +1174,8 @@ impl ArcStore {
             let asked = |row: &str| {
                 format!(
                     "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
-                     '$.stepped', '$.stalls', '$.spared', '$.unstepped', '$.alive_ms')"
+                     '$.stepped', '$.stalls', '$.spared', '$.unstepped', '$.alive_ms', \
+                     '$.read_failed', '$.shown_to', '$.let_go')"
                 )
             };
             let sql = format!(
@@ -1221,8 +1222,55 @@ impl ArcStore {
         })
     }
 
+    /// Records the failed messages shown by this attempt, replacing an earlier attempt's list.
+    /// They stay pending until the reader completes.
+    pub fn note_failed_turns(&self, reader: &str, keys: &[String]) -> Result<()> {
+        self.transaction(|tx| {
+            let turn = load_turn(tx, reader)?.ok_or_else(|| ArcError::NotFound {
+                kind: "turn_attempts".into(),
+                id: reader.into(),
+            })?;
+            if turn.status != TurnStatus::Running {
+                return Err(ArcError::Invalid {
+                    what: "failed messages reader",
+                    detail: format!("`{reader}` is not running"),
+                });
+            }
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.read_failed', json(?2))
+                 WHERE idempotency_key = ?1",
+                params![reader, serde_json::to_string(keys)?],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Ties the failed messages shown to `reader` to `approval`, which it now waits for, so that
+    /// its end doesn't settle them: those of its list, and those tied to an earlier approval.
+    pub fn hold_failed_turns(&self, reader: &str, approval: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.shown_to', \
+                 json_object('turn', ?1, 'approval', ?2)) \
+                 WHERE idempotency_key IN (SELECT t.inbound_key FROM turn_attempts t \
+                 WHERE t.status = 'pending' AND t.last_error IS NOT NULL) \
+                 AND (json_extract(payload, '$.shown_to.turn') = ?1 OR idempotency_key IN \
+                 (SELECT f.value FROM inbound_journal r, json_each(r.payload, '$.read_failed') f \
+                 WHERE r.idempotency_key = ?1))",
+                [reader, approval],
+            )?;
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_remove(payload, '$.read_failed') \
+                 WHERE idempotency_key = ?1",
+                [reader],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Settles a turn: `running` once its attempt is done, or `pending` when recovery finds
     /// the turn already answered and it must not run again. Terminal turns stay as they are.
+    /// Failed messages it read are settled in the same transaction, unless retried meanwhile.
     pub fn complete_turn(&self, inbound_key: &str) -> Result<()> {
         self.transaction(|tx| {
             let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
@@ -1245,7 +1293,23 @@ impl ArcStore {
                 turn.attempts,
                 None,
                 None,
-            )
+            )?;
+            let failed = tx
+                .conn()
+                .prepare(
+                    "SELECT t.inbound_key, t.attempts FROM turn_attempts t
+                     JOIN inbound_journal i ON i.idempotency_key = ?1
+                     JOIN json_each(i.payload, '$.read_failed') f ON f.value = t.inbound_key
+                     WHERE t.status = 'pending' AND t.last_error IS NOT NULL",
+                )?
+                .query_map([inbound_key], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for (key, attempts) in failed {
+                set_turn(tx, &key, TurnStatus::Abandoned, attempts, None, None)?;
+            }
+            Ok(())
         })
     }
 
@@ -1427,6 +1491,32 @@ impl ArcStore {
         let ours =
             "t.status = 'running' AND (t.machine_id IS NULL OR ?1 IS NULL OR t.machine_id = ?1)";
         self.transaction(|tx| spare_attempts(tx, ours, here.as_deref()))
+    }
+
+    /// Notes that the running attempt of turn `inbound_key` left between two steps, so that the
+    /// next attempt knows nothing of it was cut off.
+    pub fn note_let_go(&self, inbound_key: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.let_go', t.attempts) \
+                 FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1",
+                params![inbound_key],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether [`Self::note_let_go`] was the last word on turn `inbound_key`. It says so once: a
+    /// later attempt may be cut off like any other.
+    pub fn take_let_go(&self, inbound_key: &str) -> Result<bool> {
+        self.transaction(|tx| {
+            let taken = tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_remove(payload, '$.let_go') \
+                 WHERE idempotency_key = ?1 AND json_extract(payload, '$.let_go') IS NOT NULL",
+                params![inbound_key],
+            )?;
+            Ok(taken > 0)
+        })
     }
 
     /// The turns of `session` keyed `<session>:<when>` that were cut off and wait to run again,
@@ -2388,7 +2478,7 @@ impl ArcStore {
         })
     }
 
-    /// Whether the sense said that only part of the message sent under `key` arrived.
+    /// Whether the message sent under `key`, now `unknown`, is known not to have arrived whole.
     pub fn arrived_in_part(&self, key: &str) -> Result<bool> {
         let sql = "SELECT body FROM runtime_blobs WHERE key = 'send-check:' || ?1";
         let note = self.find_payload(sql, &[key])?;

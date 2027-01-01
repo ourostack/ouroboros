@@ -10,8 +10,9 @@
 use crate::outbound_record::{TakenSends, hide_sessions};
 use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
+use ouro_core::cut::cut;
 use ouro_core::turn::{
-    CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT, WROTE_CALL_PROMPT,
+    CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, LET_GO, THOUGHT_ONLY_PROMPT, WROTE_CALL_PROMPT,
 };
 use ouro_core::{ContentBlock, Message, Role, Trust};
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
@@ -129,8 +130,8 @@ pub(crate) fn calls_of(daemon: &Daemon, session: &str, key: &str) -> Option<Vec<
 
 fn shown(daemon: &Daemon, tool: &str, input: &serde_json::Value) -> String {
     let input = ouro_core::deed(tool, input).to_string();
-    let input: String = input.chars().take(RECENT_TEXT_CHARS).collect();
-    daemon.redactor().redact(&format!("{tool} {input}"))
+    let call = daemon.redactor().redact(&format!("{tool} {input}"));
+    cut(&call, tool.chars().count() + 1 + RECENT_TEXT_CHARS)
 }
 
 /// The chat `req` answers. An approval given from the CLI names none, but its session does.
@@ -170,13 +171,16 @@ fn chat_history(arc: &ArcStore, bundle_root: &Path, session: &str) -> Result<Vec
 
 /// The last [`RECENT_INBOUND`] messages from others and [`RECENT_OUTBOUND`] from the agent in
 /// `messages`, oldest first, each `- <when>, <who>: <text>`. Times come from each user turn's
-/// `time_utc:` evidence; the agent's reply carries the time of the turn it answered.
+/// `time_utc:` evidence; the agent's reply carries the time of the turn it answered. Each side's
+/// latest are picked apart from the other's, so a line says where messages between them are left
+/// out: without it, an answer seems to follow a question it never answered.
 pub fn render_recent_exchange(session: &str, messages: &[Message], now_ms: u64) -> String {
     let said = plain_messages(messages, None);
     let keep = |from_agent: bool, n: usize| -> Vec<usize> {
         let mut idx: Vec<usize> = (0..said.len())
             .filter(|&i| said[i].from_agent == from_agent)
             .collect();
+        // told: a line where they were says how many
         idx.drain(..idx.len().saturating_sub(n));
         idx
     };
@@ -189,8 +193,15 @@ pub fn render_recent_exchange(session: &str, messages: &[Message], now_ms: u64) 
         );
     }
     let mut out = format!("Recent exchange in this chat ({session}), oldest first:");
+    let mut next = 0;
     for i in shown {
         let s = &said[i];
+        match i - next {
+            0 => {}
+            1 => out.push_str("\n- (1 message not shown)"),
+            n => out.push_str(&format!("\n- ({n} messages not shown)")),
+        }
+        next = i + 1;
         if s.has_send_header {
             out.push_str(&format!("\n- {}", one_line(&s.text)));
             continue;
@@ -285,7 +296,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
             })
             .collect();
         let mut words = text.join(" ");
-        if let Some(steer) = words.strip_prefix(ouro_core::waiting::NOT_SENT) {
+        if let Some(steer) = ouro_core::waiting::after_unsent(&words) {
             // The text before it reached no one.
             out.pop();
             words = steer.trim().into();
@@ -399,6 +410,7 @@ fn harness_wrote(text: &str) -> bool {
         CUT_CALL_PROMPT,
         WROTE_CALL_PROMPT,
         GO_ON,
+        LET_GO,
         ouro_mind::now::NEWS_PREFIX,
         crate::outbound_record::NOTE_PREFIX,
         crate::outbound_record::UNSAVED_PREFIX,
@@ -529,7 +541,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, r
     let handed_back = |m: &Message| {
         m.content.iter().any(|b| {
             matches!(b, ContentBlock::Text { text, .. }
-                if text.starts_with(ouro_core::waiting::NOT_SENT))
+                if ouro_core::waiting::after_unsent(text).is_some())
         })
     };
     let back: Vec<bool> = (1..=turn.len())
@@ -566,7 +578,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, r
                 ContentBlock::Text { text, .. } if sends.holds(text) => true,
                 ContentBlock::Text { text, .. } if !harness_wrote(text) => {
                     *text = without_notes(spoken(text));
-                    !text.trim().is_empty() && !text.starts_with(ouro_core::waiting::NOT_SENT)
+                    !text.trim().is_empty() && ouro_core::waiting::after_unsent(text).is_none()
                 }
                 ContentBlock::Media { .. } => true,
                 ContentBlock::ToolResult { .. } => retry,
@@ -814,13 +826,7 @@ fn evidence_of(block: &str) -> (Option<u64>, Option<String>, Option<String>) {
 /// [`RECENT_TEXT_CHARS`] characters.
 fn one_line(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let flat = neutralize_turn_context_tags(&flat).into_owned();
-    if flat.chars().count() <= RECENT_TEXT_CHARS {
-        return flat;
-    }
-    let mut cut: String = flat.chars().take(RECENT_TEXT_CHARS - 1).collect();
-    cut.push('…');
-    cut
+    cut(&neutralize_turn_context_tags(&flat), RECENT_TEXT_CHARS)
 }
 
 #[cfg(test)]
@@ -973,6 +979,8 @@ mod tests {
             Message::assistant_text("4."),
             Message::user_text(ouro_core::waiting::NOT_SENT),
             Message::user_text(THOUGHT_ONLY_PROMPT),
+            Message::assistant_text("At 5."),
+            Message::user_text(ouro_core::waiting::OVERTAKEN),
             Message::user_text(CUT_CALL_PROMPT),
             Message::assistant_text("NO_REPLY"),
         ];
@@ -1081,7 +1089,12 @@ mod tests {
         }
         history.push(Message::user_text("no evidence here"));
         let text = render_recent_exchange("teams:c", &history, t0());
-        let lines: Vec<&str> = text.lines().skip(1).collect();
+        let (gaps, lines): (Vec<&str>, Vec<&str>) = text
+            .lines()
+            .skip(1)
+            .partition(|l| l.ends_with(" not shown)"));
+        assert_eq!(gaps, ["- (35 messages not shown)"]);
+        assert!(text.contains("not shown)\n- 3 min ago"), "{text}");
         assert_eq!(lines.len(), RECENT_INBOUND + RECENT_OUTBOUND);
         assert!(lines[0].contains("you: answer 17"));
         assert!(lines[1].contains("Ari: ask 18"));
@@ -1093,6 +1106,19 @@ mod tests {
         }
         assert!(text.contains('…'));
         assert!(text.chars().count() < 2_400);
+    }
+
+    #[test]
+    fn says_where_messages_between_those_shown_are_left_out() {
+        let ask = |text: &str| inbound("Ari", t0(), text);
+        let answer = Message::assistant_text;
+        let mut history = vec![answer("Yes, at 7."), ask("And the wine?")];
+        history.extend((0..RECENT_INBOUND).map(|i| ask(&format!("more {i}"))));
+        let text = render_recent_exchange("teams:c", &history, t0());
+        assert!(
+            text.contains("you: Yes, at 7.\n- (1 message not shown)\n"),
+            "{text}"
+        );
     }
 
     /// A turn's messages: its opening, a step that looks something up and writes to the chat, and

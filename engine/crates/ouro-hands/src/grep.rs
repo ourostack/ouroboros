@@ -285,7 +285,7 @@ pub(crate) fn grep(place: &Place, input: &Value, ctx: &ToolContext) -> Result<St
         None => canonical.clone(),
     };
     if !base.exists() {
-        return Err(not_found(place, ctx.trust, requested.unwrap_or(".")));
+        return Err(not_found(place, ctx, requested.unwrap_or(".")));
     }
     let filter = match input.get("glob").and_then(Value::as_str) {
         Some(g) if !g.trim().is_empty() => Some(NameFilter::new(g)?),
@@ -295,7 +295,7 @@ pub(crate) fn grep(place: &Place, input: &Value, ctx: &ToolContext) -> Result<St
     let (files, walk_capped) = if explicit {
         (vec![base.clone()], false)
     } else {
-        files_under(place, ctx.trust, &base)
+        files_under(place, ctx, &base)
     };
     let search = Search {
         root: &canonical,

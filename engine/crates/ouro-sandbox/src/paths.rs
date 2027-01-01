@@ -41,6 +41,7 @@ pub fn open_plain(path: &Path) -> std::io::Result<std::fs::File> {
 
 pub struct ResolvedPaths {
     pub read: Vec<PathBuf>,
+    pub list: Vec<PathBuf>,
     pub write: Vec<PathBuf>,
 }
 
@@ -76,6 +77,7 @@ pub fn resolve(spec: &SandboxSpec) -> Result<ResolvedPaths, SandboxError> {
     read.extend(write.iter().cloned());
     Ok(ResolvedPaths {
         read: dedup(read),
+        list: dedup(all(&spec.list_paths)?),
         write: dedup(write),
     })
 }

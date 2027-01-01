@@ -141,9 +141,10 @@ HOOK_NOTE = "Owner note from a hook: travelling this week."
 # Scenario M: the Markdown markers its reply holds before `sense-imessage` formats it for a phone,
 # and none after (the reply has no `#` of its own, so any `#` left is a heading marker).
 MARKDOWN_MARKERS = ("#", "**", "](")
-# Scenario N: how long the tool goes on after the friend's second message. Older versions answered it
-# from a second turn within a minute (ouroboros#5463).
-BUSY_SECONDS = 120.0
+# Scenario N: how long the look-up runs, and how soon each message is answered meanwhile. Both are
+# ouroboros#5551's: a read that takes 90 s, and a first word within 15.
+LOOK_SECONDS = 90.0
+FIRST_WORD_SECONDS = 15.0
 # How soon a text is answered while a job works (AE). Ari asked on 2026-12-29 that slow replies be
 # fixed first; ouroboros#4683 reads that as seconds, and this leaves room for a busy runner.
 ANSWER_WHILE_WORKING_SECONDS = 15.0
@@ -3993,49 +3994,68 @@ def scenario_m(ctx: Context) -> ScenarioResult:
 
 def scenario_n(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("N", TITLES["N"])
-    ask, second = "Tell me when the photo archive is copied.", "what time's the van?"
+    ask, second = "Is the photo archive copied yet?", "what time's the van?"
     note = "The van comes at 15:40."
-    answer = f"The photo archive is copied. {note}"
+    first = "Not that I've heard. I'm checking it now."
+    last = "It is now: every photo is copied."
+    hello, hi = "Hi, it's Alex.", "Hi Alex!"
+    to = {"sense": "imessage", "conversation_id": CHAT_GUID}
+    keys = [imessage_turn_key(guid) for guid in ("li-n-1", "li-n-2")]
     with World("N", ctx) as w:
         w._run.mkdir(w.bundle / "notes")
         (w.bundle / "notes" / "van.md").write_text(note + "\n")
         copied = w.root / "copied"
         # A look-up that is slow: work this long would be handed off, as in AE.
+        w._run.mkdir(w.root / "mcp")
         w.set_agent_setting("mcpServers", {MCP_SERVER: write_mcp_server(w.root / "mcp")})
+        w.model.add_rule("back", when_user_says("What you were still looking up is back"), Reply(
+            tool_name="send_message", tool_args={**to, "text": last}))
+        w.model.add_rule("told", when_tool_returns('"delivered"'), Reply(text="Told them."))
+        w.model.add_rule("hello", when_user_ends_with(hello), Reply(text=hi))
         w.model.add_rule("ask", when_user_ends_with(ask), Reply(
-            tool_name=MCP_TOOL, tool_args={"until": str(copied)}))
-        w.model.add_rule("noted", when_tool_returns(note), Reply(text=answer))
-        w.model.add_rule("copied", lambda _: True, Reply(
+            tool_name="find_tools", tool_args={"need": "ping the pinger"}))
+        w.model.add_rule("look", when_tool_returns(FOUND_MCP_TOOL), Reply(
+            tool_name="use_tool", tool_args={"name": MCP_TOOL, "input": {"until": str(copied)}}))
+        w.model.add_rule("still", when_tool_returns("Still looking."), Reply(text=first))
+        w.model.add_rule("van", when_user_ends_with(second), Reply(
             tool_name="read_file", tool_args={"path": "notes/van.md"}))
+        w.model.add_rule("noted", when_tool_returns(note), Reply(text=note))
         def said() -> List[str]:
-            return [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"]
+            return [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent" and b.text != hi]
+        def seconds_to(guid: str, text: str) -> Optional[float]:
+            w.deliver(guid, ask if guid == "li-n-1" else second)
+            wrote = time.monotonic()
+            heard = wait_until(lambda: w.bb.agent_bubbles_with(text), 2 * FIRST_WORD_SECONDS)
+            return round(time.monotonic() - wrote, 1) if heard else None
         w.start()
-        w.deliver("li-n-1", ask)
-        asked = wait_until(lambda: w.model.asked(ask), 30)
-        w.deliver("li-n-2", second)
-        time.sleep(BUSY_SECONDS)
-        meanwhile = said()
-        asked_meanwhile = [q.rule for q in w.model.requests_where(lambda _: True)]
-        busy = w.turn_status(imessage_turn_key("li-n-1"))
-        copied.touch()
-        done = wait_until(lambda: w.bb.agent_bubbles_with(answer), 45)
-        settled = [w.wait_turn_settled(imessage_turn_key(guid)) for guid in ("li-n-1", "li-n-2")]
+        # The first turn after a start waits for the tool servers to come up, now and then for 10 s.
+        # Scenario A has that wait; this one is about the look-up.
+        w.deliver("li-n-0", hello)
+        w.wait_turn_settled(imessage_turn_key("li-n-0"))
+        try:
+            began = time.monotonic()
+            waits = [seconds_to("li-n-1", first), seconds_to("li-n-2", note)]
+            settled = [w.wait_turn_settled(key) for key in keys]
+            time.sleep(max(0.0, LOOK_SECONDS - (time.monotonic() - began)))
+            meanwhile = said()
+        finally:
+            copied.touch()
+        done = wait_until(lambda: w.bb.agent_bubbles_with(last), 45)
         time.sleep(GRACE_SECONDS)
         sees = said()
         rules = [q.rule for q in w.model.requests_where(lambda _: True)]
-        told = [q for q in w.model.requests_where(lambda q: q.rule == "copied")
-                if any(second in text for text in q.all_texts())]
-        r.metrics.update({"person_sees": sees, "model_calls": rules})
-        r.check("the_tool_was_still_running", asked and busy not in (None, "completed"),
-                f"the first turn was {busy!r} after {BUSY_SECONDS:g}s")
-        r.check("nobody_answers_beside_it", meanwhile == [] and asked_meanwhile == ["ask"],
-                f"while the tool ran they saw {meanwhile!r}, and the model was asked "
-                f"{asked_meanwhile!r}")
-        r.check("the_running_turn_reads_it", told, "the first turn read the second message once "
-                "the tool had answered" if told else "the first turn never saw the second message")
-        r.check("both_are_answered_once", done and all(settled) and sees == [answer]
-                and rules == ["ask", "copied", "noted"],
-                f"they saw {sees!r}, the model was asked {rules!r}, and the turns settled {settled}")
+        told = [q for q in w.model.requests_where(lambda q: q.rule == "back")
+                if any("pong-1" in text and ask in text for text in q.all_texts())]
+        r.metrics.update({"seconds_to_first_word": waits[0], "seconds_to_second_answer": waits[1],
+                          "person_sees": sees, "model_calls": rules})
+        for check, wait in zip(("the_first_word_comes_in_seconds", "so_does_the_next_answer"), waits):
+            r.check(check, wait is not None and wait <= FIRST_WORD_SECONDS,
+                    f"it came after {wait}s" if wait is not None else "it never came")
+        r.check("the_look_was_still_running", all(settled) and meanwhile == [first, note],
+                f"after {LOOK_SECONDS:g}s of it both turns had settled {settled} and they had seen "
+                f"{meanwhile!r}")
+        r.check("what_it_found_is_told_once", done and len(told) == 1 and sees == [first, note, last],
+                f"the look's answer reached the model {len(told)} times, and they saw {sees!r}")
     return r
 
 
@@ -6299,7 +6319,7 @@ TITLES = {
     "K": "The doctor counts work in flight, then finds nothing left to repair",
     "L": "Edits to the psyche and hooks reach the next turn without a restart",
     "M": "A Markdown reply reads cleanly on a phone, and a tapback wakes no reply",
-    "N": "A friend who writes while a tool runs for minutes gets one answer, from the turn that runs",
+    "N": "A look-up that takes minutes keeps nobody waiting for a first word, and still reports once",
     "O": "A rate limit, then a stream cut mid-tool-call, never run a partial call or lose the answer",
     "P": "An MCP server that crashes after a call is restarted by the next one, in the same ouro-v2",
     "R": "doctor --fix previews, then makes, exactly the repairs a restored bundle needs",

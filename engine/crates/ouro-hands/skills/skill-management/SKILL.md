@@ -54,6 +54,9 @@ Frontmatter rules, enforced strictly:
 
 - Make the description trigger-oriented: say when to use the skill ("Use when
   ..."), not what the skill is.
+- Put the words that tell it from other skills first. Your instructions show
+  about 45 characters of a description, without its "Use when"; `find_tools`
+  gives the rest.
 - One job per skill. If the body needs "or", split it in two.
 - Put the steps an agent would otherwise get wrong first; leave out what any
   agent already knows.

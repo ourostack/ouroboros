@@ -1926,8 +1926,8 @@ impl BackgroundScheduler {
         );
     }
 
-    /// Runs the turn of a claimed task and settles the task by how it went. False when its session
-    /// turned out busy and the claim was released.
+    /// Runs the turn of a claimed task and settles the task by how it went. False when no turn
+    /// ran: its session was busy and the claim was released, or it had nothing left to tell.
     fn run_task(
         &self,
         arc: &ArcStore,
@@ -1935,6 +1935,20 @@ impl BackgroundScheduler {
         now_ms: u64,
         report: &mut TickReport,
     ) -> bool {
+        let unanswered = claimed.task.id.starts_with(ouro_arc::UNANSWERED_WAKE);
+        if unanswered {
+            let (id, claim) = (&claimed.task.id, &claimed.claim_token);
+            match self.daemon.unanswered_prompt(arc, id, claim) {
+                Ok(Some(prompt)) => claimed.task.prompt = prompt,
+                Ok(None) => return false,
+                Err(e) => {
+                    report.errors.push(e.to_string());
+                    let released = arc.release_scheduled_task_claim(&claimed);
+                    report.errors.extend(released.err().map(|e| e.to_string()));
+                    return false;
+                }
+            }
+        }
         // A peer that changed its key since the task was made is reached at its DID now.
         let root = self.daemon.bundle().root();
         let address = |conv: &str| BundleFriends::new(root).current_did(conv);
@@ -2075,6 +2089,7 @@ impl BackgroundScheduler {
         let mut wrote = None;
         let mut failed = None;
         let mut no_result = false;
+        let (mut category, mut tried) = (None, Vec::new());
         let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
             .daemon
             .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
@@ -2082,6 +2097,8 @@ impl BackgroundScheduler {
             Ok(Some(r)) => {
                 let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
                 let paid = report_is_paid_turn(&r);
+                category.clone_from(&r.refusal_code);
+                tried = hand_off::redacted(r.models_tried.clone(), &self.daemon.redactor());
                 if job.is_some() && r.status != "duplicate" {
                     wrote = Some(self.daemon.redactor().redact(&r.text));
                 }
@@ -2191,9 +2208,11 @@ impl BackgroundScheduler {
             if outcome_str == "refused" {
                 return ReminderVerdict::Undelivered {
                     why: "the model refused the turn".into(),
-                    diagnostic:
-                        "The model refused this reminder. Check what is still owed. Don't retry it."
-                            .into(),
+                    diagnostic: format!(
+                        "The model refused this reminder, so nobody has seen to it. Check what is \
+                         still owed, and see to that another way. {}",
+                        hand_off::NOT_AGAIN
+                    ),
                 };
             }
             // As the store has it, for a daemon that stopped before it settled the task.
@@ -2451,11 +2470,23 @@ impl BackgroundScheduler {
                         (_, _, other) => Some(format!("its turn ended `{other}`")),
                     };
                     let waits = stopped.is_none() && waiting_on.is_some();
+                    let refusal = hand_off::Refusal {
+                        model: self
+                            .daemon
+                            .live_lanes()
+                            .agent
+                            .lane(req.lane)
+                            .model
+                            .clone()
+                            .unwrap_or_default(),
+                        category,
+                        tried,
+                    };
                     let went = Went {
                         key: &key,
                         text: wrote.as_deref(),
                         stopped,
-                        refused: outcome_str == "refused",
+                        refused: (outcome_str == "refused").then_some(refusal),
                         waits,
                         again: again.is_some(),
                     };
@@ -2474,15 +2505,22 @@ impl BackgroundScheduler {
                     report.errors.push(e);
                 }
                 let settled = match again {
-                    Some(at_ms) => arc.retry_scheduled_task(id, claim, at_ms).map(|_| ()),
+                    Some(at_ms) => arc
+                        .retry_scheduled_task(id, claim, at_ms)
+                        .map_or_else(|e| Err(e.into()), |_| Ok(())),
+                    None if unanswered => {
+                        let stopped = outcome_str == "cancelled";
+                        (self.daemon).unanswered_told(arc, &key, id, claim, stopped)
+                    }
                     None => match tell() {
                         Ok(()) => arc
                             .complete_scheduled_task(id, claim, &task_outcome)
-                            .map(|_| ()),
+                            .map_or_else(|e| Err(e.into()), |_| Ok(())),
                         // Still due, so the next pass tells of it.
                         Err(e) => {
                             report.errors.push(e.to_string());
-                            arc.release_scheduled_task_claim(&claimed).map(|_| ())
+                            arc.release_scheduled_task_claim(&claimed)
+                                .map_or_else(|e| Err(e.into()), |_| Ok(()))
                         }
                     },
                 };
@@ -2700,6 +2738,7 @@ impl BackgroundScheduler {
     ) -> usize {
         if self.daemon.is_paused()
             || self.daemon.stopping.is_cancelled()
+            || self.daemon.leaving.is_cancelled()
             || !self.habit_unchanged_since_listed(arc, rec)
             || arc
                 .habit_due(rec, self.daemon.clock().now_ms())
@@ -2950,14 +2989,16 @@ pub struct SchedulerHandle {
 }
 
 impl SchedulerHandle {
+    /// Has the scheduler start nothing more, without waiting for the turns it started.
+    pub fn ask_to_stop(&self) {
+        let (lock, cvar) = &*self.stop_pair;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cvar.notify_all();
+    }
+
     /// Signals the background scheduler thread to stop immediately and joins it.
     pub fn stop(&self) {
-        let (lock, cvar) = &*self.stop_pair;
-        {
-            let mut stopped = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            *stopped = true;
-            cvar.notify_all();
-        }
+        self.ask_to_stop();
         let handle = self
             .thread
             .lock()
@@ -3283,7 +3324,12 @@ impl HabitRunner for LiveHabitRunner {
             observer,
         );
         own_jobs.end(&history);
-        handed_off.end(&history, outcome.as_ref(), self.clock.now_ms());
+        handed_off.end(
+            &history,
+            outcome.as_ref(),
+            (&cfg.model, deps.cancel),
+            self.clock.now_ms(),
+        );
         let outcome = outcome.map_err(|e| e.to_string())?;
         let new_gen = persist_session_history_cas(
             &self.store,

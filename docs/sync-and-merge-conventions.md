@@ -35,6 +35,8 @@ The [queue rebases](https://github.com/ourostack/ouroboros/rules/28263131): it r
 
 **Check that the last push was yours.** Agents share a GitHub account, so a commit under its name can be another agent's. Yours is the newest `update by push` in `git reflog show --format='%H %gs' refs/remotes/origin/<branch>`, it's also in the log of the local branch you pushed it from (`git reflog show --format=%H <local branch>`), and `git ls-remote origin <branch>` still shows it. A commit you only fetched isn't yours. Worktrees of one clone share these logs, so they confirm a push you know this session, or the one it continues, made. If you can't tell, or somebody else is working on the branch, [open a replacement](#replacement).
 
+**Or hold its claim after an offer.** The merge keeper offers a conflicting pull request when nobody is on it, and the claim keeps others off, so whoever holds it may rebase the branch. Right after you claim, read which commit the branch is at (`git ls-remote origin <branch>`), start from that one, and use it below wherever a step names the commit you last pushed. Never use one you fetched later: if somebody has pushed since, GitHub has to refuse your push.
+
 1. **Fetch:** `git fetch origin`. Start with nothing uncommitted, on a branch whose history still holds the commit you last pushed. The old tip stays in `git reflog show <branch>`.
 2. **Join the commits if a replay can't work:** the branch merged `main`, or one commit undoes what another did. This keeps the files as they are, in one commit: `git reset --soft "$(git merge-base HEAD origin/main)" && git commit -m "<what the pull request does>"`. Keep every author's credit.
 3. **Rebase:** `git rebase --no-update-refs origin/main`. Settle each conflict so that both sides' intent stays, then `GIT_EDITOR=true git rebase --continue` until it's finished.
@@ -42,7 +44,9 @@ The [queue rebases](https://github.com/ourostack/ouroboros/rules/28263131): it r
 5. **Push the branch by name, never `HEAD`:** `git push --force-with-lease=<branch>:<full SHA you last pushed> origin <branch>`. In an unfinished rebase `HEAD` holds only what has been replayed so far, so pushing it would drop the rest or empty the pull request. If you settled the conflict on another branch, push that one: `origin <other>:<branch>`.
 6. **See that it will merge:** `gh ouro-pr status <number>`. If nothing is set to merge it, run `gh ouro-pr merge <number>`.
 
-**If the push is refused because the pull request is still queued,** wait until it has left the queue. Settle the conflict on another branch meanwhile if you like. **If the lease is refused as stale,** see whether the pull request has merged or your own push already landed. If not, somebody else has pushed: don't point the lease at their commit. Keep their work and open a replacement.
+**If the push is refused because the pull request is still queued,** wait until it has left the queue. Settle the conflict on another branch meanwhile if you like. **If the lease is refused as stale,** see whether the pull request has merged or your own push already landed. If not, somebody else has pushed: don't point the lease at their commit. Unless they only rebased your branch, keep their work and open a replacement.
+
+**If whoever claimed it rebased your branch,** the conflict is settled and your commits are still in your clone. Run `git fetch origin`, then `git rebase --onto origin/<branch> <the commit you last pushed>`, which brings over only what you hadn't pushed, and push normally.
 
 Never rewrite `main`, a release branch or a branch somebody else is working on.
 

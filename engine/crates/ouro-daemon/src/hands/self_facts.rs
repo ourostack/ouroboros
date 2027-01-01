@@ -132,7 +132,7 @@ pub(crate) fn who_can_reach(policy: &PolicyEngine) -> Value {
             "read_private_notes_and_other_chats": ctx.needs_own("any").is_ok(),
             "run_commands": match trust {
                 Trust::Family => "yes, on the whole machine, like its owner",
-                _ if changes => "yes, in a sandbox with no network and no keychain; of the agent's own folder it reads only `skills` and files sent in that chat",
+                _ if changes => "yes, in a sandbox with no network and no keychain; of the agent's own folder it reads only `skills`, files sent in that chat and folders opened to it (`open_folder` lists them)",
                 _ => "no",
             },
             "tools_marked_for_approval": match allows(Effect::Consequential, true) {

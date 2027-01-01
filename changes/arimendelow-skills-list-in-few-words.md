@@ -1,0 +1,1 @@
+- An agent's instructions now list each skill by its name and the first few words of when it's for, instead of its whole description, so the list takes about 3,500 fewer tokens of every conversation for an agent with 87 skills. `find_tools` gives the whole description. If you write skills, put the words that tell yours from the others first, right after "Use when".

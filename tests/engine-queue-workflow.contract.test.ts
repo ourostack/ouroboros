@@ -245,32 +245,34 @@ describe("the slices of the engine's tests", () => {
 })
 
 describe.each([
-  ["rust-v2.yml", "failed", "rust-v2 failed", ["rust", "install", "audit"], "Say what didn't pass"],
+  ["rust-v2.yml", "failed", "rust-v2 failed", ["rust", "mac-code", "install", "audit"], "Say what didn't pass"],
   ["rust-v2-sim.yml", "gate", "rust-v2-sim", ["sim-and-eval", "lived-in"], "Evaluate rust-v2-sim gate"],
 ] as const)("the closing job of %s", (workflow, id, check, tests, step) => {
   const text = readFileSync(join(process.cwd(), ".github", "workflows", workflow), "utf8")
   const gate = text.slice(text.indexOf(`\n  ${id}:\n`))
 
-  const holds = (expression: string, changes: string, engine: string, results: string[]): boolean => {
-    const values: Record<string, string> = { "changes.result": changes, "changes.outputs.engine": engine, "github.event_name": "merge_group" }
+  const holds = (expression: string, changes: string, engine: string, results: string[], event = "merge_group"): boolean => {
+    const values: Record<string, string> = { "changes.result": changes, "changes.outputs.engine": engine, "github.event_name": event }
     tests.forEach((job, at) => (values[`${job}.result`] = results[at]!))
     return new Function(`return ${expression
+      .replace(/(?:needs|jobs)\['([\w-]+)'\]/g, (_, job: string) => `needs.${job}`)
       .replace(/github\.event_name|(?:needs|jobs)\.[\w.-]+/g, (name) => JSON.stringify(values[name.replace(/^(needs|jobs)\./, "")]))
       .replace("always()", "true")
       .replace(/([!=])=/g, "$1==")}`)() as boolean
   }
 
   // Whether the job runs and, if it does, whether its step passes. GitHub counts a skipped job as a pass.
-  const report = (changes: string, engine: string, results: string[]): "skipped" | "passes" | "fails" => {
-    const runs = holds(/\n    if: >-\n((?: {6}.*\n)+)/.exec(gate)![1]!, changes, engine, results)
+  const report = (changes: string, engine: string, results: string[], event = "merge_group"): "skipped" | "passes" | "fails" => {
+    const runs = holds(/\n    if: >-\n((?: {6}.*\n)+)/.exec(gate)![1]!, changes, engine, results, event)
     // What a pull request's `rust-v2` goes by has to say the same.
     const passed = /\n      passed:\n(?:.*\n){2} +\$\{\{([^}]+)\}\}/.exec(text)?.[1]
-    if (workflow === "rust-v2.yml") expect(holds(passed!, changes, engine, results)).toBe(!runs)
+    if (workflow === "rust-v2.yml" && event === "pull_request") return holds(passed!, changes, engine, results, event) ? "passes" : "fails"
     if (!runs) return "skipped"
     mkdirSync(checkout, { recursive: true })
     const values: Record<string, string> = { "needs.changes.result": changes, "needs.changes.outputs.engine": engine }
     tests.forEach((job, at) => (values[`needs.${job}.result`] = results[at]!))
     const env = Object.fromEntries([...gate.matchAll(/^ {10}(\w+): \$\{\{ (needs\.\S+) \}\}$/gm)].map(([, key, name]) => [key!, values[name!]!]))
+    env.GITHUB_EVENT_NAME = event
     try {
       runStep(workflow, step, env)
       return "passes"
@@ -287,11 +289,30 @@ describe.each([
 
   it("fails for anything else", () => {
     for (const bad of ["failure", "cancelled", "skipped"]) {
-      tests.forEach((_, at) => expect(report("success", "true", all("success").with(at, bad))).toBe("fails"))
+      tests.forEach((job, at) => {
+        if (job !== "mac-code" || bad !== "skipped") expect(report("success", "true", all("success").with(at, bad))).toBe("fails")
+        if (workflow === "rust-v2.yml") expect(report("success", "true", all("success").with(at, bad), "pull_request")).toBe("fails")
+      })
       expect(report(bad, "", all("skipped"))).toBe("fails")
       expect(report(bad, "false", all("skipped"))).toBe("fails")
+      if (workflow === "rust-v2.yml") {
+        expect(report(bad, "false", all("skipped"), "pull_request")).toBe("fails")
+      }
     }
     expect(report("success", "", all("skipped"))).toBe("fails")
+    if (workflow === "rust-v2.yml") expect(report("success", "", all("skipped"), "pull_request")).toBe("fails")
+  })
+
+  const macCode = (tests as readonly string[]).indexOf("mac-code")
+  it.runIf(macCode >= 0)("requires the Mac compile check only on pull requests", () => {
+    expect(report("success", "true", all("success"), "pull_request")).toBe("passes")
+    expect(report("success", "false", all("skipped"), "pull_request")).toBe("passes")
+    for (const event of ["merge_group", "push", "workflow_dispatch"]) {
+      expect(report("success", "true", all("success").with(macCode, "skipped"), event)).toBe("skipped")
+      expect(report("success", "true", all("success").with(macCode, "failure"), event)).toBe("fails")
+      expect(report("success", "true", all("success").with(macCode, "cancelled"), event)).toBe("fails")
+      expect(report("success", "true", all("success").with(macCode, "skipped").with(0, "failure"), event)).toBe("fails")
+    }
   })
 
   it("has a plain name, because GitHub reports a skipped job's name unevaluated", () => {

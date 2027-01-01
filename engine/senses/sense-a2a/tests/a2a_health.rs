@@ -13,10 +13,11 @@ use ouro_sense_sdk::{
 use sense_a2a::crypto::{FriendsKind, seal_envelope};
 use sense_a2a::seen::MemorySeenLedger;
 use sense_a2a::server::RateLimitConfig;
-use sense_a2a::{A2AConfig, A2AHealthReport, A2AIdentity, A2ASense, PeerEndpoint};
+use sense_a2a::{A2AConfig, A2AHealthReport, A2AIdentity, A2ASense, DaemonProgram, PeerEndpoint};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -464,6 +465,85 @@ fn a_sense_cut_off_from_the_daemon_answers_503() {
     assert_eq!(post(&rig, "/a2a", &message), 200);
     assert_eq!(rig.sense.client().health(), (HealthStatus::Running, None));
     rig.sense.stop();
+}
+
+/// 2026-12-31: security software removed `ouro-v2`, and only the senses were left to say so.
+#[test]
+fn the_card_says_when_the_daemons_program_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = |name: &str| {
+        dir.path()
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    };
+    std::fs::write(exe("sense-mail"), "").unwrap();
+    std::fs::write(
+        dir.path().join("launchd.log"),
+        "2026-12-31 03:10:45.1 (gui/501/bot.ouro.v2.assistant [7]) <Notice>: exited due to SIGKILL | sent by wdavdaemon[88], ran for 5ms\n",
+    )
+    .unwrap();
+    let mut cfg = A2AConfig::new("assistant", "127.0.0.1:0", "https://agent.example.test/a2a");
+    cfg.daemon_program = Arc::new(DaemonProgram::at(
+        Some(dir.path().into()),
+        dir.path(),
+        "assistant",
+    ));
+    // The daemon's first link is held and never answers. The next waits until it is back.
+    let (link, daemon) = duplex();
+    let link = Mutex::new(Some(link));
+    let (host, connector) = MockHost::new(SENSE_TOKEN, Limits::default(), true);
+    let up = Arc::new(AtomicBool::new(false));
+    let answers = Arc::clone(&up);
+    let sense = A2ASense::start(
+        cfg,
+        SENSE_TOKEN,
+        A2AIdentity::generate().unwrap(),
+        Arc::new(MemorySeenLedger::default()),
+        None,
+        Arc::new(move || match link.lock().unwrap().take() {
+            Some(link) => Ok(link),
+            None if answers.load(Ordering::SeqCst) => connector.connect(),
+            None => Err(std::io::ErrorKind::ConnectionRefused.into()),
+        }),
+        Arc::new(NullSink),
+    )
+    .unwrap();
+    let listen = sense.local_addr().unwrap();
+    let ouro = || {
+        let path = "/.well-known/agent-card.json";
+        request(listen, "GET", path, "localhost", &[], "").json()["metadata"]["ouro"].take()
+    };
+    let gone = ouro();
+    assert_eq!(gone["daemonAnswers"], false);
+    assert_eq!(gone["daemonProgramGone"], true);
+    assert_eq!(gone["daemonKilledBy"], "wdavdaemon");
+    std::fs::write(exe("ouro-v2"), "").unwrap();
+    let back = ouro();
+    assert_eq!(back["daemonAnswers"], false);
+    assert!(back.get("daemonProgramGone").is_none() && back.get("daemonKilledBy").is_none());
+
+    // A later loss isn't blamed on who caused an earlier one, however quickly that was mended.
+    std::fs::remove_file(exe("ouro-v2")).unwrap();
+    assert_eq!(ouro()["daemonKilledBy"], "wdavdaemon");
+    std::fs::write(exe("ouro-v2"), "").unwrap();
+    up.store(true, Ordering::SeqCst);
+    drop(daemon);
+    assert!(sense.client().wait_connected(Duration::from_secs(10)));
+    assert_eq!(ouro()["daemonAnswers"], true);
+    std::fs::write(dir.path().join("launchd.log"), "").unwrap();
+    std::fs::remove_file(exe("ouro-v2")).unwrap();
+    up.store(false, Ordering::SeqCst);
+    host.drop_connection();
+    let until = Instant::now() + Duration::from_secs(10);
+    let later = loop {
+        let card = ouro();
+        if card["daemonAnswers"] == false || Instant::now() > until {
+            break card;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(later["daemonProgramGone"], true);
+    assert!(later.get("daemonKilledBy").is_none(), "{later}");
+    sense.stop();
 }
 
 #[test]

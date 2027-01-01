@@ -48,9 +48,9 @@ use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
     ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn,
     ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
-    HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, ReactionParams,
-    RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle, UploadTimes,
-    code, method,
+    HealthReport, HeartbeatAnswer, InboundAck, InboundParams, OutboundKind, OutboundParams,
+    ReactionParams, RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle,
+    UploadTimes, code, method,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -99,6 +99,9 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 // 12 s: iMessage recovery lane 2026-12-27, the sense's 10 s VERDICT_BY plus 2 s
 // for the response to reach us; margin is a guess, not a measured transport bound.
 const IMESSAGE_CHECK_BUDGET: Duration = Duration::from_secs(12);
+/// How long a turn or a look at a chat waits for that check.
+// 3 s: agent ouroboros 2026-12-30, a look that asks answers within 5 (ouroboros#5551); guess
+const CHECK_SOON: Duration = Duration::from_secs(3);
 
 /// How long to wait for a message's receipt. A sense may upload its `files` one at a time.
 fn receipt_timeout(transport: &str, attachments: &[AttachmentRef]) -> Duration {
@@ -220,6 +223,8 @@ struct Job {
     ask_again: bool,
     /// Whether the agent didn't know its sender when it came in.
     unknown: bool,
+    /// What a turn that read news is told of it while it waits for a turn of its own.
+    overheard: Option<String>,
 }
 
 /// What the agent gets of one attachment.
@@ -603,6 +608,8 @@ struct Turn {
     /// ([`Host::turn_spoke`]).
     spoken_through: usize,
     notes: ouro_core::SteerNotes,
+    /// The keys of the waiting messages it was told of ([`Conv::overhear`]).
+    overheard: HashSet<String>,
     /// Whether it was refused what it read together, news among it (see [`Host::read_alone`]).
     mixed: bool,
     /// The message it opened with, without the rest of its quick burst (see [`Host::gather`]).
@@ -664,11 +671,18 @@ pub enum Told {
     },
 }
 
-/// A running turn's control handle and the guidance queued on it, oldest first. `None` is
-/// guidance a host caller sent rather than a journaled message.
+/// A running turn's control handle and the guidance queued on it, oldest first.
 struct Mailbox {
     token: CancelToken,
-    steers: Vec<Option<Job>>,
+    steers: Vec<Result<Job, NoJob>>,
+}
+
+/// Guidance that isn't a message the turn takes in.
+enum NoJob {
+    /// A host caller sent it.
+    Host,
+    /// It is about a message that stays in the queue.
+    Overheard,
 }
 
 /// What [`Conv::stop`] stopped.
@@ -718,6 +732,7 @@ impl Turn {
             stopped: false,
             held: false,
             notes: Default::default(),
+            overheard: HashSet::new(),
             mixed: false,
             opening: job.clone(),
             asked_in: None,
@@ -763,7 +778,8 @@ impl Turn {
     /// Whether `job` comes from the person this turn answers, through the same sense, in the
     /// same session. A handed message the turn may not read is no one's: it holds nothing up. News
     /// joins only a turn that runs at the trust it would get in one of its own. A message read
-    /// again alone joins only what it was sent in one burst with, and no news joins it.
+    /// again alone joins only what it was sent in one burst with, and no news joins it. A stranger
+    /// gets a turn only for a call put in their chat, and their own words don't join it.
     fn same_voice(&self, job: &Job, ck: &str) -> bool {
         let joins = match job.key.ends_with(ALONE) {
             true => job.burst.as_ref() == Some(&self.key),
@@ -773,6 +789,7 @@ impl Turn {
         joins
             && (!job.is_news() || self.trust.is_none_or(trust))
             && (job.steer.is_some() || !job.is_handed())
+            && (job.is_handed() || self.trust.is_none_or(|(bound, _)| bound > Trust::Stranger))
             && job.sense_id == self.sense_id
             && job.params.sender_external_id == self.sender
             && session_of(ck, &job.params) == self.session_id
@@ -825,13 +842,13 @@ impl Mailbox {
             let pictures = job.read().filter_map(|file| file.picture.as_ref());
             let pictures = pictures.map(|(_, block)| block.clone()).collect();
             if job.is_news() {
-                self.token.steer_with(lines.join("\n"), pictures);
+                self.token.steer_news(lines.join("\n"), pictures);
             } else {
                 let sent_ms = job.params.sent_at;
                 self.token.steer_said(lines.join("\n"), pictures, sent_ms);
             }
         }
-        self.steers.push(Some(job));
+        self.steers.push(Ok(job));
     }
 }
 
@@ -958,7 +975,38 @@ impl Conv {
                 _ => self.queue.push_back(job),
             }
         }
+        self.overhear(ck);
         joined
+    }
+
+    /// Tells a turn with news in it what people wrote that waits for a turn of its own, each once:
+    /// it may change what the turn says of the news.
+    fn overhear(&mut self, ck: &str) {
+        let Turn {
+            mailbox: Some(mailbox),
+            opening,
+            absorbed,
+            overheard,
+            session_id,
+            ..
+        } = &mut self.turn
+        else {
+            return;
+        };
+        let steers = mailbox.steers.iter().flatten();
+        let mut read = std::iter::once(&*opening).chain(&*absorbed).chain(steers);
+        if !read.any(Job::is_news) {
+            return;
+        }
+        for job in &self.queue {
+            if let Some(words) = &job.overheard
+                && session_of(ck, &job.params) == *session_id
+                && overheard.insert(job.key.clone())
+            {
+                mailbox.token.steer_overheard(words);
+                mailbox.steers.push(Err(NoJob::Overheard));
+            }
+        }
     }
 
     /// Opens the mailbox for a turn whose model loop is about to run in `session_id`, and takes
@@ -973,7 +1021,7 @@ impl Conv {
             return 0;
         }
         let mut opened = std::iter::once(&self.turn.opening).chain(&self.turn.absorbed);
-        if opened.all(Job::is_news) {
+        if opened.any(Job::is_news) {
             token.opens_with_news();
         }
         self.turn.mailbox = Some(Mailbox {
@@ -1001,11 +1049,12 @@ impl Conv {
         self.turn.absorbed.extend(seen.into_iter().flatten());
         for steer in missed.into_iter().rev() {
             match steer {
-                Some(job) => {
+                Ok(job) => {
                     self.queue.push_front(job);
                     unseen.requeued += 1;
                 }
-                None => unseen.dropped += 1,
+                Err(NoJob::Host) => unseen.dropped += 1,
+                Err(NoJob::Overheard) => {}
             }
         }
         self.people_first();
@@ -1106,6 +1155,8 @@ struct PendingApproval {
     id: u64,
     session_id: String,
     out_key: String,
+    /// The messages with its arguments that go before it, when they are too long for it.
+    before: Vec<String>,
     prompt: ApprovalPrompt,
     ui: ComposedUi,
     /// True only once outbound delivery of the card has been confirmed (receipt recorded).
@@ -1847,6 +1898,11 @@ impl Host {
         (convs, chats)
     }
 
+    /// Whether the model's provider refuses the agent's sign-in ([`TurnRunner::model_refused`]).
+    pub fn model_refused(&self) -> bool {
+        self.inner.runner.model_refused()
+    }
+
     pub fn is_connected(&self, sense_id: &str) -> bool {
         lock(&self.inner.links)
             .get(sense_id)
@@ -2080,7 +2136,7 @@ impl Host {
                 let mailbox = conv.turn.open_mailbox()?;
                 let added = mailbox.token.steer_note(message, note_id, urgent);
                 if added {
-                    mailbox.steers.push(None);
+                    mailbox.steers.push(Err(NoJob::Host));
                 }
                 Some((conv.turn.session_id.clone(), added))
             })
@@ -2209,23 +2265,42 @@ impl Host {
     }
 
     /// The one-to-one chat that whoever has the phone `number` wrote in last, when `session` isn't
-    /// one of theirs. `None` for somebody with no such chat, and for a number several people have: it
-    /// doesn't say whose chat may hear what the call is about.
-    pub fn chat_of(&self, number: &str, session: &str) -> Option<(String, InboundParams)> {
+    /// one of theirs. `None` for somebody with no such chat. A number several people have doesn't say
+    /// whose chat may hear what the call is about, so `named` has to: a friend's name or id.
+    pub fn chat_of(
+        &self,
+        number: &str,
+        named: Option<&str>,
+        session: &str,
+    ) -> Result<Option<(String, InboundParams)>, String> {
         let friends = &self.inner.friends;
         let calls =
             |id: &friends::ExternalId| friends::CALLER.iter().any(|t| id.matches(t, number, None));
-        let mut have_it =
-            (friends.records().into_iter()).filter(|f| f.external_ids.iter().any(calls));
-        let (friend, None) = (have_it.next()?, have_it.next()) else {
-            return None;
+        let mut have_it = friends.records();
+        have_it.retain(|f| f.external_ids.iter().any(calls));
+        let is = |f: &&FriendRecord, who: &str| f.id == who || f.name.eq_ignore_ascii_case(who);
+        let meant: Vec<_> = match named {
+            Some(who) => have_it.iter().filter(|f| is(f, who)).collect(),
+            None => have_it.iter().collect(),
+        };
+        let friend = match meant[..] {
+            [friend] => friend,
+            _ if have_it.is_empty() => return Ok(None),
+            _ => {
+                let all = have_it.iter().map(|f| format!("{} (`{}`)", f.name, f.id));
+                return Err(format!(
+                    "Nobody was rung: who this is for doesn't match one person who has {number}. It's \
+                     saved for {}. Make the call again with that person in `for`.",
+                    all.collect::<Vec<_>>().join(", ")
+                ));
+            }
         };
         let chats = self.inner.config.senses.iter().filter_map(|binding| {
             let sense = &binding.sense_id;
             let transport = self.unprompted_transport(sense);
             let (_, chat) = self.chat_with(sense, &transport, &friend.id)?;
             let person = self.last_in(sense, &chat)?;
-            (self.may_hear(sense, &person, Trust::Acquaintance))
+            (self.may_hear(sense, &person, Trust::Stranger))
                 .then(|| (sense.clone(), relay::asked(&person)))
         });
         let chats: Vec<_> = chats.collect();
@@ -2236,9 +2311,9 @@ impl Host {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('#'))
         };
         if chats.iter().any(theirs) {
-            return None;
+            return Ok(None);
         }
-        chats.into_iter().max_by_key(|(_, person)| person.sent_at)
+        Ok(chats.into_iter().max_by_key(|(_, person)| person.sent_at))
     }
 
     /// The call to `number` that was put in the chat whose turn has the mailbox `token`, once that
@@ -2371,6 +2446,7 @@ impl Host {
                 came_from: None,
                 ask_again: false,
                 unknown: false,
+                overheard: None,
             });
         }
         Ok(())
@@ -2509,6 +2585,7 @@ impl Host {
             came_from: None,
             ask_again: false,
             unknown: false,
+            overheard: None,
         };
         // The turn can't end between this look and the hand-off: ending takes the same lock.
         let mut convs = lock(&self.inner.convs);
@@ -3553,7 +3630,11 @@ impl Host {
                     }
                     drop(links);
                     // Tells the plugin this daemon still runs: a frozen one keeps its socket open.
-                    let _ = link.notify(method::HEALTH, &SenseLink::blank_meta());
+                    let answer = HeartbeatAnswer {
+                        meta: SenseLink::blank_meta(),
+                        model_login_rejected: self.model_refused(),
+                    };
+                    let _ = link.notify(method::HEALTH, &answer);
                     self.catch_up_pause(link);
                     if link.take_resumed() {
                         self.replay_owed(&link.sense_id);
@@ -3751,6 +3832,7 @@ impl Host {
             came_from: None,
             ask_again: false,
             unknown,
+            overheard: None,
         });
         Ok(Some(seq))
     }
@@ -3758,11 +3840,23 @@ impl Host {
     fn capture_approval_binding(&self, ck: &str) -> Option<InboundApprovalBinding> {
         lock(&self.inner.approvals)
             .get(ck)
-            .filter(|pending| pending.delivered)
+            .filter(|pending| self.shown_whole(pending))
             .map(|pending| InboundApprovalBinding {
                 checkpoint_id: pending.prompt.checkpoint_id.clone(),
                 digest: pending.prompt.digest.clone(),
             })
+    }
+
+    /// Whether the card and all that goes before it is out.
+    fn shown_whole(&self, pending: &PendingApproval) -> bool {
+        pending.delivered && self.before_is_out(pending)
+    }
+
+    fn before_is_out(&self, pending: &PendingApproval) -> bool {
+        let store = &self.inner.store;
+        let out = |key: &str| asks::is_out(store, key).unwrap_or(false);
+        // One that couldn't go under the message it answers went out again whole ([`Self::give_up`]).
+        (pending.before.iter()).all(|key| out(key) || out(&format!("{key}:whole")))
     }
 
     /// Admits a job to its conversation, unless the same job is already in flight.
@@ -3771,6 +3865,7 @@ impl Host {
         if !lock(&self.inner.active_keys).insert(job.key.clone()) {
             return;
         }
+        job.overheard = self.overheard(&job);
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
         let transport = job.params.transport.clone();
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
@@ -3816,6 +3911,37 @@ impl Host {
             return;
         };
         self.work(ck, job);
+    }
+
+    /// What a turn that read news is told of `job`, which waits for a turn of its own. `None` when
+    /// no person the agent listens to wrote it, or it has no words or files.
+    fn overheard(&self, job: &Job) -> Option<String> {
+        let p = &job.params;
+        if job.unknown || job.is_news() || job.is_handed() || owed::is_owed_replay(&job.key) {
+            return None;
+        }
+        let friends = &self.inner.friends;
+        let writer = friends.lookup_in_tenant(&p.transport, &p.sender_external_id, tenant_of(p));
+        if writer.as_ref().is_some_and(|f| f.revoked()) {
+            return None;
+        }
+        let words = p.content_blocks.iter().filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.clone()),
+            _ => None,
+        });
+        let words: Vec<_> = words
+            .chain(p.attachments.iter().map(attachment_label))
+            .collect();
+        let words = words.join("\n");
+        let name = writer.map(|f| f.name.trim().to_string());
+        let who = name.filter(|n| !n.is_empty());
+        let who = who.unwrap_or_else(|| "Somebody".into());
+        (!words.trim().is_empty()).then(|| {
+            format!(
+                "[{who} wrote this in the chat meanwhile. It is answered after this turn, so don't \
+                 answer it here, but let it change what you say and do now.]\n{words}"
+            )
+        })
     }
 
     /// Reads the files of a message that came behind a turn, then lets the turn take it in. No
@@ -4278,7 +4404,7 @@ impl Host {
         }
         self.on_conv(ck, |conv| conv.turn.trust = Some((bound, sender.effective)));
         // A message another of the agent's sessions left for this chat is the agent's own words.
-        if sender.friend_trust == Trust::Stranger && !job.is_handed() {
+        if sender.friend_trust == Trust::Stranger && !job.is_handed() && job.rings().is_none() {
             let replay = owed::is_owed_replay(&job.key);
             if replay {
                 // An older message it leaves owed has its own try to come.
@@ -4775,7 +4901,7 @@ impl Host {
                         ),
                     ],
                 );
-                let refusal = if !pending.delivered {
+                let refusal = if !self.shown_whole(&pending) {
                     APPROVAL_NOT_SHOWN
                 } else if matches!(ctx.job.bound_approval, IngressApprovalContext::Unrecorded) {
                     APPROVAL_UNCLEAR
@@ -5213,6 +5339,7 @@ impl Host {
                         )
                     })
                     .transpose();
+                let text = crate::runner::refusal_reply(&reason);
                 let reason = ouro_core::ModelError::refusal_category(&reason).unwrap_or("refusal");
                 let (mut joined, notes): (Vec<String>, _) = lock(&self.inner.convs)
                     .running
@@ -5255,7 +5382,7 @@ impl Host {
                     } else {
                         OutboundKind::Message
                     };
-                    if !self.deliver(ctx, kind, stream_id, crate::runner::REFUSAL_REPLY, None) {
+                    if !self.deliver(ctx, kind, stream_id, &text, None) {
                         self.alert(
                             "refusal_reply_undelivered",
                             &key,
@@ -5335,8 +5462,14 @@ impl Host {
                 if ctx.sent == 0 && self.answered_elsewhere(ctx.job) {
                     return true;
                 }
-                let ui = approval_card(&prompt, &self.asked_arguments(&prompt));
-                let out_key = answer_key(&ctx.job.key, ctx.sent + 1);
+                let (before, arguments) = self.asked_arguments(&prompt);
+                let p = &ctx.job.params;
+                let in_a_group = identity::is_group(&p.transport, &p.transport_meta);
+                let ui = approval_card(&prompt, &arguments, in_a_group);
+                let last = ctx.sent + 1 + before.len() as u32;
+                let before_keys = (ctx.sent + 1..last).map(|n| answer_key(&ctx.job.key, n));
+                let before_keys = before_keys.collect();
+                let out_key = answer_key(&ctx.job.key, last);
                 let identity = ApprovalIdentity {
                     checkpoint_id: prompt.checkpoint_id.clone(),
                     digest: prompt.digest.clone(),
@@ -5346,6 +5479,7 @@ impl Host {
                     id: 0,
                     session_id: ctx.session_id.clone(),
                     out_key,
+                    before: before_keys,
                     prompt,
                     ui: ui.clone(),
                     delivered: false,
@@ -5366,6 +5500,11 @@ impl Host {
                 } else {
                     OutboundKind::Message
                 };
+                // One that fails is tried again like any message, and no yes counts until it's out.
+                let mut all_settled = true;
+                for part in &before {
+                    all_settled &= self.deliver(ctx, OutboundKind::Message, None, part, None);
+                }
                 let delivered = self.deliver_approval(
                     ctx,
                     kind,
@@ -5377,7 +5516,7 @@ impl Host {
                 if delivered {
                     self.confirm_approval_delivered(&identity.checkpoint_id, &identity.digest);
                 }
-                delivered
+                delivered && all_settled
             }
             TurnReply::Failed {
                 retryable,
@@ -6295,6 +6434,17 @@ impl Host {
         if ctx.sender.effective < needed {
             return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_ABOVE_THEM, None);
         }
+        // Someone else trusted may read a group too.
+        let p = &ctx.job.params;
+        if identity::is_group(&p.transport, &p.transport_meta) {
+            let asker = pending.origin.as_ref().and_then(|o| o.friend_id.as_ref());
+            if asker.is_none() || asker != ctx.sender.friend_id.as_ref() {
+                return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_THEIRS, None);
+            }
+        }
+        if decision == Decision::Granted && !self.before_is_out(&pending) {
+            return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_SHOWN, None);
+        }
         let approved = Approved {
             origin: pending.origin.or_else(|| {
                 let (key, _) = pending.out_key.strip_prefix("out:")?.rsplit_once(':')?;
@@ -6621,7 +6771,7 @@ impl Host {
             ctx,
             ck,
             TurnReply::Refused {
-                reason,
+                reason: reason.into(),
                 already_sent,
             },
             None,
@@ -7392,13 +7542,18 @@ impl Host {
             .then(|| self.inner.config.redactor.redact_json(&a.tool_call.input))
     }
 
-    fn asked_arguments(&self, p: &ApprovalPrompt) -> String {
+    /// What [`whole_arguments`] says of `p`'s call.
+    fn asked_arguments(&self, p: &ApprovalPrompt) -> (Vec<String>, String) {
         match self.stored_arguments(p) {
-            Some(json) => arguments_block(&json, &p.checkpoint_id),
-            None => format!(
-                "Its arguments couldn't be read here. {}",
-                where_to_read(&p.checkpoint_id)
-            ),
+            Some(json) => whole_arguments(&json),
+            None => {
+                let said = format!(
+                    "Its arguments couldn't be read here. Before you approve, read it with \
+                     `ouro-v2 approvals --bundle <this agent's bundle>`, under {}.",
+                    p.checkpoint_id
+                );
+                (Vec::new(), said)
+            }
         }
     }
 
@@ -7769,7 +7924,8 @@ impl Host {
                         && self.plain_answer(key) =>
                 {
                     let detail = failure_detail(&self.inner.config.redactor, &e.message);
-                    let partial = error.partial().is_some();
+                    // Refused outright, none of it may have arrived: only doubt can count as out.
+                    let partial = error.partial().is_some() || e.code != code::UNCONFIRMED;
                     if let Some(attempt) = recovering_message {
                         return self.park_imessage(key, attempt, &detail, partial);
                     }
@@ -8923,6 +9079,31 @@ impl Host {
         }
     }
 
+    /// [`Self::check_sends`] for someone who can't wait on a sense that says nothing: what
+    /// isn't known within [`CHECK_SOON`] is still unconfirmed here. The check goes on, and keeps
+    /// what it learns for the next look. Its thread runs `first` before anything else.
+    pub fn check_sends_soon(&self, session: &str, first: fn()) -> ouro_arc::Result<Vec<Moment>> {
+        let sends = self.inner.store.checked_sends(session)?;
+        if sends.iter().all(|s| s.kind != MomentKind::Unconfirmed) {
+            return Ok(sends);
+        }
+        let (tell, told) = std::sync::mpsc::channel();
+        let (host, chat) = (self.clone(), session.to_string());
+        let started = std::thread::Builder::new()
+            .name("ouro-sends-check".into())
+            .spawn(move || {
+                first();
+                let _ = tell.send(host.check_sends(&chat));
+            });
+        if started.is_err() {
+            return Ok(sends);
+        }
+        match told.recv_timeout(CHECK_SOON) {
+            Ok(checked) => checked,
+            Err(_) => self.inner.store.checked_sends(session),
+        }
+    }
+
     // ---- recovery ------------------------------------------------------------------------
 
     fn owns_transport(&self, sense_id: &str, transport: &str) -> bool {
@@ -9563,6 +9744,7 @@ impl Host {
             files: unread_files(&params),
             params,
             unknown: t.payload["unknown"] == true,
+            overheard: None,
             burst: None,
             at: Instant::now(),
             bound_approval,
@@ -10187,6 +10369,8 @@ const APPROVAL_EXPIRED: &str = "That approval expired, so I did nothing.";
 const APPROVAL_NOT_CURRENT: &str = "That approval isn't current, so I did nothing.";
 const APPROVAL_ABOVE_THEM: &str =
     "That needs someone with higher trust to approve it; I left it waiting.";
+const APPROVAL_NOT_THEIRS: &str = "Only the person who asked can answer that here, or \
+    `ouro-v2 approvals` on my computer; I left it waiting.";
 const APPROVAL_NOT_SHOWN: &str =
     "That approval card hasn't been delivered yet, so I left the request waiting.";
 const APPROVAL_UNCLEAR: &str = "I couldn't verify which approval card your message was replying \
@@ -10201,6 +10385,7 @@ fn hosts_words(text: &str) -> bool {
         APPROVAL_EXPIRED,
         APPROVAL_NOT_CURRENT,
         APPROVAL_ABOVE_THEM,
+        APPROVAL_NOT_THEIRS,
         APPROVAL_NOT_SHOWN,
         APPROVAL_UNCLEAR,
         APPROVAL_NEWER,
@@ -10426,7 +10611,7 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// The most characters of a call's arguments a card shows before it leaves out the middle.
+/// The most characters of a call's arguments one message shows.
 const MAX_CARD_ARGUMENTS: usize = 1500;
 
 /// What is said above arguments from `redact_json` that hide a secret.
@@ -10437,7 +10622,8 @@ fn hidden_note(json: &str) -> &'static str {
     }
 }
 
-/// Arguments from `redact_json`, all of them, as a job's request shows them. When they are too
+/// Arguments from `redact_json`, all of them, in code blocks so no channel reads a command as
+/// formatting: what goes in the request for a yes, and what goes before it. When they are too
 /// long for it they go in messages before it, each short enough that no sense splits it, and it
 /// says so.
 fn whole_arguments(json: &str) -> (Vec<String>, String) {
@@ -10451,7 +10637,7 @@ fn whole_arguments(json: &str) -> (Vec<String>, String) {
     let messages = (parts.enumerate())
         .map(|(nth, part)| {
             format!(
-                "Part {} of {count} of what a job waits for a yes to run:\n\n```\n{}\n```",
+                "Part {} of {count} of what waits for a yes to run:\n\n```\n{}\n```",
                 nth + 1,
                 part.iter().collect::<String>()
             )
@@ -10465,34 +10651,7 @@ fn whole_arguments(json: &str) -> (Vec<String>, String) {
     (messages, said)
 }
 
-/// Arguments from `redact_json`, in a code block so no channel reads a command as formatting.
-fn arguments_block(json: &str, checkpoint_id: &str) -> String {
-    let mut shown = json.to_owned();
-    let mut notes = hidden_note(json).to_owned();
-    let count = shown.chars().count();
-    if count > MAX_CARD_ARGUMENTS {
-        let part = MAX_CARD_ARGUMENTS / 2;
-        let start: String = shown.chars().take(part).collect();
-        let end: String = shown.chars().skip(count - part).collect();
-        let left_out = count - 2 * part;
-        notes.push_str(&format!(
-            "Too long to show whole: {left_out} characters are left out of the middle. {}\n\n",
-            where_to_read(checkpoint_id)
-        ));
-        shown = format!("{start} [... {left_out} left out ...] {end}");
-    }
-    format!("{notes}```\n{shown}\n```")
-}
-
-/// Where a person reads a call's arguments when its card can't show them.
-fn where_to_read(checkpoint_id: &str) -> String {
-    format!(
-        "Before you approve, read it with `ouro-v2 approvals --bundle <this agent's bundle>`, \
-         under {checkpoint_id}."
-    )
-}
-
-fn approval_card(p: &ApprovalPrompt, arguments: &str) -> ComposedUi {
+fn approval_card(p: &ApprovalPrompt, arguments: &str, in_a_group: bool) -> ComposedUi {
     // No person has `Own` trust, so in a chat only Family can answer.
     let needs = match p.min_trust {
         Trust::Own => Trust::Family,
@@ -10503,7 +10662,10 @@ fn approval_card(p: &ApprovalPrompt, arguments: &str) -> ComposedUi {
         body: format!("{}\n\n{arguments}", p.summary),
         facts: vec![UiFact {
             label: "Approval needs".into(),
-            value: format!("{needs:?} trust or higher"),
+            value: match in_a_group {
+                true => format!("{needs:?} trust or higher, from the person who asked"),
+                false => format!("{needs:?} trust or higher"),
+            },
         }],
         actions: vec![
             UiAction {
@@ -10620,6 +10782,7 @@ mod card_tests {
             came_from: None,
             ask_again: false,
             unknown: false,
+            overheard: None,
         };
         let mut conv = Conv::new(&job("m1"), "chat-dm:c1", 0);
         conv.queue.push_back(job("m2"));
@@ -10691,14 +10854,14 @@ mod card_tests {
             min_trust: Trust::Own,
             expires_at_ms: u64::MAX,
         };
-        let card = approval_card(&prompt, "");
+        let card = approval_card(&prompt, "", false);
         assert_eq!(card.facts[0].value, "Family trust or higher");
     }
 
     #[test]
     fn a_card_shows_the_arguments_as_they_are() {
         let json = r#"{"command":"rm -rf *_old* && echo `date`"}"#;
-        assert_eq!(arguments_block(json, "c1"), format!("```\n{json}\n```"));
+        assert_eq!(whole_arguments(json), (vec![], format!("```\n{json}\n```")));
     }
 
     #[test]
@@ -10708,7 +10871,7 @@ mod card_tests {
         let call = serde_json::json!({"command":
             "curl https://x.test/?token=abcdef\nrm -rf ~/a; echo 'pass\"word\nline two' | wc"});
         assert_eq!(
-            arguments_block(&redactor.redact_json(&call), "c1"),
+            whole_arguments(&redactor.redact_json(&call)).1,
             "Parts that look like secrets are hidden.\n\n```\n{\"command\":\"curl \
              https://x.test/?token=[REDACTED:url-token]\\nrm -rf ~/a; echo \
              '[REDACTED:vault]' | wc\"}\n```"
@@ -10725,20 +10888,8 @@ mod card_tests {
             .map(|m| m.split("```").nth(1).unwrap().trim_matches('\n'))
             .collect();
         assert_eq!(shown, json);
-        assert!(messages[1].starts_with("Part 2 of 4 of what a job"));
+        assert!(messages[1].starts_with("Part 2 of 4 of what waits"));
         assert!(messages.iter().all(|m| m.chars().count() < 2000));
         assert!(said.starts_with("Parts that look like secrets are hidden."));
-    }
-
-    #[test]
-    fn long_arguments_keep_both_ends_and_say_what_is_left_out() {
-        let json = format!("{{\"command\":\"{}; rm -rf /\"}}", "x".repeat(5000));
-        let shown = arguments_block(&json, "c1");
-        let left_out = json.len() - MAX_CARD_ARGUMENTS;
-        assert!(shown.starts_with(&format!("Too long to show whole: {left_out} characters")));
-        assert!(shown.contains(&format!("[... {left_out} left out ...]")));
-        assert!(shown.contains("{\"command\":\"xxx") && shown.contains("; rm -rf /\"}"));
-        assert!(shown.contains("ouro-v2 approvals") && shown.contains("under c1."));
-        assert!(shown.chars().count() < MAX_CARD_ARGUMENTS + 300);
     }
 }

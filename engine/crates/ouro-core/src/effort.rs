@@ -3,9 +3,9 @@
 use crate::exec::Effort;
 use crate::message::{ContentBlock, Message, Role};
 use crate::turn::{
-    CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT, WROTE_CALL_PROMPT,
+    CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, LET_GO, THOUGHT_ONLY_PROMPT, WROTE_CALL_PROMPT,
 };
-use crate::waiting::NOT_SENT;
+use crate::waiting::after_unsent;
 
 /// How the id of the message that opens a turn starts, before the turn's key. A turn picked up
 /// again opens with the same id.
@@ -34,6 +34,7 @@ fn same_step(message: &Message) -> bool {
         CUT_CALL_PROMPT,
         WROTE_CALL_PROMPT,
         GO_ON,
+        LET_GO,
     ];
     has_any(message, &prompts)
 }
@@ -95,7 +96,7 @@ pub fn chosen_effort(
     let mut start = turn_start;
     while let Some(message) = history.get(start)
         && opened(message).is_none()
-        && (same_step(message) || message.text().starts_with(NOT_SENT))
+        && (same_step(message) || after_unsent(&message.text()).is_some())
         && let Some(earlier) = history[..start]
             .iter()
             .rposition(|m| m.role == Role::User && !has_results(m))
@@ -266,7 +267,7 @@ mod tests {
 
         // Handing an answer back is a new step of the same turn.
         history.push(Message::assistant_text("four"));
-        history.push(Message::user_text(NOT_SENT));
+        history.push(Message::user_text(crate::waiting::NOT_SENT));
         assert_eq!(chosen_effort(&history, history.len() - 1, None), medium);
 
         history.push(Message::user_text("Kit's next question"));

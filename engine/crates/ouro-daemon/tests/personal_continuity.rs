@@ -78,6 +78,7 @@ struct Harness {
     root: PathBuf,
     store: Arc<ArcStore>,
     clock: Arc<ManualClock>,
+    redactor: Arc<SecretRedactor>,
     tools: MemoryTools,
 }
 
@@ -86,16 +87,18 @@ impl Harness {
         let root = bundle(dir);
         let store = Arc::new(ArcStore::open_bundle(&root).unwrap());
         let clock = Arc::new(ManualClock::new(NOW));
+        let redactor = Arc::new(SecretRedactor::new());
         let tools = MemoryTools::new(
             root.clone(),
             Arc::clone(&store),
             Arc::clone(&clock) as Arc<dyn Clock>,
-            Arc::new(SecretRedactor::new()),
+            Arc::clone(&redactor),
         );
         Self {
             root,
             store,
             clock,
+            redactor,
             tools,
         }
     }
@@ -1720,11 +1723,16 @@ struct Reader {
     wanted: Option<&'static str>,
     takes: std::time::Duration,
     asked: Mutex<Vec<String>>,
+    /// A secret somebody saves while it reads.
+    saved: Mutex<Option<(Arc<SecretRedactor>, &'static str)>>,
 }
 
 impl ModelExecutor for Reader {
     fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         std::thread::sleep(self.takes);
+        if let Some((redactor, secret)) = self.saved.lock().unwrap().take() {
+            redactor.add_vault_value(secret);
+        }
         let asked = request.messages[0].text();
         let wanted = self
             .wanted
@@ -1775,6 +1783,7 @@ fn reading_for(
         wanted,
         takes,
         asked: Mutex::default(),
+        saved: Mutex::default(),
     });
     let lanes = ouro_daemon::providers::LaneExecutorRegistry::new(Arc::clone(&model) as _);
     let lanes = Arc::new(Mutex::new(Some(lanes)));
@@ -1821,6 +1830,43 @@ fn a_model_reads_past_the_first_hits_and_puts_what_matters_first() {
         asked[0]
     );
     assert!(!asked[0].contains("sk-ant-api03-a1B2"), "{}", asked[0]);
+}
+
+/// The passphrases here are made up.
+#[test]
+fn a_model_reads_no_part_of_a_secret_and_one_saved_meanwhile_is_hidden_from_the_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, model) = reading(dir.path(), Some("copper..."));
+    let line = |n: usize, secret: &str| {
+        let before = "xxxx ".repeat(45) + &"x".repeat(n);
+        format!("- Cedric's interview number {n} {before} {secret}")
+    };
+    let lines = (1..48).flat_map(|n| {
+        let known = line(n, "zebra quartz 77-kelp");
+        [known, line(n, "copper kettle 31-moss")]
+    });
+    let lines: Vec<String> = lines.collect();
+    write(
+        &h.root,
+        "desk/_record/diary/2026-11-03.md",
+        &lines.join("\n"),
+    );
+    h.redactor.add_vault_value("zebra quartz 77-kelp");
+    *model.saved.lock().unwrap() = Some((Arc::clone(&h.redactor), "copper kettle 31-moss"));
+
+    let search = json!({"query": "Cedric interview", "also": ["late"], "limit": 5});
+    let found = h.ok("look_up", search).to_string();
+    let asked = model.asked.lock().unwrap();
+    assert!(asked[0].contains("[REDACTED:vault]..."), "{}", asked[0]);
+    for piece in ["zebra", "quartz", "77-"] {
+        assert!(!asked[0].contains(piece), "{piece}: {}", asked[0]);
+    }
+    // It was cut inside the other one before anybody had saved that.
+    assert!(asked[0].contains("copper..."), "{}", asked[0]);
+    assert!(found.contains("[REDACTED:vault]..."), "{found}");
+    for piece in ["zebra", "copper", "kettle", "31-"] {
+        assert!(!found.contains(piece), "{piece}: {found}");
+    }
 }
 
 #[test]
@@ -1873,6 +1919,13 @@ fn a_model_that_says_none_matters_is_quoted_with_the_order_it_leaves() {
     assert_eq!(found["hits"][1]["found_as"], "warning", "{found}");
     assert_eq!(found["hits"][2]["found_as"], "warning", "{found}");
     assert_eq!(found["hits"][3]["found_as"], "close", "{found}");
+    let marks = &found["marks"];
+    let warning = marks["warning"].as_str().unwrap();
+    assert!(warning.contains("read it whatever"), "{found}");
+    assert!(marks["close"].is_string(), "{found}");
+    let every_word = h.ok("look_up", json!({"query": "allergic latex"}));
+    assert!(every_word["marks"]["warning"].is_string(), "{every_word}");
+    assert_eq!(every_word["marks"]["close"], Value::Null, "{every_word}");
 }
 
 #[test]

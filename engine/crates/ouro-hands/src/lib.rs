@@ -24,7 +24,7 @@ mod vault_pipe;
 pub mod vision;
 pub mod web;
 
-pub use fs::{FsTools, Place, chat_of};
+pub use fs::{FsTools, Place, chat_of, listed};
 pub use jobs::{JobError, JobManager};
 pub use patch::{FileChangeKind, PatchSummary, PatchTools, TouchedFile};
 pub use search::{

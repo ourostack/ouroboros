@@ -423,7 +423,7 @@ fn a_peer_refusal_receipt_cannot_start_a_reply_loop() {
     records.iter_mut().find(|f| f.id == "butler").unwrap().name = "Équipe Test".into();
     let rig = rig_with_friends(
         FnRunner::new(|_, _| TurnReply::Refused {
-            reason: "safety".into(),
+            reason: ouro_core::Refusal::from("safety").saying("Asked: A, which said why."),
             already_sent: false,
         }),
         |c| {
@@ -442,9 +442,14 @@ fn a_peer_refusal_receipt_cannot_start_a_reply_loop() {
     let (client, rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
     assert!(client.wait_connected(T));
     let peer = "did:key:butler";
+    let answer = format!(
+        "{}\n\nAsked: A, which said why.",
+        ouro_sense_host::runner::REFUSAL_REPLY
+    );
     for (id, text) in [
         ("a1", "hello"),
         ("a2", ouro_sense_host::runner::REFUSAL_REPLY),
+        ("a4", answer.as_str()),
         // A peer on an older build.
         (
             "a3",
@@ -456,7 +461,7 @@ fn a_peer_refusal_receipt_cannot_start_a_reply_loop() {
         client.send_inbound(&msg).unwrap();
         assert!(rig.host.wait_idle(T));
     }
-    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    assert_eq!(rec.texts(), [answer.as_str()]);
     let notices = rig.store.list_scheduled_tasks().unwrap();
     assert_eq!(notices.len(), 1);
     assert!(notices[0].prompt.contains("butler") && !notices[0].prompt.contains(peer));
@@ -3463,6 +3468,25 @@ fn a_sense_that_goes_silent_is_dropped_and_one_that_beats_stays() {
     std::thread::sleep(Duration::from_millis(1_000));
     assert!(rig.host.is_connected("chat"));
     drop(plugin);
+}
+
+#[test]
+fn a_sense_hears_with_its_heartbeat_that_the_model_refuses_the_sign_in() {
+    let runner = echo_runner();
+    let rig = rig_with(runner.clone(), |c| c.limits.heartbeat_interval_ms = 100);
+    let (client, _) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    assert!(!client.model_login_rejected());
+    for refused in [true, false] {
+        runner.refused.store(refused, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        while client.model_login_rejected() != refused {
+            assert!(start.elapsed() < T, "never heard {refused}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rig.host.is_connected("chat"));
+    }
+    client.shutdown();
 }
 
 #[test]

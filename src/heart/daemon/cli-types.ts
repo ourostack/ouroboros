@@ -186,7 +186,7 @@ export type OuroCliCommand =
   | { kind: "rsvp.refresh"; agent?: string; habitName?: string; mode: RsvpCliMode; noSend?: boolean; allowSend?: boolean; json?: boolean; outputPath?: string }
   | { kind: "rsvp.compare"; agent?: string; nativePath: string; legacyPath: string; json?: boolean; outputPath?: string }
   | { kind: "rsvp.smoke"; agent?: string; mode: RsvpSmokeMode; surface: RsvpSmokeSurface; question?: string; allowSend?: boolean; json?: boolean; outputPath?: string; replayOutputPath?: string }
-  | { kind: "clone"; remote: string; agent?: string }
+  | { kind: "clone"; remote: string; agent?: string; stoppedThere?: true }
   | { kind: "sync"; agent?: string }
   | { kind: "help"; command?: string }
 

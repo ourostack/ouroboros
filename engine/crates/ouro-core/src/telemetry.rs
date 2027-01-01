@@ -162,7 +162,7 @@ impl TelemetryEvent {
     }
 
     /// One model provider's block, however it ended: who was asked with what result, and who
-    /// answered, if anybody did.
+    /// answered, if anybody did. The reasons they gave stay with the turn, because they can quote it.
     pub fn model_blocked(
         component: &str,
         ts_ms: u64,
@@ -170,6 +170,12 @@ impl TelemetryEvent {
         tried: &[TriedModel],
         answered_by: Option<&str>,
     ) -> Self {
+        let tried: Vec<_> = (tried.iter().cloned())
+            .map(|asked| TriedModel {
+                said: None,
+                ..asked
+            })
+            .collect();
         Self::new(component, MODEL_BLOCKED, Level::Warn, ts_ms)
             .attr("lane", lane)
             .attr("category", tried.first().map(|t| t.outcome.as_str()))

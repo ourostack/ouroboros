@@ -2,6 +2,8 @@
 //! work. The agent's own turns read their notes as before. Every person and message is made up.
 
 use ouro_arc::InboundEvent;
+#[cfg(unix)]
+use ouro_arc::JobStatus;
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent,
@@ -1422,6 +1424,209 @@ fn approving_one_call_does_not_open_the_rest_of_the_turn() {
     let helped = |r: &ModelRequest| !format!("{:?}", r.messages).contains("Pay for");
     assert!(model.requests().iter().any(helped), "{heard}");
     assert!(!heard.contains(PRIVATE), "{heard}");
+}
+
+#[test]
+fn a_family_turn_opens_one_folder_to_one_chat_and_says_which() {
+    let w = world();
+    let open = |trust, input: Value| w.call("owner", trust, "open_folder", input);
+    let page = || json!({"path": "site/index.md"});
+    // Both chats have been used, so both have a name to go by.
+    for chat in [SAM, "chat:robin"] {
+        assert!(w.call(chat, Trust::Friend, "read_file", page()).1);
+    }
+
+    for trust in [Trust::Friend, Trust::Own] {
+        let (said, refused) = open(trust, json!({"folder": "site", "chat": SAM}));
+        assert!(refused && said.contains("Family"), "{trust:?}: {said}");
+    }
+    let (said, refused) = open(Trust::Family, json!({"folder": "site/", "chat": SAM}));
+    assert!(!refused, "{said}");
+    for told in ["`site` is open to", SAM, "`site`, `skills`"] {
+        assert!(said.contains(told), "{told}: {said}");
+    }
+
+    for trust in GUESTS {
+        let (said, refused) = w.call(SAM, trust, "read_file", page());
+        assert!(!refused && said.contains("opens at nine"), "{said}");
+        let (said, _) = w.call(SAM, trust, "grep", json!({"pattern": "orchard"}));
+        assert!(said.contains("site/index.md"), "{said}");
+        let (said, _) = w.call(SAM, trust, "glob", json!({"pattern": "**/*.md"}));
+        assert!(
+            said.contains("site/index.md") && !said.contains("robin"),
+            "{said}"
+        );
+        // No other folder, and no other chat.
+        let robin = json!({"path": "quince/robin.md"});
+        let (said, refused) = w.call(SAM, trust, "read_file", robin);
+        assert!(
+            refused && said.contains("open only `site`, `skills`"),
+            "{said}"
+        );
+        assert!(w.call("chat:robin", trust, "read_file", page()).1);
+    }
+    // Guests can't change an open folder.
+    for path in [
+        "site/index.md",
+        "site/Makefile",
+        "site/.git/config",
+        "site/shop/HEAD",
+    ] {
+        let new = json!({"path": path, "content": "Plums"});
+        let (said, refused) = w.call(SAM, Trust::Friend, "write_file", new);
+        assert!(
+            refused && !w.root.join("site/Makefile").exists(),
+            "{path}: {said}"
+        );
+    }
+    // They see its files and not its `.git`.
+    write(&w.root, "site/shop/.git/logs", PRIVATE);
+    write(&w.root, "site/shop/page.md", "Plums");
+    let log = json!({"path": "site/shop/.git/logs"});
+    assert!(w.call(SAM, Trust::Friend, "read_file", log).1);
+    #[cfg(unix)]
+    {
+        let read = json!({"command": "echo no > site/index.md; mkdir site/shop/new; cat site/index.md site/shop/page.md; cat site/shop/.git/logs quince/robin.md; ls site; grep -r Plums site"});
+        let (said, _) = w.call(SAM, Trust::Friend, "shell", read.clone());
+        assert!(
+            said.contains("opens at nine") && said.contains("Plums") && !said.contains(PRIVATE),
+            "{said}"
+        );
+        assert!(!w.root.join("site/shop/new").exists(), "{said}");
+        for listed in ["index.md\\nshop", "site/shop/page.md:Plums"] {
+            assert!(said.contains(listed), "{listed}: {said}");
+        }
+        let (said, _) = w.call("chat:robin", Trust::Friend, "shell", read);
+        assert!(!said.contains("opens at nine"), "{said}");
+    }
+
+    let (said, refused) = open(Trust::Family, json!({}));
+    assert!(!refused && said.contains("`site` to "), "{said}");
+    assert!(said.contains(SAM) && !said.contains("robin"), "{said}");
+    assert!(open(Trust::Friend, json!({})).1);
+    for (chat, has) in [(SAM, true), ("chat:robin", false)] {
+        let (said, _) = open(Trust::Family, json!({"chat": chat}));
+        assert_eq!(said.contains("`site` to "), has, "{said}");
+    }
+
+    // Guests' commands still running there end when it closes, and nobody else's do.
+    #[cfg(unix)]
+    let jobs = [SAM, "chat:robin"].map(|chat| {
+        let wait = json!({"command": "sleep 600", "background": true});
+        let (said, refused) = w.call(chat, Trust::Friend, "shell", wait);
+        assert!(!refused, "{said}");
+        let said: Value = serde_json::from_str(&said).unwrap();
+        said["job_id"].as_str().unwrap().to_string()
+    });
+
+    let close = |how: Value| {
+        let input = json!({"folder": "site", "chat": SAM, "close": how});
+        open(Trust::Family, input)
+    };
+    let (said, refused) = close(json!("true"));
+    assert!(refused, "{said}");
+    let (said, _) = close(json!(true));
+    assert!(said.contains("`site` is closed to"), "{said}");
+    assert!(w.call(SAM, Trust::Friend, "read_file", page()).1);
+    let (none, _) = open(Trust::Family, json!({}));
+    assert!(none.contains("now: none"), "{none}");
+    #[cfg(unix)]
+    {
+        let manager = w.daemon.job_manager().unwrap();
+        let ended = jobs.each_ref().map(|id| manager.status(id).unwrap().status);
+        manager.kill(&jobs[1]).unwrap();
+        assert_eq!(ended, [JobStatus::Killed, JobStatus::Running]);
+        assert!(
+            said.contains(&jobs[0]) && said.contains("until it ends"),
+            "{said}"
+        );
+        let read = json!({"command": "cat site/index.md"});
+        let (said, _) = w.call(SAM, Trust::Friend, "shell", read);
+        assert!(!said.contains("opens at nine"), "{said}");
+    }
+
+    // A new folder of the same name isn't the one that was opened. (Windows gives one made within
+    // seconds the old one's times.)
+    #[cfg(unix)]
+    {
+        assert!(!close(json!(false)).1);
+        assert!(!w.call(SAM, Trust::Friend, "read_file", page()).1);
+        let site = w.root.join("site");
+        #[cfg(target_os = "macos")]
+        let made = site.metadata().unwrap().created().unwrap();
+        std::fs::remove_dir_all(&site).unwrap();
+        write(&w.root, "site/index.md", PRIVATE);
+        // As when an archive puts it back.
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::macos::fs::FileTimesExt;
+            let times = std::fs::FileTimes::new().set_created(made);
+            std::fs::File::open(&site)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+            assert_eq!(site.metadata().unwrap().created().unwrap(), made);
+        }
+        assert!(w.call(SAM, Trust::Friend, "read_file", page()).1);
+    }
+}
+
+#[test]
+fn some_folders_open_to_no_chat() {
+    let w = world();
+    write(&w.root, "psyche/TACIT.md", PRIVATE);
+    for folder in [
+        "desk",
+        "friends",
+        "state",
+        "arc",
+        "a2a",
+        "vault",
+        ".git",
+        "psyche",
+        "habits",
+        // Not a folder at the top of the bundle, by a name that would lead there or out.
+        ".",
+        "..",
+        "site/..",
+        "../..",
+        "state/sessions",
+        "quince-robin.txt",
+        "nowhere",
+        "skills",
+    ] {
+        let input = json!({"folder": folder});
+        let (said, refused) = w.call(SAM, Trust::Family, "open_folder", input);
+        assert!(refused, "{folder}: {said}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(w.root.join("desk"), w.root.join("plums")).unwrap();
+        let input = json!({"folder": "plums"});
+        let (said, refused) = w.call(SAM, Trust::Family, "open_folder", input);
+        assert!(refused, "a link to a private folder: {said}");
+        // Nor does a link inside an open one lead out of it.
+        std::os::unix::fs::symlink(w.root.join("desk"), w.root.join("site/plums")).unwrap();
+        let site = json!({"folder": "site"});
+        assert!(!w.call(SAM, Trust::Family, "open_folder", site).1);
+        let page = json!({"path": "site/index.md"});
+        assert!(!w.call(SAM, Trust::Friend, "read_file", page).1);
+        let note = json!({"path": "site/plums/_record/diary/2026-12-09.md"});
+        let (said, refused) = w.call(SAM, Trust::Friend, "read_file", note);
+        assert!(refused && !said.contains(PRIVATE), "{said}");
+    }
+    // Part of a chat's id is too little to go by.
+    w.call(
+        "teams:plums:x",
+        Trust::Friend,
+        "read_file",
+        json!({"path": "site/index.md"}),
+    );
+    for chat in ["chat:nobody", "plums"] {
+        let unknown = json!({"folder": "site", "chat": chat});
+        let (said, refused) = w.call(SAM, Trust::Family, "open_folder", unknown);
+        assert!(refused, "{said}");
+    }
 }
 
 #[test]

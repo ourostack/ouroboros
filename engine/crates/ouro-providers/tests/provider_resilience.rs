@@ -1403,7 +1403,10 @@ fn large_http_policy_decisions_do_not_become_repairable_requests() {
             if body == rejected {
                 assert_eq!(
                     error,
-                    Some(ModelError::Refused("content_policy_violation".into()))
+                    Some(ModelError::Refused(
+                        ouro_core::Refusal::from("content_policy_violation")
+                            .saying(&"x".repeat(64 * 1024))
+                    ))
                 );
             } else {
                 assert!(matches!(error, Some(ModelError::Invalid(_))), "{error:?}");
@@ -1507,7 +1510,9 @@ fn a_refusal_keeps_the_category_the_provider_gave() {
         let body = format!("data: {event}\n\n");
         let (_, executor) = copilot(vec![("/v1/messages", FakeResponse::sse(&body))]);
         let (_, error) = drain(&executor, &req("claude-opus-4.7"));
-        assert_eq!(error, Some(ModelError::Refused(kept.into())));
+        let why = ouro_core::Refusal::from(kept).saying("PRIVATE");
+        assert!(!format!("{why:?}").contains("PRIVATE"), "logs get no words");
+        assert_eq!(error, Some(ModelError::Refused(why)));
         assert_eq!(ModelError::refusal_category(kept), Some(kept));
     }
 }
@@ -1596,6 +1601,54 @@ fn a_blocked_request_is_asked_again_of_the_next_models_with_only_the_model_chang
     );
 }
 
+/// A model writes its refusal a piece at a time. All of it is kept, and a response that breaks off
+/// in the middle is still a refusal, never an outage that asks the same model again.
+#[test]
+fn a_refusal_written_in_pieces_is_kept_whole_and_survives_a_break() {
+    let chat = |choice: Value| json!({"choices":[choice]});
+    let piece = |words: &str| json!({"type":"response.refusal.delta","delta":words});
+    for (model, path, pieces, end) in [
+        (
+            "gpt-4.1",
+            "/chat/completions",
+            [
+                chat(json!({"delta":{"refusal":"I can't "}})),
+                chat(json!({"delta":{"refusal":"do that."}})),
+            ],
+            chat(json!({"delta":{},"finish_reason":"stop"})),
+        ),
+        (
+            "gpt-5",
+            "/responses",
+            [piece("I can't "), piece("do that.")],
+            json!({"type":"response.refusal.done","refusal":"I can't do that."}),
+        ),
+    ] {
+        let begun: String = pieces.iter().map(|p| format!("data: {p}\n\n")).collect();
+        for rest in [
+            format!("data: {end}\n\n"),
+            String::new(),
+            "data: {bad\n\n".into(),
+            "data: [DONE]\n\n".into(),
+            "data: {\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n".into(),
+            "data: {\"error\":{\"code\":\"content_filter\",\"message\":\"filtered\"}}\n\n".into(),
+        ] {
+            let body = format!("{begun}{rest}");
+            let (_, executor) = copilot(vec![(path, FakeResponse::sse(&body))]);
+            let (got, error) = drain(&executor, &req(model));
+            assert!(got.is_empty(), "{got:?}");
+            let Some(ModelError::Refused(why)) = error else {
+                panic!("{model} {rest}: {error:?}");
+            };
+            let category = match rest.contains("content_filter") {
+                true => "content_filter",
+                false => "refusal",
+            };
+            assert_eq!((&*why, why.said()), (category, Some("I can't do that.")));
+        }
+    }
+}
+
 #[test]
 fn an_explicit_refusal_beats_tool_release_text_and_a_later_stream_failure() {
     for (model, path, event) in [
@@ -1646,7 +1699,7 @@ fn an_explicit_refusal_beats_tool_release_text_and_a_later_stream_failure() {
     let refusal = map_http_error_at(400, &[], body, 0);
     assert_eq!(
         refusal,
-        ModelError::Refused("content_policy_violation".into())
+        ModelError::Refused(ouro_core::Refusal::from("content_policy_violation").saying("PRIVATE"))
     );
     assert!(!refusal.fails_over() && !refusal.is_outage());
     assert!(matches!(

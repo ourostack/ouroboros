@@ -1,0 +1,1 @@
+**Only a Family turn can open the person's signed-in browser again.** Desk moved its browser to its main server, where an agent's own turns could reach it. It now needs Family trust whichever server offers it.

@@ -47,7 +47,8 @@ pub use backup::{
     BACKUPS_DIR, BackupReceipt, DEFAULT_BACKUP_KEEP, MAX_BACKUP_KEEP, OnlineBackupReceipt,
 };
 pub use bundle::{
-    ENGINE_V2, RollbackReceipt, assert_state_ignored, rollback_to_v1, update_bundle_runtime_version,
+    ENGINE_V2, RollbackReceipt, assert_state_ignored, mark_engine_v2, rollback_to_v1,
+    update_bundle_runtime_version,
 };
 pub use error::{ArcError, Result};
 pub use export::{
@@ -59,10 +60,10 @@ pub use family_requests::{
     family_review_task,
 };
 pub use fts::{
-    Candidates, DEFAULT_MEMORY_LIMIT, FoundAs, KIND_DIARY, KIND_FRIENDS, KIND_NOTES,
+    Candidates, DEFAULT_MEMORY_LIMIT, FoundAs, HitSource, KIND_DIARY, KIND_FRIENDS, KIND_NOTES,
     MAX_MEMORY_LIMIT, MEMORY_INDEXED_SQLITE_KINDS, MEMORY_KINDS, MemoryHit, MemorySearchOptions,
-    MemorySyncReceipt, build_fts_query_candidates, dated_lines, lifecycle_open, record_due_ms,
-    record_file_ms, record_time_ms, warning_places, without_forgotten,
+    MemorySyncReceipt, build_fts_query_candidates, dated_lines, hide_secrets, lifecycle_open,
+    record_due_ms, record_file_ms, record_time_ms, warning_places, without_forgotten,
 };
 pub use habits::{
     HabitInput, HabitOrigin, HabitSyncReceipt, cuts_habit_header, is_operational_habit_file,
@@ -72,8 +73,8 @@ pub use import::{
     Diagnostic, IMPORTER_VERSION, ImportReceipt, RECEIPT_NAME, find_v1_locks, import_v1_arc,
 };
 pub use jobs::{
-    JobMonitor, JobRecord, JobStatus, KIND_HAND_OFFS, KIND_JOB_MONITORS, MonitorEnd, MonitorWake,
-    NewJob, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
+    JobMonitor, JobRecord, JobStatus, KIND_HAND_OFFS, KIND_JOB_MONITORS, LeftOut, MonitorEnd,
+    MonitorWake, NewJob, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
 };
 pub use journals::{
     ApprovalStop, AttemptOutcome, CallMade, ForwardedReminder, HAS_STEPPED, InboundEvent,
@@ -107,7 +108,7 @@ pub use runtime::{
 };
 pub use schedule::{
     ClaimedScheduledTask, CronExpr, HabitDue, HabitReceipt, PeerDoctorWake, PeerWarning,
-    ScheduleExpr, ScheduledTask, UtcDateTime, extract_habit_after_activity_ms,
+    ScheduleExpr, ScheduledTask, UNANSWERED_WAKE, UtcDateTime, extract_habit_after_activity_ms,
     extract_habit_last_run_ms, extract_habit_schedule_str, extract_habit_status,
     format_iso8601_utc, parse_interval_ms, parse_iso8601_utc_ms, start_of_utc_day_ms, utc_from_ms,
 };

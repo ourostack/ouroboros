@@ -23,6 +23,17 @@ pub const NOT_SENT: &str = "[Not sent: you already wrote to this chat with send_
 /// held or cut over it.
 pub const SIZE: &str = " What they get is a text: under 45 words, only what they need and don't have yet, unless they asked for more.";
 
+/// What the model is told of the start of a long answer that nobody has seen, when somebody in the
+/// chat wrote before it was whole.
+pub const OVERTAKEN: &str = "[Not sent: they wrote in this chat before that answer was finished, so nobody has seen any of it. Read what they wrote below, then write the whole answer again as it should be now, or call rest if none is due.]";
+
+/// What follows [`NOT_SENT`] or [`OVERTAKEN`] in `text`, when it opens with one: the words before it
+/// reached no one.
+pub fn after_unsent(text: &str) -> Option<&str> {
+    let mut marks = [NOT_SENT, OVERTAKEN].into_iter();
+    marks.find_map(|mark| text.strip_prefix(mark))
+}
+
 /// What an older version's side turn, which answered beside a chat's busy one, added to the chat's
 /// session for its own.
 pub const BESIDE: &str = "#side";

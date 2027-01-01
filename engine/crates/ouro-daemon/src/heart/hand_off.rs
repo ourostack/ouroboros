@@ -13,18 +13,18 @@
 //! that restarts cut off wakes the agent first, and is left to the board only if that tells nobody.
 
 use crate::heart::asks::{self, WaitsFor};
+use crate::heart::looks;
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
 use ouro_arc::{
     ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask,
     TASK_PAUSED, TASK_WATCHING,
 };
-use ouro_core::exec::ModelError;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::turn::{TurnError, TurnOutcome};
 use ouro_core::{
-    CancelToken, ContentBlock, Message, OsRng, Role, ToolCall, ToolContext, ToolDescriptor,
-    ToolExecutor, ToolOutcome, Trust, deed, random_hex, telling_arg,
+    CancelToken, ContentBlock, Message, ModelError, OsRng, Role, ToolCall, ToolContext,
+    ToolDescriptor, ToolExecutor, ToolOutcome, TriedModel, Trust, deed, random_hex, telling_arg,
 };
 use ouro_hands::CompositeTools;
 use ouro_hands::alarms::brief;
@@ -106,6 +106,13 @@ pub(crate) struct HandOff {
     /// The newest reminder made to tell the asker, until the job goes on.
     #[serde(skip_serializing_if = "Option::is_none")]
     wake: Option<Wake>,
+    /// Another try has the result, which its asker is told apart from this one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    has_result: bool,
+    /// The other tries at this job, once the asker was told of them together. Two are at the same
+    /// work only while each has the other here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    beside: Vec<String>,
     /// Nothing is left to do or tell, unless it is told to go on.
     pub(crate) done: bool,
 }
@@ -137,6 +144,10 @@ struct Said {
     /// Its own watch or one-time task woke it; otherwise the asking conversation said it.
     #[serde(default)]
     woke: bool,
+    /// It came while a turn ran that was then refused. It starts nothing, and the job reads it once
+    /// it is told to go on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    held: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +159,9 @@ struct Ended {
     /// The model refused its turn.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     refused: bool,
+    /// What a refusal left, without the job's words: who said no and why, and what was done.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    left: String,
     /// The last thing it wrote, whole.
     text: String,
 }
@@ -162,6 +176,9 @@ struct News {
     /// The model refused it, so its request isn't put to a model again.
     #[serde(default)]
     refused: bool,
+    /// Another try isn't over yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    one_waits: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +204,7 @@ impl HandOff {
             text,
             stopped: false,
             refused: false,
+            one_waits: false,
         });
     }
 
@@ -240,7 +258,7 @@ impl HandOff {
         if let Some(part_of) = &self.part_of {
             body.push_str(&format!("Part of: {part_of}\n"));
         }
-        if let Some(words) = &self.words {
+        if let Some(words) = self.words.as_ref().filter(|_| !refused) {
             body.push_str(&format!("What they asked, in their words:\n{words}\n"));
         }
         // In the chat it was asked in, the turn that reads this answers there.
@@ -285,16 +303,26 @@ impl HandOff {
                      something, and `cancel_scheduled_task` stops it."
                 )
             }
-            Kind::Ended if refused && !stopped => "Give them the result above, and say it hasn't \
-                 been checked. Don't read the session of the try that was refused, and don't \
-                 repeat, reword or retry what was refused."
-                .into(),
-            Kind::Ended if refused => {
-                "Tell them it stopped before it was done, and what is left as \
-                 far as you know. Don't read the job's session, and don't repeat, reword or retry \
-                 what was refused."
-                    .into()
+            Kind::Ended if refused && !stopped => {
+                format!("Give them the result above, and say it hasn't been checked. {NOT_AGAIN}")
             }
+            Kind::Ended if refused && self.has_result => {
+                format!("Another try has its result, so this leaves nothing undone. {NOT_AGAIN}")
+            }
+            Kind::Ended if refused && news.is_some_and(|n| n.one_waits) => format!(
+                "Hand nothing off yet: another try may still do it, and you are woken with how it \
+                 ends. Tell them that. {NOT_AGAIN}"
+            ),
+            Kind::Ended if refused => format!(
+                "Nobody is on this job now, and it doesn't start again by itself. The work still \
+                 stands. Write on its card that it was refused and what comes next: another way to \
+                 the same goal, or the part that needs a person, and who. Its card and its session \
+                 `scheduled:{id}` show what is left. Hand the other way off as a job of its own, \
+                 since this one opens with the request that was refused; `hand_off` {} still has \
+                 it go on with all it has learned. Then tell them where it stands and what happens \
+                 next. {NOT_AGAIN}",
+                json!({"id": id, "say": "<what to do differently>"})
+            ),
             Kind::Ended => format!(
                 "Check this against what done means, then give them the result. `hand_off` {} has \
                  it go on from here, with all it has learned.",
@@ -325,6 +353,10 @@ impl HandOff {
         text
     }
 }
+
+/// The one thing a refusal rules out.
+pub(crate) const NOT_AGAIN: &str =
+    "Only don't send the same request again, or reword it until a model says yes.";
 
 /// How the id of every handed-off job begins.
 const PREFIX: &str = "handoff-";
@@ -417,6 +449,7 @@ pub(crate) fn woke(
             text: words.into(),
             tried: false,
             woke: true,
+            held: false,
         });
         Ok(Some("Given to the handed-off job that waits for it."))
     })
@@ -984,9 +1017,15 @@ fn say(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Resul
             text: words.into(),
             tried: false,
             woke: false,
+            held: false,
         });
         job.wake = None;
-        // What comes of it now is told afresh.
+        // What comes of it now is told afresh. One that was over goes on to something else than the
+        // other tries were at.
+        if job.done || job.ended.is_some() {
+            job.has_result = false;
+            job.beside.clear();
+        }
         (job.done, job.ended) = (false, None);
         Ok((next, result.map(|n| n.text)))
     })?;
@@ -1116,11 +1155,89 @@ pub(crate) struct Went<'a> {
     /// Why it stopped, `None` when it finished.
     pub stopped: Option<String>,
     /// The model refused it.
-    pub refused: bool,
+    pub refused: Option<Refusal>,
     /// It needs a yes, and goes on after the answer.
     pub waits: bool,
     /// It is tried again.
     pub again: bool,
+}
+
+pub(crate) struct Refusal {
+    /// The model that the job runs on.
+    pub model: String,
+    /// The provider's reason, when it gave one.
+    pub category: Option<String>,
+    /// Every model asked, empty when that isn't known.
+    pub tried: Vec<TriedModel>,
+}
+
+/// `tried` with secrets hidden in what each model said.
+pub(crate) fn redacted(mut tried: Vec<TriedModel>, redactor: &SecretRedactor) -> Vec<TriedModel> {
+    for asked in &mut tried {
+        asked.said = asked.said.take().map(|said| redactor.redact(&said));
+    }
+    tried
+}
+
+impl Refusal {
+    /// What its asker needs to know of it, `turn` being what the refused turn saved and `unread` how
+    /// many things it was told that it didn't act on. None of the job's words: they may be what was refused.
+    fn left(&self, turn: &[Message], unread: usize) -> String {
+        let why = match self.category.as_deref() {
+            None => "Its reason isn't known here.".into(),
+            Some(ModelError::UNLISTED_REFUSAL) => {
+                "It gave a category that this build doesn't know.".into()
+            }
+            Some(ModelError::NO_CATEGORY) => "It said that none of its categories fits.".into(),
+            Some(code) if ModelError::refusal(code).is_some() => "It gave no category.".into(),
+            Some(category) => format!("The reason it gave is its category `{category}`."),
+        };
+        let tried: Vec<_> = (self.tried.iter().filter(|t| t.was_listed()))
+            .map(TriedModel::describe)
+            .collect();
+        let asked = match tried.is_empty() {
+            true => format!(
+                "Asked: `{}`, and then any model that may stand in for it.",
+                self.model
+            ),
+            false => format!(
+                "Asked, in this order and each once: {}. Nobody is left to ask.",
+                tried.join("; ")
+            ),
+        };
+        let mut left = format!("The safety check of the model's provider said no. {why} {asked}");
+        let done: HashSet<&str> = (turn.iter().flat_map(|m| &m.content))
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    is_error: false,
+                    ..
+                } => Some(tool_use_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut steps = std::collections::BTreeMap::<&str, usize>::new();
+        for (id, name, _) in turn.iter().flat_map(Message::tool_uses) {
+            if done.contains(id) {
+                *steps.entry(name).or_default() += 1;
+            }
+        }
+        let steps: Vec<_> = steps
+            .iter()
+            .map(|(name, n)| format!("`{name}` ({n})"))
+            .collect();
+        left.push_str(&match steps.is_empty() {
+            true => " Its session shows no finished step in that turn.".into(),
+            false => format!(" Finished in that turn: {}.", steps.join(", ")),
+        });
+        if unread > 0 {
+            left.push_str(&format!(
+                " What it was told and didn't act on ({unread}) is kept, and the job reads it if it \
+                 is told to go on."
+            ));
+        }
+        left
+    }
 }
 
 /// `read` is the job as it was when the turn's prompt was written.
@@ -1130,8 +1247,8 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         .session_history_generation(&session)
         .map_err(|e| e.to_string())?;
     let history = saved_history(arc, &session);
-    let turn = crate::resume::span(&history, went.key)
-        .map(|(_, start, end)| &history[start..end])
+    let (whole, turn) = crate::resume::span(&history, went.key)
+        .map(|(start, latest, end)| (&history[start..end], &history[latest..end]))
         .unwrap_or_default();
     update(arc, id, |job, _| {
         job.seen = seen;
@@ -1149,8 +1266,15 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         }
         let mut stopped = went.stopped;
         let known = read.said.last().map_or(0, |s| s.n);
-        // Words that came later start it again anyway, and these go with them.
-        if job.said.last().is_none_or(|s| s.n <= known) {
+        // Words that came later start it again anyway, and these go with them. After a refusal only
+        // what it is told from now on does, and what its history never showed is kept for then.
+        if went.refused.is_some() {
+            job.said
+                .retain(|s| s.n > known || heard(&history, id, s.n).is_none());
+            for said in &mut job.said {
+                said.held = true;
+            }
+        } else if job.said.last().is_none_or(|s| s.n <= known) {
             // Otherwise words start it again once, and never one that can't get on.
             let give_up = stopped.is_some() || job.said.iter().all(|s| s.tried);
             let lost = give_up.then(|| std::mem::take(&mut job.said));
@@ -1165,7 +1289,10 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
             said.tried = true;
         }
         job.ended = Some(Ended {
-            refused: went.refused,
+            refused: went.refused.is_some(),
+            left: (went.refused.as_ref())
+                .map(|refusal| refusal.left(whole, job.said.len()))
+                .unwrap_or_default(),
             ..ending(turn, went.text, stopped)
         });
         Ok(())
@@ -1198,11 +1325,18 @@ fn own_turn<'h>(history: &'h [Message], id: &str, began_ms: u64) -> &'h [Message
         .unwrap_or_default()
 }
 
-/// Whether the last turn of handed-off job `id` came to its end.
+/// Whether the last turn of handed-off job `id` came to its end, or the job did with nothing else
+/// started in its session since.
 pub(super) fn finished(arc: &ArcStore, id: &str) -> bool {
     let history = saved_history(arc, &format!("scheduled:{id}"));
     of(arc, id).is_some_and(|job| {
-        ouro_core::turn::finished_reply(own_turn(&history, id, job.began_ms)).is_some()
+        let refused = job.ended.as_ref().is_some_and(|e| e.refused);
+        // One that goes on after an answer belongs to whoever started the turn that asked.
+        let mut started = history.iter().rev().filter_map(crate::resume::turn_key);
+        let last = started.find(|key| !asks::goes_on(Some(key)));
+        let own = last.is_some_and(|key| is_run(key, id, job.began_ms));
+        let turn = own_turn(&history, id, job.began_ms);
+        own && (job.done || refused) || ouro_core::turn::finished_reply(turn).is_some()
     })
 }
 
@@ -1242,6 +1376,7 @@ fn ending(history: &[Message], text: Option<&str>, stopped: Option<String>) -> E
     Ended {
         stopped,
         refused: false,
+        left: String::new(),
         text,
     }
 }
@@ -1268,7 +1403,7 @@ impl Row {
             || self.status() == "cancelled"
             || !matches!(self.status(), "active" | "running" | TASK_WATCHING)
                 && self.job.ended.is_some()
-                && self.job.said.is_empty()
+                && self.job.said.iter().all(|s| s.held)
                 && self.job.question.is_none()
     }
 }
@@ -1398,9 +1533,27 @@ pub(crate) fn scan(
         let refused = ends.clone().any(|e| e.refused);
         // One result is enough for the work to be done.
         let stopped = !ends.clone().any(|e| e.stopped.is_none());
+        if tries.len() > 1 {
+            let all: Vec<String> = tries.iter().map(|i| rows[*i].id.clone()).collect();
+            for i in &tries {
+                let others = all.iter().filter(|id| **id != rows[*i].id);
+                rows[*i].job.beside = others.cloned().collect();
+            }
+        }
+        let (id, beside) = (rows[at].id.clone(), rows[at].job.beside.clone());
+        let same_work = |r: &Row| beside.contains(&r.id) && r.job.beside.contains(&id);
+        let others = || rows.iter().filter(|r| same_work(r));
+        let one_waits = others().any(|r| !r.is_over());
+        // One that ended in the same moment may not have been told of yet.
+        let result = |r: &Row| r.job.ended.as_ref().is_some_and(|e| e.stopped.is_none());
+        rows[at].job.has_result |= others().any(|r| r.is_over() && result(r));
         rows[at].job.tell(Kind::Ended, text);
         if let Some(news) = &mut rows[at].job.news {
             (news.stopped, news.refused) = (stopped, refused);
+            news.one_waits = one_waits;
+        }
+        for row in rows.iter_mut().filter(|r| same_work(r)) {
+            row.job.has_result |= !stopped;
         }
         for i in tries {
             rows[i].job.group = None;
@@ -1453,7 +1606,12 @@ pub(crate) fn wrote(arc: &ArcStore, id: &str, machine: Option<&str>) -> Option<V
 fn how_it_ended(ended: &Ended) -> String {
     let text = ended.text.trim();
     if ended.refused {
-        return "It stopped early: the model refused its turn.".into();
+        return format!(
+            "It stopped early: the model refused its turn. {}",
+            ended.left
+        )
+        .trim_end()
+        .into();
     }
     match (&ended.stopped, text.is_empty()) {
         (None, false) => format!("It finished, and says:\n{text}"),
@@ -1572,7 +1730,7 @@ fn step(
                 job.tell(Kind::Waits, text);
             }
         }
-        _ if job.began_ms == 0 || !job.said.is_empty() => {
+        _ if job.began_ms == 0 || job.said.iter().any(|s| !s.held) => {
             starts = true;
             task.status = "active".into();
             task.enabled = true;
@@ -1735,8 +1893,8 @@ fn wake(
         id: wake.id.clone(),
         kind: news.kind,
         stopped: news.stopped,
-        // With a result to give, there is something to read.
-        refused: news.refused && news.stopped,
+        // With a result, or with one to come, the reminder says more than the job's session.
+        refused: news.refused && news.stopped && !news.one_waits && !row.job.has_result,
         lost_ms: 0,
     });
     row.job.told();
@@ -1816,7 +1974,7 @@ pub(crate) fn unheard(arc: &ArcStore) -> Vec<Unheard> {
 
 /// Whether the model has answered since `history` showed the text beginning with `head`; `None`
 /// when it doesn't show it.
-fn answered(history: &[Message], head: &str) -> Option<bool> {
+pub(super) fn answered(history: &[Message], head: &str) -> Option<bool> {
     answered_since(history, |text| text.starts_with(head))
 }
 
@@ -1861,7 +2019,7 @@ fn running_turns() -> MutexGuard<'static, Running> {
 
 /// Whether a turn runs in `session` that may hear what a job with `trust` says. One left behind for
 /// dead may never return, so it hears nothing.
-fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust) -> bool {
+pub(super) fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust) -> bool {
     runs(arc, session, |turn| turn.trust >= trust)
 }
 
@@ -1877,8 +2035,8 @@ fn runs(arc: &ArcStore, session: &str, like: impl Fn(&RunningTurn) -> bool) -> b
         .is_some_and(|turns| turns.iter().any(|t| like(t) && !t.turn.is_abandoned()))
 }
 
-/// A running turn's hold on the news of the jobs its chat handed off, and on what its own job is
-/// told, until it is dropped.
+/// A running turn's hold on the news of the jobs its chat handed off, on what its slow looks
+/// found ([`looks`]), and on what its own job is told, until it is dropped.
 pub(crate) struct InTurn<'a> {
     arc: &'a ArcStore,
     redactor: &'a SecretRedactor,
@@ -1955,7 +2113,8 @@ impl<'a> InTurn<'a> {
         {
             self.read.store(told(&job, &task.body), Ordering::SeqCst);
         }
-        let news = news(self.arc, &self.key.1, self.trust, history);
+        let mut news = news(self.arc, &self.key.1, self.trust, history);
+        news.extend(looks::news(self.arc, &self.key.1, self.trust, history));
         news.iter().map(|text| self.redactor.redact(text)).collect()
     }
 
@@ -1965,10 +2124,19 @@ impl<'a> InTurn<'a> {
         self,
         history: &[Message],
         outcome: Result<&TurnOutcome, &TurnError>,
+        (model, cancel): (&str, &CancelToken),
         now_ms: u64,
     ) {
         let session = &self.key.1;
-        let refused = matches!(outcome, Err(TurnError::Model(ModelError::Refused(_))));
+        let refusal = match outcome {
+            Err(TurnError::Model(ModelError::Refused(why))) => Some(Refusal {
+                model: model.into(),
+                category: ModelError::refusal_category(why).map(Into::into),
+                tried: redacted(crate::models_tried(cancel, model, why), self.redactor),
+            }),
+            _ => None,
+        };
+        let refused = refusal.is_some();
         let outcome = outcome.ok().filter(|o| crate::answered_or_waits(o));
         if outcome.is_none() && !refused {
             return;
@@ -1992,10 +2160,11 @@ impl<'a> InTurn<'a> {
             };
             // One it asked in another turn since may still be open.
             let ended = ended.filter(|_| !asks::is_open(self.arc, id, now_ms));
-            settle_own(self.arc, id, history, ended);
+            settle_own(self.arc, id, history, ended, refusal.as_ref());
         }
         if !refused {
             settle(self.arc, session, self.trust, history);
+            looks::settle(self.arc, session, self.trust, history);
         }
     }
 }
@@ -2088,8 +2257,14 @@ fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec
 
 /// Drops what job `id` was told and has answered after, and keeps that a turn which went on after
 /// a yes finished: its task still has the outcome of the turn that stopped to ask. `ended` is how,
-/// `None` when the turn didn't finish.
-fn settle_own(arc: &ArcStore, id: &str, history: &[Message], ended: Option<Ended>) {
+/// `None` when the turn didn't finish, and `refusal` who refused it.
+fn settle_own(
+    arc: &ArcStore,
+    id: &str,
+    history: &[Message],
+    ended: Option<Ended>,
+    refusal: Option<&Refusal>,
+) {
     let Some(job) = of(arc, id) else { return };
     if job.said.is_empty() && (ended.is_none() || job.done || job.ended.is_some()) {
         return;
@@ -2101,6 +2276,14 @@ fn settle_own(arc: &ArcStore, id: &str, history: &[Message], ended: Option<Ended
         let runs = matches!(task.status.as_str(), "active" | "running");
         if !runs && !job.done && job.ended.is_none() {
             job.ended = ended;
+            if let (Some(ended), Some(refusal)) = (&mut job.ended, refusal) {
+                // As in [`went`]: only what it is told from now on starts it again.
+                for said in &mut job.said {
+                    said.held = true;
+                }
+                let turn = own_turn(history, id, job.began_ms);
+                ended.left = refusal.left(turn, job.said.len());
+            }
         }
         Ok(())
     });
@@ -2309,7 +2492,9 @@ mod turn_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::is_of_one;
+    use super::{ArcStore, KIND_HAND_OFFS, finished, is_of_one};
+    use ouro_core::Message;
+    use serde_json::json;
 
     #[test]
     fn what_tells_of_a_jobs_lost_wake_is_as_private_as_the_job() {
@@ -2321,5 +2506,36 @@ mod tests {
             assert!(is_of_one(id), "{id}");
         }
         assert!(!is_of_one("cut-off-rem-1-5"));
+    }
+
+    /// Somebody can write in the session of a job that is over, and that turn can ask for a yes too.
+    #[test]
+    fn a_job_that_is_over_ends_only_its_own_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let id = "handoff-1";
+        let job = json!({"began_ms": 5, "done": true});
+        arc.put_record(KIND_HAND_OFFS, id, &job).unwrap();
+        let own = "scheduled:handoff-1:5";
+        for (seen, (keys, over)) in [
+            (&[own][..], true),
+            (&[own, "asks_owed:1:2"], true),
+            (&[own, "teams:msg-7"], false),
+            (&[own, "teams:msg-7", "asks_owed:1:2"], false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let history = keys.iter().map(|key| {
+                let mut opening = Message::user_text("Book the table.");
+                opening.id = Some(format!("{}{key}", ouro_core::effort::TURN_MARK));
+                opening
+            });
+            let history: Vec<Message> = history.collect();
+            let history = serde_json::to_string(&history).unwrap();
+            arc.put_session_history_blob_cas("scheduled:handoff-1", &history, seen as u64)
+                .unwrap();
+            assert_eq!(finished(&arc, id), over, "{keys:?}");
+        }
     }
 }

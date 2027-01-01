@@ -112,7 +112,7 @@ pub enum TurnReply {
     /// Shutdown interrupted a wait for an earlier send. The saved step is still pending.
     Deferred,
     Refused {
-        reason: String,
+        reason: ouro_core::Refusal,
         already_sent: bool,
     },
     /// The model refused, but this approval owner did not commit that decision.
@@ -129,12 +129,20 @@ pub enum TurnReply {
 /// it claims neither.
 pub const REFUSAL_REPLY: &str = "The AI model I run on refused to continue, so I stopped before finishing with your message, and I won’t try it again by myself. Anything I’d already said, done or started still stands.";
 
+/// [`REFUSAL_REPLY`], with what each model answered when any of them said why.
+pub fn refusal_reply(why: &ouro_core::Refusal) -> String {
+    match why.said() {
+        Some(asked) => format!("{REFUSAL_REPLY}\n\n{asked}"),
+        None => REFUSAL_REPLY.to_string(),
+    }
+}
+
 /// What older builds say, which another agent may still run.
 const OLD_REFUSAL_REPLY: &str = "Your message was received, but the model refused the turn. The turn ended before completion. Don’t send it again.";
 
 /// Whether `text` is an agent's own notice of a refusal, which wants no answer.
 pub(crate) fn is_refusal_reply(text: &str) -> bool {
-    text == REFUSAL_REPLY || text == OLD_REFUSAL_REPLY
+    text.starts_with(REFUSAL_REPLY) || text == OLD_REFUSAL_REPLY
 }
 
 /// One message a turn sent to its chat.
@@ -182,7 +190,7 @@ pub fn refusal_notice(
     Ok(store.wake_task(
         format!("refusal-{digest}"),
         "A model refused a turn".into(),
-        format!("The model refused {channel} message `{message}` from {who}. The turn ended before completion. Account for confirmed actions and identify what you still owe the sender. Do not fetch, repeat, reword or retry the request. This is a private notice; do not send another reply automatically."),
+        format!("The model refused {channel} message `{message}` from {who}. The turn ended before completion. Account for confirmed actions and identify what you still owe the sender. Do not repeat, reword or retry the request. This is a private notice; do not send another reply automatically."),
         &format!("{trust:?}").to_ascii_lowercase(),
         now,
     ))
@@ -340,6 +348,12 @@ pub trait TurnRunner: Send + Sync {
     /// shown its message again or what the host puts before it.
     fn goes_on(&self, _session: &str, _key: &str) -> Result<bool, String> {
         Ok(false)
+    }
+
+    /// Whether the model's provider refused the agent's sign-in when a turn last asked it, so
+    /// messages go unanswered. Senses are told with each heartbeat.
+    fn model_refused(&self) -> bool {
+        false
     }
 
     /// A durable runner can confirm a prior send when a restart separated the turn's

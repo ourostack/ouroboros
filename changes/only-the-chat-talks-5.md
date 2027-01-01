@@ -1,0 +1,1 @@
+If you write "stop" or anything else while the agent is answering a job's news, it now reads your words first in three more cases: when it was answering a question of yours along with the news, when its answer was so long that it came in parts, and when somebody else in a group chat wrote it.

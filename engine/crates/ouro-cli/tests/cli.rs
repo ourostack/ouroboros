@@ -430,6 +430,160 @@ fn status_doctor_inspect_and_migrate_work_against_a_synthetic_bundle() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn doctor_shows_whether_a_manual_install_is_behind_without_changing_it() {
+    use std::os::unix::fs::PermissionsExt;
+    use tiny_http::{Response, Server};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let root = bundle(home, "synthetic");
+    let agent = root.join("agent.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&agent).unwrap()).unwrap();
+    config["autoUpdate"] = json!(false);
+    write(&root, "agent.json", &config.to_string());
+
+    // The agent's install, not the source build invoking doctor, is on an older alpha.
+    let server = Server::http("127.0.0.1:0").unwrap();
+    write(
+        &root,
+        "state/daemon.json",
+        &json!({"pid": std::process::id(), "addr": server.server_addr().to_string(),
+            "agent":"synthetic", "started_at_ms":0, "token":"fixture"})
+        .to_string(),
+    );
+    let build = json!({"version":"v2-alpha.120", "commit":"abc", "on_main":true});
+    let status = json!({"ok":true, "engine":build, "installed_engine":build}).to_string();
+    write(
+        home,
+        "gh",
+        r#"#!/bin/sh
+case "$*" in
+  'api --hostname github.com /repos/ourostack/ouroboros/git/matching-refs/tags/v2-')
+    printf '%s\n' "$REFS" ;;
+  'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-2.2.0')
+    echo '{"status":"404"}'; exit 1 ;;
+  'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-2.1.0')
+    echo '{"tag_name":"v2-2.1.0","draft":true}' ;;
+  'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-2.0.0')
+    echo '{"tag_name":"v2-2.0.0","published_at":"2026-12-27T09:48:00Z"}' ;;
+  'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.121')
+    echo '{"tag_name":"v2-alpha.121"}' ;;
+  'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.120')
+    echo '{"tag_name":"v2-alpha.120"}' ;;
+  'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.99')
+    echo '{"tag_name":"v2-alpha.99"}' ;;
+  *) exit 2 ;;
+esac
+"#,
+    );
+    std::fs::set_permissions(home.join("gh"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state = home.join(".ouro-cli/auto-update.json");
+    let doctor = |tags: &[&str], json: bool| {
+        let before = state
+            .try_exists()
+            .unwrap()
+            .then(|| std::fs::read(&state).unwrap());
+        let refs: Vec<_> = tags
+            .iter()
+            .map(|tag| json!({"ref": format!("refs/tags/{tag}")}))
+            .collect();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+        cmd.env_clear()
+            .current_dir(home)
+            .env("HOME", home)
+            .env("PATH", home)
+            .env("REFS", json!(refs).to_string())
+            .args(["doctor", "--bundle"])
+            .arg(&root);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for request in server.incoming_requests() {
+                    request.respond(Response::from_string(&status)).unwrap();
+                }
+            });
+            let out = cmd.output();
+            server.unblock();
+            out.unwrap()
+        });
+        assert_eq!(std::fs::read_to_string(&agent).unwrap(), config.to_string());
+        match before {
+            Some(bytes) => assert_eq!(std::fs::read(&state).unwrap(), bytes),
+            None => assert!(!state.try_exists().unwrap()),
+        }
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    };
+    // GitHub's release list can miss the newest release. Only the tag lookup is available.
+    let cases: &[(&[&str], &str, &str)] = &[
+        (
+            &["v2-alpha.121", "v2-2.0.0", "v2-2.2.0", "v2-2.1.0"],
+            "unproven",
+            "v2-alpha.120 is behind; v2-2.0.0 has been available since 2026-12-27T09:48:00Z",
+        ),
+        (
+            &["v2-alpha.121"],
+            "unproven",
+            "v2-alpha.121 is available (publication date unknown)",
+        ),
+        (&["v2-alpha.120"], "green", "v2-alpha.120 is current"),
+        (
+            &["v2-alpha.99"],
+            "green",
+            "newer than the latest published release, v2-alpha.99",
+        ),
+        (&[], "unproven", "couldn't check GitHub"),
+        // A failed lookup of the newest tag must not let the older one prove we're current.
+        (
+            &["v2-alpha.120", "v2-2.0.1"],
+            "unproven",
+            "couldn't check GitHub",
+        ),
+        (&["v2-dryrun"], "unproven", "couldn't check GitHub"),
+    ];
+    for &(tags, color, detail) in cases {
+        let text = doctor(tags, false);
+        let line = text
+            .lines()
+            .find(|l| l.trim_start().starts_with("update "))
+            .unwrap();
+        println!("{line}");
+        assert!(
+            line.contains(color) && line.contains("`autoUpdate` is off"),
+            "{line}"
+        );
+        assert!(
+            line.contains("v2-alpha.120") && line.contains(detail),
+            "{line}"
+        );
+        let report: Value = serde_json::from_str(&doctor(tags, true)).unwrap();
+        let update = report["data"]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["area"] == "update")
+            .unwrap();
+        assert_eq!(update["ok"], true, "{update}");
+        assert_eq!(update["unread"], color == "unproven", "{update}");
+        assert!(line.ends_with(update["says"].as_str().unwrap()), "{line}");
+    }
+    // Turning updates off leaves the last job's wait on disk.
+    let stale = json!({"candidate":"v2-alpha.121", "seen_ms":1, "looked_ms":86_400_001});
+    write(home, ".ouro-cli/auto-update.json", &stale.to_string());
+    let report: Value = serde_json::from_str(&doctor(&["v2-alpha.120"], true)).unwrap();
+    let update = &report["data"]["auto_update"];
+    assert_eq!(update["ok"], true, "{update}");
+    assert!(
+        update["says"]
+            .as_str()
+            .unwrap()
+            .contains("v2-alpha.120 is current")
+    );
+}
+
 pub(super) fn status_process(root: &Path, json: bool) -> (i32, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
     cmd.args(["status", "--bundle"])

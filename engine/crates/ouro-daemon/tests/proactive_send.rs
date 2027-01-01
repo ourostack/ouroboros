@@ -2898,7 +2898,11 @@ impl ModelExecutor for Booker {
         let results = blocks.filter(|b| matches!(b, Block::ToolResult { .. }));
         let results = results.count();
         let ends_itself = (request.messages.iter()).any(|m| m.text().contains("Book last"));
-        let twice = (request.messages.iter()).any(|m| m.text().contains("Book two tables."));
+        let twice = (request.messages.iter()).any(|m| {
+            ["Book twice", "Book two tables."]
+                .iter()
+                .any(|job| m.text().contains(job))
+        });
         let came_of_it = results > usize::from(ends_itself || twice)
             || request
                 .messages
@@ -2911,6 +2915,11 @@ impl ModelExecutor for Booker {
             true => json!({"for": "nine", "note": party_note()}),
             false => json!({"for": "two"}),
         };
+        let refused = (request.messages.iter()).any(|m| m.text().contains("Book the refused"));
+        if came_of_it && refused {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            return Err(ModelError::Refused("cyber".into()));
+        }
         let left = |n: usize| n.checked_sub(1);
         if came_of_it
             && self
@@ -3629,6 +3638,68 @@ fn a_job_nobody_could_be_asked_about_is_told_so() {
     assert!(job.contains("Done with the table."), "{job}");
 }
 
+/// It stays listed for good, so it must not pass for a later request.
+#[test]
+fn an_old_request_nobody_was_asked_about_leaves_the_next_one_its_turn() {
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    let store = world.daemon.arc_store().unwrap();
+    let mut old = store.list_approvals(None).unwrap().remove(0);
+    old.id = "from-days-ago".into();
+    old.expires_at_ms -= 3 * 24 * 60 * 60 * 1000;
+    ouro_core::policy::ApprovalStore::put(&store, &old).unwrap();
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
+    let job = world.job_said("dinner");
+    assert!(job.contains("Nobody answered in time"), "{job}");
+}
+
+#[test]
+fn a_request_that_arrived_only_in_part_was_not_asked() {
+    let (world, clock) = World::at_send_time();
+    let scheduler = jobs_made_in("imessage:ari", &["party"], &world, &clock, Arc::default());
+    world.request_is("unknown", ":1");
+    world.in_store(
+        "INSERT INTO runtime_blobs(key, body) SELECT 'send-check:' || idempotency_key, \
+             '{\"detail\": \"\", \"partial\": 1}' \
+         FROM side_effect_journal WHERE idempotency_key GLOB 'ask:*:1'",
+    );
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
+    let job = world.job_said("party");
+    assert!(job.contains("Nobody could be asked in time"), "{job}");
+}
+
+/// The daemon died once the job had asked again, before it noted that the first answer was used.
+#[test]
+fn a_second_yes_counts_after_a_crash_that_left_the_first_question_owed() {
+    let (world, _, scheduler) = waiting_jobs(&["twice"]);
+    let store = world.daemon.arc_store().unwrap();
+    let first = store.list_approvals(None).unwrap()[0].id.clone();
+    world.ari_says("approve 101");
+    scheduler.tick();
+    scheduler.tick();
+    assert!(
+        world
+            .outbox
+            .sent()
+            .last()
+            .unwrap()
+            .1
+            .contains("approve 102")
+    );
+    store
+        .incr_counter(&format!("asks_owed:{first}"), 1)
+        .unwrap();
+    scheduler.tick();
+    assert_eq!(world.waiting(), 1);
+    assert!(world.ari_says("approve 102").contains("[This approved"));
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    let job = world.job_said("twice");
+    assert!(job.ends_with("Done with the table.\n"), "{job}");
+    assert!(!job.contains("your turn stopped"), "{job}");
+}
+
 #[test]
 fn an_approval_nobody_answers_tells_its_job() {
     let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
@@ -3956,6 +4027,25 @@ fn a_job_that_finished_just_before_a_restart_is_not_started_again() {
     assert_eq!(job.job_said(), before);
     assert_eq!(job.told_of("It finished"), 1, "{before}");
     assert_eq!(job.told_of("is over"), 1);
+}
+
+#[test]
+fn a_job_refused_after_a_yes_is_not_started_again_by_a_restart() {
+    let refused = Arc::new(AtomicUsize::new(0));
+    let job = HandedOff::failing("Book the refused table.", Arc::clone(&refused));
+    job.look(3);
+    let store = job.world.daemon.arc_store().unwrap();
+    let id = store.list_approvals(None).unwrap()[0].id.clone();
+    job.world.ari_says("approve 101");
+    job.look(4);
+    assert_eq!(refused.load(Ordering::SeqCst), 1);
+    store.incr_counter(&format!("asks_owed:{id}"), 1).unwrap();
+    for _ in 0..3 {
+        job.clock.advance(2 * 60 * 1000);
+        job.look(2);
+    }
+    assert_eq!(refused.load(Ordering::SeqCst), 1, "it started again");
+    assert_eq!(job.told_of("the model refused its turn"), 1);
 }
 
 /// Books for a request left for Family, then records `end`. Without a yes it only ends.

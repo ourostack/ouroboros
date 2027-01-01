@@ -53,12 +53,10 @@ fn host_on(dir: &Path, clock: &Arc<ManualClock>, runner: Arc<dyn TurnRunner>) ->
     let host = Host::new(HostParts {
         config: cfg,
         store: store.clone(),
-        friends: Arc::new(StaticFriends(vec![owner_friend(
-            "alice",
-            Trust::Family,
-            "chat-dm",
-            "alice-ext",
-        )])),
+        friends: Arc::new(StaticFriends(vec![
+            owner_friend("alice", Trust::Family, "chat-dm", "alice-ext"),
+            friend("erin", Trust::Family, "chat-dm", "erin-ext"),
+        ])),
         runner: probed(runner, &probe),
         clock: clock.clone(),
         telemetry: sink.clone(),
@@ -6819,4 +6817,124 @@ fn startup_recovery_quarantines_mismatched_attempted_outbound_digest_without_sen
         sense.texts()
     );
     stop(second, client2);
+}
+
+/// Asks to deploy `release` in the chat `message` is from, and hands back what was sent there. The
+/// first message of the card is `refused`.
+fn asks_to_deploy(
+    dir: &Path,
+    release: &str,
+    message: &InboundParams,
+    refused: Option<RpcError>,
+) -> (Rig, SenseClient, Arc<Recorder>) {
+    let call = ToolCall {
+        id: "call-1".into(),
+        name: "deploy".into(),
+        input: json!({"release": release}),
+    };
+    let cp = ApprovalCheckpoint::new(
+        &SeqRng::default(),
+        "testagent",
+        "chat-dm:c1",
+        &call,
+        START_MS,
+        15 * 60 * 1000,
+        0,
+        Vec::new(),
+    );
+    let prompt = ApprovalPrompt {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        ..deploy_prompt()
+    };
+    let mut runner = FnRunner::new(move |_, _| TurnReply::NeedsApproval(prompt.clone()));
+    Arc::get_mut(&mut runner).unwrap().resume =
+        Box::new(|d: &ApprovalDecision| TurnReply::Text(format!("approved={}", d.approved)));
+    let rig = host_on(dir, &Arc::new(ManualClock::new(START_MS)), runner);
+    rig.store.put(&cp).unwrap();
+    let (client, rec) = connected(&rig);
+    if let Some(error) = refused {
+        let sense = Arc::downgrade(&rec);
+        *rec.during.lock().unwrap() = Some(Box::new(move || {
+            let rec = sense.upgrade().unwrap();
+            *rec.refusal.lock().unwrap() = Some(error);
+            let then = sense.clone();
+            *rec.during.lock().unwrap() = Some(Box::new(move || {
+                *then.upgrade().unwrap().refusal.lock().unwrap() = None;
+            }));
+        }));
+    }
+    client.send_inbound(message).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    (rig, client, rec)
+}
+
+#[test]
+fn a_long_card_is_shown_whole_before_a_yes_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let release: String = (0..900).map(|n| format!("step{n} ")).collect();
+    let (rig, client, rec) = asks_to_deploy(dir.path(), &release, &dm("a1", "deploy it"), None);
+    let texts = rec.texts();
+    let (card, parts) = texts.split_last().unwrap();
+    let shown: String = (parts.iter())
+        .map(|m| m.split("```").nth(1).unwrap().trim_matches('\n'))
+        .collect();
+    assert_eq!(shown, json!({"release": release}).to_string());
+    assert!(card.contains("Reply 1 to Approve"), "{card}");
+
+    let part = format!("out:{}:1", turn_key("a1"));
+    let is = |status: &str| {
+        let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(dir.path())).unwrap();
+        let sql = "UPDATE side_effect_journal SET status = ?1 WHERE idempotency_key = ?2";
+        assert_eq!(db.execute(sql, [status, &part]).unwrap(), 1);
+    };
+    is("cleared");
+    client.send_inbound(&dm("a2", "1")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    let said = rec.texts().pop().unwrap();
+    assert!(said.contains("hasn't been delivered yet"), "{said}");
+
+    is("receipt");
+    client.send_inbound(&dm("a3", "1")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(rec.texts().pop().unwrap(), "approved=true");
+    stop(rig, client);
+}
+
+#[test]
+fn a_part_the_chat_refused_was_not_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let release: String = (0..900).map(|n| format!("step{n} ")).collect();
+    let error = RpcError::new(code::TERMINAL, "that text can't be sent here");
+    let asks = dm("a1", "deploy it");
+    let (rig, client, rec) = asks_to_deploy(dir.path(), &release, &asks, Some(error));
+    assert!(rec.texts().last().unwrap().contains("Reply 1 to Approve"));
+    client.send_inbound(&dm("a2", "1")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    let said = rec.texts().pop().unwrap();
+    assert!(said.contains("hasn't been delivered yet"), "{said}");
+    stop(rig, client);
+}
+
+#[test]
+fn only_the_person_who_asked_answers_a_card_in_a_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let says = |who: &str, key: &str, text: &str| {
+        let mut message = inbound("chat-dm", "c1", who, key, text);
+        message.transport_meta = json!({"is_group": true});
+        message
+    };
+    let asks = says("alice-ext", "a1", "deploy it");
+    let (rig, client, rec) = asks_to_deploy(dir.path(), "v7", &asks, None);
+    assert!(rec.texts()[0].contains("from the person who asked"));
+    for (key, answer) in [("a2", "1"), ("a3", "2")] {
+        client.send_inbound(&says("erin-ext", key, answer)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        let said = rec.texts().pop().unwrap();
+        assert!(said.starts_with("Only the person who asked"), "{said}");
+    }
+    client.send_inbound(&says("alice-ext", "a4", "1")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(rec.texts().pop().unwrap(), "approved=true");
+    stop(rig, client);
 }

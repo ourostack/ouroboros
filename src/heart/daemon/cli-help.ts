@@ -119,8 +119,8 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   clone: {
     category: "Lifecycle",
-    description: "Clone an existing agent bundle from a git remote onto this machine",
-    usage: "ouro clone <remote> [--agent <name>]",
+    description: "Bring an agent to this machine from its git remote. One on ouro-v2 is also started, and you're told what it could do on its other machines and can't do here; run it again after a stop and it goes on from there. --stopped-there says that no other machine runs the agent any more",
+    usage: "ouro clone <remote> [--agent <name>] [--stopped-there]",
     example: "ouro clone https://github.com/user/myagent.ouro.git",
   },
   sync: {
@@ -131,8 +131,8 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   doctor: {
     category: "Lifecycle",
-    description: "Check this machine's Ouro and its agents, with the fix for each problem; --agent checks one ouro-v2 agent, --probe also tries its models and senses, and --sense checks one sense; ouro repair fixes what it can",
-    usage: "ouro doctor [--agent <name>] [--category <name>] [--strict] [--json] | ouro doctor [--agent <name>] [--probe] [--sense <name>] [--json]",
+    description: "Check this machine's Ouro and its agents, with the fix for each problem; --agent checks one ouro-v2 agent, --probe also tries its models and senses, --sense checks one sense, and --moved lists what it could do on its other machines and can't do here; ouro repair fixes what it can",
+    usage: "ouro doctor [--agent <name>] [--category <name>] [--strict] [--json] | ouro doctor [--agent <name>] [--probe] [--moved] [--sense <name>] [--json]",
     example: "ouro doctor",
   },
   help: {

@@ -159,6 +159,7 @@ import type {
   A2AClientCliCommand,
 } from "./cli-types"
 import { parseOuroCommand, inferAgentNameFromRemote } from "./cli-parse"
+import { withoutSignIn } from "./cli-arg-redaction"
 import { isAgentProvider, usage } from "./cli-parse"
 import { getGroupedHelp, getCommandHelp } from "./cli-help"
 import { CLI_COMMANDS, cliHelpJson } from "./cli-manifest"
@@ -1381,6 +1382,44 @@ async function listV1Models(agent: string, args: string[], deps: OuroCliDeps): P
     progress.end()
     throw error
   }
+}
+
+/**
+ * Whether the ouro-v2 here brings an agent itself, installing it first on a new computer that has none. An older one
+ * doesn't, and `ouro` then clones it and names the steps left.
+ */
+async function ouroV2Clones(agent: string, deps: OuroCliDeps): Promise<boolean> {
+  const { v2AgentsHere, v2Runner } = await import("./v2-lifecycle")
+  const ask = v2Runner(deps)
+  let help = await ask(["help", "--json"])
+  // One that runs has a program somewhere else, which a second one here wouldn't update.
+  if (!help && v2AgentsHere(deps).some((here) => findLiveV2Daemon(here.bundleRoot))) throw v2Missing("An agent here runs on ouro-v2", `${agent} isn't here yet`, false)
+  if (!help && await getOuroV2(`${agent} isn't here yet`, deps)) help = await ask(["help", "--json"])
+  return help?.exitCode === 0 && help.stdout.includes('"clone"')
+}
+
+/** Has ouro-v2 bring an agent here: it also opens the vault, starts the agent and says what stayed behind. */
+async function bringWithOuroV2(command: Extract<OuroCliCommand, { kind: "clone" }>, agent: string, deps: OuroCliDeps): Promise<string> {
+  const args = ["clone", command.remote, "--agent", agent, ...(command.stoppedThere ? ["--stopped-there"] : [])]
+  /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
+  const exitCode = await (deps.runV2Command ?? runV2Command)("clone", args, { aboutAgent: agent })
+  if (exitCode !== 0) deps.setExitCode?.(exitCode ?? 1)
+  // 3 is an agent that runs and has something left behind.
+  if ((exitCode === 0 || exitCode === 3) && deps.promptInput && canAskPerson(deps)) await offerClaudeCode(agent, deps)
+  return ""
+}
+
+async function offerClaudeCode(agentName: string, deps: OuroCliDeps): Promise<void> {
+  const setupAnswer = await deps.promptInput!(`\nSet up Claude Code integration? (y/n): `) ?? ""
+  if (setupAnswer.trim().toLowerCase() !== "y") return
+  emitNervesEvent({ component: "daemon", event: "daemon.clone_chain_setup", message: "chaining dev tool setup from clone flow", meta: { agentName } })
+  try {
+    await runOuroCli(["setup", "--tool", "claude-code", "--agent", agentName], deps)
+  /* v8 ignore start -- chained command failures: defensive catch @preserve */
+  } catch (e) {
+    deps.writeStdout(`dev tool setup failed: ${e instanceof Error ? e.message : String(e)}\nYou can retry later with: ouro setup --tool claude-code --agent ${agentName}`)
+  }
+  /* v8 ignore stop */
 }
 
 /** Runs a command ouro-v2 does, on the agent named or picked, and leaves the output and exit code to ouro-v2. */
@@ -11352,11 +11391,12 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   // ── clone: clone an agent bundle from a git remote ──
   if (command.kind === "clone") {
+    const shown = withoutSignIn(command.remote)
     emitNervesEvent({
       component: "daemon",
       event: "daemon.clone_start",
       message: "starting agent bundle clone",
-      meta: { remote: command.remote, agent: command.agent },
+      meta: { remote: shown, agent: command.agent },
     })
 
     // 1. Check git is installed
@@ -11381,15 +11421,19 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     const bundlesRoot = deps.bundlesRoot ?? getAgentBundlesRoot()
     const targetPath = path.join(bundlesRoot, agentName + ".ouro")
 
+    // One that an earlier try left here goes on from there.
+    if (runsOnV2(agentName, deps) && await ouroV2Clones(agentName, deps)) return bringWithOuroV2(command, agentName, deps)
+
     // 3. Check target path does not exist
     if (fs.existsSync(targetPath)) {
       return returnCliFailure(deps, `${targetPath} already exists. Remove it first or use --agent to pick a different name.`)
     }
 
     // 4. Check remote accessible
-    emitNervesEvent({ component: "daemon", event: "daemon.clone_remote_check", message: "checking remote accessibility", meta: { remote: command.remote } })
+    emitNervesEvent({ component: "daemon", event: "daemon.clone_remote_check", message: "checking remote accessibility", meta: { remote: shown } })
+    let refs = ""
     try {
-      execFileSync("git", ["ls-remote", "--exit-code", command.remote], { stdio: "pipe", timeout: 15000 })
+      refs = execFileSync("git", ["ls-remote", "--exit-code", command.remote], { stdio: "pipe", timeout: 15000 }).toString()
     } catch (lsErr) {
       const stderr = (lsErr as { stderr?: Buffer })?.stderr?.toString() ?? ""
       const isAuth = stderr.includes("Authentication failed")
@@ -11398,14 +11442,37 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         || stderr.includes("403")
         || stderr.includes("401")
       const hint = isAuth
-        ? `authentication failed for: ${command.remote}\nSet up credentials first:\n  gh auth login          (GitHub repos)\n  git config credential.helper store   (other hosts)`
-        : `could not reach remote: ${command.remote}\nCheck the URL and your network connection.`
+        ? `authentication failed for: ${shown}\nSet up credentials first:\n  gh auth login          (GitHub repos)\n  git config credential.helper store   (other hosts)`
+        : `could not reach remote: ${shown}\nCheck the URL and your network connection.`
       return returnCliFailure(deps, hint)
     }
 
+    // Only ouro-v2 leaves its copies' notes there.
+    if (refs.includes("refs/ouro/copies/") && await ouroV2Clones(agentName, deps)) return bringWithOuroV2(command, agentName, deps)
+
     // 5. Clone
-    emitNervesEvent({ component: "daemon", event: "daemon.clone_git_clone", message: "cloning agent bundle", meta: { remote: command.remote, targetPath } })
-    execFileSync("git", ["clone", command.remote, targetPath], { stdio: "pipe" })
+    emitNervesEvent({ component: "daemon", event: "daemon.clone_git_clone", message: "cloning agent bundle", meta: { remote: shown, targetPath } })
+    const gitClone = (): void => {
+      try {
+        execFileSync("git", ["clone", command.remote, targetPath], { stdio: "pipe" })
+      } catch (error) {
+        throw new Error(withoutSignIn((error as Error).message))
+      }
+    }
+    gitClone()
+    // One whose copies left no notes, as with its sync off, shows only now. ouro-v2 starts afresh: it makes sure first that
+    // no other copy, here or on the computer that runs it, would answer the same people. This one goes before anything that
+    // can fail or be stopped, or the next try would take it for one ouro-v2 had checked.
+    const forV2 = runsOnV2(agentName, deps)
+    if (forV2) {
+      (await import("./portable-git-install")).removeTree(targetPath)
+      if (await ouroV2Clones(agentName, deps)) return bringWithOuroV2(command, agentName, deps)
+      gitClone()
+    }
+    if (command.stoppedThere) {
+      (await import("./portable-git-install")).removeTree(targetPath)
+      return returnCliFailure(deps, `--stopped-there is for an agent on ouro-v2, and ${forV2 || refs.includes("refs/ouro/copies/") ? "the ouro-v2 here is too old to take it: run ouro update first" : `nothing in ${shown} says this one is`}. Nothing was kept here.`)
+    }
 
     // 6. Create machine identity
     loadOrCreateMachineIdentity()
@@ -11482,18 +11549,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         /* v8 ignore stop */
       }
 
-      // Dev tool setup
-      const setupAnswer = await deps.promptInput(`\nSet up Claude Code integration? (y/n): `) ?? ""
-      if (setupAnswer.trim().toLowerCase() === "y") {
-        emitNervesEvent({ component: "daemon", event: "daemon.clone_chain_setup", message: "chaining dev tool setup from clone flow", meta: { agentName } })
-        try {
-          await runOuroCli(["setup", "--tool", "claude-code", "--agent", agentName], deps)
-        /* v8 ignore start -- chained command failures: defensive catch @preserve */
-        } catch (e) {
-          deps.writeStdout(`dev tool setup failed: ${e instanceof Error ? e.message : String(e)}\nYou can retry later with: ouro setup --tool claude-code --agent ${agentName}`)
-        }
-        /* v8 ignore stop */
-      }
+      await offerClaudeCode(agentName, deps)
     } else if (onV2) {
       deps.writeStdout(`\n${agentName} runs on ouro-v2. Next steps:\n${hasVault ? `  ouro vault unlock --agent ${name}\n` : ""}  ouro auth verify --agent ${name}    (no credential here yet: ouro auth --agent ${name})\n  ouro up --agent ${name}\n  ouro chat ${name}`)
     } else {

@@ -37,7 +37,7 @@ pub fn asked_by(store: &ArcStore, checkpoint_id: &str) -> ouro_arc::Result<Optio
 }
 
 /// Whether the message sent under `key` is out: its sense took it, or may have without saying so.
-/// One still on its way isn't, nor one that is known to have arrived only in part.
+/// One still on its way isn't, nor one that is known not to have arrived whole.
 pub fn is_out(store: &ArcStore, key: &str) -> Result<bool, String> {
     let sent = store.get_side_effect(key).map_err(|e| e.to_string())?;
     match sent.map(|r| r.status) {
@@ -80,6 +80,16 @@ impl Ask {
         let before = (self.before.iter().enumerate())
             .map(move |(nth, text)| (format!("{key}:{nth}"), &**text));
         before.chain([(last, &*self.text)])
+    }
+
+    /// Whether all of it is out, as [`is_out`] has it.
+    pub fn is_out(&self, store: &ArcStore) -> Result<bool, String> {
+        for (key, _) in self.messages() {
+            if !is_out(store, &key)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -258,11 +268,7 @@ impl Host {
             if !here || !cp.stage.is_pending() || self.ask_answer(&cp.id)?.is_some() {
                 continue;
             }
-            let mut out = true;
-            for (key, _) in ask.messages() {
-                out &= is_out(store, &key)?;
-            }
-            if !out {
+            if !ask.is_out(store)? {
                 continue;
             }
             let sent = store.get_side_effect(&ask_send_key(&cp.id));

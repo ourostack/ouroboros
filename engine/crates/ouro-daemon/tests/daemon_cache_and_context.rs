@@ -711,6 +711,7 @@ fn blocked() -> ModelError {
             tried: vec![ouro_core::TriedModel {
                 model: "claude-opus-5.6".into(),
                 outcome: "cyber".into(),
+                said: None,
             }],
             then: Vec::new(),
         }),
