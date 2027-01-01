@@ -4016,6 +4016,107 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_finds_the_store_locked_before_it_starts_is_put_off_and_not_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("not-started.ouro");
+        bundle(&root, true);
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+        let store = daemon.arc_store().unwrap();
+        let model = Arc::new(LocksAsItAnswers(Mutex::new(None), AtomicUsize::new(0)));
+        let scheduler = BackgroundScheduler::new(
+            Arc::clone(&daemon),
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+            SchedulerConfig::default(),
+        );
+
+        let connection = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(scheduler.tick().habits_ran.is_empty());
+        connection.execute_batch("COMMIT").unwrap();
+        assert_eq!(model.1.load(Ordering::SeqCst), 0);
+
+        assert_eq!(scheduler.tick().habits_ran, ["pulse"]);
+        assert_eq!(model.1.load(Ordering::SeqCst), 1);
+        assert_eq!(store.list_habit_receipts(Some("pulse")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_pause_does_not_hold_up_the_writes_that_end_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("paused-close.ouro");
+        bundle(&root, true);
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let (daemon, scheduler, _, _) =
+            answer_under_a_lock_that_outlasts_the_pass(&root, &clock, None);
+        let store = daemon.arc_store().unwrap();
+        assert!(store.list_habit_receipts(Some("pulse")).unwrap().is_empty());
+
+        daemon.set_paused(true).unwrap();
+        assert!(scheduler.tick().skipped_paused);
+        assert_eq!(store.list_habit_receipts(Some("pulse")).unwrap().len(), 1);
+    }
+
+    /// Locks the store as it is asked, and then fails.
+    struct LocksAndFails(LocksAsItAnswers);
+
+    impl ModelExecutor for LocksAndFails {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> std::result::Result<ModelStream, ModelError> {
+            self.0.complete(request, cancel)?;
+            Err(ModelError::InvalidRequest("made up".into()))
+        }
+    }
+
+    #[test]
+    fn a_turn_that_failed_under_a_lock_is_closed_with_its_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("failed-lock.ouro");
+        bundle(&root, false);
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let (locked, held) = std::sync::mpsc::channel();
+        let path = ouro_arc::bundle_db_path(&root);
+        let model = LocksAndFails(LocksAsItAnswers(
+            Mutex::new(Some(Box::new(move || {
+                let connection = rusqlite::Connection::open(path).unwrap();
+                connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+                locked.send(connection).unwrap();
+            }))),
+            AtomicUsize::new(0),
+        ));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+        let store = daemon.arc_store().unwrap();
+        let now = clock.now_ms();
+        store
+            .create_scheduled_task(&task_due("failed-lock", now, "every 30m", None))
+            .unwrap();
+        let scheduler = BackgroundScheduler::new(
+            Arc::clone(&daemon),
+            Arc::new(model) as Arc<dyn ModelExecutor>,
+            SchedulerConfig::default(),
+        );
+        scheduler.tick();
+        held.recv().unwrap().execute_batch("COMMIT").unwrap();
+        let key = format!("scheduled:failed-lock:{now}");
+        let turn = || store.turn_attempt(&key).unwrap().unwrap();
+        assert_eq!(
+            turn().status,
+            TurnStatus::Running,
+            "the lock did not outlast the pass"
+        );
+
+        scheduler.tick();
+        assert_eq!(turn().status, TurnStatus::Abandoned);
+        assert!(turn().last_error.unwrap().contains("made up"));
+        let receipts = store.list_habit_receipts(Some("failed-lock")).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].outcome, "failed");
+    }
+
+    #[test]
     fn a_task_left_running_is_put_back_once_a_store_locked_at_the_start_is_free() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("start-lock.ouro");
