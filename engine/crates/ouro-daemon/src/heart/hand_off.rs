@@ -996,8 +996,8 @@ fn say(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Resul
                  for that is up."
             }
             _ if waits_for == Some(WaitsFor::Question) => {
-                "It is about to ask them for a yes to something that doesn't reflect this. It \
-                 reads this once they have answered or the time for that is up."
+                "It waits for a yes that they haven't been asked for. What it would run doesn't \
+                 reflect this. It reads this once they have answered or the time for that is up."
             }
             _ if waits_for == Some(WaitsFor::Call) => {
                 "The call they approved runs as it was asked, before the job reads this."

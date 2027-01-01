@@ -172,10 +172,22 @@ struct Hold {
     released: bool,
 }
 
+/// What a chat's turn does with a request for a yes that is brought to it.
+#[derive(Clone, Copy)]
+enum Brought {
+    /// Asks for it, and ends with these words.
+    Asks(&'static str),
+    /// Only says this.
+    Says(&'static str),
+    Fails,
+}
+
 /// The synthetic model, keeping every request it is sent.
 #[derive(Default)]
 struct SeeingModel {
     requests: Mutex<Vec<ModelRequest>>,
+    /// [`Brought::Asks`] and says nothing more, unless set.
+    brought: Mutex<Option<Brought>>,
     hold: Mutex<Hold>,
     hold_changed: Condvar,
 }
@@ -234,6 +246,11 @@ impl ModelExecutor for SeeingModel {
                 .wait_timeout_while(hold, PARKED, |h| !h.released)
                 .unwrap();
         }
+        let brought = self.brought.lock().unwrap();
+        let brought = brought.unwrap_or(Brought::Asks("NO_REPLY"));
+        if let Some(events) = answers_brought(request, brought)? {
+            return Ok(Box::new(events.into_iter().map(Ok)));
+        }
         if let Some(reply_to) = update_call(request) {
             let call = ouro_core::ContentBlock::tool_use(
                 "update-1",
@@ -255,6 +272,44 @@ impl ModelExecutor for SeeingModel {
             return Ok(Box::new(events.into_iter().map(Ok)));
         }
         SyntheticModel.complete(request, cancel)
+    }
+}
+
+/// What a turn does that was just brought requests for a yes, or has just asked for them.
+fn answers_brought(
+    request: &ModelRequest,
+    brought: Brought,
+) -> Result<Option<Vec<ouro_core::ModelEvent>>, ModelError> {
+    use ouro_core::{ContentBlock as Block, ModelEvent, StopReason};
+    let Some(last) = request.messages.last() else {
+        return Ok(None);
+    };
+    let says = |text: &str| {
+        let text = ModelEvent::TextDelta(text.into());
+        Ok(Some(vec![text, ModelEvent::Stop(StopReason::EndTurn)]))
+    };
+    let text = last.text();
+    let ids = text.split("call `ask_for_yes` with `request` \"").skip(1);
+    let ids: Vec<_> = ids.filter_map(|rest| rest.split('"').next()).collect();
+    match brought {
+        Brought::Fails if !ids.is_empty() => Err(ModelError::Invalid("no answer today".into())),
+        Brought::Says(words) if !ids.is_empty() => says(words),
+        Brought::Asks(_) if !ids.is_empty() => {
+            let call = |id: &&str| {
+                let input = json!({"request": id});
+                ModelEvent::Block(Block::tool_use(format!("yes-{id}"), "ask_for_yes", input))
+            };
+            let mut events: Vec<_> = ids.iter().map(call).collect();
+            events.push(ModelEvent::Stop(StopReason::ToolUse));
+            Ok(Some(events))
+        }
+        Brought::Asks(words) if last.content.iter().any(|b| {
+            matches!(b, Block::ToolResult { tool_use_id, .. } if tool_use_id.starts_with("yes-"))
+        }) =>
+        {
+            says(words)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -2992,6 +3047,15 @@ fn jobs_made_in(
     fails: Arc<AtomicUsize>,
 ) -> ouro_daemon::BackgroundScheduler {
     let store = world.daemon.arc_store().unwrap();
+    let chat = made_by.trim_end_matches("#side");
+    if let Some(chat) = chat.strip_prefix("imessage:")
+        && (world.daemon.sense_host().unwrap())
+            .person_in("imessage", chat)
+            .is_none()
+    {
+        assert!(world.deliver_from(FAMILY_PHONE, chat, "hello"));
+        world.only_what_comes_now();
+    }
     let due = ouro_core::Clock::now_ms(clock.as_ref()) - 1_000;
     for id in ids {
         let task: ouro_arc::ScheduledTask = serde_json::from_value(json!({
@@ -3009,6 +3073,7 @@ fn jobs_made_in(
         ouro_daemon::SchedulerConfig::default(),
     );
     scheduler.tick();
+    world.idle();
     scheduler
 }
 
@@ -3026,6 +3091,16 @@ impl World {
             .fold(text.into(), |text: String, (stands, number)| {
                 text.replace(&format!("{stands}"), &number.unwrap().to_string())
             })
+    }
+
+    fn idle(&self) {
+        assert!(self.daemon.sense_host().unwrap().wait_idle(WAIT));
+    }
+
+    /// Forgets what was sent so far, once every turn has ended.
+    fn only_what_comes_now(&self) {
+        self.idle();
+        self.outbox.sent.lock().unwrap().clear();
     }
 
     /// Ari writes `text`, and the turn that answers it ends. Returns what the model was shown.
@@ -3085,8 +3160,6 @@ fn an_approved_call_runs_in_its_job_while_the_chat_answers() {
     ] {
         assert!(asked.contains(&world.numbered(part)), "{part} in {asked}");
     }
-    // The chat's own history holds the question, so its next turn knows what was asked.
-    assert_eq!(world.records("imessage:ari").len(), 1);
     // Looking again asks nothing twice.
     scheduler.tick();
     assert_eq!(world.outbox.sent().len(), 1);
@@ -3259,13 +3332,13 @@ fn a_job_whose_call_cannot_be_shown_is_told_nobody_was_asked() {
          UPDATE approvals SET body = json_set(body, '$.tool_call.input', json('{}'));",
     );
     let asked = world.outbox.sent().len();
-    clock.advance(61_000);
     scheduler.tick();
+    world.idle();
     assert_eq!(world.outbox.sent().len(), asked);
     clock.advance(16 * 60 * 1000);
     scheduler.tick();
     let job = world.job_said("dinner");
-    assert!(job.contains("Nobody could be asked in time"), "{job}");
+    assert!(job.contains("Nobody was asked in time"), "{job}");
 }
 
 #[test]
@@ -3309,6 +3382,8 @@ fn in_a_group_only_the_person_who_asked_for_the_job_answers_for_it() {
         let mut shown = requests.iter().rev().map(|r| r.messages.last().unwrap());
         shown.find(|m| m.role == Role::User).unwrap().text()
     };
+    say(FAMILY_PHONE, "hello");
+    world.only_what_comes_now();
     // Nothing says who asked for lunch.
     let jobs = ["dinner", "lunch"];
     let scheduler = jobs_made_in("imessage:club", &jobs, &world, &clock, Arc::default());
@@ -3417,22 +3492,27 @@ fn a_yes_that_replies_to_the_very_question_approves_it() {
     let host = world.daemon.sense_host().unwrap();
     let (_, token) = ensure_sense_token(&world.root, "telegram").unwrap();
     let plugin = connect(&host, "telegram", &token, Arc::clone(&world.outbox));
-    let scheduler = jobs_made_in("telegram:77", &["dinner"], &world, &clock, Arc::default());
-    assert_eq!(world.outbox.wait_for(1)[0].0, "77");
-    let yes_to = |message: &str| {
-        let reply = InboundParams {
+    let says = |text: &str, meta: Value| {
+        let message = InboundParams {
             idempotency_key: world.next_key("inbound"),
             transport: "telegram".into(),
             conversation_id: "77".into(),
             thread_id: None,
             sender_external_id: "7".into(),
             sent_at: 1_000,
-            content_blocks: vec![ContentBlock::Text { text: "yes".into() }],
+            content_blocks: vec![ContentBlock::Text { text: text.into() }],
             attachments: vec![],
-            transport_meta: json!({"reply_to": {"message_id": message}}),
+            transport_meta: meta,
         };
-        plugin.send_inbound(&reply).unwrap();
-        assert!(host.wait_idle(WAIT));
+        plugin.send_inbound(&message).unwrap();
+        world.idle();
+    };
+    says("hello", json!({}));
+    world.only_what_comes_now();
+    let scheduler = jobs_made_in("telegram:77", &["dinner"], &world, &clock, Arc::default());
+    assert_eq!(world.outbox.wait_for(1)[0].0, "77");
+    let yes_to = |message: &str| {
+        says("yes", json!({"reply_to": {"message_id": message}}));
         scheduler.tick();
         world.waiting()
     };
@@ -3479,34 +3559,13 @@ fn a_job_that_never_goes_on_says_so_in_its_chat_once() {
     world.ari_says("approve 101");
     for _ in 0..14 {
         scheduler.tick();
+        world.idle();
         clock.advance(60 * 60 * 1000);
     }
+    let store = world.daemon.arc_store().unwrap();
+    assert!(store.counters_with_prefix("asks_owed:").unwrap().is_empty());
     let stopped = |(_, text): &(String, String)| text.contains("stopped before it was done");
     assert_eq!(world.outbox.sent().iter().filter(|s| stopped(s)).count(), 1);
-}
-
-#[test]
-fn a_job_whose_last_word_was_never_confirmed_is_let_go() {
-    let (world, clock) = World::at_send_time();
-    let fails = Arc::new(AtomicUsize::new(usize::MAX));
-    let scheduler = jobs_made_in("imessage:ari", &["dinner"], &world, &clock, fails);
-    let store = world.daemon.arc_store().unwrap();
-    let id = store.list_approvals(None).unwrap()[0].id.clone();
-    let key = format!("ask_stopped:{id}");
-    let tried = ouro_arc::SideEffectAttempt {
-        idempotency_key: &key,
-        action: "outbound",
-        digest: "an earlier try",
-        supports_idempotency: false,
-        can_reconcile: false,
-    };
-    store.begin_side_effect(&tried, 1_000).unwrap();
-    world.ari_says("approve 101");
-    for _ in 0..14 {
-        scheduler.tick();
-        clock.advance(60 * 60 * 1000);
-    }
-    assert!(store.counters_with_prefix("asks_owed:").unwrap().is_empty());
 }
 
 #[test]
@@ -3651,7 +3710,7 @@ fn a_job_nobody_could_be_asked_about_is_told_so() {
     clock.advance(16 * 60 * 1000);
     scheduler.tick();
     let job = world.job_said("dinner");
-    assert!(job.contains("Nobody could be asked in time"), "{job}");
+    assert!(job.contains("Nobody was asked in time"), "{job}");
     assert!(job.contains("Done with the table."), "{job}");
 }
 
@@ -3838,6 +3897,7 @@ impl HandedOff {
         for _ in 0..times {
             self.clock.advance(1_000);
             self.scheduler.tick();
+            self.world.idle();
         }
     }
 
@@ -4211,6 +4271,7 @@ fn a_review_by(
         ouro_daemon::SchedulerConfig::default(),
     );
     scheduler.tick();
+    world.idle();
     let sent = world.outbox.wait_for(3);
     assert!(sent[2..].iter().all(|(to, _)| to == "ari"), "{sent:?}");
     let (_, asked) = sent.last().unwrap();
@@ -4434,4 +4495,135 @@ fn a_review_that_breaks_once_it_settled_its_request_leaves_no_turn_to_run_again(
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(states, ["completed"]);
+}
+
+/// Ari's chat, whose turn does `brought` with the request of the job `dinner`.
+fn brought(
+    does: Brought,
+) -> (
+    World,
+    Arc<ouro_core::ManualClock>,
+    ouro_daemon::BackgroundScheduler,
+) {
+    let (world, clock) = World::at_send_time();
+    *world.model.brought.lock().unwrap() = Some(does);
+    let scheduler = jobs_made_in(CHAT, &["dinner"], &world, &clock, Arc::default());
+    (world, clock, scheduler)
+}
+
+impl World {
+    /// What was brought to a chat, each as its turn first read it.
+    fn brought(&self) -> Vec<String> {
+        let requests = self.model.requests.lock().unwrap();
+        let read = requests.iter().filter_map(|r| r.messages.last());
+        read.map(ouro_core::Message::text)
+            .filter(|text| text.contains("[brought here by your session "))
+            .collect()
+    }
+
+    fn texts(&self) -> Vec<String> {
+        self.outbox.sent().into_iter().map(|s| s.1).collect()
+    }
+
+    /// What `ask_for_yes` answers a turn of `session` about the one open request.
+    fn asks_from(&self, session: &str) -> String {
+        let store = self.daemon.arc_store().unwrap();
+        let id = store.list_approvals(None).unwrap()[0].id.clone();
+        let call = json!({"request": id});
+        let mut req = TurnRequest::new(session, &format!("/tool ask_for_yes {call}"));
+        req.inbound_key = Some(self.next_key("asks"));
+        req.trust = Trust::Family;
+        let ran = self.daemon.run_turn_arc(&req, Arc::new(SyntheticModel));
+        ran.unwrap().text
+    }
+}
+
+#[test]
+fn the_chats_turn_asks_in_its_words_with_the_exact_request() {
+    let (world, _, scheduler) = brought(Brought::Asks("It's for tonight."));
+    let facts = world.brought().join("\n");
+    for part in ["Book dinner", "Run `book`", "two", "This was so at"] {
+        assert!(facts.contains(part), "{part} in {facts}");
+    }
+    assert!(!facts.contains("101"), "only the request has it: {facts}");
+    scheduler.tick();
+    world.idle();
+    let sent = world.texts();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[0].contains("approve 101"), "{sent:?}");
+    assert_eq!(sent[1], "It's for tonight.");
+}
+
+#[test]
+fn a_turn_that_does_not_ask_sends_no_request_and_the_job_ends_without_it() {
+    for (does, said) in [
+        (
+            Brought::Says("Dinner's at eight."),
+            &["Dinner's at eight."][..],
+        ),
+        (Brought::Says("NO_REPLY"), &[]),
+    ] {
+        let (world, clock, scheduler) = brought(does);
+        for _ in 0..3 {
+            scheduler.tick();
+            world.idle();
+        }
+        assert_eq!(world.texts(), said);
+        assert_eq!(world.brought().len(), 1, "told once");
+        let shown = world.ari_says("approve 101");
+        assert!(shown.contains("approved and denied nothing"), "{shown}");
+        assert_eq!(world.waiting(), 1);
+        clock.advance(16 * 60 * 1000);
+        scheduler.tick();
+        assert_eq!(world.waiting(), 0);
+        let job = world.job_said("dinner");
+        assert!(job.contains("Nobody was asked in time"), "{job}");
+        assert!(job.contains("Done with the table."), "{job}");
+    }
+}
+
+#[test]
+fn a_later_turn_of_the_chat_can_still_ask() {
+    let (world, _, scheduler) = brought(Brought::Says("NO_REPLY"));
+    for elsewhere in ["imessage:sam", "scheduled:dinner", "cli:main"] {
+        let said = world.asks_from(elsewhere);
+        assert!(said.contains("no job waits for a yes"), "{said}");
+    }
+    assert!(world.texts().is_empty());
+    let said = world.asks_from(CHAT);
+    assert!(said.contains("They have the request"), "{said}");
+    world.asks_from(CHAT);
+    let sent = world.texts();
+    assert_eq!(sent.len(), 1, "asked once: {sent:?}");
+    assert!(world.ari_says("approve 101").contains("[This approved"));
+    let said = world.asks_from(CHAT);
+    assert!(!said.contains("is an error"), "{said}");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+}
+
+#[test]
+fn a_turn_no_model_answers_sends_no_request() {
+    let (world, _, scheduler) = brought(Brought::Fails);
+    for _ in 0..3 {
+        scheduler.tick();
+        world.idle();
+    }
+    let sent = world.texts();
+    assert!(!sent.iter().any(|t| t.contains("101")), "{sent:?}");
+    // The chat still has it once a model answers again.
+    *world.model.brought.lock().unwrap() = None;
+    world.asks_from(CHAT);
+    assert!(world.texts().iter().any(|t| t.contains("approve 101")));
+}
+
+#[test]
+fn a_chat_nobody_known_wrote_in_gets_no_request() {
+    let (world, clock) = World::at_send_time();
+    let scheduler = jobs_made_in("telegram:77", &["dinner"], &world, &clock, Arc::default());
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
+    assert!(world.texts().is_empty());
+    let job = world.job_said("dinner");
+    assert!(job.contains("Nobody was asked in time"), "{job}");
 }

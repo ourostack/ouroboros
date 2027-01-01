@@ -1,17 +1,22 @@
-//! A job that waits for a yes: its question goes to the chat that made it, and the job goes on in
-//! its own session with the answer, or with none once its time is up.
+//! A job that waits for a yes: the chat that made it is told, and the turn there asks for it with
+//! [`TOOL`]. The job goes on in its own session with the answer, or with none once its time is up.
 
 use super::hand_off;
 use super::scheduler::scheduler_lane;
-use crate::hands::outbound_record::Sent;
+use crate::hands::outbound_record::{OutboundRecorder, Sent};
 use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnRequest};
-use ouro_arc::{ArcError, ArcStore, ScheduledTask, TurnStatus, without_number};
+use ouro_arc::{
+    ArcError, ArcStore, ScheduledTask, SideEffectStatus, TurnStatus, without_number,
+};
+use ouro_core::exec::Trust;
 use ouro_core::policy::{
     ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStage,
 };
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{TurnError, is_execution_owner_live_default};
-use ouro_sense_host::host::{Host, answer_in, arrived, ask_send_key, asked_by, asked_in};
+use ouro_core::{Effect, ToolContext, ToolDescriptor};
+use ouro_sense_host::host::{Ask, Host, answer_in, arrived, ask_send_key, asked_by, asked_in};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
@@ -83,6 +88,11 @@ impl Due {
     }
 }
 
+/// The tool a chat's turn asks its person with.
+pub(crate) const TOOL: &str = "ask_for_yes";
+/// How a request went out, as the chat's record of it says.
+const FROM_JOB: &str = "a job of yours that waits for a yes";
+
 /// Why a step has to be taken again.
 enum Again {
     Soon(String),
@@ -108,6 +118,8 @@ pub(super) struct Asks {
     busy: Mutex<HashSet<String>>,
     /// When, and how often going on has failed.
     later: Mutex<HashMap<String, (u64, u32)>>,
+    /// Those whose chat has been told.
+    told: Mutex<HashSet<String>>,
 }
 
 fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -345,6 +357,7 @@ impl Asks {
             }
         };
         lock(&self.later).retain(|id, _| owed.contains(id) || waiting.iter().any(|c| c.id == *id));
+        lock(&self.told).retain(|id| waiting.iter().any(|c| c.id == *id));
         let used_up = (owed.iter())
             .filter(|id| !waiting.iter().any(|cp| cp.id == **id))
             .map(|id| Due::Owed(id.clone()))
@@ -359,7 +372,11 @@ impl Asks {
                 }
                 let expired = cp.expires_at_ms <= now;
                 match host.asked(&cp.id) {
-                    Ok(None) => can_ask(arc, Some(&host), cp, now),
+                    Ok(None) => {
+                        let over = expired || cancelled(arc, &cp.session_id);
+                        (over || !lock(&self.told).contains(&cp.id))
+                            && can_ask(arc, Some(&host), cp, now)
+                    }
                     Ok(Some(_)) => {
                         expired
                             || cancelled(arc, &cp.session_id)
@@ -392,6 +409,7 @@ impl Asks {
             .unwrap_or_else(|said| Err(Again::Slower(format!("panicked: {said}"))));
         match done {
             Ok(()) => {
+                lock(&self.told).insert(due.id().to_string());
                 lock(&self.later).remove(due.id());
             }
             Err(again) => {
@@ -480,6 +498,108 @@ fn found_dropped(arc: &ArcStore, checkpoint_id: &str) -> Result<bool, Again> {
     Ok(how.map_err(|e| e.to_string())? == Some(ApprovalDisposition::Cancelled))
 }
 
+/// Puts `text` in a chat for the turn there, which decides what to say. `false` with nobody there
+/// that the agent knows: nothing is said.
+fn tell_chat(
+    daemon: &Daemon,
+    arc: &ArcStore,
+    host: &Host,
+    (sense, chat): (&str, &str),
+    (from, trust): (&str, Trust),
+    key: &str,
+    text: &str,
+) -> Result<bool, String> {
+    let asked = hand_off::asked_in(arc, from, sense, chat);
+    let Some(asked) = asked.or_else(|| host.person_in(sense, chat)) else {
+        return Ok(false);
+    };
+    let text = daemon.redactor().redact(text);
+    host.put_in_chat(sense, &asked, from, trust, key, &text)?;
+    Ok(true)
+}
+
+/// Sends what of `ask` isn't out yet, in order. Each message waits until the one before it is out,
+/// so the number comes after all the rest.
+fn send(
+    arc: &ArcStore,
+    host: &Host,
+    to: &OutboundRecorder,
+    ask: &Ask,
+    from: Option<&str>,
+) -> Result<(), String> {
+    if ask.text.is_empty() {
+        return Err("the arguments of its call can't be read".into());
+    }
+    for (key, text) in ask.messages() {
+        let last = key == ask_send_key(&ask.checkpoint_id);
+        if !last && is_out(arc, &key)? {
+            continue;
+        }
+        if let Err(why) = to.send(host, &ask.sense, &ask.conversation, text, &key, from)
+            && (last || !is_out(arc, &key)?)
+        {
+            return Err(why);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn descriptor() -> ToolDescriptor {
+    ToolDescriptor::new(
+        TOOL,
+        "Ask the person in this chat for the yes that a job of yours waits for. They are sent \
+         exactly what would run, with a number and how to answer, and only their answer to that \
+         counts, so leave the yes or no to it. Say in your own words what it's for. You are told \
+         here when a job waits, with its `request`.",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["request"],
+            "properties": {
+                "request": {"type": "string", "description": "The request's id, as you were given it."}
+            }
+        }),
+    )
+    .with_effect(Effect::Write, false)
+    .in_chat()
+}
+
+/// Asks for the yes that request `input.request` needs, from a turn in the chat it belongs to.
+pub(crate) fn ask_for_yes(
+    arc: &ArcStore,
+    host: &Host,
+    to: &OutboundRecorder,
+    input: &Value,
+    ctx: &ToolContext,
+    now: u64,
+) -> Result<String, String> {
+    let id = input["request"].as_str().unwrap_or_default();
+    let found = arc.get_approval_with_generation(id);
+    let waits = found.map_err(|e| e.to_string())?.map(|a| a.checkpoint);
+    let here = |sense: &str, chat: &str| {
+        let (transport, chat) = host.goes_to(sense, chat);
+        ctx.starting_session() == format!("{transport}:{chat}")
+    };
+    let Some((cp, title, sense, chat)) = waits.and_then(|cp| {
+        let (title, sense, chat) = question_chat(arc, Some(host), &cp)?;
+        here(&sense, &chat).then_some((cp, title, sense, chat))
+    }) else {
+        return Err(format!(
+            "no job waits for a yes on `{id}` in this chat; use the `request` you were given here"
+        ));
+    };
+    if !cp.stage.is_pending() || cp.expires_at_ms <= now || cancelled(arc, &cp.session_id) {
+        return Err("that job no longer waits for it, so there is nothing to ask".into());
+    }
+    let ask = host.put_question(&cp, &title, &sense, &chat)?;
+    let sent = send(arc, host, to, &ask, Some(ctx.starting_session()));
+    if is_out(arc, &ask_send_key(&cp.id))? {
+        return Ok("They have the request, and the job goes on with their answer to it.".into());
+    }
+    sent?;
+    Ok("The request is on its way.".into())
+}
+
 fn step(
     daemon: &Daemon,
     arc: &ArcStore,
@@ -511,31 +631,31 @@ fn step(
     }
     if pending && answer.is_none() {
         let (title, sense, chat) = question_chat(arc, Some(&host), cp).ok_or("its job is gone")?;
-        let ask = host.put_question(cp, &title, &sense, &chat)?;
-        if cp.expires_at_ms > daemon.clock().now_ms() {
-            if ask.text.is_empty() {
-                return Err("the arguments of its call can't be read".into());
+        let now = daemon.clock().now_ms();
+        if cp.expires_at_ms > now {
+            if let Some(ask) = host.asked(&cp.id)? {
+                let to = daemon.outbound_recorder(FROM_JOB);
+                return Ok(send(arc, &host, &to, &ask, None)?);
             }
-            let to = daemon.outbound_recorder("a job of yours that waits for a yes");
-            // Each waits until the one before it is known to have arrived, so nobody has the
-            // number before all it answers for.
-            for (key, text) in ask.messages() {
-                let sent = to.send_through(&host, &key, None, |host| {
-                    let (message_id, replayed) =
-                        host.send_proactive_with_receipt(&sense, &chat, None, text, &[], &key)?;
-                    Ok(Sent {
-                        message_id,
-                        replayed,
-                        said: without_number(text).into(),
-                    })
-                });
-                sent?;
-                if key != ask_send_key(&cp.id) && !arrived(arc, &key)? {
-                    return Err("a part of it isn't known to have arrived".into());
-                }
-            }
-            return Ok(());
+            let facts = format!(
+                "Your job \"{title}\" waits for a yes before it can go on. This was so at {}, and \
+                 it waits until {}.\n\n{}\n\nOnly a person can say yes to it. To ask them here, \
+                 call `{TOOL}` with `request` \"{}\", and say in your own words what it's for. If \
+                 it needn't be asked, leave it: the job then goes on without it.",
+                ouro_arc::format_iso8601_utc(now),
+                ouro_arc::format_iso8601_utc(cp.expires_at_ms),
+                host.would_run(cp),
+                cp.id,
+            );
+            let from = (cp.session_id.as_str(), cp.asker_trust);
+            let key = format!("ask:{}", cp.id);
+            return match tell_chat(daemon, arc, &host, (&sense, &chat), from, &key, &facts)? {
+                true => Ok(()),
+                false => Err("nobody the agent knows has written in its chat".into()),
+            };
         }
+        // Names the request the job is told about, asked or not.
+        host.put_question(cp, &title, &sense, &chat)?;
     }
     if daemon.is_session_taken(&cp.session_id) {
         return Err("its session is busy".into());
@@ -653,7 +773,7 @@ fn go_on(
             let why = match (answer, ask.is_out(arc)?) {
                 (Some(_), _) => "The answer came too late to use",
                 (None, true) => "Nobody answered in time",
-                (None, false) => "Nobody could be asked in time",
+                (None, false) => "Nobody was asked in time",
             };
             let tell = match hand_off::of(arc, job) {
                 Some(_) => "End with",
@@ -704,21 +824,19 @@ fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) ->
             return settled(arc, checkpoint_id);
         }
         let ran = match may_have_run {
-            true => " What you approved may already have run.",
+            true => " What they approved may already have run.",
             false => "",
         };
         let text = format!(
-            "The job that asked {what} stopped before it was done: every try to go on failed.{ran}"
+            "The job that asked {what} stopped before it was done: every try to go on failed.{ran} \
+             This was so at {}. Tell them, unless they know.",
+            ouro_arc::format_iso8601_utc(daemon.clock().now_ms()),
         );
+        let place = (&*ask.sense, &*ask.conversation);
+        let from = (&*ask.session, ask.asker_trust);
         let key = format!("ask_stopped:{checkpoint_id}");
-        let told = daemon
-            .outbound_recorder("a job of yours that stopped")
-            .send(host, &ask.sense, &ask.conversation, &text, &key, None);
-        // One that was attempted is never sent again, so waiting for it would never end.
-        if let Err(why) = told
-            && !arc.get_side_effect(&key).is_ok_and(|sent| sent.is_some())
-        {
-            return Err(Again::Slower(why));
+        if !tell_chat(daemon, arc, host, place, from, &key, &text).map_err(Again::Slower)? {
+            emit(daemon, "ask_untold", checkpoint_id, "nobody is known there");
         }
     }
     settled(arc, checkpoint_id)
