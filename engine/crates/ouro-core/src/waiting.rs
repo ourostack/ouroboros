@@ -12,8 +12,8 @@
 //! have gone [`Waiting::word_within`] without one, the turn loop lets go of a request that has
 //! said nothing yet and asks for that word first ([`Waiting::ask`]).
 
-use crate::exec::ToolCall;
-use crate::message::AS_SAID;
+use crate::exec::{ModelResponse, StopReason, ToolCall};
+use crate::message::{AS_SAID, ContentBlock, SILENT_REPLY};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -149,12 +149,23 @@ impl Wait {
 
 impl Waiting {
     /// What the model is asked in the one step that writes the word they are owed. It goes with
-    /// that request only.
-    pub fn ask(&self, now_ms: u64, wait: &Wait) -> String {
+    /// that request only. A turn that has read `news` from another session keeps it for the step
+    /// after, unless waiting could hurt somebody. A `rest` then only means no word.
+    pub fn ask(&self, now_ms: u64, wait: &Wait, news: bool) -> String {
         let who = self.who.as_deref().unwrap_or("The person");
         let waited = span(now_ms.saturating_sub(wait.since_ms));
+        let (word, then) = match news {
+            true => (
+                "one short line of your own about what they wrote, and end there. What another of your sessions handed you stays out of it, even that it came: you are asked for that straight after. Only if somebody could be hurt by reading it a few seconds later, this line is that warning instead, saying what is wrong and what to do now; anything merely urgent can wait",
+                ", so start nothing else first. If they asked for no answer, call rest instead, unless somebody is in danger and doesn't know it.",
+            ),
+            false => (
+                "the answer if you have it, otherwise one short line of your own about what they asked and what you're doing about it",
+                ", and you go on right after, so start nothing else first. If it needs no reply, call rest.",
+            ),
+        };
         format!(
-            "[{who} has waited {waited} and you haven't written to them since they wrote. Write to them now, as plain text: the answer if you have it, otherwise one short line of your own about what they asked and what you're doing about it. It reaches them as soon as you've written it, and you go on right after, so start nothing else first. If it needs no reply, call rest.]"
+            "[{who} has waited {waited} and you haven't written to them since they wrote. Write to them now, as plain text: {word}. It reaches them as soon as you've written it{then}]"
         )
     }
 
@@ -254,6 +265,66 @@ fn span(ms: u64) -> String {
         format!("{s} s")
     } else {
         format!("{} min", s / 60)
+    }
+}
+
+pub(crate) fn is_rest(block: &ContentBlock) -> bool {
+    matches!(block, ContentBlock::ToolUse { name, .. } if name == "rest")
+}
+
+/// The words and calls of `step`, without a `rest`, which says only that the turn is done.
+fn said_and_called(step: &ModelResponse) -> String {
+    let mut all = step.text();
+    for block in &step.blocks {
+        if let ContentBlock::ToolUse { name, input, .. } = block
+            && !is_rest(block)
+        {
+            all += &format!("\n{name} {input}");
+        }
+    }
+    all.trim().to_string()
+}
+
+/// What a turn that has read news is asked about `held`, the step it was writing when somebody
+/// wrote in the chat. [`go_ahead`] reads the answer, which nobody else sees.
+pub(crate) fn still_goes(held: &ModelResponse) -> String {
+    format!(
+        "[Your message below hasn't gone out: the lines above were written while you wrote it.\n\
+         ---\n{}\n---\n\
+         Read those lines, then answer with one of these and nothing else. SEND: it goes out \
+         exactly as it is. SEND NOW: the same, even if they write more meanwhile; only when \
+         somebody is about to get hurt, not for anything merely urgent. {SILENT_REPLY}: nothing \
+         goes out. AGAIN: it doesn't go out, and you write what does next. Nobody sees this \
+         answer.]",
+        said_and_called(held)
+    )
+}
+
+/// What an answer to [`still_goes`] says about the step it was asked about.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum StillGoes {
+    /// It goes out.
+    Yes,
+    /// It goes out, even if somebody wrote again.
+    Now,
+    /// Nothing goes out.
+    Silence,
+    /// Nothing goes out, and the turn writes again without being asked.
+    Again,
+}
+
+/// Only a whole answer that is one of the words and nothing else counts, or one with a `rest`,
+/// which is silence whatever is beside it.
+pub(crate) fn go_ahead(answer: &ModelResponse) -> StillGoes {
+    let blocks = || answer.blocks.iter();
+    let only_words = blocks().all(|b| b.is_thinking() || matches!(b, ContentBlock::Text { .. }));
+    let rests = blocks().any(is_rest);
+    match (&answer.stop, answer.text().trim()) {
+        (StopReason::EndTurn | StopReason::ToolUse, _) if rests => StillGoes::Silence,
+        (StopReason::EndTurn, "SEND") if only_words => StillGoes::Yes,
+        (StopReason::EndTurn, "SEND NOW") if only_words => StillGoes::Now,
+        (StopReason::EndTurn, SILENT_REPLY) if only_words => StillGoes::Silence,
+        _ => StillGoes::Again,
     }
 }
 

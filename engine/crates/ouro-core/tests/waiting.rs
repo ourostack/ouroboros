@@ -23,10 +23,14 @@ struct Steps {
     /// When they send each message that joins the turn, during the step after it.
     heard: Mutex<VecDeque<u64>>,
     steps: Mutex<VecDeque<(u64, Vec<ModelEvent>)>>,
+    /// What each request ended in.
+    asked: Mutex<Vec<String>>,
 }
 
 impl ModelExecutor for Steps {
-    fn complete(&self, _: &ModelRequest, turn: &CancelToken) -> Result<ModelStream, ModelError> {
+    fn complete(&self, req: &ModelRequest, turn: &CancelToken) -> Result<ModelStream, ModelError> {
+        let last = req.messages.last().unwrap().text();
+        self.asked.lock().unwrap().push(last);
         let (at, events) = self.steps.lock().unwrap().pop_front().unwrap();
         let now = self.clock.now_ms();
         self.clock.advance(at.saturating_sub(now));
@@ -128,6 +132,18 @@ fn run_opened(
     steps: Vec<(u64, Vec<ModelEvent>)>,
     heard: &[u64],
 ) -> (Vec<Message>, Vec<String>, String) {
+    let (history, ran, shown, _) = run_asked(news, waiting, streaming, steps, heard);
+    (history, ran, shown)
+}
+
+/// [`run_opened`], with what each request ended in.
+fn run_asked(
+    news: bool,
+    waiting: Option<Waiting>,
+    streaming: bool,
+    steps: Vec<(u64, Vec<ModelEvent>)>,
+    heard: &[u64],
+) -> (Vec<Message>, Vec<String>, String, Vec<String>) {
     let rests = |event: &ModelEvent| matches!(event, ModelEvent::Block(ContentBlock::ToolUse { name, .. }) if name == "rest");
     let rest_enabled = steps.iter().any(|(_, events)| events.iter().any(rests));
     let clock = Arc::new(ManualClock::new(0));
@@ -135,6 +151,7 @@ fn run_opened(
         clock: Arc::clone(&clock),
         heard: Mutex::new(heard.iter().copied().collect()),
         steps: Mutex::new(steps.into()),
+        asked: Mutex::default(),
     };
     let tools = Tools::default();
     let (hooks, policy, approvals, sink) = (
@@ -178,7 +195,7 @@ fn run_opened(
     .unwrap();
     assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
     let ran = tools.ran.lock().unwrap().clone();
-    (history, ran, shown)
+    (history, ran, shown, model.asked.into_inner().unwrap())
 }
 
 fn calls(text: &str, list: &[(&str, &str, Value)]) -> Vec<ModelEvent> {
@@ -676,6 +693,13 @@ fn on_news() -> CancelToken {
     turn
 }
 
+/// A turn that another session's news opened, for somebody who wrote and waits.
+fn news_for_who_waits() -> CancelToken {
+    let turn = CancelToken::new();
+    turn.opens_with_news();
+    turn
+}
+
 fn speak_on(
     cancel: CancelToken,
     waiting: Waiting,
@@ -906,9 +930,13 @@ fn news_is_owed_no_word_until_they_write() {
         assert_eq!(ran.answered, [STEP, STEP]);
 
         let words = vec![Says(says("Checking the timetable."))];
-        let written = vec![SaysAsTheyWrite(calls("", &[shell("s1")])), Says(rest())];
+        let written = vec![
+            SaysAsTheyWrite(calls("", &[shell("s1")])),
+            Says(says("AGAIN")),
+            Says(rest()),
+        ];
         let ran = speak_on(on_news(), ari(streams), Duration::ZERO, words, written);
-        assert_eq!(ran.answered, [STEP, WORD, STEP]);
+        assert_eq!(ran.answered, [STEP, STEP, WORD, STEP]);
 
         // What gets a turn of its own isn't this turn's to answer.
         let overheard = on_news();
@@ -917,6 +945,149 @@ fn news_is_owed_no_word_until_they_write() {
         let ran = speak_on(overheard, ari(streams), Duration::ZERO, vec![], quiet);
         assert_eq!(ran.answered, [STEP, STEP]);
     }
+}
+
+/// What reached them, in order.
+fn reached(ran: &Ran) -> Vec<String> {
+    let sent = ran.calls.iter().filter(|(name, _)| name == "send_message");
+    let sent = sent.map(|(_, input)| input["text"].as_str().unwrap().to_string());
+    match ran.shown.is_empty() {
+        true => sent.collect(),
+        false => (ran.shown.split("\n\n"))
+            .map(|said| said.trim_end_matches(STEP_END).to_string())
+            .collect(),
+    }
+}
+
+/// The news as a message to them, in a chat that shows text as it is written and in one that
+/// doesn't.
+fn tells(streams: bool) -> Vec<ModelEvent> {
+    let input = json!({"sense": "teams", "conversation_id": "c1", "text": "The code is 4711."});
+    match streams {
+        true => says("The code is 4711."),
+        false => calls("", &[("w", "send_message", input)]),
+    }
+}
+
+/// Whether the chat shows text as it is written, and the last step there, which a send needs.
+fn chats() -> [(bool, Vec<Answer>); 2] {
+    [(true, vec![]), (false, vec![Says(rest())])]
+}
+
+#[test]
+fn a_question_about_news_is_not_cut_short_for_a_word() {
+    for (streams, end) in chats() {
+        let within = Duration::from_millis(300);
+        let mut steps = vec![SaysAsTheyWrite(tells(streams)), Silence, Says(says("SEND"))];
+        steps.extend(end);
+        let ran = speak_on(on_news(), ari(streams), within, vec![], steps);
+        assert_eq!(reached(&ran), ["The code is 4711."]);
+        assert!(ran.answered.iter().all(|a| *a == STEP));
+    }
+}
+
+/// Also when they write on while it is asked, and the word has long been due.
+#[test]
+fn a_warning_is_not_held_up_by_a_word() {
+    for (streams, end) in chats() {
+        let mut steps = vec![
+            SaysAsTheyWrite(tells(streams)),
+            SaysAsTheyWrite(says("SEND")),
+            SaysAsTheyWrite(says("SEND NOW")),
+        ];
+        // What they wrote last is answered after it.
+        let after = if streams {
+            vec![]
+        } else {
+            vec![Says(says("Here."))]
+        };
+        steps.extend(end);
+        let ran = speak_on(on_news(), ari(streams), Duration::ZERO, after, steps);
+        assert_eq!(reached(&ran)[0], "The code is 4711.");
+        assert_eq!(ran.answered[..3], [STEP; 3]);
+    }
+}
+
+#[test]
+fn who_waits_for_an_answer_gets_a_word_and_news_is_still_asked_about() {
+    for (streams, end) in chats() {
+        for goes in [true, false] {
+            let turn = CancelToken::new();
+            turn.opens_with_news();
+            let mut steps = vec![Silence, SaysAsTheyWrite(tells(streams))];
+            let out: &[&str] = if goes {
+                steps.push(Says(says("SEND")));
+                &["Checking the timetable.", "The code is 4711."]
+            } else {
+                steps.push(Says(says("NO_REPLY")));
+                &["Checking the timetable."]
+            };
+            if goes {
+                steps.extend(end.iter().map(|_| Says(rest())));
+            }
+            let words = vec![Says(says("Checking the timetable."))];
+            let ran = speak_on(turn, ari(streams), SOON, words, steps);
+            assert_eq!(reached(&ran), out);
+            assert_eq!(ran.answered[..3], [WORD, STEP, STEP]);
+        }
+    }
+}
+
+/// A stop may be in what they wrote, so the word is written again, and never waits as the answer.
+/// It is given up like any other that doesn't come, so one who writes on holds up no news.
+#[test]
+fn a_word_they_wrote_over_is_not_sent() {
+    for (streams, end) in chats() {
+        let turn = || {
+            let turn = CancelToken::new();
+            turn.opens_with_news();
+            turn
+        };
+        let over = || SaysAsTheyWrite(says("Fetching the code."));
+        let words = vec![over(), Says(says("All right, not here."))];
+        let steps = vec![Says(rest())];
+        let ran = speak_on(turn(), ari(streams), Duration::ZERO, words, steps);
+        assert_eq!(reached(&ran), ["All right, not here."]);
+        assert_eq!(ran.answered, [WORD, WORD, STEP]);
+
+        let mut steps = vec![Says(tells(streams))];
+        steps.extend(end);
+        let words = vec![over(), over()];
+        let ran = speak_on(turn(), ari(streams), Duration::ZERO, words, steps);
+        assert_eq!(reached(&ran), ["The code is 4711."]);
+        assert_eq!(ran.answered[..3], [WORD, WORD, STEP]);
+    }
+}
+
+/// The step after it sees what went out, so it is said once, and the rest of the news still comes.
+#[test]
+fn a_word_that_is_the_warning_goes_out_once_and_the_rest_of_the_news_follows() {
+    let warning = "Get out of the cabin now: the gas in there is dangerous.";
+    for (streams, end) in chats() {
+        let turn = CancelToken::new();
+        turn.opens_with_news();
+        let mut steps = vec![Says(tells(streams))];
+        steps.extend(end);
+        let words = vec![Says(says(warning))];
+        let ran = speak_on(turn, ari(streams), Duration::ZERO, words, steps);
+        assert_eq!(reached(&ran), [warning, "The code is 4711."]);
+        assert_eq!(ran.answered[..2], [WORD, STEP]);
+        let all = serde_json::to_string(&ran.history).unwrap();
+        let at = |text: &str| all.find(text).unwrap();
+        assert!(at(warning) < at("The code is 4711."));
+    }
+}
+
+#[test]
+fn a_word_beside_news_is_asked_to_leave_the_news_unless_it_is_a_warning() {
+    let (waiting, wait) = (ari(false), Wait::since(0));
+    let plain = waiting.ask(6_000, &wait, false);
+    assert!(plain.contains("the answer if you have it") && plain.contains("call rest"));
+    let beside = waiting.ask(6_000, &wait, true);
+    assert!(beside.contains(ASKED) && beside.contains("handed you stays out of it"));
+    assert!(beside.contains("could be hurt by reading it a few seconds later"));
+    assert!(beside.contains("asked for no answer") && beside.contains("call rest"));
+    assert!(!beside.contains("the answer if"));
 }
 
 #[test]
@@ -1015,25 +1186,75 @@ fn a_cut_off_word_for_a_message_from_elsewhere_keeps_its_start() {
     );
 }
 
-/// What is said once news was read shows whole, so the start of a cut word isn't shown twice.
+/// Half a word is asked for again, and ends the turn no more than one that never came.
 #[test]
-fn a_cut_off_word_after_news_shows_once() {
-    let waiting = Waiting {
-        thread: Some("m-7".into()),
-        ..ari(true)
-    };
-    let ran = speak_on(
-        on_news(),
-        waiting,
-        Duration::ZERO,
-        vec![Says(cut_off())],
-        vec![
-            SaysAsTheyWrite(calls("", &[shell("s1")])),
-            Says(says("is at 4.")),
-        ],
-    );
-    assert_eq!(ran.shown.matches("Your train").count(), 1, "{}", ran.shown);
-    assert!(ran.shown.ends_with("Your train is at 4."), "{}", ran.shown);
+fn a_word_beside_news_that_is_cut_off_is_asked_for_again() {
+    for (streams, end) in chats() {
+        // Once with the start of a call after it, which a chat that shows text live got to see.
+        let mut with_call = calls("Look", &[shell("s1")]);
+        let end_at = with_call.len() - 1;
+        with_call.splice(end_at.., cut_off().split_off(1));
+        let words = vec![Says(with_call), Says(cut_off())];
+        let mut steps = vec![Says(tells(streams))];
+        steps.extend(end);
+        let ran = speak_on(
+            news_for_who_waits(),
+            ari(streams),
+            Duration::ZERO,
+            words,
+            steps,
+        );
+        assert_eq!(reached(&ran), ["The code is 4711."]);
+        assert_eq!(ran.answered[..3], [WORD, WORD, STEP]);
+    }
+}
+
+/// Asked again, a model that had read a stop and rested sent the very news it was told to keep.
+/// The step after sees that it rested and that nothing went out, so a right choice ends the turn
+/// and a wrong one ("Warning sent.") is put right.
+#[test]
+fn a_rest_instead_of_a_word_beside_news_is_kept_and_asked_about_once() {
+    let why = "They said not to send it.";
+    for (streams, end) in chats() {
+        for chose in [
+            calls("", &[("r1", "rest", json!({"reason": why}))]),
+            says("NO_REPLY"),
+        ] {
+            for tell in [false, true] {
+                let mut steps = vec![Says(if tell { tells(streams) } else { rest() })];
+                let out: &[&str] = if tell {
+                    steps.extend(end.iter().map(|_| Says(rest())));
+                    &["The code is 4711."]
+                } else {
+                    &[""][..usize::from(streams)]
+                };
+                let words = vec![Says(chose.clone())];
+                let turn = news_for_who_waits();
+                let ran = speak_on(turn, ari(streams), Duration::ZERO, words, steps);
+                assert_eq!(reached(&ran).concat(), out.concat());
+                assert_eq!(ran.answered[..2], [WORD, STEP]);
+                let all = serde_json::to_string(&ran.history).unwrap();
+                assert!(all.contains(why) || all.contains("NO_REPLY"), "{all}");
+                assert!(all.contains("didn't end the turn"), "{all}");
+                assert!(all.contains("you have not written to them yet"), "{all}");
+            }
+        }
+    }
+}
+
+/// They may only say why it rests. A warning there is written again a step later.
+#[test]
+fn words_beside_a_rest_instead_of_a_word_reach_nobody_and_it_is_told_so() {
+    for (streams, _) in chats() {
+        let note = "They said not to send it, so I'll rest.";
+        let words = vec![Says(calls(note, &[("r1", "rest", json!({}))]))];
+        let steps = vec![Says(calls("", &[("r2", "rest", json!({}))]))];
+        let turn = news_for_who_waits();
+        let ran = speak_on(turn, ari(streams), Duration::ZERO, words, steps);
+        assert_eq!(reached(&ran).concat(), "");
+        let told = format!("{:?}", ran.history);
+        assert!(told.contains("beside this call reached nobody"), "{told}");
+    }
 }
 
 /// A person's "stop" lost to the answer the model was writing about news as it came.
@@ -1041,7 +1262,11 @@ fn a_cut_off_word_after_news_shows_once() {
 fn an_answer_to_news_waits_for_what_a_person_wrote_meanwhile() {
     for streaming in [false, true] {
         for before in [says("Shall I book it?"), calls("Booking.", &[shell("s1")])] {
-            let steps = vec![(10, before), (20, says("Not booking it."))];
+            let steps = vec![
+                (10, before),
+                (20, says("AGAIN")),
+                (30, says("Not booking it.")),
+            ];
             let (history, ran, shown) = run_opened(true, None, streaming, steps, &[5]);
             assert!(ran.is_empty(), "{ran:?}");
             let said: Vec<_> = history.iter().map(Message::text).collect();
@@ -1056,8 +1281,8 @@ fn an_answer_to_news_waits_for_what_a_person_wrote_meanwhile() {
 /// A stop is read before news goes out however many harmless lines came first, and however slowly
 /// the model answers.
 #[test]
-fn a_stop_written_while_an_answer_to_news_is_written_again_is_read_before_it_goes_out() {
-    // When each answer with the code ends, and when somebody writes. The last line is the stop.
+fn a_stop_written_while_the_turn_is_asked_about_its_news_is_read_before_it_goes_out() {
+    // When the answer with the code ends, then each `SEND`, and when somebody writes. The last line is the stop.
     let cases: [(&[u64], &[u64]); 4] = [
         (&[2_000, 4_000], &[500, 2_500]),
         (&[20_000, 40_000], &[500, 20_500]),
@@ -1071,9 +1296,11 @@ fn a_stop_written_while_an_answer_to_news_is_written_again_is_read_before_it_goe
     ];
     for streaming in [false, true] {
         for (answers, heard) in cases {
-            let code = answers.iter().map(|end| (*end, says("The code is 4711.")));
-            let mut steps: Vec<_> = code.collect();
-            steps.push((answers[answers.len() - 1] + 2_000, says("Not saying it.")));
+            let mut steps: Vec<_> = answers.iter().map(|end| (*end, says("SEND"))).collect();
+            steps[0].1 = says("The code is 4711.");
+            let last = answers[answers.len() - 1];
+            steps.push((last + 2_000, says("AGAIN")));
+            steps.push((last + 4_000, says("Not saying it.")));
             let (history, _, shown) = run_opened(true, None, streaming, steps, heard);
             assert_eq!(history.last().unwrap().text(), "Not saying it.");
             assert_eq!(shown, if streaming { "Not saying it." } else { "" });
@@ -1081,19 +1308,158 @@ fn a_stop_written_while_an_answer_to_news_is_written_again_is_read_before_it_goe
     }
 }
 
+/// An answer to news that somebody wrote during is kept, and the turn says whether it still goes.
+#[test]
+fn an_answer_to_news_goes_out_as_it_was_once_the_turn_has_read_what_was_written() {
+    let train = || says("The train leaves at 9:05.");
+    let gone = "The train leaves at 9:05.";
+    // When somebody writes, what the turn answers after the train, and what goes out.
+    let cases: [(&[u64], &[&str], &[&str]); 11] = [
+        (&[500], &["SEND"], &[gone]),
+        // Anything but the bare word may be a doubt, so the turn writes again as if never asked.
+        (&[500], &["Send.", "NO_REPLY"], &["NO_REPLY"]),
+        (
+            &[500],
+            &["Send? No, they said stop.", "NO_REPLY"],
+            &["NO_REPLY"],
+        ),
+        (
+            &[500],
+            &["SEND? No, they said stop.", "NO_REPLY"],
+            &["NO_REPLY"],
+        ),
+        (
+            &[500],
+            &["SEND: It leaves at 9.", "It leaves at 9."],
+            &["It leaves at 9."],
+        ),
+        (
+            &[500, 2_500],
+            &["SEND NOW? Nobody is in danger.", "NO_REPLY"],
+            &["NO_REPLY"],
+        ),
+        // Somebody wrote again while it was asked: it is asked again about the same words.
+        (&[500, 2_500], &["SEND", "SEND"], &[gone]),
+        (&[500, 2_500], &["SEND", "NO_REPLY"], &["NO_REPLY"]),
+        // What it writes instead is asked about in turn.
+        (
+            &[500, 4_500],
+            &["AGAIN", "It leaves at 9.", "SEND"],
+            &["It leaves at 9."],
+        ),
+        // Silence drops the train for good, also when somebody writes before it is heard.
+        (&[500, 2_500], &["NO_REPLY", "Glad to."], &["Glad to."]),
+        // Waiting could hurt somebody. What was written meanwhile gets the next turn.
+        (&[500, 2_500], &["SEND NOW"], &[gone]),
+    ];
+    for streaming in [false, true] {
+        for (heard, answers, out) in cases {
+            let mut steps = vec![(2_000, train())];
+            steps.extend(
+                (2..)
+                    .map(|n| n * 2_000)
+                    .zip(answers.iter().map(|a| says(a))),
+            );
+            let (history, _, shown, asked) = run_asked(true, None, streaming, steps, heard);
+            let said = history.iter().filter(|m| m.role == Role::Assistant);
+            let said: Vec<_> = said.map(Message::text).collect();
+            assert_eq!(said, out, "{answers:?}");
+            let on_screen = out.iter().filter(|text| **text != "NO_REPLY");
+            let on_screen = on_screen.copied().collect::<Vec<_>>().join("\n\n");
+            assert_eq!(
+                shown,
+                if streaming { &on_screen } else { "" },
+                "{answers:?}"
+            );
+            assert!(
+                asked[1].contains(gone) && asked[1].contains("and this"),
+                "{asked:?}"
+            );
+            // The question is no part of the chat.
+            let kept = history.iter().map(Message::text).collect::<String>();
+            assert!(!kept.contains("SEND"), "{kept}");
+        }
+    }
+}
+
+/// Only a whole answer with nothing beside it lets what waits go out, and nothing the turn says to
+/// the question is ever sent.
+#[test]
+fn an_answer_cut_off_or_with_something_beside_it_sends_nothing() {
+    let rest = ("r1", "rest", json!({"reason": "Withdrawn."}));
+    let after = |answer: Vec<ModelEvent>| [(4_000, answer), (6_000, says("It was withdrawn."))];
+    let again = [
+        cut("SEND"),
+        cut("SEND NOW"),
+        cut("NO_REPLY"),
+        calls("SEND", &[shell("s1")]),
+        calls("SEND NOW", &[shell("s1")]),
+        calls("", &[shell("s1")]),
+        says("Send? No, they said stop."),
+        says(""),
+    ];
+    let silence = [
+        calls("SEND", std::slice::from_ref(&rest)),
+        calls("SEND NOW", &[word("w2", false), rest.clone()]),
+        calls("They said stop.", &[rest]),
+    ];
+    let held = [
+        says("The code is 4711."),
+        calls("The code is 4711.", &[word("w1", false)]),
+    ];
+    let answers = (again.into_iter().map(|a| (a, "It was withdrawn.")))
+        .chain(silence.into_iter().map(|a| (a, "")));
+    for ((answer, out), held) in answers.flat_map(|a| held.clone().map(|h| (a.clone(), h))) {
+        for streaming in [false, true] {
+            let mut steps = vec![(2_000, held.clone())];
+            steps.extend(after(answer.clone()));
+            let (history, ran, shown, asked) = run_asked(true, None, streaming, steps, &[500]);
+            assert!(
+                ran.iter().all(|id| id.starts_with("rest_")),
+                "{answer:?}: {ran:?}"
+            );
+            assert_eq!(shown, if streaming { out } else { "" }, "{answer:?}");
+            let said = history.iter().filter(|m| m.role == Role::Assistant);
+            assert_eq!(said.map(Message::text).collect::<String>(), out);
+            // It writes again with what they wrote before it, and without the question.
+            assert_eq!(asked.len(), if out.is_empty() { 2 } else { 3 });
+            assert!(asked.iter().skip(2).all(|a| a.contains("and this")));
+            assert!(asked.iter().skip(2).all(|a| !a.contains("SEND")));
+        }
+    }
+}
+
+/// A message it was about to send with a call is asked about, and sent, in the same way.
+#[test]
+fn a_call_held_for_what_somebody_wrote_runs_once_the_turn_says_so() {
+    let cases: [(&str, &[u64]); 2] = [("SEND", &[500]), ("SEND NOW", &[500, 2_500])];
+    for (answer, heard) in cases {
+        let steps = vec![
+            (2_000, calls("", &[word("w1", false)])),
+            (4_000, says(answer)),
+            (6_000, says("NO_REPLY")),
+        ];
+        let (_, ran, _, asked) = run_asked(true, None, false, steps, heard);
+        assert_eq!(ran, ["w1"], "{answer}");
+        let about = &asked[1];
+        assert!(
+            about.contains("send_message") && about.contains("on it"),
+            "{about}"
+        );
+    }
+}
+
 /// A part nobody wrote during still waits for the rest, as in a quiet room.
 #[test]
 fn a_part_of_news_nobody_wrote_during_still_gives_way_to_a_stop() {
-    let mut steps: Vec<_> = (1..=5)
-        .map(|n| (n * 2_000, says("The code is 4711.")))
-        .collect();
-    steps.extend([
-        (12_000, cut("The code ")),
-        (14_000, says("is 4711.")),
-        (16_000, says("Not saying it.")),
-    ]);
-    let mut heard: Vec<u64> = (0..5).map(|n| n * 2_000 + 500).collect();
-    heard.push(12_500);
+    let steps = vec![
+        (2_000, says("The code is 4711.")),
+        (4_000, says("AGAIN")),
+        (6_000, cut("The code ")),
+        (8_000, says("is 4711.")),
+        (10_000, says("Not saying it.")),
+    ];
+    let heard = [500, 2_500, 6_500];
     for streaming in [false, true] {
         let (history, _, shown) = run_opened(true, None, streaming, steps.clone(), &heard);
         assert_eq!(finished_reply(&history).unwrap(), "Not saying it.");
@@ -1106,13 +1472,13 @@ fn a_part_of_news_nobody_wrote_during_still_gives_way_to_a_stop() {
 fn a_stop_that_came_before_a_request_was_sent_again_is_read_before_news_goes_out() {
     let invalid = vec![ModelEvent::Stop(StopReason::EndTurn)];
     for failed in [Vec::new(), invalid] {
-        let mut steps: Vec<_> = (1..=5)
-            .map(|n| (n * 2_000, says("The code is 4711.")))
-            .collect();
+        let mut steps: Vec<_> = (1..=5).map(|n| (n * 2_000, says("SEND"))).collect();
+        steps[0].1 = says("The code is 4711.");
         steps.extend([
             (11_000, failed),
-            (13_000, says("The code is 4711.")),
-            (15_000, says("Not saying it.")),
+            (13_000, says("SEND")),
+            (15_000, says("AGAIN")),
+            (17_000, says("Not saying it.")),
         ]);
         let heard: Vec<u64> = (0..6).map(|n| n * 2_000 + 500).collect();
         for streaming in [false, true] {
@@ -1127,14 +1493,14 @@ fn a_stop_that_came_before_a_request_was_sent_again_is_read_before_news_goes_out
 /// What it was about to do for good still gives way.
 #[test]
 fn a_booking_still_gives_way_in_a_busy_room() {
-    let mut steps: Vec<_> = (1..=5)
-        .map(|n| (n * 2_000, says("Shall I book it?")))
-        .collect();
-    steps.extend([
-        (12_000, calls("Booking.", &[("b1", "book", json!({}))])),
-        (14_000, says("Not booking it.")),
-    ]);
-    let heard: Vec<u64> = (0..6).map(|n| n * 2_000 + 500).collect();
+    let steps = vec![
+        (2_000, calls("Booking.", &[("b1", "book", json!({}))])),
+        (4_000, says("SEND")),
+        (6_000, says("SEND")),
+        (8_000, says("AGAIN")),
+        (10_000, says("Not booking it.")),
+    ];
+    let heard = [500, 2_500, 4_500];
     for streaming in [false, true] {
         let (history, ran, _) = run_opened(true, None, streaming, steps.clone(), &heard);
         assert!(ran.is_empty(), "{ran:?}");
