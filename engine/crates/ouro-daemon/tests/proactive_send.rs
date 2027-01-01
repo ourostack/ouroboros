@@ -24,10 +24,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const WAIT: Duration = Duration::from_secs(20);
+const WAIT: Duration = crate::patience::PATIENCE;
 /// How long a held turn waits to be let go: longer than the test's own waits, each up to `WAIT`,
 /// add up to. It only ends a test that failed before letting its turn go.
-const PARKED: Duration = Duration::from_secs(300);
+const PARKED: Duration = Duration::from_secs(600);
 /// A prompt containing this makes the model wait inside its turn until the test lets it go.
 const HOLD: &str = "[hold]";
 /// A prompt containing this makes the model first say where things stand with `send_message`,
@@ -341,11 +341,7 @@ fn a_late_a2a_acknowledgment_is_unconfirmed_then_peek_confirms_without_resending
         fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
             self.sent.lock().unwrap().push(p.text.clone());
             let result = self.handler.outbound(p);
-            self.release
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(30))
-                .unwrap();
+            self.release.lock().unwrap().recv_timeout(WAIT).unwrap();
             result
         }
         fn outbound_receipt(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {

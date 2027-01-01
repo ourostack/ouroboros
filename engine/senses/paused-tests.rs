@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const TOKEN: &str = "paused-test";
-pub const WAIT: Duration = Duration::from_secs(30);
+pub const WAIT: Duration = ouro_sense_sdk::testing::PATIENCE;
 
 struct Answers;
 

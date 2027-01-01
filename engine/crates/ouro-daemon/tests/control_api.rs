@@ -1181,15 +1181,9 @@ fn leave_stale_socket(path: &Path) {
     drop(std::os::unix::net::UnixListener::bind(path).unwrap());
     // A process another test is just starting holds a copy of the listener until it runs its own
     // program, and the socket answers until then.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while std::os::unix::net::UnixStream::connect(path).is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the dropped listener at {} still answers",
-            path.display()
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    crate::patience::until("the dropped listener stopped answering", || {
+        std::os::unix::net::UnixStream::connect(path).is_err()
+    });
 }
 
 #[cfg(windows)]
@@ -1981,7 +1975,7 @@ fn control_server(dir: &Path) -> ControlServer {
 /// Sends a request with a body over the limit, all of it, then reads to the end of the reply.
 fn send_too_much(addr: std::net::SocketAddr) -> std::io::Result<String> {
     let mut caller = TcpStream::connect(addr)?;
-    caller.set_read_timeout(Some(Duration::from_secs(30)))?;
+    caller.set_read_timeout(Some(crate::patience::PATIENCE))?;
     let body = vec![b'x'; 8 * 1024 * 1024];
     let length = body.len();
     write!(

@@ -773,10 +773,7 @@ fn a_source_the_relay_takes_is_unverified_while_this_machine_cannot_pull() {
         let kept = arc.get_record("event_relay", "cursor").unwrap();
         kept.is_some_and(|r| r.body["failing"].is_object())
     };
-    let end = Instant::now() + Duration::from_secs(10);
-    while !failed() && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    crate::patience::eventually(failed);
     *stop.0.lock().unwrap() = true;
     stop.1.notify_all();
     assert!(failed() && seen.lock().unwrap().len() == 1);
@@ -1511,14 +1508,8 @@ fn doctor_turns_red_when_pulls_keep_failing_and_not_over_a_sleep() {
         let record = arc.get_record("event_relay", "cursor").unwrap();
         record.map_or(Value::Null, |r| r.body["failing"].clone())
     };
-    let until = |done: &dyn Fn() -> bool| {
-        let end = Instant::now() + Duration::from_secs(20);
-        while !done() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
     spawn_relay(Arc::clone(&w.daemon), Arc::clone(&stop));
-    until(&|| failing().is_object());
+    crate::patience::until("a pull failed", || failing().is_object());
     let first = failing();
     assert!(
         first["why"].as_str().unwrap().contains("status code 500"),
@@ -1527,7 +1518,7 @@ fn doctor_turns_red_when_pulls_keep_failing_and_not_over_a_sleep() {
     assert_eq!(doctor(&w.daemon).unwrap()["ok"], true);
     // The second failure comes two minutes later: one failure, going on.
     w.clock.advance(2 * 60_000);
-    until(&|| failing() != first);
+    crate::patience::until("it failed again", || failing() != first);
     assert_eq!(seen.lock().unwrap().len(), 2);
     let (lock, cvar) = &*stop;
     *lock.lock().unwrap() = true;
@@ -1763,7 +1754,7 @@ fn the_tailscale_watcher_runs_the_command_until_stopped() {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\n[ \"$*\" = \"debug watch-ipn --initial\" ] || exit 2\necho Connected. >&2\ncat '{}'\nexec sleep 30\n",
+            "#!/bin/sh\n[ \"$*\" = \"debug watch-ipn --initial\" ] || exit 2\necho Connected. >&2\ncat '{}'\nexec sleep 600\n",
             maps.display()
         ),
     )
@@ -1787,11 +1778,9 @@ fn the_tailscale_watcher_runs_the_command_until_stopped() {
     let bad_daemon = Arc::clone(&bad.daemon);
     spawn_tailscale(bad_daemon, Arc::clone(&stop));
     let log = events_log_path(&w.root);
-    let end = Instant::now() + Duration::from_secs(20);
-    while !std::fs::read_to_string(&log).is_ok_and(|t| t.contains("online")) && Instant::now() < end
-    {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    crate::patience::until("the log said who is online", || {
+        std::fs::read_to_string(&log).is_ok_and(|t| t.contains("online"))
+    });
     assert_eq!(
         std::fs::read_to_string(&log).unwrap(),
         "tailscale mini online\n"
@@ -1802,10 +1791,7 @@ fn the_tailscale_watcher_runs_the_command_until_stopped() {
             .iter()
             .any(|e| e.name == "events_tailscale_failed")
     };
-    while !failed() && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(failed());
+    crate::patience::until("the broken one was reported", failed);
     let (lock, cvar) = &*stop;
     *lock.lock().unwrap() = true;
     cvar.notify_all();

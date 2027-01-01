@@ -528,13 +528,13 @@ fn the_card_says_when_the_daemons_program_is_gone() {
     std::fs::write(exe("ouro-v2"), "").unwrap();
     up.store(true, Ordering::SeqCst);
     drop(daemon);
-    assert!(sense.client().wait_connected(Duration::from_secs(10)));
+    assert!(sense.client().wait_connected(crate::patience::PATIENCE));
     assert_eq!(ouro()["daemonAnswers"], true);
     std::fs::write(dir.path().join("launchd.log"), "").unwrap();
     std::fs::remove_file(exe("ouro-v2")).unwrap();
     up.store(false, Ordering::SeqCst);
     host.drop_connection();
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + crate::patience::PATIENCE;
     let later = loop {
         let card = ouro();
         if card["daemonAnswers"] == false || Instant::now() > until {
