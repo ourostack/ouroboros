@@ -1,5 +1,6 @@
 //! A paused agent answers whoever writes to it and starts nothing itself. Each chat sense runs
 //! this with the real host and a stand-in for its chat service.
+#![allow(clippy::unwrap_used)]
 
 use ouro_arc::ArcStore;
 use ouro_core::exec::{CancelToken, SystemClock, Trust};
