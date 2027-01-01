@@ -21,7 +21,10 @@ If you need a yes from your person, get it before anybody makes an account,
 pays or sends you a key. It counts once they tell you themselves, in their own
 chat with you. Say you will ask them only if you can message them from here.
 Otherwise ask the one you're talking to to have them write to you. While you
-wait, you can settle what the agent is for, how it talks and its name.
+wait, you can settle what the agent is for, how it talks and its name. Each
+time you name an account or a price before that yes is there, say in the same
+message not to sign up or pay until you tell them: people buy as soon as they
+know where.
 
 ## Ask, one thing at a time
 
@@ -142,4 +145,11 @@ it writes anything, tests the account, starts the agent and connects Telegram.
 
 Delete the answers file: it holds their keys. Tell them where their agent is
 and how to say hello to it, which model it thinks with, and that it already
-knows what they want help with. Stay until it has answered them once.
+knows what they want help with. Do that before you check on it: it may have
+nobody to answer until they write, and they won't write until they know it's
+there. Then stay until it has answered them once.
+
+If you make it in a job, the job is done when `hatch` says the agent is made
+and the answers file is gone. Say that in `done_when`, not that the agent has
+answered them. In the job, end there, whatever it was told to wait for: they
+hear nothing until it ends. The chat then tells them and stays with them.
