@@ -564,6 +564,18 @@ impl World {
     /// Lets both copies' notes go on while their schedulers work, for up to `steps` of 15 s, half
     /// a second each here. How long after the first run of `what` a second began, if one did.
     fn taken_over_after(&self, a: &Copy, b: &Copy, what: &str, steps: usize) -> Option<u64> {
+        self.taken_over(a, b, what, steps, false)
+    }
+
+    /// The same, for a run whose tool call `speaks` all the time.
+    fn taken_over(
+        &self,
+        a: &Copy,
+        b: &Copy,
+        what: &str,
+        steps: usize,
+        speaks: bool,
+    ) -> Option<u64> {
         let mut began = None;
         let calls_a_tool = self.tool.lock().unwrap().is_some();
         let ticking = [a, b].map(|c| (c, Arc::new(AtomicBool::new(false))));
@@ -587,11 +599,21 @@ impl World {
                 total(&[a, b], what) > 1
                     || ticking.iter().all(|(copy, busy)| {
                         !busy.load(SeqCst)
-                            || copy.asked(what) > 0 && (!calls_a_tool || copy.is_in_a_call())
+                            || copy.asked(what) > 0
+                                && (!calls_a_tool || copy.beats_in_a_call().is_some())
                     })
             });
-            // What a call says meanwhile comes in real time.
+            let heard = [a, b].map(Copy::beats_in_a_call);
             std::thread::sleep(Duration::from_millis(500));
+            if speaks {
+                crate::patience::until("the call says something in each step", || {
+                    let now = [a, b].map(Copy::beats_in_a_call);
+                    heard
+                        .iter()
+                        .zip(now)
+                        .all(|(was, now)| was.is_none() || now > *was)
+                });
+            }
             match total(&[a, b], what) {
                 0 => {}
                 1 => {
@@ -650,11 +672,12 @@ impl World {
 }
 
 impl Copy {
-    /// Whether a turn here is inside a tool call that named its limit.
-    fn is_in_a_call(&self) -> bool {
+    /// The signs of life so far of a turn here that is inside a tool call with a limit.
+    fn beats_in_a_call(&self) -> Option<u64> {
         let here = Here::of(&self.daemon, Some(&self.host));
         let chats = here.sessions.values().map(|(_, progress)| progress);
-        chats.chain(here.others.values()).any(|p| p.call != 0)
+        let mut turns = chats.chain(here.others.values());
+        turns.find(|p| p.call != 0).map(|p| p.beats)
     }
 
     fn shown_in_context(&self, what: &str) -> usize {
@@ -2133,7 +2156,7 @@ fn a_silent_tool_past_its_own_limit_is_taken_over_however_often_its_copy_speaks(
 fn a_tool_whose_output_grows_is_left_to_finish_past_its_limit() {
     let script = "while [ ! -e go ]; do echo .; sleep 0.2; done";
     let (w, a, b) = in_a_shell_call(script, MINUTE);
-    assert_eq!(w.taken_over_after(&a, &b, "remember bins", 32), None);
+    assert_eq!(w.taken_over(&a, &b, "remember bins", 32, true), None);
     go(&w);
     w.settled();
 }
@@ -2219,7 +2242,7 @@ fn an_mcp_call_that_says_nothing_for_five_minutes_is_left_to_finish() {
 fn an_mcp_call_that_tells_its_progress_is_left_to_finish_past_its_limit() {
     // 1 minute passes in seconds for the copies here, so the call overstays it.
     let (w, a, b) = in_an_mcp_call("mcp__slow__telling", MINUTE);
-    assert_eq!(w.taken_over_after(&a, &b, "remember bins", 32), None);
+    assert_eq!(w.taken_over(&a, &b, "remember bins", 32, true), None);
     go(&w);
     w.settled();
 }
