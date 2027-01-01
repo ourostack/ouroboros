@@ -1,0 +1,7 @@
+{
+  "accepted_clears_refusal": true,
+  "automatic_replacement_hold": "unchanged",
+  "inconclusive_does_not_clear_refusal": true,
+  "refusal_detected": true,
+  "tag": "v2-2.0.683"
+}
