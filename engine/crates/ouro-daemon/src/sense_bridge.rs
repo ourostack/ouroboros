@@ -1166,6 +1166,8 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
                     trust_ceiling: ceiling,
                 }],
                 idempotent_outbound: idempotent,
+                // These two keep their record of sends in a file.
+                remembers_sends: matches!(name.as_str(), "telegram" | "teams"),
             });
         }
     }

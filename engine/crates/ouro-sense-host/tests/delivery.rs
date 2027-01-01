@@ -2631,3 +2631,163 @@ fn a_resume_noticed_at_a_heartbeat_lets_a_held_reply_go() {
     });
     client.shutdown();
 }
+
+/// Says hello in alice's chat `conv` until the agent's turn there reads `words`, and returns that
+/// turn. The note is left just after the send settles, so the first hello can come before it.
+fn hears(
+    rig: &Rig,
+    client: &SenseClient,
+    turns: &Mutex<Vec<String>>,
+    conv: &str,
+    words: &str,
+) -> String {
+    let heard = Mutex::new((0, String::new()));
+    wait_for(&format!("a turn in {conv} reads {words:?}"), || {
+        let (n, turn) = &mut *heard.lock().unwrap();
+        *n += 1;
+        let key = format!("hello-{conv}-{n}");
+        let hello = inbound("chat-dm", conv, "alice-ext", &key, "hello");
+        client.send_inbound(&hello).unwrap();
+        assert!(rig.host.wait_idle(T));
+        *turn = turns.lock().unwrap().last().unwrap().clone();
+        turn.contains(words)
+    });
+    heard.into_inner().unwrap().1
+}
+
+/// A chat sense whose connection drops in the middle of the first message it is given.
+fn cut_off_once(rig: &Rig) -> (SenseClient, Arc<Scripted>) {
+    let hang_up: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::default();
+    let (now, host) = (hang_up.clone(), rig.host.clone());
+    let sense = Scripted::new(move |p, n| {
+        if p.kind == OutboundKind::Message && n == 1 {
+            let hang_up = now.lock().unwrap().clone().unwrap();
+            hang_up();
+        }
+        Ok(())
+    });
+    let connector = move || -> std::io::Result<Connection> {
+        let (plugin_end, host_end) = duplex();
+        *hang_up.lock().unwrap() = Some(host_end.closer.clone());
+        let host = host.clone();
+        std::thread::spawn(move || host.serve_connection(host_end));
+        Ok(plugin_end)
+    };
+    let client = SenseClient::start(
+        ClientConfig::new("chat", "tok-chat", Capabilities::default()),
+        Arc::new(connector),
+        sense.clone(),
+        Arc::new(ouro_core::telemetry::MemorySink::default()),
+    );
+    assert!(client.wait_connected(T));
+    wait_for("the host to have the sense", || {
+        rig.host.is_connected("chat")
+    });
+    (client, sense)
+}
+
+fn message_keys(sense: &Scripted) -> Vec<String> {
+    let seen = sense.seen.lock().unwrap();
+    let messages = seen.iter().filter(|p| p.kind == OutboundKind::Message);
+    messages.map(|p| p.idempotency_key.clone()).collect()
+}
+
+#[test]
+fn a_send_cut_off_by_its_sense_is_finished_and_the_agent_hears_how_it_ended() {
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let rig = rig_with(streaming_runner(turns.clone()), |c| {
+        c.senses[0].remembers_sends = true;
+    });
+    let (client, sense) = cut_off_once(&rig);
+    let key = "tool:send_message:chat-dm:home:1:d";
+    let told = rig.host.send_proactive("chat", "c1", ANSWER, key);
+    let told = told.unwrap_err();
+    assert!(told.contains("Don't send it again"), "{told}");
+
+    wait_for("the sense was asked again", || {
+        let sent = rig.store.get_side_effect(key).unwrap().unwrap();
+        sent.status == SideEffectStatus::Receipt
+    });
+    assert_eq!(message_keys(&sense), [key, key]);
+    let there = hears(&rig, &client, &turns, "c1", "All of it arrived");
+    assert!(there.contains("you sent here"), "{there}");
+    let from = hears(&rig, &client, &turns, "home", "All of it arrived");
+    assert!(from.contains("you sent to chat-dm:c1"), "{from}");
+    client.shutdown();
+}
+
+/// Such as an email: once its sense has restarted, asking again would send it twice.
+#[test]
+fn a_send_cut_off_by_a_sense_that_forgets_what_it_sent_is_not_asked_for_again() {
+    let (rig, _) = rig_and_turns();
+    let (client, sense) = cut_off_once(&rig);
+    let key = "tool:send_message:chat-dm:home:1:d";
+    let told = rig.host.send_proactive("chat", "c1", ANSWER, key);
+    let told = told.unwrap_err();
+    assert!(told.contains("Delivery unconfirmed"), "{told}");
+    let sent = rig.store.get_side_effect(key).unwrap().unwrap();
+    assert_eq!(sent.status, SideEffectStatus::Unknown);
+    assert_eq!(message_keys(&sense), [key]);
+    client.shutdown();
+}
+
+/// Answers every message with one receipt.
+struct Answers(DeliveryReceipt);
+
+impl SenseHandler for Answers {
+    fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn a_send_finished_after_a_restart_is_not_called_arrived_beyond_what_its_receipt_says() {
+    for (id, delivered_at, says) in [
+        ("a2a-text-only:1", 1, "its files were not sent"),
+        ("m1", DELIVERY_UNCONFIRMED, "nobody has said it arrived"),
+    ] {
+        let (rig, turns) = rig_and_turns();
+        let key = "tool:send_message:chat-dm:c1:1:d";
+        stuck_on(&rig, "chat-dm", key, now_ms());
+        let receipt = DeliveryReceipt {
+            external_message_id: id.into(),
+            delivered_at,
+            other_message_ids: vec![],
+        };
+        let client = connect_as(&rig, "chat", Arc::new(Answers(receipt)));
+        let read = hears(&rig, &client, &turns, "c1", says);
+        assert!(!read.contains("All of it arrived"), "{read}");
+        client.shutdown();
+    }
+}
+
+/// The host restarts in the middle of one, and the sense knows how far it got.
+#[test]
+fn a_send_cut_off_by_a_host_restart_tells_the_agent_what_did_not_arrive() {
+    let (rig, turns) = rig_and_turns();
+    // Sent from a thread, whose turns read the notes of the chat it is in.
+    let key = "tool:send_message:chat-dm:home#t9:1:d";
+    stuck_on(&rig, "chat-dm", key, now_ms());
+    let sense = Scripted::new(|p, _| {
+        if p.kind != OutboundKind::Message {
+            return Ok(());
+        }
+        let mut e = RpcError::new(code::TERMINAL, "notes.pdf arrived; map.png did not.");
+        e.data = Some(serde_json::json!({"partial": true}));
+        Err(e)
+    });
+    let client = connect_scripted(&rig, sense);
+    for conv in ["c1", "home"] {
+        let read = hears(
+            &rig,
+            &client,
+            &turns,
+            conv,
+            "notes.pdf arrived; map.png did not",
+        );
+        assert!(read.contains("send only what didn't arrive"), "{read}");
+    }
+    let sent = rig.store.get_side_effect(key).unwrap().unwrap();
+    assert_eq!(sent.status, SideEffectStatus::Unknown);
+    client.shutdown();
+}
