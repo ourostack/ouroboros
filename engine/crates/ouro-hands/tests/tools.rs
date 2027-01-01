@@ -1311,7 +1311,13 @@ fn real_host_shell_writes_nowhere_else_once_its_temp_folder_is_a_link() {
         };
         shell.execute(&call, &ToolContext { trust, ..ctx() })
     };
-    let temp = bundle.join("state/tmp");
+    let temp = shell
+        .effective_spec(&ToolContext {
+            trust: Trust::Own,
+            ..ctx()
+        })
+        .temp_dir
+        .unwrap();
     let nothing_in = |folder: &Path, by: &str| {
         let left: Vec<_> = std::fs::read_dir(folder).unwrap().flatten().collect();
         assert!(left.is_empty(), "{by}: {left:?}");
@@ -1324,16 +1330,16 @@ fn real_host_shell_writes_nowhere_else_once_its_temp_folder_is_a_link() {
         }
         nothing_in(led_to, "a link a command made");
         assert!(temp.symlink_metadata().unwrap().is_dir());
+        let shared = bundle.join("state/tmp");
         // A link that something else left there.
-        let _ = std::fs::remove_dir_all(&temp);
-        let _ = std::fs::remove_file(&temp);
-        std::os::unix::fs::symlink(led_to, &temp).unwrap();
+        std::fs::remove_dir_all(&shared).unwrap();
+        std::os::unix::fs::symlink(led_to, &shared).unwrap();
         for trust in [Trust::Own, Trust::Friend] {
             let said = run(trust, &format!("echo x > {to}/a; echo x > $TMPDIR/b"));
             assert!(said.is_error, "{}", said.content);
         }
         nothing_in(led_to, "a link left there");
-        std::fs::remove_file(&temp).unwrap();
+        std::fs::remove_file(&shared).unwrap();
         let said = run(Trust::Own, "echo x > $TMPDIR/a && cat $TMPDIR/a");
         assert!(!said.is_error, "{}", said.content);
     }

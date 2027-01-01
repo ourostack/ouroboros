@@ -1492,12 +1492,12 @@ mod tests {
         };
 
         for trust in [Trust::Own, Trust::Family] {
-            let first = place.temp(&ctx("family-first", trust));
-            let second = place.temp(&ctx("family-second", trust));
+            let first = place.temp(&ctx("family-common-prefix-first", trust));
+            let second = place.temp(&ctx("family-common-prefix-second", trust));
             assert_ne!(first, second, "{trust:?}");
             assert_eq!(
                 first,
-                Place::from(dir.path()).temp(&ctx("family-first", trust)),
+                Place::from(dir.path()).temp(&ctx("family-common-prefix-first", trust)),
                 "{trust:?} changed across a daemon reopen"
             );
             assert_eq!(
@@ -1505,9 +1505,9 @@ mod tests {
                 24,
                 "{trust:?} scratch path should stay short"
             );
-            let mut child = ctx("family-first/sub-1", trust);
+            let mut child = ctx("family-common-prefix-first/sub-1", trust);
             child.subagent_depth = 1;
-            let mut sibling = ctx("family-first/sub-2", trust);
+            let mut sibling = ctx("family-common-prefix-first/sub-2", trust);
             sibling.subagent_depth = 1;
             assert_ne!(
                 place.temp(&child),
@@ -1529,28 +1529,23 @@ mod tests {
             "a chat can write to its own scratch folder"
         );
 
-        let guest = ctx("guest-chat", Trust::Friend);
-        let digest = Sha256::digest("guest-chat");
-        let legacy = digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        assert_eq!(
-            place.temp(&guest),
-            dir.path()
-                .canonicalize()
-                .unwrap()
-                .join("state/tmp")
-                .join(legacy),
-            "keep the existing guest scratch path"
-        );
-        assert_ne!(
-            place.temp(&guest),
-            place.temp(&ctx("guest-other", Trust::Friend))
-        );
-        let mut guest_child = ctx("guest-chat/sub-1", Trust::Friend);
-        guest_child.subagent_depth = 1;
-        assert_eq!(place.temp(&guest_child), place.temp(&guest));
+        for trust in [Trust::Stranger, Trust::Acquaintance, Trust::Friend] {
+            let guest = ctx("guest-chat", trust);
+            let legacy = chat_folder("guest-chat");
+            assert_eq!(
+                place.temp(&guest),
+                dir.path()
+                    .canonicalize()
+                    .unwrap()
+                    .join("state/tmp")
+                    .join(legacy),
+                "keep the existing {trust:?} scratch path"
+            );
+            assert_ne!(place.temp(&guest), place.temp(&ctx("guest-other", trust)));
+            let mut guest_child = ctx("guest-chat/sub-1", trust);
+            guest_child.subagent_depth = 1;
+            assert_eq!(place.temp(&guest_child), place.temp(&guest));
+        }
     }
 
     #[test]
