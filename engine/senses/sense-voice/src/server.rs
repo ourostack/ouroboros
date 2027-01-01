@@ -9,6 +9,7 @@ use crate::twilio::{
     verify_twilio_signature,
 };
 use crate::{TRANSPORT_PSTN, VoiceConfig};
+use ouro_sense_sdk::accept::finish_refusal;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{HealthStatus, SenseClient, now_ms, random_token_hex};
 use ouro_voice_sense::auth::PendingCallRegistry;
@@ -73,6 +74,7 @@ impl HttpService for ServerState {
         let mut stream = stream;
         if req.path() != "/media-stream" {
             let _ = crate::http::write_response(&mut stream, &not_found());
+            finish_refusal(&stream);
             return;
         }
         crate::media_stream::serve(&req, stream, leftover, self);

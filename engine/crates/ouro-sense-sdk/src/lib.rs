@@ -11,7 +11,7 @@ pub mod health_publisher;
 pub mod keychain;
 pub mod media;
 pub mod offset;
-pub use ouro_core::polled;
+pub use ouro_core::{accept, polled};
 pub mod protocol;
 mod retired;
 pub mod testing;

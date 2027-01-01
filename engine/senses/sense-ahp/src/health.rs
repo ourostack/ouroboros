@@ -2,9 +2,11 @@
 //! Copilot app right now, answered on the same loopback listener as the WebSocket so a probe
 //! needs no second port. 200 when `ok`, 503 when not, with `problem` saying why.
 
+#![deny(clippy::disallowed_methods)]
+
 use crate::conn::loopback_headers;
 use crate::hub::Hub;
-use ouro_sense_sdk::polled;
+use ouro_sense_sdk::{accept::finish_refusal, polled};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -42,11 +44,16 @@ pub(crate) fn is_health_request(stream: &TcpStream) -> bool {
     }
 }
 
-/// Reads the request head and answers it: the health report, or 403 when its Host or Origin
-/// is not loopback.
-pub(crate) fn respond(mut stream: TcpStream, hub: &Hub) {
-    let Some(head) = read_head(&mut stream) else {
-        return;
+/// Reads the request head and answers it: the health report, 403 when its Host or Origin
+/// is not loopback, or 431 when it is too long.
+pub(crate) fn respond(stream: &TcpStream, hub: &Hub) {
+    let head = match read_head(stream) {
+        Head::Read(head) => head,
+        Head::TooLong => {
+            let problem = r#"{"ok":false,"problem":"the request head is over 8 KiB"}"#;
+            return refuse(stream, "431 Request Header Fields Too Large", problem);
+        }
+        Head::Broken => return,
     };
     let header = |name: &str| -> Option<HeaderValue> {
         head.lines().skip(1).find_map(|line| {
@@ -57,20 +64,25 @@ pub(crate) fn respond(mut stream: TcpStream, hub: &Hub) {
                 .flatten()
         })
     };
-    let (status, body) = if loopback_headers(header("host").as_ref(), header("origin").as_ref()) {
-        let (ok, report) = hub.health();
-        let status = if ok {
-            "200 OK"
-        } else {
-            "503 Service Unavailable"
-        };
-        (status, report.to_string())
+    if !loopback_headers(header("host").as_ref(), header("origin").as_ref()) {
+        let problem = r#"{"ok":false,"problem":"loopback Host and Origin required"}"#;
+        return refuse(stream, "403 Forbidden", problem);
+    }
+    let (ok, report) = hub.health();
+    let status = if ok {
+        "200 OK"
     } else {
-        (
-            "403 Forbidden",
-            r#"{"ok":false,"problem":"loopback Host and Origin required"}"#.to_string(),
-        )
+        "503 Service Unavailable"
     };
+    answer(stream, status, &report.to_string());
+}
+
+fn refuse(stream: &TcpStream, status: &str, body: &str) {
+    answer(stream, status, body);
+    finish_refusal(stream);
+}
+
+fn answer(mut stream: &TcpStream, status: &str, body: &str) {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -80,19 +92,26 @@ pub(crate) fn respond(mut stream: TcpStream, hub: &Hub) {
     let _ = stream.flush();
 }
 
+enum Head {
+    Read(String),
+    TooLong,
+    /// It ended early, stalled or isn't text.
+    Broken,
+}
+
 /// The request line and headers, up to the blank line that ends them.
-fn read_head(stream: &mut TcpStream) -> Option<String> {
+fn read_head(mut stream: &TcpStream) -> Head {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") && !head.ends_with(b"\n\n") {
         if head.len() >= MAX_HEAD {
-            return None;
+            return Head::TooLong;
         }
         match stream.read(&mut byte) {
             Ok(1) => head.push(byte[0]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            _ => return None,
+            _ => return Head::Broken,
         }
     }
-    String::from_utf8(head).ok()
+    String::from_utf8(head).map_or(Head::Broken, Head::Read)
 }
