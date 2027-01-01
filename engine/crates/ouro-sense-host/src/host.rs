@@ -239,9 +239,17 @@ impl IngressApprovalContext {
     }
 
     /// How the inbound journal keeps it: null for no card, the card itself when there is one, as
-    /// before several could wait, and a list of several.
-    fn journaled(&self) -> Value {
-        match self.cards() {
+    /// before several could wait, and a list of several. The agent can read the journal, so a number
+    /// that `said`, the message, doesn't have itself is left out ([`ouro_arc::SAID_SQL`]).
+    fn journaled(&self, said: &str) -> Value {
+        let mut cards = self.cards().to_vec();
+        for card in &mut cards {
+            let named = (card.first..card.first + 2).any(|n| said.contains(&n.to_string()));
+            if card.first as u64 >= asks::SEEN_FROM && !named {
+                card.first = asks::NO_NUMBER as usize;
+            }
+        }
+        match cards.as_slice() {
             [] => Value::Null,
             [card] => json!(card),
             cards => json!(cards),
@@ -3939,18 +3947,23 @@ impl Host {
     fn admit(
         &self,
         sense_id: &str,
-        p: InboundParams,
+        mut p: InboundParams,
         bound_approval: IngressApprovalContext,
         unknown: bool,
     ) -> Result<Option<u64>, String> {
         let key = inbound_key(sense_id, &p);
+        let quoted = p.transport_meta.pointer_mut("/reply_to/text");
+        if let Some(Value::String(text)) = quoted {
+            *text = ouro_arc::hide_numbers(text);
+        }
         // Read once, as it comes in, and journaled with it: a replay answers what was open then.
         let mut ask = self.read_ask(sense_id, &p, &bound_approval);
+        let said = json!(p.content_blocks).to_string();
         let mut payload = json!({
             "sense_id": sense_id,
             "key": key,
             "params": p,
-            "bound_approval": bound_approval.journaled(),
+            "bound_approval": bound_approval.journaled(&said),
             "ask": ask,
         });
         if unknown {
@@ -4129,10 +4142,14 @@ impl Host {
 
     /// Whether all that goes before the card is known to have arrived.
     fn before_is_out(&self, pending: &PendingApproval) -> bool {
-        let store = &self.inner.store;
-        let out = |key: &str| asks::arrived(store, key).unwrap_or(false);
+        pending.before.iter().all(|key| self.is_out(key))
+    }
+
+    /// Whether the answer sent as `key` is known to have arrived.
+    fn is_out(&self, key: &str) -> bool {
+        let out = |key: &str| asks::arrived(&self.inner.store, key).unwrap_or(false);
         // One that couldn't go under the message it answers went out again whole ([`Self::give_up`]).
-        (pending.before.iter()).all(|key| out(key) || out(&format!("{key}:whole")))
+        out(key) || out(&format!("{key}:whole"))
     }
 
     /// Admits a job to its conversation, unless the same job is already in flight.
@@ -5759,8 +5776,7 @@ impl Host {
                 let mut all_settled = true;
                 for (nth, part) in before.iter().enumerate() {
                     all_settled &= self.deliver(ctx, OutboundKind::Message, None, part, None);
-                    let key = answer_key(&ctx.job.key, ctx.sent);
-                    if !asks::arrived(&self.inner.store, &key).unwrap_or(false) {
+                    if !self.is_out(&answer_key(&ctx.job.key, ctx.sent)) {
                         let part = format!("part {} of {}", nth + 1, before.len());
                         let asked = (id, &*identity.checkpoint_id, &*summary);
                         return self.card_not_shown(ctx, ck, asked, &part, stream_id)
@@ -11056,8 +11072,8 @@ fn id_text(v: &Value) -> Option<String> {
 
 /// What an agent's send said, attachments named.
 fn describe_sent(out: &OutboundParams) -> Option<String> {
-    let parts =
-        std::iter::once(out.text.clone()).chain(out.attachments.iter().map(attachment_label));
+    let parts = std::iter::once(ouro_arc::hide_numbers(&out.text))
+        .chain(out.attachments.iter().map(attachment_label));
     snippet(&parts.collect::<Vec<_>>().join(" "))
 }
 
