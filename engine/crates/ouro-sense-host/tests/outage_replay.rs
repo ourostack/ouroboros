@@ -592,6 +592,46 @@ fn closing_a_failed_stream_does_not_count_as_telling_the_person() {
     client.shutdown();
 }
 
+#[test]
+fn a_later_notice_whose_message_is_gone_goes_to_the_main_chat() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |c| {
+        c.outage_replay.backoff_ms = vec![301_000];
+        c.outbound_retry_ms = vec![];
+    });
+    let (client, rec) = connected(&rig, text_caps());
+    provider.set_down(true);
+    let mut asked = dm("m1", "are you there?");
+    asked.transport_meta = json!({"message_id": "7", "reply_to": {"message_id": "6"}});
+    // Its first notice is held back, so the retry sends one.
+    let earlier = Notice {
+        channel: "chat-dm:c1".into(),
+        dedupe_key: "provider-outage".into(),
+        text: "earlier notice".into(),
+    };
+    rig.host.notices().admit_reply(&earlier, START_MS).unwrap();
+    client.send_inbound(&asked).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert!(keys(&rec).is_empty());
+    let sense = Arc::downgrade(&rec);
+    *rec.during.lock().unwrap() = Some(Box::new(move || {
+        let sense = sense.upgrade().unwrap();
+        let mut gone = RpcError::new(code::TERMINAL, "the message is gone");
+        gone.data = Some(json!({"nothing_sent": true}));
+        *sense.refusal.lock().unwrap() = Some(gone);
+    }));
+    clock.advance(301_000);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T));
+    let sent = rec.outbound.lock().unwrap().clone();
+    let first = sent[0].idempotency_key.clone();
+    assert!(first.starts_with("owner-notice:"), "{first}");
+    assert!(sent[0].in_reply_to.is_some());
+    assert_eq!(sent[1].idempotency_key, format!("{first}:whole"));
+    assert!(sent[1].in_reply_to.is_none());
+    client.shutdown();
+}
+
 /// A runner whose first turn parks at `gate` and then takes in what steered it, before it
 /// asks `provider`.
 fn parks_once(gate: &Arc<Gate>, provider: &Arc<Provider>) -> Arc<FnRunner> {

@@ -3592,8 +3592,7 @@ impl Host {
                 running, waiting, ..
             } = &mut *convs;
             if let Some(conv) = running.get_mut(&ck) {
-                conv.turn.held |=
-                    owed::is_owed_replay(&conv.turn.key) && self.holds_replays(&conv.turn.sense_id);
+                self.keep_apart(&mut conv.turn);
                 (None, conv.admit(job, &ck), true)
             } else if let Some(conv) = waiting.get_mut(&ck) {
                 self.let_go([&mut job]);
@@ -3716,8 +3715,19 @@ impl Host {
             if stopped && self.stop_waiting(&key) {
                 self.settle_absorbed(&key, false, &absorbed);
             }
-            for steer in absorbed {
+            // A pause put the turn back: what joined it before the pause is answered now, apart
+            // from the owed messages.
+            let put_back = owed::is_owed_replay(&key)
+                && self.holds_replays(&job.sense_id)
+                && matches!(self.inner.store.turn_attempt(&key), Ok(Some(turn))
+                    if turn.status == TurnStatus::Pending && turn.last_error.is_none());
+            for mut steer in absorbed {
                 self.release(&steer.key);
+                if put_back && !steer.is_handed() {
+                    self.inner.replays.remove(&steer.key);
+                    steer.saved = false;
+                    self.replay(steer);
+                }
             }
             // `finish_turn` lets go of a handed message. A turn that died goes on under the same
             // key, still at work.
@@ -6666,16 +6676,24 @@ impl Host {
         conv.people_first();
     }
 
+    /// Lets no message join a turn whose answer a pause holds ([`Turn::held`]).
+    fn keep_apart(&self, turn: &mut Turn) {
+        turn.held |= owed::is_owed_replay(&turn.key) && self.holds_replays(&turn.sense_id);
+    }
+
     /// Opens the conversation's mailbox for a turn whose model loop is about to run with
     /// `token`, taking in steering messages that arrived while it was starting.
     fn open_mailbox(&self, ck: &str, session_id: &str, token: &CancelToken) {
         let (taken, transport) = {
             let mut convs = lock(&self.inner.convs);
             match convs.running.get_mut(ck) {
-                Some(conv) => (
-                    conv.open(ck, session_id, token.clone()),
-                    conv.turn.transport.clone(),
-                ),
+                Some(conv) => {
+                    self.keep_apart(&mut conv.turn);
+                    (
+                        conv.open(ck, session_id, token.clone()),
+                        conv.turn.transport.clone(),
+                    )
+                }
                 None => return,
             }
         };
@@ -7478,7 +7496,10 @@ impl Host {
                 );
                 std::thread::sleep(Duration::from_millis(wait_ms));
                 let store = &self.inner.store;
-                if let Ok(attempt) = store.retry_with_same_key(key, self.now()) {
+                // A sense isn't told when it alone is paused, so the host holds this itself.
+                let held =
+                    key.starts_with(OWNER_NOTICE) && self.check_unprompted(&link.sense_id).is_err();
+                if !held && let Ok(attempt) = store.retry_with_same_key(key, self.now()) {
                     // The sense has no record of a send it refused for a pause, so it is new to it.
                     retry = (!only_paused).then_some(attempt);
                     continue;
@@ -7710,7 +7731,9 @@ impl Host {
         // owed.
         let misplaced = params.in_reply_to.is_some()
             && !key.ends_with(":whole")
-            && (key.starts_with("out:") || key.starts_with("notice:"))
+            && ["out:", "notice:", OWNER_NOTICE]
+                .iter()
+                .any(|kind| key.starts_with(kind))
             && refusal
                 .data
                 .as_ref()
@@ -7725,7 +7748,7 @@ impl Host {
                 in_reply_to: params.in_reply_to.clone().filter(|_| !misplaced),
                 ..params.clone()
             };
-            return self.deliver_params(link, &whole, None, false);
+            return self.deliver_params(link, &whole, None, key.starts_with(OWNER_NOTICE));
         }
         if says_something {
             self.tell_agent(params, &refusal.message);
@@ -9168,14 +9191,15 @@ impl Host {
         for job in replays {
             let key = job.key.clone();
             // One that failed is tried again unprompted, as in [`Self::poll_outage_replays`]. One
-            // that only the lost connection or a restart cut off is still being answered. A handed
-            // message holds itself as it comes up.
+            // that only the lost connection or a restart cut off is still being answered, and so is
+            // one whose sender couldn't be looked up. A handed message holds itself as it comes up.
             let tried = store.turn_attempt(&key).ok().flatten();
             let unprompted = owed::is_owed_replay(&key)
                 || (!job.is_handed()
-                    && (self.inner.replays.booking(&key).is_some()
-                        || (tried.and_then(|turn| turn.last_error))
-                            .is_some_and(|why| why != SENSE_GONE)));
+                    && match tried.and_then(|turn| turn.last_error) {
+                        Some(why) => why != SENSE_GONE && !why.starts_with(owed::UNPLACED),
+                        None => self.inner.replays.booking(&key).is_some(),
+                    });
             if !unprompted || !self.held_by_pause(&key, &job.sense_id) {
                 self.replay(job);
             }
@@ -9910,8 +9934,11 @@ fn notice_key(turn_key: &str, attempt: u32, n: u32) -> String {
 /// failure. Its own name makes the senses hold every try of it during a pause
 /// ([`OutboundParams::waits_for_resume`]).
 fn owner_notice_key(turn_key: &str, attempt: u32, n: u32) -> String {
-    format!("owner-notice:{turn_key}:{attempt}:{n}")
+    format!("{OWNER_NOTICE}{turn_key}:{attempt}:{n}")
 }
+
+/// What an [`owner_notice_key`] starts with.
+const OWNER_NOTICE: &str = "owner-notice:";
 
 /// The flag that pauses everything the agent sends unprompted through one sense.
 fn sense_pause_flag(sense_id: &str) -> String {

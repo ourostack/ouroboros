@@ -641,6 +641,71 @@ fn a_question_sent_in_a_pause_is_answered_apart_from_an_owed_turn_still_running(
 }
 
 #[test]
+fn a_question_that_joined_an_owed_turn_is_answered_when_a_pause_holds_that_answer() {
+    let (d, client, rec, seen) = held_by_a_pause_on(model(|req| {
+        if req.text.contains("Where do we meet?") {
+            return TurnReply::Text("At the library.".into());
+        }
+        let until = std::time::Instant::now() + T;
+        while req.cancel.take_steering().is_empty() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        TurnReply::Text("Yes, and at the library.".into())
+    }));
+    let (store, sense) = (d.rig.store.clone(), Arc::downgrade(&rec));
+    *rec.during.lock().unwrap() = Some(Box::new(move || {
+        store.set_flag("paused", true, T15 + HOUR + 2).unwrap();
+        *sense.upgrade().unwrap().holding.lock().unwrap() = true;
+    }));
+    (d.rig.store)
+        .set_flag("paused", false, T15 + HOUR + 1)
+        .unwrap();
+    d.rig.host.notify_pause(false);
+    d.rig.host.poll_outage_replays();
+    wait_for("the owed turn runs", || {
+        let turns = d.rig.host.active_turns_snapshot();
+        turns.iter().any(|t| t.steerable)
+    });
+    client
+        .send_inbound(&in_group("e2", "juno-ext", "Where do we meet?"))
+        .unwrap();
+    wait_for("answered in the pause", || {
+        sent_to(&rec, GROUP) == ["At the library."]
+    });
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(seen.lock().unwrap().len(), 2, "a turn of its own");
+    stop(d, client);
+}
+
+#[test]
+fn a_question_whose_senders_check_was_cut_off_is_answered_in_a_pause_after_a_reconnect() {
+    let (runner, _) = fixed_build();
+    let now = ouro_core::exec::SystemClock.now_ms();
+    let d = start(None, "v1", runner, now);
+    let connect = || {
+        let mut caps = text_caps();
+        caps.actions = vec![ActionName::PersonVouch.as_str().into()];
+        let (client, rec) = connect(&d.rig.host, "chat", "tok-chat", caps);
+        assert!(client.wait_connected(T));
+        *rec.action_result.lock().unwrap() = Some(json!({"known": true}));
+        *rec.holding.lock().unwrap() = true;
+        (client, rec)
+    };
+    d.rig.store.set_flag("paused", true, now).unwrap();
+    let (client, rec) = connect();
+    *rec.action_error.lock().unwrap() =
+        Some(RpcError::new(code::RETRYABLE, "the sense disconnected"));
+    send(&d, &client, &in_group("e1", "colleague-ext", "Thursday?"));
+    assert!(sent_to(&rec, GROUP).is_empty());
+    client.shutdown();
+
+    let (client, rec) = connect();
+    wait_for("answered", || sent_to(&rec, GROUP).len() == 1);
+    assert!(d.rig.host.wait_idle(T));
+    stop(d, client);
+}
+
+#[test]
 fn a_reply_held_by_a_second_pause_outlives_a_restart_during_it() {
     // A restart soon after, and one so long after that the turn itself is too old to go on.
     for later in [1, 2 * HOUR] {
