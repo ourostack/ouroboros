@@ -1,6 +1,8 @@
 //! Which calls still start once a daemon has let its turns go ([`crate::Daemon::let_turns_go`]).
 
-use ouro_core::{CancelToken, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use ouro_core::{
+    CancelToken, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -31,8 +33,8 @@ impl ToolExecutor for LastCalls {
         self.tools.descriptors()
     }
 
-    fn describe_offered(&self, tools: &mut [ToolDescriptor]) {
-        self.tools.describe_offered(tools);
+    fn describe_offered(&self, tools: &mut [ToolDescriptor], trust: Trust) {
+        self.tools.describe_offered(tools, trust);
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {

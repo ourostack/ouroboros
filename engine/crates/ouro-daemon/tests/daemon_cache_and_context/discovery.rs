@@ -122,6 +122,28 @@ fn only_the_front_tools_are_sent_in_full() {
     assert_eq!(names, ["find_tools", "library_search", "rest"]);
 }
 
+/// With only its name in the list, a friend who asked for something their chat can't open was turned
+/// away: the agent searched, found nothing, and never read what the tool is for.
+#[test]
+fn a_friends_chat_starts_with_the_way_to_get_what_it_cant_open() {
+    for settings in [json!({"desk":false}), json!({"desk":false,"frontTools":[]})] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon(&bundle(dir.path(), settings)).0;
+        for (trust, deferred) in [(Trust::Friend, false), (Trust::Family, true)] {
+            let model = Scripted::new(|_, _| reply("finished", Usage::default()));
+            let key = trust.as_str();
+            let mut req = turn(key, "send me the research", key);
+            req.trust = trust;
+            assert_completed(&d.run_turn(&req, model.as_ref()).unwrap());
+            let seen = model.requests(Call::Loop);
+            let tool = |name: &str| seen[0].tools.iter().find(|t| t.name == name).unwrap();
+            assert_eq!(tool("family_request").defer_loading, deferred, "{trust:?}");
+            let listed = tool("find_tools").description.contains("family_request");
+            assert_eq!(listed, deferred, "{trust:?}");
+        }
+    }
+}
+
 #[test]
 fn private_memory_tools_are_offered_and_found_only_for_own_and_family() {
     for settings in [json!({"desk":false}), json!({"desk":false,"frontTools":[]})] {
