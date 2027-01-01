@@ -59,6 +59,9 @@ pub(crate) fn remember(arc: &ArcStore, key: &str) -> ouro_arc::Result<()> {
         let Some((sense, params)) = inbound(arc, key)? else {
             continue;
         };
+        if ouro_sense_host::relay::is_relay(&params.transport_meta) {
+            continue;
+        }
         let [ouro_sense_sdk::ContentBlock::Text { text }] = params.content_blocks.as_slice() else {
             continue;
         };
@@ -81,7 +84,7 @@ pub(crate) fn inbound(
     };
     let params: ouro_sense_sdk::InboundParams = serde_json::from_value(payload["params"].take())?;
     let sense = payload["sense_id"].as_str().unwrap_or(&params.transport);
-    if !HANDS_OFF_IN.contains(&sense) || ouro_sense_host::relay::is_relay(&params.transport_meta) {
+    if !HANDS_OFF_IN.contains(&sense) {
         return Ok(None);
     }
     Ok(Some((sense.into(), params)))

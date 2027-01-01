@@ -750,21 +750,23 @@ pub(super) fn scan(
     let looks = all(arc)?;
     let mut chats = Vec::new();
     for look in &looks {
+        // One delivery receipt cannot settle several results if they might go to different threads.
+        let separate = (!look.body.other_threads.is_empty()).then_some(look.id.as_str());
         let chat = (
             look.body.chat.as_str(),
             &look.body.to,
-            &look.body.other_threads,
+            separate,
             look.body.trust,
         );
         if !chats.contains(&chat) {
             chats.push(chat);
         }
     }
-    for (chat, to, other_threads, trust) in chats {
+    for (chat, to, separate, trust) in chats {
         let of_chat = looks.iter().filter(|l| {
             l.body.chat == chat
                 && l.body.to == *to
-                && l.body.other_threads == *other_threads
+                && separate.map_or_else(|| l.body.other_threads.is_empty(), |id| l.id == id)
                 && l.body.trust == trust
         });
         let (back, out): (Vec<_>, Vec<_>) = of_chat.partition(|l| l.body.found.is_some());
@@ -880,6 +882,7 @@ mod tests {
         let gate = Arc::new(Mutex::new(()));
         let chat = Chat {
             session: "teams:conv-nora".into(),
+            host: None,
             trust: Trust::Friend,
             to: json!({}),
             asked: "what's the tide?".into(),
@@ -948,5 +951,42 @@ mod tests {
         silence.ends(now + SOON);
         silence.ends(now + SOON);
         assert_eq!(silence.waited, SOON);
+    }
+
+    #[test]
+    fn results_with_several_possible_threads_need_separate_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for day in ["Friday", "Sunday"] {
+            let look = Look {
+                chat: "teams:room".into(),
+                trust: Trust::Friend,
+                to: json!({"sense":"teams","conversation_id":"room","in_reply_to":"east"}),
+                asked: "Friday's tide?".into(),
+                other_threads: vec![r#"[reply_to: {"in_reply_to":"west"}] Sunday's tide?"#.into()],
+                finished: true,
+                tool: "tide".into(),
+                input: json!({"day": day}),
+                began_ms: 1,
+                machine: None,
+                found: Some(Found {
+                    at_ms: 2,
+                    text: format!("High on {day}."),
+                }),
+            };
+            arc.put_record(KIND, &format!("look-{day}"), &json!(look))
+                .unwrap();
+        }
+        let mut result = Scan::default();
+        scan(&arc, |_| false, 3, &mut result).unwrap();
+        assert_eq!(result.fired.len(), 2);
+        for id in result.fired {
+            let prompt = arc.get_scheduled_task(&id).unwrap().unwrap().body.prompt;
+            assert!(prompt.contains("east") && prompt.contains("west"));
+            assert_ne!(
+                prompt.contains("High on Friday."),
+                prompt.contains("High on Sunday.")
+            );
+        }
     }
 }

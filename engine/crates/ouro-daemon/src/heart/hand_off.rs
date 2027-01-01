@@ -1004,19 +1004,24 @@ impl Asked {
         let mut call = call.clone();
         let named = !call.input["answer_to"].is_null();
         let supplied = text(&call.input, "words");
-        if (!named || supplied.is_none())
-            && let Some(words) = request_words(
-                &self.store,
-                &opening.key,
-                opening.continued.as_deref(),
-                named,
-            )?
-            && supplied.is_none()
+        if named && supplied.is_some() {
+            return Ok(None);
+        }
+        let (words, joined_to) = request_words(
+            &self.store,
+            &opening.key,
+            opening.continued.as_deref(),
+            named,
+        )?;
+        if supplied.is_none()
+            && let Some(words) = words
         {
             call.input["words"] = json!(words);
         }
-        if !named && let Some(to) = &opening.to {
-            call.input["answer_to"] = to.arguments();
+        if !named
+            && let Some(to) = joined_to.or_else(|| opening.to.as_ref().map(ReplyTo::arguments))
+        {
+            call.input["answer_to"] = to;
         }
         Ok(Some(call))
     }
@@ -1028,12 +1033,15 @@ fn request_words(
     key: &str,
     continued: Option<&str>,
     named: bool,
-) -> Result<Option<String>, String> {
+) -> Result<(Option<String>, Option<Value>), String> {
     let inbound = |key: &str| crate::chat_detail::inbound(store, key).map_err(|e| e.to_string());
     let Some((sense, first)) = inbound(key)? else {
         let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1 AND json_type(payload, '$.params') IS NULL";
         let direct = store.find_payload(sql, &[key]).map_err(|e| e.to_string())?;
-        return Ok(direct.and_then(|p| text(&p, "message").map(str::to_owned)));
+        return Ok((
+            direct.and_then(|p| text(&p, "message").map(str::to_owned)),
+            None,
+        ));
     };
     let thread = |p: &InboundParams| {
         text(&p.transport_meta["reply_to"], "message_id")
@@ -1045,14 +1053,32 @@ fn request_words(
     if let Some(current) = continued.filter(|c| *c != key) {
         joined.extend(store.joined_to(current).map_err(|e| e.to_string())?);
     }
+    let mut joined_to = None;
+    let mut first_thread = thread(&first);
+    let chat = first.conversation_id.clone();
+    if !ouro_sense_host::relay::is_relay(&first.transport_meta) {
+        messages.push(first);
+    }
     for other in joined {
         let Some((from, next)) = inbound(&other)? else {
             continue;
         };
-        if from != sense || next.conversation_id != first.conversation_id {
+        if from != sense
+            || next.conversation_id != chat
+            || ouro_sense_host::relay::is_relay(&next.transport_meta)
+        {
             continue;
         }
-        if thread(&first) != thread(&next) {
+        if messages.is_empty() {
+            // News opened the turn. The person who joined it made the request.
+            first_thread = thread(&next);
+            let mut to = json!({"sense": sense, "conversation_id":chat});
+            if let Some(parent) = &first_thread {
+                to["in_reply_to"] =
+                    json!(text(&next.transport_meta, "message_id").unwrap_or(parent));
+            }
+            joined_to = Some(to);
+        } else if first_thread != thread(&next) {
             return Err(if named {
                 "Several threads are open. Give `words` from the request you're handing off."
             } else {
@@ -1061,8 +1087,8 @@ fn request_words(
         }
         messages.push(next);
     }
-    let words = std::iter::once(first)
-        .chain(messages)
+    let words = messages
+        .into_iter()
         .flat_map(|p| p.content_blocks)
         .filter_map(|block| match block {
             ouro_sense_sdk::ContentBlock::Text { text } => Some(text),
@@ -1070,7 +1096,7 @@ fn request_words(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    Ok((!words.trim().is_empty()).then_some(words))
+    Ok(((!words.trim().is_empty()).then_some(words), joined_to))
 }
 
 impl ToolExecutor for Asked {
@@ -4704,6 +4730,7 @@ mod turn_tests {
         assert_eq!(
             request_words(&arc, "first", Some("approval"), false)
                 .unwrap()
+                .0
                 .as_deref(),
             Some("Compare the fares.\nDon't buy.")
         );
@@ -4714,6 +4741,26 @@ mod turn_tests {
                 .unwrap_err()
                 .contains("answer_to")
         );
+        let relay = json!({"sense_id":"imessage","params":{
+            "idempotency_key":"news","transport":"imessage","conversation_id":"room",
+            "thread_id":"east","sender_external_id":"nora","sent_at":1,
+            "content_blocks":[{"kind":"text","text":"Job finished."}],
+            "transport_meta":{"relay":{"from":"scheduled:trams"}}
+        }});
+        arc.record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: "news",
+                payload: &relay,
+            },
+            2,
+        )
+        .unwrap();
+        record("person", "west", "Compare the bus.");
+        arc.join_turn("news", "person", 3).unwrap();
+        let (words, to) = request_words(&arc, "news", None, false).unwrap();
+        assert_eq!(words.as_deref(), Some("Compare the bus."));
+        assert_eq!(to.unwrap()["in_reply_to"], "west");
     }
 
     #[test]
