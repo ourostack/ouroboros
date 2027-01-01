@@ -507,6 +507,7 @@ impl Ask {
         }
         // The same record gets the same card on each of the agent's machines.
         let mut mark = hash(&format!("{kind}/{}", record.id));
+        // unseen: a hash, for the card's file name
         mark.truncate(6);
         let who = body["origin"]["friendId"].as_str();
         let who = who.map(|id| friends.identity_for_turn(id).display_name().to_string());
