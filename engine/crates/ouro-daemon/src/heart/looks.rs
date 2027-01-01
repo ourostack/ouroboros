@@ -6,7 +6,7 @@
 //! failed or was cut off is tried again, so its looks wait for that one first. Before the
 //! turn goes on, the look is saved as something on its way, so after a restart the chat hears it
 //! was cut off and can make the call again: looking twice is safe. A call that changes something
-//! is never let go, and neither is one made once the person has had a word.
+//! is never let go. After a first word, a read waits unless that person writes again.
 
 use crate::heart::hand_off::{answered, turn_that_may_hear};
 use crate::heart::monitors::{Scan, turn_key};
@@ -15,7 +15,7 @@ use ouro_core::hooks::{HookEvent, Hooks};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::turn::after_tool;
 use ouro_core::{
-    CancelToken, Clock, Effect, Message, OsRng, ToolCall, ToolContext, ToolDescriptor,
+    Alive, CancelToken, Clock, Effect, Message, OsRng, ToolCall, ToolContext, ToolDescriptor,
     ToolExecutor, ToolOutcome, Trust, random_hex,
 };
 use ouro_mind::now::NEWS_PREFIX;
@@ -117,6 +117,7 @@ struct Running {
     call: (String, Value),
     slot: Mutex<Slot>,
     back: Condvar,
+    cancel: CancelToken,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -145,7 +146,7 @@ pub(crate) struct Chat {
     pub place: Option<Value>,
 }
 
-/// `tools`, for a chat's turn: reads are let go when they take long and nobody has had a word.
+/// `tools`, for a chat's turn: reads carry on while the turn answers someone waiting for a word.
 pub(crate) struct Looks {
     tools: Arc<dyn ToolExecutor>,
     /// The tools that only look, as the turn last had them listed: it does so before each step's
@@ -223,6 +224,7 @@ impl Looks {
             call: (call.name.clone(), call.input.clone()),
             slot: Mutex::default(),
             back: Condvar::new(),
+            cancel: CancelToken::for_look(granted),
         });
         locked(&RUNNING).push(Arc::clone(&running));
         let (tools, this) = (Arc::clone(&self.tools), Arc::clone(&running));
@@ -233,8 +235,8 @@ impl Looks {
             .spawn(move || {
                 first();
                 // A token of its own: the look goes on when its turn ends or is stopped.
-                let own = CancelToken::for_look(granted);
-                let out = ouro_core::panics::catch(|| tools.execute_cancellable(&call, &ctx, &own))
+                let own = &this.cancel;
+                let out = ouro_core::panics::catch(|| tools.execute_cancellable(&call, &ctx, own))
                     .unwrap_or_else(|said| {
                         ToolOutcome::error(format!("the tool hit a bug and stopped: {said}"))
                     });
@@ -257,8 +259,14 @@ impl Looks {
     }
 
     /// What `running` found, or that it goes on without the turn.
-    fn wait(&self, running: &Running, mut until: Instant, cancel: &CancelToken) -> ToolOutcome {
+    fn wait(
+        &self,
+        running: &Running,
+        mut until: Option<Instant>,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
         let mut slot = locked(&running.slot);
+        let mut beats = 0;
         loop {
             if let Some(out) = slot.out.clone() {
                 // It is told here, so not again.
@@ -268,10 +276,12 @@ impl Looks {
                 return out;
             }
             if cancel.is_cancelled() {
+                if !slot.let_go {
+                    running.cancel.cancel();
+                }
                 return ToolOutcome::error("cancelled");
             }
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if cancel.has_waiting_message() || until.is_some_and(|until| Instant::now() >= until) {
                 // Saved before the turn goes on. One that can't be is waited for after all.
                 slot.let_go = slot.let_go || self.after.let_go(running);
                 if slot.let_go {
@@ -287,8 +297,16 @@ impl Looks {
                     }
                     return ToolOutcome::ok(said);
                 }
-                until += self.soon;
+                until = Some(Instant::now() + self.soon);
             }
+            let progress = running.cancel.beats();
+            if progress != beats {
+                cancel.beat();
+                beats = progress;
+            }
+            // Until it is let go, the read's real allowance and progress belong to this turn.
+            let alive = running.cancel.alive_inside();
+            let _alive = (alive != Alive::Nothing).then(|| cancel.alive_while(alive));
             slot = running
                 .back
                 .wait_timeout(slot, CHECK)
@@ -392,15 +410,16 @@ impl ToolExecutor for Looks {
         let running = match running {
             // Asked for again, it is joined, not made twice.
             Some(running) => running,
-            None if !unheard => return self.tools.execute_cancellable(call, ctx, cancel),
             None => match self.start(call, ctx, cancel.is_granted()) {
                 Some(running) => running,
                 None => return self.tools.execute_cancellable(call, ctx, cancel),
             },
         };
-        let until = self.waits_until();
+        let until = (unheard || locked(&running.slot).let_go).then(|| self.waits_until());
         let out = self.wait(&running, until, cancel);
-        self.waited();
+        if until.is_some() {
+            self.waited();
+        }
         out
     }
 
