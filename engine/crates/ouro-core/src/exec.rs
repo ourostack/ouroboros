@@ -313,6 +313,8 @@ struct Steering {
     read: Vec<String>,
     /// Whether the turn has read anything another session brought.
     read_news: bool,
+    /// Whether the turn has read nothing that a person wrote for it to answer.
+    unasked: bool,
 }
 
 impl Steering {
@@ -326,6 +328,8 @@ impl Steering {
 
     fn take(&mut self, count: usize) -> impl Iterator<Item = (String, Vec<ContentBlock>)> + '_ {
         self.read_news |= self.queued[..count].iter().any(|g| g.from == Voice::News);
+        // Overheard words have no time sent: they get a turn of their own, which owes the answer.
+        self.unasked &= !self.queued[..count].iter().any(|g| g.sent_ms.is_some());
         let read = &mut self.read;
         self.queued.drain(..count).filter_map(move |piece| {
             if let Some(id) = piece.note_id {
@@ -509,6 +513,35 @@ struct TurnSignals {
     /// Every model asked since one was last blocked ([`CancelToken::models_tried`]).
     tried: Mutex<Vec<TriedModel>>,
     parent: Option<Arc<TurnSignals>>,
+    runs_out: Option<RunsOut>,
+}
+
+/// When a token cancels itself, unless [`CancelToken::keep`] comes first.
+#[derive(Debug)]
+struct RunsOut {
+    at: Instant,
+    state: AtomicU8,
+}
+
+const TIMED: u8 = 0;
+const KEPT: u8 = 1;
+const RAN_OUT: u8 = 2;
+
+impl RunsOut {
+    /// Leaves [`TIMED`] for `to`, unless it has already left it. Says where it stands then.
+    fn settle(&self, to: u8) -> u8 {
+        let was = (self.state).compare_exchange(TIMED, to, Ordering::SeqCst, Ordering::SeqCst);
+        was.map_or_else(|stands| stands, |_| to)
+    }
+
+    fn ran_out(&self) -> bool {
+        let to = if Instant::now() < self.at {
+            self.state.load(Ordering::SeqCst)
+        } else {
+            self.settle(RAN_OUT)
+        };
+        to == RAN_OUT
+    }
 }
 
 /// What the request to the model under this token made each model do.
@@ -600,30 +633,24 @@ impl TurnSignals {
         self.beats.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    /// This one and those it came from, the nearest first.
+    fn line(&self) -> impl Iterator<Item = &TurnSignals> {
+        std::iter::successors(Some(self), |signals| signals.parent.as_deref())
+    }
+
     fn is_cancelled(&self) -> bool {
-        if self.cancelled.load(Ordering::SeqCst) {
-            return true;
-        }
-        let mut cur = self.parent.as_deref();
-        while let Some(parent) = cur {
-            if parent.cancelled.load(Ordering::SeqCst) {
-                return true;
-            }
-            cur = parent.parent.as_deref();
-        }
-        false
+        self.line()
+            .any(|s| s.cancelled.load(Ordering::SeqCst) || s.ran_out())
+    }
+
+    fn ran_out(&self) -> bool {
+        self.runs_out.as_ref().is_some_and(RunsOut::ran_out)
     }
 
     /// Whether this part of the turn was cancelled while the turn itself went on.
     fn dropped(&self) -> bool {
-        let mut cur = Some(self);
-        while let Some(part) = cur {
-            if part.dropped.load(Ordering::SeqCst) {
-                return true;
-            }
-            cur = part.parent.as_deref();
-        }
-        false
+        self.line()
+            .any(|s| s.dropped.load(Ordering::SeqCst) || s.ran_out())
     }
 
     fn root(&self) -> &TurnSignals {
@@ -733,6 +760,34 @@ impl CancelToken {
             root = parent;
         }
         WeakTurn(Arc::downgrade(root))
+    }
+
+    /// A [`child`](Self::child) that cancels itself at `at`, unless [`keep`](Self::keep) comes
+    /// first.
+    pub fn child_until(&self, at: Instant) -> Self {
+        let mut child = self.child();
+        if let Some(signals) = Arc::get_mut(&mut child.0) {
+            let state = AtomicU8::new(TIMED);
+            signals.runs_out = Some(RunsOut { at, state });
+        }
+        child
+    }
+
+    /// Takes the time limit off: what it was for has begun. False when the time ran out first.
+    pub fn keep(&self) -> bool {
+        let mut timed = self.0.line().filter_map(|s| s.runs_out.as_ref());
+        timed.all(|time| !time.ran_out() && time.settle(KEPT) == KEPT)
+    }
+
+    /// Whether it may still run out of time.
+    pub fn is_timed(&self) -> bool {
+        let mut timed = self.0.line().filter_map(|s| s.runs_out.as_ref());
+        timed.any(|time| time.state.load(Ordering::SeqCst) == TIMED)
+    }
+
+    /// Whether its time ran out, or that of one it came from.
+    pub fn ran_out(&self) -> bool {
+        self.0.line().any(TurnSignals::ran_out)
     }
 
     /// Returns a child token that observes cancellation from `self` and shares `self`'s
@@ -1108,6 +1163,16 @@ impl CancelToken {
         self.steering().read_news = true;
     }
 
+    /// Says that nobody in the chat wrote anything the turn opened with.
+    pub fn opens_unasked(&self) {
+        self.steering().unasked = true;
+    }
+
+    /// Whether nobody in the chat has written anything the turn has read and is to answer.
+    pub fn is_unasked(&self) -> bool {
+        self.steering().unasked
+    }
+
     /// Whether the turn has read anything another of the agent's sessions brought.
     pub(crate) fn read_news(&self) -> bool {
         self.steering().read_news
@@ -1450,6 +1515,16 @@ mod cancelled_model_tests {
         drop(open);
         assert_eq!(turn.beats(), 0);
         assert_eq!(*turn.0.beat_at.0.lock().unwrap(), began);
+    }
+
+    #[test]
+    fn a_model_whose_time_ran_out_no_longer_keeps_its_turn_alive() {
+        let turn = CancelToken::new();
+        let model = turn.child_until(std::time::Instant::now()).child();
+        let _open = model.alive_while(Alive::ModelOpen);
+        model.heard();
+        assert_eq!(turn.alive_inside(), Alive::Nothing);
+        assert_eq!((turn.beats(), turn.times_heard()), (0, 0));
     }
 
     #[test]

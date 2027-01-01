@@ -13,6 +13,7 @@ use ouro_core::waiting::{NOT_SENT, OVERTAKEN, SIZE, Wait, Waiting};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Each scripted step moves the clock to its time (ms since the turn started) before replying. One
 /// with nothing in it is refused, for another model to answer, and one that only stops is a
@@ -95,6 +96,7 @@ fn ari(streams: bool) -> Waiting {
         thread: None,
         streams,
         wrote: false,
+        word_within: None,
     }
 }
 
@@ -569,6 +571,469 @@ fn a_rest_ends_the_turn_at_once_when_its_words_are_not_lost() {
     ] {
         assert_eq!(run(Some(ari(false)), false, steps(input)).1, ["r"]);
     }
+}
+
+/// One answer of [`Thinker`].
+enum Answer {
+    /// Thinks, saying nothing, until it is let go. A request with no limit gets the next answer.
+    Silence,
+    Says(Vec<ModelEvent>),
+    /// The same, while they send another message.
+    SaysAsTheyWrite(Vec<ModelEvent>),
+}
+use Answer::{Says, SaysAsTheyWrite, Silence};
+
+/// A model on real time, which answers the request for a first word apart from the turn's others.
+struct Thinker {
+    words: Mutex<VecDeque<Answer>>,
+    steps: Mutex<VecDeque<Answer>>,
+    /// Each answered request: whether it asked for a word, and its effort.
+    answered: Mutex<Vec<(bool, Option<Effort>)>>,
+}
+
+const ASKED: &str = "you haven't written to them since they wrote";
+
+impl ModelExecutor for Thinker {
+    fn complete(&self, req: &ModelRequest, turn: &CancelToken) -> Result<ModelStream, ModelError> {
+        let asked = req.messages.last().unwrap().text().contains(ASKED);
+        let answers = if asked { &self.words } else { &self.steps };
+        let next = || answers.lock().unwrap().pop_front().unwrap();
+        let mut answer = next();
+        if matches!(answer, Silence) {
+            while turn.is_timed() && !turn.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if turn.is_cancelled() {
+                return Err(ModelError::Cancelled);
+            }
+            answer = next();
+        }
+        let events = match answer {
+            Says(events) => events,
+            SaysAsTheyWrite(events) => {
+                turn.steer_said("and this", Vec::new(), 1);
+                events
+            }
+            Silence => panic!("two silences in a row"),
+        };
+        self.answered.lock().unwrap().push((asked, req.effort));
+        let turn = turn.clone();
+        Ok(Box::new(events.into_iter().enumerate().map(
+            move |(i, event)| {
+                // The turn has its first event by now, so nothing may cut the rest off.
+                assert!(i == 0 || !turn.is_timed(), "cut off once it had begun");
+                Ok(event)
+            },
+        )))
+    }
+}
+
+/// `send_message`, `shell`, `set_effort` and `rest`; keeps each call but the last's.
+#[derive(Default)]
+struct Kept(Mutex<Vec<(String, Value)>>);
+
+impl ToolExecutor for Kept {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let tool = |name: &str| {
+            ToolDescriptor::new(name, "does it", json!({})).with_effect(Effect::Write, false)
+        };
+        ["send_message", "set_effort", "shell", "rest"]
+            .map(tool)
+            .into()
+    }
+
+    fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        if call.name == "rest" {
+            return ToolOutcome::ok("rested");
+        }
+        let kept = (call.name.clone(), call.input.clone());
+        self.0.lock().unwrap().push(kept);
+        if call.name == "set_effort" {
+            return ToolOutcome::ok(ouro_core::effort::effort_set(Effort::Max, true));
+        }
+        ToolOutcome::ok("ok")
+    }
+}
+
+struct Ran {
+    history: Vec<Message>,
+    calls: Vec<(String, Value)>,
+    answered: Vec<(bool, Option<Effort>)>,
+    /// What was shown as it was written.
+    shown: String,
+}
+
+/// Runs a turn whose first word is due after `within`.
+fn speak(waiting: Waiting, within: Duration, words: Vec<Answer>, steps: Vec<Answer>) -> Ran {
+    speak_on(CancelToken::new(), waiting, within, words, steps)
+}
+
+/// A turn that another session's news opened, before anybody wrote.
+fn on_news() -> CancelToken {
+    let turn = CancelToken::new();
+    turn.opens_with_news();
+    turn.opens_unasked();
+    turn
+}
+
+fn speak_on(
+    cancel: CancelToken,
+    waiting: Waiting,
+    within: Duration,
+    words: Vec<Answer>,
+    steps: Vec<Answer>,
+) -> Ran {
+    let streams = waiting.streams;
+    let model = Thinker {
+        words: Mutex::new(words.into()),
+        steps: Mutex::new(steps.into()),
+        answered: Mutex::default(),
+    };
+    let tools = Kept::default();
+    let (hooks, policy, approvals, sink) = (
+        Hooks::empty(),
+        PolicyEngine::default(),
+        MemoryApprovalStore::default(),
+        MemorySink::default(),
+    );
+    let (redactor, rng) = (SecretRedactor::new(), SeqRng::default());
+    let clock = ManualClock::new(0);
+    let deps = TurnDeps {
+        model: &model,
+        tools: &tools,
+        hooks: &hooks,
+        policy: &policy,
+        approvals: &approvals,
+        telemetry: &sink,
+        redactor: &redactor,
+        clock: &clock,
+        rng: &rng,
+        cancel: &cancel,
+    };
+    let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+    cfg.effort = Some(Effort::High);
+    cfg.rest_enabled = true;
+    cfg.waiting = Some(Waiting {
+        word_within: Some(within),
+        ..waiting
+    });
+    let (mut history, mut shown) = (Vec::new(), String::new());
+    let go = Message::user_text("When is my train?");
+    let out = if streams {
+        run_turn_streaming(&deps, &cfg, &mut history, go, &mut |text| shown += text)
+    } else {
+        run_turn(&deps, &cfg, &mut history, go)
+    };
+    out.unwrap();
+    assert!(
+        model.words.lock().unwrap().is_empty(),
+        "a word wasn't asked for"
+    );
+    assert!(
+        model.steps.lock().unwrap().is_empty(),
+        "the turn ended early"
+    );
+    Ran {
+        history,
+        calls: tools.0.into_inner().unwrap(),
+        answered: model.answered.into_inner().unwrap(),
+        shown,
+    }
+}
+
+fn rest() -> Vec<ModelEvent> {
+    calls("", &[("r", "rest", json!({"reason": "answered"}))])
+}
+
+fn names(ran: &Ran) -> Vec<&str> {
+    ran.calls.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+const SOON: Duration = Duration::from_millis(20);
+const LATER: Duration = Duration::from_secs(600);
+const WORD: (bool, Option<Effort>) = (true, Some(Effort::Low));
+const STEP: (bool, Option<Effort>) = (false, Some(Effort::High));
+
+#[test]
+fn a_model_that_thinks_on_in_silence_is_asked_for_a_word_and_then_goes_on() {
+    let waiting = Waiting {
+        thread: Some("m-7".into()),
+        ..ari(false)
+    };
+    let ran = speak(
+        waiting,
+        SOON,
+        vec![Says(says("Checking the timetable."))],
+        vec![Silence, Says(calls("", &[shell("s1")])), Says(rest())],
+    );
+    assert_eq!(names(&ran), ["send_message", "shell"]);
+    let sent = &ran.calls[0].1;
+    assert_eq!(
+        [
+            &sent["sense"],
+            &sent["conversation_id"],
+            &sent["text"],
+            &sent["in_reply_to"]
+        ],
+        ["teams", "c1", "Checking the timetable.", "m-7"]
+    );
+    // Only the word is written with little thought.
+    assert_eq!(ran.answered, [WORD, STEP, STEP]);
+    assert!(!ran.history.iter().any(|m| m.text().contains(ASKED)));
+}
+
+#[test]
+fn an_answer_that_comes_quickly_is_all_they_get() {
+    for streams in [false, true] {
+        let ran = speak(ari(streams), LATER, vec![], vec![Says(says("At 4."))]);
+        assert_eq!(ran.history.last().unwrap().text(), "At 4.");
+        assert_eq!(ran.history.len(), 2);
+        assert_eq!(ran.answered, [STEP]);
+    }
+}
+
+#[test]
+fn a_call_that_has_begun_is_not_cut_off() {
+    let ran = speak(
+        ari(false),
+        LATER,
+        vec![],
+        vec![Says(calls("", &[shell("s1")])), Says(says("At 4."))],
+    );
+    assert_eq!(names(&ran), ["shell"]);
+}
+
+#[test]
+fn where_text_shows_as_it_is_written_the_word_is_plain_text() {
+    let ran = speak(
+        ari(true),
+        SOON,
+        vec![Says(says("Checking the timetable."))],
+        vec![
+            Silence,
+            Says(calls("", &[shell("s1")])),
+            Says(says("At 4.")),
+        ],
+    );
+    assert_eq!(names(&ran), ["shell"]);
+    let said: Vec<_> = (ran.history.iter())
+        .filter(|m| m.role == Role::Assistant && !m.text().is_empty())
+        .map(Message::text)
+        .collect();
+    assert_eq!(said, ["Checking the timetable.", "At 4."]);
+    assert_eq!(
+        lines(&ran.history)[0],
+        "[Ari has waited 0 s for your reply; you last wrote to them 0 s ago. What you just wrote has reached them. If it was the whole answer, call rest; if not, go on and end with the answer.]"
+    );
+}
+
+#[test]
+fn a_word_that_never_comes_is_asked_for_twice_at_most() {
+    let blank = || vec![ModelEvent::Stop(StopReason::EndTurn)];
+    let ran = speak(
+        ari(false),
+        Duration::ZERO,
+        vec![Says(blank()), Says(blank())],
+        vec![Says(says("At 4."))],
+    );
+    assert_eq!(ran.answered, [WORD, WORD, STEP]);
+    assert_eq!(ran.history.len(), 2);
+}
+
+#[test]
+fn a_message_that_comes_after_the_word_gets_one_of_its_own() {
+    let ran = speak(
+        ari(false),
+        Duration::ZERO,
+        vec![
+            Says(says("Checking the timetable.")),
+            Says(says("And the bus.")),
+        ],
+        vec![SaysAsTheyWrite(calls("", &[shell("s1")])), Says(rest())],
+    );
+    assert_eq!(names(&ran), ["send_message", "shell", "send_message"]);
+}
+
+/// Once the turn has sent there, a live chat isn't shown what is written with a later word.
+#[test]
+fn words_beside_a_rest_are_handed_back_where_the_word_was_not_shown() {
+    let beside = [word("w2", false), ("r1", "rest", json!({}))];
+    let ran = speak(
+        ari(true),
+        Duration::ZERO,
+        vec![
+            Says(calls("", &[word("w1", false)])),
+            Says(calls("The bus is at 5.", &beside)),
+        ],
+        vec![SaysAsTheyWrite(calls("", &[shell("s1")])), Says(rest())],
+    );
+    assert_eq!(names(&ran), ["send_message", "shell", "send_message"]);
+    assert_eq!(ran.shown, "");
+    let handed_back = ran.history.iter().flat_map(|m| &m.content).any(|b| {
+        matches!(b, ContentBlock::ToolResult { tool_use_id, content, .. }
+            if tool_use_id == "r1" && content.contains("only that with send_message"))
+    });
+    assert!(handed_back, "{:?}", ran.history);
+}
+
+#[test]
+fn the_effort_the_agent_chose_outlasts_the_word() {
+    let choose = calls("", &[("e", "set_effort", json!({"effort": "max"}))]);
+    let ran = speak(
+        ari(false),
+        Duration::ZERO,
+        vec![Says(choose), Says(says("Checking the timetable."))],
+        vec![Says(rest())],
+    );
+    assert_eq!(ran.answered, [WORD, WORD, (false, Some(Effort::Max))]);
+}
+
+#[test]
+fn a_turn_no_one_person_waits_on_is_never_asked_for_a_word() {
+    let group = Waiting {
+        who: None,
+        ..ari(false)
+    };
+    let ran = speak(group, Duration::ZERO, vec![], vec![Says(says("At 4."))]);
+    assert_eq!(ran.answered, [STEP]);
+}
+
+#[test]
+fn news_is_owed_no_word_until_they_write() {
+    for streams in [false, true] {
+        let quiet = vec![Says(calls("", &[shell("s1")])), Says(rest())];
+        let ran = speak_on(on_news(), ari(streams), Duration::ZERO, vec![], quiet);
+        assert_eq!(ran.answered, [STEP, STEP]);
+
+        let words = vec![Says(says("Checking the timetable."))];
+        let written = vec![SaysAsTheyWrite(calls("", &[shell("s1")])), Says(rest())];
+        let ran = speak_on(on_news(), ari(streams), Duration::ZERO, words, written);
+        assert_eq!(ran.answered, [STEP, WORD, STEP]);
+
+        // What gets a turn of its own isn't this turn's to answer.
+        let overheard = on_news();
+        overheard.steer_overheard("is this the right photo?");
+        let quiet = vec![Says(calls("", &[shell("s1")])), Says(rest())];
+        let ran = speak_on(overheard, ari(streams), Duration::ZERO, vec![], quiet);
+        assert_eq!(ran.answered, [STEP, STEP]);
+    }
+}
+
+#[test]
+fn time_that_ran_out_cancels_only_what_had_not_begun() {
+    let turn = CancelToken::new();
+    let begun = turn.child_until(Instant::now() + LATER);
+    assert!(begun.is_timed() && begun.keep() && begun.keep());
+    assert!(!begun.is_timed() && !begun.ran_out() && !begun.is_cancelled());
+
+    let late = turn.child_until(Instant::now());
+    assert!(!late.keep() && late.ran_out() && late.is_cancelled());
+    assert!(!turn.is_cancelled());
+
+    turn.cancel();
+    assert!(begun.is_cancelled() && !begun.ran_out());
+}
+
+fn cut_off() -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::TextDelta("Your train ".into()),
+        ModelEvent::Stop(StopReason::MaxTokens),
+    ]
+}
+
+#[test]
+fn a_word_cut_off_by_its_length_is_finished_not_sent_in_part() {
+    for streams in [false, true] {
+        let words = vec![Says(cut_off())];
+        let steps = vec![Says(says("is at 4."))];
+        let ran = speak(ari(streams), Duration::ZERO, words, steps);
+        assert!(ran.calls.is_empty(), "{:?}", ran.calls);
+        assert!(lines(&ran.history).is_empty(), "told the word was whole");
+        assert_eq!(ran.history.last().unwrap().text(), "is at 4.");
+    }
+}
+
+/// After a send, plain text goes nowhere, so a later word is sent too.
+#[test]
+fn where_text_shows_as_it_is_written_a_word_after_a_send_is_sent() {
+    let ran = speak(
+        ari(true),
+        Duration::ZERO,
+        vec![
+            Says(says("Checking the timetable.")),
+            Says(says("And the bus.")),
+        ],
+        vec![
+            SaysAsTheyWrite(calls("", &[word("w", false)])),
+            Says(rest()),
+        ],
+    );
+    assert_eq!(names(&ran), ["send_message", "send_message"]);
+}
+
+/// Plain text goes to the thread that opened the turn, and the second message may be from the main
+/// chat.
+#[test]
+fn where_text_shows_as_it_is_written_a_word_for_a_message_from_elsewhere_is_sent() {
+    let waiting = Waiting {
+        thread: Some("m-7".into()),
+        ..ari(true)
+    };
+    let ran = speak(
+        waiting,
+        Duration::ZERO,
+        vec![
+            Says(says("Checking the timetable.")),
+            Says(says("And the bus.")),
+        ],
+        vec![SaysAsTheyWrite(calls("", &[shell("s1")])), Says(rest())],
+    );
+    assert_eq!(names(&ran), ["shell", "send_message"]);
+    assert_eq!(ran.calls[1].1.get("in_reply_to"), None);
+}
+
+/// That word isn't shown as it is written, but one cut off is finished in plain text.
+#[test]
+fn a_cut_off_word_for_a_message_from_elsewhere_keeps_its_start() {
+    let waiting = Waiting {
+        thread: Some("m-7".into()),
+        ..ari(true)
+    };
+    let ran = speak(
+        waiting,
+        Duration::ZERO,
+        vec![Says(says("Checking.")), Says(cut_off())],
+        vec![
+            SaysAsTheyWrite(calls("", &[shell("s1")])),
+            Says(says("is at 4.")),
+        ],
+    );
+    assert_eq!(names(&ran), ["shell"]);
+    assert_eq!(
+        ran.shown,
+        format!("Checking.{STEP_END}\n\nYour train is at 4.")
+    );
+}
+
+/// What is said once news was read shows whole, so the start of a cut word isn't shown twice.
+#[test]
+fn a_cut_off_word_after_news_shows_once() {
+    let waiting = Waiting {
+        thread: Some("m-7".into()),
+        ..ari(true)
+    };
+    let ran = speak_on(
+        on_news(),
+        waiting,
+        Duration::ZERO,
+        vec![Says(cut_off())],
+        vec![
+            SaysAsTheyWrite(calls("", &[shell("s1")])),
+            Says(says("is at 4.")),
+        ],
+    );
+    assert_eq!(ran.shown.matches("Your train").count(), 1, "{}", ran.shown);
+    assert!(ran.shown.ends_with("Your train is at 4."), "{}", ran.shown);
 }
 
 /// A person's "stop" lost to the answer the model was writing about news as it came.

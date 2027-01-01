@@ -3,16 +3,18 @@
 
 use crate::common::*;
 use ouro_core::exec::{CancelToken, ModelError, ModelEvent, ModelExecutor, StopReason};
+use ouro_core::telemetry::NullSink;
+use ouro_core::{ManualClock, SeqRng};
 use ouro_providers::{
-    AnthropicConfig, AnthropicProvider, HttpRequest, HttpTransport, TransportConfig,
-    TransportError, UreqTransport,
+    AnthropicConfig, AnthropicProvider, HttpRequest, HttpTransport, RecordingSleeper, RetryPolicy,
+    RetryingExecutor, TransportConfig, TransportError, UreqTransport,
 };
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const FAILSAFE: Duration = Duration::from_secs(10);
 
@@ -204,4 +206,106 @@ fn a_silent_server_times_out_on_every_request_not_only_the_first() {
     assert!(matches!(err, Some(TransportError::Timeout(_))), "{err:?}");
     release_tx.send(()).unwrap();
     server.join().unwrap();
+}
+
+const HEAD: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+
+/// Asks a server that sends `first` and then nothing more until it is let go, with a limit of
+/// `within`. `until` waits for what lets it go, given the limit and what tells that the client is
+/// done. Gives what came, and how the request ended.
+fn asked_with_a_limit(
+    first: String,
+    within: Duration,
+    until: impl FnOnce(&CancelToken, &mpsc::Receiver<()>) + Send + 'static,
+) -> (Vec<ModelEvent>, Option<ModelError>) {
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (port, server) = start_server(move |s| {
+        s.write_all(first.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let _ = go_rx.recv_timeout(FAILSAFE * 3);
+        let rest = "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":2}}\n\n\
+data: {\"type\":\"message_stop\"}\n\n";
+        // The client may have left.
+        let _ = s.write_all(chunk(rest).as_bytes());
+        let _ = s.write_all(b"0\r\n\r\n");
+    });
+    let provider = AnthropicProvider::new(
+        AnthropicConfig::new("test-key").with_base_url(format!("http://127.0.0.1:{port}")),
+        Arc::new(UreqTransport::default()),
+    );
+    let model = RetryingExecutor::new(
+        Arc::new(provider),
+        RetryPolicy::default(),
+        Arc::new(ManualClock::new(0)),
+        Arc::new(SeqRng::default()),
+        Arc::new(RecordingSleeper::new()),
+        Arc::new(NullSink),
+    );
+    let mut request = req("claude-test");
+    request.silent_chat = Some("teams:c1".into());
+    let turn = CancelToken::new();
+    let limit = turn.child_until(Instant::now() + within);
+    let watched = limit.clone();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let watcher = thread::spawn(move || {
+        until(&watched, &done_rx);
+        let _ = go_tx.send(());
+    });
+    let mut events = Vec::new();
+    let mut end = None;
+    match model.complete(&request, &limit) {
+        Err(e) => end = Some(e),
+        Ok(stream) => {
+            for event in stream {
+                match event {
+                    Ok(event) => events.push(event),
+                    Err(e) => end = Some(e),
+                }
+            }
+        }
+    }
+    let _ = done_tx.send(());
+    watcher.join().unwrap();
+    server.join().unwrap();
+    (events, end)
+}
+
+/// The server stays silent, so a client that is done has left it.
+fn has_left(_: &CancelToken, done: &mpsc::Receiver<()>) {
+    done.recv_timeout(FAILSAFE)
+        .expect("the client waited for the silent server");
+}
+
+#[test]
+fn a_model_that_says_nothing_is_left_when_the_time_runs_out() {
+    let within = Duration::from_millis(100);
+    let thinking = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4}}}\n\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hm\"}}\n\n";
+    for first in [
+        String::new(),
+        HEAD.to_string(),
+        HEAD.to_string() + &chunk(thinking),
+        // The start of an answer that isn't a stream.
+        HEAD.to_string() + &chunk("{"),
+    ] {
+        let (_, end) = asked_with_a_limit(first, within, has_left);
+        assert_eq!(end, Some(ModelError::Cancelled));
+    }
+}
+
+#[test]
+fn a_call_the_model_has_begun_to_write_is_waited_for() {
+    let call = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4}}}\n\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"shell\",\"input\":{}}}\n\n";
+    // The rest is held back until the limit is off.
+    let (events, end) =
+        asked_with_a_limit(HEAD.to_string() + &chunk(call), FAILSAFE, |limit, _| {
+            while limit.is_timed() && !limit.ran_out() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+    assert_eq!(end, None);
+    assert!(matches!(&events[0], ModelEvent::Block(_)), "{events:?}");
 }

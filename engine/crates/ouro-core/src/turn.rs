@@ -6110,6 +6110,7 @@ fn drive_on(
     if let Some(wait) = wait.as_mut().filter(|_| wrote) {
         wait.replied |= wait.last_word_ms.is_none();
     }
+    let mut first_word = FirstWord::default();
     // Whether nobody has been shown the start of a reply the output limit cut: one that has read
     // news is shown whole.
     let mut kept_back = deps.cancel.read_news();
@@ -6142,7 +6143,10 @@ fn drive_on(
         {
             return Ok(TurnOutcome::BudgetExceeded { usage: *usage });
         }
-        breaker.begin_step();
+        // A request let go so a word could go first was no step.
+        if !std::mem::take(&mut first_word.let_go) {
+            breaker.begin_step();
+        }
         let mut timer = StepTimer {
             deps,
             cfg,
@@ -6178,9 +6182,26 @@ fn drive_on(
             m.content.retain(|b| !b.is_thinking());
         }
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
+        // A streaming chat shows plain text as it is written, where the message that opened the
+        // turn is, until the turn sends there. Otherwise the word is sent.
+        let live = !wrote
+            && dctx.observer.on_delta.is_some()
+            && (cfg.waiting.as_ref())
+                .is_some_and(|w| w.streams && w.thread.as_deref() == w.thread_now(wait.as_ref()));
+        let may_ask = steps_left
+            && !continuing
+            && cfg.rest_enabled
+            && dctx.ownership_fence.is_none()
+            && (live || tools.iter().any(|t| t.name == "send_message"));
+        // Nobody waits for a word on news until they write.
+        let owed = wait.as_ref().filter(|_| !deps.cancel.is_unasked());
+        let word_due = first_word.due(cfg.waiting.as_ref(), owed, may_ask);
+        let word_step = word_due.is_some_and(|due| Instant::now() >= due);
+
         let with_choice;
         let goes_on = cfg.goes_on.as_ref();
-        let cfg = match crate::effort::chosen_effort(history, dctx.turn_start, goes_on) {
+        let chosen = crate::effort::chosen_effort(history, dctx.turn_start, goes_on);
+        let cfg = match first_word.effort(chosen, word_step) {
             None => cfg,
             chosen => {
                 with_choice = TurnConfig {
@@ -6190,6 +6211,11 @@ fn drive_on(
                 &with_choice
             }
         };
+
+        if word_step && let (Some(w), Some(wait)) = (&cfg.waiting, &wait) {
+            let ask = w.ask(deps.clock.now_ms(), wait);
+            push_user_blocks(&mut req_messages, vec![ContentBlock::text(ask)]);
+        }
 
         let mut system = cfg.system.clone();
         if let Some(bounds) = format_bound_orientation(cfg, breaker.steps(), usage, now_ms) {
@@ -6215,7 +6241,8 @@ fn drive_on(
             (!ran_tool || answers_a_chat || cfg.expects_result) && !empty_retried && steps_left;
         request.ends_turn = EndsTurn {
             // A cut-off reply is then left at what it had said.
-            blank: continuing || !wrote && !asks_again,
+            // A word that doesn't come ends nothing.
+            blank: continuing || !word_step && !wrote && !asks_again,
             cut_off: !steps_left || breaker.is_last_cut(""),
         };
 
@@ -6241,12 +6268,16 @@ fn drive_on(
                 && (continuing || text.trim().is_empty() || !crate::is_silent_reply(&text))
                 && !breaker.is_last_cut(&text)
         };
-        let mut overtaken;
-        let mut response = loop {
+        let asking = match word_due {
+            Some(due) if !word_step => deps.cancel.child_until(due),
+            _ => deps.cancel.clone(),
+        };
+        let mut overtaken = false;
+        let response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             // A tool's own model, such as a memory search, may have left its list there.
             deps.cancel.set_models_tried(Vec::new());
-            let sent = match deps.model.complete(&request, deps.cancel) {
+            let sent = match deps.model.complete(&request, &asking) {
                 // The older model gets the blocked request as it is or not at all.
                 Err(ModelError::InvalidRequest(why)) if !request.is_handed_over() => {
                     deps.telemetry.emit(
@@ -6256,7 +6287,7 @@ fn drive_on(
                     );
                     // Blocked next, it is this one the older model gets.
                     request = request.repaired();
-                    deps.model.complete(&request, deps.cancel)
+                    deps.model.complete(&request, &asking)
                 }
                 other => other,
             };
@@ -6273,6 +6304,7 @@ fn drive_on(
                     request.fallback = Some(to);
                     continue;
                 }
+                Err(ModelError::Cancelled) if asking.ran_out() => break None,
                 Err(err) => {
                     if let Some(fence) = dctx.ownership_fence
                         && fence.is_lost()
@@ -6288,12 +6320,23 @@ fn drive_on(
             };
             // Alive until the reply's first words: what comes before them (usage, thinking) says
             // nothing about how long the model will think next.
-            let stream = Box::new(stream.inspect(move |event| {
-                if matches!(event, Ok(crate::exec::ModelEvent::TextDelta(_))) {
+            let begun = asking.clone();
+            let stream = Box::new(stream.map(move |event| {
+                let text = matches!(event, Ok(crate::exec::ModelEvent::TextDelta(_)));
+                if text {
                     drop(open.take());
                 }
+                let call = matches!(
+                    event,
+                    Ok(crate::exec::ModelEvent::Block(ContentBlock::ToolUse { .. }))
+                );
+                if (text || call) && !begun.keep() {
+                    return Err(ModelError::Cancelled);
+                }
+                event
             }));
-            let response_res = match dctx.observer.on_delta.as_deref_mut() {
+            let on_delta = dctx.observer.on_delta.as_deref_mut();
+            let response_res = match on_delta.filter(|_| live || !word_step) {
                 Some(cb) => {
                     let mut emitted_this_step = false;
                     let mut pending = String::new();
@@ -6362,7 +6405,8 @@ fn drive_on(
                 }
             };
             match response_res {
-                Ok(resp) => break resp,
+                Ok(resp) => break Some(resp),
+                Err(ModelError::Cancelled) if asking.ran_out() => break None,
                 Err(err @ ModelError::Refused(_)) => return Err(err.into()),
                 // What it had begun to say isn't kept, as its docs ask.
                 Err(ModelError::RefusedForNow {
@@ -6388,6 +6432,14 @@ fn drive_on(
                     continue;
                 }
             }
+        };
+        let Some(mut response) = response else {
+            first_word.let_go = true;
+            first_word.had_request = true;
+            deps.telemetry.emit(
+                event(deps, cfg, "first_word_due", Level::Info).attr("step", breaker.steps()),
+            );
+            continue;
         };
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
@@ -6415,7 +6467,7 @@ fn drive_on(
         if let Some(text) = first {
             *text = without_restart(so_far.as_deref(), text).to_string();
         }
-        let text = response.text();
+        let mut text = response.text();
         // A deliberate marker, never a blank response: that one is retried below.
         let silent = !continuing && !text.trim().is_empty() && crate::is_silent_reply(&text);
         // Text after the marker was dropped, so a silent reply cut off there isn't continued.
@@ -6439,6 +6491,68 @@ fn drive_on(
                 serde_json::json!({"reason":"NO_REPLY"}),
             ));
         }
+        let asked = message_tool_calls(&message).unwrap_or_default();
+        if word_step {
+            first_word.asked(&asked);
+        }
+        // One cut off is finished as any other text is, so its start is shown after all.
+        if word_step
+            && !live
+            && !silent
+            && !kept_back
+            && stop == StopReason::MaxTokens
+            && !text.trim().is_empty()
+            && let Some(cb) = dctx.observer.on_delta.as_deref_mut()
+        {
+            if separate {
+                cb("\n\n");
+            }
+            cb(&text);
+            emitted_prior_step = true;
+        }
+        // A word that isn't shown live is only sent, unless it was cut off.
+        let on_screen = live || !word_step || stop == StopReason::MaxTokens;
+        if word_step && !silent && !matches!(stop, StopReason::MaxTokens | StopReason::WroteCall) {
+            if text.trim().is_empty() {
+                // Nothing came of it, so the turn goes on as it was.
+                if asked.is_empty() {
+                    continue;
+                }
+            } else if let (false, Some(w)) = (live, &cfg.waiting) {
+                let sends = asked.iter().any(|call| w.reaches_them(call));
+                if !sends {
+                    let id = format!("word_{}", random_hex(deps.rng, 8));
+                    send_text(&mut message, w.word(&text, wait.as_ref()), id);
+                    text.clear();
+                }
+            } else if asked.is_empty() {
+                history.push(message);
+                let now = deps.clock.now_ms();
+                wait.iter_mut().for_each(|wait| wait.wrote(now));
+                let (Some(w), Some(waited)) = (&cfg.waiting, &wait) else {
+                    continue;
+                };
+                let line = w.after_word(now, waited).unwrap_or_default();
+                history.push(Message {
+                    wait,
+                    ..Message::user_text(line)
+                });
+                commit_step(
+                    history,
+                    dctx.observer,
+                    dctx.commit_history,
+                    dctx.ownership_fence,
+                )?;
+                if let (Some((to, _)), Some(cb)) =
+                    (&fallback, dctx.observer.on_delta.as_deref_mut())
+                    && std::mem::replace(&mut labelled_step, to.label()) != to.label()
+                {
+                    cb(&format!("\n\n{}", to.label()));
+                }
+                dctx.observer.step_end(true);
+                continue;
+            }
+        }
         if let Some((to, _)) = &fallback {
             label_sends(&mut message, &history[dctx.turn_start..], &to.label());
         }
@@ -6459,9 +6573,16 @@ fn drive_on(
             // A cut-off reply goes on from its cut, so these few words aren't kept between.
             if !continuing && !text.trim().is_empty() {
                 history.push(message);
-                dctx.observer.step_end(true);
+                if word_step && live {
+                    let now = deps.clock.now_ms();
+                    wait.iter_mut().for_each(|wait| wait.wrote(now));
+                }
+                dctx.observer.step_end(on_screen);
             }
-            history.push(Message::user_text(WROTE_CALL_PROMPT));
+            history.push(Message {
+                wait,
+                ..Message::user_text(WROTE_CALL_PROMPT)
+            });
             commit_step(
                 history,
                 dctx.observer,
@@ -6571,7 +6692,7 @@ fn drive_on(
                 usage: *usage,
             });
         }
-        let said = continuing || !silent && !text.trim().is_empty();
+        let said = continuing || on_screen && !silent && !text.trim().is_empty();
         history.push(message);
         if let Some(w) = &cfg.waiting
             && w.streams
@@ -6596,8 +6717,9 @@ fn drive_on(
         let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
         // Handed back once, so an agent that writes a note beside every `rest` still ends its turn.
         let words = so_far.unwrap_or_default() + &text;
-        let shown =
-            dctx.observer.on_delta.is_some() && cfg.waiting.as_ref().is_some_and(|w| w.streams);
+        let shown = on_screen
+            && dctx.observer.on_delta.is_some()
+            && cfg.waiting.as_ref().is_some_and(|w| w.streams);
         let unsent = cfg.waiting.is_some()
             && !shown
             && !words.trim().is_empty()
@@ -6698,6 +6820,130 @@ fn drive_on(
             Step::OwnershipLost(err) => return Err(err),
         }
     }
+}
+
+/// How many times a turn asks for a word before it leaves one message without it. Chosen by the
+/// agent on #4434, 2026-12-31: a second time in case the send failed, and no more, so the work
+/// still gets done. A guess.
+const WORD_TRIES: u32 = 2;
+
+/// The first word a turn owes the person who waits on it ([`Waiting::word_within`]).
+#[derive(Default)]
+struct FirstWord {
+    /// When it is due, while they wait for it.
+    due: Option<Instant>,
+    /// The agent's last word to them when that was set.
+    after: Option<u64>,
+    tries: u32,
+    /// Whether a request has had its own time to answer since it became due. A slow tool can use
+    /// up the time, and what the model says next is then likely the answer.
+    had_request: bool,
+    /// Whether the last request was let go because it became due.
+    let_go: bool,
+    /// The effort the agent chose for the step that the word went before.
+    held: Option<crate::exec::Effort>,
+}
+
+impl FirstWord {
+    /// When the word is due, if one is owed and the turn `may_ask` for it now. Counted from the
+    /// first request after they wrote. A message that comes after a word is owed its own.
+    fn due(&mut self, w: Option<&Waiting>, wait: Option<&Wait>, may_ask: bool) -> Option<Instant> {
+        let within = w.filter(|w| w.who.is_some())?.word_within?;
+        let wait = wait?;
+        if wait.replied {
+            return None;
+        }
+        if self.after != wait.last_word_ms {
+            (self.due, self.tries, self.after) = (None, 0, wait.last_word_ms);
+            self.had_request = false;
+        }
+        let now = Instant::now();
+        let overdue = self.due.is_some_and(|due| now >= due);
+        if overdue && may_ask && self.tries == 0 && !self.had_request {
+            self.had_request = true;
+            self.due = None;
+        }
+        let due = *self.due.get_or_insert_with(|| now + within);
+        (may_ask && self.tries < WORD_TRIES).then_some(due)
+    }
+
+    /// The effort of the next step, when it isn't the lane's. A word is written with little
+    /// thought, and the step it went before still gets what the agent `chose` for it.
+    fn effort(
+        &mut self,
+        chosen: Option<crate::exec::Effort>,
+        word_step: bool,
+    ) -> Option<crate::exec::Effort> {
+        let next = self.held.take().or(chosen);
+        if word_step {
+            self.held = next;
+            return Some(crate::exec::Effort::Low);
+        }
+        next
+    }
+
+    /// The turn asked for the word, and the model made `calls` with it.
+    fn asked(&mut self, calls: &[ToolCall]) {
+        self.tries += 1;
+        if calls.iter().any(|c| c.name == crate::effort::SET_EFFORT) {
+            self.held = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod first_word_tests {
+    use super::*;
+
+    #[test]
+    fn a_word_that_came_leaves_the_next_message_its_whole_time() {
+        let waiting = Waiting {
+            who: Some("Ari".into()),
+            word_within: Some(Duration::from_secs(6)),
+            ..Waiting::default()
+        };
+        let mut word = FirstWord::default();
+        let mut wait = waiting.wait;
+        let first = word.due(Some(&waiting), Some(&wait), true);
+        std::thread::sleep(Duration::from_millis(2));
+        // They have waited since the first of two messages.
+        wait.read(1_000);
+        assert_eq!(word.due(Some(&waiting), Some(&wait), true), first);
+        // Both came during one step, so the turn first looks when they wait again.
+        wait.wrote(2_000);
+        wait.read(3_000);
+        assert!(word.due(Some(&waiting), Some(&wait), true) > first);
+    }
+
+    /// What follows a slow tool is likely the answer, so it gets its chance before a word is asked
+    /// for.
+    #[test]
+    fn after_a_slow_tool_the_next_request_has_its_own_time_once() {
+        let waiting = Waiting {
+            who: Some("Ari".into()),
+            word_within: Some(Duration::from_secs(600)),
+            ..Waiting::default()
+        };
+        let wait = waiting.wait;
+        let mut word = FirstWord::default();
+        word.due(Some(&waiting), Some(&wait), true);
+        let used_up = Some(Instant::now());
+        word.due = used_up;
+        assert!(word.due(Some(&waiting), Some(&wait), true) > used_up);
+        word.due = used_up;
+        assert_eq!(word.due(Some(&waiting), Some(&wait), true), used_up);
+    }
+}
+
+/// Makes the text of `message` the `send_message` call `input`, ahead of its other calls.
+fn send_text(message: &mut Message, input: serde_json::Value, id: String) {
+    let blocks = &mut message.content;
+    blocks.retain(|b| !matches!(b, ContentBlock::Text { .. }));
+    let first = blocks
+        .iter()
+        .position(|b| matches!(b, ContentBlock::ToolUse { .. }));
+    let send = ContentBlock::tool_use(id, "send_message", input);
+    blocks.insert(first.unwrap_or(blocks.len()), send);
 }
 
 /// Who answers after `err`, when that came from a model asked in a blocked one's place: the next

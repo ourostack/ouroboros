@@ -444,6 +444,7 @@ pub struct ChatDecoder {
     flushed: bool,
     usage: Option<ouro_core::exec::Usage>,
     saw_calls: bool,
+    began_call: bool,
     /// What the model has written of its refusal so far.
     refusing: Option<String>,
     done: bool,
@@ -578,6 +579,7 @@ impl Decoder for ChatDecoder {
             out.push(ModelEvent::ThinkingDelta(t.to_string()));
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
+            self.began_call |= !calls.is_empty();
             for (pos, c) in calls.iter().enumerate() {
                 let index = c["index"].as_u64().unwrap_or(pos as u64);
                 let slot = self.calls.entry(index).or_insert_with(|| PartialCall {
@@ -614,6 +616,10 @@ impl Decoder for ChatDecoder {
 
     fn done(&self) -> bool {
         self.done
+    }
+
+    fn began_call(&self) -> bool {
+        self.began_call
     }
 
     fn interrupted_usage(&mut self) -> ouro_core::exec::Usage {

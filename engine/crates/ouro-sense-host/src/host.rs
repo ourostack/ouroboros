@@ -1053,8 +1053,11 @@ impl Conv {
             return 0;
         }
         let mut opened = std::iter::once(&self.turn.opening).chain(&self.turn.absorbed);
-        if opened.any(Job::is_news) {
+        if opened.clone().any(Job::is_news) {
             token.opens_with_news();
+        }
+        if opened.all(|job| relay::is_relay(&job.params.transport_meta)) {
+            token.opens_unasked();
         }
         self.turn.ran = true;
         self.turn.mailbox = Some(Mailbox {

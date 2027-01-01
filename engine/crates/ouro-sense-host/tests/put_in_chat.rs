@@ -30,6 +30,8 @@ struct Ran {
     who: String,
     trust: Trust,
     thread: Option<String>,
+    /// Whether nobody in the chat wrote what it opened with.
+    unasked: bool,
     read: Vec<String>,
 }
 
@@ -52,6 +54,7 @@ fn runner(gate: &Arc<Gate>, reply: fn(&Ran) -> TurnReply) -> (Arc<FnRunner>, Log
             who: req.sender.external_id.clone(),
             trust: req.sender.effective,
             thread: req.reply_to.as_ref().and_then(|to| to.in_reply_to.clone()),
+            unasked: req.cancel.is_unasked(),
             read: Vec::new(),
         };
         if req.text.contains("wait") {
@@ -103,6 +106,7 @@ fn a_quiet_chat_gets_one_turn_which_says_it() {
     assert_eq!(ran.len(), 1, "a repeated key brings nothing new: {ran:?}");
     assert!(ran[0].asked.starts_with(HEAD), "{}", ran[0].asked);
     assert!(ran[0].asked.ends_with("\nThe cake is ordered."));
+    assert!(ran[0].unasked, "nobody waits for it");
     assert_eq!(rec.texts(), ["ok"]);
     client.shutdown();
 }
@@ -127,6 +131,7 @@ fn a_busy_chat_reads_it_at_its_next_step() {
     let ran = ran(&log);
     assert_eq!(ran.len(), 1, "{ran:?}");
     assert!(ran[0].all().contains("It's done."), "{ran:?}");
+    assert!(!ran[0].unasked, "a person wrote first");
     assert_eq!(rec.texts(), ["ok"]);
     client.shutdown();
 }
