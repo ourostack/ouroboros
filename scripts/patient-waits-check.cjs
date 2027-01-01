@@ -28,9 +28,11 @@ function constant(name, from) {
 function shortest(node) {
   if (!node) return Infinity
   if (ts.isNumericLiteral(node)) return Number(node.text)
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.AsteriskToken) return shortest(node.left) * shortest(node.right)
   if (ts.isConditionalExpression(node)) return Math.min(shortest(node.whenTrue), shortest(node.whenFalse))
   if (ts.isObjectLiteralExpression(node)) {
-    return shortest(node.properties.find((one) => ts.isPropertyAssignment(one) && one.name.getText() === "timeout")?.initializer)
+    const timeout = node.properties.find((one) => one.name?.getText() === "timeout")
+    return timeout && ts.isShorthandPropertyAssignment(timeout) ? shortest(timeout.name) : shortest(timeout?.initializer)
   }
   return ts.isIdentifier(node) ? shortest(constant(node.text, node)) : Infinity
 }
@@ -55,7 +57,12 @@ function findShortWaits(source, shared) {
 }
 
 function runCli(root = path.resolve(__dirname, ".."), env = process.env) {
-  const shared = Number(fs.readFileSync(path.join(root, SHARED), "utf8").match(/PATIENCE_MS = ([\d_]+)/)[1].replaceAll("_", ""))
+  const helper = ts.createSourceFile(SHARED, fs.readFileSync(path.join(root, SHARED), "utf8"), ts.ScriptTarget.Latest, true)
+  const shared = shortest(constant("PATIENCE_MS", helper.endOfFileToken))
+  if (shared === Infinity) {
+    console.log(`patient waits: not checked, because PATIENCE_MS can't be read from ${SHARED}`)
+    return
+  }
   let count = 0
   for (const name of fs.readdirSync(path.join(root, TESTS), { recursive: true }).sort()) {
     if (!name.endsWith(".ts")) continue

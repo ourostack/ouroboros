@@ -13,6 +13,8 @@ describe("the check for test waits that give up too soon", () => {
     ["an option", "await vi.waitUntil(check, { interval: 1, timeout: 2000 })", 2_000],
     ["a name", "const LIMIT = 900\nit('x', async () => { await vi.waitFor(check, { timeout: LIMIT }) })", 900],
     ["options kept under a name", "const options = { timeout: 800 }\nawait vi.waitFor(check, options)", 800],
+    ["a product", "await vi.waitFor(check, { timeout: 5 * 1000 })", 5_000],
+    ["a short-hand option", "const timeout = 600\nawait vi.waitFor(check, { timeout })", 600],
     ["the shorter of two", "await vi.waitFor(check, slow ? 60_000 : 700)", 700],
   ])("names a short limit written as %s", (_, source, ms) => {
     expect(findShortWaits(source, 30_000)).toEqual([expect.objectContaining({ ms })])
@@ -32,7 +34,7 @@ describe("the check for test waits that give up too soon", () => {
     const root = mkdtempSync(join(tmpdir(), "patient-waits-"))
     try {
       mkdirSync(join(root, "src/__tests__/test-helpers"), { recursive: true })
-      writeFileSync(join(root, "src/__tests__/test-helpers/patient-waits.ts"), "export const PATIENCE_MS = 30_000\n")
+      writeFileSync(join(root, "src/__tests__/test-helpers/patient-waits.ts"), "export const PATIENCE_MS: number = 30 * 1000\n")
       writeFileSync(join(root, "src/__tests__/late.test.ts"), "\nawait vi.waitFor(check, 50)\n")
       const said = vi.spyOn(console, "log").mockImplementation(() => {})
       const exitCode = process.exitCode
