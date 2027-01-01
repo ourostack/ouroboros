@@ -1,9 +1,8 @@
 //! Live steering and continuity, end to end through the daemon.
 //!
 //! Guidance sent to a running turn reaches it before its next model step, whether a sense or
-//! the Control API started the turn, and a barge-in stops it; the next turn carries the open
-//! promises and the relevant past episodes on its own user message while `system` stays
-//! byte-identical.
+//! the Control API started the turn, and a barge-in stops it; the next turn carries no
+//! old promise or past episode, and `system` stays byte-identical.
 
 use crate::patience::{PATIENCE as WAIT, until as wait_for};
 use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ScheduledTask};
