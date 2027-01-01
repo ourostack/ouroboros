@@ -3835,6 +3835,17 @@ impl HandedOff {
     fn job_said(&self) -> String {
         self.world.job_said(&self.id)
     }
+
+    fn kept(&self) -> String {
+        let store = self.world.daemon.arc_store().unwrap();
+        let kept = store.session_history_blob(&format!("scheduled:{}", self.id));
+        kept.unwrap().unwrap()
+    }
+
+    /// How often the call it asked about ran.
+    fn ran(&self) -> usize {
+        self.kept().matches("\"booked\"").count()
+    }
 }
 
 /// What a job is told while it waits for a yes is read, and the yes still runs what it was for.
@@ -3848,10 +3859,8 @@ fn a_yes_is_used_whatever_the_job_was_told_since_it_asked() {
     job.look(4);
     let said = job.job_said();
     // What it hears while it works isn't in what a conversation shows.
-    let store = job.world.daemon.arc_store().unwrap();
-    let kept = store.session_history_blob(&format!("scheduled:{}", job.id));
-    let kept = kept.unwrap().unwrap();
-    assert_eq!(kept.matches("\"booked\"").count(), 1, "{kept}");
+    let kept = job.kept();
+    assert_eq!(job.ran(), 1, "{kept}");
     assert!(kept.contains(words), "{said}");
     assert!(said.contains("Done with the table."), "{said}");
     assert!(!said.contains("didn't run"), "{said}");
@@ -3891,13 +3900,11 @@ fn a_job_that_finishes_after_the_time_to_answer_is_told_of_as_finished() {
     assert_eq!(job.told_of("its turn failed"), 0);
 }
 
-/// A turn started in the job's own session answers what it was told, and its question stays open.
+/// A turn started in the job's own session answers what it was told, its question stays open, and
+/// the answer still settles the call it was about.
 #[test]
 fn a_turn_beside_an_open_question_does_not_end_the_job() {
-    for (answer, hears) in [
-        ("approve 101", "A person approved request 101"),
-        ("deny 101", "A person denied request 101"),
-    ] {
+    for (answer, ran_it) in [("approve 101", 1), ("deny 101", 0)] {
         let job = HandedOff::asked();
         let words = "By the window, if there is one.";
         job.tool("hand_off", &json!({"id": job.id, "say": words}));
@@ -3914,9 +3921,10 @@ fn a_turn_beside_an_open_question_does_not_end_the_job() {
         assert_eq!(job.told_of("is over"), 0);
         job.world.ari_says(answer);
         job.look(4);
-        // The call it asked about can't run any more. It hears that at once, not when the time is up.
+        // The call it asked about is brought back to the end, where the answer is used.
         let said = job.job_said();
-        assert!(said.contains(hears), "{said}");
+        assert!(said.contains("Done with the table."), "{said}");
+        assert_eq!(job.ran(), ran_it, "{said}");
         assert!(!said.contains("too late"), "{said}");
         assert_eq!(job.world.waiting(), 0);
         assert_eq!(job.told_of("It finished"), 1, "{}", job.job_said());
