@@ -1327,7 +1327,7 @@ fn an_already_visible_or_pending_original_answer_is_not_sent_twice() {
                         let result = sender.join().unwrap();
                         if mode == "unknown-final" {
                             let error = result.unwrap_err();
-                            assert!(error.contains("Delivery unconfirmed"), "{error}");
+                            assert!(error.contains("delivery unconfirmed"), "{error}");
                             assert!(
                                 chat.rig
                                     .store
