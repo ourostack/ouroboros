@@ -7980,6 +7980,40 @@ mod reading {
         );
     }
 
+    #[test]
+    fn a_folder_opens_only_on_the_machine_that_has_the_chat() {
+        let (w, first, second, teams) = teams_on_the_first();
+        book_club(&w, &teams, &[&first, &second]);
+        for copy in [&first, &second] {
+            std::fs::create_dir_all(w.root(copy.machine).join("site")).unwrap();
+        }
+        let ask = |on: &Copy, input: Value| {
+            let said = tool_in("teams:a:chat", &on.daemon, "open_folder", &input);
+            said.map_or_else(|why| format!("refused: {why}"), |said| said.to_string())
+        };
+        let site = json!({"folder": "site"});
+        let said = ask(&second, site.clone());
+        assert!(
+            said.starts_with("refused") && said.contains("turns run on `mini`"),
+            "{said}"
+        );
+        let said = ask(&first, site);
+        assert!(said.contains("`site` is open to"), "{said}");
+        // Neither the other machine's list nor its close passes for this one's.
+        let said = ask(&second, json!({}));
+        assert!(
+            said.contains("now: none") && said.contains("open on `mini`"),
+            "{said}"
+        );
+        let said = ask(&second, json!({"folder": "site", "close": true}));
+        assert!(
+            said.contains("on this machine.") && said.contains("`mini` keeps its own list"),
+            "{said}"
+        );
+        let said = ask(&first, json!({"chat": ""}));
+        assert!(said.contains("`site` to "), "{said}");
+    }
+
     /// `copy` runs a turn of `session`, which has no sense.
     fn works_in(copy: &Copy, session: &str, says: &str) {
         let mut turn = TurnRequest::new(session, says);

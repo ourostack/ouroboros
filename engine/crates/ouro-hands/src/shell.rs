@@ -450,7 +450,7 @@ impl ToolExecutor for ShellTools {
         let confinement = if cfg!(windows) {
             "otherwise run foreground commands at the bundle root without bundle files or network. Use file tools for permitted files. background and wake_on require Family trust on Windows."
         } else {
-            "else a sandbox keeps it to the workspace (read-only in editor sessions) and $TMPDIR, with no network. For guests it reads only `skills` and their chat's files in the bundle and, on a Mac, only everyday commands (no Python or Git)."
+            "else a sandbox keeps it to the workspace (read-only in editor sessions) and $TMPDIR, with no network. For guests it reads only `skills`, open folders and their chat's files and, on a Mac, only everyday commands (no Python or Git)."
         };
         let shell_description = format!(
             "Run a shell command{in_shell}. Unsandboxed in a Family turn (owner and family); {confinement} `sandbox` in the result says which. Output past {} per stream is in `full_output`'s file, except for guests. background true returns a job_id valid after a daemon restart. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",

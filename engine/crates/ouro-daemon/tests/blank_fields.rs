@@ -32,6 +32,7 @@ fn calls() -> Vec<(&'static str, Value)> {
         ),
         ("look_up", json!({})),
         ("look_up", json!({"query": "boat", "kinds": [""]})),
+        ("open_folder", json!({})),
         (
             "report_friction",
             json!({"component": "shell", "severity": "low", "symptom": "slow"}),
