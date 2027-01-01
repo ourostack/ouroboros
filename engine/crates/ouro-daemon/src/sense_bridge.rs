@@ -695,9 +695,12 @@ impl TurnRunner for DaemonTurnRunner {
 
     fn goes_on(&self, session: &str, key: &str) -> Result<bool, String> {
         let history = self.daemon.load_history(session);
+        let store = self.daemon.arc_store().map_err(|e| e.to_string())?;
+        let gave_way = store.gave_way(key);
         Ok(crate::resume::goes_on(
             &history.map_err(|e| e.to_string())?,
             key,
+            gave_way.map_err(|e| e.to_string())?,
         ))
     }
 

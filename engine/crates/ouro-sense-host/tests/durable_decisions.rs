@@ -2555,6 +2555,53 @@ fn an_approved_call_replays_when_another_copy_answers_the_same_text() {
     stop(other, other_client);
 }
 
+/// Its turn failed for good here, so it is owed, and another copy answered its text as a message
+/// like any other.
+#[test]
+fn an_owed_approval_is_still_answered_when_another_copy_answered_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let runner = DiskCoreRunner::new(
+        ArcStore::open_bundle(dir.path()).unwrap(),
+        dir.path().join("sessions"),
+        Arc::new(DeployTool::default()),
+        clock.clone(),
+        ResumeCrash::BeforeTool,
+    );
+    let first = imessage_host_on(dir.path(), &clock, runner);
+    let (client, _) = connected_imessage(&first);
+    client.send_inbound(&imessage_dm("m1", "ship v7")).unwrap();
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    client.send_inbound(&imessage_dm("m2", "1")).unwrap();
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    let key = "imessage:imessage:m2";
+    let status = first.store.fail_turn(key, "it crashed", 1).unwrap();
+    assert_eq!(status, TurnStatus::Abandoned);
+    stop(first, client);
+
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = imessage_host_on(other_dir.path(), &clock, echo_runner());
+    let (other_client, _) = connected_imessage(&other);
+    other_client.send_inbound(&imessage_dm("m2", "1")).unwrap();
+    wait_for("the other copy's reply", || {
+        imessage_turn(&other, "m2").0 == TurnStatus::Completed
+    });
+
+    clock.advance(3_600_000);
+    let again = imessage_host_on(dir.path(), &clock, echo_runner());
+    again
+        .host
+        .set_copies(Arc::new(OtherCopy(other.store.clone())));
+    let (client, rec) = connected_imessage(&again);
+    again.host.replay_owed("imessage");
+    wait_for("the owed approval's answer", || !rec.texts().is_empty());
+    assert!(again.host.wait_idle(T), "{}", idle_report(&again));
+    assert_eq!(rec.texts().len(), 1, "{:?}", rec.texts());
+    assert!(!again.store.is_peer_answered(key).unwrap());
+    stop(again, client);
+    stop(other, other_client);
+}
+
 #[test]
 fn an_ordinary_duplicate_is_answered_by_one_copy_only() {
     let first_dir = tempfile::tempdir().unwrap();

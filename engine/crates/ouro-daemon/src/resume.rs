@@ -589,6 +589,9 @@ fn patched(patch: &str) -> Vec<&str> {
         .collect()
 }
 
+/// What a turn that goes on is told when it had left its answer to another machine.
+const NOT_LEFT_ANY_MORE: &str = "If a message of yours was refused because your copy on another machine was to answer: that machine has gone quiet again, so that no longer holds. Answer them now.";
+
 /// What a turn that goes on is told when it last ran on another version than `now_on`.
 fn moved(ran_on: Option<&str>, now_on: &str) -> Option<String> {
     let before = ran_on.filter(|before| *before != now_on)?;
@@ -675,10 +678,13 @@ fn others_ran(since: &[Message]) -> bool {
 }
 
 /// Whether turn `key` goes on from saved steps without being shown its message again ([`find`]).
-pub(crate) fn goes_on(history: &[Message], key: &str) -> bool {
+/// `gave_way`: see [`ArcStore::gave_way`].
+pub(crate) fn goes_on(history: &[Message], key: &str, gave_way: bool) -> bool {
     span(history, key).is_some_and(|(start, _, end)| {
-        !others_ran(&history[end..])
-            || ouro_core::turn::finished_reply(&history[start + 1..end]).is_some()
+        match ouro_core::turn::finished_reply(&history[start + 1..end]) {
+            Some(_) => !gave_way,
+            None => !others_ran(&history[end..]),
+        }
     })
 }
 
@@ -793,13 +799,21 @@ pub(crate) fn find_with(
         whole = known;
         end += 1;
     }
+    let gave_way = store.gave_way(key)?;
     if let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end]) {
+        // It ended, perhaps in silence, because another machine was to answer, which has gone since.
+        if gave_way {
+            return Ok(Found::Nothing);
+        }
         return Ok(Found::Reply(reply));
     }
     let opens = if whole { LET_GO } else { GO_ON };
     // A second look owes no reply, unless they wrote while it ran.
     let looks = ouro_core::waiting::is_look(&req.message) && !they_joined(store, key)?;
     let mut ask = format!("{opens}{}", if looks { ".]" } else { UNTIL_REPLIED });
+    if gave_way {
+        ask = format!("{ask}\n\n{NOT_LEFT_ANY_MORE}");
+    }
     // Only this line depends on it, so a turn goes on without it when it can't be read.
     let ran_on = store.turn_ran_on(key).ok().flatten();
     if let Some(said) = moved(ran_on.as_deref(), crate::ENGINE_VERSION) {
@@ -1504,6 +1518,43 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_that_left_its_answer_to_another_machine_starts_over() {
+        let (_dir, store) = store();
+        let mut history = vec![opening("book it", "k"), Message::assistant_text("NO_REPLY")];
+        assert!(goes_on(&history, "k", false));
+        assert!(matches!(found(&store, &mut history), Found::Reply(_)));
+        store.note_gave_way("k", true, 1).unwrap();
+        assert!(!goes_on(&history, "k", true), "it is shown its message");
+        assert!(matches!(found(&store, &mut history), Found::Nothing));
+        // Cut off in that next try, it goes on from there.
+        history.push(opening("book it", "k"));
+        history.push(call("call_0", "note", json!({})));
+        assert!(goes_on(&history, "k", true));
+        assert!(matches!(
+            found(&store, &mut history),
+            Found::Steps { ask, .. } if ask.contains(NOT_LEFT_ANY_MORE)
+        ));
+        // Its rest is its own, not the one it was told to take.
+        for (at, why) in [(2, "told to"), (3, "chose to"), (4, "chose again")] {
+            store
+                .record_rest("k", &json!({ "reason": why }), at)
+                .unwrap();
+            let rest = store.get_side_effect("rest:k").unwrap().unwrap();
+            assert_eq!(rest.receipt.unwrap()["reason"], why);
+        }
+        // It answers after all, and then rests.
+        store.note_gave_way("k", false, 5).unwrap();
+        store
+            .record_rest("k", &json!({ "reason": "answered" }), 6)
+            .unwrap();
+        assert!(
+            store
+                .record_rest("k", &json!({ "reason": "twice" }), 7)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn a_turn_others_followed_is_told_which_message_it_owes() {
         let (_dir, store) = store();
         let mut history = vec![
@@ -1513,9 +1564,12 @@ mod tests {
             opening("thanks", "next"),
             Message::assistant_text("Any time."),
         ];
-        assert!(!goes_on(&history, "k"), "it is shown its message again");
-        assert!(goes_on(&history[..3], "k"), "nothing ran since");
-        assert!(!goes_on(&history[..1], "k"), "it saved nothing");
+        assert!(
+            !goes_on(&history, "k", false),
+            "it is shown its message again"
+        );
+        assert!(goes_on(&history[..3], "k", false), "nothing ran since");
+        assert!(!goes_on(&history[..1], "k", false), "it saved nothing");
         assert!(matches!(
             found(&store, &mut history),
             Found::Steps { start: 1, ask, .. } if ask.ends_with("The message you were answering:\nbook it")

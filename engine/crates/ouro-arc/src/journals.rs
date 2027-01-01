@@ -928,6 +928,48 @@ impl ArcStore {
         self.turns_where("i.received_at_ms >= ?2", &[&limit, &since])
     }
 
+    /// The messages that came in through a sense since `since_ms` and whose turns aren't over or
+    /// whose answer isn't known to have arrived, each with its key, its journaled payload and
+    /// whether an answer is on its way, oldest first: the newest `limit`. One that joined a turn
+    /// shares that turn's answer.
+    pub fn open_messages(&self, since_ms: u64, limit: u32) -> Result<Vec<(String, Value, bool)>> {
+        let since = to_i64(since_ms, "since_ms")?;
+        let rows = self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "WITH recent AS (
+                   SELECT i.idempotency_key, i.payload, t.status, i.seq,
+                          CASE WHEN t.attempts = 0 THEN coalesce(
+                            (SELECT substr(f.name, length('joined:' || t.inbound_key) + 2)
+                             FROM control_flags f
+                             WHERE f.name > 'joined:' || t.inbound_key || char(10)
+                               AND f.name < 'joined:' || t.inbound_key || char(11)),
+                            t.inbound_key) ELSE t.inbound_key END AS answerer
+                   FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key
+                   WHERE i.received_at_ms >= ?1)
+                 SELECT * FROM (
+                   SELECT r.idempotency_key, r.payload, r.status, r.seq,
+                          EXISTS (SELECT 1 FROM side_effect_journal j
+                                  WHERE j.idempotency_key > 'out:' || r.answerer || ':'
+                                    AND j.idempotency_key < 'out:' || r.answerer || ';'
+                                    AND j.status = 'attempted') AS sending
+                   FROM recent r)
+                 WHERE (status IN ('pending', 'running') OR sending)
+                   AND json_type(payload, '$.params') = 'object'
+                 ORDER BY seq DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map((since, limit), |r| {
+                let sending = r.get::<_, bool>("sending")?;
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, sending))
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })?;
+        let parsed = rows.into_iter().rev().map(|(key, raw, sending)| {
+            let payload = serde_json::from_str(&raw)?;
+            Ok((key, payload, sending))
+        });
+        parsed.collect()
+    }
+
     /// The newest turns of one chat that ran here, newest first and at most `limit`. A message
     /// another copy answered, or that joined a running turn, never ran.
     pub fn recent_chat_turns(
@@ -3481,7 +3523,15 @@ impl ArcStore {
 
     /// A rest is a local decision. It has no outstanding delivery for recovery to retry.
     pub fn record_rest(&self, inbound: &str, choice: &Value, now_ms: u64) -> Result<()> {
-        self.record_local("rest", &format!("rest:{inbound}"), choice, now_ms)
+        let key = format!("rest:{inbound}");
+        // An earlier try that left its answer to another machine was told to rest. This one chose to.
+        if self.gave_way(inbound)? {
+            self.transaction(|tx| {
+                let sql = "DELETE FROM side_effect_journal WHERE idempotency_key = ?1";
+                Ok(tx.conn().execute(sql, [&key])?)
+            })?;
+        }
+        self.record_local("rest", &key, choice, now_ms)
     }
 
     /// A stranger's message no turn answered, in the timeline as a rest under `stranger:<under>`.

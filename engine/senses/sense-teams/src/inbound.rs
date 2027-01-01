@@ -5,7 +5,7 @@ use crate::activity::{
     parse_rfc3339_ms, url_allowed,
 };
 use crate::card::choice_from_value;
-use crate::hub::{Hub, write_atomic};
+use crate::hub::{Hub, StoredConversationRef, write_atomic};
 use crate::smiley;
 use crate::token::TokenProvider;
 use ouro_chat_sense::reaction::from_platform;
@@ -151,6 +151,10 @@ pub fn build_inbound(
     }
     if let Some(r) = reply_to {
         meta["reply_to"] = r;
+    }
+    // Another machine of the agent that takes this message over was never in the chat.
+    if let Some(r) = hub.conversation(conv) {
+        meta["route"] = json!(StoredConversationRef::of(&r, act.tenant_id()));
     }
     if !attachment_errors.is_empty() {
         meta["attachment_errors"] = Value::Array(attachment_errors);

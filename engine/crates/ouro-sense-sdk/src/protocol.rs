@@ -47,6 +47,8 @@ pub mod method {
     /// Host asks whether a chat shows a message from the agent itself after a time, whichever
     /// machine sent it.
     pub const ANSWERED: &str = "sense.answered";
+    /// Host tells the plugin that it goes on with a chat the plugin on another machine was given.
+    pub const TAKE_OVER: &str = "sense.take_over";
 }
 
 /// What a sense with no live test says to `sense.probe`. One that has a test but can't run it yet
@@ -601,6 +603,20 @@ impl OutboundParams {
             .filter_map(|kind| self.idempotency_key.strip_prefix(kind))
             .any(|turn| !turn.starts_with("owed:") && !turn.starts_with("tell:"))
     }
+}
+
+/// Parameters of [`method::TAKE_OVER`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TakeOverParams {
+    pub transport: String,
+    pub conversation_id: String,
+    /// Where the chat is reached, as the other machine's plugin gave it with the message.
+    pub route: Value,
+    /// The stream the host writes its first words in.
+    pub stream_id: String,
+    /// The message the other machine had begun to write, which that stream goes on with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

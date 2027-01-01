@@ -1698,7 +1698,7 @@ impl DaemonTools {
         // One made for another machine (see `Daemon::call_for_another`) goes no further.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
         // Another copy must know of a send to somebody outside the chat this turn answers before
-        // it goes, whichever way it goes; a plain answer in that chat waits for nothing.
+        // it goes, whichever way it goes. One in that chat is checked by `before_own_send` alone.
         let elsewhere = made_here && !in_chat(&ctx.session_id, sense, conversation_id);
         let told = self.copies.get().filter(|_| elsewhere);
         let files: Vec<Value> = (attachments.iter().map(OutboundMedia::attachment_ref))
@@ -1717,7 +1717,7 @@ impl DaemonTools {
                 }
                 return Ok(send_receipt(receipt, None));
             }
-            let here = host.is_some_and(|h| h.is_connected(sense));
+            let here = (host.as_ref()).is_some_and(|h| h.is_connected(sense));
             // The files by what they hold, since their paths mean nothing there.
             let mut input = deed("send_message", input).into_owned();
             if !attachments.is_empty() {
@@ -1727,6 +1727,12 @@ impl DaemonTools {
                     .collect();
             }
             if copies.carries(here, &ctx.session_id, &idempotency_key, &input) {
+                // With its sense gone here, another copy may have taken the turn's message over.
+                if let Some(host) = &host
+                    && !copies.may_be_out(&ctx.session_id, &idempotency_key, &input)
+                {
+                    host.before_own_send(cancel, sense, conversation_id)?;
+                }
                 let mut unannounced = None;
                 if let Some(copies) = told {
                     let mut again = copies.announced(&idempotency_key);
@@ -1889,6 +1895,10 @@ impl DaemonTools {
             {
                 return Err(why);
             }
+        }
+        // Before it is announced, so one refused here is never told of as on its way.
+        if !tried {
+            host.before_own_send(cancel, sense, conversation_id)?;
         }
         let again = tried || copies.is_some_and(|copies| copies.announced(&idempotency_key));
         let unannounced = copies.and_then(|copies| {

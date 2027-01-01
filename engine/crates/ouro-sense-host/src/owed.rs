@@ -575,13 +575,18 @@ impl Host {
 
     /// What every try at the owed message `m` sent the chat with `send_message`, oldest first.
     fn wrote_about(&self, m: &OwedMessage) -> Vec<Wrote> {
-        let Ok(p) = InboundParams::deserialize(&m.payload["params"]) else {
+        self.wrote_to(&m.inbound_key, &m.payload)
+    }
+
+    /// The same for the message `key` with the journal's `payload`.
+    pub(super) fn wrote_to(&self, key: &str, payload: &Value) -> Vec<Wrote> {
+        let Ok(p) = InboundParams::deserialize(&payload["params"]) else {
             return Vec::new();
         };
         let session = super::session_of(&conv_key(&p.transport, &p.conversation_id), &p);
-        let sense = m.payload["sense_id"].as_str().unwrap_or_default();
+        let sense = payload["sense_id"].as_str().unwrap_or_default();
         let to = super::chat_of(sense, &p.conversation_id);
-        self.inner.runner.wrote(&session, &m.inbound_key, &to)
+        self.inner.runner.wrote(&session, key, &to)
     }
 
     /// What the replay `key` in `p`'s chat answers: its message and the owed ones before it, but

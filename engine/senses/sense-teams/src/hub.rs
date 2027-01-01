@@ -118,6 +118,43 @@ pub struct StoredConversationRef {
     pub user_name: Option<String>,
 }
 
+impl StoredConversationRef {
+    /// `r`, with what is empty left out.
+    pub fn of(r: &ConversationRef, tenant_id: Option<&str>) -> Self {
+        let non_empty = |s: &str| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
+        Self {
+            service_url: r.service_url.clone(),
+            bot_id: non_empty(&r.bot.id),
+            bot_name: r.bot.name.clone().filter(|s| !s.trim().is_empty()),
+            tenant_id: tenant_id.and_then(non_empty),
+            user_id: non_empty(&r.user.id),
+            user_name: r.user.name.clone().filter(|s| !s.trim().is_empty()),
+        }
+    }
+
+    pub fn into_ref(self, default_bot_id: Option<&str>) -> ConversationRef {
+        let bot_id = (self.bot_id)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| default_bot_id.map(str::to_string));
+        ConversationRef {
+            service_url: self.service_url,
+            bot: Account {
+                id: bot_id.unwrap_or_default(),
+                name: self.bot_name,
+                aad_object_id: None,
+            },
+            user: Account {
+                id: self.user_id.unwrap_or_default(),
+                name: self.user_name,
+                aad_object_id: None,
+            },
+        }
+    }
+}
+
 pub struct Hub {
     conversations: Mutex<Bounded<ConversationRef>>,
     options: Mutex<Bounded<Vec<Option<ApprovalChoice>>>>,
@@ -181,28 +218,7 @@ impl Hub {
                             ),
                         ));
                     }
-                    let bot_id = entry
-                        .bot_id
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| default_bot_id.map(str::to_string))
-                        .unwrap_or_default();
-                    convs.insert(
-                        &conv_id,
-                        ConversationRef {
-                            service_url: entry.service_url.clone(),
-                            bot: Account {
-                                id: bot_id,
-                                name: entry.bot_name.clone(),
-                                aad_object_id: None,
-                            },
-                            user: Account {
-                                id: entry.user_id.clone().unwrap_or_default(),
-                                name: entry.user_name.clone(),
-                                aad_object_id: None,
-                            },
-                        },
-                    );
+                    convs.insert(&conv_id, entry.clone().into_ref(default_bot_id));
                     persisted.insert(&conv_id, entry);
                 }
             }
@@ -232,18 +248,7 @@ impl Hub {
         r: ConversationRef,
         tenant_id: Option<&str>,
     ) -> std::io::Result<()> {
-        let non_empty = |s: &str| {
-            let t = s.trim();
-            (!t.is_empty()).then(|| t.to_string())
-        };
-        let next = StoredConversationRef {
-            service_url: r.service_url.clone(),
-            bot_id: non_empty(&r.bot.id),
-            bot_name: r.bot.name.clone().filter(|s| !s.trim().is_empty()),
-            tenant_id: tenant_id.and_then(non_empty),
-            user_id: non_empty(&r.user.id),
-            user_name: r.user.name.clone().filter(|s| !s.trim().is_empty()),
-        };
+        let next = StoredConversationRef::of(&r, tenant_id);
         lock(&self.conversations).insert(conv_id, r);
         let Some(path) = &self.conversations_file else {
             return Ok(());

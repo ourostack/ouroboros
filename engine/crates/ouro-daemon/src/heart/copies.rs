@@ -44,7 +44,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{Clock, OutputOnceEnded, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
-use ouro_sense_host::host::{Copies as OtherCopies, Host, Refusal, Say};
+use ouro_sense_host::host::{Copies as OtherCopies, Host, Refusal, Say, Unfinished};
 use ouro_sense_sdk::HealthStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -68,6 +68,7 @@ mod channels;
 pub use channels::{ChannelClaim, Claimed, claim, give_back};
 mod conversation;
 pub(crate) use conversation::{CHAT_READ_LIMIT, NotesAhead, session as chat_session};
+mod left;
 pub(crate) mod loss;
 mod objects;
 mod remote;
@@ -191,6 +192,14 @@ struct Note {
     without: HashMap<String, u64>,
     #[serde(default)]
     turns: Vec<RecentTurn>,
+    /// Messages only this machine was given and whose turns are open, for a copy that has to
+    /// finish them ([`left`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unfinished: Vec<Unfinished>,
+    /// Messages of other machines it took over in the last [`FORGOTTEN`] and finished, by key. A
+    /// machine back after days still has them open, when `turns` no longer says so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    finished: Vec<String>,
     /// Currently held habit sessions, independently of the bounded turn journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     running_habits: Option<Vec<String>>,
@@ -602,6 +611,8 @@ struct Peer {
     senses: HashMap<String, u64>,
     /// When this machine first heard of it.
     met_ms: u64,
+    /// When this machine first read a note of it. That note may have been on its way for long.
+    found_ms: u64,
 }
 
 impl Peer {
@@ -626,6 +637,7 @@ impl Peer {
             trails: trails.collect(),
             senses,
             met_ms: before.map_or(moved_ms, |b| b.met_ms),
+            found_ms: before.map_or(moved_ms, |b| b.found_ms),
             note,
             moved_ms,
         }
@@ -915,6 +927,14 @@ struct State {
     tidied_partly: bool,
     /// A round is asking the vault for the key.
     asks_vault: bool,
+    /// For [`left`].
+    back: left::Back,
+    /// When the last note that went out got to the remote, as far as known here. It can be minutes
+    /// after it was written, and the others count from then at the soonest.
+    out_ms: u64,
+    /// When the last note was written that had gone out as the last read began. So the others, had
+    /// they said anything of it by then, have been heard.
+    heard_noted: u64,
     /// When each thing last worked here, for [`Note::worked`].
     worked: BTreeMap<String, u64>,
     /// What the last note that went out said worked here.
@@ -1135,6 +1155,8 @@ pub struct Copies {
     under_way: AtomicUsize,
     /// Takes the remote's place for the notes, in tests only.
     handed: Option<HandedNotes>,
+    /// The host of this machine's chats ([`left`]).
+    host: std::sync::OnceLock<left::ChatHost>,
     /// How long one git command may take. Its own, so a test can hold one for longer.
     git_limit: Duration,
     /// How long a beat's note or read may be on the way: [`REMOTE_LIMIT`], but in tests.
@@ -1424,6 +1446,7 @@ impl Copies {
             git: Mutex::new(()),
             under_way: AtomicUsize::new(0),
             handed: None,
+            host: std::sync::OnceLock::new(),
             git_limit: GIT_LIMIT,
             remote_limit: REMOTE_LIMIT,
             chats_waiting: AtomicUsize::new(0),
@@ -1852,6 +1875,10 @@ impl Copies {
             without,
             asking: here.asking,
             turns,
+            unfinished: self.left_open(now),
+            finished: store
+                .finished_for_others(now.saturating_sub(FORGOTTEN))
+                .map_err(err)?,
             running_habits: Some(here.running_habits),
             conversation: None,
             words: None,
@@ -2021,6 +2048,9 @@ impl Copies {
             ..note
         };
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
+        // The remote can show it from here on, even if the reply is lost.
+        let told = note.unfinished.iter().map(|u| u.key.clone());
+        lock(&self.state).back.tells(told, now);
         // The remote can show the note before push returns, even if the reply is lost.
         for (sense, ms) in &note.without {
             if *ms >= SILENT {
@@ -2191,6 +2221,8 @@ impl Copies {
         for mut note in notes {
             if note.machine == self.place.machine {
                 if state.noted_ms == 0 {
+                    let told = note.unfinished.iter().map(|u| u.key.clone());
+                    state.back.was_heard(note.at_ms.min(now), told);
                     // What it was without before it restarted, it still is until that connects.
                     for (sense, ms) in &note.without {
                         let since = note.at_ms.min(now).saturating_sub(*ms);
@@ -2243,7 +2275,8 @@ impl Copies {
                 }
                 None => {
                     let moved_ms = now.min(note.at_ms);
-                    let peer = Peer::new(note, moved_ms, None);
+                    let mut peer = Peer::new(note, moved_ms, None);
+                    peer.found_ms = now;
                     state.peers.insert(peer.note.machine.clone(), peer);
                 }
             }
@@ -2264,6 +2297,7 @@ impl Copies {
             }
             state.heard_read = read.number();
             state.read_ms = from;
+            state.heard_noted = read.noted;
             state.move_claims(read.told.clone(), Stage::Heard);
             state.blind_since = None;
             state.acts_blind = false;
@@ -2726,6 +2760,8 @@ impl Copies {
             here.iter().any(|c| same_chat(c) == same_chat(chat))
         };
         let mut state = lock(&self.state);
+        let message = answers(key);
+        let left = (home.is_some() || key != message) && state.is_left(message);
         // Decide completion and priority from the same read of the notes.
         if state.peers.values().any(|p| {
             p.note.handed.contains_key(key)
@@ -2737,7 +2773,11 @@ impl Copies {
             self.unclaim(&mut state, key);
             return Some(Say::Wait);
         }
-        if state.any_says(key, |note, t| over(&state, note, t)) {
+        let is_over = match left {
+            true => state.left_is_answered(message),
+            false => state.any_says(key, |note, t| over(&state, note, t)),
+        };
+        if is_over {
             self.unclaim(&mut state, key);
             return Some(Say::Done);
         }
@@ -2842,11 +2882,13 @@ impl Copies {
         let look = ahead > 0 || (!person_waits && state.heard_within(now, SILENT));
         // A copy whose turns are all busy lets its messages go and may take one up at any moment, so
         // a message is claimed before it is begun by any copy but the first to hear of it in line.
-        let claims = sense.is_some()
-            && (look || asks != Asks::First)
-            && alone.is_none()
-            && state.peers.values().any(|p| p.alive(now))
-            && !state.has_claimed(chat);
+        // One left open elsewhere too: its own machine may be coming back this moment.
+        let claims = left && away.is_some()
+            || sense.is_some()
+                && (look || asks != Asks::First)
+                && alone.is_none()
+                && state.peers.values().any(|p| p.alive(now))
+                && !state.has_claimed(chat);
         if claims {
             if !state.claim(key, chat, now) {
                 drop(state);
@@ -3107,6 +3149,7 @@ impl Copies {
         } else {
             let _ = self.read(&connected, self.remote_limit);
         }
+        self.take_up_left();
         if alone && !self.alone() {
             // Company, new or back: it must hear what happened before it starts to act.
             let _ = self.publish_round();
@@ -3249,6 +3292,8 @@ pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
     }
     if let Some(host) = host {
         host.set_copies(copies.clone());
+        let host = Arc::downgrade(host);
+        copies.finish_through(move || host.upgrade().map(|h| (*h).clone()));
     }
     let mut beating = copies.start();
     beating.teams = teams.map(|t| t.watch(Arc::downgrade(&copies)));
@@ -3304,6 +3349,8 @@ pub fn say_stopped_from(
         conversation: last.conversation,
         senses: last.senses,
         teams: last.teams,
+        unfinished: last.unfinished,
+        finished: last.finished,
         asking: last.asking,
         addresses: last.addresses,
         shown: last.shown,
@@ -3384,14 +3431,28 @@ impl OtherCopies for Copies {
 
     fn done(&self, key: &str) -> bool {
         let state = lock(&self.state);
-        state.any_says(key, |note, t| state.is_done(note, t))
+        let message = answers(key);
+        state.left_is_answered(message)
+            || !state.is_left(message) && state.any_says(key, |note, t| state.is_done(note, t))
+    }
+
+    fn is_up(&self, machine: &str, sense: &str) -> bool {
+        let (now, state) = (self.clock.now_ms(), lock(&self.state));
+        let mut peers = state.peers.values();
+        peers.any(|p| p.note.machine == machine && p.alive(now) && p.has_sense(sense))
     }
 
     fn given(&self, key: &str) -> Say {
         let state = lock(&self.state);
-        if state.any_says(key, |_, t| t.went_out == Some(true)) {
+        let now = self.clock.now_ms();
+        let message = answers(key);
+        let given = match state.is_left(message) || state.is_finished(message) {
+            true => state.left_is_answered(message),
+            false => state.any_says(key, |_, t| t.went_out == Some(true)),
+        };
+        if given {
             Say::Done
-        } else if state.unsure(self.clock.now_ms()) {
+        } else if state.unsure(now) || state.is_on_left(message, now) {
             Say::Wait
         } else {
             Say::Act
@@ -3440,6 +3501,25 @@ impl OtherCopies for Copies {
         drop(state);
         self.kick();
         Say::Wait
+    }
+
+    fn tell(&self) {
+        self.tell_now();
+    }
+
+    fn told_since(&self, ms: u64) -> bool {
+        let state = lock(&self.state);
+        // Told, and the others heard after that.
+        state.heard_noted > ms || !state.peers.values().any(|p| p.alive(self.clock.now_ms()))
+    }
+
+    fn still_mine(&self, key: &str, taken: bool) -> Say {
+        self.left_to_me(key, taken)
+    }
+
+    fn noted_lately(&self) -> bool {
+        let (now, state) = (self.clock.now_ms(), lock(&self.state));
+        now.saturating_sub(state.out_ms) < 2 * BEAT || !state.peers.values().any(|p| p.alive(now))
     }
 
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool {

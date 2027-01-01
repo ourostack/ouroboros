@@ -10,6 +10,9 @@
 //! that machine's while its sense is connected there, and moves here with the sense. So is one it
 //! had failed to answer. A line another session handed over may have moved like that too, so each
 //! copy asks about it again just before it goes out.
+//!
+//! A message only one machine was given goes to another copy when that machine goes quiet:
+//! [`super::handover`].
 
 use super::*;
 use ouro_arc::HEARD_BY_EVERY_COPY;
@@ -99,6 +102,28 @@ pub trait Copies: Send + Sync {
     fn line(&self, _key: &str, _handed_ms: u64) -> Say {
         Say::Act
     }
+    /// Has the other copies told soon of how the chats stand here.
+    fn tell(&self) {}
+    /// Whether every copy that could take work over from this one can know how things stood here at
+    /// `ms`, or there is none.
+    fn told_since(&self, _ms: u64) -> bool {
+        true
+    }
+    /// Whether this copy still answers the message `key`, which only one machine was given: `Done`
+    /// once another copy answered it, `Wait` while one may have and this copy can't know yet, or is
+    /// on it. A copy that took it over (`taken`) gives way only to an answer.
+    fn still_mine(&self, _key: &str, _taken: bool) -> Say {
+        Say::Act
+    }
+    /// Whether the copy on `machine` is up and has `sense`.
+    fn is_up(&self, _machine: &str, _sense: &str) -> bool {
+        false
+    }
+    /// Whether a word shown in a chat now is soon enough after this copy's last note, if another
+    /// copy is there: what its sense then does by itself ends before that one can take over.
+    fn noted_lately(&self) -> bool {
+        true
+    }
     /// Whether every other copy that is up has said since `since_ms` what it is on, and none is
     /// on the work `key`.
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool;
@@ -170,6 +195,7 @@ impl Host {
         }
         let held = self.inner.copies.get().filter(|copies| {
             job.came_from.is_some()
+                || job.is_own_again() && copies.still_mine(&job.key, false) != Say::Act
                 || (job.is_heard_by_all() || owed::is_owed_replay(&job.key))
                     && (!copies.alone_for(&job.sense_id) || !lock(&self.inner.held).is_empty())
         });
@@ -285,20 +311,39 @@ impl Host {
     }
 
     fn judge(&self, copies: &dyn Copies, job: &Job, chat: &str) -> Say {
-        let say = if self.owed_elsewhere(copies, job) {
-            Say::Done
-        } else {
-            let home = job.came_from.as_deref();
-            if job.ask_again {
-                copies.say_again(&job.key, chat, &job.sense_id, home)
-            } else {
-                copies.say(&job.key, chat, &job.sense_id, home)
-            }
-        };
+        let say = self.judge_message(copies, job, chat);
         self.preserve_approval_decision(&job.key, say)
     }
 
-    fn preserve_approval_decision(&self, key: &str, say: Say) -> Say {
+    fn judge_message(&self, copies: &dyn Copies, job: &Job, chat: &str) -> Say {
+        if self.owed_elsewhere(copies, job) {
+            return Say::Done;
+        }
+        if job.is_own_again() {
+            return copies.still_mine(&job.key, false);
+        }
+        if owed::is_owed_replay(&job.key) {
+            match self.owed_to_me(copies, job) {
+                Say::Act => {}
+                Say::Wait => return Say::Wait,
+                Say::Done => {
+                    let settled = self.inner.store.is_peer_answered(job.message());
+                    if !settled.unwrap_or(false) {
+                        self.note_left_to_home(job);
+                    }
+                    return Say::Done;
+                }
+            }
+        }
+        let home = job.came_from.as_deref();
+        if job.ask_again {
+            copies.say_again(&job.key, chat, &job.sense_id, home)
+        } else {
+            copies.say(&job.key, chat, &job.sense_id, home)
+        }
+    }
+
+    pub(super) fn preserve_approval_decision(&self, key: &str, say: Say) -> Say {
         if say != Say::Done {
             return say;
         }
@@ -312,7 +357,32 @@ impl Host {
         }
     }
 
+    /// The turn `key` is over here without an answer of its own. Should it have run before, older
+    /// owed messages it was shown stay owed: the copy that answered may never have heard of them.
+    pub(super) fn answers_no_other(&self, key: &str) {
+        if self.may_be_others(ouro_arc::answers(key))
+            && let Err(e) = self.inner.store.mark_unanswered(key, self.now())
+        {
+            self.alert("turn_not_settled", key, &e.to_string());
+        }
+    }
+
+    /// Another copy answered the message of the turn `key`. That settles the older ones of its chat
+    /// too only where every copy hears them all.
+    pub(super) fn answered_there(&self, key: &str) {
+        let (store, message) = (&self.inner.store, ouro_arc::answers(key));
+        let noted = match self.may_be_others(message) {
+            true => store.note_peer_answered(message, self.now()),
+            false => store.settle_owed(key, self.now()),
+        };
+        if let Err(e) = noted {
+            self.alert("turn_not_settled", key, &e.to_string());
+        }
+        self.answers_no_other(key);
+    }
+
     fn leave_to_other(&self, key: &str) {
+        self.answers_no_other(key);
         let _ = self.inner.store.complete_turn(key);
         self.heard_elsewhere(key);
         self.emit(
@@ -337,7 +407,7 @@ impl Host {
                 let done = copies.done(&m.inbound_key)
                     && self.preserve_approval_decision(&m.inbound_key, Say::Done) == Say::Done;
                 if done {
-                    let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
+                    self.answered_there(&m.inbound_key);
                     self.heard_elsewhere(&m.inbound_key);
                 }
                 !done
@@ -496,10 +566,22 @@ impl Host {
             let k = k.strip_suffix(":whole").unwrap_or(k);
             Some(k.rsplit_once(':')?.0)
         });
+        let handed_over = self.says_of_handed_over(key);
         let (Some(turn), Some(copies)) = (turn, self.inner.copies.get()) else {
-            return Say::Act;
+            // A notice, such as words on the way to an answer.
+            if handed_over == Say::Done {
+                let store = &self.inner.store;
+                let _ = match attempt {
+                    Some(attempt) => store.expire_attempt(key, attempt, self.now()).map(drop),
+                    None => store.quarantine_side_effect(key, self.now()).map(drop),
+                };
+            }
+            return handed_over;
         };
-        let say = self.preserve_approval_decision(turn, copies.given(turn));
+        let say = match handed_over {
+            Say::Act => self.preserve_approval_decision(turn, copies.given(turn)),
+            say => say,
+        };
         if say == Say::Done {
             let store = &self.inner.store;
             if let Some(attempt) = attempt {
@@ -509,7 +591,7 @@ impl Host {
             } else {
                 let _ = store.quarantine_side_effect(key, self.now());
             }
-            let _ = store.settle_owed(turn, self.now());
+            self.answered_there(turn);
             self.heard_elsewhere(turn);
             self.emit(
                 "answered_by_another_copy",
@@ -526,6 +608,20 @@ impl Host {
     /// answer is held until the others have said, and no longer than [`HELD_BACK`]. A wrong guess
     /// makes an answer late or double, never lost.
     pub(super) fn answered_elsewhere(&self, job: &Job) -> Say {
+        if job.is_handed_over() {
+            if self.inner.copies.get().is_none() {
+                return Say::Act;
+            }
+            // One that decided an approval is this copy's alone to finish.
+            let say = self.preserve_approval_decision(&job.key, Say::Done);
+            if say != Say::Done {
+                return say;
+            }
+            return match self.taken_over(job) {
+                true => Say::Done,
+                false => Say::Act,
+            };
+        }
         let Some(copies) = self.inner.copies.get().filter(|copies| {
             (job.is_heard_by_all() || owed::is_owed_replay(&job.key)) && !copies.alone()
         }) else {

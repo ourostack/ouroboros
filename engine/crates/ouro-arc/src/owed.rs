@@ -47,11 +47,12 @@ fn outage_flag(inbound_key: &str) -> String {
 }
 
 /// SQL that says whether the inbound turn whose key is `key` was answered though it may have
-/// failed: its recovery turn settled it, or an answer of its own has a receipt.
+/// failed: its recovery turn settled it, another machine answered it, or an answer of its own has a
+/// receipt.
 pub fn answered_sql(key: &str) -> String {
     format!(
         "(EXISTS (SELECT 1 FROM control_flags f \
-           WHERE f.name = 'owed-settled:' || {key} AND f.value = 1) \
+           WHERE f.name IN ('owed-settled:' || {key}, 'peer-answered:' || {key}) AND f.value = 1) \
          OR EXISTS (SELECT 1 FROM side_effect_journal j \
            WHERE j.idempotency_key > 'out:' || {key} || ':' \
            AND j.idempotency_key < 'out:' || {key} || ';' \
@@ -234,8 +235,10 @@ owed AS MATERIALIZED (
   -- One journaled again to be read alone is owed there, whole, even if the host stopped before it
   -- recorded the refusal that led to it.
   AND NOT EXISTS (SELECT 1 FROM inbound_journal a WHERE a.idempotency_key = c.k || '#alone')
-  -- Another of the agent's machines was refused it. This one's answer to it still counts below.
-  AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'peer-refused:' || c.k AND f.value = 1)
+  -- Another of the agent's machines was refused it, or answered it. This one's answer to it still
+  -- counts below; that machine's doesn't, as it may never have heard of older ones.
+  AND NOT EXISTS (SELECT 1 FROM control_flags f
+                  WHERE f.name IN ('peer-refused:' || c.k, 'peer-answered:' || c.k) AND f.value = 1)
 ),
 -- The newest message answered in each chat that has one of those. One before all of them settles
 -- none, so the search ends there: the chat may be long.
@@ -475,6 +478,77 @@ impl ArcStore {
             let at = &key[from.len()..];
             !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit())
         });
+        Ok(keys)
+    }
+
+    /// Notes that this machine finishes the message `inbound_key` for another that went quiet.
+    pub fn note_taken_over(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&format!("taken-over:{inbound_key}"), true, now_ms)
+    }
+
+    pub fn is_taken_over(&self, inbound_key: &str) -> Result<bool> {
+        self.flag(&format!("taken-over:{inbound_key}"))
+    }
+
+    /// Notes whether the turn `turn_key` leaves its answer to another machine. However it then
+    /// ends, its next try asks the model again. A rest it was told to take goes with the change, so
+    /// that the try that answers after all can rest too.
+    pub fn note_gave_way(&self, turn_key: &str, gave_way: bool, now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            let sql = "DELETE FROM side_effect_journal WHERE idempotency_key = 'rest:' || ?1";
+            tx.conn().execute(sql, [turn_key])?;
+            crate::backoff::set_flag(tx, &format!("gave-way:{turn_key}"), gave_way, now_ms)
+        })
+    }
+
+    pub fn gave_way(&self, turn_key: &str) -> Result<bool> {
+        self.flag(&format!("gave-way:{turn_key}"))
+    }
+
+    /// Notes that another machine answered the message `inbound_key`, which settles no other.
+    pub fn note_peer_answered(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&format!("peer-answered:{inbound_key}"), true, now_ms)
+    }
+
+    pub fn is_peer_answered(&self, inbound_key: &str) -> Result<bool> {
+        self.flag(&format!("peer-answered:{inbound_key}"))
+    }
+
+    /// The messages taken over since `since_ms` whose turns are over and that aren't owed: each was
+    /// answered, be it by a later try or with another message of its chat, or needs no answer.
+    /// One whose later try is sending its answer isn't, until that is over.
+    pub fn finished_for_others(&self, since_ms: u64) -> Result<Vec<String>> {
+        let since = to_i64(since_ms, "since_ms")?;
+        let (mut keys, tried): (Vec<String>, Vec<String>) = self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT t.inbound_key FROM control_flags f
+                 JOIN turn_attempts t ON t.inbound_key = substr(f.name, length('taken-over:') + 1)
+                 WHERE f.name > 'taken-over:' AND f.name < 'taken-over;'
+                   AND f.changed_at_ms >= ?1 AND t.status IN ('completed', 'abandoned')",
+            )?;
+            let keys = stmt.query_map([since], |r| r.get(0))?;
+            let keys = keys.collect::<std::result::Result<_, _>>()?;
+            let mut stmt = tx.conn().prepare(
+                "SELECT t.inbound_key FROM turn_attempts t WHERE t.inbound_key > 'owed:'
+                   AND t.inbound_key < 'owed;' AND t.status IN ('pending', 'running')
+                   AND EXISTS (SELECT 1 FROM side_effect_journal j
+                               WHERE j.idempotency_key > 'out:' || t.inbound_key || ':'
+                                 AND j.idempotency_key < 'out:' || t.inbound_key || ';'
+                                 AND j.status = 'attempted')",
+            )?;
+            let tried = stmt.query_map([], |r| r.get(0))?;
+            Ok((keys, tried.collect::<std::result::Result<_, _>>()?))
+        })?;
+        keys.retain(|key| !tried.iter().any(|on| answers(on) == key));
+        if !keys.is_empty() {
+            // It came in a moment before it was noted as taken over.
+            let owed = self.owed_anywhere(since_ms.saturating_sub(60_000))?;
+            let owed: std::collections::HashSet<String> = (owed.into_iter())
+                .flat_map(|chat| chat.messages)
+                .map(|m| m.inbound_key)
+                .collect();
+            keys.retain(|key| !owed.contains(key));
+        }
         Ok(keys)
     }
 
@@ -794,6 +868,8 @@ impl ArcStore {
                  OR (name > 'owed-failed-on:' AND name < 'owed-failed-on;') \
                  OR (name > 'owed-left:' AND name < 'owed-left;') \
                  OR (name > 'unanswered:' AND name < 'unanswered;') \
+                 OR (name > 'peer-answered:' AND name < 'peer-answered;') \
+                 OR (name > 'gave-way:' AND name < 'gave-way;') \
                  OR (name > 'unsent:' AND name < 'unsent;') \
                  OR (name > 'wrote:' AND name < 'wrote;'))",
                 params![before],
@@ -813,6 +889,105 @@ mod tests {
     use crate::journals::{InboundEvent, TurnStatus};
     use rusqlite::StatementStatus;
     use serde_json::json;
+
+    fn came_in(store: &ArcStore, key: &str) {
+        came_in_to(store, key, answers(key));
+    }
+
+    fn came_in_to(store: &ArcStore, key: &str, chat: &str) {
+        let payload = json!({"params": {"conversation_id": chat,
+            "content_blocks": [{"kind": "text", "text": "hello"}]}});
+        let ev = InboundEvent {
+            transport: "chat",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        store.record_inbound(&ev, 1_000).unwrap();
+    }
+
+    #[test]
+    fn a_message_taken_over_is_finished_only_once_its_turn_did_not_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["answered", "failed", "open", "own"] {
+            came_in(&store, key);
+            if key != "own" {
+                store.note_taken_over(key, 2_000).unwrap();
+            }
+            if key != "open" {
+                store.complete_turn(key).unwrap();
+            }
+        }
+        store.note_turn_error("failed", "no model").unwrap();
+        assert_eq!(store.finished_for_others(0).unwrap(), ["answered"]);
+        assert!(store.finished_for_others(2_001).unwrap().is_empty());
+        // Its recovery told them after all.
+        store.settle_owed("failed", 3_000).unwrap();
+        assert_eq!(store.finished_for_others(0).unwrap().len(), 2);
+        // One given up, as in an outage, until a later try answers it.
+        came_in(&store, "given up");
+        store.note_taken_over("given up", 2_000).unwrap();
+        let (now, later) = (4_000, "owed:v2-1:given up");
+        store.begin_turn("given up", 1, now).unwrap();
+        store.fail_turn("given up", "no model", 1).unwrap();
+        assert_eq!(store.finished_for_others(0).unwrap().len(), 2);
+        came_in(&store, later);
+        store.begin_turn(later, 1, now).unwrap();
+        store.complete_turn(later).unwrap();
+        assert_eq!(store.finished_for_others(0).unwrap().len(), 3);
+        // Another machine's answer to the newest of a chat leaves an older one owed.
+        for key in ["older", "answered there"] {
+            came_in_to(&store, key, "two machines");
+            store.begin_turn(key, 1, now).unwrap();
+            store.fail_turn(key, "no model", 1).unwrap();
+        }
+        store.note_peer_answered("answered there", now).unwrap();
+        let owed = store.owed_inbound(0).unwrap();
+        let owed = owed.iter().find(|c| c.conversation_id == "two machines");
+        let owed = owed.unwrap().messages.iter().map(|m| &m.inbound_key);
+        assert_eq!(owed.collect::<Vec<_>>(), ["older"]);
+        // Two of one chat that both failed: the later try is for the newest, and answers both.
+        for key in ["earlier", "newest"] {
+            came_in_to(&store, key, "burst");
+            store.note_taken_over(key, 2_000).unwrap();
+            store.begin_turn(key, 1, now).unwrap();
+            store.fail_turn(key, "no model", 1).unwrap();
+        }
+        assert_eq!(store.finished_for_others(0).unwrap().len(), 3);
+        let later = "owed:v2-1:newest";
+        came_in_to(&store, later, "burst");
+        store.begin_turn(later, 1, now).unwrap();
+        store.complete_turn(later).unwrap();
+        assert_eq!(store.finished_for_others(0).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn a_message_that_joined_a_turn_is_open_while_that_turns_answer_is_on_its_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["first", "joined", "before"] {
+            came_in(&store, key);
+        }
+        store.join_turn("first", "joined", 1_500).unwrap();
+        for key in ["first", "joined", "before"] {
+            store.complete_turn(key).unwrap();
+        }
+        let open = || {
+            let open = store.open_messages(0, 9).unwrap().into_iter();
+            open.map(|(key, _, sending)| (key, sending))
+                .collect::<Vec<_>>()
+        };
+        assert!(open().is_empty());
+        let send = crate::SideEffectAttempt {
+            idempotency_key: "out:first:1",
+            action: "sense.outbound",
+            digest: "d",
+            supports_idempotency: true,
+            can_reconcile: false,
+        };
+        store.begin_side_effect(&send, 2_000).unwrap();
+        assert_eq!(open(), [("first".into(), true), ("joined".into(), true)]);
+    }
 
     #[test]
     fn a_message_that_joins_its_turn_again_keeps_when_it_first_did() {
@@ -1154,7 +1329,8 @@ FROM chat c
 WHERE substr(c.k, 1, 5) <> 'owed:' AND c.words AND c.conv IS NOT NULL
   AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.last_error IS NOT NULL)))
   AND NOT c.settled AND (c.lost OR NOT c.replied OR c.unshown_by_answerer)
-  AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'peer-refused:' || c.k AND f.value = 1)
+  AND NOT EXISTS (SELECT 1 FROM control_flags f
+                  WHERE f.name IN ('peer-refused:' || c.k, 'peer-answered:' || c.k) AND f.value = 1)
   AND NOT EXISTS (SELECT 1 FROM answered a WHERE a.tr = c.tr AND a.conv = c.conv AND a.s >= c.seq
                   AND NOT EXISTS (SELECT 1 FROM control_flags f
                                   WHERE f.name = 'unshown:' || c.k || char(10) || a.answerer
@@ -1241,6 +1417,7 @@ ORDER BY c.seq";
                 "owed-settled:",
                 "turn-refused:",
                 "peer-refused:",
+                "peer-answered:",
                 "unanswered:",
             ];
             for name in names {

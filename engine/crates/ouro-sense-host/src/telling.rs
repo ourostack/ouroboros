@@ -328,6 +328,7 @@ impl Host {
             bound_approval: IngressApprovalContext::NoneOpen,
             ask: None,
             came_from: None,
+            left: None,
             // It is this copy's to say, as what a session hands over is. Another one may tell them
             // the same: `need_not_tell` sees to that.
             ask_again: false,
@@ -342,6 +343,14 @@ impl Host {
         let (store, key) = (&self.inner.store, telling_key(notice));
         matches!(store.turn_attempt(&key), Ok(Some(_)))
             && !store.flag(&format!("unanswered:{key}")).unwrap_or(false)
+    }
+}
+
+/// How words go out that end the message `stream`, or are one of their own.
+fn final_or_new(stream: &Option<String>) -> OutboundKind {
+    match stream {
+        Some(_) => OutboundKind::StreamFinal,
+        None => OutboundKind::Message,
     }
 }
 
@@ -376,8 +385,11 @@ impl Host {
             // Its card says nothing of what happened, so the line goes first. It is a notice: the turn
             // isn't answered until its card is out.
             TurnReply::NeedsApproval(_) => {
-                if !wrote && self.deliver_notice(ctx, OutboundKind::Message, None, &line) {
-                    self.note_line(ck, &ctx.job.key, &line);
+                if !wrote && !self.taken_over(ctx.job) {
+                    let place = self.place_to_go_on(ctx);
+                    if self.deliver_notice(ctx, final_or_new(&place), place, &line) {
+                        self.note_line(ck, &ctx.job.key, &line);
+                    }
                 }
                 return None;
             }
@@ -408,7 +420,7 @@ impl Host {
         if wrote {
             self.leave_off(ctx, ck, reply);
             self.note_unsure(ck, &ctx.job.key, &line);
-            if let Some(id) = stream_id {
+            if let Some(id) = stream_id.filter(|_| !self.taken_over(ctx.job)) {
                 self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
             }
             return Some(true);
@@ -488,7 +500,8 @@ impl Host {
         }
         let ck = conv_key(&ctx.job.params.transport, &ctx.job.params.conversation_id);
         self.give_back_read(ctx, &ck);
-        if let Some(id) = stream {
+        // Another copy may have written its answer in that very message.
+        if let Some(id) = stream.filter(|_| !self.gave_way(&ctx.job.key)) {
             self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id.to_string()), "");
         }
         true
@@ -496,11 +509,13 @@ impl Host {
 
     /// Sends the fixed `line` as the turn's answer, and has the next turn here told of it.
     fn send_line(&self, ctx: &mut Ctx<'_>, ck: &str, stream: Option<String>, line: &str) -> bool {
-        let kind = match stream {
-            Some(_) => OutboundKind::StreamFinal,
-            None => OutboundKind::Message,
-        };
-        let sent = self.deliver(ctx, kind, stream, line, None);
+        let stream = stream.or_else(|| {
+            let place = self.place_to_go_on(ctx)?;
+            // No turn of the model may have told the sense of it.
+            self.go_on_in_place(ctx, &place);
+            Some(place)
+        });
+        let sent = self.deliver(ctx, final_or_new(&stream), stream, line, None);
         // It is over without the line when another copy of the agent had told them.
         let key = answer_key(&ctx.job.key, ctx.sent);
         if sent && !matches!(self.inner.store.get_side_effect(&key), Ok(None)) {
