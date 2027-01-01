@@ -4,6 +4,7 @@
 
 pub(crate) mod applies;
 pub(crate) mod card_words;
+pub(crate) mod drawer;
 pub mod inner;
 pub(crate) mod lessons;
 pub(crate) mod limits;

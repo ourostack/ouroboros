@@ -81,6 +81,7 @@ fn calls() -> Vec<(&'static str, Value)> {
         ("view_image", json!({"path": "dot.png"})),
         ("voice_call", json!({"to": "+15550142", "opening": "Hi!"})),
         ("whereabouts", json!({"friend_id": "friend-pat"})),
+        ("lesson_drawer", json!({})),
         (
             "record_feedback",
             json!({"about":"The cover", "kind":"praise", "message":"cover",
