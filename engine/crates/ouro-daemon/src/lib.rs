@@ -9094,7 +9094,8 @@ impl Daemon {
         self.run_turn_journaled_inner(req, m_ref.as_ref(), Some(model), Some(&mut text_only))
     }
 
-    /// `tools`, of which a chat's turn lets slow reads go while whoever wrote has had no word.
+    /// `tools`, of which a chat's turn lets slow reads go while whoever wrote has had no word, or
+    /// when they write again.
     fn letting_slow_looks_go(
         &self,
         req: &TurnRequest,
@@ -9113,6 +9114,7 @@ impl Daemon {
             to: to.arguments(),
             asked: asked.into(),
             place: cfg.chat.clone(),
+            one_waits: cfg.waiting.as_ref().is_some_and(|w| w.who.is_some()),
         };
         Arc::new(heart::looks::Looks::new(
             tools,

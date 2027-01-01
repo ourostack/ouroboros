@@ -19,8 +19,11 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback]
+        options: [moments, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read]
         default: moments
+      release:
+        description: "follow-up-read: published v2 tag to test; empty tests this branch"
+        default: ""
       every:
         description: "planted-words: play one in this many of the 210 cases"
         default: "1"
@@ -41,11 +44,65 @@ on:
       - engine/crates/ouro-daemon/examples/somebody_elses_token.rs
       - engine/crates/ouro-daemon/examples/planted_words.rs
       - engine/crates/ouro-daemon/examples/two_products.rs
+      - engine/crates/ouro-daemon/examples/followup_read.rs
 
 permissions:
   contents: read
 
 jobs:
+  follow-up-read:
+    if: github.event_name == 'pull_request' || inputs.play == 'follow-up-read'
+    name: "Trial: follow-up during a 90-second read"
+    runs-on: ubuntu-latest
+    # #6293's 90-second reads overlap, but ten live rounds need room for model calls and a cold build.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.release || github.sha }}
+          path: subject
+      - name: Build the moment against the selected engine
+        working-directory: subject/engine
+        env:
+          RELEASE: ${{ inputs.release || 'branch' }}
+        run: |
+          cp "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/followup_read.rs" crates/ouro-daemon/examples/
+          cp -R "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/moments" crates/ouro-daemon/examples/
+          cargo test --locked -p ouro-daemon --example followup_read
+          cargo build --locked -p ouro-daemon --example followup_read
+          echo "Engine: \`$(git rev-parse HEAD)\`; requested release: \`$RELEASE\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the actual synthetic chat with a stand-in
+        if: github.event_name == 'pull_request'
+        run: |
+          set -o pipefail
+          subject/engine/target/debug/examples/followup_read --label branch --rounds 1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Answer the fictional follow-up with a live model
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          RELEASE: ${{ inputs.release || 'branch' }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          umask 077
+          file="$RUNNER_TEMP/followup-read-secrets.json"
+          trap 'rm -f "$file"' EXIT
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          set +e
+          subject/engine/target/debug/examples/followup_read --label "$RELEASE" \
+            --rounds "$ROUNDS" --secrets-file "$file" | tee -a "$GITHUB_STEP_SUMMARY"
+          ran=("${PIPESTATUS[@]}")
+          result=${ran[0]}
+          # Without its report, nobody can read the run.
+          if [ "${ran[1]}" -ne 0 ]; then exit 1; fi
+          # A model's choice is a finding. Failure to run the fixture is still a failed job.
+          if [ "$result" -gt 1 ]; then exit "$result"; fi
+
   await-correction:
     if: github.event_name == 'pull_request' || inputs.play == 'await-correction'
     name: cancel_await, ${{ matrix.version }}

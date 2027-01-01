@@ -711,6 +711,23 @@ fn steering_is_shared_by_clones_and_drained_in_order() {
 }
 
 #[test]
+fn only_the_person_this_turn_answers_has_a_waiting_message() {
+    let token = CancelToken::new();
+    token.steer("urgent guidance");
+    token.steer_news("another session's news", vec![]);
+    token.steer_note("an urgent note", Some("note"), true);
+    token.steer_warning("hold changes", "warning");
+    token.steer_overheard("someone in another thread");
+    assert!(token.has_steering());
+    assert!(!token.has_waiting_message());
+    let child = token.child();
+    child.steer_said("what time is the van?", vec![], 0);
+    assert!(token.has_waiting_message());
+    token.take_steering();
+    assert!(!child.has_waiting_message());
+}
+
+#[test]
 fn guidance_queued_before_the_turn_reaches_the_first_request() {
     let rig = Rig::new(Scripted::new(vec![say("ok")]));
     rig.cancel.steer("use metric units");
