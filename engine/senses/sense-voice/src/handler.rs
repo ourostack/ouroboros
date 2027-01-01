@@ -573,8 +573,8 @@ impl VoiceHandler {
         if let Some(call) = lock(&self.calls).get_mut(call_id) {
             (call.opening, call.let_in) = (None, None);
         }
-        let over = lock(&self.talks).remove(call_id);
-        let news = over.as_ref().and_then(|talk| talk.news(Instant::now()));
+        let mut over = lock(&self.talks).remove(call_id);
+        let news = over.as_mut().and_then(|talk| talk.news(Instant::now()));
         let (Some(news), Some(caller)) = (news, over.as_ref().and_then(Talk::caller)) else {
             return;
         };
@@ -655,7 +655,7 @@ impl VoiceHandler {
         }
         loop {
             let now = Instant::now();
-            let Some(talk) = talks.get(&call_id) else {
+            let Some(talk) = talks.get_mut(&call_id) else {
                 return gone();
             };
             let left = deadline.saturating_duration_since(now);

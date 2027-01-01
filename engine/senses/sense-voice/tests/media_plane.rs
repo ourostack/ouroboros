@@ -3785,21 +3785,24 @@ fn a_question_that_waits_is_spoken_about_on_the_line() {
         )
     };
     assert!(wait_until(WAIT, || notes() == (1, 0, 1)), "{:?}", notes());
-    assert!(asked.elapsed() >= Duration::from_secs(10));
+    assert!(asked.elapsed() >= Duration::from_secs(4));
     cloud.says("r2", "Still checking.", 1);
     cloud.done("r2", "completed");
     hears_it_out(&mut callee, "talk:r2");
-    assert!(wait_until(WAIT, || notes() == (1, 1, 2)), "{:?}", notes());
+    assert!(wait_until(WAIT, || notes() == (2, 0, 2)), "{:?}", notes());
+    assert!(asked.elapsed() >= Duration::from_secs(16));
+    cloud.says("r3", "Still on it.", 1);
+    cloud.done("r3", "completed");
+    hears_it_out(&mut callee, "talk:r3");
+    assert!(wait_until(WAIT, || notes() == (2, 1, 3)), "{:?}", notes());
     assert!(asked.elapsed() >= Duration::from_secs(30));
-    let told = cloud.told(3);
+    let told = cloud.told(4);
+    for note in &told[1..3] {
+        let text = note["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("still checking"), "{text}");
+    }
     assert!(
-        told[1]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("still checking")
-    );
-    assert!(
-        told[2]["output"]
+        told[3]["output"]
             .as_str()
             .unwrap()
             .contains("No answer came")

@@ -16,8 +16,15 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// How long nobody says a word, with a question open, before the model says it is still checking.
-/// Chosen by the agent on issue 5606 on 2026-12-31; a guess, to be heard on real calls.
-const STILL_CHECKING: Duration = Duration::from_secs(10);
+/// Chosen by the agent on 2027-01-01; fairly sure: at ten, a real call had nine seconds of nothing
+/// after "I'll hang on", while the agent looked something up.
+const STILL_CHECKING: Duration = Duration::from_secs(4);
+/// How long nobody says a word after that before it says so again. Chosen by the agent on
+/// 2027-01-01; a guess, to be heard on real calls.
+const CHECKING_AGAIN: Duration = Duration::from_secs(12);
+/// How long something else that came for the model can be the answer, before it is asked about.
+/// Chosen by the agent on issue 5606 on 2026-12-31; a guess.
+const CAN_BE_IT: Duration = Duration::from_secs(10);
 /// How long until the model goes on without the answer. Chosen by the agent on issue 5606 on
 /// 2026-12-31; a guess: few people hold for longer without a person's word.
 const NO_ANSWER: Duration = Duration::from_secs(30);
@@ -163,6 +170,8 @@ struct Line {
     cut: bool,
     /// None of it was heard, or there was nothing in it.
     gone: bool,
+    /// The question its words went out with first. It can be fetched again, and they go along again.
+    went_with: Option<usize>,
 }
 
 impl Line {
@@ -173,6 +182,7 @@ impl Line {
             text: text.map(str::to_string),
             cut: false,
             gone: false,
+            went_with: None,
         }
     }
 
@@ -932,6 +942,10 @@ impl Talk {
                 // says which question that was.
                 let mut waits = false;
                 for question in self.questions.iter_mut().filter(|q| q.is_open() && q.sent) {
+                    // Having said it's still checking doesn't say whether this was the answer.
+                    if question.noted.is_none() {
+                        question.told = 0;
+                    }
                     question.noted = Some(now);
                     waits = true;
                 }
@@ -1025,6 +1039,9 @@ impl Talk {
         if let Some(at) = self.questions.iter().rposition(sent) {
             let waits = self.questions[at].is_open();
             self.questions[at].answered = true;
+            for line in &mut self.lines {
+                line.went_with = line.went_with.filter(|with| *with != at);
+            }
             let what = "It didn't get through, so nobody is looking.";
             self.closes(at, what);
             // Otherwise it has gone on without an answer already.
@@ -1162,7 +1179,7 @@ impl Talk {
     }
 
     /// What the agent should hear: the end of the call, or a question it hasn't answered.
-    pub fn news(&self, now: Instant) -> Option<Value> {
+    pub fn news(&mut self, now: Instant) -> Option<Value> {
         let said = |lines: &[Line]| lines.iter().filter_map(Line::show).collect::<Vec<_>>();
         if self.is_unwritten(now) {
             return None;
@@ -1179,15 +1196,30 @@ impl Talk {
             }));
         }
         let question = self.questions.last().filter(|q| !q.answered)?;
-        let lines = &self.lines[question.since..];
+        let last = self.questions.len() - 1;
+        let (before, lines) = self.lines.split_at(question.since);
         let written = lines.iter().all(|line| line.text.is_some());
-        (written || now > question.asked + WRITTEN).then(|| {
-            json!({
-                "news": "asks",
-                "question": {"id": question.id, "text": question.text},
-                "said": said(lines),
-            })
-        })
+        if !written && now <= question.asked + WRITTEN {
+            return None;
+        }
+        // What was written down too late for the question it was said before.
+        let late = before.iter().filter(|line| {
+            line.who == Who::Them
+                && line.went_with.is_none_or(|at| at == last)
+                && line.text.as_deref() != Some(UNCLEAR)
+        });
+        let late = late.filter(|line| line.text.is_some());
+        let late = late.filter_map(Line::show);
+        let late = late.map(|line| format!("(earlier) {line}"));
+        let news = json!({
+            "news": "asks",
+            "question": {"id": question.id, "text": question.text},
+            "said": late.chain(said(lines)).collect::<Vec<_>>(),
+        });
+        for line in self.lines.iter_mut().filter(|line| line.text.is_some()) {
+            line.went_with.get_or_insert(last);
+        }
+        Some(news)
     }
 
     /// The model's socket is gone. What it is to be told, and to answer, waits for the next one.
@@ -1315,7 +1347,7 @@ impl Talk {
         };
         for at in 0..asked {
             let question = &self.questions[at];
-            let fresh = question.noted.is_some_and(|at| now - at <= STILL_CHECKING);
+            let fresh = question.noted.is_some_and(|at| now - at <= CAN_BE_IT);
             if !question.is_open() || now - question.asked <= NO_ANSWER || fresh {
                 continue;
             }
@@ -1345,7 +1377,17 @@ impl Talk {
         if let Some(at) = self.questions.iter().rposition(Question::is_open) {
             let question = &self.questions[at];
             let quiet = now - self.quiet_since.max(question.asked);
-            if question.told == 0 && !busy && quiet > STILL_CHECKING {
+            let gives_up = question.asked + NO_ANSWER;
+            let gives_up = gives_up.max(question.noted.map_or(gives_up, |at| at + CAN_BE_IT));
+            let patience = match (question.told, question.noted) {
+                // They're about to hear that no answer came.
+                _ if now + STILL_CHECKING > gives_up => None,
+                (0, None) => Some(STILL_CHECKING),
+                (0, Some(_)) => Some(CAN_BE_IT),
+                (_, None) => Some(CHECKING_AGAIN),
+                (_, Some(_)) => None,
+            };
+            if !busy && patience.is_some_and(|patience| quiet > patience) {
                 let why = match question.noted {
                     // Only the model knows whether that was the answer, and whether it has said it.
                     Some(_) => &format!(
@@ -1358,6 +1400,8 @@ impl Talk {
                 };
                 self.questions[at].told = 1;
                 self.note(why, now);
+                // It can keep quiet about it, and isn't told again at once.
+                self.quiet_since = now;
             }
             return;
         }
@@ -1837,12 +1881,12 @@ mod tests {
     fn a_question_nobody_answers_is_not_left_in_silence() {
         let (mut talk, start) = talking();
         calls(&mut talk, "ask", r#"{"question": "Which day?"}"#, start);
-        assert_eq!(told(&mut talk, start + 9 * SECOND), (String::new(), false));
-        let (said, answers) = told(&mut talk, start + 11 * SECOND);
+        assert_eq!(told(&mut talk, start + 3 * SECOND), (String::new(), false));
+        let (said, answers) = told(&mut talk, start + 5 * SECOND);
         assert!(said.contains("still checking") && answers, "{said}");
-        replies(&mut talk, "r1", start + 12 * SECOND);
+        replies(&mut talk, "r1", start + 6 * SECOND);
         // Nobody is told that it is quiet while they know what we're doing.
-        assert_eq!(told(&mut talk, start + 29 * SECOND), (String::new(), false));
+        assert_eq!(told(&mut talk, start + 18 * SECOND), (String::new(), false));
         let (said, answers) = told(&mut talk, start + 31 * SECOND);
         assert!(said.contains("No answer came") && answers, "{said}");
         replies(&mut talk, "r2", start + 32 * SECOND);
@@ -2268,6 +2312,104 @@ mod tests {
         assert_eq!(all(&mut talk, now + 100 * SECOND), []);
     }
 
+    /// On a real call the agent asked for a name they had said, in words it never got.
+    #[test]
+    fn words_written_down_too_late_for_a_question_go_with_the_next() {
+        let (mut talk, now) = rang();
+        for item in ["name", "never", "soon"] {
+            talk.they_start(item, 0, now);
+            talk.they_stop(now);
+        }
+        calls(&mut talk, "ask", r#"{"question": "When?"}"#, now);
+        talk.written("soon", Some("When is it?"));
+        let (_, _, said) = talk.question(now + 2 * SECOND).unwrap();
+        let unclear = format!("They: {UNCLEAR}");
+        let first = ["You: Hi!", &unclear, &unclear, "They: When is it?"];
+        assert_eq!(said, first);
+        talk.written("name", Some("This is Sam."));
+        for (at, id, earlier) in [
+            (4, "q1", Some("This is Sam.")),
+            (8, "q2", Some("Hello?")),
+            (12, "q3", None),
+        ] {
+            let at = now + at * SECOND;
+            assert!(answer(&mut talk, id, "Yes", at));
+            let _ = all(&mut talk, at);
+            replies(&mut talk, id, at);
+            calls(&mut talk, "ask", r#"{"question": "And?"}"#, at);
+            // Later still, while the next question waits for the words before it.
+            if id == "q2" {
+                talk.written("never", Some("Hello?"));
+            }
+            let (_, _, said) = talk.question(at + 2 * SECOND).unwrap();
+            let late: Vec<_> = said
+                .iter()
+                .filter(|line| line.starts_with("(earlier)"))
+                .collect();
+            let expected = earlier.map(|words| format!("(earlier) They: {words}"));
+            assert_eq!(late, expected.iter().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn words_that_went_with_a_question_nobody_got_go_with_the_next() {
+        let (mut talk, now) = rang();
+        talk.they_start("name", 0, now);
+        talk.they_stop(now);
+        talk.written("name", Some("This is Sam."));
+        asks(&mut talk, "When?", now);
+        talk.never_asked(now + 3 * SECOND);
+        let _ = all(&mut talk, now + 3 * SECOND);
+        replies(&mut talk, "r1", now + 3 * SECOND);
+        calls(
+            &mut talk,
+            "ask",
+            r#"{"question": "Who?"}"#,
+            now + 4 * SECOND,
+        );
+        let (_, _, said) = talk.question(now + 6 * SECOND).unwrap();
+        assert_eq!(said[0], "(earlier) They: This is Sam.", "{said:?}");
+    }
+
+    /// An agent that follows its own call gets a question when it asks for news, so that decides what
+    /// it has had.
+    #[test]
+    fn words_written_down_late_reach_an_agent_that_follows_once() {
+        for fetched_first in [true, false] {
+            let (mut talk, now) = talking();
+            talk.they_start("name", 0, now);
+            talk.they_stop(now);
+            calls(&mut talk, "ask", r#"{"question": "When?"}"#, now);
+            if fetched_first {
+                let _ = talk.news(now + 2 * SECOND).unwrap();
+            }
+            talk.written("name", Some("This is Sam."));
+            if !fetched_first {
+                let news = talk.news(now + 5 * SECOND).unwrap();
+                assert_eq!(news["said"], json!(["You: Hi!", "They: This is Sam."]));
+            }
+            assert!(answer(&mut talk, "q1", "Yes", now + 6 * SECOND));
+            let _ = all(&mut talk, now + 6 * SECOND);
+            replies(&mut talk, "r1", now + 6 * SECOND);
+            calls(
+                &mut talk,
+                "ask",
+                r#"{"question": "And?"}"#,
+                now + 7 * SECOND,
+            );
+            let said = talk.news(now + 9 * SECOND).unwrap()["said"].to_string();
+            assert_eq!(
+                said.contains("(earlier) They: This is Sam."),
+                fetched_first,
+                "{said}"
+            );
+            assert_eq!(said.contains("Sam"), fetched_first, "{said}");
+            // The first fetch may have reached nobody.
+            let again = talk.news(now + 10 * SECOND).unwrap()["said"].to_string();
+            assert_eq!(again, said);
+        }
+    }
+
     /// What the agent wrote before it had a question can't be the answer to it.
     #[test]
     fn a_callers_question_is_answered_only_once_it_was_asked() {
@@ -2397,13 +2539,15 @@ mod tests {
         let (mut talk, start) = rang();
         let at = |seconds| start + seconds * SECOND;
         asks(&mut talk, "When?", start);
-        assert_eq!(talk.reply(None, "a", "Looking now.", at(5)), Some(true));
-        let (said, answers) = told(&mut talk, at(5));
+        assert!(told(&mut talk, at(5)).0.contains("still checking"));
+        replies(&mut talk, "r0", at(5));
+        assert_eq!(talk.reply(None, "a", "Looking now.", at(6)), Some(true));
+        let (said, answers) = told(&mut talk, at(6));
         assert!(said.contains("stay_quiet") && answers, "{said}");
         keeps_quiet(&mut talk, at(6));
-        let (said, answers) = told(&mut talk, at(11));
+        let (said, answers) = told(&mut talk, at(17));
         assert!(said.contains("still checking") && answers, "{said}");
-        replies(&mut talk, "r1", at(12));
+        replies(&mut talk, "r1", at(18));
         // Another one, just before they would have heard that no answer came.
         assert_eq!(talk.reply(None, "b", "Nearly there.", at(29)), Some(true));
         assert!(told(&mut talk, at(29)).1);
@@ -2414,6 +2558,18 @@ mod tests {
         replies(&mut talk, "r3", at(41));
         // From here silence is noticed as ever.
         assert!(told(&mut talk, at(48)).0.contains("said nothing"));
+
+        // A later one doesn't have them hear both in a row.
+        let (mut talk, start) = rang();
+        let at = |seconds| start + seconds * SECOND;
+        asks(&mut talk, "When?", start);
+        assert!(told(&mut talk, at(5)).0.contains("still checking"));
+        replies(&mut talk, "r1", at(19));
+        assert_eq!(talk.reply(None, "a", "Looking now.", at(19)), Some(true));
+        assert!(told(&mut talk, at(19)).1);
+        keeps_quiet(&mut talk, at(19));
+        assert_eq!(told(&mut talk, at(30)), (String::new(), false));
+        assert!(told(&mut talk, at(31)).0.contains("come back to them"));
     }
 
     #[test]
@@ -2447,18 +2603,27 @@ mod tests {
     }
 
     #[test]
-    fn they_hear_that_we_are_still_checking_once() {
+    fn they_hear_that_we_are_still_checking_until_there_is_an_answer() {
         let (mut talk, start) = rang();
         asks(&mut talk, "When?", start);
-        // They say something meanwhile, and the model answers it.
-        talk.they_start("hm", 0, start + 4 * SECOND);
-        talk.they_stop(start + 5 * SECOND);
-        replies(&mut talk, "r1", start + 6 * SECOND);
-        // Ten seconds of quiet count from there.
-        assert_eq!(told(&mut talk, start + 15 * SECOND), (String::new(), false));
-        let (said, answers) = told(&mut talk, start + 17 * SECOND);
+        // They say they'll hang on, and the model answers it.
+        talk.they_start("hm", 0, start + SECOND);
+        talk.they_stop(start + 2 * SECOND);
+        replies(&mut talk, "r1", start + 3 * SECOND);
+        // The quiet counts from there.
+        assert_eq!(told(&mut talk, start + 7 * SECOND), (String::new(), false));
+        let (said, answers) = told(&mut talk, start + 8 * SECOND);
         assert!(said.contains("still checking") && answers, "{said}");
-        replies(&mut talk, "r2", start + 18 * SECOND);
+        replies(&mut talk, "r2", start + 9 * SECOND);
+        // Not so soon after the first.
+        assert_eq!(told(&mut talk, start + 21 * SECOND), (String::new(), false));
+        let (said, answers) = told(&mut talk, start + 22 * SECOND);
+        assert!(said.contains("still checking") && answers, "{said}");
+        // Told so and saying nothing, it isn't told again in the same breath.
+        keeps_quiet(&mut talk, start + 22 * SECOND);
+        assert_eq!(told(&mut talk, start + 23 * SECOND), (String::new(), false));
+        // Nor just before it hears that there's no answer.
+        talk.quiet_since = start + 16 * SECOND;
         assert_eq!(told(&mut talk, start + 29 * SECOND), (String::new(), false));
         let (said, answers) = told(&mut talk, start + 31 * SECOND);
         assert!(said.contains("No answer came") && answers, "{said}");
