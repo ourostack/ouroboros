@@ -54,7 +54,7 @@ use std::time::Instant;
 pub use container::{RealContainerProbe, args as container_args, container_path};
 pub use exec::{
     ContainerHandle, Detached, Launch, RunOutput, exit_code, kill_tree, try_kill_tree,
-    try_kill_tree_if,
+    try_kill_tree_checked, try_kill_tree_if,
 };
 pub use landlock::{
     MAX_KNOWN_ABI, RulesetPlan, file_only, handled_fs, plan as landlock_plan, read_rights,
@@ -72,6 +72,8 @@ pub use probe::{
     SeatbeltProbe, Selection, WindowsProbe, container_report, landlock_report, seatbelt_report,
     windows_report,
 };
+#[cfg(target_os = "macos")]
+pub use procinfo::inspect_birth as inspect_process_birth;
 pub use procinfo::{
     ProcInfo, boot_session_id, booted_at, holds_lock, inspect as inspect_process, is_alive,
     kill_group, parse_linux_stat, parse_ps,
