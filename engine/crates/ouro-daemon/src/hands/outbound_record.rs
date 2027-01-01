@@ -86,9 +86,10 @@ pub(crate) fn say_unconfirmed(result: &mut Value) {
     );
 }
 
-/// Whether the journaled `receipt` leaves open that the message arrived.
+/// Whether the journaled `receipt` leaves open that the message arrived: the messaging service's
+/// own, or what another machine said of a send it made for this one ([`say_unconfirmed`]).
 pub(crate) fn is_unconfirmed(receipt: &Value) -> bool {
-    receipt["delivered_at"] == ouro_sense_sdk::DELIVERY_UNCONFIRMED
+    receipt["confirmed"] == false || receipt["delivered_at"] == ouro_sense_sdk::DELIVERY_UNCONFIRMED
 }
 
 impl ProactiveSend {
