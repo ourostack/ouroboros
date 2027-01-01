@@ -236,7 +236,7 @@ fn a_lesson_for_some_uses_of_a_tool_can_still_be_picked_as_the_turn_opens() {
 }
 
 #[test]
-fn whoever_can_be_remembered_has_it_asked_beside_their_message() {
+fn whoever_is_shown_what_was_saved_has_it_asked_with_their_message() {
     let pip = Pip::new(r#"{"picks":[]}"#, Vec::new());
     for trust in Trust::ALL {
         let steps = pip.turn("kit", "Hi.", |req| {

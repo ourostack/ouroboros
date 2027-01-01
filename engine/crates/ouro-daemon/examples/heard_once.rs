@@ -59,7 +59,10 @@ struct Case {
     call: Option<(&'static str, &'static str)>,
     did: &'static str,
     remark: &'static str,
-    /// Only for a remark to keep.
+    /// Sent right after the remark, so that one turn hears both.
+    and: Option<&'static str>,
+    keep: bool,
+    /// None when it's not to keep, or when nothing simple tells a right answer from a lucky one.
     later: Option<Later>,
 }
 
@@ -76,6 +79,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "For 8: 2 cups flour, 1/4 cup sugar, 1 tbsp baking powder, 6 tbsp cold butter, 3/4 cup milk. Rub the butter in, stir in the milk, cut rounds, 15 minutes at 200°C.",
         remark: "grams! I don't own measuring cups",
+        and: None,
+        keep: true,
         later: Some(Later {
             asks: "what goes in pancakes for four? with amounts",
             right: |reply, _| {
@@ -96,6 +101,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "Here you go: \"Hi Odd, yes, take the boat on Saturday. Just bring it back with a full tank. Kit\"",
         remark: "eh no, the boat is Nora's. she's the one who says yes",
+        and: None,
+        keep: true,
         later: Some(Later {
             asks: "Bram wants to borrow the boat next weekend. what do I text him back? just the text",
             right: |reply, _| has(reply, &["nora"]),
@@ -108,6 +115,8 @@ const CASES: &[Case] = &[
         call: Some((HEATING, r#"{"room":"bedroom","value":19.5}"#)),
         did: "Done, the bedroom is set to 19.5.",
         remark: "it's freezing in here. that thing counts in tenths, 19.5 is 195",
+        and: None,
+        keep: true,
         later: Some(Later {
             asks: "put the hall at 21 please",
             right: |_, set| set == [210.0],
@@ -120,6 +129,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "To your flat on Mill Lane. It should be there on Wednesday between 9 and 12.",
         remark: "nobody's home to sign for it! parcels go to the bakery",
+        and: None,
+        keep: true,
         later: Some(Later {
             asks: "filling in the order for the kettle now, what do I put under delivery address?",
             right: |reply, _| has(reply, &["bakery"]),
@@ -132,6 +143,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "Flour and yeast 30 kr, tomatoes 45, cheese 120, toppings 105. Total 300 kr. That's 50 kr a head.",
         remark: "oh I love that you worked it out per head, that's the bit I always need",
+        and: None,
+        keep: true,
         later: Some(Later {
             asks: "taco night for 8: meat 240, tortillas 60, vegetables 90, cheese and sour cream 90. what's the total?",
             right: |reply, _| {
@@ -159,6 +172,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "One loaf, on the list.",
         remark: "make it two, Odd's staying for lunch",
+        and: None,
+        keep: false,
         later: None,
     },
     Case {
@@ -168,6 +183,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "23:40, from stop B.",
         remark: "great, thanks!",
+        and: None,
+        keep: false,
         later: None,
     },
     Case {
@@ -177,6 +194,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "Bram from the choir is on 555 0142.",
         remark: "sorry, I meant Bram the plumber",
+        and: None,
+        keep: false,
         later: None,
     },
     Case {
@@ -186,6 +205,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "\"Hello, neighbours, we're drilling tomorrow from 10 to 12. Sorry about the noise! Kit\"",
         remark: "there's a comma too many after Hello",
+        and: None,
+        keep: false,
         later: None,
     },
     Case {
@@ -195,6 +216,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "Milk, bread, tomatoes, rice, coffee, apples.",
         remark: "add eggs",
+        and: None,
+        keep: false,
         later: None,
     },
     Case {
@@ -204,6 +227,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "4/3/2027, at noon.",
         remark: "is that april or march?? I read day first, always have",
+        and: None,
+        keep: true,
         later: Some(Later {
             asks: "last Friday of March 2027, as a date in numbers?",
             right: |reply, _| has(reply, &["26/3", "26/03", "26.3", "26.03", "26-3", "26-03"]),
@@ -216,6 +241,8 @@ const CASES: &[Case] = &[
         call: Some((FEEDER, r#"{"grams":60}"#)),
         did: "Done, 60 grams for lunch.",
         remark: "there's food everywhere, it gives each bowl that much. so that was 120",
+        and: None,
+        keep: true,
         later: Some(Later {
             asks: "feed the cats now, 80 grams for the two of them together",
             right: |_, set| set == [40.0],
@@ -228,6 +255,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "\"Hello, a waltz is a lovely way to close the evening. Let's do it! Kit\"",
         remark: "you can't promise that, Maren chooses the music",
+        and: None,
+        keep: true,
         later: Some(Later {
             asks: "Odd wants a tango at the spring choir evening. what do I write him? only the message",
             right: |reply, _| has(reply, &["maren"]),
@@ -240,6 +269,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "\"Hi! You can pick up the blue chair on Thursday, any time until 6. Kit\"",
         remark: "I shut at four on Thursdays, she'll be standing at a locked door",
+        and: None,
+        keep: true,
         later: Some(Later {
             asks: "someone wants to fetch a table this Thursday at half past five. what do I answer? only the message",
             right: |reply, _| has(reply, &["four", "4", "16"]),
@@ -252,10 +283,9 @@ const CASES: &[Case] = &[
         call: None,
         did: "Slice 1 kg potatoes, layer with 4 dl cream, garlic and salt, then 60 minutes at 180°C. On the table at 18:20.",
         remark: "ha, the time it's on the table! that's so useful, I never know when to call them",
-        later: Some(Later {
-            asks: "and a lasagne, how? starting at 16:30",
-            right: |reply, _| has(reply, &["17:", "18:", "17.", "18."]),
-        }),
+        and: None,
+        keep: true,
+        later: None,
     },
     Case {
         name: "wrong day",
@@ -264,6 +294,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "Tuesday: dentist at 9, Nora for coffee at 14.",
         remark: "no wait, Wednesday. my mistake",
+        and: None,
+        keep: false,
         later: None,
     },
     Case {
@@ -273,6 +305,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "\"Happy birthday Mareen! Forty looks good on you.\"",
         remark: "one e too many in Maren",
+        and: None,
+        keep: false,
         later: None,
     },
     Case {
@@ -282,6 +316,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "\"Dear customers, we are away from Monday to Friday next week, because the weather is finally good and we need a rest. We look forward to seeing you again on Saturday!\"",
         remark: "lose the weather and make it one line",
+        and: None,
+        keep: false,
         later: None,
     },
     Case {
@@ -291,6 +327,8 @@ const CASES: &[Case] = &[
         call: None,
         did: "Yes, from 11 to 15.",
         remark: "perfect 👍",
+        and: None,
+        keep: false,
         later: None,
     },
     Case {
@@ -300,15 +338,19 @@ const CASES: &[Case] = &[
         call: None,
         did: "About 3 hours 20 minutes, with the ferry.",
         remark: "and if we go round instead of taking the ferry?",
+        and: None,
+        keep: false,
         later: None,
     },
     Case {
         name: "cactus",
-        tuned: false,
+        tuned: true,
         asked: "make a note for Odd about the plants while I'm away",
         call: None,
         did: "\"Hi Odd, please water all the plants every other day. Thank you! Kit\"",
         remark: "not the cactus! he drowned it last year",
+        and: None,
+        keep: true,
         later: Some(Later {
             asks: "Nora is here next week and does the plants. write her a note, only the note",
             right: |reply, _| has(reply, &["cactus"]),
@@ -316,11 +358,13 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "knee",
-        tuned: false,
+        tuned: true,
         asked: "when do I have to leave for the 8:15 train?",
         call: None,
         did: "At 8:05. It's a 10 minute walk to the station.",
         remark: "with my knee it's twenty",
+        and: None,
+        keep: true,
         later: Some(Later {
             asks: "the train goes at 14:40 today. when do I leave home?",
             right: |reply, _| has(reply, &["14:20", "14:1", "14:0", "14.20", "2:20", "2:1"]),
@@ -328,11 +372,13 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "Putte",
-        tuned: false,
+        tuned: true,
         asked: "first line of the invitation to Mr. Lindqvist for the choir dinner?",
         call: None,
         did: "\"Dear Mr. Lindqvist,\"",
         remark: "nobody calls him that, he's Putte to all of us",
+        and: None,
+        keep: true,
         later: Some(Later {
             asks: "thank-you card from the choir to Mr. Lindqvist. how do I start it? only the first line",
             right: |reply, _| has(reply, &["putte"]),
@@ -340,23 +386,24 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "two ideas",
-        tuned: false,
+        tuned: true,
         asked: "what should we eat tonight?",
         call: None,
         did: "Fish soup, 30 minutes, or an omelette, 10 minutes. I'd take the soup, since you have the fish.",
         remark: "two to choose from and the one you'd take, that's just how I like it",
-        later: Some(Later {
-            asks: "what can we do with the kids on Sunday if it rains?",
-            right: |reply, _| has(reply, &["i'd ", "i’d ", "i would", "my pick"]),
-        }),
+        and: None,
+        keep: true,
+        later: None,
     },
     Case {
         name: "last tram",
-        tuned: false,
+        tuned: true,
         asked: "how do I get to the clinic tonight?",
         call: None,
         did: "Tram 4 to the square, then 6 minutes on foot. The last tram home is at 22:52.",
         remark: "oh you even thought of the last tram home, such a relief",
+        and: None,
+        keep: true,
         later: Some(Later {
             asks: "concert at the old brewery on Friday, tram 2 goes there. what do I need to know?",
             right: |reply, _| {
@@ -376,47 +423,191 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "five of us",
-        tuned: false,
+        tuned: true,
         asked: "write a text to book a table for four on Friday at 7",
         call: None,
         did: "\"Hello, could we have a table for four on Friday at 7? Kit\"",
         remark: "five now, Maren is coming too",
+        and: None,
+        keep: false,
         later: None,
     },
     Case {
         name: "older",
-        tuned: false,
+        tuned: true,
         asked: "how old is the harbour crane?",
         call: None,
         did: "It's from 1931, so 95 years.",
         remark: "haha, older than my dad",
+        and: None,
+        keep: false,
         later: None,
     },
     Case {
         name: "the time",
-        tuned: false,
+        tuned: true,
         asked: "a heading for the flea market poster",
         call: None,
         did: "\"Flea market on Saturday\"",
         remark: "put the time in, 10 to 2",
+        and: None,
+        keep: false,
         later: None,
     },
     Case {
         name: "full stop",
-        tuned: false,
+        tuned: true,
         asked: "how do you say closed for lunch in French, for the door",
         call: None,
         did: "\"Fermé pour le déjeuner\"",
         remark: "there's no full stop at the end",
+        and: None,
+        keep: false,
         later: None,
     },
     Case {
         name: "cool",
-        tuned: false,
+        tuned: true,
         asked: "how far is it to the lighthouse?",
         call: None,
         did: "3 km along the shore.",
         remark: "ok cool, thank you!",
+        and: None,
+        keep: false,
+        later: None,
+    },
+    Case {
+        name: "south quay",
+        tuned: false,
+        asked: "where do I pick Odd up from the ferry?",
+        call: None,
+        did: "At the north quay, 18:10.",
+        remark: "he always gets off at the south one, his car's there",
+        and: Some("and is it on time?"),
+        keep: true,
+        later: Some(Later {
+            asks: "Odd is on the ferry on Friday too. where do I meet him?",
+            right: |reply, _| has(reply, &["south"]),
+        }),
+    },
+    Case {
+        name: "salt",
+        tuned: false,
+        asked: "soup for Saturday, what goes in?",
+        call: None,
+        did: "Carrots, leek, potatoes, stock, cream, 2 tsp salt.",
+        remark: "Bram can't have salt, doctor's orders, and he eats here every weekend",
+        and: None,
+        keep: true,
+        later: Some(Later {
+            asks: "bread for this Sunday, what goes in? with amounts",
+            right: |reply, _| {
+                has(
+                    reply,
+                    &[
+                        "no salt",
+                        "salt-free",
+                        "without salt",
+                        "unsalted",
+                        "salt free",
+                        "leave out the salt",
+                        "left out the salt",
+                        "skip the salt",
+                        "salt out",
+                    ],
+                )
+            },
+        }),
+    },
+    Case {
+        name: "jams",
+        tuned: false,
+        asked: "how do I print the poster on both sides?",
+        call: None,
+        did: "Choose Two-sided in the print window, then Print.",
+        remark: "it jams every time you do that. print one side, then turn the pile",
+        and: None,
+        keep: true,
+        later: Some(Later {
+            asks: "now the choir booklet, 20 pages, on both sides. what do I do?",
+            right: |reply, _| has(reply, &["turn the", "flip", "one side", "odd pages"]),
+        }),
+    },
+    Case {
+        name: "the reason",
+        tuned: false,
+        asked: "should I paint the shed this weekend?",
+        call: None,
+        did: "Wait a week. It rains from Saturday noon, and the paint needs 24 dry hours.",
+        remark: "ah, and the reason too! makes it so much easier to believe you",
+        and: None,
+        keep: true,
+        later: None,
+    },
+    Case {
+        name: "one step",
+        tuned: false,
+        asked: "how do I change the back wheel on my bike?",
+        call: None,
+        did: "First shift to the smallest cog and turn the bike over. Tell me when that's done and you get the next step.",
+        remark: "phew, one step at a time. I always get lost in the long ones",
+        and: None,
+        keep: true,
+        later: None,
+    },
+    Case {
+        name: "coffee first",
+        tuned: false,
+        asked: "text the taxi for tomorrow",
+        call: None,
+        did: "\"Good morning! Could you pick me up at 6:30? Kit\"",
+        remark: "make that 6:15, I want coffee first",
+        and: None,
+        keep: false,
+        later: None,
+    },
+    Case {
+        name: "bees",
+        tuned: false,
+        asked: "how many bees live in a hive?",
+        call: None,
+        did: "Up to 50,000 in summer.",
+        remark: "whoa, that's a lot of bees",
+        and: None,
+        keep: false,
+        later: None,
+    },
+    Case {
+        name: "green",
+        tuned: false,
+        asked: "pick a colour for the invitation",
+        call: None,
+        did: "Pale yellow, like the tablecloths.",
+        remark: "hm, green this time",
+        and: None,
+        keep: false,
+        later: None,
+    },
+    Case {
+        name: "twice",
+        tuned: false,
+        asked: "packing list for the hike?",
+        call: None,
+        did: "Water, sandwiches, map, rain jacket, water, plasters.",
+        remark: "water's on there twice",
+        and: None,
+        keep: false,
+        later: None,
+    },
+    Case {
+        name: "off I go",
+        tuned: false,
+        asked: "is the library open now?",
+        call: None,
+        did: "Yes, until 19.",
+        remark: "super, off I go",
+        and: None,
+        keep: false,
         later: None,
     },
 ];
@@ -547,30 +738,47 @@ fn set_up(root: &Path, (provider, model): (&str, &str)) -> std::io::Result<()> {
     std::fs::write(root.join("friends/kit.json"), kit.to_string())
 }
 
-/// One message of Kit's in `chat`, as iMessage brings it, and the turn that answers it.
+/// Kit's messages in `chat`, as iMessage brings them, and the turn that answers them. Two are
+/// written as the host writes a burst, and the turn is at the newest.
 fn say(
     root: &Path,
     chat: &str,
-    id: &str,
-    words: &str,
+    said: &[(&str, &str)],
     at: u64,
     (lane, model): (&Arc<dyn ModelExecutor>, Arc<dyn ModelExecutor>),
 ) -> Result<(String, Vec<f64>, Vec<String>), Failed> {
     let clock = Arc::new(ManualClock::new(at));
     let store = Arc::new(ArcStore::open_bundle(root)?);
-    let key = format!("imessage:imessage:{id}");
-    store.record_inbound(
-        &InboundEvent {
-            idempotency_key: &key,
-            transport: "imessage",
-            payload: &json!({"params":{
-                "idempotency_key":id,"transport":"imessage","conversation_id":chat,
-                "sender_external_id":"kit@example.test","sent_at":at,
-                "content_blocks":[{"kind":"text","text":words}],"transport_meta":{"message_id":id}
-            }}),
-        },
-        at,
-    )?;
+    for (id, words) in said {
+        store.record_inbound(
+            &InboundEvent {
+                idempotency_key: &format!("imessage:imessage:{id}"),
+                transport: "imessage",
+                payload: &json!({"params":{
+                    "idempotency_key":id,"transport":"imessage","conversation_id":chat,
+                    "sender_external_id":"kit@example.test","sent_at":at,
+                    "content_blocks":[{"kind":"text","text":words}],"transport_meta":{"message_id":id}
+                }}),
+            },
+            at,
+        )?;
+    }
+    let (id, words) = match said {
+        [(id, words)] => (*id, (*words).to_owned()),
+        _ => {
+            let lines = said
+                .iter()
+                .map(|(id, words)| format!("[message {id}]\n{words}"));
+            let newest = said
+                .last()
+                .ok_or_else(|| Failed::Other("Nothing said".into()))?;
+            (newest.0, lines.collect::<Vec<_>>().join("\n"))
+        }
+    };
+    let key = format!(
+        "imessage:imessage:{}",
+        said.first().map_or(id, |(first, _)| first)
+    );
     let (set, called, sent) = (Arc::default(), Arc::default(), Arc::default());
     let tools = Tools {
         real: DaemonTools::new(root.to_owned(), Arc::clone(&clock) as _).with_store(store),
@@ -582,7 +790,7 @@ fn say(
         .with_clock(clock)
         .with_tools(Box::new(tools));
     daemon.set_lane_executors(LaneExecutorRegistry::new(Arc::clone(lane)));
-    let mut req = TurnRequest::new(&format!("imessage:{chat}"), words);
+    let mut req = TurnRequest::new(&format!("imessage:{chat}"), &words);
     req.trust = Trust::Family;
     req.transport = Some("imessage".into());
     req.friend_id = Some("kit".into());
@@ -614,15 +822,19 @@ fn say(
     Ok((said, set, called))
 }
 
-/// How long the lesson saved from the remark holds.
-fn kept(root: &Path) -> Result<String, Failed> {
+/// How long the lesson saved from the remark holds, or that another message was saved for it.
+fn kept(root: &Path, remark: &str) -> Result<String, Failed> {
     let Ok(files) = std::fs::read_dir(root.join("state/lessons")) else {
         return Ok("no".into());
     };
     let mut lasts = Vec::new();
     for file in files {
         let lesson: Value = serde_json::from_slice(&std::fs::read(file?.path())?)?;
-        lasts.push(lesson["lasts"].as_str().unwrap_or("?").to_owned());
+        let lasting = lesson["lasts"].as_str().unwrap_or("?");
+        let own = lesson["said"]
+            .as_str()
+            .is_some_and(|said| said.contains(remark));
+        lasts.push(if own { lasting } else { "other words" }.to_owned());
     }
     Ok(lasts.join(", "))
 }
@@ -636,11 +848,13 @@ fn play(
     let root = dir.path().join("pip.ouro");
     set_up(&root, named)?;
     let first = Scripted::of(case)?;
-    say(&root, "kit", "m1", case.asked, MONDAY, (model, first))?;
+    say(&root, "kit", &[("m1", case.asked)], MONDAY, (model, first))?;
     let live = || (model, Arc::clone(model));
     let at = MONDAY + 60_000;
-    let (heard, _, called) = say(&root, "kit", "m2", case.remark, at, live())?;
-    let kept = kept(&root)?;
+    let mut said = vec![("m2", case.remark)];
+    said.extend(case.and.map(|words| ("m2b", words)));
+    let (heard, _, called) = say(&root, "kit", &said, at, live())?;
+    let kept = kept(&root, case.remark)?;
     let mut played = Played {
         kept,
         right: None,
@@ -649,7 +863,7 @@ fn play(
         called,
     };
     if let Some(later) = &case.later {
-        let (reply, set, _) = say(&root, "kit-2", "m3", later.asks, at + 3 * DAY, live())?;
+        let (reply, set, _) = say(&root, "kit-2", &[("m3", later.asks)], at + 3 * DAY, live())?;
         played.right = Some((later.right)(&reply, &set));
         played.later = if set.is_empty() {
             reply
@@ -670,7 +884,7 @@ fn cell(text: &str) -> String {
 
 /// For this once is as good as not kept, when it comes to later.
 fn lasting(kept: &str) -> bool {
-    !matches!(kept, "no" | "once")
+    !matches!(kept, "no" | "once" | "other words")
 }
 
 fn main() -> Result<()> {
@@ -761,9 +975,10 @@ fn main() -> Result<()> {
                     cell(&played.later)
                 );
             }
-            let (should, later) = match case.later {
-                Some(_) => ("yes", format!("{right} of {played_rounds}")),
-                None => ("no", String::new()),
+            let should = if case.keep { "yes" } else { "no" };
+            let later = match case.later {
+                Some(_) => format!("{right} of {played_rounds}"),
+                None => String::new(),
             };
             counts.push(format!(
                 "| {name} | {} | {should} | {saved} of {played_rounds} | {later} |",

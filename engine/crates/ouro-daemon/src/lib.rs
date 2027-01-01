@@ -281,10 +281,10 @@ const MID_TURN_CHATS: &[(&str, bool, &str)] = &[
     ("voice", false, ""),
 ];
 
-/// Said beside the message it's about, in every turn but a guest's, which can't save a remark.
-/// Only in the instructions, Claude Sonnet 5.5 saved 13 of 25 remarks worth keeping; here, 25 of 25
-/// (`examples/heard_once.rs tuned`, 1 January 2027).
-const REMARK: &str = "First, even if this needs no answer, decide whether it should be remembered. If it puts you right on anything that can come up again (units, an address, whose something is, who decides, how a device works, their style), or says what they loved or found useful, call record_feedback with this message_id. Fixing it here isn't remembering it. Bare thanks, a typo, a change of mind or a detail of this one job doesn't count.";
+/// Said with a person's message, except below Family, whose turns are never shown what was saved.
+/// Left to the tool's own description, no model called it, and the same request in the system
+/// prompt got Claude Sonnet 5.5 to only 13 of 25 remarks (`examples/heard_once.rs`, 1 January 2027).
+const REMARK: &str = "First, even if this needs no answer, decide whether it should be remembered: would knowing it change what you do another time? It would if it puts you right about them, their people, things or ways (units, an address, who decides, how a device works), or if they're glad, relieved or pleased about how you did something. Then call record_feedback with the id of the message that says so. Fixing it here isn't remembering it. Bare thanks, a typo, a change of mind or a detail of this one job doesn't count.";
 
 /// Told in a chat that streams, so the agent's own text is its voice there and `send_message`,
 /// which arrives whole and silences that text, is not.
@@ -7300,9 +7300,6 @@ impl Daemon {
             if let Some(id) = &to.message_id {
                 // What `in_reply_to` takes to answer this message inline.
                 lines.push(format!("message_id: {}", neutralize_turn_context_tags(id)));
-                if !req.trust.is_guest() {
-                    lines.push(REMARK.into());
-                }
             }
         }
         if seen_as_written(req) {
@@ -7422,6 +7419,10 @@ impl Daemon {
     /// message, never in `system`.
     fn turn_evidence_at(&self, req: &TurnRequest, now_ms: u64) -> String {
         let mut evidence = self.volatile_context(req, now_ms);
+        let message = req.reply_to.as_ref().and_then(|to| to.message_id.as_ref());
+        if message.is_some() && !req.trust.is_guest() {
+            push_line(&mut evidence, REMARK);
+        }
         let opened_arc;
         let arc_ref = match self.state.get() {
             Some(s) => Some(s.arc.as_ref()),
