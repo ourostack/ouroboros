@@ -6618,7 +6618,10 @@ fn drive_on(
             unsent,
             wrote,
         };
-        deps.cancel.set_unheard(waits_for_word(cfg, wait.as_ref()));
+        deps.cancel.set_unheard(
+            waits_for_word(cfg, wait.as_ref()),
+            wait.is_some_and(|w| w.joined),
+        );
         let calls_began = Instant::now();
         let ran = process_calls(deps, cfg, batch, &mut breaker).step;
         timer.calls = Some((calls_began.elapsed(), calls.len()));
@@ -7696,7 +7699,7 @@ fn process_calls(
                     .as_ref()
                     .is_some_and(|w| w.reaches_them(&member.call))
             {
-                deps.cancel.set_unheard(false);
+                deps.cancel.set_unheard(false, false);
             }
         }
         i += group.len();

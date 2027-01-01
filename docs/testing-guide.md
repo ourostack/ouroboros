@@ -437,6 +437,10 @@ When a tool's reply has to change what an agent does next, a unit test shows onl
 
 Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in each job's summary. A choice never fails the run. On a pull request that touches it, a stand-in model checks the moments themselves, without the secret.
 
+For a fictional follow-up after “on it”, run `gh workflow run moments.yml --ref <branch> -f play=follow-up-read -f rounds=10`. The first configured live model answers Nora while a real synthetic read runs for 90 seconds. Ten rounds of each arrival order use the actual engine, store and in-process Teams chat: her message arrives during the read, or before the read starts. Reads overlap between isolated rounds; each result must still arrive exactly once. The model sees only `send_message` to the fictional chat and `rest`; no real chat, account or device is touched. Read the summary, not the job colour: every row must show the read freed within five seconds, her answer within fifteen seconds, one answer and one delayed result. It prints the engine commit and synthetic transcripts. A pull request runs one stand-in round of each order, which proves wiring, not live-model acceptance.
+
+After publication, repeat on the branch's moment with `-f release=<published-v2-tag> -f rounds=10`. That builds the moment against the tagged release's engine, without installing it or changing a shared runtime. #6293 stays open until the published release passes all ten rounds of both arrival orders. A missing result or any failed row leaves acceptance unverified; correct the fault and repeat on the newest source and its published release.
+
 - `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
 - `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.
 - `engine/crates/ouro-daemon/examples/on_a_call.rs`: `rest` on a phone call, with the caller still talking, after a goodbye, and after a goodbye when nothing can be spoken.
