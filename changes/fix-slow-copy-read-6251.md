@@ -1,0 +1,1 @@
+The cross-machine slow-read regression now waits for the real late answer without running its simulated clock ahead of the reader. It still holds the read past the reachability interval, takes the reading machine out of reach, and checks that the original answer arrives without a second read or leftover calls.

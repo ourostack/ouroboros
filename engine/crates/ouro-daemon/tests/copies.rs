@@ -9909,8 +9909,8 @@ mod only_one_has {
         let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
         let (held, methods) = (Arc::new(Mutex::new(())), Arc::new(Mutex::new(Vec::new())));
         let (hold, log) = (Arc::clone(&held), Arc::clone(&methods));
-        std::thread::spawn(move || {
-            for stream in imsg.incoming() {
+        let reader = std::thread::spawn(move || {
+            for stream in imsg.incoming().take(2) {
                 let mut stream = stream.unwrap();
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
@@ -9933,6 +9933,10 @@ mod only_one_has {
             said.as_str().unwrap().starts_with("Still reading"),
             "{said}"
         );
+        crate::patience::until("the held read started on mini", || {
+            first.copies.make_calls();
+            !methods.lock().unwrap().is_empty()
+        });
         // Far past the two minutes a read used to have, and what one call to another Mac has.
         for _ in 0..40 {
             w.pass(15 * SECOND, &up);
@@ -9943,8 +9947,28 @@ mod only_one_has {
         w.pass(6 * MINUTE, &[&second]);
         drop(holding);
         w.pass(MINUTE, &up);
-        let asked = asks(&second, "read_chat", input.clone());
-        let said = until_read((&w, &up), &second, &input, asked).unwrap();
+        // The reader and the calls finish in real time. Advancing the clock while waiting can
+        // use up the window for the late answer before either thread has run.
+        let mut asked = Some(asks(&second, "read_chat", input.clone()));
+        let said = crate::patience::until_some("the late read's answer arrives", || {
+            for copy in up {
+                copy.copies.make_calls();
+            }
+            if !asked.as_ref().unwrap().is_finished() {
+                return None;
+            }
+            let said = asked.take().unwrap().join().unwrap();
+            if said.as_ref().is_ok_and(|said| {
+                said.as_str()
+                    .is_some_and(|s| s.starts_with("Still reading"))
+            }) {
+                asked = Some(asks(&second, "read_chat", input.clone()));
+                None
+            } else {
+                Some(said)
+            }
+        })
+        .unwrap();
         let said = said.as_str().unwrap();
         assert!(
             said.starts_with("Read on mini") && said.ends_with("Pat: at six"),
@@ -9952,6 +9976,7 @@ mod only_one_has {
         );
         assert_eq!(*methods.lock().unwrap(), ["chats.list", "messages.history"]);
         assert_eq!(left_of_calls(&w), "");
+        reader.join().unwrap();
     }
 
     #[test]
