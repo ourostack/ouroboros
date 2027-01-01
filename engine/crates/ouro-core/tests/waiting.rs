@@ -565,32 +565,53 @@ fn an_answer_to_news_waits_for_what_a_person_wrote_meanwhile() {
     assert_eq!(history.last().unwrap().text(), "Yes.");
 }
 
+/// A stop is read before news goes out however many harmless lines came first, and however slowly
+/// the model answers.
+#[test]
+fn a_stop_written_while_an_answer_to_news_is_written_again_is_read_before_it_goes_out() {
+    for streaming in [false, true] {
+        for (each, lines) in [(2_000, 1), (2_000, 3), (20_000, 1)] {
+            let mut steps: Vec<_> = (1..=lines + 1)
+                .map(|n| (n * each, says("The code is 4711.")))
+                .collect();
+            steps.push(((lines + 2) * each, says("Not saying it.")));
+            let heard: Vec<u64> = (0..=lines).map(|n| n * each + 500).collect();
+            let (history, _, shown) = run_opened(true, None, streaming, steps, &heard);
+            assert_eq!(history.last().unwrap().text(), "Not saying it.");
+            assert_eq!(shown, if streaming { "Not saying it." } else { "" });
+        }
+    }
+}
+
 /// In a room where somebody writes during every answer, news was never said.
 #[test]
-fn an_answer_to_news_written_again_goes_out_though_somebody_wrote_once_more() {
+fn news_is_said_in_a_room_where_people_never_pause() {
     for streaming in [false, true] {
-        let steps = vec![
-            (10, says("The bridge is closed.")),
-            (20, says("Don't drive: the bridge is closed.")),
-        ];
-        let (history, _, shown) = run_opened(true, None, streaming, steps, &[5, 15]);
-        let told = "Don't drive: the bridge is closed.";
-        let said: Vec<_> = history.iter().map(Message::text).collect();
-        assert_eq!(
-            said,
-            ["goand this", told],
-            "the newest words wait for a turn"
-        );
+        let steps = (1..=20)
+            .map(|n| (n * 2_000, says(&format!("The bridge is closed ({n})."))))
+            .collect();
+        let heard: Vec<u64> = (1..=26).map(|n| n * 800).collect();
+        let (history, _, shown) = run_opened(true, None, streaming, steps, &heard);
+        let told = "The bridge is closed (6).";
+        assert_eq!(history.last().unwrap().text(), told, "12 s after it came");
         assert_eq!(shown, if streaming { told } else { "" });
+    }
+}
 
-        // A booking it was about to make still gives way to them, and the next answer waits again.
-        let steps = vec![
-            (10, says("Shall I book it?")),
-            (20, calls("Booking.", &[("b1", "book", json!({}))])),
-            (30, says("Booked.")),
-            (40, says("Not booking it.")),
-        ];
-        let (history, ran, shown) = run_opened(true, None, streaming, steps, &[5, 15, 25]);
+/// A booking it was let go on with still gives way, and the next answer waits again.
+#[test]
+fn what_an_answer_to_news_does_still_gives_way_in_a_busy_room() {
+    let mut steps: Vec<_> = (1..=5)
+        .map(|n| (n * 2_000, says("Shall I book it?")))
+        .collect();
+    steps.extend([
+        (12_000, calls("Booking.", &[("b1", "book", json!({}))])),
+        (14_000, says("Booked.")),
+        (16_000, says("Not booking it.")),
+    ]);
+    let heard: Vec<u64> = (0..7).map(|n| n * 2_000 + 500).collect();
+    for streaming in [false, true] {
+        let (history, ran, shown) = run_opened(true, None, streaming, steps.clone(), &heard);
         assert!(ran.is_empty(), "{ran:?}");
         assert_eq!(history.last().unwrap().text(), "Not booking it.");
         assert!(!shown.contains("Booked."), "{shown}");
