@@ -136,6 +136,7 @@ fn seed(store: &ArcStore, root: &Path, watch: Option<&str>, id: &str, receipt: &
                 true,
             ),
             true,
+            None,
         )
         .unwrap();
     store

@@ -1677,7 +1677,7 @@ impl ArcStore {
 
     /// Persists one durable execution receipt in `habit_receipts`.
     pub fn record_habit_receipt(&self, receipt: &HabitReceipt) -> Result<u64> {
-        self.save_receipt(receipt, None, None)
+        self.save_receipt(receipt, None, None, None)
     }
 
     /// [`Self::record_habit_receipt`] for the run whose turn is `key`. When that turn `finished`,
@@ -1688,8 +1688,9 @@ impl ArcStore {
         key: &str,
         receipt: &HabitReceipt,
         finished: bool,
+        ended: Option<&Value>,
     ) -> Result<u64> {
-        self.save_receipt(receipt, None, finished.then_some(key))
+        self.save_receipt(receipt, None, finished.then_some(key), ended)
     }
 
     /// Bind the receipt to the scheduler's actual occurrence, including a resumed
@@ -1700,6 +1701,7 @@ impl ArcStore {
         key: &str,
         receipt: &HabitReceipt,
         finished: bool,
+        ended: Option<&Value>,
     ) -> Result<u64> {
         if receipt.kind != "scheduled_task"
             || !key.rsplit_once(':').is_some_and(|(session, due)| {
@@ -1711,7 +1713,7 @@ impl ArcStore {
                 detail: "occurrence does not match task".into(),
             });
         }
-        self.save_receipt(receipt, Some(key), finished.then_some(key))
+        self.save_receipt(receipt, Some(key), finished.then_some(key), ended)
     }
 
     fn save_receipt(
@@ -1719,6 +1721,7 @@ impl ArcStore {
         receipt: &HabitReceipt,
         key: Option<&str>,
         finished: Option<&str>,
+        ended: Option<&Value>,
     ) -> Result<u64> {
         validate_id("habit receipt id", &receipt.id)?;
         let mut stored = receipt.clone();
@@ -1731,7 +1734,7 @@ impl ArcStore {
         }
         self.transaction(|tx| {
             if let Some(key) = finished {
-                crate::journals::complete_if_running(tx, key)?;
+                crate::journals::complete_if_running(tx, key, ended)?;
             }
             tx.put_record(KIND_HABIT_RECEIPTS, &stored.id, &body)
         })
@@ -2560,7 +2563,7 @@ mod tests {
             }
             let receipt = HabitReceipt::new(id, id, "scheduled_task", 1, "completed", 1, "", true);
             store
-                .record_scheduled_receipt(&key, &receipt, finished)
+                .record_scheduled_receipt(&key, &receipt, finished, None)
                 .unwrap();
             let turn = store.turn_attempt(&key).unwrap().unwrap();
             assert_eq!(turn.status.as_str(), expected, "{id}");
@@ -2582,9 +2585,64 @@ mod tests {
         let receipt = HabitReceipt::new("rcpt", "pulse", "habit", 1, "completed", 1, "", true);
         // A second receipt with the same id is refused after the turn was closed.
         store.record_habit_receipt(&receipt).unwrap();
-        assert!(store.record_habit_run(key, &receipt, true).is_err());
+        assert!(store.record_habit_run(key, &receipt, true, None).is_err());
         let turn = store.turn_attempt(key).unwrap().unwrap();
         assert_eq!(turn.status.as_str(), "running");
+    }
+
+    #[test]
+    fn a_runs_receipt_preserves_early_ending_and_settles_failed_messages_it_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for (index, status) in ["loop_broken", "budget_exceeded", "timed_out"]
+            .into_iter()
+            .enumerate()
+        {
+            let failed = format!("failed:{index}");
+            store
+                .record_inbound(
+                    &crate::InboundEvent {
+                        idempotency_key: &failed,
+                        transport: "cli",
+                        payload: &json!({}),
+                    },
+                    1,
+                )
+                .unwrap();
+            store.begin_turn(&failed, 3, 1).unwrap();
+            store.fail_turn(&failed, "interrupted", 3).unwrap();
+            let key = format!("scheduled:early-{index}:1");
+            store
+                .record_inbound(
+                    &crate::InboundEvent {
+                        idempotency_key: &key,
+                        transport: "scheduler",
+                        payload: &json!({"read_failed": [&failed]}),
+                    },
+                    1,
+                )
+                .unwrap();
+            store.begin_turn(&key, 3, 1).unwrap();
+            let ended = json!({"status": status, "text": "not finished"});
+            let receipt = HabitReceipt::new(
+                format!("rcpt-{index}"),
+                format!("early-{index}"),
+                "scheduled_task",
+                1,
+                status,
+                1,
+                "not finished",
+                true,
+            );
+            store
+                .record_scheduled_receipt(&key, &receipt, true, Some(&ended))
+                .unwrap();
+            assert_eq!(store.ended_early(&key).unwrap(), Some(ended));
+            assert_eq!(
+                store.turn_attempt(&failed).unwrap().unwrap().status,
+                crate::TurnStatus::Abandoned
+            );
+        }
     }
 
     #[test]
