@@ -657,6 +657,26 @@ fn news_too_long_for_one_reply_is_said_in_a_room_where_people_never_pause() {
     }
 }
 
+/// A part nobody wrote during still waits for the rest, as in a quiet room.
+#[test]
+fn a_part_of_news_nobody_wrote_during_still_gives_way_to_a_stop() {
+    let mut steps: Vec<_> = (1..=5)
+        .map(|n| (n * 2_000, says("The code is 4711.")))
+        .collect();
+    steps.extend([
+        (12_000, cut("The code ")),
+        (14_000, says("is 4711.")),
+        (16_000, says("Not saying it.")),
+    ]);
+    let mut heard: Vec<u64> = (0..5).map(|n| n * 2_000 + 500).collect();
+    heard.push(12_500);
+    for streaming in [false, true] {
+        let (history, _, shown) = run_opened(true, None, streaming, steps.clone(), &heard);
+        assert_eq!(finished_reply(&history).unwrap(), "Not saying it.");
+        assert_eq!(shown, if streaming { "Not saying it." } else { "" });
+    }
+}
+
 /// In a busy room too, a stop that was there before the model was asked again is read.
 #[test]
 fn a_stop_that_came_before_a_request_was_sent_again_is_read_before_news_goes_out() {
