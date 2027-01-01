@@ -27,6 +27,9 @@ const VOICES: [&str; 10] = [
 ];
 /// The one `sense-voice` speaks with when it's given none.
 const DEFAULT_VOICE: &str = "cedar";
+/// What Twilio asks when the agent can't be reached at all: a page of Twilio's own that has it say
+/// so and hang up. `sense-voice` gives it to numbers that were connected without one.
+pub(super) const FALLBACK: &str = include_str!("../../../../senses/sense-voice/fallback-url.txt");
 /// Where a number Twilio just sold leads until someone sets it.
 const DEMO: &str = "https://demo.twilio.com/";
 
@@ -134,7 +137,6 @@ impl Number<'_> {
     fn is_set(&self, answer: &str) -> bool {
         self.leads_to(answer)
             && self.says("voice_method").eq_ignore_ascii_case("POST")
-            && self.says("voice_fallback_url").is_empty()
             && self.says("voice_receive_mode") != "fax"
     }
 
@@ -165,6 +167,8 @@ struct Own<'a> {
     numbers: serde_json::Map<String, Value>,
     /// Where the agent has answered. An address that was only given may be another agent's.
     used: Vec<String>,
+    /// Where v1 answered its calls.
+    was: Vec<String>,
 }
 
 impl Own<'_> {
@@ -182,6 +186,16 @@ impl Own<'_> {
     /// Whether `number`, one of these, rang the agent before this run.
     fn led_here(&self, number: &Number) -> bool {
         self.used.iter().any(|at| number.leads_to(at))
+    }
+
+    /// Whether `number` has a fallback to leave as it is. One that came with another service
+    /// would have that service answer this agent's callers.
+    fn keeps_fallback(&self, number: &Number) -> bool {
+        let others = number.rings().is_some()
+            && !number.leads_to(self.answer)
+            && !self.led_here(number)
+            && !self.was.iter().any(|at| number.leads_to(at));
+        !others && !number.says("voice_fallback_url").is_empty()
     }
 }
 
@@ -370,10 +384,13 @@ impl Connect<'_> {
         let mut used = words(&halfway["used"]);
         // A run that stopped halfway may have been given an address that isn't this agent's.
         used.extend(had.filter(|_| before.is_none()));
+        let mut was = words(&given["was"]);
+        was.extend(words(&halfway["was"]));
         let mut own = Own {
             answer: &answer,
             numbers: halfway["numbers"].as_object().cloned().unwrap_or_default(),
             used,
+            was,
         };
         // Only an account whose numbers led here has any that stop getting in.
         let mut accounts = words(&halfway["accounts"]);
@@ -390,7 +407,7 @@ impl Connect<'_> {
                 left.join(" or ")
             ),
         };
-        let mut numbers = self.numbers(&all, line, &own, &words(&given["was"]), anew)?;
+        let mut numbers = self.numbers(&all, line, &own, anew)?;
         // One that only rings the address given now may be another agent's, if that is mistyped.
         let settled = |n: &&Number| line.number.is_some() || !n.leads_to(&answer) || own.knows(n);
         let settled = numbers[..1].iter().filter(settled);
@@ -518,7 +535,8 @@ impl Connect<'_> {
 
         // From here on the job no longer tells where the number leads, nor the keychain which
         // secrets the sense runs with. A run that stops halfway leaves this for the next one.
-        let mut halfway = json!({"numbers": own.numbers, "used": own.used, "accounts": accounts});
+        let mut halfway =
+            json!({"numbers": own.numbers, "used": own.used, "was": own.was, "accounts": accounts});
         // A write that fails must not lose what an earlier run noted.
         let fresh = self.own().join("unfinished.json.new");
         let note = |halfway: &Value, again: String| {
@@ -644,7 +662,7 @@ impl Connect<'_> {
             halfway["accounts"] = json!(accounts);
             note(&halfway, self.again()).map_err(stopped)?;
         }
-        let point = |n: &&Number| self.point(&twilio, n, &answer).err();
+        let point = |n: &&Number| self.point(&twilio, n, &own).err();
         let failed: Vec<(String, bool)> = unset.iter().filter_map(point).collect();
         if !failed.is_empty() {
             // Nothing of an account whose every number was refused has led here.
@@ -812,7 +830,6 @@ impl Connect<'_> {
         all: &'v Value,
         line: &Line,
         own: &Own,
-        was: &[String],
         anew: bool,
     ) -> Result<Vec<Number<'v>>, Stop> {
         let asked = line.number;
@@ -841,7 +858,7 @@ impl Connect<'_> {
                 if self.bringing.is_some() {
                     return None;
                 }
-                match was.iter().find(|w| all.iter().any(|n| n.leads_to(w))) {
+                match own.was.iter().find(|w| all.iter().any(|n| n.leads_to(w))) {
                     Some(was) => only(&|n| n.leads_to(was)),
                     None => only(&|n| n.rings().is_none()),
                 }
@@ -901,9 +918,10 @@ impl Connect<'_> {
         Ok(numbers)
     }
 
-    /// Has Twilio send the calls to `number` to `answer`, and reads back that it does. Otherwise
-    /// what went wrong, and whether Twilio surely didn't.
-    fn point(&self, twilio: &Twilio, number: &Number, answer: &str) -> Result<(), (String, bool)> {
+    /// Has Twilio send the calls to `number` to where `own` answers, and reads back that it does.
+    /// Otherwise what went wrong, and whether Twilio surely didn't.
+    fn point(&self, twilio: &Twilio, number: &Number, own: &Own) -> Result<(), (String, bool)> {
+        let answer = own.answer;
         let name = number.name();
         let not = |problem: String| (format!("{name} doesn't lead to it: {problem}"), true);
         let unknown = |problem: String| {
@@ -920,11 +938,13 @@ impl Connect<'_> {
         for (key, field) in [
             ("voice_application_sid", "VoiceApplicationSid"),
             ("trunk_sid", "TrunkSid"),
-            ("voice_fallback_url", "VoiceFallbackUrl"),
         ] {
             if !number.says(key).is_empty() {
                 form.push((field, ""));
             }
+        }
+        if !own.keeps_fallback(number) {
+            form.push(("VoiceFallbackUrl", FALLBACK.trim()));
         }
         let path = format!("/IncomingPhoneNumbers/{}.json", number.says("sid"));
         twilio

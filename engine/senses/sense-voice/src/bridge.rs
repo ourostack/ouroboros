@@ -49,6 +49,10 @@ pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gpt-4o-transcribe";
 pub const TWILIO_API_BASE: &str = "https://api.twilio.com";
 pub const OPENAI_API_BASE: &str = "https://api.openai.com";
 
+/// A page of Twilio's own, which has it tell the caller that the agent can't talk, and hang up.
+/// `ouro-v2 senses --connect voice` gives it to the numbers it connects.
+pub const FALLBACK_URL: &str = include_str!("../fallback-url.txt");
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REST_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often one sentence is asked for before the caller hears any of it. `gpt-4o-mini-tts` answers
@@ -1098,6 +1102,36 @@ fn caller_id(cfg: &BridgeConfig, answer_url: &str) -> Result<String, RpcError> {
                 format!("no number on the Twilio account sends its calls to {answer_url}; set one number's voice webhook there and calls go out from it"),
             )
         })
+}
+
+/// Gives the account's numbers whose calls come to `answer_url` a fallback, [`FALLBACK_URL`], and
+/// says how many it gave one. Twilio asks that when this sense can't be reached. One that is set
+/// already may be the owner's, so it stays.
+pub fn set_fallbacks(cfg: &BridgeConfig, answer_url: &str) -> Result<usize, RpcError> {
+    let req = ureq::get(&twilio_url(cfg, "/IncomingPhoneNumbers.json?PageSize=1000"));
+    let numbers = twilio(cfg, req, None, "the list of the account's numbers")?;
+    // Twilio sends null for some settings that are empty.
+    let none = |n: &Value, key: &str| n[key].as_str().unwrap_or_default().is_empty();
+    let lacking = numbers["incoming_phone_numbers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| n["voice_url"].as_str() == Some(answer_url))
+        // With either, Twilio looks at neither address of the number.
+        .filter(|n| none(n, "voice_application_sid") && none(n, "trunk_sid"))
+        .filter(|n| none(n, "voice_fallback_url"))
+        .filter_map(|n| n["sid"].as_str());
+    let mut set = 0;
+    for sid in lacking {
+        let req = ureq::post(&twilio_url(
+            cfg,
+            &format!("/IncomingPhoneNumbers/{sid}.json"),
+        ));
+        let form = [("VoiceFallbackUrl", FALLBACK_URL.trim())];
+        twilio(cfg, req, Some(&form), "a fallback for the agent's number")?;
+        set += 1;
+    }
+    Ok(set)
 }
 
 /// The model socket: plain for a local `ws://` peer, TLS for the real ones.

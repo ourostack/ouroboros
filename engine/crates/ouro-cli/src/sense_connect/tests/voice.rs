@@ -1,5 +1,6 @@
-use super::super::voice::{Line, OPENAI_ACCOUNT, TWILIO_ACCOUNT, VOICE, rings};
+use super::super::voice::{FALLBACK, Line, OPENAI_ACCOUNT, TWILIO_ACCOUNT, VOICE, rings};
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SID: &str = "ACaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const AUTH: &str = "t0k-right";
@@ -38,6 +39,8 @@ pub(super) struct Phones {
     numbers: Arc<Mutex<Vec<Value>>>,
     /// What OpenAI was asked to say.
     spoken: Arc<Mutex<Vec<Value>>>,
+    /// How often a number was set.
+    posts: Arc<AtomicUsize>,
     pub(super) mac: Mac,
 }
 
@@ -54,6 +57,8 @@ impl Phones {
         let shared = numbers.clone();
         let spoken = Arc::new(Mutex::new(vec![]));
         let said = spoken.clone();
+        let posts = Arc::new(AtomicUsize::new(0));
+        let posted = posts.clone();
         std::thread::spawn(move || {
             for mut request in server.incoming_requests() {
                 let mut body = String::new();
@@ -100,6 +105,7 @@ impl Phones {
                     Some(path) if who == basic => {
                         let own = |n: &&mut Value| path.contains(n["sid"].as_str().unwrap());
                         let number = numbers.iter_mut().find(own).unwrap();
+                        posted.fetch_add(usize::from(!body.is_empty()), Ordering::SeqCst);
                         for pair in body.split('&').filter(|_| takes && !body.is_empty()) {
                             let (key, value) = pair.split_once('=').unwrap();
                             let key = match key {
@@ -111,6 +117,8 @@ impl Phones {
                                 _ => "voice_receive_mode",
                             };
                             let value = value.replace("%3A", ":").replace("%2F", "/");
+                            let value = value.replace("%3F", "?").replace("%3D", "=");
+                            let value = value.replace("%25", "%");
                             number[key] = json!(value);
                         }
                         (200, number.clone())
@@ -131,6 +139,7 @@ impl Phones {
         Self {
             numbers,
             spoken,
+            posts,
             mac,
         }
     }
@@ -151,6 +160,10 @@ impl Phones {
 
     pub(super) fn now(&self, at: usize) -> Value {
         self.numbers.lock().unwrap()[at].clone()
+    }
+
+    fn posts(&self) -> usize {
+        self.posts.load(Ordering::SeqCst)
     }
 
     fn called(&self, what: &str) -> usize {
@@ -198,6 +211,7 @@ fn a_new_number_ends_answered_by_the_agent() {
     assert_eq!(phones.mac.kept(OPENAI_ACCOUNT).as_deref(), Some(KEY));
     assert_eq!(phones.now(1)["voice_url"], ANSWER);
     assert_eq!(phones.now(1)["voice_method"], "POST");
+    assert_eq!(phones.now(1)["voice_fallback_url"], FALLBACK.trim());
     let agent = std::fs::read_to_string(phones.mac.bundle().join("agent.json")).unwrap();
     assert!(agent.contains("\"voice\""), "{agent}");
 }
@@ -475,13 +489,62 @@ fn a_number_that_rings_elsewhere_is_only_taken_when_named() {
     let now = phones.now(1);
     assert_eq!(now["voice_url"], ANSWER);
     assert_eq!(now["voice_application_sid"], "");
-    assert_eq!(now["voice_fallback_url"], "");
+    assert_eq!(now["voice_fallback_url"], FALLBACK.trim());
     assert!(
         phones.now(0)["voice_url"]
             .as_str()
             .unwrap()
             .contains("shop")
     );
+}
+
+#[test]
+fn a_fallback_the_owner_set_stays_and_is_no_reason_to_set_the_number_again() {
+    const OWNERS: &str = "https://owner.example.com/oops";
+    const V1: &str = "https://old.example.com/incoming";
+    for rings in ["", V1] {
+        let set = json!({"voice_url": rings, "voice_fallback_url": OWNERS});
+        let phones = Phones::new(vec![number(1, set)]);
+        let listen = free();
+        let given = json!({"twilioToken": AUTH, "openaiKey": KEY, "was": [V1]}).to_string();
+        let (state, said) = phones.connect(&given, &line(&listen));
+        assert_eq!(state, "done", "{said}");
+        assert_eq!(phones.now(0)["voice_url"], ANSWER);
+        assert_eq!(phones.now(0)["voice_fallback_url"], OWNERS);
+        assert_eq!(phones.posts(), 1);
+
+        let (state, said) = phones.connect("", &line(&listen));
+        assert_eq!(state, "done", "{said}");
+        assert_eq!(phones.posts(), 1, "{said}");
+
+        let moved = Line {
+            public: Some("https://new.example.com"),
+            ..line(&listen)
+        };
+        let (state, said) = phones.connect("", &moved);
+        assert_eq!(state, "done", "{said}");
+        assert_eq!(phones.posts(), 2);
+        assert_eq!(phones.now(0)["voice_fallback_url"], OWNERS);
+    }
+}
+
+#[test]
+fn a_move_from_v1_that_stopped_halfway_still_keeps_the_owners_fallback() {
+    const OWNERS: &str = "https://owner.example.com/oops";
+    const V1: &str = "https://old.example.com/incoming";
+    let set = json!({"voice_url": V1, "voice_fallback_url": OWNERS});
+    let mut phones = Phones::new(vec![number(1, set)]);
+    let listen = free();
+    let given = json!({"twilioToken": AUTH, "openaiKey": KEY, "was": [V1]}).to_string();
+    phones.mac.tunnel = false;
+    let (state, said) = phones.connect(&given, &line(&listen));
+    assert_ne!(state, "done", "{said}");
+    assert_eq!(phones.now(0)["voice_url"], V1);
+    phones.mac.tunnel = true;
+    let (state, said) = phones.connect("", &line(&listen));
+    assert_eq!(state, "done", "{said}");
+    assert_eq!(phones.now(0)["voice_url"], ANSWER);
+    assert_eq!(phones.now(0)["voice_fallback_url"], OWNERS);
 }
 
 #[test]
