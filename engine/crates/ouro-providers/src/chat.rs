@@ -444,6 +444,8 @@ pub struct ChatDecoder {
     flushed: bool,
     usage: Option<ouro_core::exec::Usage>,
     saw_calls: bool,
+    /// What the model has written of its refusal so far.
+    refusing: Option<String>,
     done: bool,
 }
 
@@ -506,9 +508,16 @@ impl ChatDecoder {
 }
 
 impl Decoder for ChatDecoder {
+    fn refusing(&self) -> Option<ModelError> {
+        self.refusing.as_deref().map(crate::wire::refused)
+    }
+
     fn on_event(&mut self, ev: &SseEvent) -> Result<Vec<ModelEvent>, ModelError> {
         if ev.is_done() {
-            return self.tail();
+            return match self.refusing() {
+                Some(refusal) => Err(refusal),
+                None => self.tail(),
+            };
         }
         let v = parse_json(&ev.data)?;
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
@@ -541,11 +550,23 @@ impl Decoder for ChatDecoder {
         {
             return Err(error);
         }
-        if [&delta["refusal"], &choice["message"]["refusal"]]
-            .iter()
-            .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
-        {
-            return Err(ModelError::Refused("refusal".into()));
+        let written = |v: &Value| {
+            let words = v.as_str().unwrap_or_default();
+            (!words.is_empty() && (self.refusing.is_some() || !words.trim().is_empty()))
+                .then(|| words.to_string())
+        };
+        if let Some(words) = written(&choice["message"]["refusal"]) {
+            return Err(crate::wire::refused(&words));
+        }
+        let more = written(&delta["refusal"]);
+        if let Some(words) = &more {
+            self.refusing.get_or_insert_default().push_str(words);
+        }
+        if let Some(refusal) = self.refusing() {
+            return match more.is_some() && choice["finish_reason"].is_null() {
+                true => Ok(out),
+                false => Err(refusal),
+            };
         }
         if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
             out.push(ModelEvent::TextDelta(t.to_string()));

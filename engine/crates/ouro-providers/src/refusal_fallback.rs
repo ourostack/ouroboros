@@ -123,6 +123,12 @@ fn is_of_family(id: &str, family: &str) -> bool {
     words.eq(family.split('-'))
 }
 
+/// The refusal that stands, with what the model that gave it said.
+fn in_its_words(category: String, by: Option<&TriedModel>) -> ModelError {
+    let said = by.and_then(|t| t.said.as_deref()).unwrap_or_default();
+    ModelError::Refused(ouro_core::Refusal::from(category).saying(said))
+}
+
 /// `answer` to `request`, whose refusal names the next model that may take it over. `offered` is
 /// what the provider lists, or `None` when that isn't known.
 pub(crate) fn naming_fallback(
@@ -139,14 +145,14 @@ pub(crate) fn naming_fallback(
     let named = move |error| {
         let mut tried = before.as_ref().map_or_else(Vec::new, |f| f.tried.clone());
         let first = tried.first().map(|t| t.outcome.clone());
-        let outcome = match (&error, &first) {
-            (ModelError::Refused(category), _) => category.clone(),
+        let (outcome, said) = match (&error, &first) {
+            (ModelError::Refused(why), _) => (why.to_string(), why.said().map(str::to_owned)),
             (
                 ModelError::UnsupportedModel(_)
                 | ModelError::InvalidRequest(_)
                 | ModelError::ContextOverflow(_),
                 Some(_),
-            ) if handed_over => TriedModel::NOT_ASKED.into(),
+            ) if handed_over => (TriedModel::NOT_ASKED.to_string(), None),
             _ => return error,
         };
         let refused = outcome != TriedModel::NOT_ASKED;
@@ -161,10 +167,11 @@ pub(crate) fn naming_fallback(
         tried.push(TriedModel {
             model: asked,
             outcome: outcome.clone(),
+            said,
         });
         cancel.set_models_tried(tried.clone());
         if refused && !may_go_on(&outcome) && !(others_turn && names_no_category(&outcome)) {
-            return ModelError::Refused(outcome);
+            return in_its_words(outcome, tried.last());
         }
         let is_new = |id: &str| !tried.iter().any(|t| plain(&t.model) == plain(id));
         let barred = |id: &str| never.contains(&plain(id));
@@ -194,6 +201,7 @@ pub(crate) fn naming_fallback(
                 .map(|name| TriedModel {
                     model: (*name).into(),
                     outcome: TriedModel::NOT_LISTED.into(),
+                    said: None,
                 })
                 .collect();
             tried.extend(missing);
@@ -210,7 +218,7 @@ pub(crate) fn naming_fallback(
                     then,
                 }),
             },
-            true => ModelError::Refused(category),
+            true => in_its_words(category, tried.first()),
         }
     };
     match answer {

@@ -380,6 +380,10 @@ impl Decoder for MiniMaxDecoder {
         Ok(self.sort(events))
     }
 
+    fn refusing(&self) -> Option<ModelError> {
+        self.chat.refusing()
+    }
+
     fn done(&self) -> bool {
         self.chat.done()
     }

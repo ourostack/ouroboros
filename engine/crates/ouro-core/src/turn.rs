@@ -6065,7 +6065,8 @@ fn record_block(
         if tried.is_empty() {
             tried.push(crate::exec::TriedModel {
                 model: cfg.model.clone(),
-                outcome: category.clone(),
+                outcome: category.to_string(),
+                said: category.said().map(str::to_owned),
             });
         }
     }
@@ -6711,7 +6712,7 @@ fn after_a_stand_in(
     deps.cancel.set_models_tried(tried);
     match next {
         Some(next) => take_over(deps, cfg, fallback, category, next),
-        None => Err(ModelError::Refused(category).into()),
+        None => Err(ModelError::Refused(category.into()).into()),
     }
 }
 
@@ -6726,7 +6727,7 @@ fn take_over(
 ) -> Result<crate::exec::ModelFallback, TurnError> {
     // Each model is asked once, so this ends.
     if (fallback.as_ref()).is_some_and(|(last, _)| to.tried.len() <= last.tried.len()) {
-        return Err(ModelError::Refused(category).into());
+        return Err(ModelError::Refused(category.into()).into());
     }
     deps.telemetry.emit(
         event(deps, cfg, "refusal_fallback", Level::Warn)

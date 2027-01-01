@@ -2096,7 +2096,9 @@ fn a_job_refused_after_a_yes_is_not_put_to_a_model_again() {
     let w = approval_world(model(move |_, request| {
         if has_result(request) {
             counted.fetch_add(1, Ordering::SeqCst);
-            Err(ModelError::Refused("cyber".into()))
+            Err(ModelError::Refused(
+                ouro_core::Refusal::from("cyber").saying("Whose table is this?"),
+            ))
         } else {
             Ok(call("reserve", "reserve", json!({})))
         }
@@ -2114,6 +2116,7 @@ fn a_job_refused_after_a_yes_is_not_put_to_a_model_again() {
     for part in [
         "the model refused its turn",
         "its category `cyber`",
+        "in its own words: “Whose table is this?”",
         "Finished in that turn: `reserve` (1).",
         "What it was told and didn't act on (1) is kept",
     ] {
@@ -2904,7 +2907,9 @@ fn a_chats_own_turn_says_what_came_of_the_job_it_handed_off() {
 #[test]
 fn a_refused_job_names_its_card_and_what_it_had_finished() {
     let w = world(model(|_, request| match has_result(request) {
-        true => Err(ModelError::Refused("cyber".into())),
+        true => Err(ModelError::Refused(
+            ouro_core::Refusal::from("cyber").saying("Whose sign-in is this?"),
+        )),
         false => Ok(call("look", "list_scheduled_tasks", json!({}))),
     }));
     let mut job = comparison();
@@ -2916,6 +2921,7 @@ fn a_refused_job_names_its_card_and_what_it_had_finished() {
     for part in [
         "Part of: trips/lisbon",
         "its category `cyber`",
+        "blocked, category cyber, in its own words: “Whose sign-in is this?”. Nobody is left to ask.",
         "Finished in that turn: `list_scheduled_tasks` (1).",
         &format!("`scheduled:{id}` show what is left"),
     ] {
@@ -2923,6 +2929,45 @@ fn a_refused_job_names_its_card_and_what_it_had_finished() {
     }
     for refused in ["Compare tram A", "Compare the two trams"] {
         assert!(!sent[0].contains(refused), "{}", sent[0]);
+    }
+}
+
+/// The third one's yes isn't everyone's: whoever waits for the job also hears the second one's no.
+#[test]
+fn a_job_that_a_third_model_finished_says_why_the_second_one_refused() {
+    let w = world(model(|_, request| {
+        let asked = match &request.fallback {
+            None => 1,
+            Some(f) if f.to == "b" => 2,
+            Some(_) => return Ok(say("Tram A is cheaper.")),
+        };
+        let tried = |model: &str, said: Option<&str>| ouro_core::TriedModel {
+            model: model.into(),
+            outcome: "cyber".into(),
+            said: said.map(str::to_owned),
+        };
+        let tried = [tried("a", None), tried("b", Some("Whose sign-in is this?"))];
+        Err(ModelError::RefusedForNow {
+            category: "cyber".into(),
+            fallback: Box::new(ouro_core::ModelFallback {
+                from: "a".into(),
+                to: ["b", "c"][asked - 1].into(),
+                answered: false,
+                tried: tried[..asked].to_vec(),
+                then: Vec::new(),
+            }),
+        })
+    }));
+    w.hand_off(&comparison());
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    for part in [
+        "Tram A is cheaper.",
+        "Answered by C",
+        "B: blocked, category cyber, in its own words: “Whose sign-in is this?”",
+    ] {
+        assert!(sent[0].contains(part), "{part}: {}", sent[0]);
     }
 }
 

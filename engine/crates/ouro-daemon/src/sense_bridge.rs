@@ -292,7 +292,8 @@ fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnRep
             reason: report
                 .refusal_code
                 .clone()
-                .unwrap_or_else(|| "refusal".into()),
+                .map_or("refusal".into(), ouro_core::Refusal::from)
+                .of_all(&report.models_tried),
             already_sent: wrote_to(&report, to),
         },
         "cancelled" => TurnReply::Silent,
