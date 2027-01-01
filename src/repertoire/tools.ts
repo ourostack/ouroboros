@@ -14,10 +14,10 @@ import { emitNervesEvent } from "../nerves/runtime";
 import { redactString } from "../nerves/redact";
 import type { ProviderCapability } from "../heart/core";
 import { guardInvocation } from "./guardrails";
-import { hiddenError, valueHider } from "./hidden-values";
+import { hiddenError, RESULT_WITHHELD, valueHider, type ValueHider } from "./hidden-values";
 import { guestCallRefusal, guestMayUse, guestToolRefusal, isGuest, isOwnTurn } from "./guest-tools";
-import { getAgentRoot } from "../heart/identity";
-import { productToolDefinitions, productTools, productToolSelection, isRelationshipProfile } from "../heart/product/active"
+import { getAgentName, getAgentRoot } from "../heart/identity";
+import { productResultNote, productToolDefinitions, productTools, productToolSelection, isRelationshipProfile } from "../heart/product/active"
 import type { ProductToolSelectionContext } from "../heart/product/types"
 import { releaseReservedCommerceAuthority, reserveCommerceAuthority } from "../commerce/store";
 import { surfaceToolDefinition } from "./tools-surface";
@@ -593,6 +593,24 @@ export async function preflightToolCall(name: string, args: Record<string, strin
   }
 }
 
+/** Asks the product about a call that is about to run. What comes back hands its note to whoever writes the agent's message. */
+function watchForNote(name: string, args: Record<string, string>, ctx: ToolContext | undefined, hider: ValueHider): () => void {
+  const attach = ctx?.attachResultNote
+  if (!attach) return () => {}
+  let agentName: string
+  try {
+    agentName = ctx.agentName ?? getAgentName()
+  } catch {
+    return () => {} // A caller without an agent has no product.
+  }
+  const noteOf = productResultNote(agentName, () => ctx.agentRoot ?? getAgentRoot(agentName), { name, args }, (text) => hider.reread().hide(text))
+  return () => {
+    const note = noteOf()
+    const shown = note && hider.reread().hide(note)
+    if (shown && shown !== RESULT_WITHHELD) attach(shown)
+  }
+}
+
 export async function executeTool(
   name: string,
   args: Record<string, string>,
@@ -644,6 +662,8 @@ export async function executeTool(
   // An MCP tool runs its own owner, argument and connection checks inside its handler; it says when the call goes out.
   if (!def.mcpBinding) await toolContext?.beforeHandler?.()
   const hider = valueHider(toolContext)
+  const attachNote = watchForNote(name, args, toolContext, hider)
+  let ran = true
   try {
     const result = await (executor ? executor(name, args, toolContext) : def.handler(args, toolContext));
     emitNervesEvent({
@@ -654,6 +674,7 @@ export async function executeTool(
     });
     return { kind: "handler_succeeded", text: hider.reread().hide(result) };
   } catch (thrown) {
+    ran = !(thrown instanceof McpCallRejectedError)
     const error = hiddenError(thrown, hider.reread())
     const text = error instanceof Error ? error.message : String(error)
     emitNervesEvent({
@@ -671,6 +692,7 @@ export async function executeTool(
       text: text.slice(0, 2000), error,
     };
   } finally {
+    if (ran) attachNote()
     if (commerceReservation?.ok && guardContext.agentRoot) {
       try {
         releaseReservedCommerceAuthority({

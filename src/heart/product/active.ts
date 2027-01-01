@@ -6,7 +6,7 @@ import type { ToolDefinition } from "../../repertoire/tools-base"
 import type {
   ProductStandingPolicy,
   OuroProduct, ProductAcceptanceMarker, ProductTelegramAcceptance, ProductEventSource, ProductPrivilegedEventKind, ProductNotice, ProductIntroduction, ProductOwnerReply, ProductOwnerSession, ProductHabit, ProductSense, ProductSenseReadiness, ProductSenseReadinessInput, ProductSenses, ProductStatusInput, ProductTelegramGateway, ProductTelegramGatewayInput,
-  ProductHiddenValue, ProductRelationshipRole, ProductToolSelectionInput, ProductTools, ProductTurnContracts, ProductTurnContractsInput, ProductTurnContext, ProductTurnContextInput,
+  ProductHiddenValue, ProductRelationshipRole, ProductToolCall, ProductToolSelectionInput, ProductTools, ProductTurnContracts, ProductTurnContractsInput, ProductTurnContext, ProductTurnContextInput,
 } from "./types"
 
 const RELATIONSHIP_ROLES: readonly ProductRelationshipRole[] = ["owner", "household", "event", "agentPeer"]
@@ -251,6 +251,30 @@ export function productHiddenValues(agentName: string, homeOf: () => string): re
     hookFailed(product, "tools.hiddenValues", agentName, error instanceof Error ? error.name : "not an Error", "the product's saved values couldn't be read, so a tool's output is held back")
     throw error
   }
+}
+
+/**
+ * Lets the product look before a call this agent makes, and gives back what asks for its note after it. A throw costs only the
+ * note. `hide` takes the saved keys out of the error, which can quote a file.
+ */
+export function productResultNote(agentName: string, homeOf: () => string, call: Pick<ProductToolCall, "name" | "args">, hide: (text: string) => string): () => string | undefined {
+  const product = productFor(agentName)
+  const quietly = <T>(ask: () => T): T | undefined => {
+    try {
+      return ask()
+    } catch (error) {
+      hookFailed(product!, "tools.resultNote", agentName, hide(error instanceof Error ? error.message : String(error)), "the product's note on a tool's result failed, so the agent gets the result without it")
+      return undefined
+    }
+  }
+  const only = <T>(kind: "function" | "string", value: T): T => {
+    if (!value || typeof value === kind) return value
+    // It may be a promise, and one that fails with nobody listening would end the process.
+    void Promise.resolve(value).catch(() => undefined)
+    throw new Error(`it gave back something other than a ${kind}`)
+  }
+  const after = quietly(() => only("function", product?.tools?.resultNote?.({ agentName, agentRoot: homeOf(), name: call.name, args: { ...call.args } })))
+  return () => after && quietly(() => only("string", after()))
 }
 
 /** The sections the product adds to `query_active_work` for this agent (J7), or null when it adds none. A rejection fails the call. */
