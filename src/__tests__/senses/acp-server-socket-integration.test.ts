@@ -2,7 +2,7 @@ import { PassThrough } from "node:stream"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import { createFrontendApprovalRuntime } from "../../heart/frontend-approval-runtime"
 import { FrontendSessionService } from "../../heart/frontend-session-service"
@@ -26,12 +26,11 @@ function collect(output: PassThrough) {
 }
 
 async function waitFor(messages: any[], predicate: (message: any) => boolean): Promise<any> {
-  for (let attempt = 0; attempt < 100; attempt++) {
+  return vi.waitFor(() => {
     const found = messages.find(predicate)
-    if (found) return found
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-  throw new Error("ACP integration message did not arrive")
+    if (!found) throw new Error("ACP integration message did not arrive")
+    return found
+  }, { interval: 5 })
 }
 
 describe("Ouro ACP server socket integration", () => {

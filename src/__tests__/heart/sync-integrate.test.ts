@@ -476,10 +476,7 @@ describe("bundle sync merges and never rebases or stashes", () => {
       const term = kills.find((k) => k.sig === "SIGTERM")
       return term ? kills.filter((k) => k.pid === term.pid) : []
     }
-    const waitForKills = async (): Promise<void> => {
-      const deadline = Date.now() + 5000
-      while (mine().length < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50))
-    }
+    const waitForKills = () => vi.waitFor(() => expect(mine().length).toBeGreaterThanOrEqual(2))
     try {
       const result = await fetchRemote(agent, CONFIG)
       expect(result.ok).toBe(false)

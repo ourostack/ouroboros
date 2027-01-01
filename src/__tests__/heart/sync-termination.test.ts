@@ -33,14 +33,6 @@ function alive(pid: number): boolean {
   }
 }
 
-async function waitFor(check: () => boolean, ms = 10_000): Promise<void> {
-  const deadline = Date.now() + ms
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error("timed out waiting")
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  }
-}
-
 /** A bundle whose push hangs on the remote side, recording the hanging process. */
 function setup(name = "butler", { ignoreTerm = false } = {}): { agent: string; remote: string; started: string; gate: string } {
   const remote = path.join(root, `${name}-remote.git`)
@@ -122,7 +114,7 @@ describe("signals during a sync", () => {
     })
     let group: { pid: number; pgid: number } | undefined
     try {
-      await waitFor(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
+      await vi.waitUntil(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
       group = hanging(started)
       expect(group.pgid).not.toBe(child.pid)
       expect(fs.existsSync(path.join(agent, ".git", "ouro-sync.lock"))).toBe(true)
@@ -133,7 +125,7 @@ describe("signals during a sync", () => {
       expect(exit).toEqual({ code: null, signal: "SIGTERM" })
       expect(fs.existsSync(path.join(agent, ".git", "ouro-sync.lock"))).toBe(false)
       // The group can outlive its leader for a moment (a killed child waits to be reaped), so wait for both.
-      await waitFor(() => !alive(group!.pid) && !alive(-group!.pgid), 5_000)
+      await vi.waitUntil(() => !alive(group!.pid) && !alive(-group!.pgid))
       expect(alive(group.pid)).toBe(false)
       expect(alive(-group.pgid)).toBe(false)
       expect(git(remote, ["--git-dir", remote, "rev-parse", "main"])).toBe(before)
@@ -149,10 +141,11 @@ describe("signals during a sync", () => {
     const { agent, remote, started, gate } = setup()
     const before = git(remote, ["--git-dir", remote, "rev-parse", "main"])
     const done = path.join(root, "graceful-done")
+    const finish = path.join(root, "graceful-finish")
     const script = [
       `const fs = require("fs")`,
       `const sync = require(${JSON.stringify(syncBundle)})`,
-      `process.once("SIGTERM", () => { setTimeout(() => { fs.writeFileSync(${JSON.stringify(done)}, "ok"); process.exit(0) }, 300) })`,
+      `process.once("SIGTERM", () => { setInterval(() => { if (!fs.existsSync(${JSON.stringify(finish)})) return; fs.writeFileSync(${JSON.stringify(done)}, "ok"); process.exit(0) }, 20) })`,
       `const result = sync.postTurnPush(${JSON.stringify(agent)}, { enabled: true, remote: "origin" }, "butler")`,
       `if (!result.ok || !result.push) process.exit(3)`,
       `setInterval(() => {}, 1000)`,
@@ -163,13 +156,14 @@ describe("signals during a sync", () => {
     })
     let group: { pid: number; pgid: number } | undefined
     try {
-      await waitFor(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
+      await vi.waitUntil(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
       group = hanging(started)
 
       child.kill("SIGTERM")
-      // Synchronously at the signal: the git group is killed and the lock released,
-      // before the graceful handler's 300 ms are up.
-      await waitFor(() => !alive(group!.pid), 250)
+      // At the signal: the git group is killed while the graceful handler still waits for `finish`.
+      // The group can outlive its leader for a moment, so wait for both.
+      await vi.waitUntil(() => !alive(group!.pid) && !alive(-group!.pgid))
+      fs.writeFileSync(finish, "")
       const exit = await exited
 
       expect(exit).toEqual({ code: 0, signal: null })
@@ -193,7 +187,7 @@ describe("signals during a sync", () => {
     try {
       const result = postTurnPush(agent, { enabled: true, remote: "origin" }, "butler")
       expect(result.ok).toBe(true)
-      await waitFor(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
+      await vi.waitUntil(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
       group = hanging(started)
 
       process.emit("SIGTERM", "SIGTERM")
@@ -201,7 +195,7 @@ describe("signals during a sync", () => {
       expect(fs.existsSync(path.join(agent, ".git", "ouro-sync.lock"))).toBe(false)
       const pushed = await result.push!
       expect(pushed.ok).toBe(false)
-      await waitFor(() => !alive(group!.pid), 5_000)
+      await vi.waitUntil(() => !alive(group!.pid))
       // The guard is gone once nothing is held.
       expect(process.listeners("SIGTERM")).toEqual(listenersBefore)
     } finally {
@@ -216,7 +210,7 @@ describe("signals during a sync", () => {
     let group: { pid: number; pgid: number } | undefined
     try {
       const result = postTurnPush(agent, { enabled: true, remote: "origin" }, "butler")
-      await waitFor(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
+      await vi.waitUntil(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
       group = hanging(started)
       // The group dies before the abort reaches it: killing it again is harmless.
       killGroup(group.pgid)
@@ -260,7 +254,7 @@ describe("signals during a sync", () => {
     const signals = recordSignals(() => group?.pgid)
     try {
       const result = postTurnPush(agent, { enabled: true, remote: "origin" }, "butler")
-      await waitFor(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
+      await vi.waitUntil(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
       group = hanging(started)
 
       abortInFlightSync()
@@ -268,10 +262,10 @@ describe("signals during a sync", () => {
       expect(signals.kills.map((k) => k.sig)).toEqual(["SIGTERM"])
       expect((await result.push!).ok).toBe(false)
       // The wrapper ignores SIGTERM, so the group is still there for the SIGKILL.
-      await waitFor(() => signals.kills.length >= 2, 5_000)
+      await vi.waitUntil(() => signals.kills.length >= 2)
       expect(signals.kills.map((k) => k.sig)).toEqual(["SIGTERM", "SIGKILL"])
       expect(signals.kills[1]!.at - signals.kills[0]!.at).toBeGreaterThanOrEqual(350)
-      await waitFor(() => !alive(group!.pid), 5_000)
+      await vi.waitUntil(() => !alive(group!.pid))
     } finally {
       signals.restore()
       __testHooks.killGraceMs = undefined
@@ -287,13 +281,13 @@ describe("signals during a sync", () => {
     const signals = recordSignals(() => group?.pgid)
     try {
       const result = postTurnPush(agent, { enabled: true, remote: "origin" }, "butler")
-      await waitFor(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
+      await vi.waitUntil(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
       group = hanging(started)
 
       abortInFlightSync()
 
       expect((await result.push!).ok).toBe(false)
-      await waitFor(() => !alive(group!.pid), 5_000)
+      await vi.waitUntil(() => !alive(group!.pid))
       await new Promise((resolve) => setTimeout(resolve, 900))
       expect(signals.kills.map((k) => k.sig)).toEqual(["SIGTERM"])
       // The probe found the group gone and cleared both timers.
@@ -317,14 +311,14 @@ describe("signals during a sync", () => {
     const signals = recordSignals(() => group?.pgid)
     try {
       const result = postTurnPush(agent, { enabled: true, remote: "origin" }, "butler")
-      await waitFor(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
+      await vi.waitUntil(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
       group = hanging(started)
       // Killed in the same tick as the abort, so git is still in flight when the SIGTERM goes out.
       killGroup(group.pgid)
       abortInFlightSync()
 
       expect((await result.push!).ok).toBe(false)
-      await waitFor(() => !syncGroupExists(group!.pgid), 5_000)
+      await vi.waitUntil(() => !syncGroupExists(group!.pgid))
       await new Promise((resolve) => setTimeout(resolve, 600))
       expect(signals.kills.map((k) => k.sig)).toEqual(["SIGKILL", "SIGTERM"])
     } finally {
@@ -359,7 +353,7 @@ describe("signals during a sync", () => {
       const a = postTurnPush(first.agent, { enabled: true, remote: "origin" }, "first")
       const b = postTurnPush(second.agent, { enabled: true, remote: "origin" }, "second")
       for (const { started } of [first, second]) {
-        await waitFor(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
+        await vi.waitUntil(() => fs.existsSync(started) && fs.readFileSync(started, "utf-8").includes(" "))
         groups.push(hanging(started).pgid)
       }
 

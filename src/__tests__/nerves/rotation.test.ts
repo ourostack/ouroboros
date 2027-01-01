@@ -417,10 +417,7 @@ describe("rotation.new-scheme", () => {
         meta: { payload: "x".repeat(800) },
       })
 
-      for (let i = 0; i < 100; i++) {
-        if (fs.existsSync(path.join(dir, "events.1.ndjson.gz"))) break
-        await new Promise((resolve) => setTimeout(resolve, 20))
-      }
+      await vi.waitUntil(() => fs.existsSync(path.join(dir, "events.1.ndjson.gz")))
 
       const rotated = path.join(dir, "events.1.ndjson.gz")
       expect(fs.existsSync(rotated)).toBe(true)
@@ -458,13 +455,8 @@ describe("rotation.new-scheme", () => {
         })
       }
 
-      // Wait for async flush to catch up. Generous budget (≈2s) because
-      // this test depends on the appendFile → flush() callback chain under
-      // CI load. Bails early as soon as the rotated .gz appears.
-      for (let i = 0; i < 100; i++) {
-        if (fs.existsSync(path.join(dir, "events.1.ndjson.gz"))) break
-        await new Promise((resolve) => setTimeout(resolve, 20))
-      }
+      // Wait for the async flush (the appendFile → flush() callback chain) to catch up.
+      await vi.waitUntil(() => fs.existsSync(path.join(dir, "events.1.ndjson.gz")))
 
       // Rotation happened: historical gen 1 exists as .gz.
       expect(fs.existsSync(path.join(dir, "events.1.ndjson.gz"))).toBe(true)

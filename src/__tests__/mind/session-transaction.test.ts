@@ -90,7 +90,7 @@ beforeAll(() => {
     require.resolve("typescript/bin/tsc"), "--noCheck", "--lib", "ES2022", "--target", "ES2022", "--module", "commonjs",
     "--esModuleInterop", "--rootDir", src, "--outDir", childBuild,
     path.join(src, "mind/session-transaction.ts"),
-  ], { cwd: childBuild, timeout: 8_000, killSignal: "SIGKILL", encoding: "utf8" })
+  ], { cwd: childBuild, timeout: 60_000, killSignal: "SIGKILL", encoding: "utf8" })
   fs.mkdirSync(path.join(childBuild, "node_modules"))
   fs.symlinkSync(path.dirname(require.resolve("better-sqlite3/package.json")), path.join(childBuild, "node_modules/better-sqlite3"), "junction")
   modulePath = path.join(childBuild, "mind/session-transaction.js")

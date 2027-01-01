@@ -102,11 +102,10 @@ describe("shell at home", () => {
     const started = JSON.parse(await shell.handler({ command: "pwd", background: true } as any, ctx as any))
     const tail = shellToolDefinitions.find((entry) => entry.tool.function.name === "shell_tail")!
     let out = ""
-    for (let i = 0; i < 100 && !out.includes(home); i++) {
-      await new Promise((r) => setTimeout(r, 50))
+    await vi.waitFor(async () => {
       out = String(await tail.handler({ id: started.id }, ctx as any))
-    }
-    expect(out).toContain(home)
+      expect(out).toContain(home)
+    })
   })
 
   it("does not throw on output beyond Node's old 1 MB buffer", async () => {
@@ -135,9 +134,7 @@ describe("shell at home", () => {
       fs.mkdirSync(path.join(home, "notes"))
       const started = JSON.parse(await shell.handler({ command: "pwd > where.txt", cwd: "notes", background: true as unknown as string }, ctx as any))
       expect(started.status).toBe("running")
-      for (let i = 0; i < 100 && !fs.existsSync(path.join(root, "notes", "where.txt")); i++) await new Promise((r) => setTimeout(r, 20))
-      for (let i = 0; i < 100 && !fs.readFileSync(path.join(root, "notes", "where.txt"), "utf8"); i++) await new Promise((r) => setTimeout(r, 20))
-      expect(fs.readFileSync(path.join(root, "notes", "where.txt"), "utf8").trim()).toBe(path.join(root, "notes"))
+      await vi.waitFor(() => expect(fs.readFileSync(path.join(root, "notes", "where.txt"), "utf8").trim()).toBe(path.join(root, "notes")))
     })
   })
 })

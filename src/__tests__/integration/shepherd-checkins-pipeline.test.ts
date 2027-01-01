@@ -3,7 +3,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { spawn, type ChildProcess } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { ackFrame, startFakeCmux, type FakeCmux } from "../senses/shepherd/fake-cmux"
 import type { HostSession } from "../../senses/shepherd/host"
 import type { ReturnRecord } from "../../senses/shepherd/returns"
@@ -35,11 +35,9 @@ os.execv(sys.argv[1], sys.argv[1:] + [os.ttyname(slave)])
 `
 
 async function waitFor(ready: () => boolean, label: string, evidence?: () => unknown) {
-  const deadline = Date.now() + 15_000
-  while (!ready()) {
-    if (Date.now() >= deadline) throw new Error(`Owned check-in fixture timed out: ${label}${evidence ? `; ${JSON.stringify(evidence())}` : ""}`)
-    await new Promise(resolve => setTimeout(resolve, 20))
-  }
+  await vi.waitFor(() => {
+    if (!ready()) throw new Error(`Owned check-in fixture timed out: ${label}${evidence ? `; ${JSON.stringify(evidence())}` : ""}`)
+  })
 }
 
 async function codingProcess(home: string, name: string) {
