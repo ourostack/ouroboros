@@ -96,11 +96,19 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
   }, 30_000)
 
   it("a background command is followed after its shell has ended, until what it left running ends", async () => {
+    const looks: boolean[] = []
+    vi.doMock("../../repertoire/stop-process-tree", async (importOriginal) => {
+      const real = await importOriginal<typeof import("../../repertoire/stop-process-tree")>()
+      return { ...real, groupRemains: (group: number) => { looks.push(real.groupRemains(group)); return looks.at(-1) } }
+    })
     const { shell, endCommands, endCommandsOnTerm } = await fresh()
     const listeners = process.listenerCount("SIGTERM")
     endCommandsOnTerm()
-    await shell({ command: "sleep 1 > brief.txt 2>&1 &", background: true })
+    await shell({ command: "while [ -e brief.txt ] && [ ! -e enough ]; do sleep 0.1; done > brief.txt 2>&1 &", background: true })
+    // Once as the shell ends and once after: a command that ended by itself could be gone before the second look.
+    await vi.waitFor(() => expect(looks).toEqual([true, true]))
     expect(process.listenerCount("SIGTERM")).toBe(listeners + 1)
+    fs.writeFileSync(path.join(home, "enough"), "")
     await vi.waitFor(() => expect(process.listenerCount("SIGTERM")).toBe(listeners), { timeout: 10_000 })
 
     const { pids } = await run(shell, "server", { background: true, command: `"${process.execPath}" server.cjs > log.txt 2>&1 &` })
