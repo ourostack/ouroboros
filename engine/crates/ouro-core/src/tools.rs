@@ -2,6 +2,7 @@
 
 use crate::exec::OutputOnceEnded;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -39,6 +40,13 @@ fn stale(file: &Path) -> bool {
     const KEEP: Duration = Duration::from_secs(60 * 60);
     (std::fs::metadata(file).and_then(|f| f.modified()))
         .is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago >= KEEP))
+}
+
+/// Whether this process had not met this archive yet.
+fn first_met(archive: &Path) -> bool {
+    static MET: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    let mut met = MET.lock().unwrap_or_else(PoisonError::into_inner);
+    met.insert(archive.into())
 }
 
 fn why_file(to: &Path) -> PathBuf {
@@ -468,6 +476,7 @@ impl Download {
                 xz: None,
             }
         };
+        let left_before = first_met(&archive);
         // An earlier try may have left it here.
         if !self.is(&archive) {
             if let Err(e) = std::fs::remove_file(&archive)
@@ -482,6 +491,10 @@ impl Download {
                     archive.display()
                 ));
             }
+        } else if left_before {
+            // Its hour starts again: an overnight pause after one failure says nothing about this try.
+            let _ = (std::fs::File::options().write(true).open(&archive))
+                .and_then(|file| file.set_modified(std::time::SystemTime::now()));
         }
         let unpacked = (|| {
             let io = |e: std::io::Error| e.to_string();
@@ -519,7 +532,8 @@ impl Download {
         }
         unpacked.map_err(|e| {
             let why = format!("could not unpack {}: {e}", archive.display());
-            // The next tries use the same archive, for an hour. What fails for that long won't pass.
+            // The next tries use the same archive, for an hour. After that it is
+            // more likely to go on failing than to pass, and the disk may be small.
             if stale(&archive) {
                 let _ = std::fs::remove_file(&archive);
                 self.hold(to, why)
@@ -643,9 +657,15 @@ mod tests {
                 .unwrap_err()
         };
         // Within the hour it may pass, as on a full disk, so the next try has the archive.
-        let why = failed();
-        assert_eq!(left(&to), ["pair.tar.gz", "pair.why"]);
-        assert!(!why.contains(".held"), "{why}");
+        std::fs::create_dir_all(home.path().join("tools")).unwrap();
+        std::fs::copy(home.path().join("pair.tar.gz"), build.archive(&to)).unwrap();
+        age(&build.archive(&to), 24 * 3600);
+        // One from before this daemon started gets its own hour.
+        for _ in 0..2 {
+            let why = failed();
+            assert_eq!(left(&to), ["pair.tar.gz", "pair.why"]);
+            assert!(!why.contains(".held"), "{why}");
+        }
         age(&build.archive(&to), 3600);
         let why = failed();
         let held = format!("{}.held", build.sha256);
@@ -744,6 +764,9 @@ mod tests {
         } else {
             program("xz")
         };
+        // The header's LZMA2 filter, with 256 MiB: a smaller one opens where the real ones don't.
+        let asks = |bytes: &[u8]| bytes.windows(3).any(|w| w == [0x21, 1, 32]);
+        assert!(asks(include_bytes!("sample.tar.xz")));
         let way = Unpacker::for_xz(tar, "/no/xz".into()).unwrap();
         assert!(way.xz.is_none(), "a tar that reads it needs no help");
         let way = Unpacker::for_xz(plain.clone(), xz.clone()).unwrap();
