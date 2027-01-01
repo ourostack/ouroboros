@@ -289,7 +289,7 @@ impl Place {
         let name = self.top(&path).filter(|_| is_top && is_folder);
         let name = name.ok_or_else(|| {
             format!(
-                "`{folder}` is not a folder at the top of your bundle, so it is open to no one. Fix: name one there, like `site`; it opens whole."
+                "`{folder}` is not a folder at the top of your bundle, so it is open to no one on this machine. Fix: name one there, like `site`; it opens whole."
             )
         })?;
         if name == SHARED {
