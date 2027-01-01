@@ -1008,6 +1008,7 @@ impl Conv {
         if !over && !left.is_zero() {
             return Err(left);
         }
+        // told: the rest stays in the queue, and joins the turn as its mailbox opens.
         more.truncate(most);
         self.queue
             .retain(|job| more.iter().all(|taken| taken.key != job.key));
