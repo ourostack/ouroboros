@@ -483,7 +483,7 @@ fn container_args_are_locked_down() {
 #[test]
 fn container_tmpdir_uses_the_mounted_session_scratch() {
     let dir = tempfile::tempdir().unwrap();
-    let temp = dir.path().canonicalize().unwrap().join("session");
+    let temp = canonical(dir.path()).unwrap().join("session");
     std::fs::create_dir(&temp).unwrap();
     let spec = net_deny().temp_dir(&temp);
     let cmd = CommandSpec::new("echo", &["hi"], dir.path());
@@ -554,6 +554,42 @@ fn real(spec: &SandboxSpec) -> Option<Sandbox> {
 fn run(sb: &Sandbox, spec: &SandboxSpec, cwd: &Path, cmd: &[&str]) -> RunOutput {
     let cmd = CommandSpec::new(cmd[0], &cmd[1..], cwd);
     sb.run(spec, &cmd, &CancelToken::default(), None).unwrap()
+}
+
+#[test]
+fn an_unsandboxed_command_uses_its_configured_temp_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp = canonical(dir.path()).unwrap().join("session");
+    let mut spec = SandboxSpec::unsandboxed("owner");
+    spec.temp_dir = Some(temp.clone());
+    let sandbox = Sandbox::with_capabilities(caps(HostOs::current(), None));
+    let out = run(
+        &sandbox,
+        &spec,
+        dir.path(),
+        if cfg!(windows) {
+            &["cmd", "/C", "echo %TMPDIR%^|%TMP%^|%TEMP%^|%TMPPREFIX%"]
+        } else {
+            &[
+                "/bin/sh",
+                "-c",
+                r#"printf '%s\n' "$TMPDIR|$TMP|$TEMP|$TMPPREFIX"; test -d "$TMPDIR""#,
+            ]
+        },
+    );
+
+    assert_eq!(out.exit_code, Some(0), "{out:?}");
+    assert!(temp.is_dir());
+    assert_eq!(
+        out.stdout.trim_end(),
+        format!(
+            "{}|{}|{}|{}/zsh",
+            temp.display(),
+            temp.display(),
+            temp.display(),
+            temp.display()
+        )
+    );
 }
 
 #[cfg(unix)]

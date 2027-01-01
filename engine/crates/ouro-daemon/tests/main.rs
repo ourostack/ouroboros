@@ -51,6 +51,7 @@ mod search_memory_friend;
 mod second_look;
 mod send_message_attachments;
 mod sent_message_status;
+mod session_scratch;
 mod set_effort;
 mod shown_here;
 #[cfg(target_os = "macos")]
