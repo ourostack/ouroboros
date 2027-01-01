@@ -1,0 +1,13 @@
+name: what a new Mac's home has
+on: {push: {branches: [probe/mac-home-without-cache]}}
+jobs:
+  look:
+    strategy: {fail-fast: false, matrix: {runner: [macos-15, macos-latest]}}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - run: |
+          ls -lad ~/.cargo ~/.rustup || true
+          rustup show active-toolchain || true
+          rustup target add x86_64-apple-darwin
+          ls -la ~/.cargo ~/.rustup || true
