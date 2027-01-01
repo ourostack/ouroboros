@@ -124,8 +124,8 @@ fn main() {
         binaries = target / "x86_64-apple-darwin/release"
         binaries.mkdir(parents=True)
         ahead = (Path(__file__).with_name("release_ahead_macos.sh")).read_text()
-        setup = "TARGET=x86_64-apple-darwin\nread -ra BINS < " + ahead.split("\nread -ra BINS < ", 1)[1].split("\n(", 1)[0]
-        kind = ahead.split("\nelse\n", 1)[1].split("\nfi\n", 1)[0]
+        setup = "INTEL=x86_64-apple-darwin\nread -ra BINS < " + ahead.split("\nread -ra BINS < ", 1)[1].split("\n(", 1)[0]
+        kind = next(line for line in ahead.splitlines() if "grep x86_64" in line)
         # Minimal Mach-O headers let the runner's file command identify the real CPU type.
         for cpu, subtype, accepted in ((0x01000007, 3, True), (0x0100000C, 0, False)):
             with self.subTest(cpu=cpu):
@@ -143,8 +143,8 @@ fn main() {
     def test_the_mac_queue_starts_every_program_and_rejects_a_wrong_identity(self):
         ahead = Path(__file__).with_name("release_ahead_macos.sh").read_text()
         gate = "python3 engine/tools/package-release.py verify-binaries" + ahead.split(
-            "\npython3 engine/tools/package-release.py verify-binaries", 1
-        )[1].split("\nif ", 1)[0].split("\nmkdir ", 1)[0]
+            "\n  python3 engine/tools/package-release.py verify-binaries", 1
+        )[1].split("\ndone", 1)[0]
         commit = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
         for name in NAMES:
             self.binary(name).with_suffix(".reply").write_text(f"{name} {VERSION} ({commit})")

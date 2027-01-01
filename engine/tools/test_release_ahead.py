@@ -86,7 +86,7 @@ class Find(Git):
                 mock.patch.object(r, "alive", lambda check: alive), mock.patch.object(r.time, "sleep", sleep):
             commit, whole = r.find("HEAD", "to")
         if commit:
-            macs = [(MAC_RUN, f"ahead-{t}-{commit}") for t in r.MAC_TARGETS]
+            macs = [(MAC_RUN, f"ahead-apple-darwin-{commit}")]
             self.assertEqual(sorted(fetched), sorted([(QUEUE_RUN, f"ahead-{t}-{commit}") for t in r.OTHER_TARGETS] + macs))
         else:
             self.assertEqual(fetched, [])
@@ -244,6 +244,15 @@ class Stamp(Git):
         with self.assertRaises(SystemExit):
             r.stamp_all("to", self.commit_, self.main, VERSION)
 
+    def test_a_folder_too_many_or_too_few_is_refused(self):
+        os.mkdir(os.path.join(self.folder(), "extra"))
+        with self.assertRaises(SystemExit):
+            r.stamp_all("to", self.commit_, self.main, VERSION)
+        os.rename("to/extra", "extra")
+        os.rename(os.path.join("to", r.MAC_TARGETS[1]), "elsewhere")
+        with self.assertRaises(SystemExit):
+            r.stamp_all("to", self.commit_, self.main, VERSION)
+
     def test_nothing_says_main_has_a_commit_it_doesnt(self):
         self.git("checkout", "-q", "-b", "branch")
         elsewhere = self.commit("engine/crates/x.rs")
@@ -274,7 +283,7 @@ class Order(unittest.TestCase):
 class Round(unittest.TestCase):
     """One Mac's next commit, with the queue and the build made up."""
 
-    def round(self, builds, results, tried=(), elsewhere=(), otherwise=(), idle=0):
+    def round(self, builds, results, tried=(), elsewhere=(), otherwise=(), idle=0, first=()):
         self.said, self.asked, self.tried = [], [], set(tried)
 
         def build(commit, *_):
@@ -290,16 +299,28 @@ class Round(unittest.TestCase):
             self.why, self.title = summary, title
             return 1
         queued = [{"commit": "main", "new": False, "tested": False, "out": False}] + [{"commit": c, "new": True, "tested": False, "out": False} for c in builds]
-        with mock.patch.multiple(r, read=lambda: queued, build=build, from_a_mac=lambda commit, _: (1, True) if commit in elsewhere else None), \
+        elsewhere = set(elsewhere)
+
+        def begun_before(commit, _):
+            if commit in first:
+                elsewhere.add(commit)  # from now on the other Mac's check is seen
+            return commit in first
+        with mock.patch.multiple(r, read=lambda: queued, build=build, begun_before=begun_before, from_a_mac=lambda commit: (1, True) if commit in elsewhere else None), \
                 mock.patch.multiple(r.queue, post=post, this_job=lambda: 5), mock.patch.object(r.numbers, "version", lambda commit: "v2-2.0.99"), \
                 mock.patch.object(r, "same_way", lambda one, other: other not in otherwise), mock.patch.dict(os.environ, GITHUB_SHA="mine"), \
                 tempfile.TemporaryDirectory() as folder:
-            return r.round_("aarch64-apple-darwin", os.path.join(folder, "to"), idle, self.tried)
+            return r.round_(os.path.join(folder, "to"), idle, self.tried)
 
     def test_it_builds_until_one_passes(self):
         self.assertEqual(self.round("abc", {"c": r.SAYS[r.COMPILE], "a": None, "b": r.BUILT}), "b")
         self.assertEqual(self.asked, ["c", "a", "b"])
         self.assertEqual(self.said, [("c", "in_progress"), ("c", "neutral"), ("a", "in_progress"), ("a", "cancelled"), ("b", "in_progress"), ("b", "success")])
+
+    def test_of_two_macs_that_took_the_same_commit_the_later_one_takes_another(self):
+        self.assertEqual(self.round("abc", {"a": r.BUILT}, first="c"), "a")
+        self.assertEqual(self.asked, ["a"])
+        self.assertEqual(self.said[:2], [("c", "in_progress"), ("c", "cancelled")])
+        self.assertEqual(self.tried, {"a"})  # c may be tried here once the other Mac has failed
 
     def test_it_leaves_what_was_tried_here_or_built_elsewhere(self):
         self.assertEqual(self.round("abc", {"b": r.BUILT}, tried="c", elsewhere="a"), "b")
@@ -325,13 +346,34 @@ class Round(unittest.TestCase):
             script = file.read()
         self.assertRegex(script, rf"(?m)run_lived_in\.py .*\|\| exit {r.GATE}$")
         self.assertRegex(script, rf"(?m)cargo build .*\|\| exit {r.COMPILE}$")
+        self.assertEqual(re.findall(r"[AI]\w+=(\S+-apple-darwin)", script), list(r.MAC_TARGETS))
 
     def test_what_the_build_script_ends_with_is_what_is_said(self):
         for code, said in (r.GATE, ("The release gate failed", "K failed")), (r.COMPILE, ("cargo build failed", "")), (1, ("The Mac's script ended with 1", "")):
             going = mock.Mock(returncode=code, poll=lambda code=code: code)
             with mock.patch.multiple(r, make_room=lambda *_: "/Users/b", end_all=lambda *_: None, sudo=lambda *_, **__: None, gate_said=lambda user, home: "K failed"), \
                     mock.patch.object(r.subprocess, "Popen", lambda *_, **__: going):
-                self.assertEqual(r.build("c", "aarch64-apple-darwin", "v2-2.0.99", "to", 1), said)
+                self.assertEqual(r.build("c", "v2-2.0.99", "to", 1), said)
+
+    def test_only_plain_programs_of_both_kinds_are_taken(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for kind in r.MAC_TARGETS:
+                self.assertFalse(r.plain(folder))  # a kind is missing
+                os.mkdir(os.path.join(folder, kind))
+                with open(os.path.join(folder, kind, "ouro-v2"), "w"):
+                    pass
+            self.assertTrue(r.plain(folder))
+            inside, kind = os.path.join(folder, kind, "link"), os.path.join(folder, kind)
+            os.symlink("/etc/hosts", inside)
+            self.assertFalse(r.plain(folder))
+            os.remove(inside)
+            os.mkdir(inside)
+            self.assertFalse(r.plain(folder))
+            os.rmdir(inside)
+            os.rename(kind, folder + "-elsewhere")
+            self.addCleanup(r.shutil.rmtree, folder + "-elsewhere")
+            os.symlink(folder + "-elsewhere", kind)
+            self.assertFalse(r.plain(folder))
 
     def test_what_the_gate_left_is_read_only_when_its_a_plain_file(self):
         run = subprocess.run
@@ -369,7 +411,7 @@ class Alive(unittest.TestCase):
         said = {"actions/jobs/164413781188": {"status": job}}
         api = lambda path: {"artifacts": []} if path.startswith("actions/artifacts") else said[path] if path in said else {"check_runs": [{**self.CHECK, **check}]}
         with mock.patch.object(r, "api", api):
-            return r.from_a_mac("c", "aarch64-apple-darwin")
+            return r.from_a_mac("c")
 
     def test_a_build_still_on_its_mac_is_waited_for(self):
         self.assertEqual(self.going(), ("53094615315:164413781188", False))
@@ -377,6 +419,15 @@ class Alive(unittest.TestCase):
     def test_one_whose_mac_is_gone_isnt(self):
         self.assertIsNone(self.going(job="completed"))
         self.assertIsNone(self.going(external_id="53094615315"))  # from before the job was in it
+
+    def test_the_first_of_two_goes_on(self):
+        for theirs, job, conclusion, first in (4, "in_progress", None, True), (4, "completed", None, False), (4, "in_progress", "neutral", False), (6, "in_progress", None, False), (5, "in_progress", None, False):
+            with self.subTest(theirs=theirs, job=job, conclusion=conclusion):
+                api = lambda path: {"status": job} if path.startswith("actions/jobs/") else {"check_runs": [{**self.CHECK, "id": theirs, "conclusion": conclusion}]}
+                with mock.patch.object(r, "api", api):
+                    self.assertEqual(r.begun_before("c", 5), first)
+        with mock.patch.object(r, "api", mock.Mock(side_effect=subprocess.CalledProcessError(1, "gh"))):
+            self.assertFalse(r.begun_before("c", 5))
 
     def test_nor_is_one_that_failed(self):
         self.assertIsNone(self.going(conclusion="neutral"))
