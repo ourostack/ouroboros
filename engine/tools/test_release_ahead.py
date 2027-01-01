@@ -388,6 +388,27 @@ class Round(unittest.TestCase):
             self.assertTrue(r.gate_said("me", home).startswith("K failed \ufffdxxx"))
             self.assertLess(len(r.gate_said("me", home)), 20001)
 
+    def test_nothing_is_handed_over_unless_the_gate_and_both_builds_pass(self):
+        """The whole script, with stand-ins for what it starts. The gate runs in the background and ends last here."""
+        programs = {"cargo": '''while [ "$1" != --target ]; do shift; done
+[ "$2" != "${BREAKS:-}" ] || exit 101
+mkdir -p "target/$2/release"; printf '#!/bin/bash\\necho "{\\\\"tool\\\\":\\\\"ouro-v2\\\\"}"\\n' > "target/$2/release/ouro-v2"; chmod +x "target/$2/release/ouro-v2"''',
+                    "rustup": "", "codesign": "", "file": "echo Mach-O ${KIND:-x86_64}"}
+        for breaks, code in ({}, 0), ({"GATE": "1"}, r.GATE), ({"BREAKS": r.MAC_TARGETS[0]}, r.COMPILE), ({"BREAKS": r.MAC_TARGETS[1]}, r.COMPILE), ({"KIND": "arm64"}, 1):
+            with self.subTest(breaks), tempfile.TemporaryDirectory() as home:
+                for path, text in {**{f"bin/{name}": f"#!/bin/bash\n{text}\n" for name, text in programs.items()}, "engine/crates/ouro-core/release-binaries.txt": "ouro-v2\n", "engine/tools/package-release.py": "",
+                                   "engine/tools/lived-in/run_lived_in.py": "import os, sys, time\ntime.sleep(0.5)\nsys.exit(int(os.environ.get('GATE', '0')))\n"}.items():
+                    os.makedirs(os.path.dirname(os.path.join(home, path)), exist_ok=True)
+                    with open(os.path.join(home, path), "w") as file:
+                        file.write(text)
+                    os.chmod(os.path.join(home, path), 0o755)
+                for command in ("init", "-q"), ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"):
+                    subprocess.run(["git", *command], cwd=home, check=True)
+                env = {**os.environ, "HOME": home, "PATH": os.path.join(home, "bin") + ":" + os.environ["PATH"], "OURO_V2_VERSION": VERSION, **breaks}
+                ran = subprocess.run(["bash", os.path.join(HERE, "release_ahead_macos.sh"), os.path.join(home, "to")], cwd=home, env=env, capture_output=True, text=True)
+                self.assertEqual(ran.returncode, code, ran.stderr)
+                self.assertEqual(os.path.isdir(os.path.join(home, "to")), code == 0)
+
     def test_the_script_passes_its_codes_on(self):
         for script in f"(cd /; false || exit {r.COMPILE})", f"if true; then false || exit {r.GATE}; fi":
             self.assertIn(subprocess.run(["/bin/bash", "-c", f"set -euo pipefail; {script}; echo no"]).returncode, r.SAYS)
