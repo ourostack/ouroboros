@@ -479,7 +479,10 @@ where
         let Some(sign_ins) = &self.sign_ins else {
             return self.model.complete(request, cancel);
         };
-        if self.leaves(sign_ins) && !cancel.is_cancelled() {
+        // One that is to wait would only ask again and again, and keep the daemon from ending. A
+        // job that went on after a yes too: the next daemon tells it what came of that.
+        let held = cancel.is_paused() && cancel.must_stop();
+        if (held || self.leaves(sign_ins)) && !cancel.is_cancelled() {
             return Err(self.leave("the daemon is about to restart"));
         }
         let ask = || {

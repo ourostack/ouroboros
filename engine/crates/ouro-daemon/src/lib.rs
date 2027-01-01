@@ -1364,7 +1364,6 @@ enum TurnMailbox {
     Own {
         transport: String,
         attempt: Option<u32>,
-        #[cfg(windows)]
         cancel: CancelToken,
     },
     /// The caller's token (the sense host's, an ACP client's): steering the turn, and guidance
@@ -1384,7 +1383,6 @@ impl TurnMailbox {
         Self::Own {
             transport: transport.to_string(),
             attempt,
-            #[cfg(windows)]
             cancel: CancelToken::new(),
         }
     }
@@ -1397,7 +1395,6 @@ impl TurnMailbox {
         }
     }
 
-    #[cfg(windows)]
     fn cancel_token(&self) -> &CancelToken {
         match self {
             Self::Own { cancel, .. } | Self::Caller(cancel) => cancel,
@@ -6185,22 +6182,19 @@ impl Daemon {
         let model = self.child_waits(Some(model), &model_name, req.lane);
         let hooks = Arc::new(self.hooks()?);
         let base = self.lane_turn_config(&req, &model_name);
-        let AskedBy { habit, friend } = steps.asked.clone();
-        req.friend_id.clone_from(&friend);
+        let (asked, cancel) = (steps.asked.clone(), left.cancel.clone());
+        req.friend_id.clone_from(&asked.friend);
         // Steps it saved hold their own clock. One with none, and those it starts, were last given a
         // time nobody knows, or none, so they get it at once.
         let clock = self.turn_clock(&req, 0);
-        let tools = self.tools_with_subagents(
-            habit,
-            friend,
-            shared,
-            &hooks,
-            (base.clone(), clock.clone()),
-            None,
-        );
+        let own = (base.clone(), clock.clone());
+        let session = left.session.as_str();
+        let tools = self.tools_with_subagents(asked, shared, &hooks, own, None, &cancel);
+        let stops = self.stops();
+        heart::hand_off::sub_agent_stands_still_when_told(&shared.arc, session, &cancel, stops);
         if let Some(model) = model {
-            let asked = steps.asked.clone();
-            let spawner = self.spawner(shared, hooks, (base, clock), model, tools, asked);
+            let whose = (steps.asked.clone(), Some(&cancel));
+            let spawner = self.spawner(shared, hooks, (base, clock), model, tools, whose);
             spawner.go_on(left, steps);
         }
         Ok(())
@@ -6248,7 +6242,8 @@ impl Daemon {
             .collect();
         let asked = AskedBy::default();
         let tools = self.live_tools(shared);
-        let spawner = self.spawner(shared, hooks, (cfg, turn_clock), model, tools, asked);
+        let whose = (asked, None);
+        let spawner = self.spawner(shared, hooks, (cfg, turn_clock), model, tools, whose);
         let parent_ctx = ToolContext {
             bundle_id: self.bundle().agent.name.clone(),
             session_id: parent_session.into(),
@@ -6480,11 +6475,8 @@ impl Daemon {
             TurnMailbox::Own {
                 transport,
                 attempt,
-                #[cfg(windows)]
-                    cancel: token,
+                cancel: token,
             } => {
-                #[cfg(not(windows))]
-                let token = CancelToken::new();
                 self.steering.own().insert(
                     session.to_string(),
                     OwnTurn {
@@ -8674,6 +8666,8 @@ impl Daemon {
         if !left.is_empty() {
             // Opened early, so the turn can be stopped while it waits.
             let (cancel, listing) = self.open_mailbox(req, Some(key), mailbox);
+            // Now already, so that one they had wait stands still over a restart too.
+            self.stands_still_when_told(&shared.arc, &req.session, &cancel);
             self.wait_for_commands(req, shared, key, &history, &left, &cancel)?;
             mailbox = TurnMailbox::Caller(cancel.clone());
             listed = Some((cancel, listing));
@@ -8899,11 +8893,13 @@ impl Daemon {
                     rest.watch(lets_go(chat_tools(
                         req,
                         self.tools_with_subagents(
-                            self.new_habit_origin(
-                                req,
-                                cfg.waiting.as_ref().map(|w| w.wait.since_ms),
-                            ),
-                            req.friend_id.clone(),
+                            AskedBy {
+                                habit: self.new_habit_origin(
+                                    req,
+                                    cfg.waiting.as_ref().map(|w| w.wait.since_ms),
+                                ),
+                                friend: req.friend_id.clone(),
+                            },
                             shared,
                             &hooks,
                             (
@@ -8911,6 +8907,7 @@ impl Daemon {
                                 self.turn_clock(req, shown_ms),
                             ),
                             child_model,
+                            &cancel,
                         ),
                     ))),
                     Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
@@ -9307,6 +9304,7 @@ impl Daemon {
         if let Some(message) = &cfg.message {
             cancel.answers(Arc::clone(message));
         }
+        self.stands_still_when_told(&shared.arc, &req.session, &cancel);
         let handed_off = InTurn::begin(
             &shared.arc,
             &self.redactor,
@@ -9715,6 +9713,16 @@ impl Daemon {
         self.resume_inner(req, answer, model, None, TurnMailbox::own(req, "cli", None))
     }
 
+    /// Whether this daemon is stopping, and leaves its turns to the next one.
+    fn stops(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let (leaving, stopping) = (self.leaving.clone(), self.stopping.clone());
+        move || leaving.is_cancelled() || stopping.is_cancelled()
+    }
+
+    fn stands_still_when_told(&self, arc: &ArcStore, session: &str, turn: &CancelToken) {
+        heart::hand_off::stands_still_when_told(arc, session, turn, self.stops());
+    }
+
     /// Lists what turn `key` has `said` as its answer, when the program that asked is where its words
     /// went. A sense's reply is a send of its own, and what a habit, a scheduled task or a sub-agent
     /// ends with goes to nobody. The yes to an approval can come from anywhere, so the message that
@@ -9746,20 +9754,20 @@ impl Daemon {
 
     fn tools_with_subagents(
         &self,
-        origin: Option<ouro_arc::HabitOrigin>,
-        friend: Option<String>,
+        asked: AskedBy,
         shared: &Arc<SharedState>,
         hooks: &Arc<Hooks>,
         (cfg_preview, turn_clock): (TurnConfig, ouro_core::TurnClock),
         child_model: Option<Arc<dyn ModelExecutor>>,
+        turn: &CancelToken,
     ) -> Arc<dyn ToolExecutor> {
         if self.custom_tools.is_some() {
             return Arc::clone(&shared.base_tools);
         }
-        let asked = AskedBy {
-            habit: origin.clone(),
-            friend: friend.clone(),
-        };
+        let AskedBy {
+            habit: origin,
+            friend,
+        } = asked.clone();
         let base = self.live_tools(shared);
         let message = cfg_preview.message.as_deref();
         let base = hand_off::asked_by(origin.clone(), friend, message, &shared.arc, base);
@@ -9781,18 +9789,13 @@ impl Daemon {
             return base;
         };
         let hooks = Arc::clone(hooks);
-        let spawner = self.spawner(
-            shared,
-            hooks,
-            (cfg_preview, turn_clock),
-            model,
-            Arc::clone(&base),
-            asked,
-        );
+        let (cfg, tools) = ((cfg_preview, turn_clock), Arc::clone(&base));
+        let spawner = self.spawner(shared, hooks, cfg, model, tools, (asked, Some(turn)));
         with_subagents(base, Arc::new(spawner))
     }
 
-    /// What starts sub-agents for a turn with `cfg`, which run on `model` with `tools`.
+    /// What starts sub-agents for a turn with `cfg`, which run on `model` with `tools`. They stand
+    /// still when `turn` does.
     fn spawner(
         &self,
         shared: &SharedState,
@@ -9800,7 +9803,7 @@ impl Daemon {
         (cfg, turn_clock): (TurnConfig, ouro_core::TurnClock),
         model: Arc<dyn ModelExecutor>,
         tools: Arc<dyn ToolExecutor>,
-        asked: AskedBy,
+        (asked, turn): (AskedBy, Option<&CancelToken>),
     ) -> DaemonSubagentSpawner {
         DaemonSubagentSpawner::new(DaemonSubagentRuntime {
             #[cfg(windows)]
@@ -9818,6 +9821,7 @@ impl Daemon {
             context_budget: self.budget(&cfg),
             base: cfg,
             turn_clock,
+            turn: turn.cloned(),
             max_depth: 2,
             asked,
             leaving: self.leaving.clone(),
@@ -9959,6 +9963,15 @@ impl Daemon {
         if let Err(error) = self.admit_foreground(&req.session, Some(mailbox.cancel_token())) {
             return early_err(error);
         }
+        // A yes given in a chat has let the job go on already, when it came.
+        let hold = (self.ensure_state().ok()).filter(|_| answer.approved);
+        let hold = hold.and_then(|shared| {
+            let in_chat = ouro_sense_host::host::answer_in(&shared.arc, &answer.checkpoint_id);
+            match in_chat {
+                Ok(None) => heart::hand_off::hold_of(&shared.arc, &req.session),
+                _ => None,
+            }
+        });
         // Until it has the model and the chat to itself.
         let on_hold = match &mailbox {
             TurnMailbox::Caller(cancel) => {
@@ -10111,8 +10124,10 @@ impl Daemon {
         cfg.hedge_silent_model |= ASKED_TWICE_IN.contains(&sense);
         let in_chat = HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend;
         let mut tools = self.tools_with_subagents(
-            habit_origin,
-            friend,
+            AskedBy {
+                habit: habit_origin,
+                friend,
+            },
             shared,
             &hooks,
             (
@@ -10120,6 +10135,7 @@ impl Daemon {
                 self.turn_clock(req, evidence_ms),
             ),
             child_model.filter(|_| !in_chat),
+            mailbox.cancel_token(),
         );
         if in_chat {
             let approved = checkpoint.as_ref().map(|cp| cp.tool_call.name.as_str());
@@ -10328,6 +10344,10 @@ impl Daemon {
         if let Some(message) = &cfg.message {
             cancel.answers(Arc::clone(message));
         }
+        if let Some(hold) = hold {
+            heart::hand_off::may_go_on(&shared.arc, &req.session, hold);
+        }
+        self.stands_still_when_told(&shared.arc, &req.session, &cancel);
         let handed_off = InTurn::begin(
             &shared.arc,
             &self.redactor,
@@ -10998,6 +11018,34 @@ mod approval_durability_tests {
             1,
             "it still waits"
         );
+    }
+
+    #[test]
+    fn a_job_that_stands_still_after_its_yes_asks_no_model_as_the_daemon_ends() {
+        for stopped in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let daemon = Daemon::open(make_test_bundle(dir.path())).unwrap();
+            daemon.serves.store(true, Ordering::SeqCst);
+            let model = SuspendThenOutageModel {
+                outage: AtomicBool::new(false),
+            };
+            let model: &dyn ModelExecutor = &model;
+            // As the turn that goes on after a yes has it: without a journal entry.
+            let waits = WaitsForSignIn::new(model, "m", LaneName::Inner, daemon.sign_ins(), None);
+            let turn = CancelToken::new();
+            let pause = Arc::new(ouro_core::Pause::new(daemon.stops()));
+            turn.heed_pause(&pause);
+            let request = ModelRequest::new("inner", "m", vec![Message::user_text("go on")]);
+            if stopped {
+                daemon.stopping.cancel();
+            } else {
+                daemon.let_turns_go();
+            }
+            assert!(waits.complete(&request, &turn).is_ok(), "it runs on");
+            pause.pause();
+            assert!(waits.complete(&request, &turn).is_err());
+            assert!(waits.left());
+        }
     }
 
     #[test]

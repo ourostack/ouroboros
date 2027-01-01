@@ -218,7 +218,8 @@ pub fn parse_linux_stat(stat: &str) -> Option<ProcInfo> {
     let start: u64 = fields.get(19)?.parse().ok()?;
     Some(ProcInfo {
         start_token: start,
-        zombie: *state == "Z",
+        // `X` is one being reaped this moment.
+        zombie: matches!(*state, "Z" | "X"),
     })
 }
 
@@ -482,7 +483,8 @@ pub(crate) fn exited(child: &mut std::process::Child) -> std::io::Result<bool> {
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         if libc::waitid(libc::P_PID, child.id(), &mut info, flags) == 0 {
-            return Ok(info.si_pid() != 0);
+            // macOS also answers for a child that is only stopped, though it isn't asked to.
+            return Ok(info.si_pid() != 0 && info.si_code != libc::CLD_STOPPED);
         }
     }
     Err(std::io::Error::last_os_error())
@@ -554,32 +556,158 @@ pub(crate) fn send(to: i32, signal: i32) -> std::io::Result<bool> {
     }
 }
 
+/// A process as its pid, its parent's and its group, whoever owns it; `None` once it has ended.
+#[cfg(target_os = "macos")]
+fn process(pid: libc::pid_t) -> Option<[u32; 3]> {
+    /// `PROC_PIDT_SHORTBSDINFO` (<sys/proc_info.h>), whose 64 bytes start with those three.
+    const SHORT_INFO: libc::c_int = 13;
+    let mut info = [0u32; 16];
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    // SAFETY: the call writes at most `size` bytes of the live buffer `info`.
+    #[allow(unsafe_code)]
+    let written = unsafe { libc::proc_pidinfo(pid, SHORT_INFO, 0, info.as_mut_ptr().cast(), size) };
+    (written > 0).then_some([info[0], info[1], info[2]])
+}
+
 /// Whether any process of the group still runs, whoever owns it.
 #[cfg(target_os = "macos")]
 fn group_runs(group: i32) -> bool {
-    /// `PROC_PIDT_SHORTBSDINFO` (<sys/proc_info.h>): answers for any user's process, and for none
-    /// that has ended.
-    const SHORT_INFO: libc::c_int = 13;
     let mut pids = [0 as libc::pid_t; 1024];
-    let mut info = [0u8; 64];
-    // SAFETY: each call writes at most the size it is given of the live buffer it points to.
+    let size = std::mem::size_of_val(&pids) as libc::c_int;
+    // SAFETY: the call writes at most `size` bytes of the live buffer `pids`.
     #[allow(unsafe_code)]
-    unsafe {
-        let size = std::mem::size_of_val(&pids) as libc::c_int;
-        let found = libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), size);
-        let Ok(found) = usize::try_from(found) else {
-            return true;
-        };
-        pids.iter().take(found).any(|pid| {
-            let buffer = info.as_mut_ptr().cast();
-            libc::proc_pidinfo(*pid, SHORT_INFO, 0, buffer, info.len() as libc::c_int) > 0
-        })
-    }
+    let found = unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), size) };
+    let Ok(found) = usize::try_from(found) else {
+        return true;
+    };
+    pids.iter().take(found).any(|pid| process(*pid).is_some())
 }
 
 #[cfg(unix)]
 pub(crate) fn try_kill_group(pid: u32) -> std::io::Result<bool> {
     signal_group_by(pid, libc::SIGKILL, send)
+}
+
+/// Freezes the group `pid` leads and every group its descendants run in, as `timeout` gives its
+/// command one. Returns the groups, for [`thaw`]. Before it freezes any but the first, `note` is
+/// given each process in them with its group.
+#[cfg(unix)]
+pub(crate) fn freeze(pid: u32, mut note: impl FnMut(&[[u32; 2]])) -> Vec<u32> {
+    let mut frozen = vec![pid];
+    let _ = signal_group(pid, libc::SIGSTOP);
+    // One that hadn't stopped yet may have started another since it was listed.
+    loop {
+        let all = processes();
+        let groups = groups_under(&all, &frozen, std::process::id());
+        let mut more = groups.clone();
+        more.retain(|group| !frozen.contains(group));
+        if more.is_empty() {
+            return frozen;
+        }
+        let theirs = all.iter().filter(|p| groups.contains(&p[2]));
+        note(&theirs.map(|p| [p[0], p[2]]).collect::<Vec<_>>());
+        for group in &more {
+            let _ = signal_group(*group, libc::SIGSTOP);
+        }
+        frozen.append(&mut more);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn is_in_group(pid: u32, group: u32) -> bool {
+    // SAFETY: a plain query about a process id; no memory is passed.
+    #[allow(unsafe_code)]
+    let its = unsafe { libc::getpgid(pid as libc::pid_t) };
+    u32::try_from(its) == Ok(group)
+}
+
+/// Windows writes no groups down.
+#[cfg(not(unix))]
+pub(crate) fn is_in_group(_pid: u32, _group: u32) -> bool {
+    false
+}
+
+/// Lets the groups [`freeze`] returned go on.
+#[cfg(unix)]
+pub(crate) fn thaw(frozen: &[u32]) {
+    for group in frozen.iter().rev() {
+        let _ = signal_group(*group, libc::SIGCONT);
+    }
+}
+
+/// Every process here as its pid, its parent's and its group.
+#[cfg(target_os = "linux")]
+fn processes() -> Vec<[u32; 3]> {
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(|entry| {
+        let pid = entry.file_name().to_str()?.parse().ok()?;
+        let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+        // The name before them is in brackets and may hold anything.
+        let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(1);
+        let mut next = || fields.next()?.parse().ok();
+        Some([pid, next()?, next()?])
+    })
+    .collect()
+}
+
+/// Asked of the kernel, never of `ps`: reading a command's output can wait on an unrelated process
+/// here ([`boot_second`]).
+#[cfg(target_os = "macos")]
+fn processes() -> Vec<[u32; 3]> {
+    // SAFETY: without a buffer the call only answers how many processes there are.
+    #[allow(unsafe_code)]
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    // Twice the room, for those that start in between.
+    let mut pids: Vec<libc::pid_t> = vec![0; usize::try_from(count).unwrap_or(0) * 2];
+    let size = std::mem::size_of_val(pids.as_slice()) as libc::c_int;
+    // SAFETY: the call writes at most `size` bytes of the live buffer `pids`.
+    #[allow(unsafe_code)]
+    let found = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    pids.truncate(usize::try_from(found).unwrap_or(0));
+    pids.into_iter().filter_map(process).collect()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn processes() -> Vec<[u32; 3]> {
+    let out = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid="])
+        .output();
+    let text = out.map_or_else(|_| Vec::new(), |out| out.stdout);
+    let text = String::from_utf8_lossy(&text);
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let mut next = || fields.next()?.parse().ok();
+            Some([next()?, next()?, next()?])
+        })
+        .collect()
+}
+
+/// The groups of `all` that hold a process of `groups` or a descendant of one, but never the
+/// group `me` is in, nor one that a process from elsewhere leads: others may be in that.
+#[cfg(unix)]
+fn groups_under(all: &[[u32; 3]], groups: &[u32], me: u32) -> Vec<u32> {
+    let mine = all.iter().find(|p| p[0] == me).map(|p| p[2]);
+    let mut under: Vec<[u32; 3]> = Vec::new();
+    let mut found = groups.to_vec();
+    loop {
+        let more: Vec<_> = (all.iter())
+            .filter(|p| !under.contains(p) && Some(p[2]) != mine)
+            .filter(|p| found.contains(&p[2]) || under.iter().any(|up| up[0] == p[1]))
+            .copied()
+            .collect();
+        if more.is_empty() {
+            return found;
+        }
+        under.extend(more);
+        // Its leader can be found after it, so each is looked at again.
+        for process in &under {
+            let leader = all.iter().find(|p| p[0] == process[2]);
+            if !found.contains(&process[2]) && leader.is_none_or(|p| under.contains(p)) {
+                found.push(process[2]);
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -740,6 +868,15 @@ mod tests {
         assert!(booted_at().unwrap() < std::time::SystemTime::now());
     }
 
+    #[test]
+    fn a_process_being_reaped_has_ended() {
+        for (state, zombie) in [("S", false), ("T", false), ("Z", true), ("X", true)] {
+            let stat = format!("42 (a) b) {state} 1{} 99 0", " 0".repeat(17));
+            let found = parse_linux_stat(&stat).unwrap();
+            assert_eq!((found.start_token, found.zombie), (99, zombie), "{state}");
+        }
+    }
+
     /// macOS can't make a pipe that other new processes never inherit: it is marked just after it is
     /// made. A process started in between holds a command's output open until it ends itself, so a
     /// look at a process or the boot time must need no command at all.
@@ -776,7 +913,12 @@ mod tests {
                 .is_err()
         );
         assert!(booted_at().is_some());
-        assert!(inspect(std::process::id()).unwrap().is_some());
+        let me = std::process::id();
+        assert!(inspect(me).unwrap().is_some());
+        // SAFETY: both calls take and return plain integers.
+        #[allow(unsafe_code)]
+        let (parent, group) = unsafe { (libc::getppid(), libc::getpgid(0)) };
+        assert!(processes().contains(&[me, parent as u32, group as u32]));
         std::process::exit(LOOKED);
     }
 
@@ -799,6 +941,26 @@ mod tests {
         }
         ended.wait().unwrap();
         assert_eq!(inspect(ended.id()).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_is_held_with_the_groups_under_it_and_nothing_else() {
+        // The daemon (10) runs a shell (20) whose `timeout` (21) has a group of its own, with a
+        // command in it (22) and one whose parent is gone (23). 30 is another command, whose group
+        // one of the shell's (26) has joined.
+        let all = [
+            [10, 1, 10],
+            [20, 10, 20],
+            [21, 20, 21],
+            [22, 21, 21],
+            [23, 1, 21],
+            [24, 23, 24],
+            [25, 20, 10],
+            [30, 10, 30],
+            [26, 20, 30],
+        ];
+        assert_eq!(groups_under(&all, &[20], 10), [20, 21, 24]);
     }
 
     const SHM: &str = "08:01:131";

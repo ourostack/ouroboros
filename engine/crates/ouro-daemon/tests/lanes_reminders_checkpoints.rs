@@ -32,6 +32,7 @@ use ouro_sense_sdk::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -342,6 +343,27 @@ impl TeamsSense {
 
     pub(crate) fn sent(&self) -> Vec<OutboundParams> {
         self.handler.0.lock().unwrap().clone()
+    }
+
+    /// `who` writes `text` in `chat`; returns once the host has it.
+    pub(crate) fn writes(&self, who: &str, chat: &str, text: &str, meta: Value) {
+        static NTH: AtomicUsize = AtomicUsize::new(0);
+        let nth = NTH.fetch_add(1, Ordering::SeqCst);
+        let ack = self
+            .client
+            .send_inbound(&ouro_sense_sdk::InboundParams {
+                idempotency_key: format!("written-{nth}"),
+                transport: "teams".into(),
+                conversation_id: chat.into(),
+                thread_id: None,
+                sender_external_id: who.into(),
+                sent_at: 0,
+                content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: text.into() }],
+                attachments: Vec::new(),
+                transport_meta: meta,
+            })
+            .unwrap();
+        assert!(ack.accepted, "{ack:?}");
     }
 
     pub(crate) fn close(self, daemon: &Daemon) {

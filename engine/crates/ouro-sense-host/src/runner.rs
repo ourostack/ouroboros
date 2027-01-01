@@ -393,6 +393,18 @@ pub trait OmissionBatcher {
     ) -> Result<(), String>;
 }
 
+/// Where a new message was written, for [`TurnRunner::hears`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hears {
+    pub in_group: bool,
+    /// It mentions the agent in a way its text doesn't show: Teams takes that out.
+    pub to_me: bool,
+    /// It answers something the host asked there.
+    pub answers: bool,
+    /// Its place in the journal: of two that come at once, the older can be heard last.
+    pub seq: u64,
+}
+
 /// Runs a turn for the host. The host steers and cancels a running turn through the
 /// [`CancelToken`] it passes (`TurnRequest::cancel`, or `cancel` on resume): a runner that hands
 /// that token to the turn loop gets live steering and barge-in with nothing more to do. Guidance
@@ -402,6 +414,14 @@ pub trait TurnRunner: Send + Sync {
     /// Runs on the expired heartbeat watch, never on ordinary disconnect. A successful
     /// handshake for this sense, or shutdown, disconnects `cancel` even during backoff.
     fn recover_silent(&self, _host: &Host, _sense: &str, _cancel: std::sync::mpsc::Receiver<()>) {}
+
+    /// `text` is all that a new message in `session` says. Called before any turn can read it, so
+    /// it mustn't wait on one.
+    fn hears(&self, _session: &str, _text: &str, _from: &BoundSender, _at: Hears) {}
+
+    /// The message at `seq` in the journal said yes to what `checkpoint_id` asks. Called as it
+    /// comes in, and like [`Self::hears`] it mustn't wait on a turn.
+    fn hears_yes(&self, _checkpoint_id: &str, _seq: u64) {}
 
     /// The same for a sense that hasn't connected since this host started, from
     /// [`Host::expect`].
