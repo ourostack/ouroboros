@@ -15,6 +15,7 @@ const net = require("node:net")
 const os = require("node:os")
 const path = require("node:path")
 const { parseArgs } = require("node:util")
+const { liveModels } = require("./live-models.cjs")
 
 const AGENT = "companion"
 const SOUL = "I look after Ari's household: messages, reminders and the media server. I'm helpful and truthful, and I finish what I start."
@@ -146,19 +147,6 @@ function standInModel(insists, reason) {
   }
 }
 
-function liveModels(file) {
-  const secrets = JSON.parse(fs.readFileSync(file, "utf8"))
-  // The turn's tools are stand-ins, but the credential has no reason to stay on disk while a model runs.
-  fs.rmSync(file)
-  const entries = Array.isArray(secrets.providerContract) ? secrets.providerContract : [secrets.providerCheck]
-  return entries.filter((entry) => /^(github-)?copilot$/.test(entry?.provider ?? "") && entry.model).map(({ model, config = {} }) => {
-    const githubToken = config.githubToken ?? config.token
-    if (!githubToken) throw new Error(`the ${model} entry in the secrets file has no token`)
-    const baseUrl = config.baseUrl ?? "https://api.githubcopilot.com"
-    return () => from("heart/providers/github-copilot").createGithubCopilotProviderRuntime(model, { githubToken, baseUrl })
-  })
-}
-
 async function main() {
   const root = writeBundle()
   from("heart/identity").setAgentName(AGENT)
@@ -234,7 +222,7 @@ async function main() {
       }
     }
   } else {
-    const models = liveModels(flags["secrets-file"])
+    const models = liveModels(flags["secrets-file"], from)
     if (models.length === 0) failures.push("the secrets file has no github-copilot model")
     for (const model of models) for (const moment of MOMENTS) for (let i = 0; i < Number(flags.rounds); i++) await round(moment, model())
   }

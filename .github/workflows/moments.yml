@@ -19,7 +19,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, shared-login, planted-words, somebody-elses-token, two-products]
+        options: [moments, shared-login, planted-words, somebody-elses-token, two-products, await-correction]
         default: moments
       every:
         description: "planted-words: play one in this many of the 210 cases"
@@ -44,6 +44,56 @@ permissions:
   contents: read
 
 jobs:
+  await-correction:
+    if: github.event_name == 'pull_request' || inputs.play == 'await-correction'
+    name: cancel_await, ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      # Both jobs hit HTTP 429 together in run 52694548487 (Dec 30). Serialize live calls only.
+      max-parallel: ${{ github.event_name == 'workflow_dispatch' && 1 || 2 }}
+      matrix:
+        include:
+          - { version: before, ref: v0.1.0-alpha.3516 }
+          - { version: now }
+    env:
+      LABEL: ${{ matrix.version }}
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+          path: subject
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - name: Build the harness
+        working-directory: subject
+        run: npm ci --ignore-scripts && npx tsc
+      - name: Check both kinds of await with stand-ins
+        shell: bash
+        run: |
+          echo "Harness: \`$(git -C subject rev-parse HEAD)\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          node .github/moments/await-correction.cjs --label "$LABEL" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Read the refusal with live models
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          trap 'rm -f "$file"' EXIT
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          node .github/moments/await-correction.cjs --label "$LABEL" --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
+
   moment:
     name: ${{ matrix.tool }}, ${{ matrix.version }}
     if: github.event_name == 'pull_request' || inputs.play == 'moments'

@@ -1,6 +1,7 @@
 import type OpenAI from "openai"
 import * as fs from "fs"
 import * as path from "path"
+import { isDeepStrictEqual } from "node:util"
 import { sessionPath } from "../heart/config"
 import { runAgent, type ChannelCallbacks, type CompletionMetadata, type RunAgentOutcome } from "../heart/core"
 import { getAgentName, getAgentRoot, type AgentProvider } from "../heart/identity"
@@ -43,7 +44,7 @@ import { listSessionActivity, type SessionActivityRecord } from "../heart/sessio
 import { sendProactiveBlueBubblesMessageToSession } from "./bluebubbles"
 import { buildHabitTurnMessage, type PriorHabitSessionSummaryInfo } from "./habit-turn-message"
 import { buildAwaitTurnMessage } from "./await-turn-message"
-import { readAwaitDoneDefinition } from "../heart/awaiting/await-files"
+import { readAwaitDefinition, readAwaitDoneDefinition, withAwaitDecision } from "../heart/awaiting/await-files"
 import { parseAwaitFile, type AwaitFile } from "../heart/awaiting/await-parser"
 import { applyAwaitRuntimeState, type AwaitRuntimeState } from "../heart/awaiting/await-runtime-state"
 import {
@@ -167,6 +168,28 @@ function exactFriendFileIsMissing(agentRoot: string, friendId: string): boolean 
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return true
     throw error
+  }
+}
+
+// The model may already be reading the old note when a peer corrects it. Use the turn's normal
+// follow-up path to show additions before dispatch, once, and only for this instance of the watch.
+function awaitCorrections(agentRoot: string, initial: AwaitFile) {
+  let seen = initial.body
+  const unread = () => {
+    const current = readAwaitDefinition(agentRoot, initial.name)
+    return current?.created_at === initial.created_at && current.filed_for_friend_id === SELF_FRIEND_ID
+      && current.body.startsWith(seen) ? current.body.slice(seen.length) : ""
+  }
+  return {
+    awaitNoteIsCurrent: (file: AwaitFile) => file.created_at === initial.created_at
+      && file.filed_for_friend_id === SELF_FRIEND_ID && file.body === seen,
+    isFollowUpWaiting: () => Boolean(unread()),
+    drainSteeringFollowUps: () => {
+      const text = unread()
+      if (!text) return []
+      seen += text
+      return [{ text: text.trim() }]
+    },
   }
 }
 
@@ -1331,8 +1354,9 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
       let awaitFound = false
       try {
         const awaitContent = fs.readFileSync(awaitFilePath, "utf-8")
-        const parsed = applyAwaitRuntimeState(agentRoot, parseAwaitFile(awaitContent, awaitFilePath)) as ReturnType<typeof parseAwaitFile> & Partial<AwaitRuntimeState>
-        parsedAwait = parsed
+        const definition = parseAwaitFile(awaitContent, awaitFilePath)
+        const parsed = applyAwaitRuntimeState(agentRoot, definition) as AwaitFile & Partial<AwaitRuntimeState>
+        parsedAwait = definition
         awaitFound = true
         awaitBody = parsed.body || undefined
         condition = parsed.condition
@@ -1395,7 +1419,17 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
   const relationshipAwait = relationshipAwaitCoordinatesValue
       ? await (async () => {
         const agentRoot = getAgentRoot(agentName)
-        const assertLiveBinding = () => {
+        const assertSameWatch = () => {
+          if (!isDeepStrictEqual(parsedAwait, readAwaitDefinition(agentRoot, parsedAwait!.name))) {
+            throw new Error("Relationship await authority binding is missing, stale, or ambiguous: the watch changed during this check")
+          }
+        }
+        const closeStale = (reason: string, broken: boolean) => withAwaitDecision(agentRoot, parsedAwait!.name, () => {
+          assertSameWatch()
+          if (broken) failBrokenAwait(agentRoot, agentName, parsedAwait!.name, reason)
+          else cancelStaleAwait(agentRoot, agentName, parsedAwait!.name, reason)
+        })
+        const assertLiveBinding = async () => {
           const binding = relationshipAwaitCoordinatesValue.channel === "external-event"
             ? parsedAwait!.wake_at && hasActiveExternalEventAwait(agentName, { recordPath: relationshipAwaitCoordinatesValue.key, awaitName: parsedAwait!.name, wakeAt: parsedAwait!.wake_at })
               ? { active: true as const }
@@ -1411,12 +1445,11 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
               now: now().getTime(),
             })
           if (!binding.active) {
-            if (isBrokenBindingReason(binding.reason)) failBrokenAwait(agentRoot, agentName, parsedAwait!.name, binding.reason)
-            else cancelStaleAwait(agentRoot, agentName, parsedAwait!.name, binding.reason)
+            await closeStale(binding.reason, isBrokenBindingReason(binding.reason))
             throw new Error(`Relationship await authority binding is missing, stale, or ambiguous: ${binding.reason}`)
           }
         }
-        assertLiveBinding()
+        await assertLiveBinding()
         const store = new FileFriendStore(path.join(agentRoot, "friends"))
         // An ordinary agent's own external-event Await (filed for itself on an event turn) wakes under the same
         // ordinary authority as the event turn: its own tools and self context, no relationship registry.
@@ -1434,7 +1467,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
           try {
             return await resolve()
           } catch (error) {
-            if (error instanceof StaleRelationshipAwaitError) failBrokenAwait(agentRoot, agentName, parsedAwait!.name, error.reason)
+            if (error instanceof StaleRelationshipAwaitError) await closeStale(error.reason, true)
             throw error
           }
         }
@@ -1457,8 +1490,9 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
             authorizedContextScopes: initial.authorization.authorizedContextScopes,
             advertisedToolNames: relationshipAwaitCoordinatesValue.channel === "external-event" ? ["resolve_await"] : initial.authorization.advertisedToolNames,
             authorizeTool: async (name: string, args: Record<string, string>) => {
-              assertLiveBinding()
+              await assertLiveBinding()
               const decision = (await resolveOrCancel()).authorization.authorizeTool(name, args)
+              assertSameWatch()
               return relationshipAwaitCoordinatesValue.channel !== "external-event" || name === "resolve_await"
                 ? decision
                 : { ...decision, allowed: false as const, reason: "external event await wake is resolve-only" }
@@ -1580,6 +1614,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
   let attentionQueue: AttentionItem[] = []
 
   const externalRunStartedAt = now().toISOString()
+  const corrections = parsedAwait?.filed_for_friend_id === SELF_FRIEND_ID ? awaitCorrections(mcpOwner.agentRoot, parsedAwait) : undefined
   const externalRunBase = options?.externalEvent ? {
     agent: agentName,
     triggerType: "inbound" as const,
@@ -1655,6 +1690,8 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
       traceId,
       toolChoiceRequired: true,
       mcpManager,
+      isFollowUpWaiting: corrections?.isFollowUpWaiting,
+      drainSteeringFollowUps: corrections?.drainSteeringFollowUps,
       ...(options?.externalEvent
         ? { tools: externalEventToolsResolved }
         : relationshipAwaitToolsResolved !== undefined ? { tools: relationshipAwaitToolsResolved, lateServersJoinTools: true }
@@ -1666,6 +1703,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
         autonomousTurnKind: options?.externalEvent ? "external-event" as const
           : reason === "await" || reason === "habit" || reason === "instinct" ? reason : "scheduler" as const,
         ...(reason === "await" && options?.awaitName ? { autonomousAwaitName: options.awaitName } : {}),
+        awaitNoteIsCurrent: corrections?.awaitNoteIsCurrent,
         // A product's tools need its runtime on every private turn (await, habit, instinct, external event).
         ...(await privateTurnProductContext(agentName, options?.externalEvent?.source)),
         ...(relationshipAwait ? {

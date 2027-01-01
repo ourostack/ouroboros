@@ -97,7 +97,7 @@ describe("resolve_await ask_owner", () => {
   it("declares ask_owner with a question and two to four choices, and says when to use it", () => {
     const fn = resolveAwaitDef.tool.function
     const props = (fn.parameters as any).properties
-    expect(props.verdict.enum).toEqual(["yes", "no", "ask_owner"])
+    expect(props.verdict.enum).toEqual(["yes", "no", "ask_owner", "correction"])
     expect(props.question.type).toBe("string")
     expect(props.choices).toMatchObject({ type: "array", items: { type: "string" }, minItems: 2, maxItems: 4 })
     expect((fn.parameters as any).required).toEqual(["name", "verdict", "observation"])
@@ -287,6 +287,25 @@ describe("resolve_await ask_owner", () => {
       expect(doneFile("chef")).toContain("status: asked_owner")
     })
 
+    it.each(["owner", "main_agent", "held"] as const)("preserves the question's %s delivery when the watch changes before archival", async (reached) => {
+      await fileAwaitDef.handler({ name: "chef", condition: "Chef S2 landed", cadence: "30m", alert: "telegram" }, kimCtx)
+      const active = path.join(agentRoot, "awaiting", "chef.md")
+      const replacement = fs.readFileSync(active, "utf-8").replace("Chef S2 landed", "A different release landed")
+      notifyOwner.mockImplementationOnce(async () => {
+        fs.writeFileSync(active, replacement, "utf-8")
+        return { reached, detail: "where the question is" }
+      })
+
+      const result = parse(await resolveAwaitDef.handler({ name: "chef", ...ASK }, kimCtx))
+
+      expect(result).toMatchObject({ code: "await-changed", asked: reached === "owner", reached, ownerMessage: "where the question is" })
+      expect(result.error).toContain(reached === "owner" ? "I sent the question to the owner." : reached === "main_agent" ? "The owner's main agent has the question." : "The question is held for the owner.")
+      expect(result.error).toContain("Recheck the current watch; don't send the question again.")
+      expect(fs.readFileSync(active, "utf-8")).toBe(replacement)
+      expect(fs.existsSync(path.join(agentRoot, "awaiting", ".done", "chef.md"))).toBe(false)
+      expect(notifyOwner).toHaveBeenCalledTimes(1)
+    })
+
     it("keeps the obligation open when the filing friend could not be told", async () => {
       await fileAwaitDef.handler({ name: "chef", condition: "c", cadence: "30m", alert: "telegram" }, kimCtx)
       telegram.mockResolvedValueOnce({ status: "failed", detail: "boom" })
@@ -447,7 +466,7 @@ describe("resolve_await ask_owner", () => {
     await fileAwaitDef.handler({ name: "chef", condition: "c", cadence: "30m", alert: "telegram" }, ownerCtx)
     expect(parse(await resolveAwaitDef.handler({ name: "chef", verdict: "no", observation: "still stalled" }, ownerCtx))).toEqual({ verdict: "no", recorded: true })
     expect(fs.existsSync(path.join(agentRoot, "awaiting", "chef.md"))).toBe(true)
-    expect(parse(await resolveAwaitDef.handler({ name: "chef", verdict: "maybe", observation: "x" }, ownerCtx)).error).toMatch(/"yes", "no", or "ask_owner"/u)
+    expect(parse(await resolveAwaitDef.handler({ name: "chef", verdict: "maybe", observation: "x" }, ownerCtx)).error).toMatch(/"yes", "no", "ask_owner", or "correction"/u)
     expect(notifyOwner).not.toHaveBeenCalled()
   })
 
