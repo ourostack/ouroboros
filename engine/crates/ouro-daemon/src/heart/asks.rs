@@ -657,14 +657,19 @@ fn chat_is_done(
     let Some((sense, chat)) = brought else {
         return Ok(false);
     };
+    if !host.is_heard(&key).map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
     let (transport, chat) = host.goes_to(&sense, &chat);
     let session = format!("{transport}:{chat}");
     let now = daemon.clock().now_ms();
     let own = arc.list_session_approvals(&session);
     let waits = (own.map_err(|e| e.to_string())?.iter())
         .any(|own| own.expires_at_ms > now && own.created_at_ms >= cp.created_at_ms);
-    let heard = host.is_heard(&key).map_err(|e| e.to_string())?;
-    Ok(heard && !waits && !daemon.is_session_taken(&session))
+    // Any message will do: the one that answered its own request may be cut off and owed a turn.
+    let owed = arc.unsettled_turns_noting(&transport, &chat, "$.params.conversation_id");
+    let owed = !owed.map_err(|e| e.to_string())?.is_empty();
+    Ok(!waits && !owed && !daemon.is_session_taken(&session))
 }
 
 fn step(

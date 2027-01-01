@@ -4708,6 +4708,28 @@ fn a_chat_that_waits_for_a_yes_of_its_own_can_still_ask_for_its_job() {
 }
 
 #[test]
+fn a_chat_whose_turn_was_cut_off_can_still_ask_when_it_goes_on() {
+    let (world, _, scheduler) = brought(Brought::Says("NO_REPLY"));
+    let store = rusqlite::Connection::open(ouro_arc::bundle_db_path(&world.root)).unwrap();
+    // As if the daemon stopped while the chat went on after a yes to a call of its own.
+    let turn = |status: &str| {
+        let set = "UPDATE turn_attempts SET status = ?1 WHERE inbound_key = \
+                   (SELECT idempotency_key FROM inbound_journal WHERE transport = 'imessage' \
+                    AND idempotency_key NOT GLOB '*:ask:*' ORDER BY seq LIMIT 1)";
+        assert_eq!(store.execute(set, [status]).unwrap(), 1);
+    };
+    turn("pending");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 1);
+    let said = world.asks_from(CHAT);
+    assert!(said.contains("They have the request"), "{said}");
+    turn("completed");
+    world.ari_says("approve 101");
+    scheduler.tick();
+    assert!(world.job_said("dinner").contains("Done with the table."));
+}
+
+#[test]
 fn a_request_brought_while_the_chat_answers_something_else_gets_its_own_turn() {
     let (world, clock) = World::at_send_time();
     assert!(world.deliver_from(FAMILY_PHONE, "ari", &format!("{HOLD} Which bay is it?")));
