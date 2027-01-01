@@ -1404,13 +1404,13 @@ ORDER BY c.seq";
         for n in 0..5 {
             heard(&store, &format!("went well:{n}"), "c", 1_000, None);
         }
-        // These three indexes read each message as it is written.
+        // These indexes read each message as it is written.
         store
             .lock_conn()
             .execute_batch(
                 "PRAGMA ignore_check_constraints = ON; \
                  DROP INDEX inbound_chat; DROP INDEX inbound_activity; \
-                 DROP INDEX inbound_peer_board; \
+                 DROP INDEX inbound_peer_board; DROP INDEX inbound_handoff; \
                  UPDATE inbound_journal SET payload = 'unreadable'; \
                  PRAGMA ignore_check_constraints = OFF;",
             )

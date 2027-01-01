@@ -5090,7 +5090,8 @@ fn a_forwarded_job_retries_a_unified_chat_without_inventing_a_topic() {
     question.thread_id = Some("root".into());
     question.transport_meta = json!({"message_guid":"reply","reply_to":{"message_id":"root"}});
     receiver.hear(question.clone());
-    assert!(receiver.host.wait_idle(Duration::from_secs(30)));
+    w.pass_for_chats(MINUTE, &[&receiver, &sender]);
+    assert_eq!(receiver.sent(), 1, "the opening reply must finish first");
     assert_eq!(
         receiver
             .host
@@ -5113,33 +5114,42 @@ fn a_forwarded_job_retries_a_unified_chat_without_inventing_a_topic() {
     let (receipt, key, back) = std::thread::scope(|s| {
         let run = s.spawn(|| tool_in(&session, &sender.daemon, "send_message", &input));
         let until = std::time::Instant::now() + Duration::from_secs(60);
-        while receiver.sent() == before {
+        let from = format!("{session} on another machine");
+        let update = loop {
+            receiver.copies.make_calls();
+            if let Some(update) = receiver
+                .store
+                .find_payload(
+                    "SELECT payload FROM inbound_journal
+                 WHERE json_extract(payload, '$.params.transport_meta.relay.from') = ?1
+                   AND json_extract(payload, '$.sense_id') = 'imessage'",
+                    &[&from],
+                )
+                .unwrap()
+            {
+                break update;
+            }
             assert!(
                 !run.is_finished() && std::time::Instant::now() < until,
-                "no progress"
+                "no journal entry for {from}: {:?}",
+                receiver.sent.lock().unwrap()
             );
-            receiver.copies.make_calls();
             std::thread::sleep(Duration::from_millis(100));
-        }
+        };
         assert!(receiver.host.wait_idle(Duration::from_secs(30)));
-        let update = receiver
-            .store
-            .find_payload(
-                "SELECT payload FROM inbound_journal
-             WHERE json_type(payload, '$.params.transport_meta.relay') = 'object'
-               AND json_extract(payload, '$.sense_id') = 'imessage'",
-                &[],
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(update["params"]["thread_id"], "root", "{update}");
         let call = sender.store.list("calls_to_copies").unwrap().pop().unwrap();
         let key = call.body["key"].as_str().unwrap().to_string();
         receiver.sense.shutdown();
         let back = w.start("mini");
         std::fs::remove_file(hook).unwrap();
         back.copies.make_calls();
-        (run.join().unwrap().unwrap(), key, back)
+        let receipt = run.join().unwrap().unwrap();
+        assert_eq!(update["params"]["thread_id"], "root", "{update}");
+        assert_eq!(
+            update["params"]["conversation_id"],
+            question.conversation_id
+        );
+        (receipt, key, back)
     });
     assert_eq!(receipt["handed"], true, "{receipt}");
     assert!(receipt.get("thread_id").is_none(), "{receipt}");
