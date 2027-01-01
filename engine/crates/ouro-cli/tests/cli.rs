@@ -591,7 +591,7 @@ case "$*" in
   'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.121')
     echo '{"tag_name":"v2-alpha.121"}' ;;
   'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.120')
-    echo '{"tag_name":"v2-alpha.120"}' ;;
+    printf '%s\n' "$INSTALLED" ;;
   'api --hostname github.com /repos/ourostack/ouroboros/releases/tags/v2-alpha.99')
     echo '{"tag_name":"v2-alpha.99"}' ;;
   *) exit 2 ;;
@@ -609,12 +609,19 @@ esac
             .iter()
             .map(|tag| json!({"ref": format!("refs/tags/{tag}")}))
             .collect();
+        let notes = if tags == ["v2-alpha.120", "v2-alpha.99"] {
+            "> **Bad release.** Works on v2-alpha.99. Case: a message is lost"
+        } else {
+            ""
+        };
+        let installed = json!({"tag_name": "v2-alpha.120", "body": notes});
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
         cmd.env_clear()
             .current_dir(home)
             .env("HOME", home)
             .env("PATH", home)
             .env("REFS", json!(refs).to_string())
+            .env("INSTALLED", installed.to_string())
             .args(["doctor", "--bundle"])
             .arg(&root);
         if json {
@@ -654,6 +661,11 @@ esac
             &["v2-alpha.99"],
             "green",
             "newer than the latest published release, v2-alpha.99",
+        ),
+        (
+            &["v2-alpha.120", "v2-alpha.99"],
+            "unproven",
+            "v2-alpha.120 is marked bad on GitHub (a message is lost; it works on v2-alpha.99); `ouro-v2 update` goes back to v2-alpha.99",
         ),
         (&[], "unproven", "couldn't check GitHub"),
         // A failed lookup of the newest tag must not let the older one prove we're current.
