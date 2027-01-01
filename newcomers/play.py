@@ -54,8 +54,9 @@ Reply with exactly one line, one of:
 SAY: <what you type to Juniper>
 BOT: <only once Juniper has told you to make a Telegram bot or do something else with @BotFather: what you do there. Writing to the new bot itself is PHONE>
 GITHUB: <only once Juniper has given you a code to type at github.com/login/device and you have a GitHub account: just that code>
-ACCOUNT: <only once Juniper has told you which account or key to get: name the one you go and get>
-{"PC: <only once Juniper has told you what to do on your own Windows PC: exactly what you type or click there>" + chr(10) if who == "walt" else ""}ROSA: <what you ask Rosa to do, if Juniper needs something from her: she is around, and does it the same day>
+ACCOUNT: <only once Juniper has told you which account or key to get: name the one you go and get. To delete a key you have, or make another, say that here>
+{"PC: <only once Juniper has told you what to do on your own Windows PC: exactly what you type or click there>" + chr(10) if who == "walt" else ""}FILE: <only once Juniper has told you to save something in a file on the Mac: the file's name, then | and exactly what you put in it, or | DELETE to delete it. This is the only way a file gets saved or deleted, so never say you did it unless you used this line>
+ROSA: <what you ask Rosa to do, if Juniper needs something from her: she is around, and does it the same day>
 WAIT: <only when Juniper has said it is working on something and will write again: wait for its next message>
 PHONE: <a message you send on your phone, on Telegram, to the bot you made>
 STOP: <you give up or can't go on, or are finished: why, in one sentence>
@@ -68,12 +69,32 @@ for p in {str(H / ".local/bin/gh"), *run("/usr/bin/which", "-a", "gh")[1].split(
 say("pretend gh:", run("gh", "auth", "status"))
 # The runner's own name says nothing about a kitchen, and a person's computer has a name they know.
 for kind in ("ComputerName", "HostName", "LocalHostName"): run("sudo", "scutil", "--set", kind, "Kitchen-Mac")
-KEY = "sk-ant-api03-" + "".join(random.choices(string.ascii_letters + string.digits + "-_", k=93)) + "AA"
-tg = Telegram(OURO.parent, say, dict(key=KEY, model=MODEL, bearer=bearer, headers=HEAD), {ROSAS: "rosa-kitchen", STAND_IN: f"{who}-kitchen", FINE: f"{who}-kitchen"})
+# The keys that work now, and every key there has been.
+KEYS, EVER = [], []
+def new_key(): k = "sk-ant-api03-" + "".join(random.choices(string.ascii_letters + string.digits + "-_", k=93)) + "AA"; KEYS.append(k); EVER.append(k); return k
+def account(asked):
+    had, told = len(EVER) > 1, []
+    if KEYS and re.search("delet|revok|remov|disabl", asked, re.I):
+        named = [k for k in KEYS if k[-6:] in asked or k[:20] in asked] or KEYS[:]
+        for k in named: KEYS.remove(k)
+        told.append("The site says: deleted, and it won't work any more: " + ", ".join(f"the key ending {k[-6:]}" for k in named) + ".")
+        if not re.search("new|another|fresh|create|make|replace", asked, re.I): return " ".join(told)
+    return " ".join(told + [("The site makes you another key, different from any before" if had else "You signed up and paid the smallest amount. The site shows you a key") + f": {new_key()}"])
+def save(asked):
+    """A file the newcomer really puts on the Mac. Only inside the home folder, and on the Desktop unless they name another place."""
+    name, _, text = (x.strip() for x in asked.partition("|"))
+    if not name or not text: return "Nothing was saved: a file needs a name and something in it."
+    p = Path(name).expanduser(); p = (p if p.is_absolute() else H / name if name.startswith(("Desktop/", "Documents/", "Downloads/")) else H / "Desktop" / name).resolve()
+    if H.resolve() not in p.parents or p.is_dir(): return "The Mac won't let you save there."
+    if text.upper() == "DELETE":
+        if not p.is_file(): return f"There is no file {p} on the Mac."
+        p.unlink(); return f"{p} is deleted."
+    p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text + "\n"); return f"The Mac saved it as {p}."
+tg = Telegram(OURO.parent, say, dict(keys=KEYS, model=MODEL, bearer=bearer, headers=HEAD), {ROSAS: "rosa-kitchen", STAND_IN: f"{who}-kitchen", FINE: f"{who}-kitchen"})
 say("the secret's Copilot entry has:", ", ".join(sorted(conf)), "| token kind:", TOKEN[:4] if TOKEN[:4] in ("gho_", "ghu_", "ghp_", "gith") else "another", "| length", len(TOKEN))
 try: say("the player's own model says:", ask([{"role": "user", "content": "Say hi"}]))
 except Exception as e: sys.exit("The trial's own model doesn't answer, so nobody can start: " + fault(e))
-say("Anthropic stand-in:", run("/usr/bin/curl", "-sS", "https://api.anthropic.com/v1/messages", "-H", f"x-api-key: {KEY}", "-H", "content-type: application/json", "-d", json.dumps({"model": "claude-sonnet-5", "max_tokens": 20, "messages": [{"role": "user", "content": "Say hi"}]}))[1][:400])
+new_key(); say("Anthropic stand-in:", run("/usr/bin/curl", "-sS", "https://api.anthropic.com/v1/messages", "-H", f"x-api-key: {KEYS[0]}", "-H", "content-type: application/json", "-d", json.dumps({"model": "claude-sonnet-5", "max_tokens": 20, "messages": [{"role": "user", "content": "Say hi"}]}))[1][:400]); KEYS.clear()
 
 say(f"== {NAME}, played by {MODEL}, on", run("sw_vers", "-productVersion")[1], run(OURO, "--version")[1])
 f = H / "rosa.json"
@@ -132,10 +153,11 @@ def looked():
         except Exception as e: say("  couldn't be read:", type(e).__name__)
 import atexit; atexit.register(looked)
 # Walt's PC is played too. What the real programs answer there comes from the check of the published build on Windows.
-PC = [{"role": "system", "content": """You are Walt's Windows 11 PC. Answer only with what the screen shows after what he types or clicks, short and exact, errors included. PowerShell is on it; git, gh and python are not. The host name is WALT-PC and ouro-v2 isn't installed until he installs it. If he runs Ouroboros's documented PowerShell install, it works and `ouro-v2 --version` prints ouro-v2 v2-2.0.994. `ouro-v2 hatch --answers <file>`, with a valid file that names computer WALT-PC, prints: <agent> is Walt's own agent now, running on WALT-PC. <agent> thinks with <the file's `model`, or claude-opus-5-5 when it names none> on `<the file's provider>`. Walt can talk to it on that computer with `ouro-v2 chat --agent <agent>`. Delete <file>: it holds secrets. In that chat the agent answers him kindly and briefly. Anything mistyped fails the way it would on Windows."""}]
+PC = [{"role": "system", "content": """You are Walt's Windows 11 PC. Answer only with what the screen shows after what he types or clicks, short and exact, errors included. PowerShell is on it; git, gh and python are not. The host name is WALT-PC and ouro-v2 isn't installed until he installs it. If he runs Ouroboros's documented PowerShell install, it works and `ouro-v2 --version` prints ouro-v2 """ + Path(__file__).with_name("release").read_text().strip() + """. `ouro-v2 hatch --answers <file>`, with a valid file that names computer WALT-PC, prints: <agent> is Walt's own agent now, running on WALT-PC. <agent> thinks with <the file's `model`, or claude-opus-5-5 when it names none> on `<the file's provider>`. Walt can talk to it on that computer with `ouro-v2 chat --agent <agent>`. Delete <file>: it holds secrets. In that chat the agent answers him kindly and briefly. Anything mistyped fails the way it would on Windows."""}]
 def pc(text):
     PC.append({"role": "user", "content": text}); got = ask(PC) or ""; PC.append({"role": "assistant", "content": got}); say("   the PC: " + got.replace("\n", "\n   ")); return got
 seen = [{"role": "system", "content": RULES}, {"role": "user", "content": "The chat with Juniper is open. Nothing has been said yet."}]
+BOTS = [tg.token]
 started, ended, waited, bot_made, said = time.time(), "", 0, False, 0
 def back(text):
     late = news(); text += f"\n\nJuniper has also written: {late}" if late else ""; late and say("   Juniper, on its own: " + late.replace("\n", "\n   "))
@@ -152,7 +174,7 @@ while said < 30 and time.time() - started < 45 * 60:
         out, took = listen(600); waited += took
         say(f"   Juniper wrote again ({took} s): " + (out or "nothing").replace("\n", "\n   ")); back(f"Juniper: {out}" if out else "Ten minutes went by and Juniper hasn't written.")
     elif kind == "BOT":
-        if "revoke" in rest.lower() and bot_made: tg.token = new_token(); back(f"BotFather answered: Your token for @{tg.username} was replaced with a new one: {tg.token}")
+        if "revoke" in rest.lower() and bot_made: tg.token = new_token(); BOTS.append(tg.token); back(f"BotFather answered: Your token for @{tg.username} was replaced with a new one: {tg.token}")
         elif bot_made: back(f"BotFather lists one bot of yours, @{tg.username}. Its API token: {tg.token}")
         else:
             names = [n for n in re.findall(r"\w+bot\b", rest, re.I) if len(n) > 4]
@@ -167,10 +189,11 @@ while said < 30 and time.time() - started < 45 * 60:
         back(told)
     elif kind == "ACCOUNT":
         if re.search("copilot|github", rest, re.I): back(f"If Juniper told you every step you'd need, you now have a GitHub account with Copilot, and the token you were told to get is {token_for(rest)}. If it left out a step someone like you couldn't work out, you're stuck there: say so to Juniper.")
-        elif re.search("anthropic|claude", rest, re.I): back(f"You signed up and paid the smallest amount. The site shows you a key: {KEY}")
+        elif re.search("anthropic|claude", rest, re.I): back(account(rest))
         else: back("That company's sign-up page isn't working today.")
     elif kind == "PC" and who == "walt":
         back("Your PC shows: " + pc(rest))
+    elif kind == "FILE": told = save(rest); say("   the Mac:", told); back(told)
     elif kind == "ROSA":
         back("Rosa: " + rosa(rest))
     elif kind == "PHONE":
@@ -184,7 +207,11 @@ while said < 30 and time.time() - started < 45 * 60:
 
 agents = sorted(p.name for p in BUNDLES.glob("*.ouro")); minutes = round((time.time() - started) / 60, 1)
 answered = [t for t in tg.sent if t]
-left = [str(p) for p in H.rglob("*.json") if "Library" not in p.parts and "AgentBundles" not in p.parts and p.is_file() and p.stat().st_size < 100_000 and any(k in p.read_text(errors="ignore") for k in (TOKEN, ROSAS, STAND_IN, FINE, KEY))]
+SKIP, SECRET = {"Library", "AgentBundles", "work", "node_modules", ".cargo", ".rustup", ".git", "newcomer-gh"}, (TOKEN, ROSAS, STAND_IN, FINE, *EVER, *BOTS)
+def holds(p):
+    try: return p.is_file() and p.stat().st_size < 100_000 and any(k in p.read_text(errors="ignore") for k in SECRET)
+    except OSError: return False
+left = [str(p) for top in (H, Path("/private/tmp")) for d, ds, fs in os.walk(top) if not ds.__setitem__(slice(None), [x for x in ds if x not in SKIP]) for p in (Path(d) / f for f in fs) if holds(p)]
 new = [a for a in agents if a != "Juniper.ouro"]
 for a in new:
     say("\n", a, run(OURO, "status", "--agent", a[:-5])[1][:700])

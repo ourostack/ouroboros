@@ -75,7 +75,7 @@ class Telegram:
                     s.send_response(code); s.send_header("Content-Type", kind); s.send_header("Connection", "close"); s.end_headers()
                     for c in chunks: s.wfile.write(c); s.wfile.flush()
                 wrong = lambda code, kind, why: answer(code, "application/json", [json.dumps({"type": "error", "error": {"type": kind, "message": why}}).encode()])
-                if (s.headers.get("x-api-key") or "") != anthropic["key"]: return wrong(401, "authentication_error", "invalid x-api-key")
+                if (s.headers.get("x-api-key") or "") not in anthropic["keys"]: return wrong(401, "authentication_error", "invalid x-api-key")
                 if s.path.startswith("/v1/models"): return answer(200, "application/json", [json.dumps({"data": [{"type": "model", "id": m} for m in ("claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5")], "has_more": False}).encode()])
                 if not s.path.startswith("/v1/messages"): return wrong(404, "not_found_error", "not found")
                 key, api = anthropic["bearer"](); b = json.loads(raw); asked = str(b.get("model"))

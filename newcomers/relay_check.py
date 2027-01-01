@@ -5,7 +5,7 @@ from telegram import Telegram, WINDOWS, github_token
 bin_dir = Path(sys.argv[1]).resolve(); rosa, nora = github_token(), github_token(); known = {rosa: "rosa-kitchen", nora: "nora-kitchen"}
 asked = []
 def bearer(): asked.append(1); return "not-a-real-token", "https://api.githubcopilot.com"   # stays unreal: GitHub itself refuses it
-tg = Telegram(bin_dir, print, dict(key="k", model="m", bearer=bearer, headers={}), known)
+tg = Telegram(bin_dir, print, dict(keys=["k"], model="m", bearer=bearer, headers={}), known)
 # The trial itself needs the real sites while this machine sends their names to the stand-in.
 from telegram import REAL, fault
 reached = True
