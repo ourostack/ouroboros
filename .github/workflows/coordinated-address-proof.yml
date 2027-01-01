@@ -17,9 +17,11 @@ jobs:
         working-directory: engine
         run: |
           rustup show active-toolchain || rustup toolchain install
-          rustc --version
-          cargo --version
-          git rev-parse HEAD
+          {
+            rustc --version
+            cargo --version
+            git rev-parse HEAD
+          } | tee ../proof-identity.log
       - uses: actions/cache/restore@v4
         with:
           path: |
@@ -41,7 +43,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: coordinated-address-proof
-          path: address-proof.log
+          path: |
+            address-proof.log
+            proof-identity.log
       - name: Actual observations
         if: always()
         shell: bash
@@ -50,6 +54,7 @@ jobs:
             echo '## Synthetic coordinated-copy/address-controller proof'
             echo 'Fictional adapter sends; manual-clock gap; no Teams ingress or address transfer.'
             echo '```text'
+            cat proof-identity.log
             grep 'ADDRESS_PROOF\|test result:' address-proof.log || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

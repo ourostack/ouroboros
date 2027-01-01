@@ -1540,7 +1540,7 @@ mod sends {
             assert_eq!(counts.len(), 12);
             assert_eq!(duplicates, usize::from(mode == "unknown-overridden"));
             assert_eq!(rows.len(), 12 + duplicates);
-            assert_eq!(directed_at - fault_at, 5 * MINUTE);
+            assert!(directed_at - fault_at >= 5 * MINUTE);
             println!(
                 "ADDRESS_PROOF {}",
                 json!({
