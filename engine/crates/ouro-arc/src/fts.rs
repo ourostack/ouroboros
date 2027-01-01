@@ -27,12 +27,14 @@ use crate::store::{
 };
 use crate::util::{day_from_ms, sha256_hex, to_i64};
 use ouro_core::friend_files::read_friends;
+use ouro_core::redact::{SecretRedactor, stands_in};
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 pub const DEFAULT_MEMORY_LIMIT: usize = 10;
@@ -251,6 +253,26 @@ pub struct MemoryHit {
     pub newer_entry: Option<String>,
     /// What a hit was found as; `None` when it only has every word of the query.
     pub found_as: Option<FoundAs>,
+    /// What the texts above were cut from, for [`hide_secrets`].
+    #[serde(skip)]
+    pub source: HitSource,
+}
+
+/// The whole texts a hit's were cut from.
+#[derive(Clone, Default, PartialEq)]
+pub struct HitSource {
+    /// The file, profile or record as it is indexed.
+    text: Arc<str>,
+    /// The canonical record; `None` for a diary entry, note or friend profile.
+    record: Option<Arc<Value>>,
+    /// How many bytes of the snippet are the line above, before its ` / `.
+    above: usize,
+}
+
+impl std::fmt::Debug for HitSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HitSource")
+    }
 }
 
 /// How a hit earned its place, beside having every word of the query.
@@ -567,15 +589,17 @@ fn flatten_json_text(body: &Value) -> String {
     out.trim().to_string()
 }
 
+/// The first heading, without its `#`s.
+fn heading(markdown: &str) -> Option<&str> {
+    markdown.lines().find_map(|line| {
+        let heading = line.trim().strip_prefix('#')?;
+        Some(heading.trim_start_matches('#').trim()).filter(|clean| !clean.is_empty())
+    })
+}
+
 fn extract_markdown_title(markdown: &str, rel_path: &str) -> String {
-    for line in markdown.lines() {
-        let trimmed = line.trim();
-        if let Some(heading) = trimmed.strip_prefix('#') {
-            let clean = heading.trim_start_matches('#').trim();
-            if !clean.is_empty() {
-                return clean.to_string();
-            }
-        }
+    if let Some(heading) = heading(markdown) {
+        return heading.to_string();
     }
     Path::new(rel_path)
         .file_stem()
@@ -1180,7 +1204,15 @@ fn record_hit(kind: &str, id: &str, body: &Value, fallback_ms: u64) -> MemoryHit
         people,
         newer_entry: None,
         found_as: None,
+        source: HitSource::default(),
     }
+}
+
+/// [`record_hit`] for a record this hit keeps, to hide its secrets later.
+fn kept_record_hit(kind: &str, id: &str, body: Value, fallback_ms: u64) -> MemoryHit {
+    let mut hit = record_hit(kind, id, &body, fallback_ms);
+    hit.source.record = Some(Arc::new(body));
+    hit
 }
 
 /// A hit for a diary entry, note or friend profile, whose canonical copy is a bundle file.
@@ -1211,6 +1243,235 @@ fn bundle_hit(kind: &str, id: &str, title: &str, updated_at_ms: u64) -> MemoryHi
         people,
         newer_entry: None,
         found_as: None,
+        source: HitSource::default(),
+    }
+}
+
+/// A text with its secrets masked, both on one line as snippets are.
+struct Masked {
+    text: String,
+    raw_line: String,
+    line: Vec<char>,
+}
+
+impl Masked {
+    fn new(redactor: &SecretRedactor, text: &str, by_line: bool) -> Option<Self> {
+        let lines = redactor.masked(text, true);
+        // A pattern can match over a line's end and miss what it would find on the next one, so
+        // what either reading hides is hidden.
+        let over = redactor.masked(text, false).filter(|_| !by_line);
+        let masked = match (lines, over) {
+            (Some(lines), Some(over)) => text
+                .chars()
+                .zip(lines.chars().zip(over.chars()))
+                .map(|(raw, (line, over))| if over == raw { line } else { over })
+                .collect(),
+            (lines, over) => lines.or(over)?,
+        };
+        Some(Self {
+            raw_line: collapse_ws(text),
+            line: collapse_ws(&masked).chars().collect(),
+            text: masked,
+        })
+    }
+
+    /// `shown`, a part of the text, as the masked text has it; `None` when it isn't from this text.
+    /// What is in more than one place is hidden if any of them is in a secret.
+    fn part(&self, shown: &str) -> Option<String> {
+        let core = uncut(shown);
+        let start = core.as_ptr() as usize - shown.as_ptr() as usize;
+        let one = core.chars().next()?.len_utf8();
+        let mut masked: Vec<char> = core.chars().collect();
+        let (mut from, mut chars, mut found) = (0, 0, false);
+        while let Some(at) = self.raw_line[from..].find(core) {
+            chars += self.raw_line[from..from + at].chars().count();
+            let here = core.chars().zip(&self.line[chars..]);
+            for (out, (raw, here)) in masked.iter_mut().zip(here) {
+                if raw != *here {
+                    *out = *here;
+                }
+            }
+            found = true;
+            from += at + one;
+            chars += 1;
+        }
+        let masked: String = masked.into_iter().collect();
+        let end = &shown[start + core.len()..];
+        found.then(|| format!("{}{masked}{end}", &shown[..start]))
+    }
+}
+
+/// `shown` without the dots that say it was cut.
+fn uncut(shown: &str) -> &str {
+    let shown = shown.trim_start_matches("...").trim_start();
+    shown.trim_end_matches("...").trim_end()
+}
+
+/// The title of a file or friend with its secrets masked, read where the title was taken from: what
+/// it says can be in a secret elsewhere without being one. With it comes what it was cut from.
+fn masked_title(
+    redactor: &SecretRedactor,
+    hit: &MemoryHit,
+    text: Option<&Masked>,
+) -> Option<(String, Masked)> {
+    let raw = &*hit.source.text;
+    let taken = match hit.kind.as_str() {
+        KIND_FRIENDS => raw.strip_prefix("name: "),
+        _ => heading(raw),
+    };
+    let title = collapse_ws(&hit.title);
+    let shown = uncut(&title);
+    let as_shown = |masked: String| {
+        let full = Masked {
+            raw_line: title.clone(),
+            line: masked.chars().collect(),
+            text: masked.clone(),
+        };
+        (masked, full)
+    };
+    if let Some(taken) = taken {
+        let start = taken.as_ptr() as usize - raw.as_ptr() as usize;
+        if collapse_ws(&raw[start..]).starts_with(shown) {
+            let masked = text?.text.chars().skip(raw[..start].chars().count());
+            let masked = collapse_ws(&masked.collect::<String>());
+            let masked: String = masked.chars().take(shown.chars().count()).collect();
+            return Some(as_shown(masked + &title[shown.len()..]));
+        }
+    }
+    let names = [&extract_markdown_title("", &hit.id), &hit.id];
+    let name = names
+        .into_iter()
+        .find(|name| whole_words(name, MAX_TITLE_CHARS - 3) == hit.title);
+    match name {
+        Some(name) => {
+            let full = Masked::new(redactor, name, false)?;
+            Some((whole_words(&full.text, MAX_TITLE_CHARS - 3), full))
+        }
+        None => text.map(|text| as_shown(masked_pieces(&title, |shown| text.part(shown)))),
+    }
+}
+
+/// `value` with the secrets in its strings masked; `found` says whether there were any.
+fn masked_record(redactor: &SecretRedactor, value: &Value, found: &mut bool) -> Value {
+    match value {
+        Value::String(s) => match Masked::new(redactor, s, false) {
+            Some(masked) => {
+                *found = true;
+                Value::String(masked.text)
+            }
+            None => value.clone(),
+        },
+        Value::Array(items) => {
+            let items = items.iter().map(|v| masked_record(redactor, v, found));
+            Value::Array(items.collect())
+        }
+        Value::Object(map) => {
+            let fields = map.iter();
+            let fields = fields.map(|(k, v)| (k.clone(), masked_record(redactor, v, found)));
+            Value::Object(fields.collect())
+        }
+        _ => value.clone(),
+    }
+}
+
+/// The secrets of what one file, profile or record says.
+struct MaskedDoc {
+    /// The whole text, where a secret can run over a line's end.
+    joined: Option<Masked>,
+    /// A file's text, whose lines are shown one by one.
+    by_line: Option<Masked>,
+    /// The lines of a file that has a secret, as snippets show them.
+    lines: Vec<String>,
+    /// A file's or friend's title, and what it was cut from.
+    title: Option<(String, Masked)>,
+}
+
+impl MaskedDoc {
+    fn new(redactor: &SecretRedactor, hit: &MemoryHit) -> Self {
+        let joined = Masked::new(redactor, &hit.source.text, false);
+        let (mut by_line, mut lines) = (None, Vec::new());
+        if is_file(&hit.kind) && joined.is_some() {
+            by_line = Masked::new(redactor, &hit.source.text, true);
+            lines = hit.source.text.lines().map(collapse_ws).collect();
+        }
+        let title = hit.source.record.is_none().then(|| {
+            let text = if is_file(&hit.kind) {
+                &by_line
+            } else {
+                &joined
+            };
+            masked_title(redactor, hit, text.as_ref())
+        });
+        let title = title.flatten().filter(|(title, _)| *title != hit.title);
+        Self {
+            joined,
+            by_line,
+            lines,
+            title,
+        }
+    }
+}
+
+/// `shown` as `part` has it, which finds it in a text. Where long words were left out of it, each
+/// piece between them is found by itself, even when the text also has the same words with dots that
+/// somebody wrote.
+fn masked_pieces(shown: &str, part: impl Fn(&str) -> Option<String>) -> String {
+    let pieces = shown.split(LEFT_OUT);
+    let pieces = pieces.map(|piece| part(piece).unwrap_or_else(|| piece.to_string()));
+    pieces.collect::<Vec<_>>().join(LEFT_OUT)
+}
+
+/// Hides every secret `redactor` knows in what `hits` show, a secret that was cut to length
+/// included. The hits stay the same ones: they are found, filtered and cut by what was written, and
+/// each cut is made again here where the whole secret can still be seen. Call it once, right before
+/// anything leaves, so a secret saved since the search is hidden too.
+pub fn hide_secrets(hits: &mut [MemoryHit], redactor: &SecretRedactor) {
+    let mut docs: HashMap<(String, String), MaskedDoc> = HashMap::new();
+    for hit in hits {
+        let marked = |texts: Vec<String>| texts.iter().map(|t| redactor.marked(t)).collect();
+        let doc = &*docs
+            .entry((hit.kind.clone(), hit.id.clone()))
+            .or_insert_with(|| MaskedDoc::new(redactor, hit));
+        // What only the title matched has the title as its snippet.
+        let mut full_title = None;
+        if let Some(record) = &hit.source.record {
+            let mut found = false;
+            let masked = masked_record(redactor, record, &mut found);
+            if found {
+                let shown = record_hit(&hit.kind, &hit.id, &masked, 0);
+                hit.title = redactor.marked(&shown.title);
+                hit.status = shown.status.map(|status| redactor.marked(&status));
+                hit.due = shown.due.map(|due| redactor.marked(&due));
+                hit.friend_ids = marked(shown.friend_ids);
+                hit.people = marked(shown.people);
+            }
+            full_title = Masked::new(redactor, &extract_json_title(record, &hit.id), false);
+            if let Some(full) = full_title.as_ref().filter(|_| !found) {
+                hit.title = redactor.marked(&whole_words(&full.text, MAX_TITLE_CHARS - 3));
+            }
+        }
+        if let Some((title, _)) = &doc.title {
+            let shown = bundle_hit(&hit.kind, &hit.id, title, 0);
+            hit.title = redactor.marked(&shown.title);
+            hit.people = marked(shown.people);
+        }
+        let part = |shown: &str| {
+            let on_a_line = doc.lines.iter().any(|line| line.contains(uncut(shown)));
+            let text = match on_a_line {
+                true => doc.by_line.as_ref(),
+                false => doc.joined.as_ref(),
+            };
+            let title = doc.title.as_ref().map(|(_, full)| full);
+            let mut sources = text.into_iter().chain(&full_title).chain(title);
+            sources.find_map(|source| source.part(shown))
+        };
+        let hidden = |shown: &str| redactor.marked(&masked_pieces(shown, part));
+        let (above, line) = hit.snippet.split_at(hit.source.above);
+        hit.snippet = match line.strip_prefix(" / ").filter(|_| !above.is_empty()) {
+            Some(line) => format!("{} / {}", hidden(above), hidden(line)),
+            None => hidden(line),
+        };
+        hit.source.above = 0;
     }
 }
 
@@ -1381,10 +1642,14 @@ fn around(line: &str, before: usize) -> String {
 }
 
 /// Whether a word ends at this character: a space, a quote in packed JSON, or a letter from Thai on,
-/// where scripts mostly run words together and no key or token is written.
+/// where scripts mostly run words together and no key or token is written. A character that stands
+/// in for a secret's is in the middle of one.
 fn ends_word(c: char) -> bool {
-    c.is_whitespace() || c == '"' || c >= '\u{0E00}'
+    c.is_whitespace() || c == '"' || (c >= '\u{0E00}' && !stands_in(c))
 }
+
+/// What is shown in the place of a word too long to show.
+const LEFT_OUT: &str = "[...]";
 
 /// The start of a text, cut between words so redaction still sees tokens. A word that would take
 /// more than half the room, such as a long link, becomes `[...]`.
@@ -1414,7 +1679,7 @@ fn without_long_words(text: &str, max_chars: usize) -> String {
         .map(|run| {
             let word = run.trim_end_matches(ends_word);
             if word.chars().count() > max_chars {
-                format!("[...]{}", &run[word.len()..])
+                format!("{LEFT_OUT}{}", &run[word.len()..])
             } else {
                 run.to_string()
             }
@@ -1465,6 +1730,7 @@ fn fill_ranked_snippet(
             |r| r.get(0),
         )
         .unwrap_or_default();
+    hit.source.text = body.as_str().into();
     // FTS stems more than `lines::says` does; a word only it can see can't be placed on a line.
     let seen: Vec<&String> = words
         .iter()
@@ -1497,7 +1763,7 @@ struct IndexedText {
     kind: String,
     id: String,
     title: String,
-    body: String,
+    body: Arc<str>,
     at_ms: u64,
 }
 
@@ -1516,7 +1782,7 @@ fn indexed_texts(conn: &Connection, kinds: &[String]) -> Result<Vec<IndexedText>
             id: doc_local_id(&doc_id, &kind).to_string(),
             kind,
             title: r.get(2)?,
-            body: r.get(3)?,
+            body: r.get::<_, String>(3)?.into(),
             at_ms: sql_value_to_u64(r.get(4)?),
         })
     })?;
@@ -1629,7 +1895,7 @@ fn worded_recall(
             bundle_hit(&text.kind, &text.id, &text.title, line.at_ms)
         } else {
             match canonical_body(tx, &text.kind, &text.id)? {
-                Some(body) => record_hit(&text.kind, &text.id, &body, text.at_ms),
+                Some(body) => kept_record_hit(&text.kind, &text.id, body, text.at_ms),
                 None => return Ok(None),
             }
         };
@@ -1640,6 +1906,7 @@ fn worded_recall(
         }
         hit.score = (found.score * 10_000.0).round() / 10_000.0;
         hit.found_as = Some(found_as);
+        hit.source.text = Arc::clone(&text.body);
         // A record's text is long, so its snippet starts near the first word that matched.
         let whole = collapse_ws(line.text);
         let alarm = found.alarm.as_deref();
@@ -1651,6 +1918,7 @@ fn worded_recall(
         if let Some(above) = found.above.and_then(|at| lines.get(at)) {
             let above = whole_words(above.text, MAX_ABOVE_CHARS);
             hit.snippet = format!("{above} / {}", hit.snippet);
+            hit.source.above = above.len();
         }
         Ok(Some(hit))
     };
@@ -1678,6 +1946,7 @@ fn worded_recall(
             Some(hit) => {
                 hit.found_as = Some(FoundAs::Warning);
                 hit.snippet.clone_from(&warning.snippet);
+                hit.source.clone_from(&warning.source);
                 false
             }
             None => true,
@@ -1757,7 +2026,7 @@ fn every_word_recall(
                 bundle_hit(&row.kind, &row.id, &row.title, row.indexed_ms)
             } else {
                 match canonical_body(tx, &row.kind, &row.id)? {
-                    Some(body) => record_hit(&row.kind, &row.id, &body, row.indexed_ms),
+                    Some(body) => kept_record_hit(&row.kind, &row.id, body, row.indexed_ms),
                     // The index is ahead of a deletion; never cite a record that is gone.
                     None => continue,
                 }
@@ -1796,7 +2065,7 @@ fn every_word_recall(
 
 enum ListedSource {
     Indexed(i64),
-    Record(Value),
+    Record,
 }
 
 fn listed_recall(
@@ -1855,9 +2124,9 @@ fn listed_recall(
                     .get(&format!("{kind}:{}", rec.id))
                     .copied()
                     .unwrap_or(0);
-                let hit = record_hit(kind, &rec.id, &rec.body, seen);
+                let hit = kept_record_hit(kind, &rec.id, rec.body, seen);
                 if keep(&hit) {
-                    listed.push((hit, ListedSource::Record(rec.body)));
+                    listed.push((hit, ListedSource::Record));
                 }
             }
         }
@@ -1882,8 +2151,14 @@ fn listed_recall(
                 )
                 .optional()?
                 .unwrap_or_default(),
-            ListedSource::Record(body) => flatten_json_text(&body),
+            ListedSource::Record => hit
+                .source
+                .record
+                .as_deref()
+                .map(flatten_json_text)
+                .unwrap_or_default(),
         };
+        hit.source.text = body.as_str().into();
         hit.snippet = clean_snippet("", &body, &hit.title);
         hits.push(hit);
     }

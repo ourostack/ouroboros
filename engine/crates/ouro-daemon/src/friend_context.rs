@@ -530,6 +530,7 @@ mod tests {
             people: Vec::new(),
             newer_entry: None,
             found_as: None,
+            source: ouro_arc::HitSource::default(),
         };
         assert_eq!(cite(&hit), "[obligation:o-1 status=waiting_for_merge]");
         let note = MemoryHit {
