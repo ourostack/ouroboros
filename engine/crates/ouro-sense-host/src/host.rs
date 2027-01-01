@@ -763,7 +763,8 @@ impl Turn {
     /// Whether `job` comes from the person this turn answers, through the same sense, in the
     /// same session. A handed message the turn may not read is no one's: it holds nothing up. News
     /// joins only a turn that runs at the trust it would get in one of its own. A message read
-    /// again alone joins only what it was sent in one burst with, and no news joins it.
+    /// again alone joins only what it was sent in one burst with, and no news joins it. A stranger
+    /// gets a turn only for a call put in their chat, and their own words don't join it.
     fn same_voice(&self, job: &Job, ck: &str) -> bool {
         let joins = match job.key.ends_with(ALONE) {
             true => job.burst.as_ref() == Some(&self.key),
@@ -773,6 +774,7 @@ impl Turn {
         joins
             && (!job.is_news() || self.trust.is_none_or(trust))
             && (job.steer.is_some() || !job.is_handed())
+            && (job.is_handed() || self.trust.is_none_or(|(bound, _)| bound > Trust::Stranger))
             && job.sense_id == self.sense_id
             && job.params.sender_external_id == self.sender
             && session_of(ck, &job.params) == self.session_id
@@ -2223,7 +2225,7 @@ impl Host {
         let mut have_it = friends.records();
         have_it.retain(|f| f.external_ids.iter().any(calls));
         let is = |f: &&FriendRecord, who: &str| f.id == who || f.name.eq_ignore_ascii_case(who);
-        let meant: Vec<_> = match named.filter(|_| have_it.len() > 1) {
+        let meant: Vec<_> = match named {
             Some(who) => have_it.iter().filter(|f| is(f, who)).collect(),
             None => have_it.iter().collect(),
         };
@@ -2233,8 +2235,8 @@ impl Host {
             _ => {
                 let all = have_it.iter().map(|f| format!("{} (`{}`)", f.name, f.id));
                 return Err(format!(
-                    "Nobody was rung: several people have {number}, and nothing says which of them \
-                     this is for: {}. Make the call again with that person in `for`.",
+                    "Nobody was rung: who this is for doesn't match one person who has {number}. It's \
+                     saved for {}. Make the call again with that person in `for`.",
                     all.collect::<Vec<_>>().join(", ")
                 ));
             }
