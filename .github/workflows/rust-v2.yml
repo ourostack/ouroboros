@@ -625,9 +625,10 @@ jobs:
           LOOK_SECONDS: 15
         run: |
           # Every other job counts, so the first failure is said at once. `rust-v2 failed` is skipped only when all of them passed.
+          # GitHub also lists checks that were posted from elsewhere, such as a Mac's. Only a job of this build has /job/ in its link.
           while :; do
             result="$(timeout 30 gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq '
-              [.jobs[] | select(.name != "rust-v2 on Linux and Windows")]
+              [.jobs[] | select((.html_url | contains("/job/")) and .name != "rust-v2 on Linux and Windows")]
               | if any(.conclusion | IN(null, "success", "skipped") | not) then "failure"
                 elif any(.name == "rust-v2 failed" and .conclusion == "skipped") then "success"
                 else empty end')" || result=""
