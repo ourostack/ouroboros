@@ -1194,7 +1194,11 @@ impl Connect<'_> {
             let mut options = args.iter().filter(|a| a.starts_with("--"));
             let common = ["--sense-socket", "--token-file"];
             let known = |a: &str| common.contains(&a) || self.channel.options.contains(&a);
-            !args.is_empty() && options.all(|a| known(a))
+            // The phone line's are written together, so one alone is somebody's own choice.
+            let has = |option: &str| args.iter().any(|a| a == option);
+            !args.is_empty()
+                && options.all(|a| known(a))
+                && has("--talks") == has("--realtime-model")
         };
         let jobs = launchd::defined_senses(self.run, self.agents_dir, self.bundle);
         let mut found = jobs

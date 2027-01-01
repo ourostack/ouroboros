@@ -603,7 +603,18 @@ impl Connect<'_> {
             };
             return Ok(self.queued("Voice", &format!("{reads}{rest}{left}"), data));
         }
-        self.listens().map_err(stopped)?;
+        let silent = |(problem, fix): Stop| match &talker {
+            // Only the sense itself tries a call's session with it.
+            Some(model) => (
+                problem,
+                format!(
+                    "{fix}. If {model} is what it can't use, run `{} --realtime-model none`",
+                    self.command()
+                ),
+            ),
+            None => (problem, fix),
+        };
+        self.listens().map_err(silent).map_err(stopped)?;
         (self.rings)(public, at, &token).map_err(|why| {
             let not_yet = match (own.led_here(&number), cut_off.is_empty()) {
                 (true, _) => cut_off.clone(),
