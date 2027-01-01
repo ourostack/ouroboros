@@ -143,7 +143,7 @@ pub(crate) fn who_can_reach(policy: &PolicyEngine) -> Value {
         (trust.as_str().to_string(), entry)
     });
     json!({
-        "a_stranger": "Anyone may find an address and write to it, but a stranger's message starts no turn: the harness stops it before any model runs. It is kept, and the owner can be told of it.",
+        "a_stranger": "Anyone may find an address and write to it, but a stranger's message starts no turn: the harness stops it before any model runs. It is kept, and the owner can be told of it. Someone typing to the agent for the first time gets one fixed line back, once, saying it only talks with people it knows.",
         "without_anyone": "The agent's own schedules and watches also start turns: one can wake it at a time, when a command ends, or when an outside event it asked for arrives, such as activity on GitHub. The harness wakes it too, when something it runs on needs looking at.",
         "whose_trust": "each person has their own trust, so others in this chat may have more or less than whoever this turn is for",
         "each_way_in": "`let_in` and `most_trust` on each of `senses.entries`",

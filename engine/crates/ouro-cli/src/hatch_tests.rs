@@ -197,6 +197,8 @@ fn the_new_agent_knows_its_person_and_keeps_their_business_private() {
     let tacit = here.text("psyche/TACIT.md");
     assert!(tacit.contains("> school emails\n> and lunches"), "{tacit}");
     assert!(tacit.contains("> short and warm"), "{tacit}");
+    let soul = here.text("psyche/SOUL.md");
+    assert!(soul.contains("Who I am is mine to change"), "{soul}");
     // Guests are shown these.
     for open in ["SOUL", "IDENTITY", "LORE", "ASPIRATIONS"] {
         let text = here.text(&format!("psyche/{open}.md"));

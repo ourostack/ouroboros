@@ -29,7 +29,7 @@ Ouroboros is built to give personal and coding agents real capability while keep
 ### Process Confinement & Sandbox Isolation (`ouro-sandbox`)
 
 - A Family-trust turn (the owner, their family, and the habits and scheduled tasks that carry their trust) acts as the owner: its shell, file tools and attachments reach whatever the owner's own terminal can, including the keychain and the network. This includes turns that read web pages or mail, so give a habit that handles untrusted content `trust: friend`.
-- Every other turn can read but not write what in the agent's bundle acts for the owner: habits, hooks, friends' trust, `agent.json`, psyche, skills, plugins, Git's own files and the runtime's state.
+- Every other turn can read but not write what in the agent's bundle acts for the owner: habits, hooks, friends' trust, `agent.json`, psyche, skills, plugins, Git's own files and the runtime's state. The psyche is the agent's own to change, unprompted: its heartbeat and habits run with Family trust unless they set a lower one, so they can.
 - Shell commands in every other turn execute inside native OS sandboxes:
   - **macOS:** Seatbelt profiles (`sandbox-exec`) restricting reads, writes, and network egress.
   - **Linux:** Landlock LSM + `seccomp-bpf` syscall filtering.

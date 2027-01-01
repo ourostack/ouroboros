@@ -1689,17 +1689,23 @@ fn send_text_timeouts_leave_delivery_unknown_without_counting_as_failures_or_lea
 
 type Rows = Arc<Mutex<Vec<Value>>>;
 
-/// A handler whose every text send gets no answer in time. The chat holds `rows`.
+/// A handler whose every text, alone or with files, gets no answer in time. The chat holds `rows`.
 fn unanswered_sends(
     health: Arc<sense_imessage::SendHealth>,
 ) -> (sense_imessage::IMessageHandler, Rows) {
     let rows = Rows::default();
     let chat = Arc::clone(&rows);
     let (addr, _, _) = mock_with(move |path, _| match path {
-        "/api/v1/message/text" => Some(json!({"status": 504, "message": "Timeout"})),
+        "/api/v1/message/text" | "/api/v1/message/multipart" => {
+            Some(json!({"status": 504, "message": "Timeout"}))
+        }
+        "/api/v1/server/info" => Some(json!({"status": 200, "data": {"server_version": "1.9.9"}})),
+        "/api/v1/attachment/upload" => Some(json!({"status": 200, "data": {"path": "kept/file"}})),
         path if path.starts_with("/api/v1/chat/") && path.ends_with("/message") => {
             Some(json!({"status": 200, "data": *chat.lock().unwrap()}))
         }
+        // Each attachment's id is what is in it.
+        path if path.ends_with("/download") => Some(json!(path.split('/').nth(4))),
         _ => None,
     })
     .unwrap();
@@ -1788,6 +1794,68 @@ fn a_slow_send_that_was_delivered_is_unproven_until_its_own_receipt() {
     assert_eq!(settled.unproven_since_ms, None);
     let restarted = sense_imessage::SendHealth::kept_in(file).snapshot();
     assert_eq!(restarted.unanswered_sends, 0);
+}
+
+#[test]
+fn a_slow_send_of_files_and_text_together_is_found_by_all_it_held() {
+    use ouro_sense_sdk::SenseHandler;
+    let health = Arc::new(sense_imessage::SendHealth::new());
+    let (handler, rows) = unanswered_sends(Arc::clone(&health));
+    let folder = tempfile::tempdir().unwrap();
+    let mut out = stream_frame(OutboundKind::Message, "trip", "Here are both maps");
+    out.stream_id = None;
+    // BlueBubbles leaves the quotes out of the name.
+    for (name, saved, inside) in [
+        ("\"a\".png", "a.png", "\"north\""),
+        ("b.png", "b.png", "\"south\""),
+    ] {
+        let path = folder.path().join(saved);
+        std::fs::write(&path, inside).unwrap();
+        out.attachments.push(ouro_sense_sdk::AttachmentRef {
+            handle: name.into(),
+            name: Some(name.into()),
+            mime: "image/png".into(),
+            path: Some(path.to_string_lossy().into()),
+            bytes: inside.len() as u64,
+        });
+    }
+    assert_eq!(handler.outbound(out).unwrap_err().code, code::UNCONFIRMED);
+    assert_eq!(health.snapshot().unanswered_sends, 1);
+
+    std::thread::sleep(Duration::from_millis(5));
+    let now = ouro_sense_sdk::now_ms();
+    let file =
+        |name: &str, inside: &str| json!({"guid": inside, "transferName": name, "totalBytes": 7});
+    let row = |text: &str, files: Value| {
+        json!({"guid": "row-trip", "isFromMe": true, "text": text, "attachments": files,
+            "error": 0, "isSent": true, "dateCreated": now, "dateDelivered": now})
+    };
+    let words = "\u{fffc}\u{fffc}Here are both maps";
+    let both = json!([file("b.png", "south"), file("a.png", "north")]);
+    let others = [
+        row("\u{fffc}\u{fffc}Here are two maps", both.clone()),
+        row(words, json!([file("a.png", "north")])),
+        row(
+            words,
+            json!([file("b.png", "south"), file("a.png", "north"), {"guid": "x"}]),
+        ),
+        row(
+            words,
+            json!([file("b.png", "south"), file("a.png", "other")]),
+        ),
+    ];
+    // A receipt no send accounts for makes the next tick look again.
+    let look = |held: Value| {
+        *rows.lock().unwrap() = vec![held];
+        health.record_verdict("row-trip", &Ok(now));
+        handler.tick(now + 61_000);
+        health.snapshot().unanswered_sends
+    };
+    for other in others {
+        assert_eq!(look(other.clone()), 1, "another message: {other}");
+    }
+    assert_eq!(look(row(words, both)), 0);
+    assert!(health.snapshot().ok);
 }
 
 #[test]
@@ -3819,4 +3887,56 @@ fn a_file_going_up_holds_up_no_other_chat() {
     let uploaded = host.next_response(1);
     assert!(matches!(uploaded, Some(Ok(_))), "{uploaded:?}");
     sense.stop();
+}
+
+/// Messages can't say who belongs. It does say who added whom to a group, by their rows.
+#[test]
+fn who_added_somebody_to_a_group_comes_from_its_newest_add() {
+    use ouro_sense_sdk::{ActionName, ActionRequest, HostMeta, SenseHandler};
+    let added = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let rows = Arc::clone(&added);
+    let (addr, calls, _) = mock_with(move |path, ask| match path {
+        "/api/v1/chat/orchard" => Some(json!({"status": 200, "data": {"participants": [
+            {"originalROWID": 4, "address": "+15550100001"},
+            {"originalROWID": 7, "address": "+15550100007"},
+        ]}})),
+        "/api/v1/message/query" => Some(target_page(ask, rows.lock().unwrap().clone())),
+        _ => None,
+    })
+    .unwrap();
+    let by = |who: &str| {
+        let answer = stream_handler(addr)
+            .unwrap()
+            .execute_action(&ActionRequest {
+                meta: HostMeta {
+                    nonce: "n".into(),
+                    seq: 1,
+                },
+                request_id: "who".into(),
+                action: ActionName::PersonVouch,
+                deadline: u64::MAX,
+                args: json!({"conversation_id": "orchard", "sender": who}),
+            });
+        answer.result.map(|said| {
+            assert_eq!(said["known"], false);
+            said["added_by"].clone()
+        })
+    };
+    let row = |mine: bool, whom: u64| {
+        json!({"originalROWID": 90, "guid": "add", "otherHandle": whom, "isFromMe": mine,
+               "handle": {"originalROWID": 4, "address": "+1 (555) 010-0001"}})
+    };
+    // There from the start, so nothing says who brought them.
+    assert_eq!(by("+15550100007"), Some(Value::Null));
+    *added.lock().unwrap() = vec![row(false, 7)];
+    assert_eq!(by("+15550100007"), Some(json!("+15550100001")));
+    let asked = calls.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(asked["where"][0]["args"]["row"], 7);
+    // The agent's own account added them: nobody else's word.
+    *added.lock().unwrap() = vec![row(true, 7)];
+    assert_eq!(by("+15550100007"), Some(Value::Null));
+    // An answer about somebody else is none.
+    *added.lock().unwrap() = vec![row(false, 4)];
+    assert_eq!(by("+15550100007"), None);
+    assert_eq!(by("+15550100009"), Some(Value::Null), "not in the group");
 }

@@ -5,9 +5,9 @@ name: rust-v2-sim
 # the full 400-seed matrix on pushes to main. Beside it, the lived-in gate
 # (engine/tools/lived-in) runs a synthetic week in an agent's life against the real
 # ouro-v2, sense-imessage, sense-ahp, sense-a2a and sense-teams binaries, strict, on every run.
-# A fast path-detection job (`changes`) and a closing job (`rust-v2-sim`) let the check be required on
-# main without stalling non-engine PRs or merge-queue builds. The closing job takes a machine only to
-# report a failure: when everything passed it is skipped, which GitHub counts as a pass.
+# Both jobs end at once when nothing in engine/ changed, and a closing job (`rust-v2-sim`) says how they went, so the
+# check can be required on main. The closing job takes a machine only to report a failure: when everything passed it is
+# skipped, which GitHub counts as a pass.
 
 on:
   pull_request:
@@ -42,41 +42,42 @@ env:
   GIT_HTTP_LOW_SPEED_LIMIT: 1000
   GIT_HTTP_LOW_SPEED_TIME: 30
 
+# Merge queue builds and pushes to main ask for ubuntu-24.04. Each name has its own line for machines, and fewer jobs ask for
+# this one: in the ten busiest builds of 1 January 2027, a first job waited about 3 minutes for it and 7 for ubuntu-26.04 (#6324).
 jobs:
-  changes:
-    name: rust-v2-sim changes
-    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
-    timeout-minutes: 3
-    defaults:
-      run:
-        shell: bash
-        working-directory: .
+  sim-and-eval:
+    name: ouro-sim & ouro-eval
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
     outputs:
       engine: ${{ steps.detect.outputs.engine }}
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
     steps:
-      # A download from GitHub sometimes hangs until the job's time limit. Stop it, and download again.
-      - name: Checkout
+      - &checkout
+        name: Checkout
         id: checkout
-        timeout-minutes: 1
+        timeout-minutes: 2
         continue-on-error: true
-        if: github.event_name != 'workflow_dispatch'
         uses: actions/checkout@v6
         with:
-          # The path diff needs trees and parents only. Selecting a file adds a lazy blob fetch.
-          sparse-checkout: '!/*'
-          sparse-checkout-cone-mode: false
           fetch-depth: 2
-      - name: Checkout again after a hang
+      - &checkout-again
+        name: Checkout again after a hang
         if: steps.checkout.outcome == 'failure'
-        timeout-minutes: 1
+        timeout-minutes: 2
         uses: actions/checkout@v6
         with:
-          sparse-checkout: '!/*'
-          sparse-checkout-cone-mode: false
           fetch-depth: 2
 
-      - name: Detect engine changes
+      # Each job asks this itself. A job that asked for both had to wait for a machine first, and then they waited for theirs:
+      # on 1 January 2027 that was 3 to 8 minutes, twice (#6324). Every later step asks whether it's needed.
+      - &detect
+        name: Detect engine changes
         id: detect
+        timeout-minutes: 2
+        shell: bash
+        working-directory: .
         env:
           GIT_NO_LAZY_FETCH: '1'
           EVENT_NAME: ${{ github.event_name }}
@@ -90,7 +91,7 @@ jobs:
         run: |
           emit() {
             echo "engine=$1" >> "$GITHUB_OUTPUT"
-            echo "rust-v2-sim changes: engine=$1 ($2)"
+            echo "rust-v2-sim: engine=$1 ($2)"
             exit 0
           }
 
@@ -122,7 +123,9 @@ jobs:
               fi
               # Once the queue merges a pull request on a later one's pass, a pass must cover every engine change that isn't
               # on main yet, and not only this pull request's own (#3074).
-              if ! git fetch --no-tags --filter=blob:none --depth=1 origin "$MG_BASE_REF"; then
+              # --refmap= keeps it from making origin/main here: the engine's build would read that and call itself not on main,
+              # which the lived-in gate fails.
+              if ! git fetch --refmap= --no-tags --filter=blob:none --depth=1 origin "$MG_BASE_REF"; then
                 emit "true" "git fetch failed for ${MG_BASE_REF}; failing safe"
               fi
               BASE="$(git rev-parse FETCH_HEAD)"
@@ -166,32 +169,14 @@ jobs:
 
           emit "false" "no watched paths changed in ${BASE}..${TARGET}"
 
-  sim-and-eval:
-    name: ouro-sim & ouro-eval
-    needs: changes
-    if: needs.changes.outputs.engine == 'true'
-    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
-    timeout-minutes: 20
-    env:
-      RUSTFLAGS: "-C debuginfo=0"
-    steps:
-      - &checkout
-        name: Checkout
-        id: checkout
-        timeout-minutes: 2
-        continue-on-error: true
-        uses: actions/checkout@v6
-      - &checkout-again
-        name: Checkout again after a hang
-        if: steps.checkout.outcome == 'failure'
-        timeout-minutes: 2
-        uses: actions/checkout@v6
-
       - name: Install pinned toolchain
+        if: steps.detect.outputs.engine == 'true'
         run: rustup show active-toolchain || rustup toolchain install
 
-      # Only main saves this cache, in the last step: see "Save main's cargo cache".
+      # Only main saves this cache, in the last step: see "Save main's cargo cache". It's built on ubuntu-24.04, and what's built
+      # there also runs on the newer image that pull requests get, but not the other way round.
       - name: Restore main's cargo cache
+        if: steps.detect.outputs.engine == 'true'
         id: cargo
         uses: actions/cache/restore@v4
         with:
@@ -199,18 +184,26 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             engine/target
-          key: rust-v2-sim-${{ runner.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
-          restore-keys: rust-v2-sim-${{ runner.os }}-
+          key: rust-v2-sim-ubuntu-24.04-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-sim-ubuntu-24.04-
 
       - name: Acyclic DAG check
+        if: steps.detect.outputs.engine == 'true'
         run: python3 tools/check-dag.py
 
       - name: Format & clippy (ouro-sim, ouro-eval)
+        if: steps.detect.outputs.engine == 'true'
         run: |
           cargo fmt --all --check
           cargo clippy -p ouro-sim -p ouro-eval --all-targets --locked -- -D warnings
 
+      # Here and not beside the gate, which takes longer than this whole job.
+      - name: Lived-in gate's self-tests
+        if: steps.detect.outputs.engine == 'true'
+        run: python3 -m unittest discover -s tools/lived-in
+
       - name: Seeded fault-injection simulation (ouro-sim)
+        if: steps.detect.outputs.engine == 'true'
         env:
           OURO_SIM_SEEDS: ${{ github.event_name == 'workflow_dispatch' && inputs.seeds || (github.event_name == 'push' && '400' || '16') }}
         run: |
@@ -218,11 +211,13 @@ jobs:
           cargo test -p ouro-sim --locked -- --nocapture
 
       - name: Behavioral evaluation suite (ouro-eval)
+        if: steps.detect.outputs.engine == 'true'
         run: |
           cargo test -p ouro-eval --locked
           cargo run --release --locked -p ouro-eval -- run --json
 
       - name: Resource budget report (ouro-eval bench)
+        if: steps.detect.outputs.engine == 'true'
         run: |
           cargo run --release --locked -p ouro-eval -- bench --iterations 7 --settle-ms 500 > "$RUNNER_TEMP/budget.json"
           cat "$RUNNER_TEMP/budget.json"
@@ -234,13 +229,13 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Leave out of the cache what no run can use
-        if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        if: steps.detect.outputs.engine == 'true' && github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
         run: python3 tools/trim_cargo_cache.py
 
       # The repository's caches share 10 GB. When every pull request and queue build saved its own, they pushed out
       # main's within minutes, and only main's can be read by all of them (#3074).
       - name: Save main's cargo cache
-        if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        if: steps.detect.outputs.engine == 'true' && github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -251,21 +246,25 @@ jobs:
 
   lived-in:
     name: lived-in gate
-    needs: changes
-    if: needs.changes.outputs.engine == 'true'
-    runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 20
+    outputs:
+      engine: ${{ steps.detect.outputs.engine }}
     env:
       RUSTFLAGS: "-C debuginfo=0"
     steps:
       - *checkout
       - *checkout-again
+      - *detect
 
       - name: Install pinned toolchain
+        if: steps.detect.outputs.engine == 'true'
         run: rustup show active-toolchain || rustup toolchain install
 
-      # Only main saves this cache, in the last step: see "Save main's cargo cache".
+      # Only main saves this cache, in the last step: see "Save main's cargo cache". It's built on ubuntu-24.04, and what's built
+      # there also runs on the newer image that pull requests get, but not the other way round.
       - name: Restore main's cargo cache
+        if: steps.detect.outputs.engine == 'true'
         id: cargo
         uses: actions/cache/restore@v4
         with:
@@ -273,17 +272,16 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             engine/target
-          key: rust-v2-lived-in-${{ runner.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
-          restore-keys: rust-v2-lived-in-${{ runner.os }}-
-
-      - name: Gate self-tests
-        run: python3 -m unittest discover -s tools/lived-in
+          key: rust-v2-lived-in-ubuntu-24.04-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-lived-in-ubuntu-24.04-
 
       - name: Build the binaries the gate runs
+        if: steps.detect.outputs.engine == 'true'
         run: cargo build --locked --bin ouro-v2 --bin sense-imessage --bin sense-ahp --bin sense-a2a --bin sense-teams
 
       # Exits 1 when any scenario fails; the scorecard lands on the job's summary page.
       - name: Lived-in gate (strict)
+        if: steps.detect.outputs.engine == 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/lived-in"
           python3 tools/lived-in/run_lived_in.py --mode strict \
@@ -293,7 +291,7 @@ jobs:
             --artifacts-dir "$RUNNER_TEMP/lived-in/worlds"
 
       - name: Upload lived-in scorecard and worlds
-        if: failure()
+        if: failure() && steps.detect.outputs.engine == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: lived-in-sim
@@ -302,13 +300,13 @@ jobs:
           retention-days: 7
 
       - name: Leave out of the cache what no run can use
-        if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        if: steps.detect.outputs.engine == 'true' && github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
         run: python3 tools/trim_cargo_cache.py
 
       # The repository's caches share 10 GB. When every pull request and queue build saved its own, they pushed out
       # main's within minutes, and only main's can be read by all of them (#3074).
       - name: Save main's cargo cache
-        if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        if: steps.detect.outputs.engine == 'true' && github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -348,16 +346,16 @@ jobs:
           done
           exit 1
 
-  # Summary gate for required branch/merge-queue status checks. It passes when `changes` reports no
-  # watched paths changed, or when `sim-and-eval` and `lived-in` succeed. A pass is a skip, which
+  # Summary gate for required branch/merge-queue status checks. It passes when `sim-and-eval` and `lived-in` succeed and
+  # both could tell whether the engine changed: without that answer they'd have skipped their tests. A pass is a skip, which
   # needs no machine. The name is plain text, because GitHub doesn't work out a skipped job's name.
   gate:
     name: rust-v2-sim
-    needs: [changes, sim-and-eval, lived-in]
+    needs: [sim-and-eval, lived-in]
     if: >-
-      always() && !(needs.changes.result == 'success' && (needs.changes.outputs.engine == 'false' ||
-      (needs.changes.outputs.engine == 'true' && needs.sim-and-eval.result == 'success' &&
-      needs.lived-in.result == 'success')))
+      always() && !(needs.sim-and-eval.result == 'success' && needs.lived-in.result == 'success' &&
+      contains(fromJSON('["true", "false"]'), needs.sim-and-eval.outputs.engine) &&
+      contains(fromJSON('["true", "false"]'), needs.lived-in.outputs.engine))
     # It only reports a failure, and this machine comes sooner than one in the queue's own line.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 3
@@ -368,32 +366,10 @@ jobs:
     steps:
       - name: Evaluate rust-v2-sim gate
         env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          ENGINE_CHANGED: ${{ needs.changes.outputs.engine }}
           SIM_RESULT: ${{ needs.sim-and-eval.result }}
+          SIM_ENGINE: ${{ needs.sim-and-eval.outputs.engine }}
           LIVED_IN_RESULT: ${{ needs.lived-in.result }}
+          LIVED_IN_ENGINE: ${{ needs.lived-in.outputs.engine }}
         run: |
-          echo "rust-v2-sim gate inputs: changes=${CHANGES_RESULT} engine=${ENGINE_CHANGED} sim-and-eval=${SIM_RESULT} lived-in=${LIVED_IN_RESULT}"
-
-          if [ "$CHANGES_RESULT" != "success" ]; then
-            echo "::error::rust-v2-sim gate failed: changes job did not succeed (result=${CHANGES_RESULT})"
-            exit 1
-          fi
-
-          if [ "$ENGINE_CHANGED" = "false" ]; then
-            echo "rust-v2-sim gate passed: no engine/ or rust-v2-sim.yml changes; simulation jobs skipped."
-            exit 0
-          fi
-
-          if [ "$ENGINE_CHANGED" != "true" ]; then
-            echo "::error::rust-v2-sim gate failed: unexpected changes.outputs.engine='${ENGINE_CHANGED}'"
-            exit 1
-          fi
-
-          if [ "$SIM_RESULT" = "success" ] && [ "$LIVED_IN_RESULT" = "success" ]; then
-            echo "rust-v2-sim gate passed: ouro-sim & ouro-eval and lived-in gate succeeded."
-            exit 0
-          fi
-
-          echo "::error::rust-v2-sim gate failed: engine changes require sim-and-eval (got ${SIM_RESULT}) and lived-in (got ${LIVED_IN_RESULT}) to succeed."
+          echo "::error::rust-v2-sim failed: sim-and-eval and lived-in must both succeed and say whether the engine changed. sim-and-eval: result=${SIM_RESULT} engine=${SIM_ENGINE}. lived-in: result=${LIVED_IN_RESULT} engine=${LIVED_IN_ENGINE}."
           exit 1

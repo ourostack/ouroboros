@@ -8726,7 +8726,11 @@ fn dies_waiting(
         assert!(std::time::Instant::now() < until, "it was never done");
         first.copies.make_calls();
     }
-    let said = until_sent(w, &[&second], send).unwrap_err();
+    // Its last note says that its turn still runs. One more, once the turn has ended here, would
+    // say that it was over, which a machine that died never does.
+    w.pass(MINUTE, &[&second]);
+    assert!(!send.is_finished(), "its turn is over already");
+    let said = until_sent(w, &[], send).unwrap_err();
     assert!(said.contains("may have"), "{said}");
     drop(second);
     std::fs::remove_file(&hook).unwrap();
@@ -10098,6 +10102,55 @@ mod phone {
         assert_eq!(rung[0]["purpose"], "to say it's ready");
         assert_eq!(rung[0]["opening"], "Hi!");
         assert_eq!(calls_left(&w), "");
+    }
+
+    fn two_share_the_number(w: &World) {
+        for machine in ["mini", "studio"] {
+            for (id, name) in [("nora", "Nora"), ("omar", "Omar")] {
+                let who = json!({
+                    "id": id,
+                    "name": name,
+                    "trustLevel": "family",
+                    "externalIds": [{"provider": "voice", "externalId": "+15550142"}],
+                });
+                let file = w.root(machine).join(format!("friends/{id}.json"));
+                std::fs::write(file, who.to_string()).unwrap();
+            }
+        }
+    }
+
+    fn phoning_for(whom: &str, from: &Copy) -> JoinHandle<Result<Value, String>> {
+        let daemon = Arc::clone(&from.daemon);
+        let input = json!({"to": "+15550142", "for": whom, "opening": "Hi!"});
+        std::thread::spawn(move || tool_by(&daemon, "voice_call", &input))
+    }
+
+    #[test]
+    fn a_phone_call_by_another_copy_says_who_shares_the_number() {
+        let (w, first, second, phone) = phone_on_the_first();
+        two_share_the_number(&w);
+        let rings = phoning_for("Omar", &second);
+        let receipt = until_sent(&w, &[&first, &second], rings).unwrap();
+        assert_eq!(receipt["via"], "mini");
+        let rung = phone.rung.lock().unwrap().clone();
+        let purpose = rung[0]["purpose"].as_str().unwrap();
+        for part in ["Nora and Omar share this number", "this call is for Omar"] {
+            assert!(purpose.contains(part), "{part} in {purpose}");
+        }
+    }
+
+    #[test]
+    fn a_phone_call_to_a_shared_number_is_the_same_call_however_its_person_is_named() {
+        let (w, first, second, phone) = phone_on_the_first();
+        two_share_the_number(&w);
+        let hook = refusing(&w, "answers");
+        let said = until_sent(&w, &[&first, &second], phoning_for("Omar", &second)).unwrap_err();
+        assert!(said.contains("may have rung"), "{said}");
+        std::fs::remove_file(&hook).unwrap();
+        w.pass(MINUTE, &[&first, &second]);
+        let receipt = until_sent(&w, &[&first, &second], phoning_for("omar", &second)).unwrap();
+        assert_eq!(receipt["outcome"], "answered");
+        assert_eq!(phone.rung.lock().unwrap().len(), 1);
     }
 
     /// The turn that asked for it is on the other machine, so nobody could answer the voice there.

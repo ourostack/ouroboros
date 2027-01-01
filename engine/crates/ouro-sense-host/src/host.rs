@@ -91,6 +91,11 @@ pub use side::{BRIEF, HANDED_BACK};
 mod unanswered;
 pub use unanswered::Unanswered;
 
+// Somebody a friend brings into a group, and the one line a stranger gets.
+#[path = "vouches.rs"]
+mod vouches;
+pub use vouches::Vouched;
+
 #[path = "watch.rs"]
 mod watch;
 
@@ -107,6 +112,11 @@ const IMESSAGE_CHECK_BUDGET: Duration = Duration::from_secs(12);
 /// How long a turn or a look at a chat waits for that check.
 // 3 s: agent ouroboros 2026-12-30, a look that asks answers within 5 (ouroboros#5551); guess
 const CHECK_SOON: Duration = Duration::from_secs(3);
+
+/// Whether `who`, a name or an id, is `friend`.
+fn is_called(friend: &FriendRecord, who: &str) -> bool {
+    friend.id == who || friend.name.eq_ignore_ascii_case(who)
+}
 
 /// How long to wait for a message's receipt. A sense may send its text in several messages, and
 /// upload its files one at a time.
@@ -2423,6 +2433,37 @@ impl Host {
         hears.then(|| relay::asked(&person))
     }
 
+    fn who_has(&self, number: &str) -> Vec<FriendRecord> {
+        let calls =
+            |id: &friends::ExternalId| friends::CALLER.iter().any(|t| id.matches(t, number, None));
+        let mut have_it = self.inner.friends.records();
+        have_it.retain(|f| f.external_ids.iter().any(calls));
+        have_it
+    }
+
+    /// What a call to `number` for `named` has to allow for, when several people have that number.
+    pub fn shared_line(&self, number: &str, named: Option<&str>) -> Option<String> {
+        let have_it = self.who_has(number);
+        let [first @ .., last] = &have_it[..] else {
+            return None;
+        };
+        let first: Vec<_> = first.iter().map(|f| f.name.as_str()).collect();
+        let meant = named.and_then(|who| have_it.iter().find(|f| is_called(f, who)));
+        let whose = meant.map_or(String::new(), |f| {
+            format!(", and this call is for {}", f.name)
+        });
+        (!first.is_empty()).then(|| {
+            format!(
+                "{} and {} share this number{whose}. Any of them may pick up and hear the first \
+                 words, so find out who it is before you say anything private. If any of it is \
+                 private, a voicemail says only who you are, who it's for and to ring back, not what \
+                 it's about.",
+                first.join(", "),
+                last.name
+            )
+        })
+    }
+
     /// The one-to-one chat that whoever has the phone `number` wrote in last, when `session` isn't
     /// one of theirs. `None` for somebody with no such chat. A number several people have doesn't say
     /// whose chat may hear what the call is about, so `named` has to: a friend's name or id.
@@ -2432,14 +2473,9 @@ impl Host {
         named: Option<&str>,
         session: &str,
     ) -> Result<Option<(String, InboundParams)>, String> {
-        let friends = &self.inner.friends;
-        let calls =
-            |id: &friends::ExternalId| friends::CALLER.iter().any(|t| id.matches(t, number, None));
-        let mut have_it = friends.records();
-        have_it.retain(|f| f.external_ids.iter().any(calls));
-        let is = |f: &&FriendRecord, who: &str| f.id == who || f.name.eq_ignore_ascii_case(who);
+        let have_it = self.who_has(number);
         let meant: Vec<_> = match named {
-            Some(who) => have_it.iter().filter(|f| is(f, who)).collect(),
+            Some(who) => have_it.iter().filter(|f| is_called(f, who)).collect(),
             None => have_it.iter().collect(),
         };
         let friend = match meant[..] {
@@ -2449,7 +2485,9 @@ impl Host {
                 let all = have_it.iter().map(|f| format!("{} (`{}`)", f.name, f.id));
                 return Err(format!(
                     "Nobody was rung: who this is for doesn't match one person who has {number}. It's \
-                     saved for {}. Make the call again with that person in `for`.",
+                     saved for {}. Any of them may pick up and hear your first words, so keep \
+                     anything private out of them. Make the call again with the person it's for in \
+                     `for`.",
                     all.collect::<Vec<_>>().join(", ")
                 ));
             }
@@ -2613,6 +2651,31 @@ impl Host {
             unknown: false,
             overheard: None,
         }
+    }
+
+    /// Whether the turn in `ck` that `p` opened, and all that joined it, is group talk that wasn't
+    /// for the agent. Once it has written something before a tool call, they wait for the rest.
+    fn only_overheard(&self, ck: &str, key: &str, p: &InboundParams) -> bool {
+        let joined: Vec<_> = (lock(&self.inner.convs).running.get(ck))
+            .map(|c| c.turn.absorbed.iter().map(|j| j.params.clone()).collect())
+            .unwrap_or_default();
+        identity::is_group(&p.transport, &p.transport_meta)
+            && !std::iter::once(p).chain(&joined).any(|p| self.is_for_me(p))
+            && !self.wrote_before_a_tool(key)
+    }
+
+    /// Whether any try at the turn `key`, or the turn its message is read again alone after, sent
+    /// words that it wrote before calling a tool.
+    fn wrote_before_a_tool(&self, key: &str) -> bool {
+        let sent = "SELECT payload FROM side_effect_payloads WHERE idempotency_key > ?1 \
+             AND idempotency_key < ?2 AND json_extract(payload, '$.kind') = 'stream_final' LIMIT 1";
+        [Some(key), key.strip_suffix(ALONE)]
+            .into_iter()
+            .flatten()
+            .any(|key| {
+                let (from, to) = (format!("notice:{key}:"), format!("notice:{key};"));
+                self.recall_payload(sent, &[&from, &to]).is_some()
+            })
     }
 
     /// Journals the one more turn that lets the agent tell a chat, in its own words, that a model
@@ -3911,8 +3974,11 @@ impl Host {
             .ok_or_else(|| RpcError::new(code::FORBIDDEN, "sense is not configured"))?;
         // The transport must be one the host bound to this plugin; nothing else is honoured.
         // A sense that checks its senders is asked once the turn starts, so here it may know them.
-        let may_vouch =
-            || self.phoned_lately(&p).is_some() || self.offers(sense_id, ActionName::PersonVouch);
+        let may_vouch = || {
+            self.phoned_lately(&p).is_some()
+                || self.sense_may_vouch(sense_id, &p)
+                || self.spoken_for(&p)
+        };
         let sender = identity::bind_inbound(binding, &self.inner.friends, &p, may_vouch)
             .map_err(|e| RpcError::new(code::FORBIDDEN, e.to_string()))?;
         let unknown = sender.friend_trust == Trust::Stranger || self.unproven(sense_id, &p);
@@ -3933,11 +3999,13 @@ impl Host {
 
     /// Whether only the sense can say who sent this, and hasn't been asked yet.
     fn unproven(&self, sense_id: &str, p: &InboundParams) -> bool {
-        let (from, tenant) = (p.sender_external_id.as_str(), tenant_of(p));
-        self.offers(sense_id, ActionName::PersonVouch)
-            && !(self.inner.friends)
-                .lookup_in_tenant(&p.transport, from, tenant)
-                .is_some_and(|f| f.trust_level > Trust::Stranger)
+        let Some(binding) = self.inner.config.binding(sense_id) else {
+            return true;
+        };
+        let known = || self.phoned_lately(p).is_some() || self.spoken_for(p);
+        self.sense_may_vouch(sense_id, p)
+            && identity::bind_inbound(binding, &self.inner.friends, p, known)
+                .map_or(true, |from| from.friend_trust == Trust::Stranger)
     }
 
     /// A known sender's message is always kept. Anyone can send the agent one, so those from people
@@ -4725,6 +4793,7 @@ impl Host {
             stalled: false,
             again: self.tried_again(&job.key),
             preface: None,
+            with_owed: false,
             put_back: false,
         };
         let store = &self.inner.store;
@@ -4796,10 +4865,14 @@ impl Host {
     }
 
     /// Whether someone with no friend record may talk to the agent all the same: it phoned them
-    /// lately, or a sense that can check its senders knows them. `Err` says why it couldn't tell.
+    /// lately, a friend brought them into this group or says they're with them, or a sense that can
+    /// check its senders knows them. `Err` says why it couldn't tell.
     fn sense_vouches(&self, sense_id: &str, p: &InboundParams) -> Result<bool, RpcError> {
-        if self.phoned_lately(p).is_some() {
+        if self.phoned_lately(p).is_some() || self.spoken_for(p) {
             return Ok(true);
+        }
+        if !self.could_be_brought(p) {
+            return Ok(false);
         }
         // Read from one link: another may take its place at any moment.
         let link = lock(&self.inner.links).get(sense_id).cloned();
@@ -4811,8 +4884,11 @@ impl Host {
         if !link.capabilities.actions.iter().any(|a| a == vouch) {
             return Ok(false);
         }
-        let args =
-            json!({"conversation_id": p.conversation_id, "transport_meta": p.transport_meta});
+        let args = json!({
+            "conversation_id": p.conversation_id,
+            "sender": p.sender_external_id,
+            "transport_meta": p.transport_meta,
+        });
         let id = self
             .request_action(sense_id, ActionName::PersonVouch, args)
             .map_err(|e| RpcError::new(code::RETRYABLE, e.to_string()))?;
@@ -4821,7 +4897,10 @@ impl Host {
             .ok_or_else(|| RpcError::new(code::RETRYABLE, "the sense didn't answer in time"))?;
         match answer.error {
             Some(e) => Err(e),
-            None => Ok(answer.result.is_some_and(|said| said["known"] == true)),
+            None => Ok(answer.result.is_some_and(|said| {
+                said["known"] == true
+                    || (said["added_by"].as_str()).is_some_and(|by| self.brought_by(by, p))
+            })),
         }
     }
 
@@ -4920,13 +4999,15 @@ impl Host {
             }
             None => {
                 "once your owner has said who they are, a friend record of acquaintance or above \
-                 lets them in; one made from a group needs `set_access` admissionState `active`"
+                 lets them in; one made from a group needs `set_access` admissionState `active`. \
+                 In a group, a friend who is in it too can say they're with them (`vouch_for`)"
             }
         };
+        let unsure = unchecked.is_some();
         let told = match unchecked {
             Some(why) => format!(
-                "{who} wrote and got no turn, because checking whether they are a colleague \
-                 failed ({why}). They may be one"
+                "{who} wrote and got no turn, because checking whether they belong here \
+                 failed ({why}). They may belong"
             ),
             None if call => self.call_held(kind, p),
             None => format!("{kind}, {who}, wrote, and strangers don't start a turn"),
@@ -4947,6 +5028,11 @@ impl Host {
             Some((true, unsure)) => format!("{told}. {unsure}"),
             Some((false, saved)) => format!("{told}. They are {saved}"),
             None => told,
+        };
+        let answered = !(unsure || shut_out || screened.is_some()) && self.answer_stranger(job);
+        let told = match answered {
+            true => format!("{told}. They were told, once, that you don't know them yet"),
+            false => told,
         };
         let note = json!({
             "session": session_of(ck, p),
@@ -5210,6 +5296,7 @@ impl Host {
             }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
             ctx.preface = Some(self.owed_preface(&owed));
+            ctx.with_owed = true;
         }
         if let Some(back) = self.rang_back(p) {
             text = format!("{back}\n{text}");
@@ -5591,13 +5678,21 @@ impl Host {
                 let receipt = ctx.job.sense_id == "a2a"
                     && ctx.job.params.attachments.is_empty()
                     && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if crate::runner::is_refusal_reply(text));
+                // In a group nobody waits for an answer to what wasn't for the agent. A turn that
+                // also answers owed messages isn't judged by its own: one of them may have been.
+                let overheard = stream_id.is_none()
+                    && !ctx.with_owed
+                    && !owed::is_owed_replay(&ctx.job.key)
+                    && !(already_sent || decided || ctx.job.is_news() || ctx.job.tells_refused())
+                    && self.only_overheard(ck, &key, &ctx.job.params);
                 // The agent tells the chat itself, in one more turn. When that is refused too, or the
                 // person already sees part of an answer, the harness's own line ends it. So it does for
                 // another agent, and on a call, where the caller waits for an answer by its key.
-                let tells = !(already_sent || split || decided || ctx.job.tells_refused())
-                    && stream_id.is_none()
-                    && !["a2a", "voice"].contains(&ctx.job.sense_id.as_str())
-                    && !self.answered_elsewhere(ctx.job);
+                let tells =
+                    !(already_sent || split || decided || overheard || ctx.job.tells_refused())
+                        && stream_id.is_none()
+                        && !["a2a", "voice"].contains(&ctx.job.sense_id.as_str())
+                        && !self.answered_elsewhere(ctx.job);
                 let tell = tells.then(|| self.tell_refused(ctx, &reason)).transpose();
                 let tell = tell.unwrap_or_else(|e| {
                     self.alert("refusal_not_told", &key, &e);
@@ -5617,7 +5712,7 @@ impl Host {
                     })
                     .transpose();
                 let text = ctx.job.refusal_line(now, reason.asked());
-                let says_line = !(already_sent || split || tell.is_some() || receipt)
+                let says_line = !(already_sent || split || overheard || tell.is_some() || receipt)
                     && (ctx.job.sense_id != "a2a" || ctx.job.params.transport_meta["peer"] == true);
                 let kind = match stream_id {
                     Some(_) => OutboundKind::StreamFinal,
@@ -11025,6 +11120,8 @@ struct Ctx<'a> {
     /// What the model is told before the turn's message (the chat's owed messages); never
     /// part of what a recovery turn quotes as the message.
     preface: Option<String>,
+    /// Whether it was shown messages the chat was owed, its own apart.
+    with_owed: bool,
     /// A pause held its answer, so the turn runs again at the next resume.
     put_back: bool,
 }

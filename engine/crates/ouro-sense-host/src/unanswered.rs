@@ -124,7 +124,7 @@ impl Host {
     }
 
     /// Whether a group message is meant for the agent: it mentions it, names it or answers it.
-    fn is_for_me(&self, p: &InboundParams) -> bool {
+    pub(super) fn is_for_me(&self, p: &InboundParams) -> bool {
         let me = &self.inner.config.agent_id;
         let named = |text: &str| {
             text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '\u{2019}'))
@@ -132,10 +132,14 @@ impl Host {
                 .any(|word| word.eq_ignore_ascii_case(me))
         };
         p.transport_meta["bot_mentioned"] == true
+            || p.transport_meta["reply_to"]["from_me"] == true
             || (p.content_blocks.iter())
                 .any(|b| matches!(b, ContentBlock::Text { text } if named(text)))
             || reply_target(p)
-                .and_then(|id| sense_quote(p).or_else(|| self.recall_quote(p, &id)))
+                .and_then(|id| {
+                    let known = |quote: &Quote| !matches!(quote.author, QuoteAuthor::Unknown);
+                    (sense_quote(p).filter(known)).or_else(|| self.recall_quote(p, &id))
+                })
                 .is_some_and(|quote| matches!(quote.author, QuoteAuthor::Agent))
     }
 

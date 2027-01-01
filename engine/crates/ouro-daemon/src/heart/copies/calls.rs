@@ -2596,12 +2596,13 @@ impl Copies {
     }
 }
 
-/// What `input` asks for. The same phone call with its first words put another way, or with none
-/// from an older machine, is still that call.
+/// What `input` asks for. A phone call is the same one however its first words and its person are
+/// put, and an older machine gives neither.
 fn asked(input: &Value) -> Value {
     let mut asked = input.clone();
     if let Some(asked) = asked.as_object_mut() {
         asked.remove("opening");
+        asked.remove("for");
     }
     asked
 }

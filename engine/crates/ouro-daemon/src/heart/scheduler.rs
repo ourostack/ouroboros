@@ -3299,7 +3299,7 @@ impl HabitRunner for LiveHabitRunner {
             crate::push_line(&mut evidence, &text);
         }
         let instructions = crate::instructions_for(&self.instructions, trust);
-        let instructions = crate::with_skills(instructions, &version.extensions.skills);
+        let instructions = crate::with_skills(&instructions, &version.extensions.skills);
         let prompt_input = ouro_mind::PromptInput::new(
             bundle,
             &instructions,
@@ -3414,10 +3414,9 @@ impl HabitRunner for LiveHabitRunner {
             Ok(news)
         };
         let observer = TurnObserver {
-            on_delta: None,
             on_step_complete: Some(&mut checkpoint),
             news: Some(&mut news),
-            turn_id: None,
+            ..TurnObserver::default()
         };
         let outcome = run_turn_observed(
             &deps,

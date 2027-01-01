@@ -1,0 +1,2 @@
+- A picture and the text under it now go out as one iMessage. Sent one after the other on a busy Mac, the text could wait about two minutes while Messages worked on the picture. Bold or italic text, SMS chats and BlueBubbles before 1.9.8 still send the picture first and the text after.
+- On iMessage, the agent is now told that a file can take minutes to leave a busy Mac, so it can send words that can't wait first.

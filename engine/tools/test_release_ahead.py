@@ -447,6 +447,28 @@ class Asking(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
+    @unittest.skipIf("-legacy" not in subprocess.run(["openssl", "pkcs12", "-help"], capture_output=True, text=True).stderr, "this openssl can't read what a Mac exports")
+    def test_it_signs_with_our_own_certificate_and_not_with_apples(self):
+        """Runs the workflow's own lines on a made-up file that holds the authority's certificate as well. The first landing that got
+        as far as signing took that one, and Apple's rules refused it (1 January 2027)."""
+        with open(os.path.join(HERE, "../../.github/workflows", r.RELEASE)) as file:
+            lines = file.read().split("          from_p12() {", 1)[1].split("          sign() {", 1)[0]
+        with tempfile.TemporaryDirectory() as temp:
+            ssl = lambda *command: subprocess.run(["openssl", *command], check=True, capture_output=True, cwd=temp)
+            for name in "authority", "ours":
+                ssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{name}.key", "-out", f"{name}.pem", "-days", "2", "-subj", f"/CN={name}")
+            with open(os.path.join(temp, "signing.password"), "w") as file:
+                file.write("x")
+            ssl("pkcs12", "-export", "-legacy", "-in", "ours.pem", "-inkey", "ours.key", "-certfile", "authority.pem", "-out", "signing.p12", "-passout", "pass:x")
+            ran = subprocess.run(["bash", "-eo", "pipefail", "-c", "from_p12() {" + lines], env={**os.environ, "RUNNER_TEMP": temp}, capture_output=True, text=True)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertTrue(os.path.exists(os.path.join(temp, "signing.cert.2")), "the file has both")
+            with open(os.path.join(temp, "signing.pem")) as file:
+                signs_with = file.read()
+            self.assertEqual(signs_with.count("BEGIN CERTIFICATE"), 1)
+            self.assertIn("ours", subprocess.run(["openssl", "x509", "-noout", "-subject"], input=signs_with, check=True, capture_output=True, text=True).stdout)
+            self.assertIn("BEGIN PRIVATE KEY", signs_with)
+
     def test_every_python_reads_the_folder_where_the_workflows_put_it(self):
         """Python 3.12.3 refuses a folder that comes after options, and newer ones don't. So it's the order that is checked, and then
         what this Python makes of it. It cost the first landing that had everything built ahead its release (1 January 2027)."""

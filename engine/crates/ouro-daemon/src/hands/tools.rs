@@ -1,6 +1,6 @@
 //! The daemon's built-in toolset: durable memory (`desk_record_write`, `friend_note_write`,
 //! `desk_search`, `arc_query`), runtime introspection (`sense_status`), structured
-//! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), phone calls (`voice_call`), where people are (`whereabouts`), who may reach you by mail (`mail_sender`),
+//! friction reporting and closing (`report_friction`, `resolve_friction`), proactive sense messaging (`send_message`), phone calls (`voice_call`), where people are (`whereabouts`), who may reach you by mail (`mail_sender`), who a friend brings into a group (`vouch_for`),
 //! logins, cards and identities people share with the agent (`shared_login`), progressive-disclosure
 //! skills (`list_skills`, `load_skill`), sandboxed workspace shell + persistent `ouro-arc`
 //! background jobs (`ouro_hands::ShellTools`), confined filesystem tools (`ouro_hands::FsTools`),
@@ -929,6 +929,34 @@ impl DaemonTools {
         }
     }
 
+    /// `vouch_for`: keeps a friend's word that somebody is with them, or forgets it.
+    fn vouch_for(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        ctx.needs_friend("vouch_for")?;
+        let address = required_str(input, "address")?;
+        let take_back = match &input["take_back"] {
+            Value::Null => false,
+            Value::Bool(take_back) => *take_back,
+            _ => return Err("`take_back` must be true or false".into()),
+        };
+        let chat = ouro_hands::chat_of(self.store.as_deref(), ctx);
+        let host = self
+            .host()
+            .ok_or("nobody can write to you here, so there is nobody to let in")?;
+        let said = host.vouch(&chat, address, take_back)?;
+        let (who, by) = (&said.address, &said.by);
+        Ok(match take_back {
+            true => format!(
+                "{who} no longer counts as with {by}. Somebody {by} added to a group themselves still does there, until they are taken out of it."
+            ),
+            false if said.only_here => format!(
+                "{who} can write to you now in this group, as an acquaintance, and in no other: nothing says who is in them. What they already wrote here starts nothing; answer it here if it needs one. Their direct messages still don't reach you."
+            ),
+            false => format!(
+                "{who} can write to you now in any group {by} is in too, as an acquaintance. What they already wrote there starts nothing; answer it here if it needs one. Their direct messages still don't reach you."
+            ),
+        })
+    }
+
     /// `mail_sender`: lets a mail sender in, or turns them away.
     fn mail_sender(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         if ctx.trust < Trust::Family {
@@ -1826,9 +1854,18 @@ impl DaemonTools {
             false => input["opening"].as_str().unwrap_or_default().trim(),
         };
         let copies = self.copies.get().filter(|_| made_here);
-        let input = json!({
+        // Whom the call is for, which matters only on a number several people have.
+        let named = match &put {
+            Some((_, call)) => call["for"].as_str(),
+            None => named,
+        };
+        let shared = (self.host()).and_then(|h| h.shared_line(to, named));
+        let mut input = json!({
             "sense": VOICE_SENSE, "to": to, "purpose": call["purpose"], "opening": opening
         });
+        if let Some(named) = named.filter(|_| shared.is_some()) {
+            input["for"] = json!(named);
+        }
         // Somebody with a chat is rung only from it, so that no two of the agent's sessions talk to
         // them at once. A call that already began goes on as it did.
         let begun = |host: &Host| -> ouro_arc::Result<bool> {
@@ -1848,10 +1885,11 @@ impl DaemonTools {
                 "" => String::new(),
                 why => format!("\nWhy: {why}"),
             };
-            let call = json!({"to": to_dial(to), "purpose": purpose});
+            let call = json!({"to": to_dial(to), "purpose": purpose, "for": named});
+            let shared = shared.map_or(String::new(), |shared| format!("{shared}\n"));
             let text = format!(
                 "It wants to ring the person here, at {}. Nobody was rung. This was so at {}.\n\
-                 First words: {opening}{why}\n\nWhether they're rung is decided here: ring them with \
+                 {shared}First words: {opening}{why}\n\nWhether they're rung is decided here: ring them with \
                  `voice_call` in first words of your own, write to them instead, or leave it. If that session needs to know \
                  what came of it, tell it.",
                 to_dial(to),
@@ -1928,7 +1966,12 @@ impl DaemonTools {
             receipt["replayed"] = json!(true);
             return Ok(receipt.to_string());
         }
-        let mut args = json!({"to": to, "purpose": purpose, "opening": opening, "key": key});
+        // The voice knows nothing of who else may pick up unless it's told.
+        let told = match shared {
+            Some(shared) => format!("{purpose}\n{shared}"),
+            None => purpose.to_string(),
+        };
+        let mut args = json!({"to": to, "purpose": told.trim(), "opening": opening, "key": key});
         if follows {
             args["follow"] = json!(true);
         }
@@ -2811,7 +2854,7 @@ impl ToolExecutor for DaemonTools {
                         "text": {"type": "string", "description": "The message, or the files' caption. Before you say something is ready, reread what they asked and open the finished thing as they will; fix what differs, or say so."},
                         "attachments": {
                             "type": "array",
-                            "description": "Up to 25 MiB each (Family trust), and much less over A2A.",
+                            "description": "Up to 25 MiB each (Family trust), and much less over A2A. On iMessage a file can leave minutes late, and its text waits with it: send words that can't wait first, on their own.",
                             "items": {
                                 "type": "object",
                                 "required": [AS_SEEN, "path"],
@@ -2836,7 +2879,7 @@ impl ToolExecutor for DaemonTools {
                     "properties": {
                         "to": {"type": "string", "description": "To call someone (with `opening`): the number, in E.164 form, for example `+15551234567`."},
                         "for": {"type": "string", "description": "Who it's for, by name or friend id, when several people have the number."},
-                        "opening": {"type": "string", "description": "Your first words, exactly as they'll hear them: who you are and what you'd like, in one or two short sentences. Whoever picks up hangs up on silence, so it's said for you, with no turn first."},
+                        "opening": {"type": "string", "description": "Your first words, exactly as they'll hear them: who you are and what you'd like, in one or two short sentences. Anybody may pick up, so if any of it is private, ask for the person and don't say what it's about. Whoever picks up hangs up on silence, so it's said for you, with no turn first."},
                         "purpose": {"type": "string", "description": "Why you're calling: what to find out or settle, every fact they may ask for, and what may be agreed to without asking you. Your voice knows nothing else about it. Below Family, a call put here keeps its own."},
                         "call_id": {"type": "string", "description": "Instead of `to`: the call to answer a question on, or to stay with."},
                         "answer": {"type": "string", "description": "With `call_id`: what you'd have the voice tell them, in a sentence. It answers the question it asked you. If it asked none, it still hears this at once and acts on it, for example `Wrong number: apologise and hang up`."}
@@ -2900,6 +2943,20 @@ impl ToolExecutor for DaemonTools {
                         "sender": {"type": "string", "description": "Their email address, like `sam@example.com`."},
                         "decision": {"type": "string", "enum": ["let_in", "turn_away"]},
                         "reason": {"type": "string", "description": "Who decided and why, in a sentence, kept with the decision."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false)
+            .in_chat(),
+            ToolDescriptor::new(
+                "vouch_for",
+                "Keep a friend's word that somebody is with them, so that person can write to you in any group the friend is in too, as an acquaintance; their direct messages still start nothing. Use it when whoever you are answering says so themselves (\"Pip's with me\"), in the group or, on iMessage, in their own chat before it. Elsewhere it holds only in the group it is said in. What a stranger says about who they are is no reason, whoever passes it on. Somebody a friend added to an iMessage group needs none. Friend trust.",
+                json!({
+                    "type": "object",
+                    "required": ["address"],
+                    "properties": {
+                        "address": {"type": "string", "description": "Their address, as the group's people show it, like `+15550100001`."},
+                        "take_back": {"type": "boolean", "description": "true forgets it, when the friend says they aren't after all."}
                     }
                 }),
             )
@@ -3001,6 +3058,7 @@ impl ToolExecutor for DaemonTools {
             "peek_session" => self.peek_session(&call.input, &call.id, ctx, cancel),
             "whereabouts" => self.whereabouts(call, ctx, cancel),
             "mail_sender" => self.mail_sender(&call.input, ctx),
+            "vouch_for" => self.vouch_for(&call.input, ctx),
             "set_time_zone" => self.set_time_zone(&call.input, ctx),
             "shared_login" => super::shared_login::run(&self.bundle_root, &call.input, ctx, cancel),
             other => Err(format!(

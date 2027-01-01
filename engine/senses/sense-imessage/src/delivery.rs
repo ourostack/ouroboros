@@ -1,7 +1,7 @@
 //! The host owns the logical send. This book owns the individual BlueBubbles posts.
 //! Never hold a SQLite transaction across HTTP: the reservation must survive a kill.
 
-use crate::api::{BlueBubblesApi, ReplyTarget};
+use crate::api::{BlueBubblesApi, ReplyTarget, post_budget, safe_name};
 use crate::format::Bubble;
 use crate::outbound::lock;
 use crate::sent_row::{Content, Sought};
@@ -41,7 +41,7 @@ pub(super) fn permanent(guid: &str) -> bool {
     !guid.trim().is_empty() && guid.trim() == guid && !guid.starts_with("ouro:")
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) enum Part {
     File {
         index: usize,
@@ -53,13 +53,44 @@ pub(super) enum Part {
         index: usize,
         bubble: Bubble,
     },
+    /// Files and the text under them, sent as one iMessage. Sent apart, the text can wait
+    /// minutes behind Messages' own work on the files (#4706).
+    Together {
+        files: Vec<Part>,
+        bubble: Bubble,
+    },
 }
 
 impl Part {
+    /// The same parts with the files and the first text as one, if they can go that way.
+    /// BlueBubbles drops bold and the like from such a message, so styled text stays apart.
+    pub fn together(parts: &[Part]) -> Option<Vec<Part>> {
+        let at = parts.iter().position(|p| matches!(p, Self::Text { .. }))?;
+        let (files, texts) = parts.split_at(at);
+        match texts {
+            [Self::Text { bubble, .. }, rest @ ..]
+                if !files.is_empty()
+                    && bubble.formatting.is_empty()
+                    && !bubble.text.trim().is_empty() =>
+            {
+                let one = Self::Together {
+                    files: files.to_vec(),
+                    bubble: bubble.clone(),
+                };
+                Some(std::iter::once(one).chain(rest.iter().cloned()).collect())
+            }
+            _ => None,
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::File { index, .. } => format!("file {}", index + 1),
             Self::Text { index, .. } => format!("text {}", index + 1),
+            Self::Together { files, .. } => {
+                let files: Vec<_> = files.iter().map(Part::label).collect();
+                format!("{} with text 1", files.join(", "))
+            }
         }
     }
 
@@ -67,6 +98,7 @@ impl Part {
         match self {
             Self::File { index, .. } => format!("ouro:att:{key}:{index}"),
             Self::Text { index, .. } => format!("ouro:{key}:{index}"),
+            Self::Together { .. } => format!("ouro:all:{key}"),
         }
     }
 
@@ -95,7 +127,17 @@ impl Part {
             .ok_or_else(|| uncertain(&format!("could not identify {label} in the chat")))
     }
 
-    fn content(&self) -> Content {
+    /// How long after a post is reserved its message can still be made. Files sent with their
+    /// text are first given to BlueBubbles, which can take as long as the send itself may.
+    fn window(&self, timeout: Duration) -> Duration {
+        match self {
+            Self::File { .. } | Self::Text { .. } => timeout,
+            Self::Together { files, .. } => timeout + post_budget(files.len()),
+        }
+    }
+
+    /// What the message holds in Messages, with each file under the name BlueBubbles gives it.
+    pub(super) fn content(&self) -> Content {
         match self {
             Self::File {
                 name,
@@ -103,11 +145,23 @@ impl Part {
                 digest,
                 ..
             } => Content::File {
-                name: name.clone(),
+                name: safe_name(name),
                 bytes: *bytes,
                 digest: digest.clone(),
             },
             Self::Text { bubble, .. } => Content::text(&bubble.text),
+            Self::Together { files, bubble } => {
+                let files = files.iter().filter_map(|file| match file {
+                    Self::File {
+                        name,
+                        bytes,
+                        digest,
+                        ..
+                    } => Some((safe_name(name), *bytes, digest.clone())),
+                    _ => None,
+                });
+                Content::together(files.collect(), &bubble.text)
+            }
         }
     }
 }
@@ -272,8 +326,8 @@ pub(super) struct Delivery<'a> {
 }
 
 impl Delivery<'_> {
-    // Reconstruct the receipt in wire order. The first text is primary, or the first
-    // file for a file-only send. Do not need the original files after completion.
+    // Reconstruct the receipt in wire order. The message with the first text is primary, or
+    // the first file for a file-only send. Do not need the original files after completion.
     fn validate(&self, receipt: &DeliveryReceipt) -> Result<String, RpcError> {
         let invalid = || uncertain("the saved receipt and its parts disagree");
         let db = lock(self.db);
@@ -311,10 +365,15 @@ impl Delivery<'_> {
             .iter()
             .filter(|a| a.path.as_deref().is_some_and(|s| !s.trim().is_empty()))
             .count();
-        if ids.is_empty() || ids.len() < files || ids.len() != receipt.other_message_ids.len() + 1 {
+        // Files sent with their text share its message, which comes first.
+        let primary = if ids.first() == Some(&receipt.external_message_id) {
+            0
+        } else {
+            files
+        };
+        if primary >= ids.len() || ids.len() != receipt.other_message_ids.len() + 1 {
             return Err(invalid());
         }
-        let primary = if ids.len() == files { 0 } else { files };
         if ids.remove(primary) != receipt.external_message_id || ids != receipt.other_message_ids {
             return Err(invalid());
         }
@@ -326,7 +385,7 @@ impl Delivery<'_> {
         fingerprint((&self.request, plan, facts, receipt))
     }
 
-    pub fn prepare(&mut self, parts: &[Part]) -> Result<(), RpcError> {
+    fn resolve_reply(&mut self) -> Result<(), RpcError> {
         // Keep the caller's original request for receipt replay, but bind every part,
         // including recovery after a restart, to the same full message ID.
         let asked = self.p.in_reply_to.as_deref();
@@ -344,12 +403,46 @@ impl Delivery<'_> {
                 }
             };
         }
+        Ok(())
+    }
+
+    fn plan_of(&self, parts: &[Part]) -> Result<String, RpcError> {
         let reply = self.reply_to.as_ref().map(ReplyTarget::guid);
-        let plan = if reply == asked {
-            fingerprint(parts)?
+        if reply == self.p.in_reply_to.as_deref() {
+            fingerprint(parts)
         } else {
-            fingerprint((parts, reply))?
-        };
+            fingerprint((parts, reply))
+        }
+    }
+
+    /// Whether this send already set out as `parts`, or nothing when it hasn't set out.
+    pub fn planned_as(&mut self, parts: &[Part]) -> Result<Option<bool>, RpcError> {
+        self.resolve_reply()?;
+        let plan = self.plan_of(parts)?;
+        Ok(self.plan.as_ref().map(|saved| *saved == plan))
+    }
+
+    /// Lets the next `prepare` replace a plan of which nothing was sent. Saved first, so a
+    /// restart in between still knows that nothing was.
+    pub fn replan(&mut self) -> Result<(), RpcError> {
+        let db = lock(self.db);
+        let tx = db.unchecked_transaction().map_err(storage)?;
+        tx.execute("DELETE FROM parts WHERE key=?1", [&self.key])
+            .map_err(storage)?;
+        tx.execute(
+            "UPDATE sends SET plan=?2 WHERE key=?1",
+            params![self.key, NOT_STARTED],
+        )
+        .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        self.plan = None;
+        Ok(())
+    }
+
+    pub fn prepare(&mut self, parts: &[Part]) -> Result<(), RpcError> {
+        self.resolve_reply()?;
+        let reply = self.reply_to.as_ref().map(ReplyTarget::guid);
+        let plan = self.plan_of(parts)?;
         if let Some(saved) = &self.plan {
             return if saved == &plan {
                 Ok(())
@@ -375,8 +468,9 @@ impl Delivery<'_> {
         for (slot, part) in parts.iter().enumerate() {
             // No key or slot here: two indistinguishable interrupted sends compete for one row.
             let content = match part {
-                Part::Text { bubble, .. } => &bubble.text,
-                Part::File { digest, .. } => digest,
+                Part::Text { bubble, .. } => bubble.text.clone(),
+                Part::File { digest, .. } => digest.clone(),
+                Part::Together { .. } => fingerprint(part.content())?,
             };
             let identity = fingerprint((&self.p.conversation_id, reply, content))?;
             tx.execute(
@@ -449,7 +543,7 @@ impl Delivery<'_> {
             };
             // A later identical message on another device is not evidence for this request.
             let since = now_ms();
-            let until = since.saturating_add(self.api.timeout().as_millis() as u64);
+            let until = since.saturating_add(part.window(self.api.timeout()).as_millis() as u64);
             let reserved = lock(self.db)
                 .execute(
                     "UPDATE parts SET since=?3,until_ms=?4 WHERE key=?1 AND slot=?2 AND since IS NULL AND guid IS NULL",
@@ -534,7 +628,31 @@ impl Delivery<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::Book;
+    use super::{Book, Part};
+    use crate::format::Bubble;
+    use std::time::Duration;
+
+    #[test]
+    fn files_sent_with_their_text_can_arrive_after_the_time_it_takes_to_hand_them_over() {
+        let file = |index| Part::File {
+            index,
+            name: "map.png".into(),
+            bytes: 1,
+            digest: String::new(),
+        };
+        let bubble = Bubble {
+            text: "Both maps".into(),
+            formatting: vec![],
+        };
+        let apart = [file(0), file(1), Part::Text { index: 0, bubble }];
+        let timeout = Duration::from_secs(15);
+        for part in &apart {
+            assert_eq!(part.window(timeout), timeout);
+        }
+        // Each file adds the 10 s it may take to post.
+        let one = Part::together(&apart).unwrap();
+        assert_eq!(one[0].window(timeout), Duration::from_secs(35));
+    }
 
     #[test]
     fn a_dropped_book_opens_again_while_a_starting_program_still_has_its_files() {
