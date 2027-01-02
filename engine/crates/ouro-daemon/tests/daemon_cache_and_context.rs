@@ -693,14 +693,22 @@ fn whole_file_reads(
     let last = scripted.requests(Call::Loop).pop().unwrap();
     tool_results(&last.messages)
         .into_iter()
-        .map(|(_, content)| content)
+        .map(|(_, content)| {
+            assert!(content.starts_with("<outside from=\"file "), "{content}");
+            assert!(content.ends_with("\n</outside>"), "{content}");
+            ouro_core::outside::unmarked(&content).to_owned()
+        })
         .collect()
 }
 
 #[test]
 fn a_whole_file_comes_back_when_the_chat_has_room_for_it() {
     let roomy = whole_file_read("claude-opus-5", None, 500_000);
-    assert!(roomy.ends_with("[lines 1-5000 of 5000]"), "{}", roomy.len());
+    let mut expected: String = (1..=5_000)
+        .map(|i| format!("{i:6}\t{i:04} {}\n", "x".repeat(72)))
+        .collect();
+    expected.push_str("[lines 1-5000 of 5000]");
+    assert_eq!(roomy, expected);
     for (model, stand_in, used) in [
         ("claude-opus-5", None, 850_000),
         ("gpt-4o", None, 20_000),
