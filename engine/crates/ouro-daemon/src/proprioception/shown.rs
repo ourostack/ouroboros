@@ -532,6 +532,24 @@ impl Shown {
             && sessions().iter().all(|s| chat_behind(arc, s).is_none())
     }
 
+    /// The cards, by folder, that a chat wrote whose words aren't shown here. One that no chat is
+    /// known to have written is for [`Self::unplaced`].
+    pub(crate) fn held_cards(&self, arc: &ArcStore) -> Result<HashSet<String>, String> {
+        if self.all() {
+            return Ok(HashSet::new());
+        }
+        let cards = arc
+            .card_places()
+            .map_err(|e| format!("couldn't read which chats your cards are from: {e}"))?;
+        let held = cards.into_iter().filter(|(_, places)| {
+            !places.iter().all(|place| match place {
+                Place::Chat(chat) => self.chat(arc, Some(&plain(chat))),
+                Place::Unknown => self.unplaced(),
+            })
+        });
+        Ok(held.map(|(card, _)| card).collect())
+    }
+
     /// The lines of the diary, the notes and friends' profiles that aren't shown here, each
     /// trimmed.
     pub(crate) fn held_lines(
@@ -742,12 +760,12 @@ mod tests {
         (
             "lib.rs",
             "&cards.related.unwrap_or_default()",
-            "asks: Shown::unplaced; a card has no chat on record",
+            "asks: Shown::held_cards, in Desk::seen_by",
         ),
         (
             "lib.rs",
             "&cards.changed.unwrap_or_default()",
-            "asks: Shown::unplaced; a card has no chat on record",
+            "asks: Shown::held_cards, in Desk::seen_by",
         ),
         (
             "lib.rs",

@@ -753,7 +753,8 @@ impl TurnRequest {
     }
 }
 
-/// `tools`, with a habit written through them recorded as `origin`'s. The writers are the turn's
+/// `tools`, with a habit written through them recorded as `origin`'s, and a card written as a file
+/// kept with the chat it is from. The writers are the turn's
 /// own because several chats can be writing habits at the same time.
 pub(crate) fn writing_for(
     origin: Option<ouro_arc::HabitOrigin>,
@@ -763,19 +764,21 @@ pub(crate) fn writing_for(
     tools: Arc<dyn ToolExecutor>,
 ) -> Arc<dyn ToolExecutor> {
     let origin = seals::habit_origin(store, root, (session, now_ms), origin);
+    let arc = Arc::clone(store);
     if origin.is_none() {
-        return tools;
+        return Arc::new(crate::hands::desk::KeepsCards { tools, arc });
     }
     let (store, root, session) = (Arc::clone(store), root.to_owned(), session.to_owned());
     let files =
         (files.clone().with_habit_origin(origin)).with_habits_kept(Arc::new(move |origin| {
             seals::may_change_habit(&store, &root, &session, origin)
         }));
-    Arc::new(ouro_hands::CompositeTools::new(vec![
+    let tools = Arc::new(ouro_hands::CompositeTools::new(vec![
         Arc::new(ouro_hands::FsTools::new(files.clone())),
         Arc::new(ouro_hands::PatchTools::new(files)),
         tools,
-    ]))
+    ]));
+    Arc::new(crate::hands::desk::KeepsCards { tools, arc })
 }
 
 /// What a run is told when the runs before it were too long for `rhythm`.

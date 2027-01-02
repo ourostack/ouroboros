@@ -4082,6 +4082,10 @@ impl ToolExecutor for McpClientTools {
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> ToolOutcome {
+        // Before the card has it, so that no word is ever there with its chat unknown.
+        if let Some(store) = self.store.get() {
+            store.keep_card_places(&super::desk::cards_written(call), ctx);
+        }
         let out = self.run(call, ctx, cancel, None);
         // Also after an error: a call that ran out of time may have written its card.
         if names_server(&call.name, super::desk::SERVER)

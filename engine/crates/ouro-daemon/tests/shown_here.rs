@@ -5,7 +5,9 @@ use crate::one_being::{
     CallsFirst, Recording, bundle, delivered, impressions, inbound, limit, turn_context, write,
 };
 use ouro_core::policy::ApprovalAnswer;
-use ouro_core::{ContentBlock, ManualClock, Trust};
+use ouro_core::{
+    ContentBlock, ManualClock, Message, ToolCall, ToolContext, ToolExecutor as _, Trust,
+};
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -113,9 +115,14 @@ fn job_for(home: &Home, id: &str, chat: Option<&str>) {
 
 impl Home {
     fn sees(&self, session: &str, friend: Option<&str>) -> String {
+        self.told(session, friend, "anything new?")
+    }
+
+    /// What a turn that `says` something is shown.
+    fn told(&self, session: &str, friend: Option<&str>, says: &str) -> String {
         self.clock.advance(1);
         let model = Recording(Mutex::new(Vec::new()));
-        let mut req = TurnRequest::new(session, "anything new?");
+        let mut req = TurnRequest::new(session, says);
         req.trust = Trust::Family;
         req.friend_id = friend.map(|id| format!("friend-{id}"));
         self.d.run_turn(&req, &model).unwrap();
@@ -316,8 +323,8 @@ fn a_chat_written_another_way_is_the_same_chat() {
     }
 }
 
-/// What `tool` answers to `who`, in a turn of `session`.
-fn called(home: &Home, session: &str, who: &str, tool: &str, input: Value) -> String {
+/// What a turn of `session` is sent after `who` had it call `tool`.
+fn after(home: &Home, session: &str, who: &str, tool: &str, input: &Value) -> Message {
     home.clock.advance(1);
     let model = CallsFirst(Mutex::new(Vec::new()), format!("/tool {tool} {input}"));
     let mut req = TurnRequest::new(session, "go on");
@@ -326,7 +333,13 @@ fn called(home: &Home, session: &str, who: &str, tool: &str, input: Value) -> St
     home.d.run_turn(&req, &model).unwrap();
     let seen = model.0.into_inner().unwrap();
     assert!(seen.len() > 1, "{tool} made no second step");
-    let blocks = &seen[1].messages.last().unwrap().content;
+    seen[1].messages.last().unwrap().clone()
+}
+
+/// What `tool` answers to `who`, in a turn of `session`.
+fn called(home: &Home, session: &str, who: &str, tool: &str, input: Value) -> String {
+    let sent = after(home, session, who, tool, &input);
+    let blocks = &sent.content;
     let result = blocks.iter().find_map(|block| match block {
         ContentBlock::ToolResult { content, .. } => Some(content.clone()),
         _ => None,
@@ -784,6 +797,140 @@ fn nothing_goes_from_a_sealed_place_to_a_chat_outside_it() {
     for send in sends("chat-Kit") {
         let (refused, said) = tried("Pia", send);
         assert!(!refused, "{said}");
+    }
+}
+
+const PICNIC: &str = "---\ntitle: Book the picnic boat\nstatus: active\n---\n\nThe picnic boat leaves \
+                      from the east jetty.\n";
+
+/// A card about the picnic, which `who` has the agent write in their own chat.
+fn picnic(home: &Home, who: &str, friend: &str, (tool, field): (&str, &str)) {
+    let path = "desk/home/picnic/task.md";
+    let input = match field {
+        "patch" => {
+            let lines = PICNIC.lines().map(|line| format!("+{line}\n"));
+            let lines: String = lines.collect();
+            json!({"patch": format!("*** Begin Patch\n*** Add File: {path}\n{lines}*** End Patch\n")})
+        }
+        _ => json!({"path": path, "content": PICNIC}),
+    };
+    let session = format!("imessage:chat-{who}");
+    other_cards(home);
+    called(home, &session, friend, tool, input);
+    let file = home.d.bundle().root().join(path);
+    assert!(file.exists(), "{tool} wrote no card");
+}
+
+/// Whether `who` is shown the card when asking about the picnic.
+fn sees_picnic(home: &Home, who: &str, friend: &str) -> bool {
+    let session = format!("imessage:chat-{who}");
+    let seen = home.told(&session, Some(friend), "how is the picnic boat coming on?");
+    seen.contains("the east jetty")
+}
+
+/// Cards about other things: a turn is shown only the one that its words single out.
+fn other_cards(home: &Home) {
+    for (slug, title) in [
+        ("roof", "Mend the roof"),
+        ("bread", "Order rye bread"),
+        ("vet", "Take the cat to the vet"),
+    ] {
+        let card = format!("---\ntitle: {title}\nstatus: active\n---\n\n{title} this week.\n");
+        write(
+            home.d.bundle().root(),
+            &format!("desk/home/{slug}/task.md"),
+            &card,
+        );
+    }
+}
+
+#[test]
+fn a_card_is_not_shown_where_the_chat_it_was_written_from_is_not() {
+    for tool in [("write_file", "content"), ("apply_patch", "patch")] {
+        let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+        picnic(&home, "Mum", "Mum", tool);
+        for (who, friend, sees) in [
+            ("Pia", "Pia", false),
+            ("Mum", "Mum", true),
+            ("pat", "owner", true),
+        ] {
+            assert_eq!(sees_picnic(&home, who, friend), sees, "{tool:?} {who}");
+        }
+    }
+}
+
+#[test]
+fn a_card_two_chats_wrote_is_held_when_either_is() {
+    let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+    for (who, friend) in [("Mum", "Mum"), ("pat", "owner")] {
+        picnic(&home, who, friend, ("write_file", "content"));
+    }
+    assert!(!sees_picnic(&home, "Pia", "Pia"));
+}
+
+#[test]
+fn a_card_the_desks_own_tools_write_keeps_its_chat() {
+    for (tool, input) in [
+        ("task_update", json!({"track": "home", "slug": "picnic"})),
+        ("desk_save", json!({"paths": ["home/picnic/log.md"]})),
+    ] {
+        let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+        let root = home.d.bundle().root();
+        write(root, "desk/home/picnic/task.md", PICNIC);
+        other_cards(&home);
+        assert!(sees_picnic(&home, "Pia", "Pia"));
+        let call = ToolCall {
+            id: "c1".into(),
+            name: format!("mcp__desk__{tool}"),
+            input,
+        };
+        let ctx = ToolContext {
+            bundle_id: "test".into(),
+            session_id: "imessage:chat-Mum".into(),
+            trust: Trust::Family,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        };
+        home.d.mcp_tools().execute(&call, &ctx);
+        assert!(!sees_picnic(&home, "Pia", "Pia"), "{tool}");
+    }
+}
+
+#[test]
+fn a_lesson_noted_in_a_held_chat_is_not_quoted_elsewhere() {
+    let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+    let tacit = "- Label every spare key with the door it opens.\n\
+                 - Water the tomatoes before the sun reaches the roof.\n";
+    write(home.d.bundle().root(), "psyche/TACIT.md", tacit);
+    let noted = |who: &str, friend: &str, text: &str| {
+        let session = format!("imessage:chat-{who}");
+        let input = json!({"text": text});
+        after(&home, &session, friend, "desk_record_write", &input).text()
+    };
+    noted(
+        "Mum",
+        "Mum",
+        "Lesson: ask the harbour hall about candles for the sixtieth.",
+    );
+    for (who, friend, sees) in [("Pia", "Pia", false), ("pat", "owner", true)] {
+        let seen = noted(
+            who,
+            friend,
+            "Lesson: ask the harbour hall about candles early.",
+        );
+        assert_eq!(seen.contains("for the sixtieth"), sees, "{who}: {seen}");
+    }
+}
+
+#[test]
+fn a_card_from_a_sealed_place_is_shown_to_no_other_chat() {
+    let home = home(|_, _| json!([]));
+    picnic(&home, "Mum", "Mum", ("write_file", "content"));
+    assert!(sees_picnic(&home, "pat", "owner"));
+    seal(&home, &json!({"bakery": ["imessage:chat-Mum"]}));
+    for (who, friend) in [("pat", "owner"), ("Kit", "Kit")] {
+        assert!(!sees_picnic(&home, who, friend), "{who}");
     }
 }
 

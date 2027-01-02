@@ -450,13 +450,12 @@ impl View<'_> {
             let cards;
             let open = match desk {
                 Some(desk) => &desk.open,
-                // A card says nothing of the chat it came from.
-                None if !self.shown.unplaced() => {
-                    cards = OpenCards::default();
-                    &cards
-                }
                 None => {
-                    cards = OpenCards::read(bundle_root, |_, _, _| {}).0;
+                    let may = self.shown.unplaced();
+                    let held = may.then(|| self.shown.held_cards(arc).ok()).flatten();
+                    cards = held.map_or_else(OpenCards::default, |held| {
+                        OpenCards::read(bundle_root, &held, |_, _, _| {}).0
+                    });
                     &cards
                 }
             };
@@ -654,7 +653,7 @@ impl View<'_> {
         let since = now_ms.saturating_sub(RUNNING_WINDOW_MS);
         let running = self.arc.running_inbound(since)?;
         let active = self.steering.active(None);
-        let mut open = OpenCards::read(self.bundle_root, |_, _, _| {}).0;
+        let mut open = OpenCards::read(self.bundle_root, &HashSet::new(), |_, _, _| {}).0;
         let board = &mut NowBoard::default();
         let between = |t: &ScheduledTask| is_check(&t.id) && t.status != "running";
         let idle = self.idle(board, &open, &active, &running, now_ms, between)?;

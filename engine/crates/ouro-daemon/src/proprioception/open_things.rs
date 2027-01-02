@@ -20,6 +20,7 @@ use ouro_mind::bundle::DeskRoots;
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -72,12 +73,12 @@ pub(crate) struct OpenThings {
 
 impl OpenThings {
     /// Starts on the list for `friend`, who wrote `message` and is alone with the agent: what they
-    /// asked for is shown to nobody else.
+    /// asked for is shown to nobody else. The cards in the folders `held` aren't shown to them.
     pub(crate) fn start(
         reader: Arc<MemoryReader>,
         redactor: Arc<SecretRedactor>,
         root: PathBuf,
-        friend: String,
+        (friend, held): (String, HashSet<String>),
         message: String,
         event: TelemetryEvent,
     ) -> Option<Self> {
@@ -97,7 +98,7 @@ impl OpenThings {
                     &reader,
                     &redactor,
                     &root,
-                    (&friend, &message),
+                    (&friend, &held, &message),
                     &event,
                     &cancel,
                     &says_so,
@@ -157,12 +158,12 @@ fn list(
     reader: &MemoryReader,
     redactor: &SecretRedactor,
     root: &Path,
-    (friend, message): (&str, &str),
+    (friend, held, message): (&str, &HashSet<String>, &str),
     event: &TelemetryEvent,
     cancel: &CancelToken,
     says_so: &AtomicBool,
 ) -> Option<Listed> {
-    let Asks { open, unread } = asks(root, friend);
+    let Asks { open, unread } = asks(root, friend, held);
     let lines: Vec<String> = open.iter().map(|ask| ask.line(redactor)).collect();
     let mut room = MOST_TO_READ;
     let fit = lines.iter().take_while(|line| {
@@ -261,7 +262,7 @@ struct Asks {
 }
 
 /// What `friend` asked for that is still open, from every card on the agent's desks.
-fn asks(root: &Path, friend: &str) -> Asks {
+fn asks(root: &Path, friend: &str, held: &HashSet<String>) -> Asks {
     let desks = DeskRoots::read(root);
     let mut asks = Asks {
         unread: desks.partial,
@@ -276,6 +277,13 @@ fn asks(root: &Path, friend: &str) -> Asks {
         .iter()
         .flat_map(|(_, desk)| live_card_files(desk))
     {
+        let folder = |up: usize| {
+            let name = file.ancestors().nth(up).and_then(Path::file_name);
+            name.unwrap_or_default().to_string_lossy().into_owned()
+        };
+        if !held.is_empty() && held.contains(&folder(1)) {
+            continue;
+        }
         let Ok(card) = std::fs::read_to_string(&file) else {
             asks.unread = true;
             continue;
@@ -286,10 +294,6 @@ fn asks(root: &Path, friend: &str) -> Asks {
         ) {
             continue;
         }
-        let folder = |up: usize| {
-            let name = file.ancestors().nth(up).and_then(Path::file_name);
-            name.unwrap_or_default().to_string_lossy().into_owned()
-        };
         // A title folded over more lines starts with a mark and not with its words.
         let title = Some(card_field(&card, "title"))
             .filter(|t| !t.is_empty() && !t.starts_with(['>', '|']));

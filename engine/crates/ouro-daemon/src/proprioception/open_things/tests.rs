@@ -156,7 +156,7 @@ impl Pip {
             &MemoryReader::new(Arc::new(sampler), sink),
             &SecretRedactor::default(),
             &self.root(),
-            (friend, ASK),
+            (friend, &HashSet::new(), ASK),
             &TelemetryEvent::new(
                 "daemon",
                 "open_things",
@@ -200,6 +200,19 @@ fn what_they_have_open_comes_back_with_one_text_to_them() {
     assert!(!steps[0].contains(USE.split('"').next().unwrap()));
     let last = steps.last().unwrap();
     assert_eq!(last.matches("Larkspur on iPhone").count(), 1, "{last}");
+}
+
+#[test]
+fn a_card_held_from_the_chat_is_left_out_without_a_word() {
+    let pip = Pip::new(YES, THINGS);
+    for id in ["apps/larkspur", "home/picnic"] {
+        pip.card(id, "processing", 2, "- **1 January, Kit:** \"ship it\"");
+    }
+    let held = HashSet::from(["picnic".to_owned()]);
+    let found = asks(&pip.root(), "kit-lund", &held);
+    assert_eq!(found.open.len(), 1);
+    assert!(!found.unread);
+    assert_eq!(asks(&pip.root(), "kit-lund", &HashSet::new()).open.len(), 2);
 }
 
 /// A list under way, and the thread that makes it.

@@ -494,6 +494,11 @@ pub(super) fn cards_in(bundle_root: &Path) -> BTreeMap<String, PathBuf> {
     folders
 }
 
+/// Whether the card `id` is one of `held`, which are known by their folders.
+fn is_held(held: &HashSet<String>, id: &str) -> bool {
+    !held.is_empty() && held.contains(id.rsplit('/').next().unwrap_or(id))
+}
+
 /// Visit candidates in desk order, returning whether the listing was incomplete.
 fn visit_folders(bundle_root: &Path, mut visit: impl FnMut(String, PathBuf)) -> bool {
     let DeskRoots { roots, mut partial } = DeskRoots::read(bundle_root);
@@ -545,11 +550,15 @@ impl OpenCards {
     /// needs the board doesn't have to build the search index.
     pub(super) fn read(
         root: &Path,
+        held: &HashSet<String>,
         mut visit: impl FnMut(&str, &Path, &Page),
     ) -> (Self, BTreeMap<String, PathBuf>) {
         let mut open = Self::default();
         let mut folders = BTreeMap::new();
         let partial = visit_folders(root, |id, dir| {
+            if is_held(held, &id) {
+                return;
+            }
             // The first readable card owns this id, even if closed.
             let std::collections::btree_map::Entry::Vacant(entry) = folders.entry(id) else {
                 return;
@@ -999,14 +1008,17 @@ impl Desk {
     /// The cards `view`'s turn may see, when only Family reads its chat: every desk's, and those
     /// on the peers' boards.
     pub(crate) fn seen_by(view: &View<'_>, now_ms: u64, shelf: &Shelf) -> Option<Self> {
-        // A card says nothing of the chat it came from.
-        (view.whole && view.shown.unplaced()).then(|| {
+        // A card that no chat is known to have written could be from a sealed one.
+        let held = (view.whole && view.shown.unplaced())
+            .then(|| view.shown.held_cards(view.arc).ok())
+            .flatten();
+        held.map(|held| {
             let reading = shelf.begin();
             let mut people = people(&BundleFriends::new(view.bundle_root).records());
             people.sort();
             let named = people.join("\n");
             let mut cards = Vec::new();
-            let (open, folders) = OpenCards::read(view.bundle_root, |id, dir, page| {
+            let (open, folders) = OpenCards::read(view.bundle_root, &held, |id, dir, page| {
                 let log = std::fs::read_to_string(dir.join("log.md")).unwrap_or_default();
                 let source = source(["own", id, &page.front, &page.body, &log, &named]);
                 cards.push(shelf.card(source, || Card::own(id, page, &log, &people)));
@@ -1027,7 +1039,7 @@ impl Desk {
                 );
                 let new = board.rows.into_iter();
                 peers.extend(
-                    new.filter(|row| !folders.contains_key(&row.id))
+                    new.filter(|row| !folders.contains_key(&row.id) && !is_held(&held, &row.id))
                         .map(|row| Theirs {
                             who: board.who.clone(),
                             age: age.clone(),
@@ -1479,8 +1491,14 @@ impl Desk {
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
-    /// [`Self::cards`] and [`lessons::again`] for a turn already running, as its news.
-    pub(crate) fn news(&self, history: &[Message], redactor: &SecretRedactor) -> Vec<String> {
+    /// [`Self::cards`] and [`lessons::again`] for a turn already running, as its news. `held` is
+    /// for the latter.
+    pub(crate) fn news(
+        &self,
+        history: &[Message],
+        held: &dyn Fn() -> Option<HashSet<String>>,
+        redactor: &SecretRedactor,
+    ) -> Vec<String> {
         let cards = self.cards(
             &Topic::step(history),
             history,
@@ -1488,7 +1506,7 @@ impl Desk {
             |_| CARD_TOKENS,
             redactor,
         );
-        let again = lessons::again(self, history, redactor);
+        let again = lessons::again(self, history, held, redactor);
         let news = cards.changed.into_iter().chain(cards.related).chain(again);
         news.map(|text| format!("{NEWS_PREFIX} {text}")).collect()
     }
@@ -1506,6 +1524,7 @@ mod tests {
     use ouro_core::Message;
     use ouro_core::redact::SecretRedactor;
     use serde_json::json;
+    use std::collections::HashSet;
     use std::fs;
     use std::path::Path;
     use std::sync::atomic::Ordering;
@@ -1543,6 +1562,10 @@ mod tests {
             fs::write(dir.join("log.md"), lines.collect::<String>()).unwrap();
         }
         temp
+    }
+
+    fn none_held() -> Option<HashSet<String>> {
+        Some(HashSet::new())
     }
 
     fn seen(root: &Path, shelf: &Shelf) -> Desk {
@@ -1776,8 +1799,13 @@ mod tests {
         assert!(opening.contains("site/crate-3, next: Pack"), "{opening}");
         assert!(opening.contains("site/crate-1, site/crate-0"), "{opening}");
         let history = [ask, Message::user_text(&opening)];
-        assert_eq!(desk.news(&history, &redactor), Vec::<String>::new());
-        let next = seen(root, &shelf).news(&history, &redactor).join("\n");
+        assert_eq!(
+            desk.news(&history, &none_held, &redactor),
+            Vec::<String>::new()
+        );
+        let next = seen(root, &shelf)
+            .news(&history, &none_held, &redactor)
+            .join("\n");
         assert!(next.contains(", next: Pack site/crate-"), "{next}");
         assert!(!next.contains("site/crate-3"), "{next}");
     }
@@ -1869,7 +1897,7 @@ mod tests {
                 assert_eq!(page.body, body);
                 assert_eq!(fs::read(path).unwrap(), raw.as_bytes());
             }
-            let (open, folders) = OpenCards::read(root, |_, _, _| {});
+            let (open, folders) = OpenCards::read(root, &HashSet::new(), |_, _, _| {});
             assert!(!open.partial, "{ending:?}");
             assert_eq!(folders.len(), 4);
             assert!(open.ids.iter().eq(["site/open"]));
@@ -1918,7 +1946,7 @@ mod tests {
                 }
             }
         }
-        let (open, folders) = OpenCards::read(root, |_, _, _| {});
+        let (open, folders) = OpenCards::read(root, &HashSet::new(), |_, _, _| {});
         assert!(open.ids.iter().eq(["site/fallback", "site/open"]));
         assert!(open.partial);
         assert!(open.known.contains(&"site/paused".to_string()));
@@ -1931,7 +1959,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let config = root.join("agent.json");
-        let read = || OpenCards::read(root, |_, _, _| {}).0;
+        let read = || OpenCards::read(root, &HashSet::new(), |_, _, _| {}).0;
         assert!(read().partial);
         for bad in [
             "{",

@@ -8040,6 +8040,13 @@ impl Daemon {
         evidence
     }
 
+    /// The lines of the agent's notes that `req`'s turn isn't shown, or nothing when they can't be
+    /// told from the others.
+    fn held_lines(&self, req: &TurnRequest, arc: &ArcStore) -> Option<HashSet<String>> {
+        let may = self.view(req, arc, &req.session).shown;
+        may.held_lines(arc, self.bundle().root()).ok()
+    }
+
     /// What the turn `req` runs, in canonical `session`, sees of the agent's other sessions.
     fn view<'a>(
         &'a self,
@@ -9809,11 +9816,13 @@ impl Daemon {
         let fresh = !apart && !goes_on && !cancel.is_unasked();
         let asks = alone_with(req).filter(|_| whole && fresh);
         let open_things = asks.and_then(|friend| {
+            let may = self.view(req, &shared.arc, &req.session).shown;
+            let held = may.unplaced().then(|| may.held_cards(&shared.arc).ok())??;
             OpenThings::start(
                 Arc::clone(&shared.lister),
                 Arc::clone(&self.redactor),
                 self.bundle().root().to_path_buf(),
-                friend.to_owned(),
+                (friend.to_owned(), held),
                 spoken_text(&user_message),
                 TelemetryEvent::new("daemon", "open_things", Level::Info, self.clock.now_ms())
                     .attr("session_id", req.session.as_str()),
@@ -10207,7 +10216,13 @@ impl Daemon {
                 let from_peer = !news.is_empty() || !jobs.is_empty();
                 news.extend(self.news_clock(step, from_peer));
             }
-            let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
+            let related = desk.as_ref().map(|desk| {
+                desk.news(
+                    history,
+                    &|| self.held_lines(req, &shared.arc),
+                    &self.redactor,
+                )
+            });
             news.extend(jobs);
             news.extend(related.into_iter().flatten());
             news.extend(own_jobs.news(history));
@@ -11337,7 +11352,13 @@ impl Daemon {
             news.extend(self.news_clock(step, from_peer));
             news.extend(
                 desk.as_ref()
-                    .map(|desk| desk.news(history, &self.redactor))
+                    .map(|desk| {
+                        desk.news(
+                            history,
+                            &|| self.held_lines(req, &shared.arc),
+                            &self.redactor,
+                        )
+                    })
                     .into_iter()
                     .flatten(),
             );

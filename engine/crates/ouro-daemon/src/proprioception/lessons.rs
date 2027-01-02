@@ -131,8 +131,14 @@ fn edited<'a>(old: &'a str, new: &'a str, path: &str, bundle_root: &Path) -> Wri
 }
 
 /// The lesson on record that the last step wrote down again, for the turn's next step. A line this
-/// chat wrote itself is that same writing, not an earlier one.
-pub(super) fn again(desk: &Desk, history: &[Message], redactor: &SecretRedactor) -> Option<String> {
+/// chat wrote itself is that same writing, not an earlier one. `held` has the lines that aren't
+/// shown here, or nothing when it can't tell.
+pub(super) fn again(
+    desk: &Desk,
+    history: &[Message],
+    held: &dyn Fn() -> Option<HashSet<String>>,
+    redactor: &SecretRedactor,
+) -> Option<String> {
     let uses = |message: &Message| -> Vec<(String, Value)> {
         let uses = message.content.iter().filter_map(|b| match b {
             ContentBlock::ToolUse { name, input, .. } => Some((name.clone(), input.clone())),
@@ -164,7 +170,9 @@ pub(super) fn again(desk: &Desk, history: &[Message], redactor: &SecretRedactor)
             }
         }
     }
-    let record = record(&desk.bundle_root, &desk.taught);
+    let held = held()?;
+    let mut record = record(&desk.bundle_root, &desk.taught);
+    record.retain(|lesson| !held.contains(&lesson.text));
     let mut used_by: HashMap<&str, usize> = HashMap::new();
     for word in record.iter().flat_map(|l| &l.words) {
         *used_by.entry(word).or_default() += 1;

@@ -1,0 +1,1 @@
+Your agent now remembers which chats it wrote a desk card from. If somebody asked it to keep something from a person, cards written from that chat no longer come up in a chat that person reads. Cards written from a sealed place no longer come up in your own chat either. Cards it wrote before this, or with a shell command, have no chat on record and come up as before.

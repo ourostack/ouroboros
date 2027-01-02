@@ -19,12 +19,12 @@ use ouro_core::ToolContext;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub(crate) const SOURCES: &str = "record_sources";
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Place {
     /// A conversation, by its session. One in a terminal is on [`Source::machine`] alone.
@@ -120,6 +120,9 @@ fn line_key(machine: &str, line: &str) -> String {
     format!("lines/{}", sha256_hex(known_by.as_bytes()))
 }
 
+/// A card is known by its folder alone: its track can get another name.
+const CARDS: &str = "cards/";
+
 // Both a kind (obligations/inner) and an id may contain slashes.
 fn record_key(kind: &str, id: &str) -> String {
     format!("{}-{kind}/{id}", kind.len())
@@ -190,6 +193,49 @@ impl ArcStore {
     pub fn tool_source(&self, ctx: &ToolContext, at_ms: u64) -> Source {
         self.source_for_session(ctx.starting_session(), Some(at_ms))
             .unwrap_or_default()
+    }
+
+    /// Keeps that the chat behind `ctx` is about to write each of `cards`, by folder; other chats
+    /// may have written one too. Not being able to is no reason to refuse the work.
+    pub fn keep_card_places(&self, cards: &[String], ctx: &ToolContext) {
+        if cards.is_empty() {
+            return;
+        }
+        let place = self.tool_source(ctx, 0).place;
+        let _ = self.transaction(|tx| {
+            for card in cards {
+                let key = format!("{CARDS}{card}");
+                let kept = tx.get_record(SOURCES, &key)?;
+                let places = kept.and_then(|kept| serde_json::from_value(kept.body).ok());
+                let mut places: BTreeSet<Place> = places.unwrap_or_default();
+                if places.insert(place.clone()) {
+                    tx.put_record(SOURCES, &key, &serde_json::to_value(places)?)?;
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// Each card's folder with the places it was written from, as far as this machine knows: what
+    /// another machine or another program wrote on it isn't there.
+    pub fn card_places(&self) -> Result<Vec<(String, BTreeSet<Place>)>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT substr(id, ?2), body FROM arc_records
+                 WHERE kind = ?1 AND id >= ?3 AND id < ?4",
+            )?;
+            // `0` is the character after `/`.
+            let end = CARDS.replace('/', "0");
+            let mut rows = stmt.query(rusqlite::params![SOURCES, CARDS.len() + 1, CARDS, end])?;
+            let mut cards = Vec::new();
+            while let Some(row) = rows.next()? {
+                let places = serde_json::from_slice(row.get_ref(1)?.as_bytes().unwrap_or_default());
+                // What a later build wrote is from a place this one doesn't know.
+                let places = places.unwrap_or_else(|_| BTreeSet::from([Place::Unknown]));
+                cards.push((row.get(0)?, places));
+            }
+            Ok(cards)
+        })
     }
 
     pub fn record_source(&self, kind: &str, id: &str) -> Result<Source> {

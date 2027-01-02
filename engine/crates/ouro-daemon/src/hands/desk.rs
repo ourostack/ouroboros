@@ -17,11 +17,15 @@
 
 use crate::hands::mcp_client::{McpEntryTransport, McpServerEntry};
 use crate::{PSYCHE, STATIC_INSTRUCTIONS};
+use ouro_arc::ArcStore;
+use ouro_core::{
+    CancelToken, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+};
 use ouro_hands::plugins::{Plugin, fetch_pinned_git, git, is_kebab_name};
 use ouro_hands::skills::{Source, load_skills_dir};
 use ouro_mind::bundle::desk_roots;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,6 +79,99 @@ struct Lock {
 fn lock() -> Lock {
     #[allow(clippy::expect_used)] // Compiled in; the tests read it.
     serde_json::from_str(include_str!("../../desk.lock.json")).expect("desk.lock.json is valid")
+}
+
+/// The folders of the cards that `call` writes, when it is for a tool of one of the desks.
+pub(crate) fn cards_written(call: &ToolCall) -> Vec<String> {
+    // Another desk's server is `desk-<name>`.
+    let Some((server, tool)) = (call.name.strip_prefix("mcp__")).and_then(|n| n.split_once("__"))
+    else {
+        return Vec::new();
+    };
+    if server == BROWSER || server != SERVER && !server.starts_with("desk-") {
+        return Vec::new();
+    }
+    let text = |field: &str| call.input[field].as_str();
+    match tool {
+        "task_create" | "task_update" | "task_archive" | "task_signoff" => {
+            text("slug").map(str::to_owned).into_iter().collect()
+        }
+        "desk_save" => {
+            let files = call.input["files"].as_array().into_iter().flatten();
+            let files = files.filter_map(|file| file["path"].as_str());
+            let paths = call.input["paths"].as_array().into_iter().flatten();
+            (paths.filter_map(Value::as_str).chain(files))
+                .filter_map(card_at)
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The folders of the cards whose page or log `call` writes as a file.
+fn card_files_written(call: &ToolCall) -> Vec<String> {
+    let text = |field: &str| call.input[field].as_str();
+    match call.name.as_str() {
+        "write_file" | "append_file" | "edit_file" => {
+            text("path").and_then(card_at).into_iter().collect()
+        }
+        "apply_patch" => {
+            let files = [
+                "*** Add File: ",
+                "*** Update File: ",
+                "*** Move to: ",
+                "+++ ",
+            ];
+            let lines = text("patch").unwrap_or_default().lines();
+            lines
+                .filter_map(|line| files.iter().find_map(|f| line.strip_prefix(f)))
+                .filter_map(|path| card_at(path.trim()))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `tools`, keeping which chat each card they write as a file is from.
+pub(crate) struct KeepsCards {
+    pub tools: Arc<dyn ToolExecutor>,
+    pub arc: Arc<ArcStore>,
+}
+
+impl ToolExecutor for KeepsCards {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        self.tools.descriptors()
+    }
+
+    fn describe_offered(&self, tools: &mut [ToolDescriptor], trust: Trust) {
+        self.tools.describe_offered(tools, trust);
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.arc.keep_card_places(&card_files_written(call), ctx);
+        self.tools.execute(call, ctx)
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        self.arc.keep_card_places(&card_files_written(call), ctx);
+        self.tools.execute_cancellable(call, ctx, cancel)
+    }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        self.tools.why_missing(tool)
+    }
+}
+
+/// The card whose page or log `path` is.
+fn card_at(path: &str) -> Option<String> {
+    let (folder, file) = path.rsplit_once(['/', '\\'])?;
+    let card = folder.rsplit(['/', '\\']).next()?;
+    (matches!(file, "task.md" | "log.md") && !card.is_empty()).then(|| card.to_owned())
 }
 
 fn holds(dir: &Path, tree: &str) -> bool {
