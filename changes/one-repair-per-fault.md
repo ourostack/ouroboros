@@ -1,0 +1,1 @@
+When the heartbeat's repair look has traced a reported problem to an open issue, a later report of the same fault in other words no longer starts another look. The report notes the issue, and the job here that claimed it gets a note. A report that isn't clearly the same still gets its own look, and so does a fault reported again after it was closed as fixed or its issue closed.

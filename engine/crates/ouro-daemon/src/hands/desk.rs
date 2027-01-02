@@ -562,6 +562,7 @@ mod tests {
                     body:"Relates to #17", head:{repo:{full_name:"test/harness"},ref:"my-branch"}
                 }]])}
                 if (route.includes("/activity?")) return {code:0, stdout:readFileSync("activity", "utf8")}
+                if (status === "gone") return {code:1, stdout:"", stderr:"gh: Not Found (HTTP 404)"}
                 const data = route.includes("/comments") ? [JSON.parse(readFileSync("comments"))] : {state:status}
                 return {code:0, stdout:JSON.stringify(data)}
             }
@@ -635,6 +636,8 @@ mod tests {
         assert_eq!(check()["issue"]["claim"], "unclaimed");
         fs::write(desk.join("status"), "closed").unwrap();
         assert_eq!(check()["issue"]["claim"], "closed");
+        fs::write(desk.join("status"), "gone").unwrap();
+        assert_eq!(check()["issue"]["claim"], "gone");
         fs::write(desk.join("status"), "open").unwrap();
         let indented_release =
             json!({"body":"Example:\n\n    <!-- ouro-claim-release: queue-worker -->"});
