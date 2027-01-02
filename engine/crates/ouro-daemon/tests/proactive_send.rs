@@ -4251,6 +4251,7 @@ fn cancel_dinner(world: &World, clock: &Arc<ouro_core::ManualClock>) {
         approved: false,
         subagent_depth: 0,
         action_key: None,
+        room_bytes: None,
     };
     let call = ToolCall {
         id: "cancel-1".into(),

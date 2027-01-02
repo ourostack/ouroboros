@@ -55,6 +55,7 @@ fn find_in(tools: Arc<dyn ToolExecutor>, input: Value) -> ToolOutcome {
             subagent_depth: 0,
             approved: false,
             action_key: None,
+            room_bytes: None,
         },
     )
 }
@@ -231,6 +232,7 @@ fn a_child_only_hears_about_skills_it_can_load() {
         subagent_depth: 1,
         approved: false,
         action_key: None,
+        room_bytes: None,
     };
     for allowed in [false, true] {
         let mut names = vec!["read_file".into()];
@@ -302,6 +304,7 @@ fn every_name_asked_for_is_found_or_said_to_be_missing() {
             subagent_depth: 0,
             approved: false,
             action_key: None,
+            room_bytes: None,
         };
         let out = catalog.execute(&call, &ctx);
         let reply: Value = serde_json::from_str(&out.content).unwrap();

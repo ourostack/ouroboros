@@ -1886,6 +1886,7 @@ mod tests {
             approved: false,
             subagent_depth: 0,
             action_key,
+            room_bytes: None,
         };
         let out = tools.execute(&call, &ctx);
         match out.is_error {

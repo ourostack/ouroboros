@@ -288,6 +288,7 @@ fn call(mcp: &McpClientTools, tool: &str, text: &str) -> ToolOutcome {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         },
     )
 }

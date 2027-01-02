@@ -1761,6 +1761,12 @@ impl CancelToken {
         }
     }
 
+    /// The model last asked, or `None` when no provider has said.
+    pub fn model_asked(&self) -> Option<String> {
+        let asking = lock_model(&self.0).asking.clone();
+        (!asking.is_empty()).then_some(asking)
+    }
+
     /// Says that the model being asked worked on the request, and used `usage` for it. One that
     /// only refused it, or never got it, did not.
     pub fn model_worked(&self, usage: Usage) {
@@ -3501,6 +3507,12 @@ pub trait ModelExecutor: Send + Sync {
         Vec::new()
     }
 
+    /// The tokens the turn can still add to its latest request before its chat is cut to fit.
+    /// `None` before the first request, or when this model doesn't measure them.
+    fn room_tokens(&self) -> Option<usize> {
+        None
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
@@ -3728,6 +3740,10 @@ pub struct ToolContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// For a `shell` call it can also name the job to start (`ouro_hands::jobs::START_AS`).
     pub action_key: Option<String>,
+    /// About how many bytes of output this call can add before the chat is cut to fit. `None` when
+    /// nobody measured the chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_bytes: Option<usize>,
 }
 
 impl ToolContext {

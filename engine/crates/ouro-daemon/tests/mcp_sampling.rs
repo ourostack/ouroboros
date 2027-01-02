@@ -164,6 +164,7 @@ fn a_slow_answer_from_our_model_fails_no_call_but_the_daemons_own() {
         approved: false,
         subagent_depth: 0,
         action_key: None,
+        room_bytes: None,
     };
     let outcome = mcp.execute(&call, &ctx);
     assert!(!outcome.is_error, "{}", outcome.content);

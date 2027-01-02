@@ -3835,6 +3835,7 @@ impl HabitRunner for LiveHabitRunner {
             bundle.root(),
             log.as_ref(),
             self.clock.as_ref(),
+            bundle.agent.context.clone(),
         );
         // A habit's history is read at the trust it runs with now.
         let mut looped = crate::TrimmingExecutor::new(
@@ -5351,6 +5352,7 @@ mod pause_comparison {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         };
         let due = "2026-12-26T22:17:00Z";
         for (id, until) in
