@@ -1090,7 +1090,11 @@ impl ArcStore {
                      WHERE j.status <> 'cleared' AND substr(j.idempotency_key, 1, length(?1)) = ?1
                      UNION ALL
                      SELECT json_extract(payload, '$.params.conversation_id') FROM inbound_journal
-                     WHERE instr(idempotency_key, ?1) > 0)
+                     WHERE instr(idempotency_key, ?1) > 0
+                     UNION ALL
+                     SELECT json_extract(body, '$.input.conversation_id') FROM arc_records
+                     WHERE kind = 'calls_to_copies'
+                         AND substr(json_extract(body, '$.key'), 1, length(?1)) = ?1)
                  SELECT EXISTS (SELECT 1 FROM sends WHERE chat IS NULL OR ?2 IS NULL OR chat <> ?2)",
                 params![format!("tool:send_message:{session}"), except],
                 |r| r.get(0),

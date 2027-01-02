@@ -6456,6 +6456,24 @@ fn the_owner_was_asked_only_once_something_was_sent_to_them() {
     assert!(records().contains("you haven't asked the owner"));
     sends("guest", "I'm checking with Ari");
     assert!(records().contains("you haven't asked the owner"));
+    // Another machine was given the question to send, and hasn't said how that went.
+    let arc = world.daemon.arc_store().unwrap();
+    let left_with_another = |chat: &str| {
+        let call = json!({
+            "key": format!("tool:send_message:{session}:call-1:0"),
+            "input": {"conversation_id": chat},
+        });
+        arc.put_record("calls_to_copies", chat, &call).unwrap();
+    };
+    left_with_another("guest");
+    assert!(records().contains("you haven't asked the owner"));
+    left_with_another("ari");
+    assert!(records().contains("pending"));
+    let kept = arc.get_record("calls_to_copies", "ari").unwrap().unwrap();
+    arc.delete_record("calls_to_copies", "ari", kept.generation)
+        .unwrap();
+
+    assert!(records().contains("you haven't asked the owner"));
     sends("ari", "Guest asked for the plumber. ok?");
     assert!(records().contains("pending"));
 }
