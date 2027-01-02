@@ -1334,25 +1334,13 @@ mod tests {
 
     #[test]
     fn status_that_was_only_partly_read_gives_no_zero_nobody_counted() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let dir = tempfile::tempdir().unwrap();
         let root = bundle(dir.path());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            let body = json!({"ok": true, "status": "partial", "running_jobs": null,
-                "state": {"read_error": "too slow", "unread": ["running_jobs"]}})
-            .to_string();
-            for mut stream in listener.incoming().flatten() {
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-        });
         ouro_daemon::write_descriptor(
             &root,
             &DaemonDescriptor {
@@ -1370,14 +1358,50 @@ mod tests {
         .unwrap();
         let daemon = Arc::new(Daemon::open(&root).unwrap());
         let link = V1Link::new(daemon, None, "k", LaneName::Outward, None);
+        let finished = Arc::new(AtomicBool::new(false));
+        let server = std::thread::spawn({
+            let finished = finished.clone();
+            move || {
+                use std::io::{Read, Write};
+                let body = json!({"ok": true, "status": "partial", "running_jobs": null,
+                    "state": {"read_error": "too slow", "unread": ["running_jobs"]}})
+                .to_string();
+                while !finished.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(1)))
+                                .unwrap();
+                            let mut buf = [0u8; 4096];
+                            if stream.read(&mut buf).unwrap() == 0 {
+                                continue;
+                            }
+                            write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .unwrap();
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("synthetic status server: {error}"),
+                    }
+                }
+            }
+        });
         let status = link.status().text;
+        let catchup = link.catchup(&|| true);
+        finished.store(true, Ordering::SeqCst);
+        server.join().unwrap();
         assert!(
             status.contains(
                 "unknown turn(s) running, unknown approval(s) waiting, unknown job(s) running"
             ),
             "{status}"
         );
-        let catchup = link.catchup(&|| true).unwrap();
+        let catchup = catchup.unwrap();
         assert!(
             catchup.text.contains("unknown turns, unknown job(s)"),
             "{}",
