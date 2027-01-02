@@ -15,7 +15,7 @@ use ouro_core::{
 };
 use ouro_mind::now::{Piece, What};
 use ouro_mind::prompt::neutralize_turn_context_tags;
-use ouro_sense_host::host::{Host, OWED_WINDOW_MS, Unanswered, split_headings};
+use ouro_sense_host::host::{Host, OWED_WINDOW_MS, Unanswered, Written, split_headings};
 use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::ActionName;
 use serde_json::{Value, json};
@@ -84,14 +84,24 @@ impl Chat {
 // 80 characters: this lane 12-28, ouroboros#4251's "a few of its words"; guess, not measured
 const NAMED_CHARS: usize = 80;
 
-/// A few words of `m` and its id, as the wait line and `rest` name it.
+/// A few words of `m`, where it was written and its id, as the wait line and `rest` name it. A bare
+/// id reads as the `in_reply_to` to use, which starts a thread under a message in the main chat
+/// (#6545).
 pub(crate) fn named(m: &Unanswered, redactor: &SecretRedactor) -> String {
     let words = excerpt(&m.text, NAMED_CHARS, redactor);
     let id = m.message_id.as_ref().map(|id| format!("message_id {id}"));
+    let (place, id) = match &m.written {
+        Written::Main => (
+            Some("in the main chat, so leave in_reply_to out".to_string()),
+            id,
+        ),
+        Written::Thread(to) => (Some(format!("in a thread: in_reply_to \"{to}\"")), None),
+        Written::Unnamed => (None, id),
+    };
     let sent = m
         .unsure
         .then(|| "a reply may have arrived, so check the chat before sending again".to_string());
-    let about: Vec<_> = id.into_iter().chain(sent).collect();
+    let about: Vec<_> = place.into_iter().chain(id).chain(sent).collect();
     match about.as_slice() {
         [] => format!("\"{words}\""),
         about => format!("\"{words}\" ({})", about.join("; ")),

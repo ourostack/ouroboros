@@ -1,0 +1,1 @@
+When an agent is reminded that a message in a chat still has no answer, the reminder now says whether it was written in the main chat or in a thread. Before, it gave only the message's id, and once an agent took that as the place to answer and started a reply thread the person had never opened.
