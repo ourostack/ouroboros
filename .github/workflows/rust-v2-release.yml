@@ -340,7 +340,7 @@ jobs:
           printf '%s\n' "version=$VERSION" "publish=$PUBLISH" "build=$BUILD" | tee -a "$GITHUB_OUTPUT"
 
   build-binaries:
-    name: build (${{ matrix.target }})
+    name: build (${{ matrix.target }}${{ matrix.half && format(', {0}', matrix.half) }})
     needs: resolve-version
     if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.resolve-version.outputs.build == 'true' }}
     runs-on: ${{ matrix.runner }}
@@ -352,21 +352,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            format: tar.gz
-            ext: ""
-            lived_in: true
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            format: tar.gz
-            ext: ""
-            lived_in: false
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
-            format: zip
-            ext: ".exe"
-            lived_in: false
+          - { runner: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          # Each program is optimized as a whole at the end, and on one Windows machine the senses held up ouro-v2, which takes the
+          # longest. No dependency is built differently in a half: #6172.
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc, ext: .exe, half: ouro-v2 }
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc, ext: .exe, half: senses }
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -392,12 +383,9 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustup target add "${{ matrix.target }}"
 
-      - name: Release binary startup gate self-tests
-        run: python -B engine/tools/test_release_binaries.py
-
       - name: Cache cargo
         id: cargo
-        if: github.event_name != 'merge_group'
+        if: github.event_name != 'merge_group' && !matrix.half
         uses: actions/cache@v4
         with:
           path: |
@@ -414,8 +402,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: echo "SAVED_HERE=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?ref=$GITHUB_REF&key=rust-v2-release-" --jq .total_count)" >> "$GITHUB_ENV"
+      # A half never saves: the other would find its own libraries missing. `caches` saves for both.
       - name: Restore main's cargo cache
-        if: github.event_name == 'merge_group' && env.SAVED_HERE == '0'
+        if: github.event_name == 'merge_group' && env.SAVED_HERE == '0' || github.event_name != 'merge_group' && matrix.half
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -434,6 +423,10 @@ jobs:
           export OURO_V2_CHANGES="$RUNNER_TEMP/changes.json"
           python tools/release_changes.py "$OURO_V2_VERSION" "$OURO_V2_CHANGES"
           read -ra BINS < crates/ouro-core/release-binaries.txt
+          case "${{ matrix.half }}" in
+            ouro-v2) BINS=(ouro-v2) ;;
+            senses) SENSES=(); for b in "${BINS[@]}"; do [ "$b" = ouro-v2 ] || SENSES+=("$b"); done; BINS=("${SENSES[@]}") ;;
+          esac
           BUILD_ARGS=()
           for b in "${BINS[@]}"; do
             BUILD_ARGS+=(--bin "$b")
@@ -442,25 +435,101 @@ jobs:
           for b in "${BINS[@]}"; do
             ls -lh "target/${{ matrix.target }}/release/${b}${{ matrix.ext }}"
           done
+          mkdir "$RUNNER_TEMP/built"
+          for b in "${BINS[@]}"; do cp "target/${{ matrix.target }}/release/${b}${{ matrix.ext }}" "$RUNNER_TEMP/built/"; done
+
+      # Here and not in `check`, because main may have moved on by then.
+      - name: Check that ouro-v2 says what it is
+        if: matrix.half != 'senses' && needs.resolve-version.outputs.publish == 'true'
+        working-directory: engine
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          BIN="target/${{ matrix.target }}/release/ouro-v2${{ matrix.ext }}"
+          grep -aqF "\"version\": \"$VERSION\"" "$BIN" || { echo "::error::$BIN carries no change notes"; exit 1; }
+          "./$BIN" --version --json | jq -e \
+            --arg tag "$VERSION" --arg commit "$(git rev-parse HEAD)" \
+            --arg main "$(git rev-parse --verify refs/remotes/origin/main)" \
+            '.data | if .version == $tag and .commit == $commit and .main == $main and .on_main == true
+                     then . else error("release identity or main ancestry mismatch: \(.)") end'
+
+      - name: Hand the programs to `check`
+        uses: actions/upload-artifact@v7
+        with:
+          name: built-${{ matrix.target }}-${{ matrix.half || 'all' }}
+          path: ${{ runner.temp }}/built/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+      # `Cache cargo` saves after the last step. rust-v2.yml says why room is short. A release never fails over it.
+      - name: Leave out of the cache what no run can use
+        if: github.event_name != 'merge_group' && !matrix.half && steps.cargo.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: python engine/tools/trim_cargo_cache.py
+
+  # Every test of the programs themselves, on a machine of its own. After the build, on the build's machine, it made that job
+  # longer than ten minutes: one scenario waits out a real three minutes (#6172). `release` and a build ahead need all of these.
+  check-binaries:
+    name: check (${{ matrix.target }})
+    needs: [resolve-version, build-binaries]
+    if: ${{ !cancelled() && needs.build-binaries.result == 'success' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            format: tar.gz
+            ext: ""
+            lived_in: true
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            format: tar.gz
+            ext: ""
+            lived_in: false
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            format: zip
+            ext: ".exe"
+            lived_in: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Release binary startup gate self-tests
+        run: python -B engine/tools/test_release_binaries.py
+
+      - name: Take the programs that were built
+        uses: actions/download-artifact@v8
+        with:
+          pattern: built-${{ matrix.target }}-*
+          path: engine/target/${{ matrix.target }}/release
+          merge-multiple: true
+
+      # An artifact doesn't keep which files may run.
+      - name: Let them run
+        run: chmod +x engine/target/${{ matrix.target }}/release/*
 
       - name: Smoke-verify binaries
         working-directory: engine
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.resolve-version.outputs.version }}
-          PUBLISH: ${{ needs.resolve-version.outputs.publish }}
         run: |
           python tools/package-release.py verify-binaries \
             --bin-dir "target/$TARGET/release" --version "$VERSION" --commit "$(git rev-parse HEAD)"
           BIN="target/$TARGET/release/ouro-v2${{ matrix.ext }}"
-          if [ "$PUBLISH" = true ]; then
-            grep -aqF "\"version\": \"$VERSION\"" "$BIN" || { echo "::error::$BIN carries no change notes"; exit 1; }
-            "./$BIN" --version --json | jq -e \
-              --arg tag "$VERSION" --arg commit "$(git rev-parse HEAD)" \
-              --arg main "$(git rev-parse --verify refs/remotes/origin/main)" \
-              '.data | if .version == $tag and .commit == $commit and .main == $main and .on_main == true
-                       then . else error("release identity or main ancestry mismatch: \(.)") end'
-          fi
           "./$BIN" help --json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
 
       - name: Verify unattended Windows startup
@@ -530,12 +599,6 @@ jobs:
           path: ${{ runner.temp }}/dist/ouro-v2-*
           if-no-files-found: error
           retention-days: 7
-
-      # `Cache cargo` saves after the last step. rust-v2.yml says why room is short. A release never fails over it.
-      - name: Leave out of the cache what no run can use
-        if: github.event_name != 'merge_group' && steps.cargo.outputs.cache-hit != 'true'
-        continue-on-error: true
-        run: python engine/tools/trim_cargo_cache.py
 
   # Both Mac builds, on one Mac. It asks for the Mac at once and picks the commit when it has it: see release_mac.py.
   build-macos:
@@ -757,7 +820,7 @@ jobs:
           fi
           "./$BIN" help --json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
 
-      # The release gate, on the exact binaries about to be packaged: see `build-binaries`.
+      # The release gate, on the exact binaries about to be packaged: see `check-binaries`.
       - name: Lived-in release gate (strict)
         if: steps.take.outputs.commit && !inputs.binary_verification_only
         run: |
@@ -988,13 +1051,19 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     outputs:
       done: ${{ steps.done.outputs.done }}
-      libraries: ${{ steps.done.outputs.libraries }}
+      libraries: ${{ steps.libraries.outputs.libraries }}
     steps:
       - name: Checkout with every tag, without old file contents
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
           filter: blob:none
+
+      - name: Say whether the libraries changed
+        id: libraries
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: git diff --quiet "$BEFORE" HEAD -- engine/Cargo.lock engine/rust-toolchain.toml || echo "libraries=changed" >> "$GITHUB_OUTPUT"
 
       - name: Find what was built ahead
         timeout-minutes: 23
@@ -1126,14 +1195,10 @@ jobs:
       - name: Say whether anything is left to build
         id: done
         if: env.NOTHING_LEFT == 'true'
-        env:
-          BEFORE: ${{ github.event.before }}
-        run: |
-          echo "done=true" >> "$GITHUB_OUTPUT"
-          git diff --quiet "$BEFORE" HEAD -- engine/Cargo.lock engine/rust-toolchain.toml || echo "libraries=changed" >> "$GITHUB_OUTPUT"
+        run: echo "done=true" >> "$GITHUB_OUTPUT"
 
-  # Builds ahead start from main's caches, which only main may save. The jobs above save them when they build, so this does it
-  # when nothing was left to build. No release waits for it.
+  # Builds ahead start from main's caches, which only main may save. The jobs above save them only when they build,
+  # and never for Windows, so this does it whenever the libraries change. No release waits for it.
   caches:
     name: main's cargo cache (${{ matrix.key }})
     needs: ahead

@@ -147,9 +147,9 @@ class Take(unittest.TestCase):
     def test_the_release_waits_for_the_other_systems_and_stops_when_one_fails(self):
         going = [job("build (x86_64-unknown-linux-gnu)", "in_progress")]
         failed = [job("container (arm64)", conclusion="failure"), *going]
-        with mock.patch.object(r, "jobs", side_effect=[[], going, [*PASSED, job(r.MAC, "in_progress")]]) as asked, mock.patch.object(r.time, "sleep"):
+        with mock.patch.object(r, "jobs", side_effect=[[], going, PASSED, [*PASSED, *map(job, r.CHECKS), job(r.MAC, "in_progress")]]) as asked, mock.patch.object(r.time, "sleep"):
             r.wait(3, 45)
-        self.assertEqual(asked.call_count, 3)
+        self.assertEqual(asked.call_count, 4)  # the third had no `check` yet, because GitHub doesn't list one before its build ends
         with mock.patch.object(r, "jobs", return_value=failed), self.assertRaisesRegex(SystemExit, "arm64"):
             r.wait(3, 45)
         with mock.patch.object(r, "jobs", return_value=going), mock.patch.object(r.time, "sleep"), self.assertRaisesRegex(SystemExit, "Still waiting"):

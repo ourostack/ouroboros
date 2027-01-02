@@ -25,7 +25,9 @@ MAC, RELEASE = "build (macOS)", "checksums, provenance & release"
 # Publishes this push's release if it was built before it landed: release_ahead.py.
 LOOKING = "it may have been built before it landed, and that's being looked at"
 AHEAD, NUMBER = "publish what was built ahead", "resolve release version"
-OTHERS = re.compile(r"^(build|container) \((?!macOS)")
+OTHERS = re.compile(r"^(build|check|container) \((?!macOS)")
+# GitHub lists a job only once the jobs it needs have ended, so until then these are missing and not passed.
+CHECKS = tuple(f"check ({target})" for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc"))
 TAG = re.compile(r"v2-(\d+)\.(\d+)\.(\d+)")
 # How many pushes back it looks: Slugger, 30 December 2026, #5558. The busiest hours that day had about ten.
 RECENT = 30
@@ -132,10 +134,11 @@ def wait(run_id, minutes, pause=20):
         if bad:
             raise SystemExit(f"::error::{', '.join(bad)} didn't pass in run {run_id}, so this isn't released. The next push is.")
         left = [j["name"] for j in others if j["status"] != "completed"]
-        if others and not left:
+        left += sorted(set(CHECKS) - {j["name"] for j in others})
+        if not left:
             return
         if time.monotonic() > end:
-            raise SystemExit(f"::error::Still waiting for {', '.join(left) or 'the other builds'} in run {run_id} after {minutes} minutes.")
+            raise SystemExit(f"::error::Still waiting for {', '.join(left)} in run {run_id} after {minutes} minutes.")
         time.sleep(pause)
 
 
