@@ -2357,8 +2357,7 @@ async function runCountedTurn(
   const ponderClosed = (): boolean => budgetNoteToolNames.has("ponder") && (stepReportIteration !== null || budgetExhausted())
   /** Closes the tools for more work from the next step on. The one that reports stays, and those that tell someone something. */
   const startLastReport = (): void => {
-    const tool = budgetNoteToolNames.has("settle") ? "settle" : budgetNoteToolNames.has("rest") ? "rest" : null
-    if (!tool) throw new Error(`provider iteration limit exhausted at response ${providerIterations} with no way to report`)
+    const tool = channel === "inner" ? "rest" : "settle"
     stepReportIteration = providerIterations + 1
     stepReportTool = tool
     mayMessageInWrapUp = true
