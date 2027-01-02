@@ -80,7 +80,7 @@ const UNCLEAR: &str = "(couldn't be made out)";
 pub(crate) const WRITTEN: Duration = Duration::from_millis(1_500);
 /// Answers `stay_quiet` on a call we made. Said here as well as in the brief, because on trials the
 /// model still talked over the second half of an answer when only the brief said it.
-const ALL_RIGHT: &str = "All right. If they then answer only part of what you asked, call this again: the rest is coming.";
+const ALL_RIGHT: &str = "All right. If they then answer only part of what you asked, call this again, and don't tell them you're listening: the rest is coming.";
 /// For an opening that broke off.
 const SAY_AGAIN: &str = "They haven't heard all of your first words. Say them again.";
 /// Starts the id of a reply the model made by itself.
@@ -349,6 +349,8 @@ pub(crate) struct Talk {
     /// How many things the model was given to speak about, and the last of them, until the model says
     /// it has it. A response that begins before that doesn't know it.
     handed: usize,
+    /// The item that last told the model how long they've said nothing.
+    hush: Option<String>,
     on_its_way: Option<String>,
     /// What they are to hear before the line drops, whoever hangs up. Else the agent is told.
     owed: Vec<Owed>,
@@ -410,6 +412,7 @@ impl Talk {
             playing: vec![],
             tell: VecDeque::new(),
             handed: 0,
+            hush: None,
             on_its_way: None,
             owed: vec![],
             they_stopped: None,
@@ -527,6 +530,15 @@ impl Talk {
         self.hand(system(text), now);
     }
 
+    /// Takes back what the model was told about their silence. It is true of that moment only: left
+    /// in, "ask for the rest" still had the model talk over the second half of a later answer.
+    fn end_hush(&mut self) {
+        if let Some(id) = self.hush.take() {
+            self.tell
+                .push_back(json!({"type": "conversation.item.delete", "item_id": id}));
+        }
+    }
+
     /// Gives the model something to speak about.
     fn hand(&mut self, mut frame: Value, now: Instant) {
         self.handed += 1;
@@ -571,6 +583,7 @@ impl Talk {
         self.they_last_spoke = now;
         self.they_stopped = None;
         self.nudges = 0;
+        self.end_hush();
         self.their_turn = None;
         let sent: usize = self.playing.iter().map(|sound| sound.bytes).sum();
         let at_once = sent.saturating_sub(unplayed) < AT_ONCE_MS * BYTES_PER_MS;
@@ -1281,6 +1294,7 @@ impl Talk {
         self.away = false;
         self.tell.clear();
         self.on_its_way = None;
+        self.hush = None;
         self.they_stopped = None;
         // Its session was asked for before the opening ended, if that happened meanwhile.
         self.tell.push_back(self.listening());
@@ -1483,7 +1497,9 @@ impl Talk {
                 "They've said nothing for {silent} seconds. If they're looking something up, or asked you to wait, call stay_quiet. If they've answered part of what you asked, ask for the rest. If you're waiting for an answer, ask if they're there. If this is voicemail, say the whole message now: what you're asking of them, and the number to ring back."
             ),
         };
+        self.end_hush();
         self.note(&note, now);
+        self.hush = self.on_its_way.clone();
     }
 }
 
@@ -1967,6 +1983,39 @@ mod tests {
         let _ = all(&mut talk, now);
         calls(&mut talk, "ask", r#"{"question": "What na"#, now);
         assert!(told(&mut talk, now).0.contains("Ask it again"));
+    }
+
+    /// "Ask for the rest" is for the moment they've gone quiet, not for the answer that follows it.
+    #[test]
+    fn what_the_model_is_told_of_a_silence_goes_when_they_speak() {
+        let gone = |acts: &[Act]| -> Vec<Value> {
+            let ids = acts.iter().filter_map(|act| match act {
+                Act::Tell(f) if f["type"] == "conversation.item.delete" => Some(&f["item_id"]),
+                _ => None,
+            });
+            ids.cloned().collect()
+        };
+        let (mut talk, start) = talking();
+        let first = all(&mut talk, start + 7 * SECOND);
+        let Act::Tell(note) = &first[0] else {
+            panic!("{first:?}")
+        };
+        assert_eq!(gone(&first), [Value::Null; 0]);
+        keeps_quiet(&mut talk, start + 8 * SECOND);
+        // A newer one takes its place.
+        let second = all(&mut talk, start + 40 * SECOND);
+        assert_eq!(gone(&second), [note["item"]["id"].clone()]);
+        talk.they_start("so", 0, start + 41 * SECOND);
+        assert_eq!(gone(&all(&mut talk, start + 41 * SECOND)).len(), 1);
+        talk.they_stop(start + 42 * SECOND);
+        talk.they_start("and", 0, start + 43 * SECOND);
+        assert_eq!(gone(&all(&mut talk, start + 43 * SECOND)).len(), 0);
+        // A new session never had it.
+        talk.they_stop(start + 44 * SECOND);
+        let _ = all(&mut talk, start + 52 * SECOND);
+        talk.restored(start + 53 * SECOND);
+        talk.they_start("well", 0, start + 54 * SECOND);
+        assert_eq!(gone(&all(&mut talk, start + 54 * SECOND)).len(), 0);
     }
 
     #[test]
@@ -2602,7 +2651,8 @@ mod tests {
         talk.model(&quiet, now);
         calls(talk, "stay_quiet", "{}", now);
         talk.model(&json!({"type": "response.done"}), now);
-        assert_eq!(told(talk, now), ("All right.".into(), false));
+        let (said, answers) = told(talk, now);
+        assert!(said.starts_with("All right.") && !answers, "{said}");
     }
 
     /// An agent that has said a word with `send_message` sends the answer that way too, and its
