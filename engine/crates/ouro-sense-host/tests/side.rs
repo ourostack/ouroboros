@@ -136,63 +136,78 @@ fn status_says_when_a_turn_only_waits() {
 
 #[test]
 fn status_names_the_messages_the_recovery_model_is_reading() {
-    let (gate, recovery) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
-    let (busy, recovering) = (gate.clone(), recovery.clone());
-    let runner = FnRunner::new(move |req, _| {
-        if req.clean_context {
-            assert!(req.text.contains("> what time's the van?"), "{}", req.text);
-            recovering.pass();
-            return TurnReply::Text("At two.".into());
+    for follow_up in [false, true] {
+        let (gate, recovery) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+        let (busy, recovering) = (gate.clone(), recovery.clone());
+        let runner = FnRunner::new(move |req, _| {
+            if req.clean_context {
+                assert!(req.text.contains("> make the album"), "{}", req.text);
+                assert_eq!(
+                    req.text.contains("> what time's the van?"),
+                    follow_up,
+                    "{}",
+                    req.text
+                );
+                recovering.pass();
+                return TurnReply::Text("At two.".into());
+            }
+            busy.pass();
+            assert_eq!(req.cancel.take_steering().len(), usize::from(follow_up));
+            TurnReply::Failed {
+                retryable: true,
+                outage: false,
+                detail: "the turn stood still for 180 seconds".into(),
+            }
+        });
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let rig = rig_on(clock, runner, |c| {
+            c.settle_ms = 0;
+            c.max_turn_attempts = 1;
+            c.outage_replay.tick = None;
+        });
+        let (client, _) = connect(&rig.host, "chat", "tok-chat", typing());
+        assert!(client.wait_connected(T));
+        client
+            .send_inbound(&inbound(
+                "chat-dm",
+                "c1",
+                "alice-ext",
+                "k1",
+                "make the album",
+            ))
+            .unwrap();
+        gate.wait_reached(1);
+        assert!(
+            rig.host.active_turns_snapshot()[0]
+                .recovery_reads
+                .is_empty()
+        );
+        if follow_up {
+            client
+                .send_inbound(&inbound(
+                    "chat-dm",
+                    "c1",
+                    "alice-ext",
+                    "k2",
+                    "what time's the van?",
+                ))
+                .unwrap();
         }
-        busy.pass();
-        assert_eq!(req.cancel.take_steering().len(), 1);
-        TurnReply::Failed {
-            retryable: true,
-            outage: false,
-            detail: "the turn stood still for 180 seconds".into(),
-        }
-    });
-    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
-    let rig = rig_on(clock, runner, |c| {
-        c.settle_ms = 0;
-        c.max_turn_attempts = 1;
-        c.outage_replay.tick = None;
-    });
-    let (client, _) = connect(&rig.host, "chat", "tok-chat", typing());
-    assert!(client.wait_connected(T));
-    client
-        .send_inbound(&inbound(
-            "chat-dm",
-            "c1",
-            "alice-ext",
-            "k1",
-            "make the album",
-        ))
-        .unwrap();
-    gate.wait_reached(1);
-    assert!(
-        rig.host.active_turns_snapshot()[0]
-            .recovery_reads
-            .is_empty()
-    );
-    client
-        .send_inbound(&inbound(
-            "chat-dm",
-            "c1",
-            "alice-ext",
-            "k2",
-            "what time's the van?",
-        ))
-        .unwrap();
-    gate.release();
-    recovery.wait_reached(1);
-    let turn = rig.host.active_turns_snapshot().remove(0);
-    assert!(turn.steerable);
-    assert_eq!(turn.recovery_reads, [FIRST, "chat:chat-dm:k2"]);
-    recovery.release();
-    assert!(rig.host.wait_idle(T));
-    assert!(rig.host.active_turns_snapshot().is_empty());
-    client.shutdown();
+        gate.release();
+        recovery.wait_reached(1);
+        let turn = rig.host.active_turns_snapshot().remove(0);
+        assert!(turn.steerable);
+        let expected = if follow_up {
+            vec![FIRST, "chat:chat-dm:k2"]
+        } else {
+            vec![FIRST]
+        };
+        assert_eq!(turn.recovery_reads, expected);
+        recovery.release();
+        assert!(rig.host.wait_idle(T));
+        assert!(rig.host.active_turns_snapshot().is_empty());
+        client.shutdown();
+    }
 }
 
 /// Hers joins the turn that is already hers, and Bob's gets the next one. Nothing is lost, and each
