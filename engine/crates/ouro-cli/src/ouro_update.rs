@@ -104,10 +104,13 @@ fn keeper(home: &Path, agents: &[Agent], launchctl: launchd::Runner<'_>) -> Keep
     if !ouro.exists() {
         return Keeper::NoOuro;
     }
-    if ouro_daemon::installation::Record::read(&ouro).is_some() {
+    if crate::one_name::starts_this(&ouro)
+        || ouro_daemon::installation::Record::read(&ouro).is_some()
+    {
         return Keeper::Native;
     }
-    let Some(bundles) = v2_bundles(&home.join("AgentBundles")) else {
+    let bundles = v2_bundles(&home.join("AgentBundles"));
+    let Some(bundles) = bundles.filter(|found| !found.is_empty()) else {
         return Keeper::V1;
     };
     let off = agents
@@ -149,8 +152,12 @@ fn updates_itself(bundle: &Path) -> bool {
         .is_some_and(|agent| agent.get("autoUpdate").is_none_or(|on| *on == true))
 }
 
-/// The bundles in `folder` when ouro-v2 runs all of their agents; `None` when v1 runs one, or
-/// there is no agent. It reads the bundles as v1's `agentsOnV2OnlyMachine`
+/// Whether v1 runs an agent in `folder`, or may: a folder that can't be read counts.
+pub(crate) fn any_on_v1(folder: &Path) -> bool {
+    !matches!(folder.try_exists(), Ok(false)) && v2_bundles(folder).is_none()
+}
+
+/// The bundles in `folder` when ouro-v2 runs all of their agents; `None` when v1 runs one. It reads the bundles as v1's `agentsOnV2OnlyMachine`
 /// (src/heart/daemon/v2-daemon.ts) does, so both programs agree on whose Mac this is. v1 also
 /// counts a bundle an ouro-v2 daemon is serving; that one has the database looked for here.
 fn v2_bundles(folder: &Path) -> Option<Vec<PathBuf>> {
@@ -178,7 +185,7 @@ fn v2_bundles(folder: &Path) -> Option<Vec<PathBuf>> {
         }
     }
     found.sort();
-    Some(found).filter(|f| !f.is_empty())
+    Some(found)
 }
 
 /// Whether the bundle is an ouro-v2 agent's, by the signs v1's `isV2Bundle` reads

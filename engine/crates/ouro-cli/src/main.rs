@@ -40,6 +40,9 @@ fn main() {
         }
         std::process::exit(i32::from(ran.is_err()));
     }
+    if let Some(says) = ouro_cli::new_name(&args) {
+        eprintln!("{says}");
+    }
     let stdout: Box<dyn std::io::Write + Send> = Box::new(std::io::stdout());
     let out = ouro_cli::run_printing(
         &args,

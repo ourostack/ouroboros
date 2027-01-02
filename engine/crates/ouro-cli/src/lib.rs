@@ -45,6 +45,7 @@ mod messages_door;
 mod minder;
 mod models_cli;
 mod no_roster;
+mod one_name;
 mod ouro_update;
 mod passing_reds;
 #[cfg(test)]
@@ -100,6 +101,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
+pub use one_name::new_name;
 pub use ax::{EXIT_DONE, EXIT_ERROR, EXIT_FINDINGS, EXIT_REFUSED, EXIT_USAGE};
 
 /// Configure database tracking for the executable, without changing library consumers.
@@ -5633,6 +5635,7 @@ fn execute(
         });
     }
 
+    one_name::settle_before(&p.command, has(p, "check") || has(p, "at-lull"));
     if p.command == "rollback" {
         return Ok(previous::command());
     }

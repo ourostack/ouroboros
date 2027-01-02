@@ -107,7 +107,10 @@ pub(crate) fn missing(daemon: &Daemon, home: Option<&Path>) -> Vec<Missing> {
     let how = "get it from cli.github.com, then `gh auth login`";
     let gh = ear.tools.find("gh").is_err();
     add("gh", "reading GitHub", gh.then_some(State::Optional(how)));
-    let no_ouro = home.is_some_and(|h| !h.join(".ouro-cli/bin/ouro").exists());
+    let no_ouro = home.is_some_and(|h| {
+        !h.join(".ouro-cli/bin/ouro").exists()
+            && !crate::one_name::starts_this(&h.join(".local/bin/ouro"))
+    });
     let how = "`npx ouro.bot@latest` installs it";
     let ouro = (no_ouro && agent.vault.email.is_some()).then_some(State::Optional(how));
     add(

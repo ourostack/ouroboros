@@ -1718,6 +1718,7 @@ pub fn install_binaries_atomically(
         }
     }
 
+    crate::one_name::installed(install_dir, &main);
     Ok(staged_binaries.iter().map(|(n, _)| n.clone()).collect())
 }
 

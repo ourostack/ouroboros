@@ -98,7 +98,7 @@ fn waits_for_a_hold(install_dir: &Path, main: &str) -> bool {
     installed_has(install_dir, std::hint::black_box(WAITS), main)
 }
 
-fn installed_has(install_dir: &Path, marker: &[u8], main: &str) -> bool {
+pub(crate) fn installed_has(install_dir: &Path, marker: &[u8], main: &str) -> bool {
     std::fs::read(install_dir.join(main))
         .is_ok_and(|bytes| bytes.windows(marker.len()).any(|at| at == marker))
 }

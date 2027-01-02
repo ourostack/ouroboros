@@ -2696,6 +2696,10 @@ fn job(starter: Option<PathBuf>) -> Result<Done, String> {
             let _ = writeln!(stdout, "{now} {text}");
             let _ = stdout.flush();
         };
+        // This run is on the build the last one installed and saw running well.
+        if let Some(changed) = crate::one_name::settle() {
+            log(&changed);
+        }
         // A pass needs no lull and can take 45 minutes, in which a release may come out.
         let passes = Arc::new(Mutex::new(Passes::default()));
         let pass = crate::user_home_dir().map(|home| {
