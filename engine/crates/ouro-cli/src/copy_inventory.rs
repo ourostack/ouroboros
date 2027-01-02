@@ -158,16 +158,13 @@ pub(crate) fn belongs_to(root: &Path, desc: &DaemonDescriptor, health: &Value) -
     if health["pid"] != desc.pid || health["agent"] != desc.agent {
         return false;
     }
+    if let Some(id) = health["bundle_id"].as_str() {
+        return ouro_daemon::folder_id(root).is_some_and(|here| here == id);
+    }
     match health["bundle"].as_str() {
         Some(path) => match Path::new(path).canonicalize() {
             Ok(there) => root.canonicalize().is_ok_and(|here| here == there),
-            // The folder may have been moved while the daemon ran. A copy of it has another id.
-            Err(e) => {
-                e.kind() == io::ErrorKind::NotFound
-                    && health["bundle_id"].as_str().is_some_and(|id| {
-                        ouro_daemon::folder_id(root).is_some_and(|here| here == id)
-                    })
-            }
+            Err(_) => false,
         },
         // Windows has no `ps` to ask, so there the descriptor's word is all there is.
         None => {
@@ -835,6 +832,30 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_moved_bundle_keeps_its_identity_when_the_old_path_is_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.ouro");
+        let moved = dir.path().join("moved.ouro");
+        fs::create_dir(&original).unwrap();
+        let desc: DaemonDescriptor = serde_json::from_value(json!({
+            "pid": 1, "addr": "127.0.0.1:0", "token": "test",
+            "agent": "keeper", "started_at_ms": 1
+        }))
+        .unwrap();
+        let mut health = json!({
+            "pid": 1, "agent": "keeper", "bundle": original,
+            "bundle_id": ouro_daemon::folder_id(&original).unwrap()
+        });
+        assert!(belongs_to(&original, &desc, &health));
+        fs::rename(&original, &moved).unwrap();
+        fs::create_dir(&original).unwrap();
+        assert!(belongs_to(&moved, &desc, &health));
+        assert!(!belongs_to(&original, &desc, &health));
+        health["pid"] = json!(2);
+        assert!(!belongs_to(&moved, &desc, &health));
+    }
 
     #[test]
     fn a_process_number_another_daemon_has_by_now_is_not_this_one() {

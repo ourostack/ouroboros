@@ -3125,7 +3125,9 @@ impl ControlClient {
 
     /// A stopping daemon still owns the bundle, but won't take new work.
     pub fn is_stopping(&self) -> std::result::Result<bool, String> {
-        Ok(self.get_unless_stopping("/v1/health")?.is_none())
+        Ok(self
+            .get_unless_stopping("/v1/health")?
+            .is_none_or(|health| health["stopping"] == true))
     }
 
     /// Shutdown can begin after the health check. Only an explicit stop is `None`.
@@ -3592,6 +3594,43 @@ mod tests {
     const DAY: u64 = 86_400_000;
     const FIRST: &str = "ouro-20261214T103000.123Z.db";
     const SECOND: &str = "ouro-20261215T103000.123Z.db";
+
+    #[test]
+    fn the_client_recognizes_a_signalled_daemon_that_still_answers_health() {
+        for (status, body, stopping) in [
+            ("200 OK", json!({"ok": true}), false),
+            ("200 OK", json!({"ok": true, "stopping": false}), false),
+            ("200 OK", json!({"ok": true, "stopping": true}), true),
+            (
+                "503 Service Unavailable",
+                json!({"error": {"code": "daemon_stopping"}}),
+                true,
+            ),
+        ] {
+            let listener = bind_loopback("127.0.0.1:0").unwrap();
+            let client =
+                ControlClient::new(format!("http://{}", listener.local_addr().unwrap()), "test");
+            let reply = std::thread::spawn(move || {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(HTTP_IO_TIMEOUT)).unwrap();
+                assert!(
+                    read_http_request(&mut BufReader::new(PolledStream::new(
+                        peer.try_clone().unwrap(),
+                    )))
+                    .is_ok()
+                );
+                let body = body.to_string();
+                write!(
+                    peer,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            assert_eq!(client.is_stopping().unwrap(), stopping);
+            reply.join().unwrap();
+        }
+    }
 
     fn write_bundle(root: &Path) {
         fs::create_dir_all(root.join("psyche")).unwrap();
