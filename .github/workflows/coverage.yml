@@ -437,7 +437,7 @@ jobs:
   integration-windows-friends:
     needs: changes
     if: needs.changes.outputs.typescript == 'true'
-    runs-on: windows-latest
+    runs-on: ${{ github.event_name == 'merge_group' && 'windows-2025' || 'windows-latest' }}
     # 10 min: slugger-mini-ouroboros-3824 for #5358, 31 Dec, ten times the one run measured (1 min), for a slow npm install
     timeout-minutes: 10
     permissions:

@@ -364,8 +364,11 @@ jobs:
           - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
           # On one Windows machine the senses held up ouro-v2, which takes the
           # longest. No dependency is built differently in a half: #6172.
-          - { runner: windows-latest, target: x86_64-pc-windows-msvc, ext: .exe, half: ouro-v2 }
-          - { runner: windows-latest, target: x86_64-pc-windows-msvc, ext: .exe, half: senses }
+          # Windows' machines have three names and a line for each: pull requests stand in windows-latest's, the queue in windows-2025's, and
+          # what has landed in this one. Nine release runs stood for over two hours with one Windows check left (2 January 2027,
+          # ourostack/.github#922).
+          - { runner: "${{ github.event_name == 'merge_group' && 'windows-2025' || 'windows-2025-vs2026' }}", target: x86_64-pc-windows-msvc, ext: .exe, half: ouro-v2 }
+          - { runner: "${{ github.event_name == 'merge_group' && 'windows-2025' || 'windows-2025-vs2026' }}", target: x86_64-pc-windows-msvc, ext: .exe, half: senses }
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -502,7 +505,7 @@ jobs:
             format: tar.gz
             ext: ""
             lived_in: false
-          - runner: windows-latest
+          - runner: "${{ github.event_name == 'merge_group' && 'windows-2025' || 'windows-2025-vs2026' }}" # see `build-binaries`
             target: x86_64-pc-windows-msvc
             format: zip
             ext: ".exe"
@@ -1255,7 +1258,7 @@ jobs:
           # The machines `build-binaries` has, because what one compiles may not run on an older system.
           - { runner: ubuntu-26.04, key: x86_64-unknown-linux-gnu, targets: x86_64-unknown-linux-gnu, cargo: ~/.cargo }
           - { runner: ubuntu-24.04-arm, key: aarch64-unknown-linux-gnu, targets: aarch64-unknown-linux-gnu, cargo: ~/.cargo }
-          - { runner: windows-latest, key: x86_64-pc-windows-msvc, targets: x86_64-pc-windows-msvc, cargo: ~/.cargo }
+          - { runner: windows-2025-vs2026, key: x86_64-pc-windows-msvc, targets: x86_64-pc-windows-msvc, cargo: ~/.cargo }
           - { runner: macos-15, key: apple-darwin, targets: aarch64-apple-darwin x86_64-apple-darwin, cargo: /opt/ouro-cargo }
     steps:
       - uses: actions/checkout@v6

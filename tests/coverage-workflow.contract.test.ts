@@ -54,6 +54,14 @@ describe("coverage workflow contract", () => {
     expect(releaseLine.map(({ name }) => name)).toEqual(["resolve-version", "release", "ahead"].map((name) => `rust-v2-release.yml ${name}`))
     expect(releaseLine[0].job).toContain("runs-on: ${{ github.event_name == 'push' && 'ubuntu-26.04-arm' || 'ubuntu-24.04-arm' }}\n")
 
+    // Windows' machines have three names, and so three lines: pull requests', the queue's and landed releases'.
+    const windows = (name: string) => everyJob.filter(({ job }) => new RegExp(`${name}(?![\\w-])`).test(job.replace(/^\s*#.*\n/gm, ""))).map(({ name: job }) => job)
+    expect(windows("windows-2025-vs2026")).toEqual(["build-binaries", "check-binaries", "caches"].map((name) => `rust-v2-release.yml ${name}`))
+    expect(windows("windows-2025")).toEqual(["coverage.yml integration-windows-friends", "rust-v2-release.yml build-binaries", "rust-v2-release.yml check-binaries", "rust-v2.yml rust"])
+    for (const { name, job } of everyJob.filter(({ name }) => windows("windows-2025").includes(name))) {
+      for (const at of job.split("\n").filter((line) => /windows-2025(?![\w-])/.test(line) && !/^\s*#/.test(line))) expect(at, name).toContain("github.event_name == 'merge_group' && ")
+    }
+
     const outsideTheLine = ["coverage.yml", "ax-xray.yml", "rust-v2-sim.yml", "v2-plugins.yml"]
       .flatMap(jobsIn)
       .filter(({ job }) => !reportsOnly(job))
