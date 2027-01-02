@@ -750,7 +750,7 @@ impl ArcStore {
     /// saves it after each step.
     pub fn session_history_generation(&self, session_id: &str) -> Result<u64> {
         let key = session_history_blob_key(session_id);
-        self.read_transaction(|tx| {
+        self.retry_history_read(SQLITE_BUSY_TIMEOUT, |tx| {
             let generation: Option<i64> = tx
                 .conn()
                 .query_row(

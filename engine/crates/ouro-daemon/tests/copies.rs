@@ -359,6 +359,8 @@ struct World {
     handed: Option<HandedNotes>,
     /// Every copy started here.
     started: Mutex<Vec<std::sync::Weak<Copies>>>,
+    /// Runs whenever a copy asks what goes on in its daemon.
+    asks_here: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
 }
 
 struct Copy {
@@ -398,6 +400,7 @@ impl World {
             vault: None,
             handed: Some(HandedNotes::default()),
             started: Mutex::default(),
+            asks_here: Arc::default(),
         };
         init_remote(world.dir.path());
         for machine in ["mini", "studio"] {
@@ -576,6 +579,7 @@ impl World {
             build(daemon.clone(), executor.clone(), LaneName::Outward, vec![]).unwrap()
         };
         let (seen, asked) = (host.clone(), Arc::downgrade(&daemon));
+        let asks_here = Arc::clone(&self.asks_here);
         let place = self.place_of(machine, id, on);
         let store = daemon.arc_store().unwrap();
         let copies = Copies::new(
@@ -583,6 +587,9 @@ impl World {
             store.clone(),
             clock,
             Box::new(move || {
+                if let Some(run) = &mut *asks_here.lock().unwrap() {
+                    run();
+                }
                 let mut here = Here::of(&asked.upgrade().unwrap(), Some(&seen));
                 here.senses = ["imessage", "teams", "a2a", "voice"]
                     .map(String::from)
@@ -9209,6 +9216,40 @@ fn joins_in_chat(w: &World, copy: &Copy, turn: &str, words: &str, meta: Value) {
         .join_turn(&turn, &p.idempotency_key, now)
         .unwrap();
     copy.store.complete_turn(&p.idempotency_key).unwrap();
+}
+
+/// Reading long chats takes seconds on a busy machine, and a turn that reads the other machines'
+/// notes waits for whoever has the repository (#6538). What a chat says newly is still told.
+#[test]
+fn a_note_reads_a_chat_again_at_the_repository_only_if_it_has_changed() {
+    for (saved_again, told) in [(0, true), (1, false)] {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let (here, there) = (w.teams_on(&a), w.teams_on(&b));
+        let personal = || json!({"conversation_type":"personal","tenant_id":"one"});
+        a.copies.beat();
+        b.copies.beat();
+        next_in_chat(&w, &a, &here, "the spare is blue", personal());
+        let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini"))).unwrap();
+        let (tell, emptied) = mpsc::channel();
+        let mut asked = 0;
+        *w.asks_here.lock().unwrap() = Some(Box::new(move || {
+            asked += 1;
+            // The beat asks first. Its note, which has the repository by then, asks next.
+            if asked == 2 {
+                let empty = "UPDATE runtime_blobs SET body = '[]', generation = generation + ?1
+                     WHERE key LIKE 'session_history:%'";
+                tell.send(db.execute(empty, [saved_again]).unwrap())
+                    .unwrap();
+            }
+        }));
+        a.copies.beat();
+        *w.asks_here.lock().unwrap() = None;
+        assert_eq!(emptied.recv(), Ok(1));
+        let asked = next_in_chat(&w, &b, &there, "which spare?", personal());
+        assert_eq!(asked.contains("the spare is blue"), told, "{asked}");
+        assert_eq!(asked.contains("history may be missing"), !told, "{asked}");
+    }
 }
 
 #[test]

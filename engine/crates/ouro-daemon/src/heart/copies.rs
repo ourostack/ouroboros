@@ -889,6 +889,8 @@ struct Looked {
     email: String,
     /// The changed cards, and git's id for each.
     cards: (Vec<cards::Seen>, Option<Vec<String>>),
+    /// The chats it tells of, each read once more only if it was saved since.
+    chats: conversation::Chats,
 }
 
 /// Whom a note is written for.
@@ -1718,8 +1720,7 @@ impl Copies {
         people_senses.retain(|id| here.senses.contains(id));
         for turn in turns.iter_mut().filter(|t| t.state == "running") {
             let progress = if let Some((session, progress)) = here.sessions.get(&turn.key) {
-                let kept = store.session_history_blob_with_generation(session);
-                turn.trail = kept.map_err(err)?.map_or(0, |h| h.generation);
+                turn.trail = store.session_history_generation(session).map_err(err)?;
                 Some(progress)
             } else {
                 here.others.get(&turn.chat)
@@ -2012,7 +2013,7 @@ impl Copies {
             let now = self.clock.now_ms();
             let claims = lock(&self.state).claims_at(Stage::Untold);
             let note = self.note(now, stopped)?;
-            let note = self.make_ready(note, now, claims, &looked)?;
+            let note = self.make_ready(note, now, claims, looked)?;
             lock(&self.state).rounds_noted = covers;
             note
         };
@@ -2029,7 +2030,8 @@ impl Copies {
         told
     }
 
-    /// Asks git what a note needs to know. The caller doesn't hold the repository.
+    /// Asks git what a note needs to know, and reads the chats it tells of. The caller doesn't hold
+    /// the repository.
     fn look_first(&self, whose: NoteFor) -> Result<Looked, String> {
         let email = match &self.handed {
             Some(_) => String::new(),
@@ -2044,7 +2046,16 @@ impl Copies {
             Some(_) => self.look_at_cards(limit),
             None => (Vec::new(), None),
         };
-        Ok(Looked { email, cards })
+        // No chat waits for the last note of a daemon that stops.
+        let chats = match whose {
+            NoteFor::Goodbye => conversation::Chats::default(),
+            NoteFor::Round | NoteFor::Caller => self.chats_to_tell(),
+        };
+        Ok(Looked {
+            email,
+            cards,
+            chats,
+        })
     }
 
     /// Makes `note`, written at `now` with these `claims`, ready to go out. It starts no git. The
@@ -2054,10 +2065,10 @@ impl Copies {
         note: Note,
         now: u64,
         claims: Vec<(String, u64)>,
-        looked: &Looked,
+        mut looked: Looked,
     ) -> Result<remote::Outgoing<'_>, String> {
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
-        let words = self.keep_words(now, &key, looked);
+        let words = self.keep_words(now, &key, &mut looked);
         let note = Note {
             // Without the daemon there is nobody to tell of the chats and cards again.
             conversation: words
@@ -3415,7 +3426,7 @@ pub fn say_stopped_from(
     if !gone() {
         return Ok(false);
     }
-    let note = copies.make_ready(note, now, Vec::new(), &looked?)?;
+    let note = copies.make_ready(note, now, Vec::new(), looked?)?;
     drop(git);
     // As [`Copies::run`] does at its end, or the agent would start here again as one that the others
     // never heard stop.

@@ -584,7 +584,7 @@ fn own_note(root: &Path) -> String {
 fn ready(copy: &Copies, now: u64) -> remote::Outgoing<'_> {
     let looked = copy.look_first(NoteFor::Caller).unwrap();
     let note = copy.note(now, false).unwrap();
-    copy.make_ready(note, now, Vec::new(), &looked).unwrap()
+    copy.make_ready(note, now, Vec::new(), looked).unwrap()
 }
 
 /// Puts `note` on the remote as a push does that got there though it was ended.

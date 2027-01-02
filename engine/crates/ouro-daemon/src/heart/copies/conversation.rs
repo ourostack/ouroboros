@@ -136,8 +136,20 @@ pub(super) struct Exchange {
     answers: Vec<String>,
 }
 
-/// The chat and saved history of each session read so far.
-type Chats = BTreeMap<String, (String, Vec<Message>)>;
+/// The saved history of each session read so far.
+#[derive(Default)]
+pub(super) struct Chats {
+    read: BTreeMap<String, Read>,
+    /// Those read before, each used only if it wasn't saved again since.
+    before: BTreeMap<String, Read>,
+}
+
+/// A session's history as it was saved the `generation`th time.
+struct Read {
+    chat: String,
+    generation: u64,
+    history: Vec<Message>,
+}
 
 /// The sense's own evidence, never a session name or the trust of the person speaking.
 fn inbound(store: &ArcStore, key: &str) -> ouro_arc::Result<Option<InboundParams>> {
@@ -428,9 +440,22 @@ fn replies(
 }
 
 impl Copies {
-    fn snapshot(&self, daemon: &Daemon) -> ouro_arc::Result<Snapshot> {
+    /// The chats a note tells of, read before its turn at the repository. What can't be read here
+    /// is read there, which says so if that fails too.
+    pub(super) fn chats_to_tell(&self) -> Chats {
+        let daemon = self.calls.daemon();
+        let told = daemon.and_then(|d| self.snapshot(&d, Chats::default()).ok());
+        told.map(|(_, chats)| chats).unwrap_or_default()
+    }
+
+    /// What the chats here said, and the histories it took that from. `before` is from an earlier
+    /// call.
+    fn snapshot(&self, daemon: &Daemon, before: Chats) -> ouro_arc::Result<(Snapshot, Chats)> {
         // In order, so that nothing new gives the same snapshot.
-        let mut chats = BTreeMap::new();
+        let mut chats = Chats {
+            before: before.read,
+            ..Chats::default()
+        };
         let mut result = Snapshot::default();
         // Chat by chat, not the newest turns of all: scheduled work or one busy chat would leave
         // no room for a person who wrote this morning, with nothing to say that they did. Unlike
@@ -500,7 +525,7 @@ impl Copies {
         }
         let joined: HashSet<_> = result.exchanges.iter().flat_map(|e| &e.joined).collect();
         result.omitted.retain(|(_, key)| !joined.contains(key));
-        for (chat, history) in chats.values() {
+        for Read { chat, history, .. } in chats.read.values() {
             let from = history
                 .iter()
                 .position(|m| resume::turn_key(m).is_some_and(|key| recent.contains(key)));
@@ -510,7 +535,7 @@ impl Copies {
                 .omitted
                 .extend(sent.map(|id| (chat.clone(), id.to_string())));
         }
-        Ok(result)
+        Ok((result, chats))
     }
 
     /// The saved history of session `id`, in the chat `chat`, if it can be read.
@@ -520,21 +545,37 @@ impl Copies {
         chat: &str,
         chats: &'c mut Chats,
     ) -> ouro_arc::Result<Option<&'c [Message]>> {
-        let (_, history) = match chats.entry(id.to_string()) {
+        let read = match chats.read.entry(id.to_string()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let Some(body) = self.store.session_history_blob(id)? else {
-                    return Ok(None);
+                let (generation, mut history) = match chats.before.remove(id) {
+                    Some(read)
+                        if read.generation == self.store.session_history_generation(id)? =>
+                    {
+                        (read.generation, read.history)
+                    }
+                    _ => {
+                        let saved = self.store.session_history_blob_with_generation(id)?;
+                        let Some(saved) = saved.filter(|saved| saved.authoritative) else {
+                            return Ok(None);
+                        };
+                        // One chat's spoilt history must not keep the others' words from every copy.
+                        let Ok(history) = serde_json::from_str(&saved.body) else {
+                            return Ok(None);
+                        };
+                        (saved.generation, history)
+                    }
                 };
-                // One chat's spoilt history must not keep the others' words from every copy.
-                let Ok(mut history) = serde_json::from_str::<Vec<Message>>(&body) else {
-                    return Ok(None);
-                };
+                // Also if it was read before: a turn can be refused without its history saved again.
                 resume::hide_refused(&self.store, &mut history)?;
-                entry.insert((chat.to_string(), history))
+                entry.insert(Read {
+                    chat: chat.to_string(),
+                    generation,
+                    history,
+                })
             }
         };
-        Ok(Some(history))
+        Ok(Some(&read.history))
     }
 
     /// Whether turn `t` is a second look that no message joined and that wrote to nobody, so
@@ -622,7 +663,7 @@ impl Copies {
         &self,
         now: u64,
         key: &XChaCha20Poly1305,
-        looked: &Looked,
+        looked: &mut Looked,
     ) -> Option<remote::Kept> {
         let daemon = self.calls.daemon()?;
         match self.conversation_blob(&daemon, key, looked) {
@@ -646,10 +687,10 @@ impl Copies {
         &self,
         daemon: &Daemon,
         key: &XChaCha20Poly1305,
-        looked: &Looked,
+        looked: &mut Looked,
     ) -> Result<remote::Kept, &'static str> {
-        let mut words = self
-            .snapshot(daemon)
+        let (mut words, _) = self
+            .snapshot(daemon, std::mem::take(&mut looked.chats))
             .map_err(|_| "can't read chat history")?;
         let cards = self.cards_to_tell(daemon, &looked.cards);
         words.cards_unread = cards.is_none();

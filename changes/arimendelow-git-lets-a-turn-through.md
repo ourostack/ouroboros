@@ -1,0 +1,1 @@
+An agent that runs on more than one machine starts on your message sooner when this machine is just writing down what was said for the others: it now reads the chats for that before it takes its turn at the shared notes, so your message no longer waits while long chats are read.
