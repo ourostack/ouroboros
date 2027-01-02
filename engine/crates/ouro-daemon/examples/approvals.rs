@@ -279,6 +279,7 @@ mod tests {
             questions: AtomicUsize::new(0),
             required: Some(required.into()),
             complete_input: AtomicBool::new(true),
+            answer_events: Arc::new(Mutex::new(Vec::new())),
         };
         let mut request = ModelRequest::new(
             "outward",
