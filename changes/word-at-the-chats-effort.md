@@ -1,0 +1,1 @@
+When an answer takes a while in a long chat, the agent's short first word can come a few seconds sooner. It is now asked for at the chat's own effort, so a model such as Claude reads the chat from its prompt cache while that is still warm. At another effort it had to read the whole chat again.
