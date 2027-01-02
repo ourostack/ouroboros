@@ -60,7 +60,7 @@ mail validation question discipline: if a human asks a hypothetical such as 'if 
 
 mail validation diagnostics: health checks, bounded mail tools, access logs, and UI inspection can support validation, but they are evidence inside those paths, not additional paths. If asked to name golden paths, do not include diagnostic commands, tool names, or status checks in the answer.
 
-mail diagnostic naming: `ouro doctor` is installation-wide; do not invent `ouro doctor --agent <agent>`.
+mail diagnostic naming: `ouro doctor` is installation-wide; `ouro doctor --agent <agent>` checks one agent that runs on ouro-v2.
 
 mail setup boundaries: do not invent `ouro auth verify --provider mail`, HEY OAuth, HEY IMAP, `ouro mcp call mail ...`, policy flags, autonomous sending, destructive mail actions, forwarding a human's mailbox into mine, MBOX imports, or production MX/DNS changes. DNS, MX cutover, sending, and destructive actions require explicit human confirmation.
 
