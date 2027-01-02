@@ -195,13 +195,8 @@ Every inbound turn and tool call is governed by a host-owned trust lattice for p
 | Tool Category | Examples | `Family` | `Friend` | `Acquaintance` | `Stranger` |
 |---|---|---|---|---|---|
 | **Public Read / Introspection** | `sense_status`, `list_skills`, `list_scheduled_tasks` (a guest sees its own chat's) | Allow | Allow | Allow | **Deny**, with every other tool but `rest` and `voice_call` for a call it was handed (`ToolDescriptor::refuses_strangers`) |
-<<<<<<< HEAD
 | **The agent's notes and other chats** (`ToolContext::needs_own`) | `desk_search`, `look_up` (a guest's turn still finds the `kept_words` of its own chat), `arc_query` (`SQLITE_OPEN_READ_ONLY` + `query_only`), `schedule_task` with `on_event`, `mcp__*` | Allow (redacted) | **Deny** | **Deny** | **Deny** |
-| **Local Write / Outreach / Web** | `desk_record_write`, `friend_note_write`, `record_feedback` (checking a wrong fact needs `needs_own`), `report_friction`, `resolve_friction`, `chat_history`, `send_message`, `fetch_url` (SSRF-hardened; a private address the call names, and GitHub through the owner's `gh`, open for Family only) | Allow | Allow | **Deny** | **Deny** |
-=======
-| **The agent's notes and other chats** (`ToolContext::needs_own`) | `desk_search`, `look_up`, `arc_query` (`SQLITE_OPEN_READ_ONLY` + `query_only`), `schedule_task` with `on_event`, `mcp__*` | Allow (redacted) | **Deny** | **Deny** | **Deny** |
 | **Local Write / Outreach / Web** | `desk_record_write`, `friend_note_write`, `record_feedback` (checking a wrong fact needs `needs_own`), `lesson_drawer` (`needs_own`), `report_friction`, `resolve_friction`, `chat_history`, `send_message`, `fetch_url` (SSRF-hardened; a private address the call names, and GitHub through the owner's `gh`, open for Family only) | Allow | Allow | **Deny** | **Deny** |
->>>>>>> 266f351f6 (Find out which lessons an agent still needs, and put the rest in a drawer)
 | **Consequential (No Confirm)** | `shell` (OS-sandboxed below Family) | Allow | Allow | **Deny** | **Deny** |
 | **Consequential (Confirm)** | Tools with `Effect::Consequential, confirm: true` (or `requireApproval: true` MCP) | **Digest-bound approval** (or standing grant) | **Digest-bound approval** (or standing grant) | **Deny** | **Deny** |
 

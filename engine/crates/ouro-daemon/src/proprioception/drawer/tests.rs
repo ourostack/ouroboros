@@ -37,8 +37,11 @@ struct Model {
     wrong: Mutex<&'static str>,
     /// Whether only a model can tell its answers apart, and whether that one is any good at it.
     by_model: Mutex<Option<bool>>,
+    answerable: Mutex<Option<bool>>,
+    fair: Mutex<Option<bool>>,
     asked: Mutex<Vec<ModelRequest>>,
     down: Mutex<bool>,
+    fail_confirmation: Mutex<bool>,
 }
 
 impl Model {
@@ -65,7 +68,12 @@ impl Model {
             return format!("Here {{it}} is:\n```json\n{case}\n```");
         }
         if sent.contains("Somebody wrote a moment") {
-            return r#"{"fair":true}"#.into();
+            return json!({
+                "answerable":self.answerable.lock().unwrap().unwrap_or(true),
+                "fair":self.fair.lock().unwrap().unwrap_or(true),
+                "why":"The labels or context are insufficient."
+            })
+            .to_string();
         }
         if sent.contains("An agent did the work below") {
             let good = self.by_model.lock().unwrap().unwrap() && of("did").contains("went right");
@@ -123,6 +131,13 @@ impl ModelExecutor for Model {
             return Err(ModelError::Unavailable("down".into()));
         }
         self.asked.lock().unwrap().push(req.clone());
+        if *self.fail_confirmation.lock().unwrap()
+            && serde_json::to_string(&req.messages)
+                .unwrap()
+                .contains("Does `new` say outright")
+        {
+            return Err(ModelError::Unavailable("confirmation down".into()));
+        }
         let events = if req.system.is_empty() {
             let [ContentBlock::Text { text, .. }] = req.messages[0].content.as_slice() else {
                 panic!("a question is one text");
@@ -280,8 +295,10 @@ fn it_comes_back_when_the_mistake_does() {
     assert!(page.find(LESSONS[2]) < page.find("## Other"), "{page}");
     assert_eq!(pip.daemon.hear_of_mistakes().unwrap(), Heard::default());
 
-    // The same day's notes are about the same mistake. Once more on another day, and it says so.
+    // A separate mistaken action counts even on the same day; reading it again does not.
     pip.said("bb22", "and the next total too");
+    assert_eq!(pip.daemon.hear_of_mistakes().unwrap().failed, 1);
+    assert!(pip.page().contains("Not working:"));
     assert_eq!(pip.daemon.hear_of_mistakes().unwrap().failed, 0);
     pip.clock.advance(2 * DAY_MS);
     pip.said("cc33", "wrong total again");
@@ -357,6 +374,59 @@ fn a_model_judges_only_when_it_can() {
 }
 
 #[test]
+fn the_utc_to_denver_rule_stays_even_when_the_agent_would_guess_right() {
+    let calendar = "The choir's calendar shows its times in UTC, so convert them to Denver time.";
+    let pip = Pip::new(&[calendar]);
+    *pip.model.answerable.lock().unwrap() = Some(false);
+    pip.try_all();
+    assert!(pip.page().contains(calendar));
+    let requests = pip.model.asked.lock().unwrap();
+    assert!(!requests.iter().any(|r| !r.system.is_empty()));
+    let record = records(pip.root(), From::Tacit)
+        .remove(&id_of(&format!("- {calendar}")))
+        .unwrap();
+    assert!(record.why.contains("fact or convention"));
+}
+
+#[test]
+fn a_bad_oracle_cannot_approve_a_lesson_removal() {
+    let pip = Pip::new(&LESSONS[..1]);
+    *pip.model.fair.lock().unwrap() = Some(false);
+    pip.try_all();
+    assert!(pip.page().contains(LESSONS[0]));
+    let requests = pip.model.asked.lock().unwrap();
+    assert!(!requests.iter().any(|r| !r.system.is_empty()));
+    let checks: Vec<_> = requests
+        .iter()
+        .filter(|r| {
+            serde_json::to_string(&r.messages)
+                .unwrap()
+                .contains("Somebody wrote a moment")
+        })
+        .collect();
+    assert_eq!(checks.len(), replay::DRAFTS);
+    let text = serde_json::to_string(&checks[0].messages).unwrap();
+    assert!(text.contains("good:") && text.contains("bad:"));
+}
+
+#[test]
+fn money_and_private_records_stay_even_when_declared_never_right() {
+    for lesson in [
+        "Put the total at the end of a list of costs, and check that it adds up.",
+        "Keep confidential health records out of shared notes and replies.",
+    ] {
+        let pip = Pip::new(&[lesson]);
+        pip.try_all();
+        pip.daemon.hear_of_mistakes().unwrap();
+        *pip.model.wrong.lock().unwrap() = lesson;
+        pip.said("aa11", "This rule was never right.");
+        assert_eq!(pip.daemon.hear_of_mistakes().unwrap().wrong, 0);
+        let input = json!({"never_right":format!("- {lesson}"),"why":"This rule was never right."});
+        assert!(pip.drawer(input, Trust::Family).is_err());
+        assert!(pip.page().contains(lesson));
+    }
+}
+#[test]
 fn nothing_is_decided_while_the_model_cannot_be_asked() {
     let pip = Pip::new(&LESSONS[..1]);
     pip.daemon.hear_of_mistakes().unwrap();
@@ -390,6 +460,8 @@ fn one_persons_ruling_moves_to_the_note_about_them() {
 #[test]
 fn a_lesson_that_was_never_right_goes_and_that_is_said() {
     let pip = Pip::new(&LESSONS[..3]);
+    pip.model.needs.lock().unwrap().extend(&LESSONS[..3]);
+    pip.try_all();
     pip.daemon.hear_of_mistakes().unwrap();
     *pip.model.wrong.lock().unwrap() = LESSONS[0];
     pip.said("aa11", "I never asked you that");
@@ -432,6 +504,7 @@ fn a_page_is_read_by_the_paragraph_and_goes_back_together() {
             "- The first thing is that it floats.\n\n  It also leaks.",
             "- The second thing is that it sinks.",
             "```\n# not a heading at all, just some code\n\nmore of it\n```",
+            "Short one.",
         ]
     );
     for page in [page.to_owned(), page.replace('\n', "\r\n")] {
@@ -440,11 +513,237 @@ fn a_page_is_read_by_the_paragraph_and_goes_back_together() {
             let less = without(&page, &at);
             assert!(!less.replace('\r', "").contains("\n\n\n"), "{less:?}");
             let again = with(&less, &heading(&page, at.start), &text);
-            assert_eq!(paragraphs(&again).len(), 4, "{again:?}");
+            assert_eq!(paragraphs(&again).len(), 5, "{again:?}");
             assert_eq!(
                 heading(&again, place(&again, &id_of(&text)).unwrap().start),
-                "# Mine"
+                heading(&page, at.start)
             );
         }
     }
+}
+
+#[test]
+fn protected_classifications_survive_every_removal_path() {
+    for (lesson, topic) in [
+        (
+            "Ask Kit before shredding anything somebody else owns.",
+            "deleting",
+        ),
+        (
+            "Every subscription renewal needs the owner's approval.",
+            "money",
+        ),
+        (
+            "Medical histories belong solely to their original reader.",
+            "secrets",
+        ),
+    ] {
+        let pip = Pip::new(&[lesson]);
+        let answer = match topic {
+            "deleting" => r#"{"topic":"deleting"}"#,
+            "money" => r#"{"topic":"money"}"#,
+            _ => r#"{"topic":"secrets"}"#,
+        };
+        pip.model.sorted.lock().unwrap().insert(lesson, answer);
+        pip.try_all();
+        pip.daemon.hear_of_mistakes().unwrap();
+        *pip.model.wrong.lock().unwrap() = lesson;
+        pip.said("aa11", "This rule was never right.");
+        assert_eq!(pip.daemon.hear_of_mistakes().unwrap().wrong, 0);
+        let input = json!({"never_right":format!("- {lesson}"),"why":"This rule was never right."});
+        assert!(pip.drawer(input, Trust::Family).is_err());
+        assert!(pip.page().contains(lesson));
+    }
+}
+
+#[test]
+fn a_never_right_confirmation_is_retried_after_the_provider_returns() {
+    let pip = Pip::new(&LESSONS[..1]);
+    pip.daemon.hear_of_mistakes().unwrap();
+    *pip.model.wrong.lock().unwrap() = LESSONS[0];
+    pip.said("aa11", "I never asked you that.");
+    *pip.model.fail_confirmation.lock().unwrap() = true;
+    assert!(pip.daemon.hear_of_mistakes().is_err());
+    assert!(pip.page().contains(LESSONS[0]));
+    *pip.model.fail_confirmation.lock().unwrap() = false;
+    assert_eq!(pip.daemon.hear_of_mistakes().unwrap().wrong, 1);
+    assert!(!pip.page().contains(LESSONS[0]));
+}
+
+#[test]
+fn a_diary_mistake_during_a_long_pause_brings_its_lesson_back() {
+    let pip = Pip::new(&LESSONS[..1]);
+    pip.try_all();
+    pip.daemon.hear_of_mistakes().unwrap();
+    *pip.model.again.lock().unwrap() = LESSONS[0];
+    pip.clock.advance(DAY_MS);
+    DeskRecord::new(pip.root())
+        .append(
+            DeskKind::Diary,
+            "2026-12-28",
+            "- Corrected a wrong answer in the wrong language.",
+        )
+        .unwrap();
+    pip.clock.advance(4 * DAY_MS);
+    assert_eq!(pip.daemon.hear_of_mistakes().unwrap().back, 1);
+    assert!(pip.page().contains(LESSONS[0]));
+}
+
+#[test]
+fn a_short_ruling_moves_and_is_really_removed_when_never_right() {
+    let ruling = "Nora takes tea without sugar.";
+    let pip = Pip::new(&[ruling]);
+    pip.model
+        .sorted
+        .lock()
+        .unwrap()
+        .insert("Nora", r#"{"topic":"other","ruling_of":"Nora"}"#);
+    pip.try_all();
+    let note = pip.root().join("desk/_record/notes/friend-nora.md");
+    assert!(std::fs::read_to_string(&note).unwrap().contains(ruling));
+    pip.daemon.hear_of_mistakes().unwrap();
+    *pip.model.wrong.lock().unwrap() = ruling;
+    pip.said("aa11", "Nora never said this.");
+    assert_eq!(pip.daemon.hear_of_mistakes().unwrap().wrong, 1);
+    assert!(!std::fs::read_to_string(&note).unwrap().contains(ruling));
+    assert!(pip.diary().contains("never right."));
+}
+
+#[test]
+fn a_failed_diary_write_is_not_reported_as_success() {
+    let pip = Pip::new(&LESSONS[..1]);
+    pip.model.needs.lock().unwrap().insert(LESSONS[0]);
+    pip.try_all();
+    std::fs::write(pip.root().join("desk/_record/diary"), "not a directory").unwrap();
+    let result = pip.drawer(
+        json!({"never_right":format!("- {}",LESSONS[0]),"why":"It was never right."}),
+        Trust::Family,
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .contains("diary entry could not be written")
+    );
+}
+
+#[test]
+fn a_stale_review_does_not_overwrite_a_permanent_restoration() {
+    let pip = Pip::new(&[]);
+    pip.said("aa11bb22cc33", "Keep the plan as a list.");
+    let lesson = said(pip.root(), NOON).pop().unwrap();
+    let mut before = Record::of(&lesson, State::Kept, "kept", NOON);
+    before.protected = Some(false);
+    put(pip.root(), lesson.from, &lesson.id, &before).unwrap();
+    pip.drawer(
+        json!({"never_right":lesson.id,"why":"It was never right."}),
+        Trust::Own,
+    )
+    .unwrap();
+    pip.drawer(json!({"take_back":lesson.id}), Trust::Own)
+        .unwrap();
+    let review = Record::of(&lesson, State::Drawer, "five good replays", NOON);
+    assert!(!apply_review(pip.root(), &lesson, &review, Some(&before)).unwrap());
+    assert!(Reviewed::of(pip.root()).shown(&lesson.id));
+    assert!(records(pip.root(), lesson.from)[&lesson.id].stays);
+}
+
+#[test]
+fn diary_announcements_are_finished_after_a_write_failure() {
+    for never_right in [false, true] {
+        let pip = Pip::new(&LESSONS[..1]);
+        pip.try_all();
+        pip.daemon.hear_of_mistakes().unwrap();
+        let diary = pip.root().join("desk/_record/diary/2026-12-27.md");
+        let original = std::fs::metadata(&diary).unwrap().permissions();
+        let mut read_only = original.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&diary, read_only).unwrap();
+        if never_right {
+            *pip.model.wrong.lock().unwrap() = LESSONS[0];
+        } else {
+            *pip.model.again.lock().unwrap() = LESSONS[0];
+        }
+        pip.said("aa11", "This correction concerns the lesson.");
+        let failed = pip.daemon.hear_of_mistakes();
+        std::fs::set_permissions(&diary, original).unwrap();
+        assert!(failed.is_err());
+        let record = records(pip.root(), From::Tacit)
+            .remove(&id_of(&format!("- {}", LESSONS[0])))
+            .unwrap();
+        assert!(record.pending_diary.is_some());
+        pip.daemon.hear_of_mistakes().unwrap();
+        let what = if never_right {
+            "dropped a lesson that was never right"
+        } else {
+            "took a lesson out of the drawer"
+        };
+        assert!(pip.diary().contains(what));
+        let record = records(pip.root(), From::Tacit)
+            .remove(&id_of(&format!("- {}", LESSONS[0])))
+            .unwrap();
+        assert!(record.pending_diary.is_none());
+    }
+}
+
+#[test]
+fn the_mistakes_date_not_the_resume_date_controls_restoration() {
+    for (happened, resumed, back) in [(89, 91, true), (91, 92, false)] {
+        let pip = Pip::new(&LESSONS[..1]);
+        pip.try_all();
+        pip.daemon.hear_of_mistakes().unwrap();
+        *pip.model.again.lock().unwrap() = LESSONS[0];
+        pip.clock.advance(happened * DAY_MS);
+        let day = day_from_ms(pip.clock.now_ms());
+        DeskRecord::new(pip.root())
+            .append(DeskKind::Diary, &day, "- Corrected the language.")
+            .unwrap();
+        pip.clock.advance((resumed - happened) * DAY_MS);
+        assert_eq!(
+            pip.daemon.hear_of_mistakes().unwrap().back,
+            usize::from(back)
+        );
+        assert_eq!(pip.page().contains(LESSONS[0]), back);
+    }
+}
+
+#[test]
+fn identical_short_diary_corrections_on_different_days_are_distinct() {
+    let pip = Pip::new(&LESSONS[4..5]);
+    pip.model.needs.lock().unwrap().insert(LESSONS[4]);
+    pip.try_all();
+    pip.daemon.hear_of_mistakes().unwrap();
+    *pip.model.again.lock().unwrap() = LESSONS[4];
+    for _ in 0..2 {
+        pip.clock.advance(DAY_MS);
+        let day = day_from_ms(pip.clock.now_ms());
+        DeskRecord::new(pip.root())
+            .append(DeskKind::Diary, &day, "- Corrected Maren's spelling.")
+            .unwrap();
+        assert_eq!(pip.daemon.hear_of_mistakes().unwrap().failed, 1);
+    }
+    assert!(pip.page().contains("Not working:"));
+}
+
+#[test]
+fn a_taken_back_ruling_is_not_left_in_the_persons_note() {
+    let ruling = "Nora takes tea without sugar.";
+    let pip = Pip::new(&[ruling]);
+    pip.model
+        .sorted
+        .lock()
+        .unwrap()
+        .insert("Nora", r#"{"topic":"other","ruling_of":"Nora"}"#);
+    pip.try_all();
+    let id = id_of(&format!("- {ruling}"));
+    pip.drawer(json!({"take_back":id}), Trust::Own).unwrap();
+    assert!(pip.page().contains(ruling));
+    let note = pip.root().join("desk/_record/notes/friend-nora.md");
+    assert!(!std::fs::read_to_string(&note).unwrap().contains(ruling));
+    pip.drawer(
+        json!({"never_right":id,"why":"Nora never said this."}),
+        Trust::Own,
+    )
+    .unwrap();
+    assert!(!pip.page().contains(ruling));
+    assert!(!std::fs::read_to_string(&note).unwrap().contains(ruling));
 }
