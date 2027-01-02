@@ -1028,6 +1028,8 @@ fn a_search_with_one_place_says_nothing_was_read() {
 fn a_daemons_own_turn_has_its_inner_model_read() {
     let dir = tempfile::tempdir().unwrap();
     let (h, model) = reading(dir.path(), Some("before ten"));
+    let other = h.root.join("desk/_record/diary/2026-12-05.md");
+    std::fs::write(other, "Mira has the torque tool until spring.\n").unwrap();
     let daemon = Daemon::open(&h.root)
         .unwrap()
         .with_clock(Arc::clone(&h.clock) as Arc<dyn Clock>);
@@ -1051,6 +1053,8 @@ fn a_daemons_own_turn_has_its_inner_model_read() {
         "{}",
         asked[0]
     );
+    // A line with a word of the message, and none of the search, is among what it reads.
+    assert!(asked[0].contains("torque"), "{}", asked[0]);
     let first = found["hits"][0]["snippet"].as_str().unwrap();
     assert!(first.contains("before ten"), "{found}");
 }
