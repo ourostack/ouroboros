@@ -9453,6 +9453,7 @@ pub(crate) mod tests {
                             sign_ins: &ctx,
                         },
                         &|_, _| Err(doctor_build::NoAnswer::NotNow("offline fixture".into())),
+                        &|_, _| (),
                     );
                     assert_eq!(
                         data["sign_ins_undated"],

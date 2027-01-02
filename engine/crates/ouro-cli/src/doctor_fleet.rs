@@ -1203,7 +1203,8 @@ mod tests {
         let lines = run(
             &format!(r#"[ "$0" = --progress ] || exit 1; {said} sleep 60"#),
             Duration::from_secs(3),
-        );
+        )
+        .unwrap();
         assert!(lines.iter().any(|l| l.area == "lanes" && l.ok));
         let last = lines.last().unwrap();
         assert_eq!(
@@ -1219,9 +1220,9 @@ mod tests {
         let failed = run(
             &format!("echo broken >&2; {said} exit 1"),
             Duration::from_secs(60),
-        );
-        assert_eq!(failed.len(), 1);
-        assert!(failed[0].says.ends_with(": broken"), "{}", failed[0].says);
+        )
+        .unwrap_err();
+        assert!(failed.says.ends_with(": broken"), "{}", failed.says);
     }
 
     #[test]
