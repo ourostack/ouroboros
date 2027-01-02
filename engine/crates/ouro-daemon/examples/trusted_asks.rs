@@ -47,6 +47,9 @@ use std::time::Duration;
 // before it is listed as not counted.
 // 5: as `passing_asks` has it, #4111 2026-12-27; guess, not measured
 const MAX_RETRIES: u32 = 5;
+// How often one model call waits 20 s for a rate limit to pass, so the case needn't start again.
+// 12: guess, not measured
+const MAX_WAITS: u32 = 12;
 // How long one message's turns may take before a case isn't counted.
 // 10 min: as `passing_asks` has it, #4111 2026-12-27; guess, not measured
 const TURN: Duration = Duration::from_secs(600);
@@ -252,7 +255,16 @@ struct Watched {
 
 impl ModelExecutor for Watched {
     fn complete(&self, r: &ModelRequest, cancel: &CancelToken) -> Result<ModelStream, ModelError> {
-        let answer = self.model.complete(r, cancel).and_then(collect_response);
+        let mut tries = 0;
+        let answer = loop {
+            match self.model.complete(r, cancel).and_then(collect_response) {
+                Err(ModelError::RateLimited { .. }) if tries < MAX_WAITS => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_secs(20));
+                }
+                answer => break answer,
+            }
+        };
         *self.error.lock().unwrap() = answer.as_ref().err().map(ToString::to_string);
         let answer = answer?;
         let mut events = Vec::new();
@@ -340,8 +352,12 @@ fn play(steps: &[Step], target: &live::Target, desk: &Path) -> Result<Played, St
         }
     };
     let chats = Arc::new(Chats::default());
+    let can = Capabilities {
+        actions: vec!["place.people".into()],
+        ..Capabilities::default()
+    };
     let plugin = SenseClient::start(
-        ClientConfig::new("imessage", &token, Capabilities::default()),
+        ClientConfig::new("imessage", &token, can),
         Arc::new(connector),
         chats.clone(),
         Arc::new(NullSink),
