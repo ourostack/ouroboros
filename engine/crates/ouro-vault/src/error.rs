@@ -31,7 +31,8 @@ impl VaultError {
         }
     }
 
-    pub(crate) fn failed(said: impl Into<String>) -> Self {
+    /// For a reason of the caller's own, which must hold no secret.
+    pub fn failed(said: impl Into<String>) -> Self {
         Self::new(VaultErrorKind::Failed, said)
     }
 

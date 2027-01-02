@@ -62,6 +62,10 @@ describe("ouro vault for an agent on ouro-v2", () => {
     [["vault", "item", "list", "--prefix", "-h/"], "vault item list", ["--prefix=-h/"]],
     [["vault", "item", "status", "--item", "travel/hotel"], "vault item status", ["--item=travel/hotel"]],
     [["vault", "item", "get", "--item", "travel/hotel", "--secret-field", "pin"], "vault item get", ["--item=travel/hotel", "--secret-field=pin"]],
+    [["vault", "item", "set", "--item", "travel/hotel", "--secret-field", "pin", "--secret-stdin", "--public-field", "city=Oslo", "--public-field", "url=u", "--note", "a = b"], "vault item set", ["--item=travel/hotel", "--secret-field=pin", "--secret-stdin", "--public-field=city=Oslo", "--public-field=url=u", "--note=a = b"]],
+    [["vault", "item", "set", "--item", "dns", "--template", "porkbun-api"], "vault item set", ["--item=dns", "--template=porkbun-api"]],
+    [["vault", "config", "set", "--key", "voice.path", "--value", "-x"], "vault config set", ["--key=voice.path", "--value=-x"]],
+    [["vault", "config", "set", "--key", "voice.token", "--value-file", "/dev/stdin", "--scope", "machine"], "vault config set", ["--key=voice.token", "--scope=machine", "--value-file=/dev/stdin"]],
   ])("hands %j over and prints nothing itself", async (args, name, flags) => {
     const { deps, run } = cli(V2_VAULT_COMMANDS)
     expect(await run(...args, "--agent", "slugger")).toBe("")
@@ -69,6 +73,18 @@ describe("ouro vault for an agent on ouro-v2", () => {
     expect(deps.runV2Command.mock.calls).toEqual([[name, [...name.split(" "), ...flags, "--bundle", bundle("slugger")]]])
     expect(deps.writeStdout).not.toHaveBeenCalled()
     expect(deps.setExitCode).not.toHaveBeenCalled()
+  })
+
+  it("pipes a secret setting to ouro-v2 instead of passing it on as an argument", async () => {
+    const { deps, run } = cli(V2_VAULT_COMMANDS)
+    await run("vault", "config", "set", "--agent", "slugger", "--key", "voice.token", "--value", "synthetic-value")
+    expect(deps.runV2Command.mock.calls).toEqual([["vault config set", ["vault", "config", "set", "--key=voice.token", "--value-file=/dev/stdin", "--bundle", bundle("slugger")], { input: "synthetic-value" }]])
+  })
+
+  it("keeps a setting the agent's product knows by one bare word, which ouro-v2 doesn't take", async () => {
+    const { deps, run } = cli(V2_VAULT_COMMANDS)
+    await expect(run("vault", "config", "set", "--agent", "slugger", "--key", "voice", "--value", "x")).rejects.toThrow("credential vault is not configured")
+    expect(deps.runV2Command).not.toHaveBeenCalled()
   })
 
   it("passes ouro-v2's exit code on", async () => {
@@ -92,6 +108,7 @@ describe("ouro vault for an agent on ouro-v2", () => {
     const { deps, run } = cli(V2_VAULT_COMMANDS)
     expect(await run("vault", "status", "--agent", "butler")).toContain("agent: butler")
     await expect(run("vault", "ops", "porkbun", "status", "--agent", "slugger", "--account", "a@example.test")).rejects.toThrow("credential vault is not configured")
+    await expect(run("vault", "ops", "porkbun", "set", "--agent", "slugger", "--account", "a@example.test")).rejects.toThrow()
     // `ouro` alone has this one.
     await expect(run("vault", "copies-key", "--agent", "slugger")).rejects.toThrow("credential vault is not configured")
     expect(deps.captureV2Command).not.toHaveBeenCalled()

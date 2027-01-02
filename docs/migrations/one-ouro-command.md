@@ -22,7 +22,7 @@ Each command is in one row, and the row says one of these:
 | `mcp-serve`, `acp-serve`, `mcp list`, `mcp call`, `mcp updates` | In ouro-v2 | |
 | `backup`, `backup list`, `backup verify`, `bundle inspect`, `db compact`, `ax usage`, `friction add` | In ouro-v2 | |
 | `update`, `rollback`, `undo-later`, `undo-later keep` | In ouro-v2 | |
-| `vault status`, `vault config status`, `vault item list`, `vault item status`, `vault item get` | In ouro-v2 | `ouro` still opens a vault with two-step login or an Argon2 password setting, and ouro-v2 doesn't. |
+| `vault status`, `vault config status`, `vault item list`, `vault item status`, `vault item get`, `vault config set`, `vault item set` | In ouro-v2 | `ouro` still opens a vault with two-step login or an Argon2 password setting, and ouro-v2 doesn't. |
 | `help` | In ouro-v2 | Each program lists its own commands. The Node program's list goes with it. |
 | `approve`, `promises` | In ouro-v2 | Other words for `approvals` and `obligations`. |
 
@@ -56,7 +56,7 @@ Each command is in one row, and the row says one of these:
 | `plugin`, `plugin install`, `plugin list`, `plugin remove` | To build | |
 | `mcp doctor`, `mcp canary` | To build | One command can do both. |
 | `vault`, `vault unlock`, `vault create`, `vault recover`, `vault replace`, `vault escrow`, `vault share` | To build | ouro-v2 already opens the agent's vault itself. What is missing is the commands. |
-| `vault config`, `vault config set`, `vault item`, `vault item set` | To build | |
+| `vault config`, `vault item` | To build | |
 | `friend`, `friend list`, `friend show`, `friend create`, `friend update`, `friend link`, `friend unlink`, `friend merge`, `friend dedupe`, `link` | To build | `link` is the older word for `friend link`. |
 | `habit`, `habit list`, `habit create` | To build | |
 | `git`, `git status`, `git install` | To build | `ouro-v2 clone` needs git, and sends people on Linux to `ouro git install` when it is missing. |

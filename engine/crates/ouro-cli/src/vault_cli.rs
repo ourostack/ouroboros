@@ -6,6 +6,7 @@
 
 mod get;
 mod records;
+mod write;
 
 use crate::ax::{AxRef, OutcomeBuilder, TOOL_NAME};
 use crate::backup_cli::reply;
@@ -16,6 +17,7 @@ use ouro_vault::{
 };
 use records::{Record, Wiped, runtime_config};
 use serde_json::{Value, json};
+use std::io::Read;
 use std::path::Path;
 
 /// Who still reads the vault's runtime settings: ouro-v2 and its senses don't.
@@ -32,7 +34,12 @@ struct Agent<'a> {
 }
 
 /// Runs `p`, one of the `vault` commands, for the agent in `root`.
-pub(crate) fn run(p: &Parsed, root: &Path, stdout: Stdout) -> Result<ExecResult, Usage> {
+pub(crate) fn run(
+    p: &Parsed,
+    root: &Path,
+    stdin: &mut dyn Read,
+    stdout: Stdout,
+) -> Result<ExecResult, Usage> {
     let name = root.file_stem().unwrap_or_default().to_string_lossy();
     let agent = Agent {
         root,
@@ -42,6 +49,8 @@ pub(crate) fn run(p: &Parsed, root: &Path, stdout: Stdout) -> Result<ExecResult,
     let done = match p.command.as_str() {
         "vault status" => status(p, &agent),
         "vault config status" => config_status(p, &agent),
+        "vault config set" => write::config_set(p, &agent, stdin)?,
+        "vault item set" => write::item_set(p, &agent, stdin)?,
         "vault item list" => item_list(&agent, prefix(p)?),
         "vault item status" => item_status(&agent, &item_name(p)?),
         _ => {
@@ -426,7 +435,7 @@ fn config_status(p: &Parsed, agent: &Agent) -> Done {
                     "status: missing".into(),
                     format!("error: no runtime credentials stored at vault:{name}:{item}"),
                     format!(
-                        "fix: run `ouro vault config set --agent {} --key <field>{}` to store runtime credentials",
+                        "fix: run `ouro-v2 vault config set --agent {} --key <field>{}` to store runtime credentials",
                         shell_word(name),
                         if *scope == "machine" { " --scope machine" } else { "" }
                     ),

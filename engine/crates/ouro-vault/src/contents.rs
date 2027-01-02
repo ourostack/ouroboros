@@ -4,6 +4,7 @@
 use crate::AgentVault;
 use crate::client::Items;
 use crate::error::{VaultError, VaultErrorKind};
+use crate::items::item_in;
 use crate::local::{Secret, StoreKind};
 
 /// Whether this machine can open the vault. Nothing is asked of the server.
@@ -103,5 +104,22 @@ impl AgentVault {
     /// Every item the vault has now.
     pub fn contents(&self) -> Result<Contents, VaultError> {
         self.read().map(Contents::from)
+    }
+
+    /// Saves the login item `name`, and reads it back. `change` is given the password the item has
+    /// now, and gives the one to save in its place; when it errs, nothing is written. The server
+    /// refuses the save if the item changed after that look.
+    pub fn change_item(
+        &self,
+        name: &str,
+        username: &str,
+        notes: &str,
+        change: impl FnOnce(Option<&str>) -> Result<Secret, VaultError>,
+    ) -> Result<(), VaultError> {
+        let password = |items: &Items| {
+            let held = item_in(items, name)?;
+            change(held.as_ref().map(|item| item.password.as_str()))
+        };
+        self.write_with(name, username, password, notes, &|_| true)
     }
 }

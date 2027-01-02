@@ -731,11 +731,19 @@ fn login_body(
     let key = item_key(old, &session.user_key)?;
     let seal = |text: &str| crypto::seal(text.as_bytes(), &key);
     let mut login = field(old, "login").as_object().cloned().unwrap_or_default();
-    let uri = seal(&format!("https://{name}"))?;
+    // A website a person gave the item is how their password manager finds it.
+    let had = login
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("uris"));
+    let had = had.and_then(|(_, uris)| uris.as_array().filter(|uris| !uris.is_empty()));
+    let uris = match had {
+        Some(uris) => json!(uris),
+        None => json!([{"uri": seal(&format!("https://{name}"))?, "match": null}]),
+    };
     for (field, value) in [
         ("username", json!(seal(username)?)),
         ("password", json!(seal(password)?)),
-        ("uris", json!([{"uri": uri, "match": null}])),
+        ("uris", uris),
     ] {
         login.retain(|key, _| !key.eq_ignore_ascii_case(field));
         login.insert(field.into(), value);

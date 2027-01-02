@@ -4,7 +4,7 @@
 use ouro_vault::Contents;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 use zeroize::Zeroize;
 
 /// A record with secrets in it, whose texts are wiped once it is done with.
@@ -14,6 +14,12 @@ impl Deref for Wiped {
     type Target = Value;
     fn deref(&self) -> &Value {
         &self.0
+    }
+}
+
+impl DerefMut for Wiped {
+    fn deref_mut(&mut self) -> &mut Value {
+        &mut self.0
     }
 }
 
@@ -61,9 +67,24 @@ pub(super) fn runtime_config(contents: &Contents, item: &str) -> Record {
         Err(e) => return Record::Invalid(e.to_string()),
     };
     let text = found.password.as_ref().map_or("", |text| text);
-    let Ok(record) = serde_json::from_str(text).map(Wiped) else {
-        return Record::Invalid(format!("vault item {item} is not valid JSON"));
+    let record = match runtime_record(text, item) {
+        Ok(record) => record,
+        Err(why) => return Record::Invalid(why),
     };
+    let mut fields = Vec::new();
+    paths("", &record["config"], &mut fields);
+    sort(&mut fields);
+    Record::Kept {
+        fields,
+        revision: revision(&record),
+    }
+}
+
+/// The runtime settings record in `text`, what `item` holds, or why it isn't one.
+pub(super) fn runtime_record(text: &str, item: &str) -> Result<Wiped, String> {
+    let record = serde_json::from_str(text)
+        .map(Wiped)
+        .map_err(|_| format!("vault item {item} is not valid JSON"))?;
     let wrong = [
         (!record.is_object(), "must be an object"),
         (record["schemaVersion"] != 1, "schemaVersion must be 1"),
@@ -79,15 +100,9 @@ pub(super) fn runtime_config(contents: &Contents, item: &str) -> Record {
         ),
         (!record["config"].is_object(), "config must be an object"),
     ];
-    if let Some((_, why)) = wrong.iter().find(|(wrong, _)| *wrong) {
-        return Record::Invalid(format!("runtime credential payload {why}"));
-    }
-    let mut fields = Vec::new();
-    paths("", &record["config"], &mut fields);
-    sort(&mut fields);
-    Record::Kept {
-        fields,
-        revision: revision(&record),
+    match wrong.iter().find(|(wrong, _)| *wrong) {
+        Some((_, why)) => Err(format!("runtime credential payload {why}")),
+        None => Ok(record),
     }
 }
 

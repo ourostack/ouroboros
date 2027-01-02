@@ -3875,7 +3875,7 @@ function summarizeRuntimeConfigFields(config: RuntimeCredentialConfig): string[]
   return fields.filter(Boolean).sort()
 }
 
-function isSensitiveRuntimeConfigKey(key: string): boolean {
+export function isSensitiveRuntimeConfigKey(key: string): boolean {
   const lastSegment = key.split(".").pop()!
   return /(password|secret|token|api[-_]?key|key)$/i.test(lastSegment)
 }

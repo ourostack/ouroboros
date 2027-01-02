@@ -771,11 +771,11 @@ fn restore_terminal() {
 /// The controlling terminal in raw mode (no line buffering, no echo, Ctrl-C as a key) for as
 /// long as this lives. Dropping it, or a panic that ends the process, puts the saved settings
 /// back.
-pub(super) struct RawTerminal(());
+pub(crate) struct RawTerminal(());
 
 impl RawTerminal {
     /// Raw mode through `stty`, or `None` where there is no terminal or no `stty`.
-    pub(super) fn enter() -> Option<Self> {
+    pub(crate) fn enter() -> Option<Self> {
         let saved = stty(&["-g"]).filter(|s| !s.is_empty())?;
         stty(&[
             "-icanon", "-echo", "-isig", "-iexten", "-ixon", "-icrnl", "min", "1", "time", "0",
@@ -795,7 +795,7 @@ impl RawTerminal {
     }
 
     /// The keyboard: the terminal itself, read apart from the process's stdin handle.
-    pub(super) fn keys(&self) -> Option<std::fs::File> {
+    pub(crate) fn keys(&self) -> Option<std::fs::File> {
         std::fs::File::open("/dev/tty").ok()
     }
 

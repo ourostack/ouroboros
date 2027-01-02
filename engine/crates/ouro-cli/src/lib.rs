@@ -56,6 +56,7 @@ pub mod printing;
 mod push_line_check;
 mod restart_cli;
 mod schema_compatibility;
+mod secret_input;
 mod sense_connect;
 mod serve;
 mod serve_v1;
@@ -127,6 +128,8 @@ struct Flag {
     range: Option<(u64, u64)>,
     /// What stands for the value in the usage line, when not the flag's own name.
     placeholder: Option<&'static str>,
+    /// May be given more than once, each time with one more value ([`many`]).
+    many: bool,
 }
 
 impl Flag {
@@ -140,6 +143,7 @@ impl Flag {
             values: &[],
             range: None,
             placeholder: None,
+            many: false,
         }
     }
 
@@ -153,6 +157,7 @@ impl Flag {
             values: &[],
             range: None,
             placeholder: None,
+            many: false,
         }
     }
 
@@ -170,6 +175,7 @@ impl Flag {
             values,
             range: None,
             placeholder: None,
+            many: false,
         }
     }
 
@@ -183,6 +189,7 @@ impl Flag {
             values: &[],
             range: None,
             placeholder: None,
+            many: false,
         }
     }
 
@@ -192,6 +199,11 @@ impl Flag {
             placeholder: Some(placeholder),
             ..self
         }
+    }
+
+    /// The same flag, which may be given more than once.
+    const fn and_more(self) -> Self {
+        Self { many: true, ..self }
     }
 
     /// An optional whole number from `min` to `max`; the parser refuses anything else.
@@ -205,6 +217,7 @@ impl Flag {
             values: &[],
             range: Some((min, max)),
             placeholder: None,
+            many: false,
         }
     }
 }
@@ -1456,6 +1469,62 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 vault config status --agent me --scope all --json",
     },
     Command {
+        name: "vault config set",
+        aliases: &[],
+        summary: "Save one runtime setting in the agent's vault, such as an API key that ouro's mail or account commands read, and keep the others",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_req("key", "The setting's dotted path, such as bluebubbles.password")
+                .shown_as("path"),
+            Flag::str_opt(
+                "value-file",
+                "File holding the value; /dev/stdin reads it from a pipe. Without it a person is asked, unseen when it is a secret",
+            )
+            .shown_as("path"),
+            Flag::str_opt("value", "The value, for a setting that is no secret"),
+            Flag::enum_opt(
+                "scope",
+                &["agent", "machine"],
+                "For the agent everywhere, or for this machine alone (default: agent)",
+            ),
+        ],
+        refusals: &["agent_not_found", "bundle_unreadable", "vault_not_configured", "vault_elsewhere", "vault_locked", "vault_write_failed", "needs_terminal", "unusable_input", "stopped"],
+        example: "ouro-v2 vault config set --agent me --key integrations.perplexityApiKey --value-file /dev/stdin --json",
+    },
+    Command {
+        name: "vault item set",
+        aliases: &[],
+        summary: "Save an ordinary credential in the agent's vault, typed unseen or piped in; it replaces what that item held",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            VAULT_ITEM,
+            Flag::str_opt("secret-field", "A secret field to ask for; give it again for more")
+                .shown_as("name")
+                .and_more(),
+            Flag::bool_opt(
+                "secret-stdin",
+                "Read the one --secret-field from a pipe instead of asking a person",
+            ),
+            Flag::str_opt("public-field", "A field that is no secret; give it again for more")
+                .shown_as("name>=<value")
+                .and_more(),
+            Flag::enum_opt("template", &["porkbun-api"], "Ask for the fields this service needs"),
+            Flag::str_opt("note", "A note for people; no program reads it"),
+        ],
+        refusals: &["agent_not_found", "bundle_unreadable", "vault_not_configured", "vault_elsewhere", "vault_item_reserved", "vault_locked", "vault_write_failed", "needs_terminal", "unusable_input", "stopped"],
+        example: "ouro-v2 vault item set --agent me --item travel/airline --secret-field password --secret-stdin --json",
+    },
+    Command {
         name: "vault item list",
         aliases: &[],
         summary: "List the paths of the items in the agent's vault, without their values",
@@ -2107,6 +2176,28 @@ fn parse_command(
                 valid: vec![format!("{min} to {max}")],
             });
         }
+        if command.name.starts_with("vault ") {
+            // Which of two counts could decide where a secret goes, and `--secret-stdin=<secret>`
+            // would put it where every process can read it.
+            let problem = match (flags.contains_key(&name), &value) {
+                (true, _) if !spec.many => format!("--{name} is given more than once"),
+                (_, Some(_)) if !spec.takes_value => format!("--{name} takes no value"),
+                _ => String::new(),
+            };
+            if !problem.is_empty() {
+                return Err(Usage {
+                    thing: format!("--{name}"),
+                    problem,
+                    fix: format!("use `{}`", command.example),
+                    valid: vec![command.example.to_string()],
+                });
+            }
+        }
+        let before = flags.get(&name).cloned().flatten().filter(|_| spec.many);
+        let value = match (before, value) {
+            (Some(before), Some(value)) => Some(format!("{before}\0{value}")),
+            (_, value) => value,
+        };
         flags.insert(name, value);
     }
 
@@ -2199,6 +2290,12 @@ fn parse_command(
 
 fn flag<'a>(p: &'a Parsed, name: &str) -> Option<&'a str> {
     p.flags.get(name).and_then(|v| v.as_deref())
+}
+
+/// Every value given for a flag that may be given more than once. No argument can hold the NUL
+/// that parts them.
+fn many<'a>(p: &'a Parsed, name: &str) -> Vec<&'a str> {
+    flag(p, name).map_or(Vec::new(), |given| given.split('\0').collect())
 }
 
 /// The word given for the command's [`Arg`] called `name`.
@@ -6193,7 +6290,7 @@ fn execute(
     };
     // They need nothing else of the bundle, so they work while the rest of it is broken.
     if p.command.starts_with("vault ") {
-        return vault_cli::run(p, &bundle_dir, stdout);
+        return vault_cli::run(p, &bundle_dir, stdin, stdout);
     }
     // Before the bundle is opened: a frozen daemon may hold its database.
     if p.command == "mind" {

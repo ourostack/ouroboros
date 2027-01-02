@@ -432,3 +432,360 @@ fn get_serves_the_agents_own_login_whatever_it_is_called() {
     std::os::unix::fs::symlink(&moved, Path::new(&friends)).unwrap();
     got(&fixture, &["plain", "--json"]).refused("vault_item_denied");
 }
+
+impl Fixture {
+    /// Runs a command with `input` piped in.
+    fn piped(&self, args: &[&str], input: &str) -> Ran {
+        use std::io::Write;
+        let args = [&["vault"], args, &["--agent", "ada"]].concat();
+        let mut child = self
+            .command(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // One that refuses its arguments may end before it reads.
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        Ran {
+            exit: out.status.code().unwrap(),
+            out: String::from_utf8(out.stdout).unwrap(),
+            err: String::from_utf8(out.stderr).unwrap(),
+        }
+    }
+
+    /// What the vault holds at `item`.
+    fn held(&self, item: &str) -> Value {
+        let unlocks = Unlocks::in_one_store(self.home.path().to_owned(), StoreKind::PlaintextFile);
+        let vault =
+            ouro_vault::AgentVault::at(unlocks, Address::new("ada", Some(&self.server.url), EMAIL));
+        let found = vault.item(item).unwrap().unwrap();
+        serde_json::from_str(&found.password).unwrap()
+    }
+}
+
+#[test]
+fn item_set_saves_a_piped_secret_exactly_and_replaces_the_item() {
+    let fixture = Fixture::unlocked();
+    let set = |more: &[&str], input: &str| {
+        let args = [&["item", "set", "--item", "travel/hotel"], more].concat();
+        fixture.piped(&args, input)
+    };
+    let value = format!(" {SECRET}\nline two ");
+    let first = [
+        "--secret-field",
+        "pin",
+        "--secret-stdin",
+        "--public-field",
+        "url=https://h.invalid/?a=b",
+        "--public-field=city=Oslo",
+        "--note",
+        "for the trip",
+    ];
+    let saved = set(&first, &format!("{value}\n"));
+    assert_eq!(
+        saved.lines(),
+        [
+            "stored ordinary vault item for ada",
+            "item: vault:ada:travel/hotel",
+            "public fields: city, url",
+            "secret fields: pin",
+            "notes: present",
+            "secret values were not printed"
+        ]
+    );
+    let held = fixture.held("travel/hotel");
+    assert_eq!(held["secretFields"], json!({"pin": value}));
+    assert_eq!(
+        held["publicFields"],
+        json!({"city": "Oslo", "url": "https://h.invalid/?a=b"})
+    );
+    assert_eq!(got(&fixture, &["travel/hotel"]).out, value);
+
+    // The website a person gave it stays; everything else is the new item's.
+    fixture.server.put("other", "", "x");
+    let theirs = {
+        let account = fixture.server.account();
+        account.sync["ciphers"][1]["name"].clone()
+    };
+    fixture.server.account().sync["ciphers"][0]["login"]["uris"][0]["uri"] = theirs.clone();
+    let again = set(&["--secret-field", "pin", "--secret-stdin"], SECRET);
+    again.says("notes: absent");
+    let held = fixture.held("travel/hotel");
+    assert_eq!(
+        (&held["publicFields"], &held["secretFields"]["pin"]),
+        (&json!({}), &json!(SECRET))
+    );
+    let ciphers = fixture.server.account().sync["ciphers"].clone();
+    assert_eq!(ciphers.as_array().unwrap().len(), 2);
+    assert_eq!(ciphers[0]["login"]["uris"][0]["uri"], theirs);
+}
+
+#[test]
+fn item_set_refuses_what_could_lose_or_show_a_secret() {
+    let fixture = Fixture::unlocked();
+    let one = ["--secret-field", "pin", "--secret-stdin"];
+    let set = |item: &str, more: &[&str], input: &str| {
+        let args = [&["item", "set", "--json", "--item", item], more].concat();
+        fixture.piped(&args, input)
+    };
+    for item in [
+        "providers/azure",
+        "runtime/config",
+        "runtime/senses/telegram",
+    ] {
+        set(item, &one, SECRET).refused("vault_item_reserved");
+    }
+    for input in ["", " \n"] {
+        set("a", &one, input).refused("unusable_input");
+    }
+    let joined = format!("--secret-stdin={SECRET}");
+    for wrong in [
+        &["--secret-field", "pin", &joined][..],
+        &["--secret-stdin"],
+        &[
+            "--secret-field",
+            "a",
+            "--secret-field",
+            "b",
+            "--secret-stdin",
+        ],
+        &[
+            "--secret-field",
+            "a",
+            "--public-field",
+            "a=b",
+            "--secret-stdin",
+        ],
+        &[
+            "--template",
+            "porkbun-api",
+            "--secret-field",
+            "a",
+            "--secret-stdin",
+        ],
+        &["--secret-field", "a", "--item", "b", "--secret-stdin"],
+        &["--public-field", "nothing"],
+        &["--note", "nothing"],
+    ] {
+        let ran = set("a", wrong, SECRET);
+        assert_eq!(ran.exit, EXIT_USAGE, "{wrong:?}: {}", ran.out);
+        ran.says("");
+    }
+    assert_eq!(fixture.server.asked("/api/ciphers"), 0);
+    let locked = Fixture::new();
+    let args = [&["item", "set", "--json", "--item", "a"][..], &one].concat();
+    locked.piped(&args, SECRET).refused("vault_locked");
+    fixture
+        .server
+        .account()
+        .instead
+        .push(("/api/ciphers", 500, json!(SECRET)));
+    set("a", &one, SECRET).refused("vault_write_failed");
+}
+
+#[test]
+fn config_set_changes_one_setting_and_keeps_the_rest() {
+    let fixture = Fixture::unlocked();
+    let plain = [
+        "config",
+        "set",
+        "--key",
+        "voice.cliPath",
+        "--value",
+        "/opt/v",
+    ];
+    let first = fixture.vault(&plain);
+    assert_eq!(
+        first.lines()[0],
+        "stored voice.cliPath for ada in the agent vault runtime/config item"
+    );
+    assert!(
+        first.lines()[1].starts_with("runtime credentials: runtime_"),
+        "{}",
+        first.out
+    );
+    let secret = ["config", "set", "--key", "voice.token", "--value-file"];
+    let file = fixture.home.path().join("token");
+    std::fs::write(&file, format!("{SECRET}\n")).unwrap();
+    let from_file = [&secret[..], &[file.to_str().unwrap()]].concat();
+    fixture.vault(&from_file).says("value was not printed");
+    let held = fixture.held("runtime/config");
+    assert_eq!(held["kind"], "runtime-config");
+    assert_eq!(
+        held["config"],
+        json!({"voice": {"cliPath": "/opt/v", "token": SECRET}})
+    );
+    let status = fixture.vault(&["config", "status"]);
+    status.says("fields: voice.cliPath, voice.token");
+    // Saved just now, so both name the same revision.
+    let revision = |ran: &Ran| {
+        let from = ran.out.find("runtime_").unwrap();
+        ran.out[from..from + 24].to_owned()
+    };
+    let last = fixture.vault(&from_file);
+    assert_eq!(
+        revision(&last),
+        revision(&fixture.vault(&["config", "status"]))
+    );
+
+    let here = [&secret[..], &["/dev/stdin", "--scope", "machine"]].concat();
+    fixture
+        .piped(&here, SECRET)
+        .says("this machine's vault runtime config item");
+    let item = fixture
+        .vault(&["config", "status", "--scope", "machine", "--json"])
+        .json()["data"]["machine"]["item"]
+        .clone();
+    let held = fixture.held(item.as_str().unwrap());
+    assert_eq!(held["config"], json!({"voice": {"token": SECRET}}));
+}
+
+#[test]
+fn config_set_never_loses_another_machines_change_or_overwrites_what_it_cannot_read() {
+    let fixture = Fixture::unlocked();
+    let set = |key: &str, value: &str| {
+        fixture.vault(&["config", "set", "--json", "--key", key, "--value", value])
+    };
+    assert_eq!(set("voice.a", "1").exit, EXIT_DONE);
+    let theirs = json!({"schemaVersion": 1, "kind": "runtime-config", "updatedAt": "later", "config": {"voice": {"b": "2"}}});
+    let change = theirs.to_string();
+    fixture.server.account().before_save = Some(Box::new(move |account| {
+        account.resave(0, &change);
+    }));
+    set("voice.a", "3").refused("vault_write_failed");
+    assert_eq!(fixture.held("runtime/config"), theirs);
+    assert_eq!(set("voice.a", "3").exit, EXIT_DONE);
+    let both = json!({"voice": {"a": "3", "b": "2"}});
+    assert_eq!(fixture.held("runtime/config")["config"], both);
+
+    for key in ["voice", "voice.", "a b.c", "x.constructor", "1.a"] {
+        assert_eq!(set(key, "1").exit, EXIT_USAGE, "{key}");
+    }
+    let typed = set("voice.apiKey", SECRET);
+    assert_eq!(typed.exit, EXIT_USAGE);
+    typed.says("--value-file /dev/stdin");
+    fixture.server.account().resave(0, "{\"odd\": true}");
+    set("voice.a", "4").refused("vault_write_failed");
+    assert_eq!(fixture.held("runtime/config"), json!({"odd": true}));
+}
+
+/// Runs a command at a terminal of its own and answers each question once it is asked. Gives
+/// everything that terminal showed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn at_a_terminal(fixture: &Fixture, args: &[&str], answers: &[(&str, &str)]) -> (i32, String) {
+    use ouro_core::ouro_cli::shell_word;
+    use std::io::{Read, Write};
+    let args = [&["vault"], args, &["--agent", "ada"]].concat();
+    let asked = fixture.command(&args);
+    let program = asked.get_program().to_str().unwrap();
+    let mut script = Command::new("script");
+    if cfg!(target_os = "macos") {
+        script.args(["-q", "/dev/null", program]).args(&args);
+    } else {
+        let words: Vec<_> = [&[program], &args[..]]
+            .concat()
+            .iter()
+            .map(|word| shell_word(word))
+            .collect();
+        script.args(["-qec", &words.join(" "), "/dev/null"]);
+    }
+    for (name, value) in asked.get_envs() {
+        match value {
+            Some(value) => script.env(name, value),
+            None => script.env_remove(name),
+        };
+    }
+    let mut child = script
+        .current_dir(fixture.home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut keys = child.stdin.take().unwrap();
+    let mut screen = child.stdout.take().unwrap();
+    let mut shown = Vec::new();
+    for (question, answer) in answers {
+        let from = shown.len();
+        while !String::from_utf8_lossy(&shown[from..]).contains(question) {
+            let mut byte = [0];
+            let read = screen.read(&mut byte).unwrap_or(0);
+            let so_far = String::from_utf8_lossy(&shown);
+            assert_eq!(read, 1, "never asked {question:?}: {so_far}");
+            shown.push(byte[0]);
+        }
+        keys.write_all(answer.as_bytes()).unwrap();
+    }
+    let _ = screen.read_to_end(&mut shown);
+    let exit = child.wait().unwrap().code().unwrap();
+    (exit, String::from_utf8(shown).unwrap())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_person_types_each_secret_unseen() {
+    let fixture = Fixture::unlocked();
+    let set = ["item", "set", "--item", "dns", "--template", "porkbun-api"];
+    let answers = [
+        (
+            "Secret field apiKey for dns: ",
+            "typo\u{15}synthetic-value-1\r",
+        ),
+        (
+            "Secret field secretApiKey for dns: ",
+            " synthetic-value-2 \r",
+        ),
+    ];
+    let (exit, shown) = at_a_terminal(&fixture, &set, &answers);
+    assert_eq!(exit, EXIT_DONE, "{shown}");
+    assert!(
+        !shown.contains(SECRET) && !shown.contains("typo"),
+        "{shown}"
+    );
+    let fields = json!({"apiKey": "synthetic-value-1", "secretApiKey": "synthetic-value-2"});
+    assert_eq!(fixture.held("dns")["secretFields"], fields);
+
+    let key = ["config", "set", "--key", "voice.token"];
+    let stopped = [("Value for voice.token: ", "synthetic-value\u{3}")];
+    let (exit, shown) = at_a_terminal(&fixture, &key, &stopped);
+    assert_eq!(exit, EXIT_ERROR, "{shown}");
+    assert!(shown.contains("nothing was saved"), "{shown}");
+    assert!(!shown.contains(SECRET), "{shown}");
+    let typed = [("Value for voice.token: ", "synthetic-value\r")];
+    let (exit, shown) = at_a_terminal(&fixture, &key, &typed);
+    assert_eq!(exit, EXIT_DONE, "{shown}");
+    assert!(!shown.contains(SECRET), "{shown}");
+    let voice = &fixture.held("runtime/config")["config"]["voice"];
+    assert_eq!(voice["token"], SECRET);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn with_nobody_at_a_terminal_it_says_how_to_pipe_the_secret() {
+    let fixture = Fixture::unlocked();
+    for args in [
+        &["item", "set", "--item", "a", "--secret-field", "pin"][..],
+        &["config", "set", "--key", "voice.token"],
+    ] {
+        let args = [&["vault"], args, &["--agent", "ada", "--json"]].concat();
+        let asked = fixture.command(&args);
+        // A session of its own has no terminal, whoever runs the tests.
+        let mut alone = Command::new("setsid");
+        alone
+            .arg("-w")
+            .arg(asked.get_program())
+            .args(asked.get_args());
+        for (name, value) in asked.get_envs() {
+            match value {
+                Some(value) => alone.env(name, value),
+                None => alone.env_remove(name),
+            };
+        }
+        let out = alone.stdin(Stdio::null()).output().unwrap();
+        let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(said["error"]["code"], "needs_terminal", "{said}");
+        let fix = said["error"]["fix"].as_str().unwrap();
+        assert!(fix.contains("pipe it in"), "{fix}");
+    }
+}
