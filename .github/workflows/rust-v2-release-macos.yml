@@ -51,6 +51,11 @@ jobs:
       matrix:
         mac: [1, 2] # either is enough for a release. Two of them miss fewer
     steps:
+      # A build cut off by this job's limit was made for nothing, and its commit looked taken to the other Macs until then. The
+      # longest took 26 minutes on 2 January 2027, from 44 landings (#6473).
+      - run: echo "LAST_START=$(($(date +%s) + (355 - 26) * 60))" >> "$GITHUB_ENV"
+
+    steps:
       - name: Checkout with every tag, without old file contents
         uses: actions/checkout@v6
         with:
@@ -67,19 +72,22 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
+      - run: sudo mkdir -p /opt/ouro-cargo && sudo chown "$USER" /opt/ouro-cargo
       - name: Restore main's cargo cache
         uses: actions/cache/restore@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            /opt/ouro-cargo/registry
+            /opt/ouro-cargo/git
             engine/target
-          key: rust-v2-release-apple-darwin-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          key: rust-v2-release-apple-darwin-${{ hashFiles('engine/Cargo.lock', 'engine/Cargo.toml', 'engine/rust-toolchain.toml') }}
           restore-keys: rust-v2-release-apple-darwin-
-      - run: mkdir -p engine/target && mv engine/target "$RUNNER_TEMP/main-target"
+      - run: |
+          mkdir -p engine/target && mv engine/target "$RUNNER_TEMP/main-target"
+          sudo mv /opt/ouro-cargo "$RUNNER_TEMP/main-cargo"
 
       # Two steps for each commit, because only a step of its own can hand a file over without giving what's built the means to.
-      # 17 commits: what fits in the time a job may take, at about 20 minutes each (reckoned from single steps, 1 January 2027).
+      # 33 commits: what fits before LAST_START at 10 minutes each. Two took 9.5 and 10.9 on 2 January 2027 (#6473).
       - &build
         name: Build the next one
         if: env.OVER != 'true'
@@ -98,6 +106,38 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 3
+      - *build
+      - *hand-over
+      - *build
+      - *hand-over
+      - *build
+      - *hand-over
+      - *build
+      - *hand-over
+      - *build
+      - *hand-over
+      - *build
+      - *hand-over
+      - *build
+      - *hand-over
+      - *build
+      - *hand-over
+      - *build
+      - *hand-over
+      - *build
+      - *hand-over
+      - *build
+      - *hand-over
+      - *build
+      - *hand-over
+      - *build
+      - *hand-over
+      - *build
+      - *hand-over
+      - *build
+      - *hand-over
+      - *build
+      - *hand-over
       - *build
       - *hand-over
       - *build
