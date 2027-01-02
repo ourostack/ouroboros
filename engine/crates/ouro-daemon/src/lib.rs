@@ -7715,6 +7715,10 @@ impl Daemon {
         {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
+        if let Some(text) = arc_ref.and_then(|arc| self.asked_of_owner(req, arc, now_ms)) {
+            let text = neutralize_turn_context_tags(&text).into_owned();
+            push_line(&mut evidence, &self.redactor.redact(&text));
+        }
         // Part of the agent's own turns.
         let picture = (!req.trust.is_guest()).then(|| self.social_picture(req));
         if let Some(pieces) = picture.flatten() {

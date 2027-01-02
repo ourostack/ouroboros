@@ -23,10 +23,10 @@ const FRONT: &[&str] = &[
     "hand_off",
     "load_skill",
 ];
-/// How a Friend's chat gets somebody a thing it can't open. Nothing makes the agent look for it: its
+/// How a guest's chat gets somebody a thing it can't open. Nothing makes the agent look for it: its
 /// own searches come back empty, and it turns the person away. So it's loaded whatever the agent's
 /// own list says, and for every guest, since their turns share one cached prefix. The call itself
-/// refuses anyone below Friend.
+/// refuses a stranger.
 const FOR_GUESTS: &str = "family_request";
 // 8 matches: Ari 2026-12-26, keep the v1 search size in #3805; documented target, not a measured optimum.
 const RESULTS: usize = 8;

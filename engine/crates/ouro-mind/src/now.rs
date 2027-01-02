@@ -356,6 +356,8 @@ pub struct FamilyAsk {
     pub ago_ms: u64,
     /// Why Family left it pending.
     pub waiting: Option<String>,
+    /// Whether that is a question the owner was asked.
+    pub owner_asked: bool,
     /// Where the turn started for it stands.
     pub turn: ReviewTurn,
 }
@@ -688,6 +690,12 @@ impl NowBoard {
             "left on another machine, which may have settled it since",
             "This copy can't tell, so don't take the step from here. Look there, then record here with `family_request` what came of it. If that machine is gone, check whether the step was already done before you settle it here.",
         );
+        let (asked, held): (Vec<_>, Vec<_>) = held.into_iter().partition(|r| r.owner_asked);
+        line(
+            asked,
+            "waiting for the owner's answer",
+            "`family_request {}` lists each with the question. If the owner answers one, settle it and answer whoever asked, in its `asked_in`. Don't bring it up yourself unless this turn is told to.",
+        );
         line(
             held,
             "waiting for a reason Family gave",
@@ -697,7 +705,7 @@ impl NowBoard {
         line(
             ahead.filter(|r| r.turn == ReviewTurn::Ahead).collect(),
             "with a turn of its own due or running",
-            "Leave it to that turn. `family_request {}` lists them.",
+            "Leave it to that turn, unless the owner is answering here what it asked them. `family_request {}` lists them.",
         );
     }
 

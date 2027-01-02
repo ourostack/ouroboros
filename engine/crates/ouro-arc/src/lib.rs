@@ -58,7 +58,7 @@ pub use export::{
     export_snapshots_with_options, rebuild_from_snapshots,
 };
 pub use family_requests::{
-    FamilyDecision, FamilyRequest, FamilyReview, PendingFamilyRequest, TargetSession,
+    FamilyDecision, FamilyRequest, FamilyReview, PendingFamilyRequest, TargetSession, Unanswered,
     family_review_task,
 };
 pub use fts::{

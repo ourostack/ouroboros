@@ -413,6 +413,7 @@ impl View<'_> {
                             ago_ms: now_ms.saturating_sub(r.at_ms),
                             id: r.id,
                             waiting: r.waiting,
+                            owner_asked: r.owner_asked,
                             turn: r.turn,
                         })
                         .collect();
