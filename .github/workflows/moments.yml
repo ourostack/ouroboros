@@ -773,7 +773,7 @@ jobs:
         moment: [bakery, surprise]
         version: [before, now]
         include:
-          - { version: before, ref: dbe5d8f3f81c6acc78c072cdf5ffd4290c69410e } # just before #6755, the first part of #6566
+          - { version: before, ref: a57f7153c29124208f881fb4a7b2aec218420da3 } # just before #6755, the first part of #6566
     env:
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-C debuginfo=0"
