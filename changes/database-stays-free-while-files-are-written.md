@@ -1,0 +1,1 @@
+The agent's database stays free while files are written. Each snapshot file, saved conversation and diary line used to hold the database's only write lock while it went to disk, and with many sessions at once replies, background commands and watches failed with "database is locked".

@@ -6,9 +6,11 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::fs::{File, TryLockError};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct ChatSecrets {
@@ -836,6 +838,9 @@ impl ArcStore {
         }
         secure_index(&conn)?;
         scrub(&mut conn)?;
+        // Another process may be writing a file with the original in it. Nobody is once this is had,
+        // and the files are looked through after it.
+        drop(lock_files(self.path())?);
         // A backup that began before this has an old copy. It is in the folder once this is free.
         drop(crate::backup::lock_backups());
         {
@@ -934,7 +939,12 @@ impl ArcStore {
             name.push(end);
             PathBuf::from(name)
         };
-        let live = [self.path().to_path_buf(), beside("-wal"), beside("-shm")];
+        let live = [
+            self.path().to_path_buf(),
+            beside("-wal"),
+            beside("-shm"),
+            files_lock(self.path()),
+        ];
         let mut first = Ok(());
         // The agent goes on working, so a folder or file can be gone by the time it is read.
         let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
@@ -1005,8 +1015,9 @@ impl ArcStore {
         erase_free_pages(&conn, path, &file, &values)
     }
 
-    /// Reads without a lock. Only a file that changes is read again and swapped under the write
-    /// lock that [`with_hidden_history`] takes too, so neither puts the other's text back.
+    /// Reads without a lock. Only a file that changes is read again and swapped while nobody is in
+    /// [`with_hidden_history`], so neither puts the other's text back. An earlier build still
+    /// running takes the database's write lock there, so this takes both.
     fn scrub_chat_file(&self, conn: &mut Connection, path: &Path) -> Result<()> {
         let values = self
             .chat_secrets
@@ -1033,6 +1044,7 @@ impl ArcStore {
             return Ok(());
         }
         let dir = path.parent().unwrap_or(path);
+        let _alone = lock_files(self.path())?;
         let fence = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let bytes = std::fs::read(path).map_err(|e| io_err(path, e))?;
         if let Some(hidden) = hidden_file(bytes.clone(), &values)? {
@@ -1148,8 +1160,39 @@ fn hidden_file(bytes: Vec<u8>, values: &[(String, String)]) -> Result<Option<Vec
     Ok(None)
 }
 
-/// The history mirror and its temporary file hold the read fence until publication, so capture
-/// cannot scan them and then have an earlier turn put the original text back.
+fn files_lock(database: &Path) -> PathBuf {
+    database.with_file_name("published-files.lock")
+}
+
+/// The lock on the files [`with_hidden_history`] writes, had by one writer or cleanup at a time in
+/// any process: a file's temporary name is the same for each of its writers. It is a file of its
+/// own, so a slow disk never holds up a write to the database. It is waited for as long as the
+/// database is.
+fn lock_files(database: &Path) -> Result<crate::retention::HistoryLock> {
+    let path = files_lock(database);
+    let failed = |e| io_err(&path, e);
+    ouro_core::private_files::create_file(&path).map_err(failed)?;
+    let file = File::open(&path).map_err(failed)?;
+    let asked = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(crate::retention::HistoryLock(file)),
+            Err(TryLockError::Error(e)) => return Err(failed(e)),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if asked.elapsed() >= crate::store::SQLITE_BUSY_TIMEOUT {
+            return Err(ArcError::Invalid {
+                what: "chat secret protection",
+                detail: "the agent's files are being written elsewhere; try again later".into(),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Runs `write` on `text` with every known value hidden. A value registered meanwhile waits for it
+/// to end, so the cleanup that follows finds what it wrote, and nothing written later holds the
+/// value. Snapshots come through here by the thousand, so it leaves the database alone.
 pub fn with_hidden_history<T>(
     state: &Path,
     text: &str,
@@ -1170,16 +1213,12 @@ pub fn with_hidden_history<T>(
         }
         return Ok(write(text));
     }
-    let mut conn = Connection::open(state.join("ouro.db"))?;
-    conn.busy_timeout(crate::store::SQLITE_BUSY_TIMEOUT)?;
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let _writing = lock_files(&state.join("ouro.db"))?;
     let values = secrets
         .values
         .read()
         .unwrap_or_else(PoisonError::into_inner);
-    let result = write(&hide(text, &values)?);
-    tx.commit()?;
-    Ok(result)
+    Ok(write(&hide(text, &values)?))
 }
 
 #[cfg(test)]
@@ -1413,6 +1452,107 @@ mod tests {
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(!text.contains(&secret[8..]), "the log kept the original");
         assert!(text.contains("plain \u{201c}[REDACTED]") && text.ends_with("still here\n"));
+    }
+
+    #[test]
+    fn writing_a_file_never_waits_for_the_database_or_holds_it_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let state = dir.path().join("state");
+        let other = Connection::open(store.path()).unwrap();
+        other.busy_timeout(Duration::ZERO).unwrap();
+        // Another connection writes while the file is being written.
+        with_hidden_history(&state, "text", |_| {
+            other.execute(
+                "INSERT INTO runtime_blobs(key,body) VALUES('beside','{}')",
+                [],
+            )
+        })
+        .unwrap()
+        .expect("a file being written held the database's write lock");
+        // And the file is written while another connection holds the write lock.
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let written = with_hidden_history(&state, "text", str::to_owned);
+        assert_eq!(written.expect("the file waited for the database"), "text");
+    }
+
+    /// The lock held here by hand is what a writer in another process has: this one's known values
+    /// don't reach it.
+    #[test]
+    fn a_cleanup_waits_for_a_writer_in_another_process_before_it_looks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let secret = format!("fixture-{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+        let file = dir.path().join("state").join("page.md");
+        let keep = || store.keep_chat_secret("chat-secrets/synthetic", &secret);
+        let elsewhere = lock_files(store.path()).unwrap();
+        std::thread::scope(|scope| {
+            let clean = scope.spawn(keep);
+            while !store.chat_cleanup_unfinished().unwrap() {
+                assert!(!clean.is_finished(), "{:?}", clean.join());
+                std::thread::yield_now();
+            }
+            // Long enough for a cleanup that doesn't wait to look and be done.
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::write(&file, &secret).unwrap();
+            drop(elsewhere);
+            clean.join().unwrap().unwrap();
+        });
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "[REDACTED:chat-secrets/synthetic]"
+        );
+        // One that never ends: the cleanup says it isn't done, and the next one finishes it.
+        std::fs::write(&file, &secret).unwrap();
+        let elsewhere = lock_files(store.path()).unwrap();
+        keep().unwrap_err();
+        assert!(store.chat_cleanup_unfinished().unwrap());
+        drop(elsewhere);
+        store.recheck_chat_secrets().unwrap();
+        assert!(!std::fs::read_to_string(&file).unwrap().contains(&secret));
+    }
+
+    #[test]
+    fn two_writers_of_one_file_both_finish_and_leave_it_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let _store = ArcStore::open_bundle(dir.path()).unwrap();
+        let (state, file) = (dir.path().join("state"), dir.path().join("arc/r.json"));
+        let texts = ["short".to_owned(), "long".repeat(20_000)];
+        std::thread::scope(|scope| {
+            for text in &texts {
+                let (state, file) = (&state, &file);
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        with_hidden_history(state, text, |text| {
+                            crate::util::write_atomic(file, text.as_bytes())
+                        })
+                        .unwrap()
+                        .expect("another writer took the file away");
+                        let found = std::fs::read_to_string(file).unwrap();
+                        assert!(found == "short" || found.len() == 80_000, "a torn file");
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_cleanup_never_swaps_a_file_that_is_being_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let state = dir.path().join("state");
+        let secret = format!("fixture-{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+        store
+            .register_chat_secret("chat-secrets/synthetic", &secret)
+            .unwrap();
+        let file = state.join("page.md");
+        std::fs::write(&file, &secret).unwrap();
+        with_hidden_history(&state, "newer", |_| {
+            let mut conn = store.cleaner().unwrap();
+            store.scrub_chat_file(&mut conn, &file).unwrap_err();
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), secret);
     }
 
     #[test]

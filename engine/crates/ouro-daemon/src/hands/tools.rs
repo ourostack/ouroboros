@@ -3286,8 +3286,7 @@ impl DaemonTools {
         DeskRecord::check_name(name).map_err(|e| e.to_string())?;
         if let Some(store) = &self.store {
             let source = store.tool_source(ctx, self.clock.now_ms());
-            // Kept for the line as the file will have it, and before the fence below, which holds
-            // the database.
+            // Kept for the line as the file will have it.
             let hidden = store.hide_chat_text(text).map_err(|e| e.to_string())?;
             if store.keep_line_sources(&hidden, &source).is_ok()
                 && let Some(hook) = &self.on_arc_write
