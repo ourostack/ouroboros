@@ -314,13 +314,6 @@ fn keeps_ours(path: &str, ours: &str, theirs: &str) -> Option<bool> {
         .then_some(our_time >= their_time)
 }
 
-/// Whether this is a day's events in the one file that every machine used to write.
-fn is_shared_events(path: &str) -> bool {
-    path.strip_prefix("arc/flight-recorder/events/")
-        .and_then(|name| name.strip_suffix(".jsonl"))
-        .is_some_and(|day| !day.contains(['.', '/', '~']))
-}
-
 struct Repo<'a> {
     root: &'a Path,
     to: &'a Settings,
@@ -1291,7 +1284,7 @@ impl Repo<'_> {
     ) -> Result<Vec<(String, String)>, String> {
         let mut entries = Vec::new();
         for (path, what) in clashes {
-            let shared_events = is_shared_events(path);
+            let shared_events = ouro_arc::is_shared_events(path);
             let record = path.ends_with(".json")
                 && [
                     "arc/habits/",
@@ -5117,8 +5110,9 @@ esac"#
     const DAY: &str = "2026-12-21";
 
     impl Two {
-        /// `older` are the copies whose build gives every machine's events one file. So does a
-        /// database that doesn't know its machine.
+        /// `older` are the copies whose export gives every machine's events one file, as older
+        /// builds do. Here a database that doesn't know its machine does. The merge is this
+        /// build's.
         fn new(older: &[&str]) -> Self {
             let w = World::new();
             let stores = [("twin.ouro", "here"), ("other", "there")].map(|(copy, machine)| {
@@ -5396,6 +5390,69 @@ esac"#
                 assert_eq!(two.shared_events(), ["n1", "n2", "n3", "o1", "o2", "o3"]);
             }
         }
+    }
+
+    /// Both took in the shared file, and then an older build wrote only its own lines there.
+    #[test]
+    fn events_lost_from_the_shared_file_end_up_in_one_file_once() {
+        for order in [
+            ["twin.ouro", "twin.ouro", "other"],
+            ["other", "other", "twin.ouro"],
+            ["twin.ouro", "other", "twin.ouro"],
+        ] {
+            let two = Two::new(&[]);
+            let shared = "arc/flight-recorder/events";
+            let file = format!("{shared}/{DAY}.jsonl");
+            let line = |event: &str| format!("{}\n", json!({"event": event}));
+            for (copy, store) in &two.stores {
+                let root = two.w.dir.path().join(copy);
+                fs::create_dir_all(root.join(shared)).unwrap();
+                fs::write(root.join(&file), line("old")).unwrap();
+                ouro_arc::rebuild_from_snapshots(&root, store).unwrap();
+                fs::write(root.join(&file), line("older build's")).unwrap();
+            }
+            two.says("other", &["b1"]);
+            for _ in 0..3 {
+                order.iter().for_each(|copy| two.synced(copy));
+            }
+            let at = two.w.sh("git -C remote.git rev-parse main");
+            order.iter().for_each(|copy| two.synced(copy));
+            assert_eq!(two.w.sh("git -C remote.git rev-parse main"), at);
+            assert_eq!(two.shared_events(), ["b1", "old", "older build's"]);
+        }
+    }
+
+    /// An older build that hasn't heard of the run puts its own account over it.
+    #[test]
+    fn a_finished_task_is_written_again_over_an_account_that_never_ran() {
+        let two = Two::new(&[]);
+        let mut task = two.task("twin.ouro", 1_000_000);
+        let active = task.clone();
+        (task.status, task.enabled) = ("completed".into(), false);
+        (task.next_run_ms, task.last_run_ms) = (None, Some(1_070_000));
+        two.save("twin.ouro", &task);
+        two.synced("twin.ouro");
+        assert!(sync_other(&two.w));
+        let file = "arc/scheduled-tasks/left-step-1.json";
+        let text = serde_json::to_string_pretty(&active).unwrap();
+        fs::write(two.w.dir.path().join("other").join(file), text).unwrap();
+        assert!(sync_other(&two.w));
+        two.synced("twin.ouro");
+        assert_ne!(two.shared_task(), task);
+        two.synced("twin.ouro");
+        assert_eq!(two.shared_task(), task);
+    }
+
+    #[test]
+    fn a_file_beside_the_events_that_is_no_day_still_waits_for_somebody() {
+        let w = World::new();
+        for (copy, text) in [("twin.ouro", "a"), ("other", "b")] {
+            let dir = w.dir.path().join(copy).join("arc/flight-recorder/events");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("notes.jsonl"), text).unwrap();
+        }
+        assert!(w.sync());
+        assert!(!sync_other(&w));
     }
 
     #[test]

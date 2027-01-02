@@ -57,7 +57,7 @@ pub use chat_secrets::with_hidden_history;
 pub use error::{ArcError, Result};
 pub use export::{
     DebouncedSnapshotExporter, ExportOptions, ExportReceipt, SUMMARY_FILE, export_snapshots,
-    export_snapshots_with_options, rebuild_from_snapshots, task_ended_elsewhere,
+    export_snapshots_with_options, is_shared_events, rebuild_from_snapshots, task_ended_elsewhere,
 };
 pub use family_requests::{
     FamilyDecision, FamilyRequest, FamilyReview, PendingFamilyRequest, TargetSession,

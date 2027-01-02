@@ -562,6 +562,28 @@ fn a_database_moved_to_another_machine_writes_only_what_no_file_has() {
     );
 }
 
+/// Git can bring back a day's shared file from a copy that doesn't know of the secret.
+#[test]
+fn a_secret_in_the_shared_events_file_is_hidden_again() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.set_machine("here").unwrap();
+    s.append_flight_event(DAY, &json!({"e": "mine"})).unwrap();
+    let secret = format!("fixture-{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+    s.keep_chat_secret("chat-secrets/synthetic", &secret)
+        .unwrap();
+    let rel = format!("arc/flight-recorder/events/{DAY}.jsonl");
+    write(
+        b.path(),
+        &rel,
+        &format!("{{\"e\":\"{secret}\"}}\nnot json\n"),
+    );
+    prune(&s, b.path());
+    let shared = events_file(b.path(), DAY).unwrap();
+    assert!(!shared.contains(&secret), "{shared}");
+    assert!(shared.ends_with("\nnot json\n"), "{shared}");
+}
+
 #[test]
 fn exporting_in_place_over_v1_files_keeps_them_and_stays_reimportable() {
     let b = bundle();

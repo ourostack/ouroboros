@@ -91,6 +91,8 @@ struct DayEvents {
     /// Each in the order it was kept, and whether it came from the day's shared file, which
     /// doesn't say whose it is.
     events: Vec<(Value, bool)>,
+    /// The other machines' files of the day.
+    others: Vec<PathBuf>,
 }
 
 impl DayEvents {
@@ -116,11 +118,14 @@ impl DayEvents {
         Ok(Self {
             day: day.into(),
             events,
+            others: Vec::new(),
         })
     }
 
-    /// Of these, in `rendered` form, the ones that this machine's file at `path` is to hold. An
-    /// event can happen twice with the same words, so lines are counted.
+    /// The lines that this machine's file at `path` is to hold: what the shared file lacks. Every
+    /// event has its time, so an equal line in two machines' files is one event, and the file of
+    /// the machine whose name comes first keeps it. Each copy can tell which that is, so two never
+    /// take turns. One file can hold an equal line twice, so lines are counted.
     fn publish<T>(
         &self,
         bundle: &Path,
@@ -128,27 +133,31 @@ impl DayEvents {
         write: impl FnOnce(&str) -> Result<T>,
     ) -> Result<T> {
         let folder = path.parent().unwrap_or(path);
-        let shared = lines_on_disk(&folder.join(format!("{}.jsonl", self.day)));
-        let mut elsewhere = Vec::new();
-        if self.events.iter().any(|(_, shared)| *shared) {
-            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let of = name.strip_suffix(".jsonl").and_then(events_of);
-                if of.is_some_and(|(day, machine)| day == self.day && machine.is_some())
-                    && entry.path() != path
-                {
-                    elsewhere.extend(lines_on_disk(&entry.path()));
-                }
+        let shared_path = folder.join(format!("{}.jsonl", self.day));
+        let shared = lines_on_disk(&shared_path);
+        let here = lines_on_disk(path);
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        for file in &self.others {
+            let lines = lines_on_disk(file);
+            if file.as_path() < path {
+                before.extend(lines);
+            } else {
+                after.extend(lines);
             }
         }
         let mut all = String::new();
         let events = self.events.iter().map(|(event, _)| event);
-        for line in events.chain(&shared).chain(&elsewhere) {
+        let files = shared.iter().chain(&here).chain(&before).chain(&after);
+        for line in events.chain(files) {
             all.push_str(&serde_json::to_string(line)?);
             all.push('\n');
         }
         // All of them at once, as a secret is hidden here and may not be yet in the files.
-        crate::with_hidden_history(&bundle.join("state"), &all, |hidden| {
+        let state = bundle.join("state");
+        let (done, shows) = crate::with_hidden_history(&state, &all, |hidden| {
+            let (known, files) = (self.events.len(), shared.len());
+            let shows = all.lines().zip(hidden.lines()).skip(known).take(files);
+            let shows = shows.into_iter().any(|(text, hidden)| text != hidden);
             let mut lines = hidden.lines();
             let mine = Vec::from_iter(lines.by_ref().take(self.events.len()));
             let count = |lines: &mut dyn Iterator<Item = &str>| {
@@ -159,24 +168,46 @@ impl DayEvents {
                 counts
             };
             let mut shared = count(&mut lines.by_ref().take(shared.len()));
-            let mut elsewhere = count(&mut lines);
+            let mut here = count(&mut lines.by_ref().take(here.len()));
+            let mut before = count(&mut lines.by_ref().take(before.len()));
+            let mut after = count(&mut lines);
             let mut keep = vec![true; mine.len()];
             for from_shared in [true, false] {
                 for (i, line) in mine.iter().enumerate() {
                     if self.events[i].1 == from_shared {
-                        keep[i] = !(take_one(&mut shared, line)
-                            || from_shared && take_one(&mut elsewhere, line));
+                        let held = take_one(&mut shared, line) || take_one(&mut before, line);
+                        // Its own machine has one that isn't here yet, unless that goes first too.
+                        keep[i] = !(held
+                            || from_shared
+                                && !take_one(&mut here, line)
+                                && take_one(&mut after, line));
                     }
                 }
             }
             let kept = mine.iter().zip(keep).filter(|(_, keep)| *keep);
-            write(
-                &kept
-                    .map(|(line, _)| format!("{line}\n"))
-                    .collect::<String>(),
-            )
-        })?
+            let kept = kept.map(|(line, _)| format!("{line}\n"));
+            (write(&kept.collect::<String>()), shows)
+        })?;
+        // No export renders the shared file again, and git can bring back a secret hidden in it.
+        if shows && let Ok(text) = std::fs::read_to_string(&shared_path) {
+            crate::with_hidden_history(&state, &text, |hidden| {
+                write_atomic(&shared_path, hidden.as_bytes())
+            })??;
+        }
+        done
     }
+}
+
+/// Each day's files that are some machine's own.
+fn machine_files(folder: &Path) -> HashMap<String, Vec<PathBuf>> {
+    let mut files: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some((day, Some(_))) = name.strip_suffix(".jsonl").and_then(events_of) {
+            files.entry(day.into()).or_default().push(entry.path());
+        }
+    }
+    files
 }
 
 fn take_one(counts: &mut HashMap<String, usize>, line: &str) -> bool {
@@ -514,8 +545,8 @@ fn publish_snapshot(
     })?
 }
 
-/// Whether a task's file is another copy's account that this copy has nothing to add to: what it
-/// would write is what it wrote last, or is no further.
+/// Whether a task's file is another copy's account that this copy has nothing to add to: this
+/// copy's own is no further, or the two are different tasks and this copy's hasn't changed.
 fn theirs_stays(path: &Path, mine: &Value, rendered: &str, last_written: Option<&str>) -> bool {
     let Ok(bytes) = std::fs::read(path) else {
         return false;
@@ -524,8 +555,17 @@ fn theirs_stays(path: &Path, mine: &Value, rendered: &str, last_written: Option<
         return false;
     };
     last_written != Some(sha256_hex(&bytes).as_str())
-        && (last_written == Some(sha256_hex(rendered.as_bytes()).as_str())
-            || keeps_first_task(&theirs, mine) == Some(true))
+        && keeps_first_task(&theirs, mine)
+            .unwrap_or_else(|| last_written == Some(sha256_hex(rendered.as_bytes()).as_str()))
+}
+
+/// Whether a file with this path in the bundle is a day's events in the one file that every machine
+/// used to write.
+pub fn is_shared_events(path: &str) -> bool {
+    path.strip_prefix("arc/")
+        .and_then(|path| path.strip_prefix(EVENTS))
+        .and_then(|name| events_of(name.strip_suffix(".jsonl")?))
+        .is_some_and(|(_, machine)| machine.is_none())
 }
 
 /// What another copy's file says of a one-time task that this copy still has to run, when it says
@@ -572,6 +612,7 @@ pub fn export_snapshots_with_options(
     let mut next_manifest = BTreeMap::new();
     let files = collect(store)?;
     let mut receipt = ExportReceipt::default();
+    let machine_files = machine_files(&arc.join(EVENTS));
     let mut days = BTreeSet::new();
     let mut nothing = BTreeSet::new();
     for (rel, content) in &files {
@@ -579,7 +620,10 @@ pub fn export_snapshots_with_options(
         let mut content = content.clone();
         merge_habit_last_run(rel, &path, &mut content);
         keep_earlier_first_due(rel, &path, &mut content);
-        if let Content::Events(events) = &content {
+        let own_events = matches!(content, Content::Events(_));
+        if let Content::Events(events) = &mut content {
+            let others = machine_files.get(&events.day).into_iter().flatten();
+            events.others = others.filter(|file| **file != path).cloned().collect();
             days.insert(events.day.clone());
         }
         let last_written = prev_manifest.get(rel);
@@ -601,8 +645,11 @@ pub fn export_snapshots_with_options(
             published => {
                 receipt.unchanged.push(rel.clone());
                 // Keep ownership only if we already owned this path in a prior export; untouched
-                // v1 originals are never added to the prune manifest.
-                if let Some(prev_sha) = last_written {
+                // v1 originals are never added to the prune manifest. Nobody else writes this
+                // machine's own events file, so a rebuilt database owns the one it finds.
+                if own_events && let Published::Unchanged(Some(sha)) = published {
+                    next_manifest.insert(rel.clone(), sha);
+                } else if let Some(prev_sha) = last_written {
                     let sha = match published {
                         // Another copy can have brought the very file this one would write.
                         Published::Unchanged(Some(sha)) if rel.starts_with(TASKS) => sha,
