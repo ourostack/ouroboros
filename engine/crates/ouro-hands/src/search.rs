@@ -20,11 +20,16 @@ use crate::web::{
     PinnedResolver, agent_user_agent, decode_html_entities, parse_and_check_url_syntax,
     read_response_body, remaining_timeout, strip_all_tags, validate_and_resolve,
 };
-use ouro_core::{ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, given};
+use ouro_core::panics;
+use ouro_core::telemetry::Turn;
+use ouro_core::{
+    CancelToken, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, given,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -48,6 +53,10 @@ pub const ENV_TAVILY_API_KEY: &str = "TAVILY_API_KEY";
 
 /// What a failed search tells the agent to do next.
 const NEXT_STEPS: &str = "Next: open a known URL with fetch_url (for example https://en.wikipedia.org/wiki/<Topic> or the project's own docs). For full web search, give this agent a github-copilot credential, or have its person run `ouro connect search`, which takes a Tavily or Brave Search key.";
+
+/// How often a search looks whether its turn still wants it.
+// 20 ms: agent 2027-01-02, #6716, too short to notice; guess
+const LOOK_EVERY: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -292,6 +301,7 @@ impl SearchHttpClient for SsrfSafeHttpClient {
     }
 }
 
+#[derive(Clone)]
 pub struct WebSearchTools {
     http: Arc<dyn SearchHttpClient>,
     keys: Arc<dyn SearchKeyProvider>,
@@ -652,6 +662,7 @@ impl ToolExecutor for WebSearchTools {
                     }
                 }),
             )
+            .for_nothing()
             .for_web_lookup()
             .in_chat()
             .with_outside("web search results"),
@@ -668,6 +679,41 @@ impl ToolExecutor for WebSearchTools {
         match self.run_search(&call.input) {
             Ok(text) => ToolOutcome::ok(text),
             Err(err) => ToolOutcome::error(err),
+        }
+    }
+
+    /// A site can take long to answer, and nothing stops the request to it. So that runs on a thread
+    /// of its own, which a turn that no longer wants it leaves behind.
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        let (done, found) = channel();
+        let (tools, turn) = (self.clone(), Turn::current());
+        let (asks, as_who) = (call.clone(), ctx.clone());
+        let search = move || {
+            let _turn = Turn::enter(turn);
+            // Caught here, since a panic that nothing catches ends the whole process.
+            let _ = done.send(panics::catch(|| tools.execute(&asks, &as_who)));
+        };
+        let helper = std::thread::Builder::new().name("ouro-tool".into());
+        if helper.spawn(search).is_err() {
+            return self.execute(call, ctx);
+        }
+        loop {
+            match found.recv_timeout(LOOK_EVERY) {
+                Ok(Ok(outcome)) => return outcome,
+                Ok(Err(why)) => std::panic::resume_unwind(Box::new(why)),
+                Err(RecvTimeoutError::Timeout) if cancel.is_cancelled() => {
+                    return ToolOutcome::error("cancelled");
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return ToolOutcome::error("the search ended with no answer");
+                }
+            }
         }
     }
 }
@@ -1264,6 +1310,59 @@ mod tests {
                 .push((query.to_string(), max_results));
             self.result.clone()
         }
+    }
+
+    /// Says nothing for as long as the test holds the other end, and its turn ends meanwhile.
+    struct Stuck(Mutex<std::sync::mpsc::Receiver<()>>, CancelToken);
+
+    impl HostedSearch for Stuck {
+        fn search(&self, _: &str, _: usize) -> Result<Vec<SearchHit>, String> {
+            self.1.cancel();
+            let _ = self.0.lock().unwrap().recv();
+            Err("let go".into())
+        }
+    }
+
+    /// The turn may have its answer another way by then (#6716).
+    #[test]
+    fn a_search_nobody_wants_any_more_is_left_behind() {
+        let (hold, held) = channel();
+        let turn = CancelToken::new();
+        let stuck = Arc::new(Stuck(Mutex::new(held), turn.clone()));
+        let (tools, _) = tools_with(vec![], &[]);
+        let tools = tools.with_hosted_search(stuck);
+        let asks = ToolCall {
+            id: "s1".into(),
+            name: "web_search".into(),
+            input: json!({"query": "rust"}),
+        };
+        let out = tools.execute_cancellable(&asks, &ctx(Trust::Friend), &turn);
+        assert!(out.is_error);
+        drop(hold);
+    }
+
+    /// Panics, saying whether that is caught on its thread.
+    #[derive(Debug)]
+    struct Breaks;
+
+    impl HostedSearch for Breaks {
+        fn search(&self, _: &str, _: usize) -> Result<Vec<SearchHit>, String> {
+            panic!("caught: {}", panics::caught());
+        }
+    }
+
+    #[test]
+    fn a_search_that_panics_ends_only_the_call() {
+        let (tools, _) = tools_with(vec![], &[]);
+        let tools = tools.with_hosted_search(Arc::new(Breaks));
+        let asks = ToolCall {
+            id: "s1".into(),
+            name: "web_search".into(),
+            input: json!({"query": "rust"}),
+        };
+        let (who, turn) = (ctx(Trust::Friend), CancelToken::new());
+        let ran = panics::catch(|| tools.execute_cancellable(&asks, &who, &turn));
+        assert_eq!(ran.unwrap_err(), "caught: true");
     }
 
     fn hit(title: &str, url: &str, snippet: &str) -> SearchHit {

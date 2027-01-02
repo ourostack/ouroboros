@@ -195,7 +195,7 @@ pub struct EvidenceParts {
 
 const MODEL_BLOCKED: &str = "model_blocked";
 const BLOCK_TRY: &str = "model_block_try";
-/// What a request for a first word ([`crate::waiting`]) used.
+/// What a request for a first word ([`crate::waiting`]) used, or how long it ran for none.
 pub(crate) const WORD_REQUEST: &str = "word_request";
 
 thread_local! {
@@ -319,6 +319,8 @@ impl TelemetryEvent {
         let mut safe = Self::new("engine", WORD_REQUEST, Level::Info, self.ts_ms);
         for key in [
             "first_byte_ms",
+            "let_go_after_ms",
+            "failed_after_ms",
             "input_tokens",
             "cache_read_tokens",
             "cache_write_tokens",

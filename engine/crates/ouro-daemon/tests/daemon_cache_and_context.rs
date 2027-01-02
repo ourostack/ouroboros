@@ -25,7 +25,7 @@ use ouro_core::{
     ModelRequest, ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust, Usage,
 };
-use ouro_daemon::{Daemon, LaneExecutorRegistry, SyntheticModel, TurnReport, TurnRequest};
+use ouro_daemon::{Daemon, LaneExecutorRegistry, ReplyTo, SyntheticModel, TurnReport, TurnRequest};
 use ouro_hands::VisionTools;
 use ouro_mind::LaneName;
 use ouro_mind::prompt::{
@@ -33,7 +33,7 @@ use ouro_mind::prompt::{
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod discovery;
@@ -723,6 +723,64 @@ fn a_whole_file_comes_back_when_the_chat_has_room_for_it() {
             small.lines().last().unwrap()
         );
     }
+}
+
+/// As it does in turn: the look-up is made while the first line is still being written.
+#[test]
+fn a_whole_file_read_beside_a_first_line_comes_back_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let lane = json!({"provider": "synthetic", "model": "claude-opus-5"});
+    let root = bundle(
+        dir.path(),
+        json!({"humanFacing": lane.clone(), "agentFacing": lane}),
+    );
+    let (d, _) = daemon(&root);
+    let file = dir.path().join("report.txt");
+    std::fs::write(&file, format!("{}\n", "x".repeat(72)).repeat(5_000)).unwrap();
+    let (line_asked, steps) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let scripted = Scripted::new(move |_, request| {
+        if request.beside_another {
+            line_asked.store(true, Ordering::SeqCst);
+            crate::patience::until("the step after the read", || {
+                steps.load(Ordering::SeqCst) == 2
+            });
+            return reply("MORE: Reading it.", usage(100, 5, 0, 0));
+        }
+        if steps.fetch_add(1, Ordering::SeqCst) > 0 {
+            return reply("Read.", usage(900, 12, 0, 0));
+        }
+        crate::patience::until("the line is asked for", || {
+            line_asked.load(Ordering::SeqCst)
+        });
+        stream(vec![
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "read",
+                "read_file",
+                json!({"path": file, "end_line": -1}),
+            ))),
+            Ok(ModelEvent::Usage(usage(500_000, 20, 0, 0))),
+            Ok(ModelEvent::Stop(StopReason::ToolUse)),
+        ])
+    });
+    let mut asks = turn("teams:reader", "Read the whole report.", "k1");
+    asks.transport = Some("teams".into());
+    asks.sender_name = Some("Ari".into());
+    asks.reply_to = Some(ReplyTo {
+        sense: "teams".into(),
+        conversation_id: "reader".into(),
+        message_id: None,
+        in_reply_to: None,
+    });
+    assert_completed(&d.run_turn(&asks, scripted.as_ref()).unwrap());
+    let requests = scripted.requests(Call::Loop);
+    let step = requests.iter().rfind(|r| !r.beside_another).unwrap();
+    let (_, read) = tool_results(&step.messages).pop().unwrap();
+    assert!(
+        read.contains("[lines 1-5000 of 5000]"),
+        "{} bytes: {:?}",
+        read.len(),
+        read.lines().rev().nth(1)
+    );
 }
 
 #[test]

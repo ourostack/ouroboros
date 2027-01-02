@@ -2460,9 +2460,25 @@ pub(crate) struct SessionMediaExecutor<'a> {
     /// they went out. An overflow leaves out more than a fresh cut to `image_bytes` would tell.
     refused: Mutex<Vec<Message>>,
     context: ouro_mind::bundle::ContextSettings,
-    /// What the latest request may measure before its chat is cut, and what it measured: as
-    /// estimated, then as the provider counted it.
-    size: Arc<Mutex<Option<(usize, usize)>>>,
+    size: Arc<Mutex<Option<ChatSize>>>,
+}
+
+/// How big the turn's chat is now.
+#[derive(Clone, Copy)]
+struct ChatSize {
+    /// What it may measure before it is cut.
+    most: usize,
+    /// What a request of it measured: its estimate, until one is counted.
+    measure: Measure,
+    /// What the turn's own latest request is estimated at.
+    estimate: usize,
+}
+
+impl ChatSize {
+    fn room(self) -> usize {
+        let measured = self.estimate as f64 * self.measure.scale();
+        self.most.saturating_sub(measured.round() as usize)
+    }
 }
 
 impl<'a> SessionMediaExecutor<'a> {
@@ -2487,14 +2503,15 @@ impl<'a> SessionMediaExecutor<'a> {
     }
 
     /// Notes what `request`, which `stream` answers, leaves of the chat's room. Another model may
-    /// have answered, and either may get the next request, so the smaller one's room counts.
+    /// have answered, and either may get the next request, so the smaller one's room counts. One
+    /// beside the turn's own holds the same chat or an older one, so only a higher count says more.
     fn measured(
         &self,
         request: &ModelRequest,
+        (fixed, estimate): (usize, usize),
         cancel: &CancelToken,
         stream: ModelStream,
     ) -> ModelStream {
-        let fixed = request_overhead_tokens(&request.system, &request.tools);
         let (reply, context) = (request.max_tokens, self.context.clone());
         let limit = move |model: &str| {
             context_budget(model, reply, &context)
@@ -2508,17 +2525,37 @@ impl<'a> SessionMediaExecutor<'a> {
                 .model_asked()
                 .map_or(named, |model| named.min(limit(&model)))
         };
-        let estimate = fixed + estimate_sent_tokens(&request.messages);
-        let size = Arc::clone(&self.size);
-        *size.lock().unwrap_or_else(PoisonError::into_inner) = Some((most(), estimate));
+        let (size, beside) = (Arc::clone(&self.size), request.beside_another);
+        let note = move |counted: Option<u64>| {
+            let (most, mut size) = (most(), size.lock().unwrap_or_else(PoisonError::into_inner));
+            let mut new = *size.get_or_insert(ChatSize {
+                most,
+                measure: Measure {
+                    prompt_tokens: estimate as u64,
+                    estimated_tokens: estimate,
+                },
+                estimate,
+            });
+            let room = new.room();
+            new.most = most;
+            if let Some(prompt_tokens) = counted {
+                new.measure = Measure {
+                    prompt_tokens,
+                    estimated_tokens: estimate,
+                };
+            }
+            if !beside || (counted.is_some() && new.room() < room) {
+                *size = Some(new);
+            }
+        };
+        note(None);
         let mut counted = 0;
         Box::new(stream.inspect(move |event| {
             if let Ok(ModelEvent::Usage(u)) = event {
                 let prompt = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens;
                 if prompt > counted {
                     counted = prompt;
-                    *size.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some((most(), usize::try_from(prompt).unwrap_or(usize::MAX)));
+                    note(Some(prompt));
                 }
             }
         }))
@@ -2645,7 +2682,7 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
 
     fn room_tokens(&self) -> Option<usize> {
         let size = self.size.lock().unwrap_or_else(PoisonError::into_inner);
-        size.map(|(most, measured)| most.saturating_sub(measured))
+        size.map(ChatSize::room)
     }
 
     fn complete(
@@ -2654,13 +2691,21 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
         cancel: &CancelToken,
     ) -> std::result::Result<ModelStream, ModelError> {
         let asked = request;
+        let fixed = request_overhead_tokens(&asked.system, &asked.tools);
+        let estimate = fixed + estimate_sent_tokens(&asked.messages);
+        // A line may bring calls before this one is counted, and they need what the chat grew by.
+        if !asked.beside_another
+            && let Some(size) = &mut *self.size.lock().unwrap_or_else(PoisonError::into_inner)
+        {
+            size.estimate = estimate;
+        }
         let (request, has_pictures) = self.materialized_request(request);
         if !has_pictures {
             return self
                 .inner
                 .complete(&request, cancel)
                 .map(|stream| request.explain_stream_overflow(&request.messages, stream))
-                .map(|stream| self.measured(asked, cancel, stream))
+                .map(|stream| self.measured(asked, (fixed, estimate), cancel, stream))
                 .map_err(|e| request.explain_overflow(&request.messages, e));
         }
         let mut request = request.into_owned();
@@ -2710,7 +2755,7 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
                     // Only here is it known which images the refused request still had.
                     return answer
                         .map(|stream| request.explain_stream_overflow(&request.messages, stream))
-                        .map(|stream| self.measured(asked, cancel, stream))
+                        .map(|stream| self.measured(asked, (fixed, estimate), cancel, stream))
                         .map_err(|e| request.explain_overflow(&request.messages, e));
                 }
             }
@@ -14084,6 +14129,83 @@ mod waiting_tests {
             Ok(Box::new(
                 [Ok(ModelEvent::TextDelta("At 4.".into()))].into_iter(),
             ))
+        }
+    }
+
+    /// What its provider counts each prompt as. None never answers.
+    struct Counts(Mutex<Vec<Option<u64>>>);
+
+    impl ModelExecutor for Counts {
+        fn complete(
+            &self,
+            _: &ModelRequest,
+            _: &CancelToken,
+        ) -> std::result::Result<ModelStream, ModelError> {
+            let Some(input_tokens) = self.0.lock().unwrap().remove(0) else {
+                return Err(ModelError::Unavailable("no answer".into()));
+            };
+            let usage = ouro_core::Usage {
+                input_tokens,
+                ..Default::default()
+            };
+            Ok(Box::new([Ok(ModelEvent::Usage(usage))].into_iter()))
+        }
+    }
+
+    /// The room left after each request: the tokens it is estimated at, whether it goes
+    /// out beside another, and what its provider counts. Told as how much less than after the first.
+    fn room_lost(requests: &[(usize, bool, Option<u64>)]) -> Vec<i64> {
+        let model = Counts(Mutex::new(requests.iter().map(|r| r.2).collect()));
+        let (sink, clock) = (MemorySink::default(), ManualClock::new(0));
+        let dir = tempfile::tempdir().unwrap();
+        let media =
+            SessionMediaExecutor::new(&model, dir.path(), &sink, &clock, Default::default());
+        let mut left = Vec::new();
+        for (tokens, beside, _) in requests {
+            let chat = |tokens: usize| vec![Message::user_text("x".repeat(tokens * 4))];
+            let empty = request_overhead_tokens(&[], &[]) + estimate_sent_tokens(&chat(0));
+            let mut request = ModelRequest::new("outward", "o3", chat(tokens - empty));
+            request.beside_another = *beside;
+            if let Ok(answer) = media.complete(&request, &CancelToken::new()) {
+                answer.for_each(drop);
+            }
+            left.push(i64::try_from(media.room_tokens().unwrap()).unwrap());
+        }
+        left.iter().map(|room| left[0] - room).collect()
+    }
+
+    #[test]
+    fn a_word_beside_the_turns_own_request_leaves_the_room_as_that_found_it() {
+        let lost = room_lost(&[
+            (6_000, false, Some(5_000)),
+            // Estimated at more than the turn's own was counted as, and not counted.
+            (6_000, true, Some(0)),
+            (6_000, true, Some(5_050)),
+            // The step after a look-up, and a word counted only after it.
+            (9_000, false, Some(8_000)),
+            (6_000, true, Some(5_050)),
+            // The turn's own next request may be of a chat that was cut.
+            (4_500, false, Some(4_000)),
+        ]);
+        assert_eq!(lost, [0, 0, 50, 3_000, 3_000, -1_000]);
+    }
+
+    #[test]
+    fn a_step_not_yet_counted_already_takes_what_the_chat_grew_by_from_the_room() {
+        for silent in [None, Some(0)] {
+            let step = (9_000, false, silent);
+            let lost = room_lost(&[
+                // Text its provider counts as half as much again as we estimate.
+                (6_000, false, Some(9_000)),
+                step,
+                // Asked again, it takes no more.
+                step,
+                // A word of the chat before it grew.
+                (6_000, true, Some(9_100)),
+                // A chat that was cut gives some back.
+                (3_000, false, silent),
+            ]);
+            assert_eq!(lost, [0, 4_500, 4_500, 4_650, -4_450]);
         }
     }
 

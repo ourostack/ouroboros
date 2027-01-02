@@ -1915,6 +1915,7 @@ impl ToolExecutor for ScheduleTools {
                     }
                 }),
             )
+            .for_nothing()
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "tune_watch",
