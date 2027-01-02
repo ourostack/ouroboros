@@ -137,6 +137,13 @@ impl Running {
                     knows.note("first_request_answered");
                 }
                 match &event {
+                    // So is one beside a request that the next model answers.
+                    Err(error)
+                        if matches!(error, ModelError::RefusedForNow { .. })
+                            || asks.is_handed_over() && error.passes_over_a_stand_in() =>
+                    {
+                        token.handed_over();
+                    }
                     Ok(ModelEvent::TextDelta(text)) => wrote.borrow_mut().push_str(text),
                     Ok(ModelEvent::Block(block)) => {
                         // A label also goes where a block follows it.
