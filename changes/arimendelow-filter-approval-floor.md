@@ -1,3 +1,4 @@
-- A guest's turn and its helpers no longer list private tools such as `peek_session` and memory search or make room for them by dropping older messages. Friends can still request Family review and ask to use tools that need approval.
-- `read_chat` given a contact's whole name opens their newest 1:1 chat when they have one for each address, and names the others. Given the id of one of the agent's own chats, it says to use `peek_session`.
-- `steer_session` and `peek_session` accept a Mac's name with or without `.local`.
+- A guest's turn and its helpers no longer list private tools such as `peek_session` and memory search or make room for them by dropping older messages. Helpers report only the tools they get, even when asked for private tools by name.
+- A Friend can ask for an approval and withdraw it. A call that needs Family trust waits for Family to approve, including when the requirement depends on which argument the call uses.
+- `read_chat` given a contact's whole name opens their newest 1:1 chat when they have one for each address, and names the others. It redirects the agent's own chat IDs to `peek_session` without mistaking a title containing `;+;` for an ID.
+- `steer_session` and `peek_session` accept a Mac's name with or without `.local`. An exact machine ID wins over a name, and a shared name prompts for an ID.

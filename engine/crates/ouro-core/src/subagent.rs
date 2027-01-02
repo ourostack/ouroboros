@@ -308,10 +308,8 @@ impl SubagentSpawner for LoopSubagentSpawner {
         if parent.subagent_depth + 1 > self.rt.max_depth {
             return Err(SpawnError::DepthLimit);
         }
-        let held: Vec<String> = self
-            .rt
-            .tools
-            .descriptors()
+        let trust = parent.trust.min(self.rt.base.trust);
+        let held: Vec<String> = offered_tools(self.rt.tools.as_ref(), trust)
             .into_iter()
             .map(|d| d.name)
             .collect();
@@ -331,7 +329,7 @@ impl SubagentSpawner for LoopSubagentSpawner {
         let mut cfg = self.rt.base.clone();
         cfg.bundle_id = parent.bundle_id.clone();
         cfg.session_id = format!("{}/{id}", parent.session_id);
-        cfg.trust = parent.trust.min(self.rt.base.trust);
+        cfg.trust = trust;
         cfg.subagent_depth = parent.subagent_depth + 1;
         cfg.step_budget = spec.max_steps;
         cfg.token_budget = spec.max_tokens;
@@ -435,14 +433,26 @@ impl SubagentTools {
                 self.read_tools(ctx.trust)
             }
             Some(Value::Array(names)) => {
-                let Some(names) = names
-                    .iter()
-                    .map(|n| n.as_str().map(String::from))
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    return ToolOutcome::error("`allowed_tools` must be an array of tool names");
-                };
-                names
+                let held = self.inner.descriptors();
+                let mut allowed = Vec::new();
+                for name in names {
+                    let Some(name) = name.as_str() else {
+                        return ToolOutcome::error(
+                            "`allowed_tools` must be an array of tool names",
+                        );
+                    };
+                    let Some(tool) = held.iter().find(|d| d.name == name) else {
+                        return ToolOutcome::error(
+                            SpawnError::CapabilityEscalation(name.into()).to_string(),
+                        );
+                    };
+                    if tool.offered_to(ctx.trust) {
+                        allowed.push(tool.name.clone());
+                    }
+                }
+                allowed.sort();
+                allowed.dedup();
+                allowed
             }
             Some(_) => {
                 return ToolOutcome::error("`allowed_tools` must be an array of tool names");
@@ -541,7 +551,7 @@ impl ToolExecutor for SubagentTools {
         let mut all = self.inner.descriptors();
         all.push(ToolDescriptor::new(
             "subagent_spawn",
-            "Start a child agent on a self-contained task, with its own history. It runs until it is done, however long that takes, and is stopped only if it stands still or goes round in circles. It can use your read-only tools, or exactly the tools allowed_tools names, which must be tools you hold. Returns the child's id at once; pass it to subagent_wait for the result.",
+            "Start a child agent on a self-contained task, with its own history. It runs until it is done, however long that takes, and is stopped only if it stands still or goes round in circles. It can use your read-only tools, or the tools in allowed_tools available at this turn's trust. Returns the child's id and tools at once; pass the id to subagent_wait for the result.",
             json!({
                 "type": "object",
                 "required": ["task"],

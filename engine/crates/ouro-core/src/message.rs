@@ -864,6 +864,9 @@ pub struct ToolDescriptor {
     /// The tool's own trust floor, if any. Even a name can reveal which services the owner uses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs: Option<Trust>,
+    /// A non-null argument at one of these JSON pointers raises the minimum for that call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs_with: Vec<(String, Trust)>,
     /// It changes something and is still quick enough for the turn that talks with a person.
     #[serde(default)]
     pub in_chat: bool,
@@ -929,6 +932,7 @@ impl ToolDescriptor {
             defer_loading: false,
             takes_repeatable: false,
             needs: None,
+            needs_with: Vec::new(),
             in_chat: false,
         }
     }
@@ -959,6 +963,31 @@ impl ToolDescriptor {
     pub fn needing(mut self, trust: Trust) -> Self {
         self.needs = self.needs.max(Some(trust));
         self
+    }
+
+    pub fn needing_with(mut self, pointer: impl Into<String>, trust: Trust) -> Self {
+        self.needs_with.push((pointer.into(), trust));
+        self
+    }
+
+    /// The minimum for this call and the argument that raised it, if any.
+    pub fn needed_trust(&self, input: &Value) -> (Option<Trust>, Option<String>) {
+        let passed = |pointer: &str| input.pointer(pointer).is_some_and(|v| !v.is_null());
+        self.needs_with
+            .iter()
+            .filter(|(pointer, trust)| Some(*trust) > self.needs && passed(pointer))
+            .max_by_key(|(_, trust)| *trust)
+            .map_or((self.needs, None), |(pointer, trust)| {
+                let name = pointer.split('/').nth(1).unwrap_or_default();
+                let name = name.replace("~1", "/").replace("~0", "~");
+                (Some(*trust), Some(name))
+            })
+    }
+
+    pub(crate) fn offered_to(&self, trust: Trust) -> bool {
+        let owner_can_approve =
+            trust >= Trust::Friend && self.effect == Effect::Consequential && self.confirm;
+        self.needs.is_none_or(|minimum| trust >= minimum) || owner_can_approve
     }
 
     /// Lets the turn in a chat hold this tool though it changes something.

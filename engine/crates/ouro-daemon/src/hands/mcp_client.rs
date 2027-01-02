@@ -47,7 +47,7 @@ use ouro_mcp::{
 use semver::Version;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -553,6 +553,34 @@ impl ToolContract {
         }
     }
 
+    /// One valid call must be able to omit or pass null for every restricted argument together.
+    fn minimum_trust(&self) -> Trust {
+        if self
+            .below_family(&self.name, &Value::Null, Trust::Own)
+            .is_some()
+        {
+            return Trust::Family;
+        }
+        let Some(names) = self.needs_family.as_array().filter(|a| !a.is_empty()) else {
+            return Trust::Own;
+        };
+        let choices = names
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|name| RestrictedArgument {
+                name,
+                presence: Presence::Undecided,
+            })
+            .collect();
+        if SchemaValidator::new(&self.input_schema).permits_without_family(choices) {
+            Trust::Own
+        } else {
+            Trust::Family
+        }
+    }
+
     /// Why a turn with `trust` may not make this `call` with `args`, when the server keeps it to
     /// Family.
     fn below_family(&self, call: &str, args: &Value, trust: Trust) -> Option<String> {
@@ -575,6 +603,7 @@ impl ToolContract {
 struct ToolRoute {
     server_idx: usize,
     contract: ToolContract,
+    minimum: Trust,
 }
 
 struct InnerState {
@@ -593,11 +622,13 @@ impl InnerState {
         let mut routes = HashMap::new();
         for (idx, slot) in self.slots.iter().enumerate() {
             for tool in &slot.tools {
+                let contract = ToolContract::of(tool, slot.entry.require_approval);
                 routes.insert(
                     exposed_name(&slot.entry.name, &tool.name),
                     ToolRoute {
                         server_idx: idx,
-                        contract: ToolContract::of(tool, slot.entry.require_approval),
+                        minimum: contract.minimum_trust(),
+                        contract,
                     },
                 );
             }
@@ -1209,6 +1240,59 @@ fn validate_type(declared: &Value, value: &Value, path: &str, problems: &mut Vec
     }
 }
 
+/// An Own turn can omit a restricted argument or pass null, if allowed.
+struct RestrictedArgument<'a> {
+    name: &'a str,
+    presence: Presence,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Presence {
+    Undecided,
+    Omitted,
+    Null,
+}
+
+/// A schema's answer for the restricted fields, leaving public inputs to the caller.
+#[derive(Clone, Copy, PartialEq)]
+enum Eligibility {
+    No,
+    Yes,
+    Decide(usize),
+}
+
+impl Eligibility {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::No, _) | (_, Self::No) => Self::No,
+            (Self::Yes, answer) => answer,
+            (Self::Decide(_), _) => self,
+        }
+    }
+}
+
+/// Conditions on the rest of the object. Identical conditions cannot distinguish oneOf arms.
+#[derive(Default, PartialEq)]
+struct OtherInputs<'a> {
+    additional: Vec<Value>,
+    required: BTreeSet<&'a str>,
+    properties: BTreeMap<&'a str, Vec<Value>>,
+}
+
+impl OtherInputs<'_> {
+    fn intersect(&mut self, other: Self) {
+        for rule in other.additional {
+            if !self.additional.contains(&rule) {
+                self.additional.push(rule);
+            }
+        }
+        self.required.extend(other.required);
+        for (key, rules) in other.properties {
+            self.properties.entry(key).or_default().extend(rules);
+        }
+    }
+}
+
 struct SchemaValidator<'a> {
     root: &'a Value,
     steps: usize,
@@ -1247,59 +1331,340 @@ impl<'a> SchemaValidator<'a> {
         );
     }
 
-    /// Could an object leave `key` out, or supply null? Other arguments are unknown, so
-    /// a choice can rule this out only if every branch does. Dispatch checks the whole call.
-    fn permits_unset(&mut self, schema: &Value, key: &str, null: bool, depth: usize) -> bool {
-        if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
-            return true;
-        }
-        self.steps += 1;
-        if matches!(schema, Value::Bool(false)) {
-            return false;
-        }
-        if null {
-            let rule = schema["properties"]
-                .get(key)
-                .or_else(|| schema.get("additionalProperties"));
-            if let Some(rule) = rule {
-                let mut problems = Vec::new();
-                self.validate(rule, &Value::Null, key, depth + 1, &mut problems);
-                if !problems.is_empty() {
+    /// Split only on an unresolved restricted argument, never on a schema path. Even nested
+    /// choices among public inputs are evaluated once per assignment, not in a product.
+    fn permits_without_family(&mut self, mut choices: Vec<RestrictedArgument<'_>>) -> bool {
+        let mut trail = Vec::new();
+        'search: while self.steps < MAX_VALIDATION_STEPS {
+            match self.eligibility(self.root, &choices, 0) {
+                Eligibility::Yes => return true,
+                Eligibility::Decide(index) => {
+                    choices[index].presence = Presence::Omitted;
+                    trail.push(index);
+                }
+                Eligibility::No => {
+                    while let Some(index) = trail.pop() {
+                        let presence = &mut choices[index].presence;
+                        if *presence == Presence::Omitted {
+                            *presence = Presence::Null;
+                            trail.push(index);
+                            continue 'search;
+                        }
+                        *presence = Presence::Undecided;
+                    }
                     return false;
                 }
             }
-        } else if schema["required"]
-            .as_array()
-            .is_some_and(|names| names.iter().any(|n| n == key))
-        {
-            return false;
         }
+        false
+    }
 
-        if let Some(target) = schema["$ref"]
-            .as_str()
-            .and_then(|r| resolve_local_ref(self.root, r))
-            && !self.permits_unset(target, key, null, depth + 1)
-        {
-            return false;
+    fn eligibility(
+        &mut self,
+        rule: &'a Value,
+        choices: &[RestrictedArgument<'_>],
+        depth: usize,
+    ) -> Eligibility {
+        use Eligibility::{Decide, No, Yes};
+        if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
+            return No;
         }
-        if let Some(all) = schema["allOf"].as_array()
-            && !all
-                .iter()
-                .all(|s| self.permits_unset(s, key, null, depth + 1))
-        {
-            return false;
+        self.steps += 1;
+        let mut answer = self.restrict_arguments(rule, choices, depth);
+        if answer == No {
+            return No;
         }
-        for choice in ["anyOf", "oneOf"] {
-            if let Some(branches) = schema[choice].as_array()
-                && !branches.is_empty()
-                && !branches
+        if let Some(reference) = rule.get("$ref") {
+            let Some(target) = reference
+                .as_str()
+                .and_then(|r| resolve_local_ref(self.root, r))
+            else {
+                return No;
+            };
+            answer = answer.and(self.eligibility(target, choices, depth + 1));
+            if answer == No {
+                return No;
+            }
+        }
+        if let Some(parts) = rule["allOf"].as_array() {
+            for part in parts {
+                answer = answer.and(self.eligibility(part, choices, depth + 1));
+                if answer == No {
+                    return No;
+                }
+            }
+        }
+        for either in ["anyOf", "oneOf"] {
+            let Some(branches) = rule[either].as_array().filter(|a| !a.is_empty()) else {
+                continue;
+            };
+            // When the other inputs are identical, only restricted fields can distinguish arms.
+            let exclusive = either == "oneOf"
+                && branches.len() > 1
+                && self.shared_inputs(branches, choices, depth + 1).is_some();
+            let mut matched = false;
+            let mut undecided = None;
+            for branch in branches {
+                if self.steps >= MAX_VALIDATION_STEPS {
+                    return No;
+                }
+                match self.eligibility(branch, choices, depth + 1) {
+                    No => {}
+                    Decide(index) => undecided = Some(index),
+                    Yes if !exclusive => {
+                        matched = true;
+                        undecided = None;
+                        break;
+                    }
+                    Yes if matched => return No,
+                    Yes => matched = true,
+                }
+            }
+            if let Some(index) = undecided {
+                answer = answer.and(Decide(index));
+            } else if !matched {
+                return No;
+            }
+        }
+        answer
+    }
+
+    /// A different id requirement, property schema or policy on extra keys may distinguish arms.
+    fn shared_inputs(
+        &mut self,
+        branches: &'a [Value],
+        choices: &[RestrictedArgument<'_>],
+        depth: usize,
+    ) -> Option<OtherInputs<'a>> {
+        let (first, rest) = branches.split_first()?;
+        let common = self.other_inputs(first, choices, depth)?;
+        for branch in rest {
+            if self.other_inputs(branch, choices, depth)? != common {
+                return None;
+            }
+        }
+        Some(common)
+    }
+
+    /// Only keywords checked by `validate` can distinguish an input. Recurse at schema
+    /// positions, never into literal data such as a `const` object with a `description` key.
+    fn assertions(&mut self, schema: &Value, depth: usize) -> Option<Value> {
+        if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
+            return None;
+        }
+        self.steps += 1;
+        if let Some(allowed) = schema.as_bool() {
+            return Some(Value::Bool(allowed));
+        }
+        let mut rules = serde_json::Map::new();
+        let additional = self.extra_rule(schema, depth)?;
+        for (key, value) in schema.as_object()? {
+            let rule = match key.as_str() {
+                "const" | "enum" | "minItems" | "maxItems" => value.clone(),
+                "type" | "required" => {
+                    let names: BTreeSet<_> = match value.as_array() {
+                        Some(list) => list.iter().map(Value::as_str).collect::<Option<_>>()?,
+                        None => BTreeSet::from([value.as_str()?]),
+                    };
+                    if names.is_empty() {
+                        continue;
+                    }
+                    json!(names)
+                }
+                "properties" => {
+                    let mut properties = serde_json::Map::new();
+                    for (name, property) in value.as_object()? {
+                        let condition = self.assertions(property, depth + 1)?;
+                        if condition != additional {
+                            properties.insert(name.clone(), condition);
+                        }
+                    }
+                    if properties.is_empty() {
+                        continue;
+                    }
+                    Value::Object(properties)
+                }
+                "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items" if value.is_array() => {
+                    let mut parts = Vec::new();
+                    for part in value.as_array()? {
+                        parts.push(self.assertions(part, depth + 1)?);
+                    }
+                    match key.as_str() {
+                        "allOf" => parts.retain(|part| !matches!(part, Value::Bool(true))),
+                        "anyOf" if parts.contains(&Value::Bool(true)) => continue,
+                        _ => {}
+                    }
+                    if parts.is_empty() && matches!(key.as_str(), "allOf" | "anyOf" | "oneOf") {
+                        continue;
+                    }
+                    Value::Array(parts)
+                }
+                "additionalProperties" => continue,
+                "items" | "additionalItems" => self.assertions(value, depth + 1)?,
+                "$ref" => {
+                    let target = resolve_local_ref(self.root, value.as_str()?)?;
+                    let condition = self.assertions(target, depth + 1)?;
+                    if condition == true {
+                        continue;
+                    }
+                    condition
+                }
+                _ => continue,
+            };
+            rules.insert(key.clone(), rule);
+        }
+        if additional != true {
+            rules.insert("additionalProperties".into(), additional);
+        }
+        if rules.len() == 1 {
+            if let Some(target) = rules.remove("$ref") {
+                return Some(target);
+            }
+            for key in ["allOf", "anyOf", "oneOf"] {
+                if let Some(Value::Array(parts)) = rules.get_mut(key)
+                    && parts.len() == 1
+                {
+                    return parts.pop();
+                }
+            }
+        }
+        Some(if rules.is_empty() {
+            Value::Bool(true)
+        } else {
+            Value::Object(rules)
+        })
+    }
+
+    /// An undeclared property follows this rule. Declaring it changes nothing when its
+    /// assertions are the same, but `{}` in a closed object admits an otherwise forbidden key.
+    fn extra_rule(&mut self, schema: &Value, depth: usize) -> Option<Value> {
+        match schema.get("additionalProperties") {
+            Some(rule) => self.assertions(rule, depth + 1),
+            None => Some(Value::Bool(true)),
+        }
+    }
+
+    /// References and allOf clauses constrain the same object. Each property's default
+    /// comes from the clause that declares it, not from the enclosing schema.
+    fn other_inputs(
+        &mut self,
+        rule: &'a Value,
+        choices: &[RestrictedArgument<'_>],
+        depth: usize,
+    ) -> Option<OtherInputs<'a>> {
+        if depth > MAX_SCHEMA_DEPTH || self.steps >= MAX_VALIDATION_STEPS {
+            return None;
+        }
+        self.steps += 1;
+        if rule.get("const").is_some() || rule.get("enum").is_some() {
+            return None;
+        }
+        let additional = self.extra_rule(rule, depth)?;
+        let mut other = OtherInputs::default();
+        let restricted = |key: &str| choices.iter().any(|arg| arg.name == key);
+        let required = rule["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str);
+        for key in required {
+            if !restricted(key) {
+                other.required.insert(key);
+            }
+        }
+        if let Some(properties) = rule["properties"].as_object() {
+            for (key, property) in properties {
+                if !restricted(key) {
+                    let condition = self.assertions(property, depth + 1)?;
+                    if condition != additional {
+                        other.properties.entry(key).or_default().push(condition);
+                    }
+                }
+            }
+        }
+        if additional != true {
+            other.additional.push(additional);
+        }
+        if let Some(reference) = rule.get("$ref") {
+            let target = resolve_local_ref(self.root, reference.as_str()?)?;
+            other.intersect(self.other_inputs(target, choices, depth + 1)?);
+        }
+        if let Some(parts) = rule["allOf"].as_array() {
+            for part in parts {
+                other.intersect(self.other_inputs(part, choices, depth + 1)?);
+            }
+        }
+        for key in ["anyOf", "oneOf"] {
+            if let Some(parts) = rule[key].as_array().filter(|parts| !parts.is_empty()) {
+                other.intersect(self.shared_inputs(parts, choices, depth + 1)?);
+            }
+        }
+        Some(other)
+    }
+
+    fn restrict_arguments(
+        &mut self,
+        rule: &Value,
+        choices: &[RestrictedArgument<'_>],
+        depth: usize,
+    ) -> Eligibility {
+        use Eligibility::{Decide, No, Yes};
+        if matches!(rule, Value::Bool(false)) {
+            return No;
+        }
+        let mut answer = Yes;
+        if let Some(declared) = rule.get("type") {
+            let mut problems = Vec::new();
+            validate_type(declared, &json!({}), "$", &mut problems);
+            if !problems.is_empty() {
+                return No;
+            }
+        }
+        for (index, arg) in choices.iter().enumerate() {
+            let omit = arg.presence != Presence::Null
+                && !rule["required"]
+                    .as_array()
+                    .is_some_and(|keys| keys.iter().any(|key| key == arg.name));
+            let mut null = arg.presence != Presence::Omitted;
+            if null
+                && let Some(property) = rule["properties"]
+                    .get(arg.name)
+                    .or_else(|| rule.get("additionalProperties"))
+            {
+                let mut problems = Vec::new();
+                self.validate(property, &Value::Null, "$", depth + 1, &mut problems);
+                // A failed null probe does not rule out omitting this argument.
+                null = self.aborted.take().is_none() && problems.is_empty();
+            }
+            if !omit && !null {
+                return No;
+            }
+            if arg.presence == Presence::Undecided && omit != null {
+                answer = Decide(index);
+            }
+        }
+        // A literal supplies the whole input. Check it against every conjunct.
+        let mut fits = |object: &Value| {
+            if !object.is_object()
+                || choices
                     .iter()
-                    .any(|s| self.permits_unset(s, key, null, depth + 1))
+                    .any(|arg| object.get(arg.name).is_some_and(|v| !v.is_null()))
             {
                 return false;
             }
+            let mut problems = Vec::new();
+            self.validate(self.root, object, "$", 0, &mut problems);
+            self.aborted.take().is_none() && problems.is_empty()
+        };
+        if rule.get("const").is_none_or(&mut fits)
+            && rule["enum"]
+                .as_array()
+                .is_none_or(|values| values.iter().any(fits))
+        {
+            answer
+        } else {
+            No
         }
-        true
     }
 
     fn validate(
@@ -3077,28 +3442,6 @@ impl McpClientTools {
     }
 }
 
-// A restricted argument can be omitted or null unless the schema rules out both.
-fn minimum_trust(tool: &ToolContract) -> Trust {
-    let names = match &tool.needs_family {
-        Value::Null | Value::Bool(false) => return Trust::Own,
-        Value::Array(names) => names,
-        _ => return Trust::Family,
-    };
-    let schema = &tool.input_schema;
-    let mut validator = SchemaValidator::new(schema);
-    for name in names {
-        let Some(key) = name.as_str() else {
-            return Trust::Family;
-        };
-        if !validator.permits_unset(schema, key, false, 0)
-            && !validator.permits_unset(schema, key, true, 0)
-        {
-            return Trust::Family;
-        }
-    }
-    Trust::Own
-}
-
 impl ToolExecutor for McpClientTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         self.ensure_connected();
@@ -3109,14 +3452,22 @@ impl ToolExecutor for McpClientTools {
             for tool in &slot.tools {
                 let name = exposed_name(&slot.entry.name, &tool.name);
                 let (effect, confirm) = classify_tool_effect(tool, slot.entry.require_approval);
-                let minimum = minimum_trust(&guard.routes[&name].contract);
+                let route = &guard.routes[&name];
                 let mut listed = ToolDescriptor::new(
                     name,
                     tool_description(&slot.entry.name, tool),
                     normalize_input_schema(&tool.input_schema),
                 )
                 .with_effect(effect, confirm)
-                .needing(minimum);
+                .needing(route.minimum);
+                if route.minimum == Trust::Own
+                    && let Some(keys) = route.contract.needs_family.as_array()
+                {
+                    for key in keys.iter().filter_map(Value::as_str) {
+                        let key = key.replace('~', "~0").replace('/', "~1");
+                        listed = listed.needing_with(format!("/{key}"), Trust::Family);
+                    }
+                }
                 listed.in_chat = tool.only_records();
                 out.push(listed);
             }

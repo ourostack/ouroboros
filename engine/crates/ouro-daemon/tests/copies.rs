@@ -300,6 +300,10 @@ impl World {
 
     /// Starts the copy in `machine`'s bundle as machine `id` on host `on`.
     fn start_as(&self, machine: &'static str, id: &str, on: &str) -> Copy {
+        self.start_named(machine, id, on, id)
+    }
+
+    fn start_named(&self, machine: &'static str, id: &str, on: &str, name: &str) -> Copy {
         let root = self.root(machine);
         let clock: Arc<dyn Clock> = self.clock.clone();
         let mut daemon = Daemon::open(&root)
@@ -323,7 +327,8 @@ impl World {
         let host =
             build_sense_host(daemon.clone(), executor.clone(), LaneName::Outward, vec![]).unwrap();
         let (seen, asked) = (host.clone(), Arc::downgrade(&daemon));
-        let place = self.place(machine, id, on);
+        let mut place = self.place(machine, id, on);
+        place.name = name.into();
         let store = daemon.arc_store().unwrap();
         let copies = Arc::new(Copies::new(
             place,
@@ -6619,6 +6624,43 @@ mod reading {
     }
 
     #[test]
+    fn an_exact_machine_id_beats_a_local_alias_and_a_shared_alias_steers_neither() {
+        let w = World::new();
+        let local = w.start_named("mini", "mini", "host-mini", "studio.local");
+        let remote = w.start_named("studio", "studio", "host-studio", "Studio");
+        let up = [&local, &remote];
+        let lane = "mcp:local:lane";
+        works_in(&local, lane, "local ledger");
+        works_in(&remote, lane, "remote ledger");
+        w.pass(2 * MINUTE, &up);
+        let read = |on: &str| until_sent(&w, &up, peek(&local, json!({"session":lane, "on":on})));
+        let steer = |on: &str, guidance: &str| {
+            let note = json!({"session":lane, "on":on, "guidance":guidance});
+            until_sent(&w, &up, steer_in(&local, note))
+        };
+        let there = texts(&read("studio").unwrap());
+        assert!(
+            there.contains("remote ledger") && !there.contains("local ledger"),
+            "{there}"
+        );
+        assert!(texts(&read("mini").unwrap()).contains("local ledger"));
+        for why in [
+            read("STUDIO.local").unwrap_err(),
+            steer("STUDIO", "ambiguous note").unwrap_err(),
+        ] {
+            assert!(
+                why.contains("mini") && why.contains("studio") && why.contains("`on`"),
+                "{why}"
+            );
+        }
+        steer("studio", "remote only").unwrap();
+        let here = texts(&read("mini").unwrap());
+        let there = texts(&read("studio").unwrap());
+        assert!(!here.contains("remote only") && there.contains("remote only"));
+        assert!(!here.contains("ambiguous note") && !there.contains("ambiguous note"));
+    }
+
+    #[test]
     fn of_a_session_both_machines_ran_the_newest_is_read_and_neither_is_steered_unasked() {
         let w = World::new();
         let (first, second) = (w.start("mini"), w.start("studio"));
@@ -6649,6 +6691,7 @@ mod reading {
         // A Mac's name may come with `.local` or without.
         let out = read(json!("Mini.local"));
         assert!(texts(&out).contains("new on the mini"), "{out}");
+        assert!(texts(&read(json!("STUDIO.LOCAL"))).contains("old on the studio"));
 
         // A note is left on neither until one is named.
         let note = |on: Value| json!({"session": lane, "guidance": "skip it", "on": on});
@@ -6662,7 +6705,7 @@ mod reading {
             texts(&tool_on(copy, "peek_session", input).unwrap()).contains("skip it")
         };
         assert_eq!((notes(&first), notes(&second)), (false, false));
-        let out = until_sent(&w, &up, steer_in(&second, note(json!("mini")))).unwrap();
+        let out = until_sent(&w, &up, steer_in(&second, note(json!("MINI.local")))).unwrap();
         assert_eq!(out["on"], "mini", "{out}");
         assert_eq!((notes(&first), notes(&second)), (true, false));
         tool_on(&second, "steer_session", note(json!("studio"))).unwrap();

@@ -807,7 +807,11 @@ fn approving_one_call_does_not_open_the_rest_of_the_turn() {
         let calls = [
             ("pay", "send_money", json!({})),
             ("look", "read_file", note),
-            ("ask", "subagent_spawn", json!({"task": "Say hi."})),
+            (
+                "ask",
+                "subagent_spawn",
+                json!({"task": "Say hi.", "allowed_tools": ["read_file", "peek_session"]}),
+            ),
             ("wait", "subagent_wait", helper),
         ];
         // The helper has its own history, and only answers.
@@ -871,9 +875,19 @@ fn approving_one_call_does_not_open_the_rest_of_the_turn() {
         })
         .unwrap();
     let receipt: Value = serde_json::from_str(receipt).unwrap();
-    let tools = receipt["tools"].as_array().unwrap();
-    assert!(tools.iter().any(|name| name == "read_file"));
-    assert!(!tools.iter().any(|name| name == "peek_session"));
+    assert_eq!(receipt["tools"], json!(["read_file"]));
+    let child = requests.iter().find(|r| helped(r)).unwrap();
+    let sent: Vec<_> = child.tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(sent, ["read_file"]);
+    let child_id = receipt["id"].as_str().unwrap();
+    let saved = w
+        .daemon
+        .arc_store()
+        .unwrap()
+        .get_record(ouro_daemon::hands::tools::SUBAGENT_ARC_KIND, child_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.body["tools"], receipt["tools"]);
 }
 
 #[test]

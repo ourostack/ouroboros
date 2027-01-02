@@ -1,7 +1,7 @@
 //! Lower-layer execution callbacks. Layers above implement these; layers below consume them,
 //! so no crate imports upward.
 
-use crate::message::{ContentBlock, Effect, Message, SILENT_REPLY, ToolDescriptor};
+use crate::message::{ContentBlock, Message, SILENT_REPLY, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1712,11 +1712,7 @@ pub trait ToolExecutor: Send + Sync {
 /// The tools a turn can use or ask the owner to approve. Dispatch still checks each call.
 pub fn offered_tools(tools: &dyn ToolExecutor, trust: Trust) -> Vec<ToolDescriptor> {
     let mut offered = tools.descriptors();
-    offered.retain(|d| {
-        let owner_can_approve =
-            trust >= Trust::Friend && d.effect == Effect::Consequential && d.confirm;
-        d.needs.is_none_or(|minimum| trust >= minimum) || owner_can_approve
-    });
+    offered.retain(|d| d.offered_to(trust));
     offered
 }
 

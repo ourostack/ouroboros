@@ -673,6 +673,22 @@ pub struct MessagesTools {
     pub ear: Arc<dyn Transcriber>,
 }
 
+fn agent_chat_id(id: &str) -> bool {
+    let id = id.trim();
+    let guid = id.strip_prefix("imessage:").unwrap_or(id);
+    let mut parts = guid.split(';');
+    let (Some(service), Some("+" | "-"), Some(address), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    ["any", "iMessage", "SMS", "RCS"]
+        .iter()
+        .any(|s| service.eq_ignore_ascii_case(s))
+        && !address.is_empty()
+        && !address.contains(char::is_whitespace)
+}
+
 /// Refuses what no reader should be asked.
 fn check(input: &Value, trust: Trust) -> Result<(), String> {
     if trust < Trust::Family {
@@ -680,9 +696,7 @@ fn check(input: &Value, trust: Trust) -> Result<(), String> {
             "`read_chat` reads this Mac's person's private messages, which needs Family trust; effective trust is {trust:?}"
         ));
     }
-    if let Some(id) = text(input, "chat")
-        && (id.contains(";-;") || id.contains(";+;"))
-    {
+    if let Some(id) = text(input, "chat").filter(|id| agent_chat_id(id)) {
         return Err(format!(
             "`{id}` is the id of one of your own chats, which `peek_session` reads. Your person's copy of a chat has another id: here, name the people in it, you included."
         ));
@@ -1354,6 +1368,23 @@ mod tests {
             let listed = tools.list_files(&found, &CancelToken::new());
             Ok(listed.unwrap_or(found))
         }
+
+        fn read_chat(&self, chat: Value, trust: Trust) -> ToolOutcome {
+            let call = ToolCall {
+                id: "read".into(),
+                name: "read_chat".into(),
+                input: json!({"chat": chat}),
+            };
+            let ctx = ToolContext {
+                bundle_id: "agent".into(),
+                session_id: "cli".into(),
+                trust,
+                approved: false,
+                subagent_depth: 0,
+                action_key: None,
+            };
+            self.tools().execute(&call, &ctx)
+        }
     }
 
     fn busy_mac() -> Mac {
@@ -1581,17 +1612,65 @@ mod tests {
     }
 
     #[test]
+    fn a_title_with_a_chat_separator_is_still_a_title() {
+        let title = "Planning ;+; next week";
+        let mac = Mac::new(json!({
+            "chats.list": {"result": {"chats": [
+                {"id": 7, "display_name": title, "participants": ["+15550142", "+15550143"]},
+                {"id": 8, "display_name": "Planning lunch", "participants": ["+15550142", "+15550144"]}
+            ]}},
+            "messages.history": {"result": {"messages": [
+                {"created_at":"2026-12-22T09:00:00Z","text":"Meet by the orchard."}
+            ]}}
+        }));
+        for chat in [json!(title), json!(7), json!("+15550142, +15550143")] {
+            let out = mac.read_chat(chat, Trust::Family);
+            assert!(
+                !out.is_error && out.content.contains("Meet by the orchard."),
+                "{out:?}"
+            );
+        }
+        let choice = mac.read_chat(json!("Planning"), Trust::Family);
+        assert!(
+            choice.is_error && choice.content.contains("fits 2 chats"),
+            "{choice:?}"
+        );
+        let asked = mac.asked.lock().unwrap();
+        let ids: Vec<_> = asked
+            .iter()
+            .filter(|q| q["method"] == "messages.history")
+            .map(|q| &q["params"]["chat_id"])
+            .collect();
+        assert_eq!(json!(ids), json!([7, 7, 7]));
+    }
+
+    #[test]
     fn an_id_from_the_agents_own_chats_is_sent_to_peek_session() {
         let mac = busy_mac();
-        std::fs::remove_file(socket(mac.dir.path())).unwrap();
-        for id in ["any;+;c9a0", "imessage:any;-;+15550142"] {
-            let input = json!({"chat": id});
-            let friend = mac.call_as(input.clone(), Trust::Friend).unwrap_err();
-            assert!(friend.contains("needs Family trust"), "{friend}");
-            let own = mac.call(input).unwrap_err();
-            assert!(own.contains("`peek_session` reads"), "{own}");
-            writeln!(std::io::stdout().lock(), "Synthetic read_chat: {own}").unwrap();
+        for id in [
+            "any;+;c9a0",
+            "imessage:any;-;+15550142",
+            "iMessage;-;pat@example.com",
+            "imessage:SMS;+;chat42",
+        ] {
+            let friend = mac.read_chat(json!(id), Trust::Friend);
+            assert!(
+                friend.is_error && friend.content.contains("needs Family trust"),
+                "{friend:?}"
+            );
+            let own = mac.read_chat(json!(id), Trust::Family);
+            assert!(
+                own.is_error && own.content.contains("`peek_session` reads"),
+                "{own:?}"
+            );
+            writeln!(
+                std::io::stdout().lock(),
+                "Synthetic read_chat: {}",
+                own.content
+            )
+            .unwrap();
         }
+        assert!(mac.asked.lock().unwrap().is_empty());
     }
 
     #[test]

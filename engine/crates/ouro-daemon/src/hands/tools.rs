@@ -28,7 +28,7 @@ use crate::hands::outbound_record::{
     OutboundRecorder, Sent, SessionRecord, is_unconfirmed, note_read, say_unconfirmed, sent_text,
 };
 use crate::hands::self_facts::{self, LanesNow};
-use crate::heart::copies::{Copies, For, SessionMachine, is_home, same_chat};
+use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
@@ -54,7 +54,7 @@ use ouro_core::{
     AS_SAID, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelExecutor, OsRng,
     Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentState,
     SubagentStatus, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage,
-    deed, random_hex,
+    deed, offered_tools, random_hex,
 };
 use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
@@ -474,17 +474,10 @@ impl DaemonTools {
         }
         let mut others = copies.session_machines();
         if let Some(on) = on {
-            if copies.is_here(on) {
+            let Some(index) = copies.session_target(on, &others)? else {
                 return here(found?, None);
-            }
-            let names: Vec<String> = others.iter().map(|o| o.name.clone()).collect();
-            others.retain(|o| is_home(on, &o.machine, &o.name));
-            if others.is_empty() {
-                return Err(format!(
-                    "none of your other machines is called `{on}`; they are: {}",
-                    names.join(", ")
-                ));
-            }
+            };
+            others = vec![others.swap_remove(index)];
         } else if let Ok((session, same_name)) = found {
             let (here_at, ran) = copies.last_ran(&[&session, asked]);
             others.retain(|o| ran.contains_key(&o.machine));
@@ -523,7 +516,7 @@ impl DaemonTools {
                         also_on.push(active_on(copies.name(), here_at));
                         out["also_on"] = json!(also_on);
                         if out["older"].is_object() {
-                            out["older"]["on"] = json!(to.1);
+                            out["older"]["on"] = json!(to.0);
                         }
                         if let Some(why) = out_of_date {
                             out["not_asked"] = json!([why]);
@@ -621,7 +614,7 @@ impl DaemonTools {
         }
         // The next page is there too.
         if out["older"].is_object() {
-            out["older"]["on"] = json!(to.1);
+            out["older"]["on"] = json!(to.0);
         }
         if !unasked.is_empty() {
             out["not_asked"] = json!(unasked);
@@ -1209,7 +1202,7 @@ impl DaemonTools {
             }
             // The other may be the newest by then.
             if let Some(copies) = self.copies.get().filter(|_| last_active.is_some()) {
-                out["older"]["on"] = json!(copies.name());
+                out["older"]["on"] = json!(copies.machine_id());
             }
         }
         if let Some(session) = &session {
@@ -3428,10 +3421,8 @@ impl SubagentSpawner for DaemonSubagentSpawner {
                 spec.sandbox_profile
             )));
         }
-        let held: Vec<String> = self
-            .rt
-            .tools
-            .descriptors()
+        let trust = parent.trust.min(self.rt.base.trust);
+        let held: Vec<String> = offered_tools(self.rt.tools.as_ref(), trust)
             .into_iter()
             .map(|d| d.name)
             .collect();
@@ -3463,7 +3454,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         let mut cfg = self.rt.base.clone();
         cfg.bundle_id = parent.bundle_id.clone();
         cfg.session_id = format!("{}/{id}", parent.session_id);
-        cfg.trust = parent.trust.min(self.rt.base.trust);
+        cfg.trust = trust;
         cfg.subagent_depth = parent.subagent_depth + 1;
         cfg.step_budget = spec.max_steps;
         cfg.token_budget = spec.max_tokens;

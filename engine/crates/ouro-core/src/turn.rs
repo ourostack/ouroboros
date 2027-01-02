@@ -7102,7 +7102,7 @@ fn process_calls(
         let tool_needs = descriptors
             .iter()
             .find(|d| d.name == call.name)
-            .and_then(|d| d.needs)
+            .and_then(|d| d.needed_trust(&call.input).0)
             .unwrap_or(Trust::Friend);
         cp.min_approver_trust = cp.min_approver_trust.max(cfg.trust).max(tool_needs);
         cp.assistant_message = assistant_message.cloned();

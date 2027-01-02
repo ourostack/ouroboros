@@ -5232,9 +5232,7 @@ impl Daemon {
         // A sub-agent works on its parent's task; the parent's turn carries the board.
         let evidence = self.turn_evidence(&req);
         let cfg = self.subagent_turn_config(&req, &model_name, &evidence);
-        let allowed_tools: Vec<String> = shared
-            .base_tools
-            .descriptors()
+        let allowed_tools: Vec<String> = offered_tools(shared.base_tools.as_ref(), trust)
             .into_iter()
             .filter(|d| d.name != "shell" || trust >= Trust::Friend)
             .filter(|d| {

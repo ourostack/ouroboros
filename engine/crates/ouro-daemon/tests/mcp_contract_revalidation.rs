@@ -179,6 +179,120 @@ fn v2_tools(change: &str) -> Vec<Value> {
                     "_meta": {"ouro.bot/needs-family": ["trustLevel"]}
                 }));
             }
+            let non_null = json!({"a":{"type":"string"}, "b":{"type":"string"}});
+            let either = json!([{"required":["a"]}, {"required":["b"]}]);
+            let public = json!([{"required":["a"]}, {"required":["b"]}, {"required":["id"]}]);
+            let exclusive = json!({"required":["a"], "oneOf":[
+                {"properties":{"a":{"type":["null","string"]}}},
+                {"properties":{"a":{"type":["null","integer"]}}}
+            ]});
+            let mut required_id = exclusive.clone();
+            for branch in required_id["oneOf"].as_array_mut().unwrap() {
+                branch["required"] = json!(["id"]);
+            }
+            let mut annotated_id = required_id.clone();
+            annotated_id["oneOf"][0]["properties"]["id"] = json!({"description":"The record id."});
+            let mut explicit_id = required_id.clone();
+            explicit_id["oneOf"][0]["properties"]["id"] = json!(true);
+            let mut closed = annotated_id.clone();
+            for branch in closed["oneOf"].as_array_mut().unwrap() {
+                branch["additionalProperties"] = json!(false);
+            }
+            let mut inherited = annotated_id.clone();
+            inherited["oneOf"][0]["properties"]["id"]["type"] = json!("string");
+            for branch in inherited["oneOf"].as_array_mut().unwrap() {
+                branch["additionalProperties"] = json!({"type":"string"});
+            }
+            let by_kind = |left: Value, right: Value| {
+                json!({"required":["a"], "oneOf":[
+                    {"required":["id"], "properties":{"id":left,"a":{"type":["null","string"]}}},
+                    {"required":["id"], "properties":{"id":right,"a":{"type":["null","integer"]}}}
+                ]})
+            };
+            let string = json!({"type":"string"});
+            let described = json!({"type":"string","description":"The record id."});
+            let literal = |id: &str| json!({"const":{"description":id}});
+            let mut one_null = by_kind(string.clone(), string.clone());
+            one_null["oneOf"][1]["properties"]["a"] = json!({"type":"integer"});
+            // The unrestricted choices have 2^14 combinations but can't make `a` optional.
+            let mut parts = vec![json!({"required":["a"]})];
+            parts.extend((0..14).map(|n| {
+                json!({"anyOf":[
+                    {"required":[format!("x{n}")]}, {"required":[format!("y{n}")]}
+                ]})
+            }));
+            let private = json!({"allOf":parts});
+            parts[0] = json!({"anyOf":either});
+            let private_choice = json!({"allOf":parts});
+            let mut nested = parts.clone();
+            for (n, part) in parts.iter_mut().skip(1).enumerate() {
+                let extra = json!({"required":[format!("z{n}")]});
+                nested[n + 1] = json!({"anyOf":[part,extra]});
+                part["anyOf"].as_array_mut().unwrap().push(extra);
+            }
+            let flat = json!({"allOf":parts});
+            let nested = json!({"allOf":nested});
+            let id = json!({"required":["id"]});
+            let by_order = |first: &Value, second: &Value| {
+                json!({
+                    "properties":non_null, "anyOf":[first,second]
+                })
+            };
+            for (name, schema) in [
+                (
+                    "both_private",
+                    json!({"properties":non_null, "anyOf":either}),
+                ),
+                (
+                    "exclusive_private",
+                    json!({"properties":non_null, "oneOf":either}),
+                ),
+                ("by_id", json!({"properties":non_null, "anyOf":public})),
+                (
+                    "exclusive_id",
+                    json!({"properties":non_null, "oneOf":public}),
+                ),
+                ("double_null", exclusive),
+                ("required_id", required_id),
+                ("annotated_id", annotated_id),
+                ("explicit_id", explicit_id),
+                ("inherited_id", inherited),
+                ("closed_id", closed),
+                ("shared_id", by_kind(string.clone(), string.clone())),
+                ("described_id", by_kind(described, string.clone())),
+                ("literal_id", by_kind(literal("first"), literal("second"))),
+                ("one_null", one_null),
+                ("different_id", by_kind(string, json!({"type":"integer"}))),
+                ("id_first", by_order(&id, &private)),
+                ("id_last", by_order(&private, &id)),
+                ("id_before_choice", by_order(&id, &private_choice)),
+                ("id_after_choice", by_order(&private_choice, &id)),
+                ("id_before_flat", by_order(&id, &flat)),
+                ("id_after_flat", by_order(&flat, &id)),
+                ("id_before_nested", by_order(&id, &nested)),
+                ("id_after_nested", by_order(&nested, &id)),
+                ("optional", json!({"properties":non_null})),
+                (
+                    "null_ok",
+                    json!({"properties":{"a":{"type":["null","string"]},"b":{"type":"string"}}, "oneOf":either}),
+                ),
+            ] {
+                for (prefix, hints) in [
+                    ("read", json!({"readOnlyHint":true})),
+                    ("apply", json!({"destructiveHint":true})),
+                ] {
+                    let restricted = match name {
+                        "required_id" | "annotated_id" | "explicit_id" | "inherited_id"
+                        | "closed_id" | "shared_id" | "described_id" | "literal_id"
+                        | "one_null" | "different_id" | "id_first" | "id_last" => json!(["a"]),
+                        _ => json!(["a", "b"]),
+                    };
+                    tools.push(json!({
+                        "name":format!("{prefix}_{name}"), "inputSchema":schema,
+                        "annotations":hints, "_meta":{"ouro.bot/needs-family":restricted}
+                    }));
+                }
+            }
         }
         REMOVED => tools.retain(|t| t["name"] != "read_item"),
         NOT_REPEATABLE => {
@@ -1050,6 +1164,241 @@ fn a_call_planned_before_a_restart_waits_for_approval_the_restarted_server_now_n
         r#"do_thing v2 #2: {"id":"a"}"#
     );
     assert_eq!(calls(dir.path()), ["1 ping {}", r#"2 do_thing {"id":"a"}"#]);
+}
+
+#[test]
+fn an_own_call_must_avoid_all_family_arguments_in_the_same_schema_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = family_mock(dir.path());
+    let own = ouro_core::offered_tools(&mcp, Trust::Own);
+    let family = ouro_core::offered_tools(&mcp, Trust::Family);
+    for name in [
+        "both_private",
+        "exclusive_private",
+        "double_null",
+        "required_id",
+        "annotated_id",
+        "explicit_id",
+        "inherited_id",
+        "shared_id",
+        "described_id",
+    ] {
+        let tool = format!("mcp__mock__read_{name}");
+        assert!(!own.iter().any(|d| d.name == tool), "{name}");
+        assert!(family.iter().any(|d| d.name == tool), "{name}");
+        for input in [
+            json!({}),
+            json!({"a":null}),
+            json!({"a":"yes"}),
+            json!({"b":"yes"}),
+        ] {
+            assert!(call(&mcp, &tool, input, false).is_error, "{name}");
+        }
+    }
+    assert!(calls(dir.path()).is_empty());
+    for shared in [
+        "mcp__mock__read_required_id",
+        "mcp__mock__read_annotated_id",
+        "mcp__mock__read_explicit_id",
+        "mcp__mock__read_inherited_id",
+        "mcp__mock__read_shared_id",
+        "mcp__mock__read_described_id",
+    ] {
+        let missing = call_as(Trust::Family, &mcp, shared, json!({"a":"yes"}), false);
+        assert!(
+            missing.is_error && missing.content.contains("missing required field"),
+            "{missing:?}"
+        );
+        let rejected = call(&mcp, shared, json!({"id":"item","a":null}), false);
+        assert!(
+            rejected.is_error && rejected.content.contains("matched 2 schemas in oneOf"),
+            "{rejected:?}"
+        );
+        let allowed = call_as(
+            Trust::Family,
+            &mcp,
+            shared,
+            json!({"id":"item","a":"yes"}),
+            false,
+        );
+        assert!(!allowed.is_error, "{allowed:?}");
+    }
+    for (name, input) in [
+        ("by_id", json!({"id":"item"})),
+        ("exclusive_id", json!({"id":"item"})),
+        ("optional", json!({})),
+        ("null_ok", json!({"a":null})),
+        ("different_id", json!({"id":"item","a":null})),
+        ("literal_id", json!({"id":{"description":"first"},"a":null})),
+        ("one_null", json!({"id":"item","a":null})),
+        ("closed_id", json!({"id":"item","a":null})),
+        ("id_first", json!({"id":"item"})),
+        ("id_last", json!({"id":"item"})),
+        ("id_before_choice", json!({"id":"item"})),
+        ("id_after_choice", json!({"id":"item"})),
+        ("id_before_flat", json!({"id":"item"})),
+        ("id_after_flat", json!({"id":"item"})),
+        ("id_before_nested", json!({"id":"item"})),
+        ("id_after_nested", json!({"id":"item"})),
+    ] {
+        let tool = format!("mcp__mock__read_{name}");
+        assert!(own.iter().any(|d| d.name == tool), "{name}");
+        let out = call(&mcp, &tool, input, false);
+        assert!(!out.is_error, "{name}: {out:?}");
+    }
+    assert_eq!(calls(dir.path()).len(), 22);
+}
+
+pub(super) fn family_mock(dir: &Path) -> McpClientTools {
+    mcp_tools(dir, vec![mock_entry("mock", dir, "", NEEDS_FAMILY, true)])
+}
+
+#[test]
+fn a_family_only_choice_waits_for_family_or_the_requesters_withdrawal() {
+    use ouro_core::policy::ApprovalAnswer;
+    use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = super::lanes_reminders_checkpoints::make_bundle(dir.path(), "mock", json!({}));
+    let daemon = Daemon::open(root)
+        .unwrap()
+        .with_extra_tools(Arc::new(family_mock(dir.path())));
+    let restricted = |key: &str| {
+        let mut input = json!({(key):"yes"});
+        for n in 0..14 {
+            input[format!("x{n}")] = json!(true);
+        }
+        input
+    };
+    for (index, (name, input, minimum, withdraw)) in [
+        ("both_private", json!({"a":"yes"}), Trust::Family, true),
+        ("both_private", json!({"b":"yes"}), Trust::Family, false),
+        (
+            "exclusive_private",
+            json!({"a":"yes"}),
+            Trust::Family,
+            false,
+        ),
+        ("double_null", json!({"a":"yes"}), Trust::Family, false),
+        (
+            "inherited_id",
+            json!({"id":"item","a":"yes"}),
+            Trust::Family,
+            false,
+        ),
+        (
+            "annotated_id",
+            json!({"id":"item","a":"yes"}),
+            Trust::Family,
+            false,
+        ),
+        (
+            "explicit_id",
+            json!({"id":"item","a":"yes"}),
+            Trust::Family,
+            false,
+        ),
+        (
+            "closed_id",
+            json!({"id":"item","a":null}),
+            Trust::Own,
+            false,
+        ),
+        (
+            "required_id",
+            json!({"id":"item","a":"yes"}),
+            Trust::Family,
+            false,
+        ),
+        ("one_null", json!({"id":"item","a":null}), Trust::Own, false),
+        (
+            "shared_id",
+            json!({"id":"item","a":"yes"}),
+            Trust::Family,
+            false,
+        ),
+        (
+            "described_id",
+            json!({"id":"item","a":"yes"}),
+            Trust::Family,
+            false,
+        ),
+        (
+            "different_id",
+            json!({"id":"item","a":null}),
+            Trust::Own,
+            false,
+        ),
+        ("id_first", json!({"id":"item"}), Trust::Own, false),
+        ("id_last", json!({"id":"item"}), Trust::Own, false),
+        ("id_first", restricted("a"), Trust::Family, false),
+        ("id_last", restricted("a"), Trust::Family, false),
+        ("by_id", json!({"id":"item"}), Trust::Own, false),
+        ("by_id", json!({"a":"yes"}), Trust::Family, false),
+        ("exclusive_id", json!({"b":"yes"}), Trust::Family, false),
+        ("optional", json!({}), Trust::Own, false),
+        ("null_ok", json!({"a":null}), Trust::Own, false),
+    ]
+    .into_iter()
+    .chain(
+        [
+            "id_before_choice",
+            "id_after_choice",
+            "id_before_flat",
+            "id_after_flat",
+            "id_before_nested",
+            "id_after_nested",
+        ]
+        .into_iter()
+        .flat_map(|name| {
+            [
+                (name, json!({"id":"item"}), Trust::Own, false),
+                (name, restricted("a"), Trust::Family, false),
+                (name, restricted("b"), Trust::Family, false),
+            ]
+        }),
+    )
+    .enumerate()
+    {
+        let tool = format!("mcp__mock__apply_{name}");
+        let mut turn = TurnRequest::new(
+            &format!("chat:case-{index}"),
+            &format!("/tool {tool} {input}"),
+        );
+        turn.trust = Trust::Friend;
+        let card = daemon
+            .run_turn(&turn, &SyntheticModel)
+            .unwrap()
+            .approval
+            .unwrap();
+        assert_eq!(card["min_approver_trust"], minimum.as_str(), "{card}");
+        let mut answer = ApprovalAnswer {
+            checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+            digest: card["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: if minimum == Trust::Family {
+                Trust::Own
+            } else {
+                Trust::Friend
+            },
+        };
+        let before = calls(dir.path());
+        turn.trust = answer.actor_trust;
+        assert!(daemon.resume(&turn, &answer, &SyntheticModel).is_err());
+        assert_eq!(calls(dir.path()), before);
+        answer.approved = !withdraw;
+        answer.actor_trust = if withdraw { Trust::Friend } else { minimum };
+        turn.trust = answer.actor_trust;
+        let report = daemon.resume(&turn, &answer, &SyntheticModel).unwrap();
+        assert_eq!(report.status, "completed", "{report:?}");
+        let after = calls(dir.path());
+        if withdraw {
+            assert_eq!(after, before);
+        } else {
+            assert_eq!(after.len(), before.len() + 1);
+            assert!(after.last().unwrap().contains(&format!("apply_{name} ")));
+        }
+    }
 }
 
 #[test]
