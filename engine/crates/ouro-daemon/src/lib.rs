@@ -9760,11 +9760,14 @@ impl Daemon {
             Some((first, also)) => (first.as_str(), also),
             None => (key, &[][..]),
         };
-        let before = self.goes_on(&kept, key, None, kept.len());
+        // Read before the history is trimmed, from every attempt at what this turn answers.
+        let saved = if req.clean_context { &kept } else { &history };
+        let before = self.goes_on(saved, key, None, saved.len());
         let mut keys = before.map_or_else(Vec::new, |before| before.keys);
-        keys.extend([key.to_string(), answers.to_string()]);
+        keys.push(key.to_string());
+        keys.extend(req.answers.iter().cloned());
         if let Some(waiting) = &mut cfg.waiting
-            && ouro_core::turn::told_stuck(&kept, &keys)
+            && ouro_core::turn::told_stuck(saved, &keys)
         {
             waiting.stuck_after = None;
         }
