@@ -7074,7 +7074,13 @@ impl Daemon {
             redactor: self.redactor(),
             cancel: costs::counted(
                 &self.stopping.child(),
-                Some(&self.cost_ledger(&shared.arc, session)),
+                Some(&costs::turn_ledger(
+                    &shared.arc,
+                    &self.clock,
+                    self.sink.clone(),
+                    session,
+                    Some(key),
+                )),
             ),
             session: session.into(),
             key: key.into(),
@@ -9437,7 +9443,7 @@ impl Daemon {
         }
         // Asked first, so most of its wait passes while the turn is made ready.
         let asked = (cut_off.is_none())
-            .then(|| self.ask_the_room(&history, req))
+            .then(|| self.ask_the_room(&history, req, key))
             .flatten();
         // A send the caller couldn't confirm has no "you sent" record. Its sense is asked about it
         // while the notes are read. But a sense answers about one chat in turn, so a look at the
@@ -9510,6 +9516,14 @@ impl Daemon {
             Some(listed) => listed,
             None => self.open_mailbox(req, Some(key), mailbox),
         };
+        let ledger = costs::turn_ledger(
+            &shared.arc,
+            &self.clock,
+            self.sink.clone(),
+            &req.session,
+            Some(key),
+        );
+        let cancel = costs::counted(&cancel, Some(&ledger));
         let inner_model = (!apart && req.inner_habit() && !req.trust.is_guest()).then_some(model);
         if !apart && inner_model.is_none() {
             let mut board = view.board(now_ms, desk.as_ref());
@@ -9560,6 +9574,7 @@ impl Daemon {
         let hooks = Arc::new(self.hooks()?);
         let child_model = child_model.filter(|_| !hands_off(req) && !first_look);
         let mut cfg = self.conversation_turn_config(req, model_name);
+        cfg.cause = Some(ouro_core::turn::Cause::new(key));
         let applies = (!apart && req.transport.as_deref() != Some("subagent"))
             .then(|| self.applies(req, view.whole, req.friend_id.as_deref(), &shared.arc))
             .flatten();
@@ -9976,7 +9991,7 @@ impl Daemon {
         // A retry adds a new opening, and the steps of its earlier attempts are still its own: a
         // refusal covers every attempt of this key.
         looped.keep_from = keep_from - trim.messages_dropped;
-        looped.ledger = Some(self.cost_ledger(&shared.arc, &req.session));
+        looped.ledger = Some(ledger);
         looped.earlier_measure = self.saved_measure(&req.session);
         if let Some(quotes) = quotes {
             looped.only_in_requests(turn_start, quotes);
@@ -10927,6 +10942,10 @@ impl Daemon {
         ));
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
+        cfg.cause = original_key.as_deref().map(ouro_core::turn::Cause::new);
+        if let Some(key) = original_key.as_deref() {
+            resume::restore_calls(&history, key, &cfg);
+        }
         // Who else is in a group is known only when the approval came from it.
         let applies = (!first_look && (!group || req.group.is_some()))
             .then(|| self.applies(req, view.whole, friend.as_deref(), &shared.arc))
@@ -11033,7 +11052,14 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
-        looped.ledger = Some(self.cost_ledger(&shared.arc, &req.session));
+        let ledger = costs::turn_ledger(
+            &shared.arc,
+            &self.clock,
+            self.sink.clone(),
+            &req.session,
+            original_key.as_deref(),
+        );
+        looped.ledger = Some(ledger.clone());
         looped.earlier_measure = self.saved_measure(&req.session);
         looped.keep_from = original_key
             .as_deref()
@@ -11062,6 +11088,7 @@ impl Daemon {
         }
         let rng = OsRng;
         let (cancel, mut listing) = self.open_mailbox(req, original_key.as_deref(), mailbox);
+        let cancel = costs::counted(&cancel, Some(&ledger));
         let note_ran = |history: &[Message]| {
             let (before, new) = history.split_at(turn_start.min(history.len()));
             let earlier = original_key.iter().flat_map(|key| resume::own(before, key));

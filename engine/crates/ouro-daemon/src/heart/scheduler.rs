@@ -2273,7 +2273,7 @@ impl BackgroundScheduler {
             hand_off::woke(arc, &claimed.task, &self.daemon.redactor().redact(&words))
         });
         match woke {
-            Ok(Some(summary)) => {
+            Ok(Some((acted, summary))) => {
                 let receipt = HabitReceipt::new(
                     format!(
                         "rcpt-{}-{now_ms}-{}",
@@ -2289,6 +2289,33 @@ impl BackgroundScheduler {
                     false,
                 );
                 let key = occurrence_key(arc, &run_session, occurrence_ms);
+                let saved = (|| -> ouro_arc::Result<()> {
+                    let mut req = TurnRequest::new(&run_session, summary);
+                    req.inbound_key = Some(key.clone());
+                    req.transport = Some("scheduler".into());
+                    req.trust = resolve_task_trust(&claimed.task);
+                    arc.record_inbound(
+                        &ouro_arc::InboundEvent {
+                            transport: "scheduler",
+                            idempotency_key: &key,
+                            payload: &serde_json::to_value(&req)?,
+                        },
+                        now_ms,
+                    )?;
+                    arc.note_turn_activity(&key, acted)?;
+                    if arc.turn_attempt(&key)?.is_some_and(|t| {
+                        matches!(
+                            t.status,
+                            ouro_arc::TurnStatus::Pending | ouro_arc::TurnStatus::Running
+                        )
+                    }) {
+                        arc.complete_turn(&key)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = saved {
+                    report.errors.push(e.to_string());
+                }
                 if let Err(e) = arc.record_scheduled_receipt(&key, &receipt, false, None) {
                     report.errors.push(e.to_string());
                 }

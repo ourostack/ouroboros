@@ -5870,6 +5870,15 @@ fn a_saved_retry_reply_settles_its_failed_messages_after_a_restart() {
     assert_eq!(reply.status, "completed");
     assert!(next.answered().is_empty(), "the saved reply needs no model");
     assert_eq!(next.status("retry"), TurnStatus::Completed);
+    let rows = next
+        .store
+        .query_readonly(
+            "SELECT outcome FROM turn_attempts WHERE inbound_key='retry'",
+            Default::default(),
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0]["outcome"], "rested");
     assert_eq!(next.status("permit"), TurnStatus::Abandoned);
     next.model.up.store(true, Ordering::SeqCst);
     next.wait_and_tick();

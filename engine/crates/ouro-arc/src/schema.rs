@@ -310,6 +310,9 @@ fn has_unversioned(conn: &Connection) -> Result<bool> {
         "SELECT count(*) FROM pragma_table_info('jobs') j, pragma_table_info('turn_attempts') t \
          WHERE j.name = 'machine_id' AND t.name = 'machine_id' \
          AND EXISTS (SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'start_unix_us') \
+         AND EXISTS (SELECT 1 FROM pragma_table_info('turn_attempts') WHERE name = 'outcome') \
+         AND 3 = (SELECT count(*) FROM pragma_table_info('model_calls') \
+                  WHERE name IN ('turn_id', 'requested_model', 'actual_model')) \
          AND 4 = (SELECT count(*) FROM pragma_table_info('daemon_events') \
                   WHERE name IN ('preparation', 'session_id', 'turn_ms', 'request')) \
          AND 7 = (SELECT count(*) FROM sqlite_master \
@@ -482,6 +485,24 @@ fn migrate_locked(
     }
     step(OpenPhase::ModelCalls);
     tx.execute_batch(MODEL_CALLS)?;
+    for column in ["turn_id", "requested_model", "actual_model"] {
+        ensure_column(
+            &tx,
+            &mut step,
+            SCHEMA_VERSION as usize,
+            "model_calls",
+            column,
+            "TEXT",
+        )?;
+    }
+    ensure_column(
+        &tx,
+        &mut step,
+        SCHEMA_VERSION as usize,
+        "turn_attempts",
+        "outcome",
+        "TEXT CHECK (outcome IN ('acted', 'rested'))",
+    )?;
     step(OpenPhase::Commit(SCHEMA_VERSION));
     tx.commit()?;
     Ok(())

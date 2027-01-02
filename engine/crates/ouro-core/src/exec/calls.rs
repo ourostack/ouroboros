@@ -30,6 +30,7 @@ struct Scope {
     turn: Arc<super::TurnSignals>,
     log: Arc<dyn ModelCallLog>,
     account: Option<String>,
+    requested_model: Option<String>,
     pending: Mutex<Option<ModelCall>>,
 }
 
@@ -125,11 +126,30 @@ impl Drop for Recording {
 }
 
 impl CancelToken {
+    /// A read may outlive its turn without losing the turn's accounting.
+    pub fn look_from(&self, granted: bool) -> Self {
+        let own = Self::for_look(granted);
+        match &self.2.0 {
+            Some(scope) => own.with_model_calls(scope.log.clone()),
+            None => own,
+        }
+    }
+
+    /// Background work has its own log only when no owning turn supplied one.
+    pub fn with_default_model_calls(self, log: Arc<dyn ModelCallLog>) -> Self {
+        if self.2.0.is_some() {
+            self
+        } else {
+            self.with_model_calls(log)
+        }
+    }
+
     pub fn with_model_calls(mut self, log: Arc<dyn ModelCallLog>) -> Self {
         self.2 = CallReport(Some(Arc::new(Scope {
             turn: self.0.clone(),
             log,
             account: None,
+            requested_model: None,
             pending: Mutex::default(),
         })));
         self
@@ -163,6 +183,7 @@ impl CancelToken {
                 turn: scope.turn.clone(),
                 log: scope.log.clone(),
                 account: Some(account.into()),
+                requested_model: scope.requested_model.clone(),
                 pending: Mutex::default(),
             })));
         }
@@ -218,13 +239,17 @@ impl CancelToken {
         // retry loop, the failover chain or the sign-in that handed the attempt to it.
         self.skip_model_call();
         let account = account.or(parent.account.as_deref()).map(str::to_owned);
+        let requested_model = requested
+            .or(parent.requested_model.as_deref())
+            .unwrap_or(model);
         let scope = Arc::new(Scope {
             turn: parent.turn.clone(),
             log: Arc::clone(&parent.log),
             account: account.clone(),
+            requested_model: Some(requested_model.into()),
             pending: Mutex::new(Some(ModelCall {
                 started_ms: parent.log.now_ms(),
-                requested_model: requested.map(str::to_owned),
+                requested_model: Some(requested_model.into()),
                 model: model.into(),
                 account,
                 id: random_hex(&OsRng, 16),

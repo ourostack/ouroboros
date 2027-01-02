@@ -63,6 +63,7 @@ struct Ledger {
     clock: Arc<dyn Clock>,
     sink: Arc<dyn TelemetrySink>,
     session: String,
+    turn_id: Option<String>,
 }
 
 impl ModelCallLog for Ledger {
@@ -71,18 +72,21 @@ impl ModelCallLog for Ledger {
     }
 
     fn record(&self, call: ModelCall, ended_ms: Option<u64>) {
-        let model = call.actual_model.unwrap_or(call.model);
+        let model = call.actual_model.as_deref().unwrap_or(&call.model);
         let usd = (call.usage.as_ref())
             .zip(call.account.as_deref())
-            .and_then(|(usage, account)| list_price(account, &model, usage));
+            .and_then(|(usage, account)| list_price(account, model, usage));
         let row = ModelCallRow {
             id: call.id,
             started_ms: call.started_ms,
             ended_ms,
             job: job_of(&self.session),
             session: self.session.clone(),
+            turn_id: self.turn_id.clone(),
             account: call.account,
-            model,
+            requested_model: call.requested_model,
+            model: call.model,
+            actual_model: call.actual_model,
             response_id: call.response_id,
             tokens: call.usage.map(|u| CallTokens {
                 input: u.input_tokens,
@@ -100,7 +104,22 @@ impl ModelCallLog for Ledger {
         }
     }
 
-    fn acted(&self) {}
+    fn acted(&self) {
+        if let Some(key) = &self.turn_id
+            && let Err(error) = self.store.note_turn_activity(key, true)
+        {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "turn_activity_unsaved",
+                    Level::Warn,
+                    self.now_ms(),
+                )
+                .attr("inbound_key", key.as_str())
+                .attr("error", error.to_string()),
+            );
+        }
+    }
 }
 
 pub(crate) fn ledger(
@@ -109,11 +128,22 @@ pub(crate) fn ledger(
     sink: Arc<dyn TelemetrySink>,
     session: &str,
 ) -> Arc<dyn ModelCallLog> {
+    turn_ledger(store, clock, sink, session, None)
+}
+
+pub(crate) fn turn_ledger(
+    store: &Arc<ArcStore>,
+    clock: &Arc<dyn Clock>,
+    sink: Arc<dyn TelemetrySink>,
+    session: &str,
+    turn_id: Option<&str>,
+) -> Arc<dyn ModelCallLog> {
     Arc::new(Ledger {
         store: Arc::clone(store),
         clock: Arc::clone(clock),
         sink,
         session: session.to_owned(),
+        turn_id: turn_id.map(str::to_owned),
     })
 }
 
