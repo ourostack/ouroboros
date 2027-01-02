@@ -1475,13 +1475,9 @@ impl SelfHealingScorecard {
         let imessage = self.imessage.live();
         let mut senses = Map::new();
         for v in &self.senses {
-            let mut entry = json!({"ok": v.ok(), "code": v.problem.as_ref().map(|p| p.code)});
+            let mut entry = json!({"ok": v.known_ok(), "code": v.problem.as_ref().map(|p| p.code)});
             if let Some(why) = v.activity.read_error() {
-                entry["ok"] = json!((!v.ok()).then_some(false));
                 entry["activity_error"] = json!(why);
-            }
-            if v.unknown || v.pause_unread {
-                entry["ok"] = Value::Null;
             }
             senses.insert(v.sense.clone(), entry);
         }
@@ -1705,7 +1701,7 @@ fn merge_into_doctor(doctor: &mut Value, run: &SelfHealingRun) {
     let senses = &run.scorecard.senses;
     let mut checks = vec![json!({
         "check": "senses_answering",
-        "ok": senses.iter().all(SenseVerdict::ok),
+        "ok": senses.iter().all(|sense| sense.known_ok() == Some(true)),
     })];
     obj.insert(
         "senses".into(),
@@ -3138,6 +3134,19 @@ mod tests {
             self_healing_scorecard(&daemon, Some(&unread)).summary(),
             "sense checks partly read"
         );
+        let mut doctor = json!({"checks": [{"check": "synthetic", "ok": true}],
+            "diagnostics": []});
+        extend_doctor(&daemon, Some(&unread), &mut doctor);
+        let answering = doctor["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["check"] == "senses_answering")
+            .unwrap();
+        assert_eq!(answering["ok"], false, "{doctor}");
+        assert_eq!(doctor["ok"], false, "{doctor}");
+        assert!(doctor["senses"][0]["ok"].is_null(), "{doctor}");
+        assert!(doctor["senses"][0]["incoming"].is_null(), "{doctor}");
     }
 
     #[test]
