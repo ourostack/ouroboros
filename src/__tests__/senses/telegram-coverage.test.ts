@@ -63,6 +63,7 @@ import { FileFriendStore } from "@ouro.bot/friends"
 import { awaitingToolDefinitions } from "../../repertoire/tools-awaiting"
 import { telegramDroppedUpdateMac, telegramEvidenceDigest, telegramLifecycleMac } from "../../senses/telegram-evidence"
 import { sampleOwnerSession as ownerSession, sampleProduct, useSampleProduct } from "../test-helpers/sample-product"
+import type { TelegramBotApi } from "../../senses/telegram-client"
 
 const sampleOwnerSession = { ...ownerSession, collectToolReceipts: mocks.collectToolReceipts as never }
 
@@ -120,6 +121,7 @@ afterEach(() => {
 
 /** What the effect adapter passes for the agent's own words: Markdown, the safe fallback, and the part kept whole. */
 const MARKDOWN_SEND = { renderHtml: expect.any(Function), fallbackHtml: expect.any(Function), split: expect.any(Function) }
+const guardedApi = (api: TelegramBotApi) => expect.objectContaining({ request: expect.any(Function), stop: api.stop })
 
 describe("Telegram sense coverage contracts", () => {
   useSampleProduct({
@@ -682,7 +684,7 @@ describe("Telegram sense coverage contracts", () => {
     // Only the chat actions every Telegram turn gets; no product runtime state.
     expect(turnOptions.toolContext).toEqual({ chatActions: { react: expect.any(Function), setReplyTarget: expect.any(Function), sendFile: expect.any(Function) } })
     expect(turnOptions).not.toHaveProperty("approvalCoordinatorFactory")
-    expect(mocks.sendTelegramText).toHaveBeenCalledExactlyOnceWith(f.api, "43", "fallback", {
+    expect(mocks.sendTelegramText).toHaveBeenCalledExactlyOnceWith(guardedApi(f.api), "43", "fallback", {
       ...MARKDOWN_SEND,
     })
   })
@@ -1117,7 +1119,7 @@ describe("Telegram sense coverage contracts", () => {
       toolContext: { house: true, agentRoot: "/bundles/caretaker.ouro", chatActions: { react: expect.any(Function), setReplyTarget: expect.any(Function), sendFile: expect.any(Function) } },
       approvalCoordinatorFactory: f.runtime.coordinator,
     }))
-    expect(mocks.sendTelegramText).toHaveBeenCalledExactlyOnceWith(f.api, "43", "fallback", {
+    expect(mocks.sendTelegramText).toHaveBeenCalledExactlyOnceWith(guardedApi(f.api), "43", "fallback", {
       ...MARKDOWN_SEND,
     })
 
@@ -1127,7 +1129,7 @@ describe("Telegram sense coverage contracts", () => {
       return { response: "also returned", deliveries: [], deliveryFailures: [], ponderDeferred: false }
     })
     await f.getOnMessage()({ updateId: 2, messageId: "3", text: "again" })
-    expect(mocks.sendTelegramText).toHaveBeenCalledExactlyOnceWith(f.api, "43", "streamed", {
+    expect(mocks.sendTelegramText).toHaveBeenCalledExactlyOnceWith(guardedApi(f.api), "43", "streamed", {
       ...MARKDOWN_SEND,
     })
 
@@ -1154,8 +1156,8 @@ describe("Telegram sense coverage contracts", () => {
     await f.getOnMessage()({ updateId: 5, messageId: "6", text: "hello" })
 
     expect(mocks.sendTelegramText).toHaveBeenCalledTimes(2)
-    expect(mocks.sendTelegramText).toHaveBeenNthCalledWith(1, f.api, "43", failure.text, { ...MARKDOWN_SEND })
-    expect(mocks.sendTelegramText).toHaveBeenNthCalledWith(2, f.api, "43", failure.text, { ...MARKDOWN_SEND })
+    expect(mocks.sendTelegramText).toHaveBeenNthCalledWith(1, guardedApi(f.api), "43", failure.text, { ...MARKDOWN_SEND })
+    expect(mocks.sendTelegramText).toHaveBeenNthCalledWith(2, guardedApi(f.api), "43", failure.text, { ...MARKDOWN_SEND })
     expect(mocks.emitNervesEvent.mock.calls.findLast(([entry]) => entry.event === "senses.telegram_turn_end")?.[0].meta).toMatchObject({ deliveryCount: 1 })
   })
 
@@ -1164,7 +1166,7 @@ describe("Telegram sense coverage contracts", () => {
     mocks.runSenseTurn.mockRejectedValueOnce(failure)
     createTelegramSenseApp({ agentName: "slugger", credentials })
     await f.getOnMessage()({ updateId: 1, messageId: "2", text: "hello" })
-    expect(mocks.sendTelegramText).toHaveBeenCalledWith(f.api, "43", "I couldn't complete that turn. The failure was recorded; please try again.", {
+    expect(mocks.sendTelegramText).toHaveBeenCalledWith(guardedApi(f.api), "43", "I couldn't complete that turn. The failure was recorded; please try again.", {
       ...MARKDOWN_SEND,
     })
   })
@@ -1236,7 +1238,7 @@ describe("Telegram sense coverage contracts", () => {
     const app = createTelegramSenseApp({ agentName: "slugger", credentials })
     const controller = new AbortController()
     await app.sendProactive("  hello  ", controller.signal)
-    expect(mocks.sendTelegramText).toHaveBeenCalledWith(f.api, "43", "hello", {
+    expect(mocks.sendTelegramText).toHaveBeenCalledWith(guardedApi(f.api), "43", "hello", {
       signal: controller.signal,
       ...MARKDOWN_SEND,
     })
@@ -1383,13 +1385,13 @@ describe("Telegram sense coverage contracts", () => {
     await sendTelegramDelegatedAuditNotice("slugger", { noticeId: "delegated:t2", text: "Another delegated command from you." })
     await expect(sendTelegramAwaitFollowUp("slugger", { friendId: "sibling", channel: "telegram", key: "telegram:777:888", content: "Ready", intent: "generic_outreach" })).resolves.toMatchObject({ status: "blocked" })
 
-    expect(mocks.sendTelegramText).toHaveBeenCalledWith(f.api, "42", "Books recovered.", {
+    expect(mocks.sendTelegramText).toHaveBeenCalledWith(guardedApi(f.api), "42", "Books recovered.", {
       ...MARKDOWN_SEND,
     })
-    expect(mocks.sendTelegramText).toHaveBeenCalledWith(f.api, "42", "Delegated command from you.", {
+    expect(mocks.sendTelegramText).toHaveBeenCalledWith(guardedApi(f.api), "42", "Delegated command from you.", {
       ...MARKDOWN_SEND,
     })
-    expect(mocks.sendTelegramText).toHaveBeenCalledWith(f.api, "42", "Another delegated command from you.", {
+    expect(mocks.sendTelegramText).toHaveBeenCalledWith(guardedApi(f.api), "42", "Another delegated command from you.", {
       ...MARKDOWN_SEND,
     })
     expect(f.api.stop).toHaveBeenCalledTimes(4)
