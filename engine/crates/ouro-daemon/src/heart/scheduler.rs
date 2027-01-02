@@ -4059,7 +4059,7 @@ mod tests {
         fs::write(root.join("psyche/SOUL.md"), "Helpful and truthful.\n").unwrap();
         fs::write(
             root.join("habits/heartbeat.md"),
-            "---\ncadence: 30m\nstatus: paused\n---\nBeat.\n",
+            "---\ncadence: 30m\nstatus: cancelled\n---\nBeat.\n",
         )
         .unwrap();
         if with_pulse {
