@@ -2047,7 +2047,9 @@ impl DaemonTools {
                     &asked,
                     (&ctx.session_id, ctx.trust),
                     of_job
-                        .then(|| crate::heart::hand_off::about_job_in(host.store(), &ctx.session_id))
+                        .then(|| {
+                            crate::heart::hand_off::about_job_in(host.store(), &ctx.session_id)
+                        })
                         .flatten(),
                     &idempotency_key,
                     text,

@@ -3750,7 +3750,11 @@ impl Host {
             .map_err(|e| e.to_string())
             .and_then(|own| {
                 let trying = sent("j.status = 'attempted'")?;
-                let (lost, landed) = (sent("j.status = 'unknown'")?, sent(LANDED)?);
+                let lost = sent(
+                    "j.status = 'unknown' AND NOT EXISTS (SELECT 1 FROM control_flags \
+                     WHERE name = 'never-went:' || j.idempotency_key AND value = 1)",
+                )?;
+                let landed = sent(LANDED)?;
                 // The turn that wrote something after reading it.
                 let turn = store.joined_turn(&job.key).map_err(|e| e.to_string())?;
                 let submitted = own.as_ref().is_none_or(|own| own.receipt.is_none())
@@ -3874,10 +3878,6 @@ impl Host {
         }
         // Nothing sends an `unknown` one again, and it may have arrived. The person's message can
         // be owed again for it, but no turn for that is sure to come ([`Self::replay_owed`]).
-        let lost = sent(
-            "j.status = 'unknown' AND NOT EXISTS (SELECT 1 FROM control_flags \
-             WHERE name = 'never-went:' || j.idempotency_key AND value = 1)",
-        );
         let mut unsure = own_is(SideEffectStatus::Unknown) || says(&lost);
         // It may have said it in other words, in a message that may not have arrived.
         let wrote = |turn: &String| !landed.is_empty() || !lost.is_empty() || self.answered(turn);
