@@ -104,6 +104,16 @@ impl Harness {
     }
 
     fn call_until(&self, name: &str, input: Value, stop: &CancelToken) -> Result<Value, String> {
+        self.call_in("imessage:chat-jordan", name, input, stop)
+    }
+
+    fn call_in(
+        &self,
+        session: &str,
+        name: &str,
+        input: Value,
+        stop: &CancelToken,
+    ) -> Result<Value, String> {
         self.clock.advance(1_000);
         let outcome = self.tools.execute_cancellable(
             &ToolCall {
@@ -113,10 +123,10 @@ impl Harness {
             },
             &ToolContext {
                 bundle_id: "continuity-agent".into(),
-                session_id: "imessage:chat-jordan".into(),
+                session_id: session.into(),
                 trust: Trust::Family,
                 approved: false,
-                subagent_depth: 0,
+                subagent_depth: session.matches("/sub-").count().try_into().unwrap(),
                 action_key: None,
             },
             stop,
@@ -242,6 +252,147 @@ fn friend_context_never_injects_old_promises_or_notes() {
     for injected in ["preferences:", "notes:", "Jordan's week", "verbose profile"] {
         assert!(!ctx.contains(injected), "`{injected}` injected:\n{ctx}");
     }
+}
+
+#[test]
+fn legacy_promises_keep_links_only_in_the_originating_chat_and_its_helpers() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    for (maker, channel, reader, whole) in [
+        ("imessage:chat-jordan", None, "imessage:chat-jordan", true),
+        (
+            "imessage:chat-jordan",
+            None,
+            "imessage:chat-jordan#side",
+            true,
+        ),
+        (
+            "imessage:chat-jordan#side/sub-1",
+            None,
+            "imessage:chat-jordan",
+            true,
+        ),
+        ("imessage:chat-jordan", None, "imessage:chat-jordan2", false),
+        ("imessage:chat-jordan2", None, "imessage:chat-jordan", false),
+        (
+            "chat-jordan",
+            Some("imessage"),
+            "imessage:chat-jordan",
+            true,
+        ),
+        (
+            "chat-jordan",
+            Some("imessage"),
+            "imessage:chat-jordan#side/sub-1",
+            true,
+        ),
+        (
+            "chat-jordan#side",
+            Some("imessage"),
+            "imessage:chat-jordan",
+            true,
+        ),
+        (
+            "chat-jordan",
+            Some("imessage"),
+            "imessage:chat-jordan2",
+            false,
+        ),
+        ("chat-jordan", Some("imessage"), "teams:chat-jordan", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Harness::new(dir.path());
+        h.store
+            .put_record(
+                KIND_OBLIGATIONS,
+                "plan",
+                &json!({
+                    "content": format!("Update {link}"), "status": "pending",
+                    "origin": {"key": maker, "channel": channel},
+                }),
+            )
+            .unwrap();
+        let seen = h
+            .call_in(
+                reader,
+                "look_up",
+                json!({"kinds": ["obligations"]}),
+                &CancelToken::new(),
+            )
+            .unwrap();
+        let text = seen.to_string();
+        assert_eq!(text.contains(link), whole, "{maker} {reader}: {seen}");
+        if !whole {
+            assert!(!text.contains("q7Zt0VbX3nLr"), "{seen}");
+            assert!(
+                seen["hidden"]
+                    .as_str()
+                    .unwrap()
+                    .contains("obligations --show"),
+                "{seen}"
+            );
+        }
+    }
+    h.store.put_record(KIND_OBLIGATIONS, "plan", &json!({
+        "content": format!("Update {link}"), "status": "pending",
+        "origin": {"key": "imessage:chat-jordan"}, "note": format!("Another chat added {link}"),
+    })).unwrap();
+    let seen = h.ok("look_up", json!({"kinds": ["obligations"]}));
+    assert!(!seen.to_string().contains("q7Zt0VbX3nLr"), "{seen}");
+}
+
+#[test]
+fn memory_search_hides_record_links_without_exposing_a_truncated_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    for before in (100..200).step_by(5) {
+        let words = format!(
+            "plan{before} {} {link} {}",
+            "x".repeat(before),
+            "later ".repeat(80)
+        );
+        h.store
+            .put_record(
+                "episodes",
+                &format!("plan{before}"),
+                &json!({"summary": words}),
+            )
+            .unwrap();
+        let seen = h.ok(
+            "look_up",
+            json!({"query": format!("plan{before}"), "kinds": ["episodes"]}),
+        );
+        assert!(seen["hit_count"].as_u64() > Some(0), "{seen}");
+        assert!(!seen.to_string().contains("/s/q"), "{seen}");
+    }
+    h.store
+        .put_record(
+            "episodes",
+            "whole-plan",
+            &json!({"summary": format!("The plan is at {link}")}),
+        )
+        .unwrap();
+    let seen = h.ok("look_up", json!({"query": "plan", "kinds": ["episodes"]}));
+    assert!(
+        seen.to_string().contains("/s/[REDACTED:link-key]"),
+        "{seen}"
+    );
+    assert!(
+        seen["hidden"]
+            .as_str()
+            .unwrap()
+            .contains("sessions --message"),
+        "{seen}"
+    );
+    write(
+        &h.root,
+        "desk/_record/diary/2026-12-10.md",
+        &format!("2026-12-10: The plan is at {link}\n"),
+    );
+    let own = h.ok("look_up", json!({"query": "plan", "kinds": ["diary"]}));
+    assert!(own.to_string().contains(link), "{own}");
 }
 
 #[test]

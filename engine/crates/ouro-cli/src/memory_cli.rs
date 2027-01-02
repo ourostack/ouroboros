@@ -321,7 +321,12 @@ fn matching_messages(
         .iter()
         .filter(|m| sent_or_received(m) && message_excerpt(&m.text, query).is_some())
         // Redacted before it is cut, since a secret cut in two no longer looks like one.
-        .filter_map(|m| Some((m, message_excerpt(&redactor.redact_elsewhere(&m.text), query)?)))
+        .filter_map(|m| {
+            Some((
+                m,
+                message_excerpt(&redactor.redact_elsewhere(&m.text), query)?,
+            ))
+        })
         .take(limit + 1)
         .collect();
     let more = found.len() > limit;

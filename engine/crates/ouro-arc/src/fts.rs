@@ -2548,6 +2548,15 @@ mod tests {
     }
 
     #[test]
+    fn shortened_record_metadata_never_holds_part_of_a_private_links_key() {
+        let text = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+        for max in 4..text.len() {
+            let shown = ouro_core::redact::hide_link_keys(&truncate_chars(text, max));
+            assert!(!shown.contains("/s/q"), "{max}: {shown}");
+        }
+    }
+
+    #[test]
     fn iso_timestamp_parser_handles_dates_utc_and_offsets() {
         let day = parse_iso_timestamp_ms("2026-01-01").unwrap();
         assert_eq!(day, 1_767_225_600_000);
