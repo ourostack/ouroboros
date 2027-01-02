@@ -890,6 +890,13 @@ impl Daemon {
             moved.moved_to = friend;
             return Ok(moved);
         }
+        if sorted.needs_context != Some(false) {
+            return Ok(record(
+                State::Kept,
+                "This lesson supplies a local fact or convention; replays cannot prove it is known without the lesson.",
+                protected,
+            ));
+        }
         let tools = self.tool_descriptors().map_err(|e| e.to_string())?;
         let system = self.prompt_without(lesson, &models.agent.1);
         match replay::review(models, &lesson.text, &system, &tools) {

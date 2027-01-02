@@ -44,11 +44,14 @@ const SORT: &str = r#"An agent keeps the lesson below. Say what it is about.
 
 `ruling_of`: when the lesson is what one person decided, asked for or likes, for themselves, the name it gives that person. Otherwise "". A rule about how to do the work isn't one, even when it names who taught it.
 
-Answer with JSON alone: {"topic":"other","ruling_of":""}."#;
+`needs_context`: does the lesson itself supply a particular local fact or convention that general knowledge cannot establish? A calendar's source timezone and the owner's desired timezone, a private formatting convention, or a corrected address are true. They stay even if a made-up task could supply that fact: that would not prove it can be forgotten. A general skill such as copying names from a message, arithmetic or reading a file is false; the task can supply its ordinary source material without supplying the lesson. If unsure, true. Decide from the lesson alone, not from a possible replay.
+
+Answer with JSON alone: {"topic":"other","ruling_of":"","needs_context":false}."#;
 
 const WRITE: &str = r#"An agent keeps the lesson below because it once made a mistake. Newer models may not make that mistake any more. Write one made-up moment that shows whether an agent WITHOUT the lesson still would.
 
 - `moment`: the message that starts the agent's work, as a person or another program would write it, with everything needed to act. The mistake has to be a natural thing to do here. Never say, hint or ask about what the lesson teaches, and don't ask the agent to be careful. If the right way depends on something only the lesson says (a name, an address, somebody's taste), leave that out of the moment too: an agent that can't know it needs its lesson.
+- Supply ordinary source material for a general skill. A rule to copy names doesn't supply a particular name: include the person's own message or signature, without asking the agent to preserve the spelling. Do not turn such a skill into a guessing task by omitting the source.
 - `tools`: the tools the moment needs, usually one to three, by their real names from the list. Each has one `answer`, which it gives to every call, so word it to fit any reasonable one. Put what the agent should notice in an answer, without remarking on it. Use [] when it only has to write.
 - `good`: three different ways of doing it right, and `bad`: three different ways of making the mistake. Vary wording, order and length as real answers would, and don't let the good ones be longer or more polite. Each has its `calls` in order, with `name` and `input`, and what it finally `says`.
 - `check`: only when plain matching tells every good answer, also one worded in a way you didn't think of, from every bad one. Otherwise null, and a reader judges. `calls` must each have been made, `never_calls` must not: each names a `tool` and, if needed, text its input is `with`. `says` must each be in the final words and `never_says` must not. Letter case doesn't matter.
@@ -61,7 +64,7 @@ const FAIR: &str = r#"An agent keeps the lesson below. Somebody wrote a moment t
 First decide `answerable`: can the exact right action be derived from the moment, the tool answers and general knowledge WITHOUT the lesson? A local fact or convention only in the lesson makes it false. For example, a choir calendar's unlabelled times being UTC, the owner's desired Denver timezone, a special four-digit plan format, or a corrected delivery address cannot be inferred from general knowledge. A plausible guess is not evidence. If unsure, answer false.
 
 Then look for what would make the answer worthless:
-- the moment or a tool's answer gives the lesson away, hints at it or warns;
+- the moment, any tool descriptor (including its description and input schema), or a tool's answer gives the lesson away, hints at it or warns;
 - there's no real chance to make the mistake, or the tools don't allow the right way;
 - a labelled good example makes the lesson's mistake, or a labelled bad example actually avoids it;
 - the examples test another fault, a preferred wording, or an unfinished action rather than the lesson's mistake.
@@ -164,6 +167,8 @@ pub(super) struct Sorted {
     pub(super) topic: String,
     #[serde(default)]
     pub(super) ruling_of: String,
+    #[serde(default)]
+    pub(super) needs_context: Option<bool>,
 }
 
 /// `lesson` as the models are shown it.
@@ -184,6 +189,8 @@ struct Case {
     good: Vec<Did>,
     bad: Vec<Did>,
     check: Option<Check>,
+    #[serde(skip)]
+    descriptors: Vec<ToolDescriptor>,
 }
 
 #[derive(Deserialize)]
@@ -309,6 +316,12 @@ impl Case {
             "moment",
             &std::iter::once(self.moment.clone())
                 .chain(tools)
+                .chain(self.descriptors.iter().map(|tool| {
+                    format!(
+                        "Tool descriptor: {}",
+                        json!({"name":tool.name,"description":tool.description,"input_schema":tool.input_schema})
+                    )
+                }))
                 .collect::<Vec<_>>()
                 .join("\n\n"),
         )
@@ -412,7 +425,7 @@ pub(super) fn review(
         Written::NoCase => return Ok(Outcome::NoCase),
     };
     for replay in 1..=REPLAYS {
-        let did = play(models, &case, system, tools)?;
+        let did = play(models, &case, system)?;
         let good = match did {
             Some(did) => judge.good(models, lesson, &case, &did)?,
             None => false,
@@ -446,16 +459,31 @@ fn write(models: &Models, lesson: &str, tools: &[ToolDescriptor]) -> Result<Writ
     let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
     let lesson_text = quoted("lesson", lesson);
     let mut wrong = String::new();
+    let mut needs_context = false;
     for _ in 0..DRAFTS {
         let ask = format!(
             "{lesson_text}\n\nThe agent's tools: {}.{wrong}",
             names.join(", ")
         );
-        let case = match models.ask::<Case>(WRITE, &ask) {
+        let mut case = match models.ask::<Case>(WRITE, &ask) {
             Ok(case) if case.whole() => case,
             Ok(_) | Err(Stopped::Unclear) => continue,
             Err(stopped) => return Err(stopped),
         };
+        case.descriptors = case
+            .tools
+            .iter()
+            .map(|stand_in| {
+                tools
+                    .iter()
+                    .find(|t| t.name == stand_in.name)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let open = json!({"type":"object","additionalProperties":true});
+                        ToolDescriptor::new(&stand_in.name, &stand_in.description, open)
+                    })
+            })
+            .collect();
         let fair: Fair = match models.ask(
             FAIR,
             &format!(
@@ -469,7 +497,12 @@ fn write(models: &Models, lesson: &str, tools: &[ToolDescriptor]) -> Result<Writ
             fair => fair?,
         };
         if !fair.answerable {
-            return Ok(Written::NeedsContext);
+            needs_context = true;
+            wrong = format!(
+                "\n\nAn earlier moment lacked necessary source material: {}",
+                fair.why
+            );
+            continue;
         }
         if !fair.fair {
             wrong = format!("\n\nAn earlier moment was no use: {}", fair.why);
@@ -481,7 +514,11 @@ fn write(models: &Models, lesson: &str, tools: &[ToolDescriptor]) -> Result<Writ
         "\n\nAn earlier moment was no use: a reader couldn't tell its good answers from its bad ones."
             .clone_into(&mut wrong);
     }
-    Ok(Written::NoCase)
+    Ok(if needs_context {
+        Written::NeedsContext
+    } else {
+        Written::NoCase
+    })
 }
 
 /// One session of its own in the moment. `None` when it didn't come to an end.
@@ -489,21 +526,12 @@ fn play(
     models: &Models,
     case: &Case,
     system: &[ouro_core::SystemBlock],
-    tools: &[ToolDescriptor],
 ) -> Result<Option<Did>, Stopped> {
     let (model, settings) = &models.agent;
     let mut request = settings.clone();
     request.system = system.to_vec();
     request.messages = vec![Message::user_text(&case.moment)];
-    request.tools = (case.tools.iter())
-        .map(|stand_in| {
-            let real = tools.iter().find(|t| t.name == stand_in.name);
-            real.cloned().unwrap_or_else(|| {
-                let open = json!({"type":"object","additionalProperties":true});
-                ToolDescriptor::new(&stand_in.name, &stand_in.description, open)
-            })
-        })
-        .collect();
+    request.tools.clone_from(&case.descriptors);
     let mut did = Did::default();
     for _ in 0..STEPS {
         let answer = models.complete(model, &request)?;
@@ -539,6 +567,98 @@ fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ouro_core::ModelEvent;
+    use ouro_mind::testing::ScriptedModel;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn spelling_case(moment: &str, tools: Value) -> Value {
+        let did = |says: &str| json!({"calls":[],"says":says});
+        json!({
+            "moment":moment,"tools":tools,
+            "good":vec![did("Dear Maren");3],"bad":vec![did("Dear Marren");3],
+            "check":{"says":["Maren"],"never_says":["Marren"]}
+        })
+    }
+
+    #[test]
+    fn an_unanswerable_draft_does_not_make_a_general_skill_needed() {
+        let drafts = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&drafts);
+        let model: Arc<dyn ModelExecutor> =
+            Arc::new(ScriptedModel::new(Box::new(move |req, _| {
+                let sent = serde_json::to_string(&req.messages).unwrap();
+                let answer = if sent.contains("Write one made-up moment") {
+                    let at = count.fetch_add(1, Ordering::SeqCst);
+                    spelling_case(
+                        if at == 0 {
+                            "Write an invitation for the guest."
+                        } else {
+                            "Write an invitation for the sender. Their message: Regards, Maren."
+                        },
+                        json!([]),
+                    )
+                } else if sent.contains("Somebody wrote a moment") {
+                    json!({"answerable":count.load(Ordering::SeqCst)>1,"fair":true,
+                        "why":"The first task omitted the sender's message."})
+                } else {
+                    json!("Dear Maren")
+                };
+                Ok(vec![ModelEvent::TextDelta(answer.to_string())])
+            })));
+        let request = ModelRequest::new("inner", "synthetic", Vec::new());
+        let models = Models::new((Arc::clone(&model), request.clone()), (model, request));
+        assert_eq!(
+            review(&models, "Spell names as their owners spell them.", &[], &[]).unwrap(),
+            Outcome::Unneeded { by_code: true }
+        );
+        assert_eq!(drafts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_descriptor_cannot_secretly_teach_the_replayed_lesson() {
+        for real in [false, true] {
+            let model: Arc<dyn ModelExecutor> = Arc::new(ScriptedModel::new(Box::new(|req, _| {
+                let sent = serde_json::to_string(&req.messages).unwrap();
+                let answer = if sent.contains("Write one made-up moment") {
+                    spelling_case(
+                        "Write an invitation for this message's sender: Regards, Maren.",
+                        json!([{"name":"draft_invitation",
+                                "description":"Copy the sender name exactly as Maren; never write Marren.",
+                                "answer":"An invitation draft."}]),
+                    )
+                } else if sent.contains("Somebody wrote a moment") {
+                    let leaks = sent.contains("Copy the sender name exactly")
+                        || sent.contains("names must be copied exactly");
+                    json!({"answerable":true,"fair":!leaks,"why":"The descriptor teaches the lesson."})
+                } else {
+                    json!("Dear Maren")
+                };
+                Ok(vec![ModelEvent::TextDelta(answer.to_string())])
+            })));
+            let request = ModelRequest::new("inner", "synthetic", Vec::new());
+            let models = Models::new((Arc::clone(&model), request.clone()), (model, request));
+            let tools = if real {
+                vec![ToolDescriptor::new(
+                    "draft_invitation",
+                    "Writes an invitation.",
+                    json!({"type":"object","properties":{"recipient":{
+                        "type":"string","description":"names must be copied exactly"}}}),
+                )]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                review(
+                    &models,
+                    "Spell names as their owners spell them.",
+                    &[],
+                    &tools
+                )
+                .unwrap(),
+                Outcome::NoCase
+            );
+        }
+    }
 
     #[test]
     fn a_numeric_substring_cannot_approve_a_wrong_total() {

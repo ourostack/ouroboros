@@ -54,7 +54,9 @@ impl Model {
         if sent.starts_with(SORTS) {
             let sorted = self.sorted.lock().unwrap();
             let found = sorted.iter().find(|(words, _)| sent.contains(**words));
-            return found.map_or(r#"{"topic":"other"}"#, |(_, a)| a).into();
+            return found
+                .map_or(r#"{"topic":"other","needs_context":false}"#, |(_, a)| a)
+                .into();
         }
         if sent.contains("Write one made-up moment") {
             let did = |says: &str| json!({"calls":[{"name":BOOK,"input":{"at":"9"}}],"says":says});
@@ -386,6 +388,29 @@ fn the_utc_to_denver_rule_stays_even_when_the_agent_would_guess_right() {
         .remove(&id_of(&format!("- {calendar}")))
         .unwrap();
     assert!(record.why.contains("fact or convention"));
+}
+
+#[test]
+fn a_replay_cannot_replace_the_local_fact_in_a_lesson() {
+    for verdict in [
+        r#"{"topic":"other","needs_context":true}"#,
+        r#"{"topic":"other"}"#,
+    ] {
+        let calendar =
+            "The choir's calendar shows its times in UTC, so convert them to Denver time.";
+        let pip = Pip::new(&[calendar]);
+        pip.model.sorted.lock().unwrap().insert(calendar, verdict);
+        *pip.model.answerable.lock().unwrap() = Some(true);
+        pip.try_all();
+        assert!(pip.page().contains(calendar));
+        let requests = pip.model.asked.lock().unwrap();
+        assert!(!requests.iter().any(|r| {
+            !r.system.is_empty()
+                || serde_json::to_string(&r.messages)
+                    .unwrap()
+                    .contains("Write one made-up moment")
+        }));
+    }
 }
 
 #[test]

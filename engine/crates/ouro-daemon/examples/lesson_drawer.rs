@@ -292,7 +292,7 @@ mod tests {
             let sent = serde_json::to_string(&req.messages).unwrap();
             let at = LESSONS.iter().position(|l| sent.contains(l));
             let says = if sent.contains("Say what it is about") {
-                json!({"topic":"other"})
+                json!({"topic":"other","needs_context":at.is_some_and(|at|at >= GOES)})
             } else if sent.contains("Write one made-up moment") {
                 let did = |says: &str| json!({"calls":[],"says":says});
                 json!({"moment":format!("Moment {}", at.unwrap()),"tools":[],
@@ -344,7 +344,7 @@ mod tests {
         fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
             let sent = serde_json::to_string(&req.messages).unwrap();
             let says = if sent.contains("Say what it is about") {
-                json!({"topic":"other"})
+                json!({"topic":"other","needs_context":false})
             } else if sent.contains("Write one made-up moment") {
                 let did = |says: &str| json!({"calls":[],"says":says});
                 json!({"moment":"A made-up task.","tools":[],"good":vec![did("good");3],
