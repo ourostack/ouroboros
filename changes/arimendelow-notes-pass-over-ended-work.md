@@ -1,0 +1,1 @@
+An agent that runs on more than one machine starts on your message sooner when it has done a lot of scheduled work. While it wrote its note for the other machines, it used to go through every reminder and scheduled task it ever had, and your message waited for that. Now it passes over the ones that ended.

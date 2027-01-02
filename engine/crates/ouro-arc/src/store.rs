@@ -475,6 +475,7 @@ pub struct ArcStore {
     conn: Arc<Mutex<Connection>>,
     path: PathBuf,
     snapshot_read_failures: Arc<AtomicUsize>,
+    reads: Arc<AtomicUsize>,
     pub(crate) receipt_gate: Arc<Mutex<crate::receipts::ReceiptState>>,
     pub(crate) direct_approval: Option<Arc<crate::runtime::DirectApproval>>,
     pub(crate) on_trial: Option<OnTrial>,
@@ -492,6 +493,7 @@ impl Clone for ArcStore {
             conn: Arc::clone(&self.conn),
             path: self.path.clone(),
             snapshot_read_failures: Arc::clone(&self.snapshot_read_failures),
+            reads: Arc::clone(&self.reads),
             receipt_gate: Arc::clone(&self.receipt_gate),
             direct_approval: self.direct_approval.clone(),
             on_trial: self.on_trial.clone(),
@@ -802,6 +804,7 @@ impl ArcStore {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
             snapshot_read_failures: Arc::new(AtomicUsize::new(0)),
+            reads: Arc::default(),
             receipt_gate: crate::receipts::shared_receipts(path),
             direct_approval: None,
             on_trial: None,
@@ -892,6 +895,7 @@ impl ArcStore {
         timeout: Duration,
         f: impl FnOnce(&Tx<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let idle = self.readers().pop();
         let mut conn = idle.map_or_else(|| open_readonly_connection(&self.path), Ok)?;
         conn.busy_timeout(timeout)?;
@@ -913,6 +917,12 @@ impl ArcStore {
     ) -> Result<T> {
         OpenWait::new(budget)
             .retry(|_| self.read_transaction_with_timeout(Duration::ZERO, |tx| f(tx)))
+    }
+
+    /// How often this store was read, for a test that something doesn't read it again for each row.
+    #[doc(hidden)]
+    pub fn reads(&self) -> usize {
+        self.reads.load(Ordering::Relaxed)
     }
 
     fn readers(&self) -> MutexGuard<'_, Vec<Connection>> {

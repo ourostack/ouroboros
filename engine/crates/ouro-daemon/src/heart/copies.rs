@@ -1737,12 +1737,33 @@ impl Copies {
             );
             BTreeMap::new()
         });
-        let mut receipts = store.list_habit_receipts(None).map_err(err)?;
-        receipts.retain(|r| r.kind == "habit" && r.ran_at_ms >= since);
+        let mut receipts = store.habit_runs_since(since).map_err(err)?;
         for r in &mut receipts {
             r.summary.clear();
         }
         let mut tasks = store.list_scheduled_tasks().map_err(err)?;
+        // These turns are told of for a while after they ended too.
+        let told_after = |t: &ScheduledTask| {
+            let ran = t.last_run_ms.or(t.created_at_ms).unwrap_or_default();
+            (crate::heart::untold::is_turn(&t.id) || crate::heart::left::is_turn(&t.id))
+                && now.saturating_sub(ran) < FORGOTTEN
+        };
+        // The store is asked several things about each of them from here on, while a chat can be
+        // waiting for the repository. Nearly all there ever were have ended, and aren't told of.
+        {
+            let watches = monitors::all(store).map_err(err)?;
+            let state = lock(&self.state);
+            let theirs = state.peers.values().flat_map(|p| &p.note.tasks);
+            let theirs: HashSet<_> = theirs.map(|t| t.id.as_str()).collect();
+            tasks.retain(|t| {
+                t.enabled
+                    || matches!(t.status.as_str(), "active" | "running")
+                    || watches.get(&t.id).is_some_and(|m| !m.done)
+                    || theirs.contains(t.id.as_str())
+                    || t.id.starts_with(habit_pause::PREFIX)
+                    || told_after(t)
+            });
+        }
         let mut handed = HashMap::new();
         for task in tasks.iter().filter(|t| t.enabled && t.one_shot) {
             let Some(due) = task.next_run_ms.filter(|due| *due <= now) else {
@@ -1817,13 +1838,13 @@ impl Copies {
             };
             relay_answers.insert(send, outcome);
         }
-        let watches = monitors::kept_here(store, &tasks);
         let watching = monitors::watched(
             store,
             &self.place.bundle,
             &tasks,
             store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
         );
+        let watches = watching.iter().map(|w| w.id.clone()).collect();
         let command_watches = self.watches_to_tell().map_err(err)?;
         // A watch or a handed-off job is told of only by its own machine.
         let owned = crate::heart::hand_off::owned(store, &tasks).map_err(err)?;
@@ -1866,10 +1887,8 @@ impl Copies {
             // One that ended or was cancelled is told while another copy still has it open.
             tasks.retain(|t| {
                 let mut theirs = state.peers.values().flat_map(|p| &p.note.tasks);
-                let ran = t.last_run_ms.or(t.created_at_ms).unwrap_or_default();
                 matches!(t.status.as_str(), "active" | "running")
-                    || (crate::heart::untold::is_turn(&t.id) || crate::heart::left::is_turn(&t.id))
-                        && now.saturating_sub(ran) < FORGOTTEN
+                    || told_after(t)
                     || pauses.contains(habit_pause::pause_id(&t.id))
                     || t.status != "interrupted"
                         && theirs.any(|o| o.id == t.id && how_far(o) < how_far(t))

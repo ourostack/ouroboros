@@ -1804,6 +1804,30 @@ impl ArcStore {
         Ok(receipts)
     }
 
+    /// The receipts of habits' runs that began at `since_ms` or later, newest first.
+    pub fn habit_runs_since(&self, since_ms: u64) -> Result<Vec<HabitReceipt>> {
+        self.read_transaction(|tx| {
+            // Picked here, because there is one for each run there ever was.
+            let mut stmt = tx.conn().prepare(
+                "SELECT id, generation, body FROM habit_receipts
+                 WHERE json_extract(body, '$.ran_at_ms') >= ?1
+                   AND coalesce(json_extract(body, '$.kind'), 'habit') = 'habit'
+                 ORDER BY json_extract(body, '$.ran_at_ms') DESC, id DESC",
+            )?;
+            let mut rows = stmt.query([since_ms])?;
+            let mut runs = Vec::new();
+            while let Some(row) = rows.next()? {
+                let rec = Record {
+                    id: row.get(0)?,
+                    generation: row.get(1)?,
+                    body: serde_json::from_str(&row.get::<_, String>(2)?)?,
+                };
+                runs.extend(parse_receipt_record(rec));
+            }
+            Ok(runs)
+        })
+    }
+
     /// How many runs of `habit_id` a model has refused since one last ended normally, and when the
     /// first was. A run that failed or was stopped early neither counts nor ends the row. `None`
     /// when there is no such refusal.
@@ -2669,6 +2693,30 @@ mod tests {
                 crate::TurnStatus::Abandoned
             );
         }
+    }
+
+    #[test]
+    fn habit_runs_since_leaves_out_older_runs_and_other_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for (id, kind, at) in [
+            ("older", "habit", 9),
+            ("first", "habit", 10),
+            ("other", "scheduled_task", 11),
+            ("same-a", "habit", 12),
+            ("same-b", "habit", 12),
+        ] {
+            let run = HabitReceipt::new(id, "h", kind, at, "completed", 1, "", true);
+            store.record_habit_receipt(&run).unwrap();
+        }
+        let old =
+            json!({"id": "no-kind", "habit_id": "h", "ran_at_ms": 13, "outcome": "completed"});
+        store
+            .transaction(|tx| tx.put_record(KIND_HABIT_RECEIPTS, "no-kind", &old))
+            .unwrap();
+        let runs = store.habit_runs_since(10).unwrap();
+        let ids: Vec<_> = runs.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["no-kind", "same-b", "same-a", "first"]);
     }
 
     #[test]
