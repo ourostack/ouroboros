@@ -1828,7 +1828,7 @@ impl DaemonTools {
         let copies = told;
         if let Some(copies) = copies.filter(|_| !tried) {
             let key = &idempotency_key;
-            self.not_sent_by_a_copy(copies, ctx, &to, text, &said, key, |_| Ok(false))?;
+            self.not_sent_by_a_copy(copies, ctx, &to, &said, key, |_| Ok(false))?;
         }
         {
             let content = sent_content(&to, text);
