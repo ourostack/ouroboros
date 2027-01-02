@@ -207,7 +207,7 @@ static SAFETY: LazyLock<Regex> = LazyLock::new(|| {
 fn paragraphs(page: &str) -> Vec<Range<usize>> {
     let mut found: Vec<Range<usize>> = Vec::new();
     let mut open: Option<Range<usize>> = None;
-    let (mut at, mut fenced, mut gap) = (0, false, false);
+    let (mut at, mut fenced, mut gap, mut waiting) = (0, false, false, false);
     for line in page.split_inclusive('\n') {
         let (start, end) = (at, at + line.trim_end().len());
         at += line.len();
@@ -218,15 +218,19 @@ fn paragraphs(page: &str) -> Vec<Range<usize>> {
             continue;
         }
         let heading = !fenced && line.starts_with('#');
-        let goes_on =
-            fenced || indented || (!gap && !heading && !item(line)) || (fence && !gap && !heading);
+        let goes_on = fenced
+            || indented
+            || (!gap && !heading && !item(line) && !waiting)
+            || (fence && !gap && !heading && !waiting);
         if !goes_on || open.is_none() {
             found.extend(open.take());
+            waiting = false;
         }
         if !heading {
             let begun = open.as_ref().map_or(start, |open| open.start);
             open = Some(begun..end);
         }
+        waiting |= !fenced && heart::notes::waits(line);
         fenced ^= fence;
         gap = false;
     }
