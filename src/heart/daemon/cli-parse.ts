@@ -495,6 +495,8 @@ export function usage(): string {
     "  ouro sync [--agent <name>]",
     "  ouro doctor [--agent <name>] [--category <name>] [--strict] [--json]",
     "  ouro doctor [--agent <name>] [--probe] [--moved] [--sense <name>] [--json]",
+    "  ouro doctor [--all] [--tell <agent>] [--json]",
+    "  ouro doctor --agent <name> --in-hand <area> --owner <ref> --until <time> [--on <machine>]",
     "  ouro logs prune [--agent <name>]",
     "  ouro hatch [--agent <name>] [--human <name>] [--provider <provider>] [--answers <json-file>] [--secret-file <path>] [--no-chat]",
     "  ouro self-update [--unattended]",
@@ -3475,11 +3477,13 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
       const { agent } = extractAgentFlag(tail)
       throw new Error(`ouro doctor only checks, so nothing was changed. To fix what it finds, run: ouro repair${agent ? ` --agent ${shellArg(agent)}` : ""}`)
     }
+    const fleet = tail.find((word) => /^--(?:all|tell|in-hand|owner|until|on)(?:=|$)/.test(word))?.split("=")[0]
     const deeper = v2Only("doctor", tail)
-    if (deeper) {
+    if (fleet || deeper) {
       const beside = ["--category", "--strict"].find((flag) => tail.some((word) => word === flag || word.startsWith(`${flag}=`)))
-      if (beside) throw Object.assign(new Error(`${beside} is for Ouro's own checks, and --probe, --moved and --sense are for one agent's. Run: ouro doctor --agent <name> --probe`), { code: "usage" })
-      return parseV2Read(deeper, args)
+      if (beside) throw Object.assign(new Error(`${beside} is for Ouro's own checks, and --probe, --moved, --sense, --all, --tell and --in-hand are about agents. Run: ouro doctor --agent <name> --probe`), { code: "usage" })
+      if (fleet) return { ...parseV2Command(`doctor ${fleet}`, args), kind: "v2.run", fleet: true }
+      return parseV2Read(deeper!, args)
     }
     const json = tail.includes("--json")
     const hasCategoryFlag = tail.includes("--category")

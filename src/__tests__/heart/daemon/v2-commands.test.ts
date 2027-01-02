@@ -139,6 +139,20 @@ describe("commands ouro-v2 does", () => {
     expect(deps.runV2Command).toHaveBeenCalledWith("mcp updates", ["mcp", "updates", "friends", "--mode", "auto", "--bundle", path.join(bundlesRoot, "slugger.ouro")])
   })
 
+  it.each([
+    [["doctor", "--all", "--json"], "doctor --all", ["doctor", "--all", "--json"]],
+    [["doctor", "--all", "--tell", "slugger"], "doctor --all", ["doctor", "--all", "--tell", "slugger"]],
+    [["doctor", "--tell=slugger"], "doctor --tell", ["doctor", "--tell=slugger"]],
+    [["doctor", "--owner=ops/fix"], "doctor --owner", ["doctor", "--owner=ops/fix"]],
+    [["doctor", "--agent", "far", "--in-hand", "senses", "--owner", "ops/fix", "--until", "2099-01-31T18:00Z", "--on", "den"], "doctor --in-hand", ["doctor", "--in-hand", "senses", "--owner", "ops/fix", "--until", "2099-01-31T18:00Z", "--on", "den", "--agent", "far"]],
+    [["--agent", "far", "doctor", "--in-hand", "senses", "--owner", "ops/fix", "--until", "2099-01-31T18:00Z"], "doctor --in-hand", ["doctor", "--in-hand", "senses", "--owner", "ops/fix", "--until", "2099-01-31T18:00Z", "--agent", "far"]],
+  ])("asks about the whole fleet, picking no agent here, for %j", async (args, name, line) => {
+    const { deps, run } = cli(home({ butler: "v1", slugger: "v2", ada: "v2" }))
+    await run(...args)
+    expect(deps.runV2Command.mock.calls).toEqual([[name, line]])
+    await expect(run(...args, "--strict")).rejects.toMatchObject({ code: "usage" })
+  })
+
   it("leaves a line that names its own bundle as typed", async () => {
     const { deps, run } = cli(home({}))
     await run("sessions", "--bundle", "/x/a.ouro")
@@ -311,6 +325,7 @@ describe("commands ouro-v2 does", () => {
   it.each([
     ["no agent here", {}, ["obligations"], "no-agent", "No agent here runs on ouro-v2."],
     ["only v1 agents", { butler: "v1" }, ["sessions"], "no-agent", "No agent here runs on ouro-v2. For an agent on v1, run: ouro session list --agent <name>"],
+    ["several to move and one still on v1", { a: "v2", b: "v2", butler: "v1" }, ["migrate-arc"], "which-agent", "For an agent on v1, run: ouro migrate-arc --agent <name>"],
     ["several and no one to ask", { a: "v2", b: "v2", butler: "v1" }, ["obligations"], "which-agent", "a, b"],
     ["an unknown name", { slugger: "v2" }, ["obligations", "--agent", "slugge"], "no-agent", "There is no agent named slugge here. Agents here that run on ouro-v2: slugger."],
     ["a v1 agent", { butler: "v1", slugger: "v2" }, ["obligations", "--agent", "butler"], "needs-v2", "butler runs on v1. Agents here that run on ouro-v2: slugger."],

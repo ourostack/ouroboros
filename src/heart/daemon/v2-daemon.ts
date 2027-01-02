@@ -195,7 +195,7 @@ function suggestsFor(args: string[]): SaysOuro | undefined {
   if (NOT_ITS_OWN.test(args.slice(0, 2).join(" "))) return undefined
   const bundle = args.includes("--bundle") ? args[args.indexOf("--bundle") + 1] : undefined
   const agent = bundle ? path.basename(bundle, ".ouro") : ""
-  return { agent, errorsOnly: !SUGGESTS.has(args[0]!) || agent === "" || args.includes("--json") }
+  return { agent, errorsOnly: !SUGGESTS.has(args[0]!) || (agent === "" && args[0] !== "doctor") || args.includes("--json") }
 }
 
 /**

@@ -208,6 +208,7 @@ describe("ouro a2a relay", () => {
     fs.writeFileSync(path.join(root, "bundle-meta.json"), JSON.stringify({ runtimeVersion: "1.0.0" }))
     const v1 = relay(0)
     await expect(v1.run("leave", "--agent", "ada")).rejects.toMatchObject({ code: "needs-v2" })
+    await expect(v1.run("leave", "--agent", "nobody")).rejects.toMatchObject({ code: "no-agent" })
     expect(v1.runA2AProgram).not.toHaveBeenCalled()
   })
 

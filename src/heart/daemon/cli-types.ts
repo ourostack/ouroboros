@@ -92,7 +92,7 @@ export type OuroCliCommand =
   | { kind: "voice.leave"; agent?: string }
   | { kind: "voice.status"; agent?: string }
   | { kind: "session.list"; agent?: string; json?: boolean }
-  | { kind: "v2.run"; name: string; args: string[]; agent?: string }
+  | { kind: "v2.run"; name: string; args: string[]; agent?: string; /** About the agents this computer's fleet file lists, wherever they run: ouro-v2 finds them by name. */ fleet?: true }
   | { kind: "v2.read"; name: string; args: string[]; agent?: string }
   | { kind: "v2.keep"; name: string; args: string[]; agent?: string }
   | { kind: "mailbox.action"; action: import("../letters/doors").MailboxActionId; input: Record<string, unknown>; agent?: string; json?: true; dryRun?: true }

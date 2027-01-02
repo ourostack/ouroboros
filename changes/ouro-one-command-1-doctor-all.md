@@ -1,0 +1,4 @@
+- `ouro doctor --all` checks every agent your fleet file lists, wherever it runs. Before, it ignored `--all` and checked only this computer. `--tell <agent>` and `--in-hand <area>` work in `ouro` too.
+- `ouro a2a relay` says so when there is no agent of that name, and tells an agent with no key to run `ouro connect a2a`.
+- An agent on v1 now needs an approval to run `ouro doctor` with `--tell` or `--in-hand` from its shell, because those message an agent or record who has a problem.
+- `ouro migrate-arc` says how to name an agent still on v1 when several agents are already on v2.
