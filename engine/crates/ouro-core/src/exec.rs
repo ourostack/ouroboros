@@ -2797,17 +2797,21 @@ impl ModelFallback {
         label
     }
 
-    /// Whether it may go on with a turn that stopped: `model` is still the one it stands in for, and
-    /// it isn't among those who may `never` stand in, however their ids are written.
-    pub(crate) fn may_go_on(&self, model: &str, never: &[String]) -> bool {
-        let same = |a: &str, b: &str| model_name(a) == model_name(b);
-        same(&self.from, model) && !never.iter().any(|never| same(never, &self.to))
+    /// This as it goes on with a turn that stopped, if it may: `model` is still the one it stands in
+    /// for. Nobody among those who may `never` stand in is asked, however their ids are written.
+    pub(crate) fn going_on(mut self, model: &str, never: &[String]) -> Option<Self> {
+        let plain = |id: &str| (model_name(id).to_ascii_lowercase()).replace(['.', ' '], "-");
+        let same = |a: &str, b: &str| plain(a) == plain(b);
+        let may = |to: &String| !never.iter().any(|never| same(never, to));
+        self.then.retain(may);
+        (same(&self.from, model) && may(&self.to)).then_some(self)
     }
 
     /// Who a model that stands in is told it is: all of [`Self::note`] that is only for that model.
+    /// It has the note's own opening, so that a quote of the rest isn't taken for it.
     pub fn who(&self) -> String {
         let (to, from) = (model_name(&self.to), model_name(&self.from));
-        format!("You are {to}, standing in for {from}")
+        format!("[harness: who is answering] You are {to}, standing in for {from}")
     }
 
     /// What the model that stands in is told, with what the turn said and did `before` it.
@@ -2820,7 +2824,7 @@ impl ModelFallback {
             .map(TriedModel::describe_with_notice)
             .collect();
         format!(
-            "[harness: who is answering] {who}, this agent's usual model, until this turn ends. \
+            "{who}, this agent's usual model, until this turn ends. \
              What happened: the model provider's safety check stopped this turn. Tried so far: {tried}. The request reached you as it was. \
              Whoever reads your answer gets a line with it that says who answered and why, so leave that out. \
              {before} Judge the request yourself, as you would any other.",

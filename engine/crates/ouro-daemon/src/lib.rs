@@ -7407,6 +7407,7 @@ impl Daemon {
         if live.agent.outward != configured.outward
             || live.agent.inner != configured.inner
             || live.agent.provider_fallback != configured.provider_fallback
+            || live.agent.never_stand_in != configured.never_stand_in
         {
             self.apply_lane_edit(&live, &configured, now);
         }

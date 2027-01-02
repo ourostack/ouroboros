@@ -2026,6 +2026,9 @@ fn a_stand_in_keeps_the_turn_through_a_restart_unless_it_may_not_or_cannot() {
         asked(to(&from), &["claude-opus-5"], done()),
         [from.as_str()]
     );
+    let mut kimi = to(&from);
+    kimi.as_mut().unwrap().to = "kimi-k3.1-pro".into();
+    assert_eq!(asked(kimi, &["Kimi-K3-1-Pro"], done()), [from.as_str()]);
     // The agent has another model now.
     assert_eq!(asked(to("model-before"), &[], done()), [from.as_str()]);
     // Out of reach now, it would otherwise end every try of this turn.
@@ -2034,6 +2037,43 @@ fn a_stand_in_keeps_the_turn_through_a_restart_unless_it_may_not_or_cannot() {
         Ok(say("Done.")),
     ];
     assert_eq!(asked(to(&from), &[], gone), [MODELS[1], from.as_str()]);
+}
+
+#[test]
+fn who_is_asked_after_a_stand_in_depends_on_why_it_gave_no_answer() {
+    let at = |n| match blocked_at(n) {
+        Err(ModelError::RefusedForNow { fallback, .. }) => *fallback,
+        _ => unreachable!(),
+    };
+    let refused_for_now = |n| ModelError::RefusedForNow {
+        category: "cyber".into(),
+        fallback: Box::new(at(n)),
+    };
+    let missing = ModelError::SignInMissing {
+        provider: "acme".into(),
+        why: "none".into(),
+    };
+    let refused = ModelError::SignInRefused {
+        provider: None,
+        why: "401".into(),
+    };
+    for error in [
+        ModelError::Refused("cyber".into()),
+        ModelError::Cancelled,
+        missing,
+        refused,
+        // It names the one that was just asked, and one before it.
+        refused_for_now(2),
+        refused_for_now(1),
+    ] {
+        let why = format!("{error:?}");
+        assert_eq!(at(2).after(error), None, "{why}");
+    }
+    assert_eq!(at(1).after(refused_for_now(2)), Some(at(2)));
+    let gone = || ModelError::Unavailable("gone".into());
+    let next = at(1).after(gone()).unwrap();
+    assert_eq!((next.to.as_str(), next.tried.len()), (MODELS[2], 2));
+    assert_eq!(at(MODELS.len() - 1).after(gone()), None, "nobody is left");
 }
 
 /// Its first words may be on their screen, and the agent's own model would write on from there.

@@ -6280,17 +6280,15 @@ fn still_stands_in(
 ) -> StandIn {
     let steps = crate::effort::turn_steps(history, dctx.turn_start, cfg.goes_on.as_ref());
     let last = steps.into_iter().rfind(|m| m.role == Role::Assistant)?;
-    let to = last.stand_in.as_deref()?;
-    if !to.may_go_on(&cfg.model, &cfg.never_stand_in) {
-        return None;
-    }
+    let to = last.stand_in.as_deref()?.clone();
+    let to = to.going_on(&cfg.model, &cfg.never_stand_in)?;
     let blocked = Blocked {
         category: to.tried.first()?.outcome.clone(),
         at_ms: deps.clock.now_ms(),
         before: turn_so_far(deps, cfg, history, dctx.turn_start).told(false),
         restored: true,
     };
-    Some((to.clone(), blocked))
+    Some((to, blocked))
 }
 
 /// What the turn has already said and done.
