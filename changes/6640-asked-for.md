@@ -1,0 +1,1 @@
+When somebody asks for more on work that already has a card, and the ask is handed off as a job for that card, the job is now told to put their words under the card's `## Asked for`. What is still open then ranks as something a person asked for.

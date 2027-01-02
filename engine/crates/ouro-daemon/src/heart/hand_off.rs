@@ -30,7 +30,7 @@ use crate::heart::scheduler::resolve_task_trust;
 use crate::proprioception::card_words::CardDesks;
 use ouro_arc::{
     ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask,
-    TASK_PAUSED, TASK_WATCHING,
+    TASK_PAUSED, TASK_WATCHING, format_iso8601_utc,
 };
 use ouro_core::exec::{Answering, UnderWay};
 use ouro_core::redact::SecretRedactor;
@@ -1222,6 +1222,30 @@ fn start(
     let tool = tool_for(input, ctx, tools)?;
     let asker = ouro_hands::chat_of(Some(store), ctx);
     let asked = host.and_then(|host| who_asked(host, &asker, answer_to.as_ref(), ctx.trust));
+    let desk = bundle_root.filter(|root| desk_roots(root).iter().any(|(_, desk)| desk.is_dir()));
+    let live_cards = |root: &Path, text: &str| {
+        let named = CardDesks::read(root).named(text, []);
+        let live = named.into_iter().filter(|id| is_card(root, id));
+        live.map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let plan = part_of.unwrap_or_default();
+    let cards = desk.map(|root| live_cards(root, &format!("{plan}\n{job}")));
+    // The brief may name other cards too, and the ask is on this one.
+    let its_card = desk.map(|root| live_cards(root, plan));
+    // A guest's job has no desk to put them on.
+    let theirs = words
+        .zip(its_card)
+        .filter(|(_, cards)| !cards.is_empty() && !ctx.trust.is_guest())
+        .map(|(words, cards)| {
+            let sent_ms = asked.as_ref().map(|(_, message)| message.sent_at);
+            on_card(
+                words,
+                &cards,
+                sent_ms.filter(|at| *at > 0).unwrap_or(now_ms),
+            )
+        });
     let made = format!("{PREFIX}{now_ms}-{}", random_hex(&OsRng, 4));
     let mut ids = Vec::new();
     let mut rows = Vec::new();
@@ -1250,6 +1274,13 @@ fn start(
         }
         if let Some(words) = words {
             prompt.push_str(&format!("What they asked, in their words:\n{words}\n"));
+        }
+        // One try is enough to put them there, and a coding tool can't reach the desk.
+        if let (Some(theirs), None, 1) = (&theirs, &tool, nth) {
+            prompt.push_str(&format!(
+                "Before you start: {theirs} Do the same with anything more they ask while you \
+                 work.\n"
+            ));
         }
         if let Some(by) = text(input, "by") {
             prompt.push_str(&format!("Wanted by: {by}\n"));
@@ -1347,18 +1378,15 @@ fn start(
         (None, Some(_)) => "to be told to the person where they asked",
         (None, None) => "in a turn of your own, since `answer_to` names no chat",
     };
-    let desk = bundle_root.filter(|root| desk_roots(root).iter().any(|(_, desk)| desk.is_dir()));
-    let cards = desk.map(|root| {
-        let named =
-            CardDesks::read(root).named(&format!("{}\n{job}", part_of.unwrap_or_default()), []);
-        let live = named.into_iter().filter(|id| is_card(root, id));
-        live.map(|id| format!("`{id}`"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    });
     let placed = match cards {
         Some(cards) if !cards.is_empty() => {
-            format!(" Its brief and its result name the card it is for: {cards}.")
+            let yours = theirs.filter(|_| tool.is_some()).map(|theirs| {
+                format!(" The coding tool can't reach your desk, so do this yourself now: {theirs}")
+            });
+            format!(
+                " Its brief and its result name the card it is for: {cards}.{}",
+                yours.unwrap_or_default()
+            )
         }
         // A guest's chat has no desk to put it on.
         Some(_) if words.is_some() && !ctx.trust.is_guest() => {
@@ -1384,6 +1412,26 @@ fn start(
         done["not_started"] = json!(not_started);
     }
     Ok(done)
+}
+
+/// What puts a person's `words` of `at_ms` on the card among `cards` that a job is part of. Desk
+/// takes up first what somebody asked for, and knows it only by the open items of that section.
+/// Whether words ask for anything takes a reader, so whoever is told this decides.
+fn on_card(words: &str, cards: &str, at_ms: u64) -> String {
+    let at = format_iso8601_utc(at_ms);
+    let (day, time) = (&at[..10], &at[11..16]);
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!(
+        "what they ask has to stand on the card this is part of ({cards}), or whatever is left of \
+         it waits as if nobody asked. Read that card's `## Asked for`. If their words ask for \
+         something and aren't there yet, add this line at the end of that section, making the \
+         section if there is none, with `task_update` and its `replace_section`. That replaces \
+         the whole section, so give it all that stands there too, without the heading. Then read the card again to see \
+         that the line is there.\n\
+         - [ ] {day} {time} UTC: \"{words}\"\n\
+         Words that only talk something over, or ask how it stands, add nothing. Tick a line \
+         (`- [x]`) only once everything it asks is done."
+    )
 }
 
 /// Who asked for what `asker` hands off at `trust`, and in which thread its answer goes.
