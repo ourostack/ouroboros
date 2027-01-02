@@ -14,7 +14,7 @@ use crate::control::ControlIntent;
 use crate::relay;
 use crate::runner::TurnReply;
 use ouro_arc::{InboundEvent, InboundOutcome};
-use ouro_core::telemetry::Level;
+use ouro_core::telemetry::{BeforeReady, Level};
 use ouro_sense_sdk::{ContentBlock, InboundParams, OutboundKind};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
@@ -327,6 +327,7 @@ impl Host {
             ask_again: false,
             unknown: false,
             overheard: None,
+            before: BeforeReady::default(),
         });
         true
     }

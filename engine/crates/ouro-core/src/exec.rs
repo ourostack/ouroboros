@@ -796,6 +796,8 @@ struct TurnSignals {
     taken_at: std::sync::OnceLock<Instant>,
     /// How long of the time since then went on telling the `friends` server.
     told_friends: std::sync::OnceLock<Duration>,
+    /// What it waited for before its host took it up.
+    before_ready: std::sync::OnceLock<crate::telemetry::BeforeReady>,
     cancelled: AtomicBool,
     /// Cancelled while the turn itself went on. Cancelling the turn later doesn't undo it.
     dropped: AtomicBool,
@@ -1628,6 +1630,15 @@ impl CancelToken {
 
     pub fn told_friends(&self) -> Option<Duration> {
         self.0.root().told_friends.get().copied()
+    }
+
+    /// Says what the turn waited for before its host took it up.
+    pub fn set_before_ready(&self, before: crate::telemetry::BeforeReady) {
+        let _ = self.0.root().before_ready.set(before);
+    }
+
+    pub fn before_ready(&self) -> Option<crate::telemetry::BeforeReady> {
+        self.0.root().before_ready.get().copied()
     }
 
     pub fn cancel(&self) {

@@ -284,10 +284,13 @@ impl Host {
                     say = Say::Act;
                 }
                 if say == Say::Act {
-                    let let_go = Job {
+                    let mut let_go = Job {
                         ask_again: false,
                         ..job.clone()
                     };
+                    let now = self.inner.clock.instant();
+                    let held = now.saturating_duration_since(job.at);
+                    let_go.before.held_ms += held.as_millis() as u64;
                     let same_chat = |held: &&Job| {
                         conv_key(&held.params.transport, &held.params.conversation_id) == chat
                     };
