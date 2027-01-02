@@ -26,10 +26,13 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 /// How long each answer may take before the turn goes on without the list. Chosen 2 January 2027 by
-/// the agent building this: half of 400 first answers took under 1.3 s, which nobody waits for, and
-/// the slowest of 12 lists 9.2 s, which the person does. A guess at what a slow one needs.
+/// the agent building this: half of 400 first answers took under 1.3 s, which nobody waits for. Of 18
+/// lists, 17 took under 10 s. The other, a backup model's after the first was rate limited, was cut
+/// off at the 20 s it then had, and the answer left out five of twelve things. They have a first word
+/// by then, and an answer that leaves things out costs them another ask. 45 is a guess at what a slow
+/// one needs.
 const ASKING: Duration = Duration::from_secs(20);
-const LISTING: Duration = Duration::from_secs(20);
+const LISTING: Duration = Duration::from_secs(45);
 
 /// How often a turn that waits for the list looks whether it was stopped. A guess: soon enough that
 /// nobody notices.

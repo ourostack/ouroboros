@@ -178,7 +178,7 @@ pub trait Remind: std::fmt::Debug + Send + Sync {
 pub trait Brings: std::fmt::Debug + Send + Sync {
     /// `result`, of a message that reached them, with what there is to read added, or `None` when
     /// there is nothing. Asked once every call beside the message has run, so it may take a while,
-    /// but not past `cancel`.
+    /// but not past `cancel`. A `rest` beside the message runs only when there is nothing.
     fn with(&self, result: &str, cancel: &CancelToken) -> Option<String>;
 }
 
@@ -8384,6 +8384,10 @@ const NOT_RESTED: &str = "a call beside this one failed or waited for an approva
                           while they ran, so the turn goes on and you can read it. Call rest again \
                           to end it";
 
+/// Why a `rest` beside a message didn't end the turn: the message brought back something to read.
+const MORE_TO_READ: &str = "the result of the message you just sent has something you hadn't read, so \
+                            the turn goes on and you can read it. Call rest again to end it";
+
 /// Why a `rest` in answer to the request for a word didn't end a turn that has read news.
 const NO_WORD: &str = "this call sent nothing and didn't end the turn: you were only asked for a \
                        word, and what another of your sessions handed you is the next thing. If \
@@ -9048,6 +9052,15 @@ fn process_calls(
         }
         if is_rest(&calls[i]) && no_word {
             skipped(calls, i, &mut results, NO_WORD);
+            break;
+        }
+        // Before it runs: a rest is recorded once a turn, so a second one would fail.
+        if is_rest(&calls[i])
+            && !hangs_up(&calls[i])
+            && let (Some(brings), Some(w)) = (&cfg.brings, &cfg.waiting)
+            && bring(brings.as_ref(), w, calls, &mut results, deps.cancel)
+        {
+            skipped(calls, i, &mut results, MORE_TO_READ);
             break;
         }
         let mut group: Vec<Prepared> = Vec::new();
