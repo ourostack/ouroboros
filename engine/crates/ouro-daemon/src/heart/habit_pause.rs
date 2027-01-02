@@ -45,6 +45,14 @@ impl Drop for Review {
     }
 }
 
+pub(super) fn review_token(arc: &ArcStore, task: &str) -> Option<String> {
+        REVIEWS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&super::monitors::turn_key(arc, task))
+            .cloned()
+}
+
 pub(crate) fn is_question(key: &str) -> bool {
     key.strip_prefix("scheduled:")
         .is_some_and(|s| s.starts_with(PREFIX))
