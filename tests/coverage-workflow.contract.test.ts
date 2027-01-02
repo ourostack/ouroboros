@@ -37,8 +37,11 @@ describe("coverage workflow contract", () => {
     // These take a machine only to report a failure, and this one comes sooner.
     const reportsOnly = (job: string) => job.includes("runs-on: ubuntu-24.04-arm\n")
 
+    // A release's builds ask for it in their list of systems. What keeps each of them off pull requests is the test below.
+    const releases = ["build-binaries", "check-binaries", "build-container", "caches"].map((name) => `rust-v2-release.yml ${name}`)
+
     const pullRequestsInTheLine = everyJob
-      .filter(({ job }) => !onlyOnPush.test(job))
+      .filter(({ name, job }) => !onlyOnPush.test(job) && !releases.includes(name))
       .filter(({ job }) => job
         .replace(queueAndMain, "")
         .replace(/github\.event_name == 'merge_group' && [^|\n]*\|\|/, "")
@@ -61,6 +64,24 @@ describe("coverage workflow contract", () => {
       "rust-v2-sim.yml sim-and-eval", // this and the next ask for ubuntu-24.04, which comes sooner
       "rust-v2-sim.yml lived-in",
     ])
+  })
+
+  it("builds a release, ahead and after the merge, in the line that no pull request joins", () => {
+    const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2-release.yml"), "utf8")
+    const job = (name: string) => workflow.split(`\n  ${name}:\n`)[1].split(/\n {2}[a-z]/)[0]
+
+    // `ahead` stops waiting for the queue's build after 20 minutes, and on a busy morning pull requests' line took 31.
+    const inPullRequestsLine = workflow.split("\njobs:\n")[1].split(/^(?= {2}[a-z][\w-]*:\n)/m)
+      .filter((text) => text.includes("ubuntu-latest") && !/^\s*# .*ubuntu-latest/m.test(text))
+      .map((text) => text.trim().split(":")[0])
+    expect(inPullRequestsLine).toEqual(["pr-dry-run"])
+    expect(job("build-binaries")).toContain("{ runner: ubuntu-26.04, target: x86_64-unknown-linux-gnu }")
+
+    // None of them ever runs on a pull request.
+    for (const name of ["build-binaries", "build-container"]) expect(job(name)).toMatch(/^ {4}if: .* && github\.event_name != 'pull_request' && /m)
+    expect(job("check-binaries")).toContain("needs.build-binaries.result != 'skipped'")
+    expect(job("caches")).toContain("needs.ahead.outputs.libraries == 'changed'")
+    expect(job("ahead")).toContain("if: github.event_name == 'push'\n")
   })
 
   it("starts the coverage shards without waiting for another job, and every step but the first asks whether they're needed", () => {
