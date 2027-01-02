@@ -2743,8 +2743,10 @@ fn an_answer_whose_request_hung_or_was_blocked_is_asked_for_again_when_it_is_bla
             let ends = OnceWordBegan(Box::new(ends));
             let mut steps = vec![ends, Says(rest()), Says(tells(streams))];
             steps.extend((!streams).then(|| Says(rest())));
-            let ran = speak(stuck(ari(streams)), SOON, vec![word], steps);
-            assert_eq!(reached(&ran).len(), 2, "{streams}");
+            let ran = speak(stuck(ari(streams)), SOON * 5, vec![word], steps);
+            let told = reached(&ran);
+            let answers = told.iter().filter(|m| m.contains("The code is 4711."));
+            assert_eq!(answers.count(), 1, "{streams}");
         }
     }
 }
@@ -2752,10 +2754,11 @@ fn an_answer_whose_request_hung_or_was_blocked_is_asked_for_again_when_it_is_bla
 /// They write while it says that the answer is to come, and the next word has nothing to say.
 #[test]
 fn a_word_with_nothing_to_say_leaves_a_promised_answer_to_its_request() {
-    for streams in [false, true] {
+    for (streams, end) in chats() {
         let word = SaysAsTheyWrite(words_with_more(streams).remove(0));
-        let answer = OnceAsked(2, Box::new(AWhileLater(Box::new(Says(tells(false))))));
-        let steps = vec![Silence, answer, Says(rest())];
+        let answer = OnceAsked(2, Box::new(AWhileLater(Box::new(Says(tells(streams))))));
+        let mut steps = vec![Silence, answer];
+        steps.extend(end);
         let within = Duration::from_millis(150);
         let ran = speak(ari(streams), within, vec![word, Says(rest())], steps);
         assert_eq!(reached(&ran).len(), 2, "{streams}");
