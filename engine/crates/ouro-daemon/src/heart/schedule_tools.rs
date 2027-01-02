@@ -1347,7 +1347,12 @@ impl ScheduleTools {
                 "If it waits for a yes, that question stays open: {e}"
             ));
         }
-        if let Some(job) = job {
+        if hand_off::of(&self.store, id).is_some() {
+            payload["job"] = json!(
+                "Any command it was running has been told to end. What was done before that \
+                 stays, and one it left in the background still runs."
+            );
+        } else if let Some(job) = job {
             payload["job"] = json!(job);
         } else if let Some(copies) = copies {
             // The same answer as when that machine is asked, before its note brings the task here.

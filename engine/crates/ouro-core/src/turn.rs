@@ -7973,6 +7973,7 @@ struct Prepared {
     call: ToolCall,
     /// `Ok` runs the call; `Err` settles it with that error and runs nothing.
     action: Result<Cleared, String>,
+    cannot_undo: bool,
     /// Context the pre-tool hooks added, delivered with the call's result.
     context: Vec<String>,
 }
@@ -7994,6 +7995,7 @@ fn preflight(
         return Gate::Ready(Prepared {
             call: original.clone(),
             action: Err(why),
+            cannot_undo: false,
             context: Vec::new(),
         });
     }
@@ -8007,6 +8009,7 @@ fn preflight(
         return Gate::Ready(Prepared {
             call,
             action: Err(format!("blocked by hook: {reason}")),
+            cannot_undo: false,
             context,
         });
     }
@@ -8028,6 +8031,7 @@ fn preflight(
     Gate::Ready(Prepared {
         call,
         action,
+        cannot_undo: desc.is_some_and(ToolDescriptor::cannot_undo),
         context,
     })
 }
@@ -8080,6 +8084,7 @@ fn execute_group(
                 };
                 cancel.beat();
                 let handle = cancel.for_call(*cleared == Cleared::Granted);
+                let _under_way = cancel.in_tool(&member.call, member.cannot_undo);
                 let work = || tools.execute_cancellable(&member.call, &ctx, &handle);
                 let out = if approved {
                     // Its panic fails the turn, and the replay says nobody knows what it did.
@@ -8570,7 +8575,9 @@ fn process_calls(
             } else {
                 Err("denied by the approver".to_string())
             };
+            let desc = descriptors.iter().find(|d| d.name == call.name);
             group.push(Prepared {
+                cannot_undo: desc.is_some_and(ToolDescriptor::cannot_undo),
                 call,
                 action,
                 context: Vec::new(),

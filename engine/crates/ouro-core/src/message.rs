@@ -1105,6 +1105,18 @@ impl ToolDescriptor {
         self.effect != Effect::Read && !(self.takes_repeatable && input[REPEATABLE] == true)
     }
 
+    /// Whether nothing may take back what a call did. An MCP server doesn't say whether what it
+    /// changes can be changed back.
+    pub fn cannot_undo(&self) -> bool {
+        match self.effect {
+            Effect::Read => false,
+            Effect::Write => {
+                self.mcp_origin.is_some() || ["send_message", "voice_call"].contains(&&*self.name)
+            }
+            Effect::Consequential => true,
+        }
+    }
+
     pub fn with_effect(mut self, effect: Effect, confirm: bool) -> Self {
         self.effect = effect;
         self.confirm = confirm;

@@ -5838,6 +5838,8 @@ def scenario_ae(ctx: Context) -> ScenarioResult:
         w.model.add_rule("job", when_user_says(in_job), Reply(tool_name="shell", tool_args={
             "command": f"touch '{began}'; while [ ! -e '{sorted_}' ]; do sleep 0.2; done; "
                        f"echo {result}", "timeout_ms": 600_000}))
+        # Whether their question means the job should wait (`ouro-daemon`'s `wait_check`).
+        w.model.add_rule("wait-check", when_user_says('"they_just_wrote"'), Reply(text="GO_ON"))
         w.model.add_rule("job-done", when_tool_returns(result), Reply(text="412 photos sorted."))
         w.model.add_rule("news", when_user_says("A job you handed off is over"), Reply(
             tool_name="send_message", tool_args={**to, "text": last}))
@@ -5881,6 +5883,8 @@ def scenario_ae(ctx: Context) -> ScenarioResult:
                 f"of hand_off and shell, the chat's two turns held {held}")
         r.check("the_result_is_told_once", done and sees == [on_it, note, last],
                 f"they saw {sees!r}")
+        r.check("asked_once_if_it_should_wait", rules.count("wait-check") == 1,
+                f"the model calls were {rules!r}")
     return r
 
 

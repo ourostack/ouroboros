@@ -712,6 +712,26 @@ struct Paused {
     before: Duration,
     /// How many times the commands then under way were stopped.
     stops: u64,
+    /// The calls under way, by number, and how many there ever were.
+    calls: Vec<(u64, UnderWay)>,
+    begun: u64,
+}
+
+/// A tool call that runs now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnderWay {
+    pub name: String,
+    pub input: Value,
+    pub cannot_undo: bool,
+}
+
+/// A call under way, until it is dropped ([`CancelToken::in_tool`]).
+pub(crate) struct InTool(Arc<Pause>, u64);
+
+impl Drop for InTool {
+    fn drop(&mut self) {
+        self.0.state().calls.retain(|(n, _)| *n != self.1);
+    }
 }
 
 impl Pause {
@@ -739,6 +759,12 @@ impl Pause {
         if let Some(since) = state.since.take() {
             state.before += since.elapsed();
         }
+    }
+
+    /// The calls under way in all it freezes, oldest first.
+    pub fn under_way(&self) -> Vec<UnderWay> {
+        let state = self.state();
+        state.calls.iter().map(|(_, call)| call.clone()).collect()
     }
 
     /// Ends the commands under way, frozen or not. What the turn does next is up to it.
@@ -1135,6 +1161,22 @@ impl CancelToken {
 
     pub fn is_paused(&self) -> bool {
         self.pause().is_some_and(|(pause, _)| pause.is_paused())
+    }
+
+    /// Has the turn's [`Pause`], if it heeds one, list `call` while it runs.
+    pub(crate) fn in_tool(&self, call: &ToolCall, cannot_undo: bool) -> Option<InTool> {
+        let (pause, _) = self.pause()?;
+        let mut state = pause.state();
+        state.begun += 1;
+        let n = state.begun;
+        let call = UnderWay {
+            name: call.name.clone(),
+            input: call.input.clone(),
+            cannot_undo,
+        };
+        state.calls.push((n, call));
+        drop(state);
+        Some(InTool(Arc::clone(pause), n))
     }
 
     /// How long the turn has been paused: no deadline of its counts that time.
