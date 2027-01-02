@@ -244,7 +244,7 @@ impl Copies {
                     // came back to the agent, and nothing here says which.
                     Ok(None) => {
                         let over = |turn: &String| {
-                            let turn = self.store.turn_attempt(turn).ok().flatten();
+                            let turn = self.store.poll_turn_attempt(turn).ok().flatten();
                             turn.is_none_or(|t| {
                                 !matches!(t.status, TurnStatus::Pending | TurnStatus::Running)
                             })

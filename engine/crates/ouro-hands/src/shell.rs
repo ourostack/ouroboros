@@ -357,6 +357,17 @@ impl ShellTools {
         if let Some(ms) = ouro_core::given(a, "timeout_ms").and_then(Value::as_u64) {
             spec = spec.timeout_ms(ms.clamp(1, cap_ms(self.spec.limits.timeout_ms)));
         }
+        let in_background = a
+            .get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let key = ctx.action_key.as_deref();
+        let planned = key.and_then(|key| key.strip_prefix(START_AS));
+        if monitor.is_some() || in_background {
+            self.jobs
+                .wait_for_database(planned.is_some(), cancel)
+                .map_err(|e| e.to_string())?;
+        }
         if let Some(monitor) = monitor {
             let id = self
                 .jobs
@@ -384,12 +395,7 @@ impl ShellTools {
                 Err(e) => Err(watch_failure(&id, &e, self.jobs.kill_if_running(&id))),
             };
         }
-        if a.get("background")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            let key = ctx.action_key.as_deref();
-            let planned = key.and_then(|key| key.strip_prefix(START_AS));
+        if in_background {
             let id = self
                 .jobs
                 .start_as(planned, &spec, command, &cwd, ctx)

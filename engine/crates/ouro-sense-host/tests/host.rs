@@ -1,5 +1,5 @@
 use crate::common::*;
-use ouro_arc::{SideEffectStatus, TurnStatus};
+use ouro_arc::{ArcStore, SideEffectStatus, TurnStatus};
 use ouro_core::exec::{CancelToken, Clock, ManualClock, ModelError, SystemClock, Trust};
 use ouro_mind::testing::{RecordingTools, ScriptedModel};
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
@@ -2669,6 +2669,50 @@ fn a_pause_during_the_write_before_a_send_holds_it() {
     send().unwrap();
     assert_eq!(rec.texts(), ["ping"]);
     client.shutdown();
+}
+
+#[test]
+fn a_send_the_busy_database_stops_says_so_and_goes_out_once_when_tried_again() {
+    let rig = rig_with(echo_runner(), |_| {});
+    let (_client, rec) = connected(&rig, text_caps());
+    let send = |key| rig.host.send_proactive("chat", "conv-1", "hello", key);
+    let item = ouro_sense_host::relay::Handed {
+        from: "cli:elsewhere",
+        text: "hello",
+        in_reply_to: None,
+        key: "pro-1",
+    };
+    let other = ArcStore::open_bundle(rig.dir.path()).unwrap();
+    let (handed, sent) = other
+        .transaction(|_| {
+            Ok((
+                rig.host.relay("chat", "conv-1", &item, Trust::Family),
+                send("pro-1").unwrap_err(),
+            ))
+        })
+        .unwrap();
+    // With no turn running in the chat there is nothing to hand over, and seeing that takes no
+    // write, so it isn't held up.
+    assert_eq!(
+        handed.unwrap(),
+        ouro_sense_host::relay::Relayed::NoRunningTurn
+    );
+    assert!(sent.contains("Nothing was sent"), "{sent}");
+    assert!(sent.contains("database is locked"), "{sent}");
+    assert!(rec.texts().is_empty());
+    // The same call again, and then once more.
+    for _ in 0..2 {
+        send("pro-1").unwrap();
+    }
+    assert_eq!(rec.texts(), ["hello"]);
+    // Once a try is on record, a later refusal never says that nothing went out.
+    let again = rig
+        .host
+        .unsent("chat", "pro-1", "could not record the send", "busy");
+    assert!(
+        again.contains("An earlier try of it may have gone out"),
+        "{again}"
+    );
 }
 
 #[test]

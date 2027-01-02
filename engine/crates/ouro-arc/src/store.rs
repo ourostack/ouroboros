@@ -872,6 +872,23 @@ impl ArcStore {
         Ok(out)
     }
 
+    /// Whether a write could begin now. It waits for nobody: not for another writer, and not for
+    /// this store's connection, which whoever asks again and again would keep from others.
+    pub fn takes_a_write(&self) -> Result<bool> {
+        let Some(conn) = self.try_lock_conn() else {
+            return Ok(false);
+        };
+        conn.busy_timeout(Duration::ZERO)?;
+        let begun = rusqlite::Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
+            .map(drop)
+            .map_err(ArcError::from);
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+        match begun {
+            Err(e) if e.is_busy() => Ok(false),
+            begun => begun.map(|()| true),
+        }
+    }
+
     /// Saves what a committed transaction raised.
     pub(crate) fn keep_custody(&self, custody: Option<crate::retention::Custody>) {
         if let Some(custody) = custody {

@@ -3017,7 +3017,39 @@ impl Host {
     /// Whether [`Self::relay`] has handed over the message with this `key`.
     pub fn was_handed(&self, sense_id: &str, key: &str) -> ouro_arc::Result<bool> {
         let key = self.handed_key(sense_id, key);
-        Ok(self.inner.store.turn_attempt(&key)?.is_some())
+        self.inner.store.has_turn(&key)
+    }
+
+    /// Why send `key` through `sense_id` stopped before this try of it was recorded, and so before it
+    /// reached a sense. An agent told only of the fault can't know whether its message went out.
+    pub fn unsent(
+        &self,
+        sense_id: &str,
+        key: &str,
+        what: &str,
+        why: impl std::fmt::Display,
+    ) -> String {
+        // A turn has it under one key from `relay` and under another from `put_in_chat`, on the
+        // transport of the chat.
+        let binding = self.inner.config.binding(sense_id);
+        let transports = binding.into_iter().flat_map(|b| &b.transports);
+        let handed = (transports.map(|t| &*t.transport))
+            .chain([sense_id])
+            .flat_map(|transport| {
+                [
+                    relay::turn_key(sense_id, transport, key),
+                    format!("{sense_id}:{transport}:{key}"),
+                ]
+            })
+            .any(|turn| !matches!(self.inner.store.has_turn(&turn), Ok(false)));
+        match self.inner.store.get_side_effect(key) {
+            Ok(None) if !handed => {
+                format!("Nothing was sent: {what} ({why}). It's safe to send it again.")
+            }
+            _ => format!(
+                "This try sent nothing: {what} ({why}). An earlier try of it may have gone out, so look in the chat before you send it again."
+            ),
+        }
     }
 
     /// The journal key of the message with this `key` once [`Self::relay`] has handed it over.
@@ -3322,7 +3354,12 @@ impl Host {
         };
         let recorded = self.inner.store.record_inbound(&event, self.now());
         let fresh = matches!(
-            recorded.map_err(|e| e.to_string())?,
+            recorded.map_err(|e| self.unsent(
+                sense_id,
+                &params.idempotency_key,
+                "could not record the hand-off",
+                e
+            ))?,
             InboundOutcome::Fresh { .. }
         );
         if fresh && !self.held_by_pause(&key, sense_id) {
@@ -3510,7 +3547,14 @@ impl Host {
         handed: &Handed<'_>,
         trust: Trust,
     ) -> Result<Relayed, String> {
-        let unread = |e| format!("could not read the hand-off journal: {e}");
+        let unread = |e| {
+            self.unsent(
+                sense_id,
+                handed.key,
+                "could not read the hand-off journal",
+                e,
+            )
+        };
         let handed_before = self.was_handed(sense_id, handed.key).map_err(unread)?;
         self.check_unprompted(sense_id).map_err(|why| {
             if handed_before {
@@ -3734,9 +3778,9 @@ impl Host {
         );
         if !matches!(recorded, Ok(InboundOutcome::Fresh { .. })) {
             lock(&self.inner.active_keys).remove(&key);
-            return recorded
-                .map(|_| Relayed::AlreadyHanded)
-                .map_err(|e| format!("could not journal the hand-off: {e}"));
+            return recorded.map(|_| Relayed::AlreadyHanded).map_err(|e| {
+                self.unsent(sense_id, handed.key, "could not record the hand-off", e)
+            });
         }
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let joined = conv.admit(job, &ck);
@@ -11817,7 +11861,14 @@ impl Host {
             .inner
             .store
             .get_side_effect_and_payload(idempotency_key);
-        let (_, kept) = kept.map_err(|e| format!("could not read the saved send: {e}"))?;
+        let (_, kept) = kept.map_err(|e| {
+            self.unsent(
+                sense_id,
+                idempotency_key,
+                "could not read the saved send",
+                e,
+            )
+        })?;
         let saved_thread = kept
             .as_ref()
             .map(|sent| match &sent.payload["thread_id"] {
@@ -12156,7 +12207,14 @@ impl Host {
                 .inner
                 .store
                 .get_side_effect_and_payload(idempotency_key)
-                .map_err(|e| format!("could not read outbound journal: {e}"))?
+                .map_err(|e| {
+                    self.unsent(
+                        sense_id,
+                        idempotency_key,
+                        "could not read the outbound journal",
+                        e,
+                    )
+                })?
                 .1;
             let chat = match kept.as_ref() {
                 Some(sent) => sent.payload["a2a_sender_chat"].as_str(),
@@ -12168,10 +12226,14 @@ impl Host {
         }
         let digest = digest_of(&payload);
         let store = &self.inner.store;
-        if let Some(record) = store
-            .get_side_effect(idempotency_key)
-            .map_err(|e| format!("could not read the outbound journal: {e}"))?
-            && record.digest == digest
+        if let Some(record) = store.get_side_effect(idempotency_key).map_err(|e| {
+            self.unsent(
+                sense_id,
+                idempotency_key,
+                "could not read the outbound journal",
+                e,
+            )
+        })? && record.digest == digest
             && let Some(receipt) = record.receipt
         {
             return Ok(PeerDelivery::Delivered {
@@ -12277,7 +12339,14 @@ impl Host {
                     &params.text,
                     &payload["attachments"],
                 )
-                .map_err(|e| e.to_string())?
+                .map_err(|e| {
+                    self.unsent(
+                        sense_id,
+                        idempotency_key,
+                        "could not read the outbound journal",
+                        e,
+                    )
+                })?
         {
             return Err("Not sent again: your earlier try at this message already sent these words. If they only promised an answer, that answer is still owed: send it.".into());
         }
@@ -12296,7 +12365,7 @@ impl Host {
                 None,
                 self.now(),
             )
-            .map_err(|e| format!("failed to journal outbound side effect: {e}"))?;
+            .map_err(|e| self.unsent(sense_id, idempotency_key, "could not record the send", e))?;
         drop(booking);
         if matches!(outcome, SideEffectWithPayloadOutcome::Started { .. }) {
             // Again, for a message that came in since.

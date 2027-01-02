@@ -1892,7 +1892,14 @@ impl DaemonTools {
             let host = self.host();
             let handed = host.as_ref().map(|h| h.was_handed(sense, &idempotency_key));
             let handed = handed.transpose();
-            if handed.map_err(|e| e.to_string())? == Some(true) {
+            let handed = handed.map_err(|e| {
+                let what = "could not read the hand-off journal";
+                match &host {
+                    Some(host) => host.unsent(sense, &idempotency_key, what, e),
+                    None => format!("This try sent nothing: {what} ({e})."),
+                }
+            })?;
+            if handed == Some(true) {
                 let mut receipt = handed_over(sense, conversation_id, ALREADY_HANDED);
                 if let Some(host) = &host {
                     name_people(&mut receipt, host, ctx.trust, self.clock.now_ms());
@@ -1963,6 +1970,14 @@ impl DaemonTools {
             }
         }
         let host = self.connected_host(sense)?;
+        let unread = |e| {
+            host.unsent(
+                sense,
+                &idempotency_key,
+                "could not read the hand-off journal",
+                e,
+            )
+        };
         // What a handed-off job, or a turn the daemon began by itself, has for a person's chat goes
         // in that chat, for its turn to say.
         // One an older version sent or handed over goes on as it began.
@@ -1974,7 +1989,7 @@ impl DaemonTools {
         let to_chat = if attachments.is_empty()
             && sense != receipts::PEERS
             && (of_job || crate::heart::began_by_itself(&ctx.session_id))
-            && unsent().map_err(|e| e.to_string())?
+            && unsent().map_err(unread)?
         {
             let asked = crate::heart::hand_off::asked_in(
                 host.store(),
@@ -2006,7 +2021,14 @@ impl DaemonTools {
                 input,
                 &idempotency_key,
             )
-            .map_err(|e| format!("could not save the iMessage call before sending: {e}"))?;
+            .map_err(|e| {
+                host.unsent(
+                    sense,
+                    &idempotency_key,
+                    "could not save the iMessage call",
+                    e,
+                )
+            })?;
         }
         // Another agent also gets what this turn ran before it wrote; a retry, what went first.
         let ran = (self.steering.as_ref())
@@ -2022,9 +2044,7 @@ impl DaemonTools {
         if attachments.is_empty()
             && !tried
             && !host.has_turn_answer(sense, conversation_id, goes)
-            && !host
-                .was_handed(sense, &idempotency_key)
-                .map_err(|e| e.to_string())?
+            && !host.was_handed(sense, &idempotency_key).map_err(unread)?
             && let Some((message_id, ago_ms)) = host.sent_already(
                 sense,
                 conversation_id,
@@ -2212,7 +2232,12 @@ impl DaemonTools {
                         host.store()
                             .bind_imessage_turn(&turn, &idempotency_key)
                             .map_err(|e| {
-                                format!("could not save the iMessage turn before sending: {e}")
+                                host.unsent(
+                                    sense,
+                                    &idempotency_key,
+                                    "could not save the iMessage turn",
+                                    e,
+                                )
                             })?;
                     }
                     // To the peer it is answering, the files answer what it has read so far.

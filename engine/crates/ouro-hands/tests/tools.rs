@@ -1013,6 +1013,42 @@ fn background_jobs_survive_a_restart_and_can_be_killed() {
 }
 
 #[test]
+fn a_background_command_or_watch_outlasts_a_busy_database_and_runs_once() {
+    for ask in [
+        json!({"command": "echo ran>>ran", "background": true}),
+        json!({"command": "echo ran>>ran", "wake_on": "exit", "prompt": "look"}),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = Arc::new(Sandbox::detect());
+        let jobs = manager(dir.path(), sandbox.clone());
+        let free = SandboxSpec::unsandboxed("test");
+        let shell = ShellTools::new(dir.path(), free, sandbox, jobs.clone());
+        let ran = dir.path().join("ran");
+        let other = ArcStore::open(jobs.store().path()).unwrap();
+        // #6855 asks for 10 s, which is more than one try waits.
+        let started = std::thread::scope(|scope| {
+            let starting = other
+                .transaction(|_| {
+                    let starting = scope.spawn(|| run(&shell, "shell", ask.clone()));
+                    std::thread::sleep(std::time::Duration::from_secs(11));
+                    assert!(!ran.exists());
+                    Ok(starting)
+                })
+                .unwrap();
+            starting.join().unwrap()
+        });
+        assert!(!started.is_error, "{ask}: {}", started.content);
+        let [job] = &jobs.list().unwrap()[..] else {
+            panic!("not one job for {ask}");
+        };
+        assert!(wait_for(
+            || jobs.status(&job.job_id).unwrap().status == JobStatus::Exited
+        ));
+        assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 1);
+    }
+}
+
+#[test]
 fn reconcile_finalizes_finished_jobs_and_marks_vanished_ones_dead() {
     let state = tempfile::tempdir().unwrap();
     let store = Arc::new(ArcStore::open(&state.path().join("state/ouro.db")).unwrap());

@@ -5,7 +5,7 @@
 
 use crate::fs::chat_folder;
 use ouro_arc::{ArcError, ArcStore, JobRecord, JobStatus, NewJob};
-use ouro_core::{Clock, OsRng, SystemClock, ToolContext, Trust, random_hex};
+use ouro_core::{CancelToken, Clock, OsRng, SystemClock, ToolContext, Trust, random_hex};
 #[cfg(windows)]
 use ouro_sandbox::inspect_job_process as inspect_process;
 #[cfg(not(windows))]
@@ -22,12 +22,38 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+/// How long a command waits to start while other writers have the database.
+///
+/// 30 s: Ouroboros 2027-01-02, ouroboros#6855, which asks for more than 10 s. The longest hold
+/// measured that day was 5.3 s; the rest is judgment.
+const START_PATIENCE: Duration = Duration::from_secs(30);
+
+/// The same for a watch's command that is started again. Other watches wait meanwhile, and it is
+/// tried again in a minute.
+///
+/// 1 s: Ouroboros 2027-01-02, ouroboros#6855. Judgment: long enough to get in between short writes.
+const RESTART_PATIENCE: Duration = Duration::from_secs(1);
+
 #[derive(Debug, thiserror::Error)]
 pub enum JobError {
     #[error(transparent)]
     Sandbox(#[from] SandboxError),
     #[error("job registry: {0}")]
     Registry(String),
+    #[error(
+        "the command was not started, because the database could not be used ({0}). It's safe to try again."
+    )]
+    NotStarted(ArcError),
+    #[error(
+        "the command was not started, because other writers kept the database busy. It's safe to try again."
+    )]
+    Busy,
+    #[error("the command was not started: you were told to stop while it waited for the database.")]
+    Stopped,
+    #[error(
+        "the command may have run before it was told to stop, because its job could not be recorded ({0}). Its output isn't kept, so look at what it was to change before you try again."
+    )]
+    CutOff(ArcError),
     #[error("unknown job `{0}`")]
     Unknown(String),
     #[error("job `{0}` runs on another of your machines ({1}); stop it there")]
@@ -382,7 +408,7 @@ impl JobManager {
         } else {
             CommandSpec::new("/bin/sh", &["-c", RUN, "ouro-shell", command], cwd)
         };
-        let id = self.store.shell_session_id(&ctx.session_id)?;
+        let id = (self.store.shell_session_id(&ctx.session_id)).map_err(JobError::NotStarted)?;
         #[cfg(windows)]
         if ctx.trust != Trust::Family {
             cmd.deadline = limit_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
@@ -393,6 +419,34 @@ impl JobManager {
             .push((Trust::SHELL_ENV.into(), ctx.trust.for_shell(until_ms)));
         cmd.held = exit.is_some_and(|(_, held)| held) && !cfg!(windows);
         Ok(cmd)
+    }
+
+    /// Waits until the database takes a write, before a command that can't be held until its job is
+    /// recorded has begun. A turn told to stop by then starts nothing.
+    pub(crate) fn wait_for_database(
+        &self,
+        restart: bool,
+        cancel: &CancelToken,
+    ) -> Result<(), JobError> {
+        let patience = if restart {
+            RESTART_PATIENCE
+        } else {
+            START_PATIENCE
+        };
+        let asked = Instant::now();
+        loop {
+            let free = self.store.takes_a_write().map_err(JobError::NotStarted)?;
+            if cancel.is_cancelled() || cancel.commands_must_end() {
+                return Err(JobError::Stopped);
+            }
+            if free {
+                return Ok(());
+            }
+            if asked.elapsed() >= patience {
+                return Err(JobError::Busy);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Starts `command` in the background under `spec` and returns its job id. Of the job's
@@ -506,11 +560,16 @@ impl JobManager {
             source: self.store.tool_source(ctx, SystemClock.now_ms()),
         });
         if let Err(e) = registered {
+            let held = detached.child.stdin.is_some();
             kill_tree(detached.pid, detached.container.as_ref());
             let _ = detached.child.wait();
             no_longer_waits(&id);
             undo();
-            return Err(e.into());
+            return Err(if held {
+                JobError::NotStarted(e)
+            } else {
+                JobError::CutOff(e)
+            });
         }
         // Recorded, so the command may run: whoever comes next can find it.
         if let Some(mut held) = detached.child.stdin.take() {
@@ -918,6 +977,65 @@ mod tests {
             }
             assert!(!waits_here("job-client"));
         }
+    }
+
+    /// An agent told only "database is locked" can't know whether its command runs, and then runs
+    /// it twice or never.
+    #[test]
+    fn a_command_the_busy_database_keeps_back_is_said_not_to_have_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        let other = ArcStore::open_bundle(dir.path()).unwrap();
+        let jobs = JobManager::new(store, Arc::new(Sandbox::detect()), dir.path().join("jobs"));
+        let why = |refused: Result<(), JobError>| refused.unwrap_err().to_string();
+
+        // Told to stop while it waits, and then the database is free.
+        let cancel = CancelToken::new();
+        let stopped = std::thread::scope(|scope| {
+            let waiting = other
+                .transaction(|_| {
+                    let waiting = scope.spawn(|| jobs.wait_for_database(false, &cancel));
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert!(!waiting.is_finished());
+                    cancel.cancel();
+                    Ok(waiting)
+                })
+                .unwrap();
+            waiting.join().unwrap()
+        });
+        assert!(why(stopped).contains("not started: you were told to stop"));
+        // Or as it gets free.
+        let stopped = jobs.wait_for_database(false, &cancel);
+        assert!(why(stopped).contains("not started: you were told to stop"));
+
+        // A watch's command doesn't keep the other watches waiting.
+        let locked = other.transaction(|_| Ok(jobs.wait_for_database(true, &CancelToken::new())));
+        assert!(why(locked.unwrap()).contains("the command was not started, because"));
+
+        // The lock can also come after that wait.
+        let ran = dir.path().join("ran");
+        let ctx = ToolContext {
+            bundle_id: "b".into(),
+            session_id: "s".into(),
+            trust: Trust::Own,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+            room_bytes: None,
+        };
+        jobs.store.shell_session_id("s").unwrap();
+        let spec = SandboxSpec::unsandboxed("test");
+        let late = other
+            .transaction(|_| Ok(jobs.start(&spec, "echo ran>>ran", dir.path(), &ctx)))
+            .unwrap();
+        let late = why(late.map(drop));
+        if cfg!(windows) {
+            assert!(late.contains("the command may have run"), "{late}");
+        } else {
+            assert!(late.contains("the command was not started"), "{late}");
+            assert!(!ran.exists());
+        }
+        assert!(jobs.list().unwrap().is_empty());
     }
 
     /// A command can end between the look at its exit file and the look at its process.
