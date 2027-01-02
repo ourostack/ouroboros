@@ -1372,6 +1372,20 @@ impl CancelToken {
         }
     }
 
+    /// Since when this request's provider has sent nothing, unless it has begun to answer or ended.
+    pub(crate) fn quiet_since(&self) -> Option<Instant> {
+        let beside = self.beside()?;
+        let begun = match beside.is_word {
+            true => WORD_BEGAN,
+            false => FIRST_BEGAN | FIRST_ENDED,
+        };
+        let heard_at = *beside
+            .heard_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (beside.stands() & begun == 0).then_some(heard_at)
+    }
+
     /// Whether this first request was let go because there was something to read.
     pub(crate) fn gave_way(&self) -> bool {
         self.hung()
@@ -4064,6 +4078,24 @@ mod lets_go_tests {
         sends.lets_go_after(Duration::from_secs(600));
         sends.heard();
         assert!(!done.is_cancelled() && !sends.is_cancelled());
+    }
+
+    /// Asked a second time for its silence, it is as quiet as before.
+    #[test]
+    fn a_request_is_quiet_until_it_begins_and_from_when_its_provider_last_sent() {
+        let turn = CancelToken::new();
+        let request = turn.first_request();
+        let asked = request.quiet_since().unwrap();
+        assert!(request.may_ask_twice());
+        assert_eq!(request.quiet_since(), Some(asked));
+        while Instant::now() == asked {}
+        request.heard();
+        assert!(request.quiet_since().unwrap() > asked);
+        assert!(request.begin());
+        assert_eq!(request.quiet_since(), None);
+        let failed = turn.first_request();
+        failed.end();
+        assert_eq!(failed.quiet_since(), None);
     }
 
     #[test]

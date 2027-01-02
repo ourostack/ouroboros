@@ -316,7 +316,7 @@ const WORD_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 const WORD_LATE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// How long a chat's turn waits for a silent model or a tool call once there is something for it to
-/// read.
+/// read, and how long somebody who wrote again waits for a silent model before they are told.
 // 30 s: agent ouroboros 2027-01-02, as long as another session waited before it wrote past a stuck turn (#6153); fairly sure
 const LETS_GO_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -347,6 +347,7 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         word_late: Some(WORD_LATE),
         // A call's provider looks whether it is still wanted only when more comes.
         lets_go_after: (chat.is_some() && to.sense != "voice").then_some(LETS_GO_AFTER),
+        stuck_after: (waits && to.sense != "voice").then_some(LETS_GO_AFTER),
     })
 }
 
@@ -8371,6 +8372,7 @@ impl Daemon {
             cfg.waiting =
                 waiting(req, self.asked_at(req)).map(|chat| ouro_core::waiting::Waiting {
                     lets_go_after: chat.lets_go_after.map(|_| self.lets_go_after),
+                    stuck_after: chat.stuck_after.map(|_| self.lets_go_after),
                     ..chat
                 });
             if let (Some(waiting), Some(chat)) = (&mut cfg.waiting, rest::Chat::of(self, req)) {
@@ -9629,6 +9631,14 @@ impl Daemon {
             Some((first, also)) => (first.as_str(), also),
             None => (key, &[][..]),
         };
+        let before = self.goes_on(&kept, key, None, kept.len());
+        let mut keys = before.map_or_else(Vec::new, |before| before.keys);
+        keys.extend([key.to_string(), answers.to_string()]);
+        if let Some(waiting) = &mut cfg.waiting
+            && ouro_core::turn::told_stuck(&kept, &keys)
+        {
+            waiting.stuck_after = None;
+        }
         let answering = if req.clean_context {
             Answering::afresh(answers, hands::unanswered::fresh_key())
         } else {

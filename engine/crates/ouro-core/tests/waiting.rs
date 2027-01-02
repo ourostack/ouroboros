@@ -10,7 +10,9 @@ use ouro_core::policy::*;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::*;
 use ouro_core::turn::*;
-use ouro_core::waiting::{NOT_SENT, OVERTAKEN, SIZE, Wait, Waiting, is_line, is_look, look_again};
+use ouro_core::waiting::{
+    NOT_SENT, OVERTAKEN, SIZE, STUCK, Wait, Waiting, is_line, is_look, look_again,
+};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -105,6 +107,7 @@ fn ari(streams: bool) -> Waiting {
         word_within: None,
         word_late: None,
         lets_go_after: None,
+        stuck_after: None,
     }
 }
 
@@ -643,6 +646,8 @@ enum Answer {
     Fails(ModelError),
     /// Begins to say it, and is blocked once they have sent another message.
     BlockedAsTheyWrite(Vec<ModelEvent>),
+    /// Thinks until they were told that it is stuck.
+    OnceTold(Box<Answer>),
     /// Does, once the turn has long gone on with the word.
     AWhileLater(Box<Answer>),
     /// Begins to say it, then hangs while they write.
@@ -662,8 +667,8 @@ enum Answer {
 }
 use Answer::{
     AWhileLater, BlockedAsTheyWrite, Fails, HangsAsTheyAreAnswered, HangsOnceBegun, IsStopped,
-    OnceAsked, OnceStepsBegan, OnceWordBegan, Panics, Says, SaysAsTheyWrite, SaysSlowly, Silence,
-    TakenAsTheyWrite, ThinksAsTheyWrite,
+    OnceAsked, OnceStepsBegan, OnceTold, OnceWordBegan, Panics, Says, SaysAsTheyWrite, SaysSlowly,
+    Silence, TakenAsTheyWrite, ThinksAsTheyWrite,
 };
 
 /// A model on real time, which answers the request for a first word apart from the turn's others.
@@ -677,6 +682,8 @@ struct Thinker {
     words_begun: Arc<AtomicUsize>,
     /// How many requests of the turn's others have, which is once the turn's side knows.
     steps_begun: Arc<AtomicUsize>,
+    /// How often they were told that it is stuck.
+    told: Arc<AtomicUsize>,
     /// Whether a word is asked for only after a request that had said nothing.
     word_follows: bool,
     /// What each request but those for a word was sent.
@@ -773,6 +780,15 @@ impl Thinker {
                 think_until(&|| self.words_asked.load(Ordering::SeqCst) >= words)?;
                 return self.answer(*then, asked, req, token);
             }
+            OnceTold(then) => {
+                let asked_at = std::time::Instant::now();
+                think_until(&|| {
+                    let waits = asked_at.elapsed() < crate::patience::PATIENCE;
+                    assert!(waits, "they were never told that it is stuck");
+                    self.told.load(Ordering::SeqCst) > 0
+                })?;
+                return self.answer(*then, asked, req, token);
+            }
             OnceStepsBegan(enough, then) => {
                 let begun = || self.steps_begun.load(Ordering::SeqCst) >= enough;
                 think_until(&|| begun() || !req.beside_another)?;
@@ -857,10 +873,18 @@ struct Kept {
     sink: MemorySink,
     /// What they were shown or sent, each with how many rows of the first request there were then.
     got: Mutex<Vec<(String, usize)>>,
+    told: Arc<AtomicUsize>,
+    /// Turns the first send away.
+    turns_away: AtomicBool,
+    /// That one arrives, and nobody can tell.
+    in_doubt: bool,
 }
 
 impl Kept {
     fn they_get(&self, text: &str) {
+        if text.contains(STUCK) {
+            self.told.fetch_add(1, Ordering::SeqCst);
+        }
         let rows = self.sink.names();
         let rows = rows.iter().filter(|n| n.starts_with("first_request_"));
         let got = (text.to_string(), rows.count());
@@ -887,6 +911,13 @@ impl ToolExecutor for Kept {
         }
         if call.input["command"] == "slow" {
             std::thread::sleep(SLOW);
+        }
+        if call.name == "send_message" && self.turns_away.swap(false, Ordering::SeqCst) {
+            if call.input["text"] == STUCK && self.in_doubt {
+                self.they_get(STUCK);
+                return ToolOutcome::error("sense `teams` delivery unconfirmed: timed out");
+            }
+            return ToolOutcome::error("not sent yet: make the same call again");
         }
         if call.name == "send_message" {
             self.they_get(call.input["text"].as_str().unwrap());
@@ -1009,6 +1040,7 @@ fn speak_about_bringing(
 ) -> Ran {
     let streams = waiting.streams;
     let handed_over = waiting.sense == "imessage";
+    let told = Arc::<AtomicUsize>::default();
     let model = Thinker {
         words: Mutex::new(words.into()),
         steps: Mutex::new(steps.into()),
@@ -1017,6 +1049,7 @@ fn speak_about_bringing(
         words_asked: AtomicUsize::default(),
         words_begun: Arc::default(),
         steps_begun: Arc::default(),
+        told: Arc::clone(&told),
         word_follows: !within.is_zero(),
         stepped: Mutex::default(),
         read: Mutex::default(),
@@ -1028,6 +1061,12 @@ fn speak_about_bringing(
         clock: Arc::clone(&clock),
         sink: MemorySink::default(),
         got: Mutex::default(),
+        told,
+        turns_away: AtomicBool::new(matches!(
+            waiting.who.as_deref(),
+            Some(TURNED_AWAY | IN_DOUBT)
+        )),
+        in_doubt: waiting.who.as_deref() == Some(IN_DOUBT),
     };
     let (hooks, policy, approvals) = (
         Hooks::empty(),
@@ -1794,6 +1833,176 @@ fn each_hung_request_in_a_row_gets_longer_whatever_words_they_got_meanwhile() {
     let words = vec![word(), word(), word()];
     let ran = speak(stuck(ari(false)), SOON, words, steps);
     assert_eq!(ran.hung, [1, 2]);
+}
+
+/// Whoever has this name doesn't get what is sent first.
+const TURNED_AWAY: &str = "Nora";
+/// Whoever has this name gets it, and its send fails all the same.
+const IN_DOUBT: &str = "Mina";
+
+/// Told as soon as they may be that the model is stuck.
+fn told_when_stuck(streams: bool) -> Waiting {
+    Waiting {
+        stuck_after: Some(Duration::from_millis(5)),
+        ..stuck(ari(streams))
+    }
+}
+
+fn hangs_until_they_write() -> Answer {
+    ThinksAsTheyWrite(Box::new(Silence))
+}
+
+/// The model hangs, they write again, and it hangs once more. It is still listened to.
+#[test]
+fn who_wrote_again_is_told_that_the_model_is_stuck_and_then_gets_its_answer() {
+    for streams in [false, true] {
+        for turn in [CancelToken::new, news_for_who_waits] {
+            let answer = OnceTold(Box::new(Says(tells(streams))));
+            let mut steps = vec![hangs_until_they_write(), answer];
+            if !streams {
+                steps.push(Says(rest()));
+            }
+            let ran = speak_on(turn(), told_when_stuck(streams), LATER, vec![], steps);
+            assert_eq!(reached(&ran), [STUCK, "The code is 4711."]);
+        }
+    }
+}
+
+/// A word is due long before that, and the model can't write it.
+#[test]
+fn who_wrote_again_is_told_so_after_a_word_that_never_came() {
+    let waiting = Waiting {
+        word_late: Some(Duration::ZERO),
+        ..told_when_stuck(false)
+    };
+    let hangs = OnceAsked(1, Box::new(hangs_until_they_write()));
+    let answer = OnceTold(Box::new(Says(tells(false))));
+    let steps = vec![hangs, answer, Says(rest())];
+    let ran = speak(waiting, SOON, vec![Silence], steps);
+    assert_eq!(reached(&ran), [STUCK, "The code is 4711."]);
+}
+
+/// Else one message every half a minute would keep them from ever hearing it, and a model that is
+/// only slow from ever answering.
+#[test]
+fn a_message_that_comes_just_before_holds_up_neither_the_line_nor_the_answer() {
+    let waiting = Waiting {
+        lets_go_after: Some(LATER),
+        ..told_when_stuck(false)
+    };
+    let answer = OnceTold(Box::new(Says(tells(false))));
+    let steps = vec![
+        SaysAsTheyWrite(calls("", &[shell("s1")])),
+        ThinksAsTheyWrite(Box::new(answer)),
+        Says(rest()),
+    ];
+    let ran = speak(waiting, LATER, vec![], steps);
+    assert_eq!(reached(&ran), [STUCK, "The code is 4711."]);
+    let said = format!("{:?}", ran.history);
+    assert_eq!(said.matches("and this").count(), 2);
+}
+
+/// A provider refused a request as it was, and the one sent in its place hangs.
+#[test]
+fn a_repaired_request_that_hangs_is_let_go_and_told_of_like_any_other() {
+    let refused = || Fails(ModelError::InvalidRequest("a bad block".into()));
+    let hangs = hangs_until_they_write;
+    for waiting in [told_when_stuck(false), stuck(ari(false))] {
+        let told = waiting.stuck_after.is_some();
+        let mut steps = vec![refused(), hangs()];
+        if told {
+            steps.extend([refused(), OnceTold(Box::new(hangs()))]);
+        }
+        steps.extend([Says(tells(false)), Says(rest())]);
+        let ran = speak(waiting, LATER, vec![], steps);
+        let line = told.then_some(STUCK);
+        let out: Vec<_> = line.into_iter().chain(["The code is 4711."]).collect();
+        assert_eq!(reached(&ran), out);
+    }
+}
+
+#[test]
+fn a_line_that_was_turned_away_is_sent_again() {
+    let waiting = Waiting {
+        who: Some(TURNED_AWAY.into()),
+        ..told_when_stuck(false)
+    };
+    let answer = OnceTold(Box::new(Says(tells(false))));
+    let steps = vec![hangs_until_they_write(), answer, Says(rest())];
+    let ran = speak(waiting, LATER, vec![], steps);
+    assert_eq!(reached(&ran), [STUCK, "The code is 4711."]);
+}
+
+/// Sent once more, they would have it twice.
+#[test]
+fn a_line_that_may_have_arrived_is_not_sent_again() {
+    let waiting = Waiting {
+        who: Some(IN_DOUBT.into()),
+        ..told_when_stuck(false)
+    };
+    let again = OnceTold(Box::new(hangs_until_they_write()));
+    let answer = AWhileLater(Box::new(Says(tells(false))));
+    let steps = vec![hangs_until_they_write(), again, answer, Says(rest())];
+    let ran = speak(waiting, LATER, vec![], steps);
+    let lines = ran.got.iter().filter(|(text, _)| text == STUCK);
+    assert_eq!(lines.count(), 1);
+}
+
+#[test]
+fn who_writes_twice_while_it_thinks_about_news_is_told() {
+    let answer = OnceTold(Box::new(Says(tells(false))));
+    let (one, two) = (thinks_about_a_note(), thinks_about_a_note());
+    let waiting = Waiting {
+        lets_go_after: None,
+        ..told_when_stuck(false)
+    };
+    let steps = vec![one, two, answer, Says(rest())];
+    let ran = speak_on(on_news(), waiting, LATER, vec![], steps);
+    assert_eq!(reached(&ran), [STUCK, "The code is 4711."]);
+}
+
+/// They hadn't written before that one.
+#[test]
+fn who_writes_once_while_it_thinks_about_news_is_not_told() {
+    let answer = AWhileLater(Box::new(Says(says("At 4."))));
+    let steps = vec![thinks_about_a_note(), answer];
+    let waiting = Waiting {
+        lets_go_after: None,
+        ..told_when_stuck(false)
+    };
+    let ran = speak_on(on_news(), waiting, LATER, vec![], steps);
+    assert!(!format!("{:?}", ran.history).contains(STUCK));
+}
+
+#[test]
+fn they_are_told_once_however_often_it_hangs() {
+    for (streams, end) in chats() {
+        let again = OnceTold(Box::new(hangs_until_they_write()));
+        let mut steps = vec![hangs_until_they_write(), again];
+        steps.push(AWhileLater(Box::new(Says(tells(streams)))));
+        steps.extend(end);
+        let ran = speak(told_when_stuck(streams), LATER, vec![], steps);
+        assert_eq!(reached(&ran), [STUCK, "The code is 4711."]);
+    }
+}
+
+/// Nobody wrote again, or a group, whose turn may have nothing to say.
+#[test]
+fn who_has_not_written_again_is_not_told() {
+    let group = Waiting {
+        who: None,
+        ..told_when_stuck(false)
+    };
+    let slowly = || AWhileLater(Box::new(Says(says("At 4."))));
+    let runs = [
+        (told_when_stuck(false), vec![slowly()]),
+        (group, vec![hangs_until_they_write(), slowly()]),
+    ];
+    for (waiting, steps) in runs {
+        let ran = speak(waiting, LATER, vec![], steps);
+        assert!(ran.history.last().unwrap().text().starts_with("At 4."));
+        assert!(!format!("{:?}", ran.history).contains(STUCK));
+    }
 }
 
 #[test]
