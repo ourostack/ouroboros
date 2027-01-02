@@ -11373,6 +11373,45 @@ fn what_a_jobs_wake_sends_through_another_machine_goes_in_the_chat_once() {
     assert!(!sent.iter().any(|s| s == "Time to stretch."), "{sent:?}");
 }
 
+/// The other machine put it in the chat, and its answer is lost. Another run might word it anew.
+#[test]
+fn a_reminder_another_machine_may_have_put_in_the_chat_is_not_run_again() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let up = [&first, &second];
+    written_in(&w, &first, &teams, "one");
+    let hook = refusing(&w, "answers");
+    let input = json!({"sense":"teams","conversation_id":"a:chat","text":"Time to stretch."});
+    *w.tool.lock().unwrap() = Some(("send_message", input));
+    second.remind_in(Some(("teams", "a:chat")), "stretch", w.clock.now_ms());
+    let receipt = || second.store.latest_habit_receipt("stretch").unwrap();
+    // The run waits for the answer by this clock, so a step can't wait for the run.
+    std::thread::scope(|s| {
+        crate::patience::until("the run ends", || {
+            w.clock.advance(15 * SECOND);
+            up.iter().for_each(|copy| copy.copies.beat());
+            let run = s.spawn(|| second.scheduler.tick());
+            while !run.is_finished() {
+                if w.behind().is_some_and(|ms| ms <= 15 * SECOND) {
+                    w.clock.advance(15 * SECOND);
+                    up.iter().for_each(|copy| copy.copies.beat());
+                }
+                first.copies.make_calls();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            receipt().is_some()
+        });
+    });
+    std::fs::remove_file(&hook).unwrap();
+    assert_eq!(first.asked("Time to stretch."), 1);
+    let receipt = receipt().unwrap();
+    assert_eq!(receipt.outcome, "undelivered");
+    assert!(receipt.summary.contains("hasn't said"), "{receipt:?}");
+    w.pass(10 * MINUTE, &up);
+    assert_eq!(total(&up, "[Scheduled Task: stretch "), 1);
+    assert_eq!(total(&up, "It may be there all the same"), 1);
+    assert_eq!(said(&teams, "Time to stretch."), 1);
+}
+
 /// The chat moved to the other machine while the job worked here.
 #[cfg(unix)]
 #[test]
