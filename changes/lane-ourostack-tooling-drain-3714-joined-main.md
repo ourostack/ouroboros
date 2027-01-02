@@ -1,0 +1,1 @@
+When somebody writes in a thread while the agent is still answering their message in the main chat, or the other way round, the answer to the main chat's message now stays in the main chat instead of starting a thread.

@@ -438,6 +438,18 @@ const APART_META: &str = "written_apart";
 /// Without it Sonnet mostly answers both in one text, in one place (ourostack/ouroboros#3714).
 const JOINED_APART: &str = "[This message's reply_to is not the one this turn opened with (in turn_context). If both still wait on you, answer each with its own send_message to its own reply_to, and keep each topic out of the other.]";
 
+/// [`JOINED_APART`] when one of the two was written in the main chat: without the middle part Sonnet
+/// started a thread on that one in 4 of 200 (ourostack/ouroboros#3714).
+const JOINED_APART_MAIN: &str = "[This message's reply_to is not the one this turn opened with (in turn_context). If both still wait on you, answer each with its own send_message to its own reply_to, leave in_reply_to out where its reply_to has none, and keep each topic out of the other.]";
+
+/// What is said above a message answered under `this` that joins a turn answered under `opened`.
+fn joined_apart(this: Option<&str>, opened: Option<&str>) -> Option<&'static str> {
+    (this != opened).then_some(match this.and(opened) {
+        Some(_) => JOINED_APART,
+        None => JOINED_APART_MAIN,
+    })
+}
+
 /// [`JOINED_APART`] for the messages of a burst, said under the last of them.
 const BURST_APART: &str = "[These messages have different reply_to addresses. Answer at each address with its own send_message, and keep each topic out of the other.]";
 
@@ -467,7 +479,12 @@ pub fn split_headings(text: &str) -> (Vec<String>, String) {
                 .iter()
                 .any(|start| line.starts_with(start))
     };
-    let apart = [JOINED_APART, BURST_APART, BURST_APART_MAIN];
+    let apart = [
+        JOINED_APART,
+        JOINED_APART_MAIN,
+        BURST_APART,
+        BURST_APART_MAIN,
+    ];
     let heading = |line: &&str| apart.contains(line) || is_heading(line) || note(line);
     let (headings, words): (Vec<_>, Vec<_>) = text.lines().partition(heading);
     let ids = headings.iter().filter_map(|h| h.strip_prefix("[message "));
@@ -1174,14 +1191,14 @@ impl Turn {
 }
 
 impl Mailbox {
-    /// `apart` when the message was written in another place than the one the turn opened with.
-    fn push(&mut self, job: Job, apart: bool) {
+    /// `apart` is said above a message written in another place than the one the turn opened with.
+    fn push(&mut self, job: Job, apart: Option<&str>) {
         // The person's words can change what the turn does next; a handed message only adds to
         // what it says, so it costs the turn no step.
         if let Some(words) = job.steer.as_ref().filter(|_| job.is_handed()) {
             self.token.note(words.clone());
         } else if let Some(words) = &job.steer {
-            let note = (apart && gives_address(words)).then(|| JOINED_APART.to_string());
+            let note = apart.filter(|_| gives_address(words)).map(str::to_string);
             let words = (!words.is_empty()).then(|| words.clone());
             let lines = note.into_iter().chain(words).chain(job.file_notes());
             let lines: Vec<String> = lines.collect();
@@ -1349,7 +1366,8 @@ impl Conv {
             blocked |= theirs && !job.ready() && !job.is_bare_reaction();
             match self.turn.open_mailbox() {
                 Some(mailbox) if theirs && !blocked && job.ready() => {
-                    let apart = reply_target(&job.params) != opened;
+                    let to = reply_target(&job.params);
+                    let apart = joined_apart(to.as_deref(), opened.as_deref());
                     mailbox.push(job, apart);
                     joined += 1;
                 }
@@ -1771,8 +1789,8 @@ struct AlsoRead {
     key: String,
     /// It opened the turn too, as part of a quick burst.
     with_it: bool,
-    /// It is answered in another place than the turn is.
-    apart: bool,
+    /// What is said above it when it is answered in another place than the turn is.
+    apart: Option<&'static str>,
     words: String,
 }
 
@@ -1864,8 +1882,8 @@ fn recovery_brief(
             true => "Right after it they wrote this, which that turn also read:\n",
             false => "That turn had also read this, which they wrote while it worked:\n",
         });
-        if other.apart {
-            brief.push_str(&format!("{JOINED_APART}\n"));
+        if let Some(apart) = other.apart {
+            brief.push_str(&format!("{apart}\n"));
         }
         quote(&mut brief, &other.words);
     }
@@ -7790,7 +7808,8 @@ impl Host {
             Some(AlsoRead {
                 key: job.key.clone(),
                 with_it: at < opened_with,
-                apart: reply_target(&job.params) != opened && gives_address(&words),
+                apart: joined_apart(reply_target(&job.params).as_deref(), opened.as_deref())
+                    .filter(|_| gives_address(&words)),
                 words,
             })
         });

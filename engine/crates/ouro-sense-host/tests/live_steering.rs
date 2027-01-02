@@ -393,7 +393,8 @@ fn a_follow_up_reaches_the_running_turn_before_its_next_step() {
     // the booking it had planned never ran.
     let heard = "[This message's reply_to is not the one this turn opened with (in turn_context). \
                  If both still wait on you, answer each with its own send_message to its own \
-                 reply_to, and keep each topic out of the other.]\n\
+                 reply_to, leave in_reply_to out where its reply_to has none, and keep each topic \
+                 out of the other.]\n\
                  [message m8, replying to a message: \"the 7pm slot\" (message m7), \
                  reply_to: {\"conversation_id\":\"c1\",\"in_reply_to\":\"m8\",\"sense\":\"chat\"}]\n\
                  just compare prices, don't book";
@@ -794,9 +795,14 @@ fn messages_that_waited_out_a_restart_are_not_answered_one_turn_at_a_time() {
 /// It says when it was sent above its heading, and one another machine brought has no id there.
 #[test]
 fn a_threaded_message_that_waited_out_a_restart_says_its_answer_goes_elsewhere() {
-    for meta in [
-        json!({"message_id": "m2", "reply_to": {"message_id": "a1"}}),
-        json!({"message_guid": "m2", "brought_by": "studio", "reply_to": {"message_id": "a1"}}),
+    let here = json!({"message_id": "m2", "reply_to": {"message_id": "a1"}});
+    for (opened, meta) in [
+        (Some("a0"), here.clone()),
+        (None, here),
+        (
+            None,
+            json!({"message_guid": "m2", "brought_by": "studio", "reply_to": {"message_id": "a1"}}),
+        ),
     ] {
         let gate = Arc::new(Gate::default());
         let g = gate.clone();
@@ -811,9 +817,12 @@ fn a_threaded_message_that_waited_out_a_restart_says_its_answer_goes_elsewhere()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
-        let mut second = dm("k2", "two");
+        let (mut first, mut second) = (dm("k1", "one"), dm("k2", "two"));
+        if let Some(thread) = &opened {
+            first.transport_meta = json!({"message_id": "m1", "reply_to": {"message_id": thread}});
+        }
         (second.sent_at, second.transport_meta) = (now - 60_000, meta);
-        for (id, params) in [("k1", dm("k1", "one")), ("k2", second)] {
+        for (id, params) in [("k1", first), ("k2", second)] {
             let key = format!("chat:chat-dm:{id}");
             let payload = json!({"sense_id": "chat", "key": key, "params": params,
                 "bound_approval": null});
@@ -835,6 +844,9 @@ fn a_threaded_message_that_waited_out_a_restart_says_its_answer_goes_elsewhere()
         let start = "[This message's reply_to is not the one this turn opened with";
         assert!(texts[0].starts_with(start), "{texts:?}");
         assert!(texts[0].contains("\n[Sent "), "{texts:?}");
+        // Only the main chat's messages have no in_reply_to to answer with.
+        let leaves_out = texts[0].contains("leave in_reply_to out");
+        assert_eq!(leaves_out, opened.is_none(), "{texts:?}");
         client.shutdown();
     }
 }
