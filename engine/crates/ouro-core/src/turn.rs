@@ -1771,6 +1771,9 @@ pub fn resume_turn_durable_with_liveness(
             {
                 last.id = checkpoint.assistant_message_id.clone();
             }
+            if let Some(teller) = &cfg.on_backup {
+                (teller.0).step_made_by(checkpoint.made_by_backup.as_deref());
+            }
             deps.telemetry.emit(
                 event(deps, cfg, "approval_resolved", Level::Info)
                     .attr("approved", answer.approved)
@@ -8870,6 +8873,8 @@ fn process_calls(
         );
         cp.asker_trust = cfg.trust;
         cp.words_unsent = unsent;
+        let teller = cfg.on_backup.as_ref();
+        cp.made_by_backup = teller.and_then(|teller| teller.0.answering());
         cp.answers = cfg.message.as_ref().map(|m| m.who().clone());
         // Approved by someone with at least the trust of the turn that asked, and enough for the
         // call to run.

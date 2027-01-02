@@ -409,6 +409,9 @@ pub struct ApprovalCheckpoint {
     /// Whether the step had words beside its calls that its chat was never shown.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub words_unsent: bool,
+    /// The backup model that made the step, as `provider/model`, for its calls that are left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_by_backup: Option<String>,
     /// Durable note IDs consumed before suspension. The words stay in the history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_notes: Vec<String>,
@@ -499,6 +502,7 @@ impl ApprovalCheckpoint {
             call_index,
             completed,
             words_unsent: false,
+            made_by_backup: None,
             read_notes: Vec::new(),
             turn_clock: None,
             stage: ApprovalStage::Pending,

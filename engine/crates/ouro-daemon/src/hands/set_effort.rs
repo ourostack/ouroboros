@@ -35,51 +35,76 @@ impl EffortTool {
     /// Where `asked` is set, for the model that answers this turn, or why it isn't.
     fn taken(&self, asked: Effort, backup: Option<&str>) -> Result<String, String> {
         let model = &self.model;
-        let own = effort_reaches(&self.provider, model, asked);
+        let own = reach(effort_taken(&self.provider, model, asked), asked);
         let Some(backup) = backup else {
             return match own {
                 Ok(near) => Ok(format!(" on {model}.{near}")),
-                Err((lacks, instead)) => {
-                    Err(format!("{model} {lacks}, so nothing changed. {instead}"))
+                Err(Lack { what, instead, .. }) => {
+                    Err(format!("{model} {what}, so nothing changed. {instead}"))
                 }
             };
         };
         let (provider, name) = backup.split_once('/').unwrap_or(("", backup));
-        match effort_reaches(provider, name, asked) {
-            Ok(near) => Ok(format!(
-                " on {backup}, which is answering in place of {model}.{near}"
-            )),
-            // Each step asks the lane's own model first, so the choice counts once that is back.
-            Err((lacks, _)) if own.is_ok() => Ok(format!(
-                " only if {model} is back to answer. {backup} is answering in its place now and \
-                 {lacks}, so there it changes nothing."
-            )),
-            Err((lacks, instead)) => Err(format!(
-                "{backup}, which is answering in place of {model}, {lacks}, so nothing changed. \
-                 {instead}"
-            )),
-        }
+        let theirs = reach(effort_taken(provider, name, asked), asked);
+        taken_by_backup(model, own.is_ok(), backup, theirs)
     }
 }
 
-/// How near `model` comes to `asked`, or what it lacks and what to do instead.
-fn effort_reaches(provider: &str, model: &str, asked: Effort) -> Result<String, (String, String)> {
+/// [`EffortTool::taken`] while `backup` answers in place of `model`, which takes the effort itself
+/// if `own_takes_it`.
+fn taken_by_backup(
+    model: &str,
+    own_takes_it: bool,
+    backup: &str,
+    theirs: Result<String, Lack>,
+) -> Result<String, String> {
+    match theirs {
+        Ok(near) => Ok(format!(
+            " on {backup}, which is answering in place of {model}.{near}"
+        )),
+        // Each step asks the lane's own model first, so the choice counts once that is back.
+        Err(Lack { what, there, .. }) if own_takes_it => Ok(format!(
+            " only if {model} is back to answer. {backup} is answering in its place now and \
+             {what}, so there {there}."
+        )),
+        Err(Lack { what, instead, .. }) => Err(format!(
+            "{backup}, which is answering in place of {model}, {what}, so nothing changed. \
+             {instead}"
+        )),
+    }
+}
+
+/// Why a model can't be given an effort.
+struct Lack {
+    what: String,
+    /// What a request that asks for the effort anyway gets.
+    there: &'static str,
+    instead: String,
+}
+
+/// How near a model that `taken` is about comes to `asked`, or what it lacks.
+fn reach(taken: Result<String, NoEffort>, asked: Effort) -> Result<String, Lack> {
     let asked_for = asked.as_str();
-    match effort_taken(provider, model, asked) {
+    match taken {
         Ok(taken) if taken == asked_for => Ok(String::new()),
         Ok(taken) => Ok(format!(" It has no {asked_for}, so it gets {taken}.")),
         Err(NoEffort::NotRead) => Ok(
             " Its levels aren't known yet: it gets the nearest at or below that, if it has any."
                 .into(),
         ),
-        Err(NoEffort::NoSetting) => Err((
-            "has no effort setting".into(),
-            "Carry on without it.".into(),
-        )),
-        Err(NoEffort::NoneSoLow(levels)) => Err((
-            format!("has nothing as low as {asked_for}"),
-            format!("It takes {}.", levels.join(", ")),
-        )),
+        Err(NoEffort::NoSetting) => Err(Lack {
+            what: "has no effort setting".into(),
+            there: "it changes nothing",
+            instead: "Carry on without it.".into(),
+        }),
+        Err(NoEffort::NoneSoLow(levels)) => Err(Lack {
+            what: format!(
+                "has nothing as low as {asked_for} (it takes {})",
+                levels.join(", ")
+            ),
+            there: "it gets its own default",
+            instead: "Pick one it takes.".into(),
+        }),
     }
 }
 
@@ -124,5 +149,31 @@ impl ToolExecutor for EffortTool {
             "Then it goes back to what it was.".into()
         };
         ToolOutcome::ok(format!("{}{taken} {then}", effort_set(asked, whole_turn)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Copilot sends no effort to a model whose levels are all above the one asked for.
+    #[test]
+    fn a_backup_with_nothing_so_low_gets_its_default() {
+        let told = |own_takes_it| {
+            let levels = vec!["medium".into(), "high".into()];
+            let theirs = reach(Err(NoEffort::NoneSoLow(levels)), Effort::Low);
+            taken_by_backup("thinker-1", own_takes_it, "copilot/tall-1", theirs)
+        };
+        assert_eq!(
+            told(true).unwrap(),
+            " only if thinker-1 is back to answer. copilot/tall-1 is answering in its place now \
+             and has nothing as low as low (it takes medium, high), so there it gets its own \
+             default."
+        );
+        assert_eq!(
+            told(false).unwrap_err(),
+            "copilot/tall-1, which is answering in place of thinker-1, has nothing as low as low \
+             (it takes medium, high), so nothing changed. Pick one it takes."
+        );
     }
 }

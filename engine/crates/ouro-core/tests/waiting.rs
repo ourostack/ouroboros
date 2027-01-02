@@ -2812,6 +2812,11 @@ impl OnBackup for Ended {
         self.1.lock().unwrap().push("answered");
     }
 
+    fn step_made_by(&self, backup: Option<&str>) {
+        assert_eq!(backup, Some("second/small"));
+        self.1.lock().unwrap().push("made");
+    }
+
     fn answer_ended(&self, reached: Reached) {
         self.1.lock().unwrap().push("ended");
         self.0.lock().unwrap().push(reached);
@@ -2983,20 +2988,29 @@ fn a_first_word_says_whether_it_reached_them() {
 }
 
 /// The request a word is asked for beside may end first. Its backup gets credit only for what the
-/// turn takes from it, after the word, and the word gets none: the answer may hold the mention.
+/// turn takes from it, after the word, and the word gets none: the answer may hold the mention. The
+/// tools the word calls still learn which backup made it.
 #[test]
 fn a_backup_gets_credit_for_an_answer_once_the_turn_takes_it() {
     for streams in [false, true] {
         let more = Says(words_with_more(streams).remove(0));
         let late = || OnceWordBegan(Box::new(Says(says("At 4."))));
         let ran = speak(ari(streams), SOON, vec![more], vec![late()]);
-        let taken = ["told", "told beside", "ended", "answered", "ended"];
-        assert_eq!(ran.credited[..5], taken);
-        assert!(!ran.credited[5..].contains(&"answered"));
+        let taken = ["told", "told beside", "made", "ended", "answered", "ended"];
+        assert_eq!(ran.credited[..6], taken);
+        assert!(!ran.credited[6..].contains(&"answered"));
 
         let whole = Says(says("At 4."));
         let ran = speak(ari(streams), SOON, vec![whole], vec![late(), Says(rest())]);
-        let asked_anew = ["told", "told beside", "ended", "told", "answered", "ended"];
+        let asked_anew = [
+            "told",
+            "told beside",
+            "made",
+            "ended",
+            "told",
+            "answered",
+            "ended",
+        ];
         assert_eq!(ran.credited, asked_anew);
     }
 }

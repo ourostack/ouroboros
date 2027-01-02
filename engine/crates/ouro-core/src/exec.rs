@@ -2730,7 +2730,11 @@ pub trait OnBackup: Send + Sync {
     /// not a blank one, or a backup wrote something or used a tool other than `rest`. `model` is
     /// the one of them that did, named the same way. Told before the step's tools run.
     fn answered(&self, main: &str, by: AnsweredBy, model: &str);
-    /// The backup that answered the newest step, as `provider/model`. `None` when the lane's own
+    /// Who made the step whose tools run next: a backup, as `provider/model`, or the lane's own
+    /// model. It says nothing of the outage, so it is also told of a word written beside another
+    /// request and of a step that waited for an approval.
+    fn step_made_by(&self, _backup: Option<&str>) {}
+    /// The backup that made the newest step, as `provider/model`. `None` when the lane's own
     /// model did or nobody kept it.
     fn answering(&self) -> Option<String> {
         None
@@ -2833,7 +2837,9 @@ impl OnBackup for WordBeside {
         })
     }
 
-    fn answered(&self, _: &str, _: AnsweredBy, _: &str) {}
+    fn answered(&self, _: &str, by: AnsweredBy, model: &str) {
+        (self.0.0).step_made_by((by != AnsweredBy::Main).then_some(model));
+    }
 
     fn answer_ended(&self, _: Reached) {}
 }
