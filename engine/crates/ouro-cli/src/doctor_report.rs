@@ -13,6 +13,7 @@ use ouro_core::exec::OutputOnceEnded;
 use ouro_core::ouro_cli::{agent_word, path_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
 use ouro_daemon::hands::desk::BROWSER;
+use ouro_daemon::heart::apps::{APP_NOT_YET, APP_QUIET, App};
 use ouro_daemon::heart::launchd;
 use ouro_daemon::nerves::sense_checks::codes::{
     SENSE_ANSWERS_SLOW, SENSE_MESSAGE_UNANSWERED, SENSE_MODEL_REJECTED, SENSE_SENDS_UNCONFIRMED,
@@ -26,6 +27,7 @@ use ouro_daemon::{
 };
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::path::Path;
 
 #[cfg(any(test, target_os = "macos"))]
@@ -1662,10 +1664,24 @@ fn check_here(copies: &mut Value, status: &Value) {
         if all_paused {
             c["paused"] = json!(true);
         }
+        if let Some(now) = status["senses"]["apps"].as_object()
+            && let Some(noted) = c["apps"].as_object_mut()
+        {
+            for (name, app) in noted.iter_mut().filter(|(_, app)| app["works"] == true) {
+                *app = match now.get(name) {
+                    Some(now) => now.clone(),
+                    None => json!(App::fails(APP_NOT_YET)),
+                };
+            }
+        }
+        let apps = c["apps"].clone();
         if let Some(senses) = status["senses"]["senses"].as_array()
             && let Some(ready) = c["people_senses"].as_array_mut()
         {
             ready.retain(|id| {
+                if let Some(app) = id.as_str().and_then(|id| apps.get(id)) {
+                    return app["works"] == true;
+                }
                 senses.iter().any(|s| {
                     s["id"] == *id
                         && s["enabled"] == true
@@ -1831,10 +1847,10 @@ fn copies_line(copies: &Value) -> Line {
     }
 }
 
-/// The `answering` line: whether two machines could each take over, which takes a working sense for
-/// people and no pause. `None` while the `copies` line is red, since that comes first. It is a line
-/// of its own because a machine can do the agent's other work and answer nobody, and because how
-/// another machine does says nothing about a build just installed here ([`crate::auto_update`]).
+/// The `answering` line: whether two machines could each take over, which takes a working sense or
+/// app for people and no pause. `None` while the `copies` line is red, since that comes first. It is
+/// a line of its own because a machine can do the agent's other work and answer nobody, and because
+/// how another machine does says nothing about a build just installed here ([`crate::auto_update`]).
 fn answering_line(copies: &Value) -> Option<Line> {
     use ouro_daemon::heart::copies::{self as of, Readiness};
     let health = of::health(copies);
@@ -1844,60 +1860,73 @@ fn answering_line(copies: &Value) -> Option<Line> {
     let (mut says, mut repairs, mut choices) = (Vec::new(), Vec::new(), Vec::new());
     for c in copies.as_array()?.iter().filter(|c| c["alive"] == true) {
         let name = text(&c["name"]);
-        let state = match of::readiness(c) {
-            Readiness::Ready => "working sense for people",
+        let down = app_down(c);
+        let state: Cow<str> = match of::readiness(c) {
+            Readiness::Ready => by_what(c).into(),
             Readiness::Paused => {
                 choices.push(format!(
                     "on {name}, run `ouro-v2 senses --resume` when the pause should end"
                 ));
                 if c["people_senses"].as_array().is_some_and(Vec::is_empty) {
                     "paused, with no connected, working and unpaused sense for people"
+                } else if down.is_some() {
+                    "paused"
                 } else {
                     "paused: it still answers whoever writes, but what the agent starts itself, such as check-ins and reminders, waits"
                 }
+                .into()
+            }
+            Readiness::NoSense if down.is_some() => {
+                "no connected, working and unpaused sense for people".into()
             }
             Readiness::NoSense => {
                 choices.push(format!(
                     "on {name}, run `ouro-v2 senses` and check which sense should take people's messages there"
                 ));
-                "no connected, working and unpaused sense for people"
+                "no connected, working and unpaused sense for people".into()
             }
             Readiness::Standby => {
                 choices.push(format!(
                     "on {name}, turn on another sense for people, or be ready to point the Teams bot at it by hand"
                 ));
-                "its only sense for people is Teams, and the bot points at another machine"
+                "its only sense for people is Teams, and the bot points at another machine".into()
             }
             Readiness::TeamsUnclear => {
                 choices.push(format!(
                     "on {name}, set up the watch on where the Teams bot points (engine README, \"Teams on several copies\")"
                 ));
-                "can't tell whether it can answer (its only sense for people is Teams, and it can't say where the bot points)"
+                "can't tell whether it can answer (its only sense for people is Teams, and it can't say where the bot points)".into()
             }
             Readiness::TeamsUnproved => {
                 choices.push("see the `teams bot` line".into());
-                "its only sense for people is Teams, which isn't shown to work there"
+                "its only sense for people is Teams, which isn't shown to work there".into()
             }
             Readiness::Unknown => {
                 repairs.push(format!(
                     "on {name}, run `ouro-v2 update`, or restart it if that build is already installed"
                 ));
-                "can't tell whether it can answer (its note doesn't say)"
+                "can't tell whether it can answer (its note doesn't say)".into()
             }
             Readiness::Stale if c["clock_ahead"] == true => {
                 repairs.push(format!(
                     "check both clocks and run `ouro-v2 doctor` on {name}"
                 ));
-                "can't tell whether it can answer (its note is dated in the future)"
+                "can't tell whether it can answer (its note is dated in the future)".into()
             }
             Readiness::Stale => {
                 repairs.push(format!(
                     "check `ouro-v2 doctor` on {name}, that it can publish its notes, and both clocks"
                 ));
                 "can't tell whether it can still answer (its note is dated over 3 minutes ago)"
+                    .into()
             }
         };
         let here = if c["here"] == true { " (here)" } else { "" };
+        let mut state = state.into_owned();
+        if let Some((fault, fix)) = down {
+            state += &format!(", and {fault}");
+            repairs.push(format!("on {name}, {fix}"));
+        }
         says.push(format!("{name}{here}: {state}"));
     }
     let says = says.join("; ");
@@ -1922,6 +1951,68 @@ fn answering_line(copies: &Value) -> Option<Line> {
         problem: Some(of::COPIES_NOT_READY.into()),
         ..Line::default()
     })
+}
+
+/// The agent's own apps on the machine of `copy` that work there, or that don't.
+fn apps_that(copy: &Value, work: bool) -> Vec<String> {
+    let apps = copy["apps"].as_object().into_iter().flatten();
+    let apps = apps.filter(|(_, app)| app["works"] == work);
+    apps.map(|(name, _)| name.clone()).collect()
+}
+
+/// What is wrong with the agent's own apps on the machine of `copy`, and what to do about it, when
+/// people can't count on another way in there.
+fn app_down(copy: &Value) -> Option<(String, String)> {
+    use ouro_daemon::heart::copies::{Readiness, readiness};
+    // A pause is a fault of its own, and hides whether people have a way in.
+    let mut unpaused = copy.clone();
+    unpaused["paused"] = (!copy["paused"].is_null()).then_some(false).into();
+    let no_other_way = matches!(
+        readiness(&unpaused),
+        Readiness::NoSense
+            | Readiness::Standby
+            | Readiness::TeamsUnclear
+            | Readiness::TeamsUnproved
+    );
+    let down = apps_that(copy, false);
+    if !no_other_way || down.is_empty() {
+        return None;
+    }
+    let why = |app: &String| text(&copy["apps"][app]["why"]);
+    let faults: Vec<_> = down
+        .iter()
+        .map(|app| format!("{app} ({})", why(app)))
+        .collect();
+    // An app that is silent may work, and what says so be down.
+    let silent = down
+        .iter()
+        .any(|app| [APP_QUIET, APP_NOT_YET].contains(&&*why(app)));
+    let look = if silent {
+        ", and check what reports on it there"
+    } else {
+        ""
+    };
+    Some((
+        format!("its app for people isn't working: {}", and_list(&faults)),
+        format!("get {} working again{look}", and_list(&down)),
+    ))
+}
+
+/// What people reach the agent by on a machine that is ready.
+fn by_what(copy: &Value) -> String {
+    use ouro_daemon::heart::copies::{Readiness, readiness};
+    let apps = apps_that(copy, true);
+    // Without the apps: Teams may be there, and the bot point at another machine.
+    let mut senses = copy.clone();
+    if let Some(by) = senses["people_senses"].as_array_mut() {
+        by.retain(|by| !apps.iter().any(|app| by == app.as_str()));
+    }
+    let sense = readiness(&senses) == Readiness::Ready;
+    match (sense, and_list(&apps)) {
+        (_, apps) if apps.is_empty() => "working sense for people".into(),
+        (true, apps) => format!("working sense and app for people ({apps})"),
+        (false, apps) => format!("working app for people ({apps})"),
+    }
 }
 
 /// `a`, `a and b`, `a, b and c`.
@@ -6253,6 +6344,101 @@ for line in sys.stdin:
         // An agent that is one copy has nothing open.
         assert!(found(json!([copy("mini", true)])).is_none());
         assert!(found(json!({"off": "sync_off"})).is_none());
+    }
+
+    #[test]
+    fn a_machine_answers_by_an_app_of_the_agents_own_and_a_broken_one_is_named() {
+        let copy = |name: &str, apps: Value, people: Value| {
+            json!({"name": name, "host": name, "here": name == "mini", "alive": true,
+                "seen_s_ago": 5, "paused": false, "people_senses": people, "apps": apps})
+        };
+        let works = |name: &str| copy(name, json!({"Porch": {"works": true}}), json!(["Porch"]));
+        let broken = |name: &str, why: &str| {
+            copy(
+                name,
+                json!({"Porch": {"works": false, "why": why}}),
+                json!([]),
+            )
+        };
+        let answers = |copies: Value| answering_line(&copies).unwrap();
+
+        let line = answers(json!([works("mini"), works("studio")]));
+        assert!(line.ok, "{}", line.says);
+        for machine in ["mini (here)", "studio"] {
+            let named = format!("{machine}: working app for people (Porch)");
+            assert!(line.says.contains(&named), "{}", line.says);
+        }
+        let both = copy(
+            "mini",
+            json!({"Porch": {"works": true}}),
+            json!(["mail", "Porch"]),
+        );
+        let only_sense = copy("studio", json!({}), json!(["mail"]));
+        let line = answers(json!([both, only_sense]));
+        assert!(line.ok, "{}", line.says);
+        for said in [
+            "sense and app for people (Porch)",
+            "studio: working sense for people",
+        ] {
+            assert!(line.says.contains(said), "{}", line.says);
+        }
+
+        let line = answers(json!([
+            works("mini"),
+            broken("studio", "the page is paused")
+        ]));
+        assert!(!line.ok && line.actor.as_deref() == Some("agent-runnable"));
+        let said =
+            "sense for people, and its app for people isn't working: Porch (the page is paused)";
+        assert!(line.says.contains(said), "{}", line.says);
+        let fix = line.fix.unwrap();
+        assert!(fix.contains("on studio, get Porch working again"), "{fix}");
+        assert!(!fix.contains("what reports on it"), "{fix}");
+        let line = answers(json!([works("mini"), broken("studio", APP_QUIET)]));
+        let fix = line.fix.unwrap();
+        assert!(fix.contains("check what reports on it there"), "{fix}");
+
+        // Teams with its bot pointing elsewhere is no other way in, nor is a pause.
+        let held = |apps: Value, people: Value| {
+            let mut copy = copy("studio", apps, people);
+            copy["teams"] = json!({"verdict": {"kind": "held"}});
+            copy
+        };
+        let down = json!({"Porch": {"works": false, "why": "no page"}});
+        let mut both = held(down.clone(), json!(["teams"]));
+        both["paused"] = json!(true);
+        let mut paused = broken("studio", "no page");
+        paused["paused"] = json!(true);
+        for there in [held(down, json!(["teams"])), paused, both] {
+            let line = answers(json!([works("mini"), there]));
+            assert!(line.says.contains("Porch (no page)"), "{}", line.says);
+            assert_eq!(line.actor.as_deref(), Some("agent-runnable"));
+            assert!(line.fix.unwrap().contains("get Porch working again"));
+        }
+        let up = held(json!({"Porch": {"works": true}}), json!(["teams", "Porch"]));
+        let line = answers(json!([works("mini"), up]));
+        let said = "studio: working app for people (Porch)";
+        assert!(line.ok && line.says.contains(said), "{}", line.says);
+
+        // What the daemon here knows by now goes before its last note, but doesn't add to it.
+        let fault = json!({"Porch": {"works": false, "why": "no page"}});
+        let fine = json!({"Porch": {"works": true}});
+        for (noted, now, says) in [
+            (works("mini"), fine.clone(), "(here): working app"),
+            (works("mini"), fault.clone(), "Porch (no page)"),
+            (works("mini"), json!({}), APP_NOT_YET),
+            (broken("mini", "paused"), fine, "Porch (paused)"),
+        ] {
+            let mut copies = json!([noted, works("studio")]);
+            check_here(&mut copies, &json!({"senses": {"senses": [], "apps": now}}));
+            let line = answers(copies);
+            assert!(line.says.contains(says), "{}", line.says);
+            assert_eq!(line.ok, says == "(here): working app", "{}", line.says);
+        }
+        // A status that doesn't say takes nothing away.
+        let mut copies = json!([works("mini"), works("studio")]);
+        check_here(&mut copies, &json!({}));
+        assert!(answers(copies).ok);
     }
 
     #[test]

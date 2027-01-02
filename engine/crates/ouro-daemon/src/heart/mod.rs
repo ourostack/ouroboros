@@ -2,6 +2,7 @@
 //! the tools the agent uses to set its own rhythm, the daily look back, and the upkeep that keeps
 //! `state/` bounded.
 
+pub mod apps;
 pub(crate) mod asks;
 mod asks_to_cards;
 pub(crate) mod backup_model;

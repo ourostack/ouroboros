@@ -1941,6 +1941,8 @@ pub(crate) fn senses_with_pauses(
     let mut snapshot = json!({
         "paused": paused,
         "senses": entries,
+        // Apps of the agent's own. They are no senses: nothing is sent or paused through them.
+        "apps": daemon.apps().seen(daemon.clock().instant()),
         "intake": host.map(Host::intake_snapshot),
         // Null when no other copy could hear of this one.
         "hears_copies": daemon.copies().map(|c| c.observing()),

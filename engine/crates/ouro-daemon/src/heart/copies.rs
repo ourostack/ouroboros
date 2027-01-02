@@ -26,6 +26,7 @@
 use crate::Daemon;
 use crate::canonical_session;
 use crate::hands::messages;
+use crate::heart::apps::{APP_NOT_YET, APP_QUIET, App};
 use crate::heart::asks;
 use crate::heart::git::Address;
 use crate::heart::git::{address, git_in, run_until, run_with_all_it_starts};
@@ -108,7 +109,7 @@ const GONE: u64 = 60 * MINUTE;
 /// enough for a lone copy to notice it and say what it is on.
 const SETTLE: u64 = 90_000;
 /// A copy not heard for this long no longer makes the others careful when they start.
-const FORGOTTEN: u64 = 7 * 24 * 60 * MINUTE;
+pub(crate) const FORGOTTEN: u64 = 7 * 24 * 60 * MINUTE;
 /// How long an address to commit under is kept while the bundle's git config stays as it is. It may
 /// come from the commits on the remote, and those can change.
 // 1 h: Claude 01-01, #6418, so a busy machine asks git once an hour and not for every note; a guess.
@@ -120,6 +121,8 @@ const NOTE_TURNS: u32 = 300;
 // 100: Claude 01-01, #6429, a guess: months of refusals, in some 20 kB of a note.
 // unseen: another machine learned the older ones when they were new, unless it was away since.
 const NOTE_REFUSALS: u32 = 100;
+/// Begins an app's key in [`Note::worked`]. It is no [`Kind`]: a move can't bring an app.
+const APP: &str = "app:";
 /// The cut-off runs this copy gave up ([`Copies::give_up_old_runs`]).
 const KIND_GIVEN_UP: &str = "given_up_runs";
 /// How long one git command here may take, and one to the remote that somebody waits for: the last
@@ -184,6 +187,10 @@ struct Note {
     paused: Option<bool>,
     #[serde(default)]
     people_senses: Option<Vec<String>>,
+    /// The agent's own apps and how each is. Those that work are in `people_senses` too, which is
+    /// all that a build without this field reads of them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    apps: BTreeMap<String, App>,
     #[serde(default)]
     senses: Vec<String>,
     /// How long each sense every copy hears ([`HEARD_BY_EVERY_COPY`]) has not been connected
@@ -460,6 +467,10 @@ pub struct Here {
     pub senses: Vec<String>,
     /// Enabled senses for people that aren't paused or reporting a fault.
     pub people_senses: Vec<String>,
+    /// What the agent's own apps say of themselves.
+    pub apps: BTreeMap<String, App>,
+    /// An app may not have had the time to say anything since this daemon started.
+    pub apps_to_come: bool,
     /// Whether it can phone someone.
     pub phones: bool,
     /// The tools whose source it has: `whereabouts` its Find My, `read_chat` its person's Messages,
@@ -526,8 +537,11 @@ impl Here {
                         })
                 })
         });
+        let now = daemon.clock().instant();
         Self {
             senses: Vec::new(),
+            apps: daemon.apps().seen(now),
+            apps_to_come: daemon.apps().just_started(now),
             people_senses: people_senses.into_iter().map(str::to_owned).collect(),
             phones: host.is_some_and(crate::hands::tools::phones),
             answers,
@@ -560,7 +574,9 @@ impl Here {
         // Every machine lists its own tasks.
         let everywhere = For::ListScheduledTasks.tool();
         let readers = self.answers.iter().filter(|t| *t != everywhere);
+        let apps = self.apps.iter().filter(|(_, app)| app.works);
         senses
+            .chain(apps.map(|(name, _)| format!("{APP}{name}")))
             .chain(servers.map(|(s, _)| Had::key(Kind::Server, s)))
             .chain(readers.map(|t| Had::key(Kind::Reader, t)))
             .collect()
@@ -1716,6 +1732,22 @@ impl Copies {
         // Only what is linked now: a sense may have closed since it was looked at.
         let mut people_senses = here.people_senses;
         people_senses.retain(|id| here.senses.contains(id));
+        let mut apps = here.apps;
+        for (key, at) in &worked {
+            // One that worked before the last start is missed until it says something again.
+            if let Some(name) = key.strip_prefix(APP)
+                && now.saturating_sub(*at) < FORGOTTEN
+                && !apps.contains_key(name)
+            {
+                let why = match here.apps_to_come {
+                    true => APP_NOT_YET,
+                    false => APP_QUIET,
+                };
+                apps.insert(name.into(), App::fails(why));
+            }
+        }
+        let working = apps.iter().filter(|(_, app)| app.works);
+        people_senses.extend(working.map(|(name, _)| name.clone()));
         for turn in turns.iter_mut().filter(|t| t.state == "running") {
             let progress = if let Some((session, progress)) = here.sessions.get(&turn.key) {
                 let kept = store.session_history_blob_with_generation(session);
@@ -1888,6 +1920,7 @@ impl Copies {
             stopped,
             paused: store.flag(crate::PAUSE_CONTROL_FLAG).ok(),
             people_senses: Some(people_senses),
+            apps,
             senses: here.senses,
             without,
             asking: here.asking,
@@ -3632,6 +3665,7 @@ pub fn report_at(place: &Place, now: u64) -> Value {
                 "stopped": n.stopped,
                 "paused": n.paused,
                 "people_senses": n.people_senses,
+                "apps": n.apps,
                 "seen_s_ago": ago(n.at_ms),
                 "clock_ahead": n.at_ms > now + CLOCK_SLACK,
                 "acted_s_ago": n.acted_ms.map(ago),
@@ -3816,6 +3850,7 @@ pub enum Readiness {
     Ready,
     /// It still answers whoever writes, but its check-ins and reminders wait for the resume.
     Paused,
+    /// No app that works either.
     NoSense,
     /// Teams is its only sense for people, and the bot points at another copy.
     Standby,
@@ -3872,7 +3907,7 @@ pub struct Health {
     pub live: Vec<String>,
     /// The machines those run on ([`host_id`]), each once.
     pub hosts: Vec<String>,
-    /// How many distinct machines have a working sense for people ([`readiness`]). It is no part of `problem`.
+    /// How many distinct machines have a working sense or app for people ([`readiness`]). It is no part of `problem`.
     pub ready_hosts: usize,
     /// Live copies that don't say which machine they run on: none counts as a machine of its
     /// own.
