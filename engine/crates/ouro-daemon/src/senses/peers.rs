@@ -2096,7 +2096,9 @@ fn check_confirming(
             {
                 // The model a wake would run on is out of reach too, so it could do nothing about it.
                 if ssh.get() == Some(&None)
-                    && no_connection(why)
+                    && !sense_alone
+                    && (no_connection(why)
+                        || matches!(peer.host.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
                     && *is_offline.get_or_init(offline)
                 {
                     *seen = previous;
@@ -2567,7 +2569,8 @@ fn provider_hosts(daemon: &Daemon) -> Vec<(&'static str, u16)> {
             "anthropic" => "api.anthropic.com",
             "openai" | "openai-compat" | "openai-codex" => "api.openai.com",
             "minimax" => "api.minimax.io",
-            "github-copilot" | "copilot" => "api.githubcopilot.com",
+            // Copilot can discover or override its endpoint; the default host isn't evidence of
+            // whether the selected model is reachable.
             _ => return None,
         };
         Some((host, 443))
@@ -2875,6 +2878,72 @@ mod tests {
     }
 
     #[test]
+    fn an_offline_observer_does_not_blame_a_peer_behind_its_local_proxy() {
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            for error in ["connection refused", "status code 502"] {
+                let dir = tempfile::tempdir().unwrap();
+                let daemon = watcher(dir.path());
+                std::fs::write(
+                    dir.path().join("state/senses/a2a/peers.json"),
+                    json!([{"name":"Fern", "did":"did:key:fern", "url":format!("http://{host}:9")}])
+                        .to_string(),
+                )
+                .unwrap();
+                let fail = |_: &Peer| Err(error.to_string());
+                look(&daemon, fern(), &fail, &|| true, None);
+                for _ in 0..DARK_AFTER {
+                    assert!(look(&daemon, Err(error.into()), &fail, &|| true, None).is_empty());
+                }
+                assert!(
+                    daemon
+                        .arc_store()
+                        .unwrap()
+                        .list_scheduled_tasks()
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(
+                    look(&daemon, Err(error.into()), &fail, &|| false, None).len(),
+                    1
+                );
+                assert_eq!(
+                    daemon
+                        .arc_store()
+                        .unwrap()
+                        .list_scheduled_tasks()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_answering_local_proxy_reports_explicit_daemon_loss_even_when_offline() {
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            for error in [SENSE_ALONE, PROGRAM_GONE] {
+                let dir = tempfile::tempdir().unwrap();
+                let daemon = watcher(dir.path());
+                std::fs::write(
+                    dir.path().join("state/senses/a2a/peers.json"),
+                    json!([{"name":"Fern", "did":"did:key:fern", "url":format!("http://{host}:9")}])
+                        .to_string(),
+                )
+                .unwrap();
+                let fail = |_: &Peer| Err(error.to_string());
+                let lines: Vec<_> = (0..DARK_AFTER)
+                    .flat_map(|_| look(&daemon, Err(error.into()), &fail, &|| true, None))
+                    .collect();
+                assert_eq!(lines.len(), 1);
+                let wakes = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+                assert_eq!(wakes.len(), 1);
+                assert!(wakes[0].prompt.contains(error), "{}", wakes[0].prompt);
+            }
+        }
+    }
+
+    #[test]
     fn a_machine_is_offline_when_no_provider_it_reached_before_connects() {
         let dir = tempfile::tempdir().unwrap();
         let daemon = watcher(dir.path());
@@ -2896,6 +2965,47 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_copilot_endpoint_does_not_hide_a_genuine_peer_outage() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(watcher(dir.path()));
+        let lane = json!({"provider":"github-copilot", "model":"synthetic"});
+        std::fs::write(
+            dir.path().join("agent.json"),
+            json!({"name":"watcher", "outward":lane, "inner":lane,
+                "senses":{"a2a":{"enabled":true}}})
+            .to_string(),
+        )
+        .unwrap();
+        let daemon = Daemon::open(dir.path()).unwrap();
+        remember(
+            dir.path(),
+            REACHED,
+            &BTreeSet::from(["api.githubcopilot.com".to_string()]),
+        )
+        .unwrap();
+        let hosts = provider_hosts(&daemon);
+        assert!(
+            hosts.is_empty(),
+            "the selected endpoint is not known to the watch"
+        );
+        let offline = || provider_offline(&daemon, &hosts, PROBE_TIMEOUT);
+        let fail = |_: &Peer| Err("connection timed out".to_string());
+        let lines: Vec<_> = (0..DARK_AFTER)
+            .flat_map(|_| look(&daemon, fail(&peers(dir.path())[0]), &fail, &offline, None))
+            .collect();
+        assert_eq!(lines, ["a2a Fern dark fern"]);
+        assert_eq!(
+            daemon
+                .arc_store()
+                .unwrap()
+                .list_scheduled_tasks()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn a_wake_can_run_on_its_lane_s_provider_or_one_it_falls_back_to() {
         for (fallback, hosts) in [
             (json!([]), vec!["api.anthropic.com"]),
@@ -2904,6 +3014,7 @@ mod tests {
                 vec!["api.anthropic.com", "api.minimax.io"],
             ),
             (json!([{"provider":"synthetic", "model":"m"}]), vec![]),
+            (json!([{"provider":"github-copilot", "model":"m"}]), vec![]),
         ] {
             let dir = tempfile::tempdir().unwrap();
             drop(watcher(dir.path()));
