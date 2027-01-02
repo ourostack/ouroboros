@@ -997,6 +997,12 @@ def when_user_ends_with(text: str) -> Callable[[ModelRequest], bool]:
         and NEWS_LAST.sub("", r.final_text()).rstrip().endswith(text)
 
 
+def when_asked_for_a_word(request: ModelRequest) -> bool:
+    """Matches the request for a short first word, sent beside one that is still silent."""
+    return request.final_role() == "user" \
+        and "you haven't written to them since they wrote" in request.final_text()
+
+
 def when_habit_is_asked(habit_id: str) -> Callable[[ModelRequest], bool]:
     """Matches this turn's habit trigger, not other sessions mentioned in its context."""
     def matches(request: ModelRequest) -> bool:
@@ -1139,8 +1145,10 @@ class ModelMock:
             return [r for r in self.requests if predicate(r)]
 
     def asked(self, fragment: str) -> List[ModelRequest]:
-        """Requests whose final message is the user's `fragment` (one per model run of a turn)."""
-        return self.requests_where(when_user_says(fragment))
+        """Requests whose final message is the user's `fragment` (one per model run of a turn),
+        without those for a first word."""
+        says = when_user_says(fragment)
+        return self.requests_where(lambda q: says(q) and not when_asked_for_a_word(q))
 
     def _pick(self, request: ModelRequest) -> Reply:
         with self.lock:
@@ -3398,7 +3406,10 @@ def scenario_h(ctx: Context) -> ScenarioResult:
     answer = "The venue still has the 6pm table for Saturday, and I asked them to hold it."
     key = imessage_turn_key("li-h-1")
     model_hold, send_hold = threading.Event(), threading.Event()
+    word_hold = threading.Event()
     with World("H", ctx, extra_senses=(SECOND_SENSE,)) as w:
+        # Still unwritten when the answer begins, so the friend gets the answer alone.
+        w.model.add_rule("word", when_asked_for_a_word, Reply(text="MORE: Looking.", hold=word_hold))
         w.model.add_rule("venue", when_user_says(ask), Reply(text=answer, hold=model_hold))
         try:
             w.start()
@@ -3422,6 +3433,7 @@ def scenario_h(ctx: Context) -> ScenarioResult:
             after_reconnect = [(s["status"], s["attempts"]) for s in w.answer_sends(key)]
             in_flight = [c["outcome"] for c in w.bb.text_sends_of(answer)]
         finally:
+            word_hold.set()
             model_hold.set()
             send_hold.set()
         replied = w.wait_reply("li-h-1", answer, 30)
@@ -3734,9 +3746,12 @@ def scenario_k(ctx: Context) -> ScenarioResult:
     key = imessage_turn_key("li-k-1")
     stale = f"stale-{os.urandom(6).hex()}"
     model_hold, send_hold = threading.Event(), threading.Event()
+    word_hold = threading.Event()
     runs: Dict[str, Dict[str, Any]] = {}
     with World("K", ctx, habits={f"{HABIT_ID}.md": HABIT_FILE}) as w:
         _script_habit(w)
+        # Still unwritten when the answer begins, so the friend gets the answer alone.
+        w.model.add_rule("word", when_asked_for_a_word, Reply(text="MORE: Looking.", hold=word_hold))
         w.model.add_rule("train", when_user_says(ask), Reply(text=answer, hold=model_hold))
         try:
             w.start()
@@ -3763,6 +3778,7 @@ def scenario_k(ctx: Context) -> ScenarioResult:
             runs["mid_send"] = _doctor(w)
             in_flight = [c["outcome"] for c in w.bb.text_sends_of(answer)]
         finally:
+            word_hold.set()
             model_hold.set()
             send_hold.set()
         # 5. The reply lands and the turn settles: the doctor finds nothing left to repair.
