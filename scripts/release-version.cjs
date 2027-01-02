@@ -609,7 +609,7 @@ const MOST_WAITING = 30
 function carriedBy({ root, main, plan, registry, most = MOST_WAITING, execFileSyncImpl = execFileSync }) {
   const git = gitRunner(path.resolve(root), execFileSyncImpl)
   // A run of it again: what follows the publish still has to be done.
-  if ([...registry.gitHeads().values()].includes(plan.head)) return null
+  if (registry.versions().includes(plan.version) || [...registry.gitHeads().values()].includes(plan.head)) return null
   const waiting = Number(git("rev-list", "--first-parent", "--count", `${plan.publishedCommit ?? plan.anchor}..HEAD`))
   if (waiting >= most) return null
   git("merge-base", "--is-ancestor", "HEAD", main)

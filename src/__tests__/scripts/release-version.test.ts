@@ -1154,6 +1154,8 @@ describe("a push that a newer landing carries", () => {
   it("goes on with what npm already has from this very commit", () => {
     const { root, shas } = landings("changes/one.md", "changes/two.md")
     expect(push(root, shas, 1, { [BASE]: { commit: shas[0] }, "0.1.0-alpha.11": { commit: shas[1] } }).out).toContain("release=true")
+    // npm doesn't always say which commit a version came from.
+    expect(push(root, shas, 1, { [BASE]: { commit: shas[0] }, "0.1.0-alpha.11": {} }).out).toContain("release=true")
   })
 
   it("publishes when main can't be read, or isn't ahead of it", () => {
