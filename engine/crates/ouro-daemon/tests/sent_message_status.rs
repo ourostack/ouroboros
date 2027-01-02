@@ -763,6 +763,8 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
                     "The busy chat has it.",
                     true,
                 ),
+                true,
+                None,
             )
             .unwrap();
         assert!(scheduler.tick().errors.is_empty());
