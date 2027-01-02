@@ -2051,6 +2051,28 @@ fn a_rest_beside_a_message_waits_until_what_came_back_is_read() {
     }
 }
 
+/// Nothing to read, but they write while that is being found out.
+#[derive(Debug)]
+struct TheyWriteMeanwhile(CancelToken);
+
+impl Brings for TheyWriteMeanwhile {
+    fn with(&self, _: &str, _: &CancelToken) -> Option<String> {
+        self.0.steer_said("and this", Vec::new(), BEGAN);
+        None
+    }
+}
+
+#[test]
+fn a_rest_that_waited_for_something_to_read_sees_what_they_wrote_meanwhile() {
+    let whole = calls("", &[word("w", false), ("r", "rest", json!({}))]);
+    let steps = vec![Says(whole), Says(rest())];
+    let turn = CancelToken::new();
+    let brings: Arc<dyn Brings> = Arc::new(TheyWriteMeanwhile(turn.clone()));
+    let hour = Duration::from_secs(3600);
+    let ran = speak_bringing(Some(brings), turn, ari(false), hour, Vec::new(), steps);
+    assert!(ran.read.iter().any(|read| read.contains("and this")));
+}
+
 /// A call that begins while a word is written is work, so they still wait for a word. The next
 /// request is out before that is asked for, and doesn't cut it off again.
 #[test]

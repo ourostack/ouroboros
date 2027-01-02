@@ -8725,6 +8725,18 @@ fn process_calls(
                 forced_disposition,
             };
         }
+        // Hanging up a phone call says what `hang_up` holds and nothing else. A blank one is no
+        // hanging up: some models fill in every field.
+        let hangs_up = |call: &ToolCall| {
+            let last_words = call.input["hang_up"].as_str().unwrap_or_default();
+            !last_words.trim().is_empty() || call.input["hang_up_silently"] == true
+        };
+        // Before the rest runs, since one is recorded once a turn and a second would fail. And before
+        // the checks below, since they may write again while this waits.
+        let brought = is_rest(&calls[i])
+            && !hangs_up(&calls[i])
+            && matches!((&cfg.brings, &cfg.waiting), (Some(brings), Some(w))
+                if bring(brings.as_ref(), w, calls, &mut results, deps.cancel));
         // A send beside it may be the answer, and then only another send reaches the chat.
         let lost_words = |results: &[ContentBlock]| {
             let sent = |w: &Waiting| spoke_to(w, calls, results);
@@ -8742,12 +8754,6 @@ fn process_calls(
             skipped(calls, i, &mut results, &why);
             break;
         }
-        // Hanging up a phone call says what `hang_up` holds and nothing else. A blank one is no
-        // hanging up: some models fill in every field.
-        let hangs_up = |call: &ToolCall| {
-            let last_words = call.input["hang_up"].as_str().unwrap_or_default();
-            !last_words.trim().is_empty() || call.input["hang_up_silently"] == true
-        };
         if is_rest(&calls[i])
             && !hangs_up(&calls[i])
             && cut_off_call(&calls[i].input).is_none()
@@ -8760,12 +8766,7 @@ fn process_calls(
             skipped(calls, i, &mut results, NO_WORD);
             break;
         }
-        // Before it runs: a rest is recorded once a turn, so a second one would fail.
-        if is_rest(&calls[i])
-            && !hangs_up(&calls[i])
-            && let (Some(brings), Some(w)) = (&cfg.brings, &cfg.waiting)
-            && bring(brings.as_ref(), w, calls, &mut results, deps.cancel)
-        {
+        if brought {
             skipped(calls, i, &mut results, MORE_TO_READ);
             break;
         }
