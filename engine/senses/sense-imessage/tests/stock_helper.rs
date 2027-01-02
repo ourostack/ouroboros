@@ -230,7 +230,7 @@ fn row(posted: &Value, guid: &str, at: u64) -> Value {
     json!({
         "guid":guid, "chatGuid":CHAT, "tempGuid":posted["tempGuid"],
         "text":posted["message"], "isFromMe":true, "dateCreated":at,
-        "isSent":true, "error":0, "attachments":[]
+        "isDelivered":true, "error":0, "attachments":[]
     })
 }
 
@@ -284,7 +284,7 @@ fn a_delayed_sent_receipt_recovers_the_original_reply_exactly_once() {
     let bb = Transport::new(true, Duration::from_secs(5));
     bb.send_behind_typing();
     bb.reveal();
-    bb.state.lock().unwrap().rows[0]["isSent"] = json!(false);
+    bb.state.lock().unwrap().rows[0]["isDelivered"] = json!(false);
     assert_eq!(
         bb.handler
             .recover_outbound(message("reply"))
@@ -292,7 +292,7 @@ fn a_delayed_sent_receipt_recovers_the_original_reply_exactly_once() {
             .code,
         code::UNCONFIRMED
     );
-    bb.state.lock().unwrap().rows[0]["isSent"] = json!(true);
+    bb.state.lock().unwrap().rows[0]["isDelivered"] = json!(true);
     assert_eq!(
         bb.handler
             .recover_outbound(message("reply"))

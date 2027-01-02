@@ -240,10 +240,13 @@ fn bluebubbles(services: Value, formatted_status: u16) -> (IMessageHandler, Call
             };
             let path = req.url().split('?').next().unwrap_or_default().to_string();
             log.lock().unwrap().push((path, body.clone()));
-            let reply = json!({"status": status, "data": {"guid": format!("m-{}", log.lock().unwrap().len()), "participants": people,
+            let mut data = json!({"guid": format!("m-{}", log.lock().unwrap().len()), "participants": people,
                 "chatGuid":body["chatGuid"], "tempGuid":body["tempGuid"],
-                "isFromMe":true, "isSent":status != 400,
-                "error": if status == 500 { 33 } else { 0 }}});
+                "isFromMe":true, "error": if status == 500 { 33 } else { 0 }});
+            if status != 200 {
+                data["isSent"] = json!(status != 400);
+            }
+            let reply = json!({"status": status, "data": data});
             let _ = req.respond(
                 tiny_http::Response::from_string(reply.to_string()).with_status_code(status),
             );
