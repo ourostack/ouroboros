@@ -1,0 +1,1 @@
+Starting an agent waits for a daemon already asked to stop by a signal, even while that daemon still answers its health check. A running copy's bundle can still be identified and stopped after its folder moves and something recreates the old path; a different copy at that path is not mistaken for it.
