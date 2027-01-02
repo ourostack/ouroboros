@@ -1,0 +1,1 @@
+`ouro-v2 connect` shows what an agent is connected to and sets up more: a model provider, web search, or on a Mac a channel people reach it on. It asks for what each needs, keys and passwords unseen, and needs no Node.js. A search key is tried with one search before it is saved. `ouro-v2 account ensure` gives the agent its email address.

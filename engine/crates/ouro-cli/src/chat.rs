@@ -16,12 +16,13 @@
 
 #[path = "chat_render.rs"]
 mod render;
+pub(crate) use self::render::RawTerminal;
 #[path = "chat_status.rs"]
 mod status;
 
 use self::render::{
-    Edit, Key, KeyDecoder, LineEditor, Paint, RawTerminal, ToolEnd, TurnUsage, clip, elapsed,
-    footer, one_line, spinner, tool_finished, tool_label, tool_started,
+    Edit, Key, KeyDecoder, LineEditor, Paint, ToolEnd, TurnUsage, clip, elapsed, footer, one_line,
+    spinner, tool_finished, tool_label, tool_started,
 };
 use self::status::{ProgramStatus, Report};
 use crate::ax::did_you_mean;

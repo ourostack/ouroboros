@@ -20,6 +20,7 @@ mod can_answer;
 mod cancel_cli;
 pub mod chat;
 mod clone_cli;
+mod connect_cli;
 mod copilot_sign_in;
 mod doctor_bluebubbles;
 mod doctor_build;
@@ -51,6 +52,7 @@ mod passing_reds;
 #[path = "../../../test-support/patience.rs"]
 mod patience;
 mod peer_board_cli;
+mod person;
 mod previous;
 pub mod printing;
 mod push_line_check;
@@ -849,6 +851,112 @@ const COMMANDS: &[Command] = &[
         ],
         refusals: &["bundle_unreadable", "arc_store_error"],
         example: "ouro-v2 db compact --bundle ~/AgentBundles/me.ouro --dry-run --json",
+    },
+    Command {
+        name: "connect",
+        aliases: &[],
+        summary: "Connect an agent to a model provider, web search or a channel people reach it on. Alone it shows what is connected and asks which; with a name it goes straight there, asks for what that needs, tests it and only then saves it",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "what",
+            description: "providers, search, imessage, teams, mail, telegram, voice or a2a",
+            required: false,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt(
+                "api-key-file",
+                "With search, telegram, imessage, teams, mail or voice: the file with the key, token or password it needs, instead of asking; /dev/stdin reads it from standard input. Voice takes the Twilio auth token and the OpenAI key, each on its own line",
+            )
+            .shown_as("path"),
+            Flag::number(
+                "port",
+                1,
+                65_535,
+                "With imessage, teams, mail, voice or a2a: the port on this computer to listen on",
+            ),
+            Flag::str_opt(
+                "host",
+                "With a2a: the address on this computer to listen on (default: 127.0.0.1)",
+            ),
+            Flag::str_opt(
+                "public-url",
+                "With a2a, teams or voice: the https address that leads here from other machines",
+            ),
+            Flag::str_opt(
+                "server-url",
+                "With imessage: where BlueBubbles answers on this Mac. With mail: the mail service",
+            ),
+            Flag::str_opt("app-id", "With teams: the bot's Application (client) ID"),
+            Flag::str_opt(
+                "tenant",
+                "With teams: the Directory (tenant) ID of the organisation whose people it works with",
+            ),
+            Flag::str_opt(
+                "may-write",
+                "With mail: an address or domain the agent may write to, once for each, in place of the ones it has; `nobody` for none",
+            ),
+            Flag::bool_opt(
+                "rotate-missing-mail-keys",
+                "With mail: give the mailbox a new key when the one it has is not on this computer",
+            ),
+            Flag::str_opt("account-sid", "With voice: the Twilio Account SID"),
+            Flag::str_opt(
+                "number",
+                "With voice: which of the account's numbers people call",
+            ),
+            Flag::str_opt("voice", "With voice: the OpenAI voice it speaks with"),
+            Flag::str_opt(
+                "speech-model",
+                "With voice: the OpenAI model that reads its replies aloud, or `none`",
+            ),
+            Flag::str_opt(
+                "realtime-model",
+                "With voice: the OpenAI model that holds calls by itself, or `none`",
+            ),
+        ],
+        refusals: &[
+            "bundle_unreadable",
+            "connect_needs_a_person",
+            "connect_not_working",
+            "credential_error",
+            "key_refused",
+            "needs_a_mac",
+            "nothing_typed",
+            "sense_connect_failed",
+        ],
+        example: "ouro-v2 connect search --agent me",
+    },
+    Command {
+        name: "account ensure",
+        aliases: &[],
+        summary: "Give the agent its email address, as `connect mail` does",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::bool_opt(
+                "rotate-missing-mail-keys",
+                "Give the mailbox a new key when the one it has is not on this computer",
+            ),
+        ],
+        refusals: &[
+            "bundle_unreadable",
+            "connect_needs_a_person",
+            "connect_not_working",
+            "needs_a_mac",
+            "nothing_typed",
+            "sense_connect_failed",
+        ],
+        example: "ouro-v2 account ensure --agent me",
     },
     Command {
         name: "senses",
@@ -2014,6 +2122,13 @@ fn parse_command(
                 valid: vec![format!("{min} to {max}")],
             });
         }
+        // One address each time, as in `--may-write <address> --may-write <domain>`.
+        let value = match (flags.get("may-write"), value) {
+            (Some(Some(before)), Some(more)) if name == "may-write" => {
+                Some(format!("{before} {more}"))
+            }
+            (_, value) => value,
+        };
         flags.insert(name, value);
     }
 
@@ -6101,6 +6216,10 @@ fn execute(
     // Before the bundle is opened: a frozen daemon may hold its database.
     if p.command == "mind" {
         return Ok(minder::command(&bundle_dir, flag(p, "wait")));
+    }
+    // Each part of it opens the bundle, or asks whoever has it open.
+    if matches!(p.command.as_str(), "connect" | "account ensure") {
+        return connect_cli::run(p, &bundle_dir, stdin);
     }
     if p.command == "undo-later" {
         let undo = arg(p, "command").unwrap_or_default();

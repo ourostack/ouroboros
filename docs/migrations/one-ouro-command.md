@@ -18,7 +18,7 @@ Each command is in one row, and the row says one of these:
 | `status`, `doctor`, `up`, `down`, `restart`, `mind`, `cancel` | In ouro-v2 | |
 | `hatch`, `clone`, `migrate-arc` | In ouro-v2 | |
 | `chat`, `run-turn`, `time-turns`, `sessions`, `memory search`, `approvals`, `obligations` | In ouro-v2 | |
-| `auth`, `models`, `senses`, `connect-messages`, `flight`, `peer-board` | In ouro-v2 | |
+| `auth`, `models`, `connect`, `account ensure`, `senses`, `connect-messages`, `flight`, `peer-board` | In ouro-v2 | |
 | `mcp-serve`, `acp-serve`, `mcp list`, `mcp call`, `mcp updates` | In ouro-v2 | |
 | `backup`, `backup list`, `backup verify`, `bundle inspect`, `db compact`, `ax usage`, `friction add` | In ouro-v2 | |
 | `update`, `rollback`, `undo-later`, `undo-later keep` | In ouro-v2 | |
@@ -39,7 +39,7 @@ Each command is in one row, and the row says one of these:
 | `logs`, `logs prune` | Becomes `doctor` | Doctor says what is wrong. On a Mac the daemon's own output is in `state/daemon.log` in the agent's folder. |
 | `a2a serve`, `voice status` | Becomes `senses` | ouro-v2 runs a program of its own for each sense. |
 | `poke` | Becomes `run-turn` | ouro-v2 runs its own habits, so nothing outside wakes one. Send the agent a message instead. |
-| `ax`, `bundle`, `db`, `friction`, `memory`, `mcp` | Becomes `help` | Alone, these words list the commands under them. |
+| `account`, `ax`, `bundle`, `db`, `friction`, `memory`, `mcp` | Becomes `help` | Alone, these words list the commands under them. |
 
 ## Still to build in the Rust program
 
@@ -48,7 +48,6 @@ Each command is in one row, and the row says one of these:
 | `version`, `whoami`, `changelog` | To build | Which builds are here, which agent this is, and what changed. `ouro-v2 --version` gives its own build alone. |
 | `msg` | To build | `run-turn` does the job. People, scripts and other programs already type `msg`, so the name stays. |
 | `event`, `event submit` | To build | Adds an outside event to the agent's events, where a watch it set can match it. |
-| `connect`, `account`, `account ensure` | To build | On a Mac, `senses --connect` sets up each channel, and `auth` stores a search key. What is missing is the guided choice, the questions it asks, the test of a search key before it is saved, and setup on other systems. |
 | `repair` | To build | `doctor --fix` mends what needs no person. What is missing is the guided part: the vault and the provider's sign-in. |
 | `setup`, `hook` | To build | Connects Claude Code or Codex. `hook` only has to keep answering settings written while the agent was on v1; it does nothing for an agent on ouro-v2. |
 | `bluebubbles`, `bluebubbles host`, `bluebubbles host install`, `bluebubbles host status`, `bluebubbles host repair`, `bluebubbles host remove`, `bluebubbles host collect` | To build | They keep the BlueBubbles app running on the Mac, which ouro-v2's iMessage sense needs too. |
