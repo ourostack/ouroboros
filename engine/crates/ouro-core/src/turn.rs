@@ -7,6 +7,7 @@
 //! steers a running turn through its [`CancelToken`] and watches it through a [`TurnObserver`].
 
 use crate::breaker::{BreakReason, LoopBreaker};
+use crate::estimate_tokens;
 use crate::exec::{
     Alive, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, EndsTurn, ModelError, ModelExecutor,
     ModelRequest, ModelResponse, OutputOnceEnded, PICTURE_REFUSED, Rng, StopReason, SystemBlock,
@@ -182,7 +183,7 @@ pub trait Remind: std::fmt::Debug + Send + Sync {
 pub trait Brings: std::fmt::Debug + Send + Sync {
     /// `result`, of a message that reached them, with what there is to read added, or `None` when
     /// there is nothing. Asked once every call beside the message has run, so it may take a while,
-    /// but not past `cancel`.
+    /// but not past `cancel`. A `rest` beside the message runs only when there is nothing.
     fn with(&self, result: &str, cancel: &CancelToken) -> Option<String>;
 }
 
@@ -277,6 +278,7 @@ type OnDelta<'a> = &'a mut dyn FnMut(&str);
 type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
 type OnCallEnd<'a> = &'a mut dyn FnMut(&ContentBlock);
 type News<'a> = &'a mut dyn FnMut(&[Message], &mut NewsStep) -> Result<Vec<String>, String>;
+type Unheard<'a> = &'a mut dyn FnMut() -> Result<(), String>;
 
 /// What is arriving with this step, not what is still queued for the next one.
 pub struct NewsStep {
@@ -307,6 +309,10 @@ pub struct TurnObserver<'a> {
     /// Kept at the label of the older model that wrote the turn's latest words, or `None` when
     /// the turn's own model did. A finished reply says it by itself; one cut short doesn't.
     pub taken_over: Option<&'a mut Option<String>>,
+    /// Called before an approved call runs, for as long as it brings more: it queues on the turn's
+    /// token what was written since the call was asked about and the turn hasn't heard, or says
+    /// there that it can't be shown.
+    pub unheard: Option<Unheard<'a>>,
 }
 
 impl TurnObserver<'_> {
@@ -1699,6 +1705,14 @@ pub fn resume_turn_durable_with_liveness(
                 Ok(prepared) => prepared,
                 Err(err) => return ResumeReport::failed(None, false, err),
             };
+            // Before the claim, so an outage or a restart leaves it waiting, to be asked again.
+            let unheard = observer.unheard.take();
+            let about = (&checkpoint, answer);
+            let verdict = match may_still_run(deps, cfg, history, about, unheard, &mut usage) {
+                Ok(verdict) => verdict,
+                Err(err) => return ResumeReport::failed(None, false, err),
+            };
+            let approved = verdict.is_ok();
             // Ensure an unambiguous durable `assistant_message_id` BEFORE transitioning
             // Pending -> Executing so a crash at the very next instruction after CAS can
             // never match an earlier completed un-ID'd step in `history`.
@@ -1729,7 +1743,7 @@ pub fn resume_turn_durable_with_liveness(
             let lease_expires_at_ms = deps.clock.now_ms().saturating_add(lease_ms);
             let executing_guard = ActiveClaimGuard::enter(claim_id.clone(), deps.cancel);
             let executing_stage = ApprovalStage::executing(
-                answer.approved,
+                approved,
                 owner_pid,
                 owner_host.clone(),
                 claim_id.clone(),
@@ -1805,7 +1819,7 @@ pub fn resume_turn_durable_with_liveness(
             }
             deps.telemetry.emit(
                 event(deps, cfg, "approval_resolved", Level::Info)
-                    .attr("approved", answer.approved)
+                    .attr("approved", approved)
                     .attr("tool", checkpoint.tool_call.name.as_str()),
             );
             let hcfg = HeartbeatConfig {
@@ -1848,7 +1862,7 @@ pub fn resume_turn_durable_with_liveness(
                         refused_picture_ids: &checkpoint.refused_picture_ids,
                         start: checkpoint.call_index,
                         results: checkpoint.completed.clone(),
-                        forced: Some((checkpoint.tool_call.clone(), answer.approved)),
+                        forced: Some((checkpoint.tool_call.clone(), verdict)),
                         turn_clock: checkpoint.turn_clock.as_ref(),
                         assistant_message: history.last(),
                         assistant_message_id,
@@ -1893,7 +1907,7 @@ pub fn resume_turn_durable_with_liveness(
                 }
             };
             // Derive final disposition strictly from the actual outcome of the gated call.
-            disposition = call_step.forced_disposition.unwrap_or(if answer.approved {
+            disposition = call_step.forced_disposition.unwrap_or(if approved {
                 ApprovalDisposition::InterruptedUnknown
             } else {
                 ApprovalDisposition::Denied
@@ -1901,7 +1915,7 @@ pub fn resume_turn_durable_with_liveness(
             match call_step.step {
                 Step::Done(results) | Step::Steered(results) | Step::Rested(results) => {
                     let next_stage = ApprovalStage::executed(
-                        answer.approved,
+                        approved,
                         results.clone(),
                         false,
                         Some(disposition),
@@ -1967,7 +1981,7 @@ pub fn resume_turn_durable_with_liveness(
                 }
                 Step::Broken(reason, results) => {
                     let next_stage = ApprovalStage::executed(
-                        answer.approved,
+                        approved,
                         results.clone(),
                         false,
                         Some(disposition),
@@ -2057,7 +2071,7 @@ pub fn resume_turn_durable_with_liveness(
                 }
                 Step::Cancelled(results) => {
                     let next_stage = ApprovalStage::executed(
-                        answer.approved,
+                        approved,
                         results.clone(),
                         false,
                         Some(disposition),
@@ -2347,7 +2361,10 @@ pub fn resume_turn_durable_with_liveness(
                 results.push(if approved {
                     ContentBlock::tool_result(id, INTERRUPTED_TOOL_RESULT, true)
                 } else {
-                    ContentBlock::not_run(id, "denied by the approver")
+                    ContentBlock::not_run(
+                        id,
+                        "this did not run: they said no, or what was said after you asked stopped it",
+                    )
                 });
                 let later = calls.iter().skip(checkpoint.call_index + 1);
                 results.extend(later.map(|call| match cut_off_call(&call.input) {
@@ -6558,6 +6575,143 @@ fn record_block(
     );
 }
 
+/// Whether the call `answer` is about may run, or why it may not. When the conversation went on
+/// after it was asked about, the turn is first asked whether it still goes, and only an exact yes
+/// counts. Nothing runs when the turn can't be shown all that was said. An outage is an error, so
+/// that nothing is decided by it.
+fn may_still_run(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &[Message],
+    (checkpoint, answer): (&ApprovalCheckpoint, &ApprovalAnswer),
+    mut unheard: Option<Unheard<'_>>,
+    usage: &mut Usage,
+) -> Result<Result<(), &'static str>, TurnError> {
+    if !answer.approved {
+        return Ok(Err("denied by the approver"));
+    }
+    // The request was brought to the end, behind what came after it.
+    let before = history.iter().rfind(|m| m.role == Role::User);
+    let moved = before.is_some_and(crate::effort::answered_later);
+    let mut asked_of = None;
+    loop {
+        if let Some(unheard) = unheard.as_deref_mut() {
+            unheard().map_err(TurnError::HistoryPersist)?;
+        }
+        if deps.cancel.misses_words() {
+            return Ok(Err(crate::waiting::APPROVED_BUT_UNREAD));
+        }
+        let nothing_new = match asked_of {
+            Some(queued) => deps.cancel.steering_len() == queued,
+            None => !moved && !deps.cancel.has_steering(),
+        };
+        if nothing_new {
+            return Ok(Ok(()));
+        }
+        let (queued, _, mut said) = deps.cancel.preview_guidance();
+        said.push(ContentBlock::text(crate::waiting::still_runs(
+            &checkpoint.tool_call,
+        )));
+        let mut asked = history.to_vec();
+        asked.push(Message::user(said));
+        let runs = match ask(deps, cfg, &asked, current_turn_start(history)) {
+            Ok(said) => {
+                usage.add(&said.usage);
+                crate::waiting::runs(&said)
+            }
+            Err(TurnError::Model(ModelError::Refused(_))) => false,
+            Err(err) => return Err(err),
+        };
+        deps.telemetry.emit(
+            event(deps, cfg, "approved_call_checked", Level::Info)
+                .attr("tool", checkpoint.tool_call.name.as_str())
+                .attr("runs", runs),
+        );
+        if !runs {
+            return Ok(Err(crate::waiting::APPROVED_BUT_NOT_RUN));
+        }
+        asked_of = Some(queued);
+    }
+}
+
+/// One answer to `history`, which isn't a step of the turn: nobody is shown it, and no call in it
+/// is run.
+fn ask(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &[Message],
+    turn_start: usize,
+) -> Result<crate::ModelResponse, TurnError> {
+    let (tools, messages) = sendable(deps, cfg, history, turn_start);
+    let mut request = ModelRequest::new(&cfg.lane, &cfg.model, messages);
+    request.system.clone_from(&cfg.system);
+    request.tools = tools;
+    request.max_tokens = cfg.max_tokens;
+    request.thinking = cfg.thinking.clone();
+    request.effort = cfg.effort;
+    request.never_stand_in.clone_from(&cfg.never_stand_in);
+    let before = |cut_start: bool| turn_so_far(deps, cfg, history, turn_start).told(cut_start);
+    let mut fallback = None;
+    loop {
+        deps.cancel.set_models_tried(Vec::new());
+        let sent = match deps.model.complete(&request, deps.cancel) {
+            Err(ModelError::InvalidRequest(_)) if !request.is_handed_over() => {
+                request = request.repaired();
+                deps.cancel.refuse_pictures();
+                deps.model.complete(&request, deps.cancel)
+            }
+            sent => sent,
+        };
+        match sent.and_then(crate::exec::collect_response) {
+            Ok(said) => return Ok(said),
+            Err(ModelError::RefusedForNow {
+                category,
+                fallback: to,
+            }) => take_over(deps, cfg, &mut fallback, category, *to, before(false))?,
+            Err(err) => after_a_stand_in(deps, cfg, &mut fallback, &request, err, false, before)?,
+        }
+        hand_over(&mut request, &cfg.system, &fallback);
+    }
+}
+
+/// The tools and the messages a request carries for `history`.
+fn sendable(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &[Message],
+    turn_start: usize,
+) -> (Vec<crate::ToolDescriptor>, Vec<Message>) {
+    let mut tools = offered_tools(deps.tools, cfg.trust);
+    sort_tool_descriptors(&mut tools);
+    let mut messages = replay_searches(history, &tools).into_owned();
+    for message in &mut messages {
+        message.read_notes.clear();
+        message.group_all_family = None;
+        message.pending_trim = None;
+        message.turn_clock = None;
+        message.wait = None;
+        message.stand_in = None;
+        message.shown = false;
+        for block in &mut message.content {
+            if let ContentBlock::ToolResult {
+                tool_search,
+                not_run,
+                ..
+            } = block
+            {
+                (*tool_search, *not_run) = (false, false);
+            }
+        }
+    }
+    // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
+    // may be signed for another route, which refuses the request.
+    for m in &mut messages[..turn_start] {
+        m.content.retain(|b| !b.is_thinking());
+    }
+    apply_conversation_cache_checkpoint(&mut messages, 1);
+    (tools, messages)
+}
+
 /// Runs the turn's steps. Once the model is blocked, `fallback` holds who answers the rest of the
 /// turn, and the category it was for. A request that goes on beside another runs in `requests`.
 fn drive_on<'scope>(
@@ -6683,34 +6837,7 @@ fn drive_on<'scope>(
         if unseen_start && !continuing {
             answer_ended(crate::Reached::Nothing);
         }
-        let mut tools = offered_tools(deps.tools, cfg.trust);
-        sort_tool_descriptors(&mut tools);
-        let mut req_messages = replay_searches(history, &tools).into_owned();
-        for message in &mut req_messages {
-            message.read_notes.clear();
-            message.group_all_family = None;
-            message.pending_trim = None;
-            message.turn_clock = None;
-            message.wait = None;
-            message.stand_in = None;
-            message.shown = false;
-            for block in &mut message.content {
-                if let ContentBlock::ToolResult {
-                    tool_search,
-                    not_run,
-                    ..
-                } = block
-                {
-                    (*tool_search, *not_run) = (false, false);
-                }
-            }
-        }
-        // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
-        // may be signed for another route, which refuses the request.
-        for m in &mut req_messages[..dctx.turn_start] {
-            m.content.retain(|b| !b.is_thinking());
-        }
-        apply_conversation_cache_checkpoint(&mut req_messages, 1);
+        let (tools, mut req_messages) = sendable(deps, cfg, history, dctx.turn_start);
         // The last step there may be writes what goes out, with what they wrote in front of it.
         in_question = in_question.filter(|_| steps_left);
         if let Some((step, _)) = &in_question {
@@ -6821,6 +6948,7 @@ fn drive_on<'scope>(
         };
 
         if !dctx.refused_picture_ids.is_empty() {
+            deps.cancel.refuse_pictures();
             request.omit_pictures(|handle| {
                 (dctx.refused_picture_ids.contains(&picture_id(handle))).then_some(PICTURE_REFUSED)
             });
@@ -6974,6 +7102,7 @@ fn drive_on<'scope>(
                             .attr("step", breaker.steps())
                             .attr("error", why.as_str()),
                     );
+                    deps.cancel.refuse_pictures();
                     if resumed_repair {
                         failed_picture_requests.push(request.clone());
                         picture_ids.clear();
@@ -7699,6 +7828,9 @@ fn drive_on<'scope>(
             Step::OwnershipLost(_) => &[],
         };
         let sent = (cfg.waiting.as_ref()).is_some_and(|w| spoke_to(w, &calls, results));
+        if let Some(teller) = &cfg.on_backup {
+            teller.0.messages_sent(&calls, results);
+        }
         // With another call beside the word, what comes next builds on its result.
         kept = first.filter(|_| more && calls.len() == 1 && to_them(&calls[0]));
         if sent {
@@ -8387,6 +8519,10 @@ const NOT_RESTED: &str = "a call beside this one failed or waited for an approva
                           while they ran, so the turn goes on and you can read it. Call rest again \
                           to end it";
 
+/// Why a `rest` beside a message didn't end the turn: the message brought back something to read.
+const MORE_TO_READ: &str = "the result of the message you just sent has something you hadn't read, so \
+                            the turn goes on and you can read it. Call rest again to end it";
+
 /// Why a `rest` in answer to the request for a word didn't end a turn that has read news.
 const NO_WORD: &str = "this call sent nothing and didn't end the turn: you were only asked for a \
                        word, and what another of your sessions handed you is the next thing. If \
@@ -8509,6 +8645,21 @@ fn preflight(
 /// the turn was cancelled first.
 type Ran = (Option<ToolOutcome>, Duration);
 
+/// The fewest bytes of text a token is taken to hold when a tool asks how much fits. Budgets count 4.
+/// 2: Claude 2026-12-31, a dense 385 KB file took 139,000 tokens (2.8 each), and text that turns
+/// out longer than thought gets the chat cut; one file measured, the margin a guess.
+const DENSE_BYTES_PER_TOKEN: usize = 2;
+
+/// About how many bytes of output the step's next calls can add before the chat is cut, after its
+/// own `words` (the message that made the calls) and the `results` so far.
+fn room_bytes(deps: &TurnDeps, words: Option<&Message>, results: &[ContentBlock]) -> Option<usize> {
+    let room = deps.model.room_tokens()? * DENSE_BYTES_PER_TOKEN;
+    let words = words.map_or(0, |m| estimate_tokens(std::slice::from_ref(m)));
+    let results = estimate_tokens(&[Message::user(results.to_vec())]);
+    // An estimated token is 4 bytes.
+    Some(room.saturating_sub((words + results) * 4))
+}
+
 /// Runs a group's calls and returns one entry per member, in order: concurrently when more
 /// than one can run, otherwise on this thread. When an [`OwnershipFence`] is active, EVERY individual worker
 /// verifies ownership synchronously right BEFORE invoking `tools.execute_cancellable(...)`.
@@ -8516,11 +8667,13 @@ fn execute_group(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     group: &[Prepared],
+    room_bytes: Option<usize>,
     ownership_fence: Option<&OwnershipFence<'_>>,
 ) -> Result<Vec<Ran>, TurnError> {
     let tools = deps.tools;
     let cancel = deps.cancel;
     cancel.asked_by(cfg.trust);
+    let runnable = group.iter().filter(|m| m.action.is_ok()).count();
     let base = ToolContext {
         bundle_id: cfg.bundle_id.clone(),
         session_id: cfg.session_id.clone(),
@@ -8528,6 +8681,7 @@ fn execute_group(
         approved: false,
         subagent_depth: cfg.subagent_depth,
         action_key: None,
+        room_bytes: room_bytes.map(|room| room / runnable.max(1)),
     };
     let run = |member: &Prepared| -> Result<Ran, TurnError> {
         let began = Instant::now();
@@ -8571,7 +8725,6 @@ fn execute_group(
             }
         }
     };
-    let runnable = group.iter().filter(|m| m.action.is_ok()).count();
     if runnable < 2 {
         return group.iter().map(run).collect();
     }
@@ -8885,7 +9038,8 @@ struct CallBatch<'a> {
     refused_picture_ids: &'a [String],
     start: usize,
     results: Vec<ContentBlock>,
-    forced: Option<(ToolCall, bool)>,
+    /// The call that was asked about, and whether it may run, or why not.
+    forced: Option<(ToolCall, Result<(), &'static str>)>,
     turn_clock: Option<&'a crate::TurnClock>,
     assistant_message: Option<&'a Message>,
     assistant_message_id: Option<&'a str>,
@@ -8985,7 +9139,7 @@ fn process_calls(
         deps.cancel.wait_while_paused();
         // The daemon stops while the turn stands still. A wait since their yes is the newer word, and
         // their no still counts.
-        let denied = matches!(forced, Some((_, false)));
+        let denied = matches!(forced, Some((_, Err(_))));
         if deps.cancel.is_paused() && !deps.cancel.is_cancelled() && !denied {
             if forced.is_some() {
                 forced_disposition = Some(ApprovalDisposition::Cancelled);
@@ -9005,8 +9159,8 @@ fn process_calls(
             };
         }
         if deps.cancel.is_cancelled() {
-            if let Some((_, approved)) = forced.take() {
-                forced_disposition = Some(if approved {
+            if let Some((_, verdict)) = forced.take() {
+                forced_disposition = Some(if verdict.is_ok() {
                     ApprovalDisposition::Cancelled
                 } else {
                     ApprovalDisposition::Denied
@@ -9018,6 +9172,18 @@ fn process_calls(
                 forced_disposition,
             };
         }
+        // Hanging up a phone call says what `hang_up` holds and nothing else. A blank one is no
+        // hanging up: some models fill in every field.
+        let hangs_up = |call: &ToolCall| {
+            let last_words = call.input["hang_up"].as_str().unwrap_or_default();
+            !last_words.trim().is_empty() || call.input["hang_up_silently"] == true
+        };
+        // Before the rest runs, since one is recorded once a turn and a second would fail. And before
+        // the checks below, since they may write again while this waits.
+        let brought = is_rest(&calls[i])
+            && !hangs_up(&calls[i])
+            && matches!((&cfg.brings, &cfg.waiting), (Some(brings), Some(w))
+                if bring(brings.as_ref(), w, calls, &mut results, deps.cancel));
         // A send beside it may be the answer, and then only another send reaches the chat.
         let lost_words = |results: &[ContentBlock]| {
             let sent = |w: &Waiting| spoke_to(w, calls, results);
@@ -9035,12 +9201,6 @@ fn process_calls(
             skipped(calls, i, &mut results, &why);
             break;
         }
-        // Hanging up a phone call says what `hang_up` holds and nothing else. A blank one is no
-        // hanging up: some models fill in every field.
-        let hangs_up = |call: &ToolCall| {
-            let last_words = call.input["hang_up"].as_str().unwrap_or_default();
-            !last_words.trim().is_empty() || call.input["hang_up_silently"] == true
-        };
         if is_rest(&calls[i])
             && !hangs_up(&calls[i])
             && cut_off_call(&calls[i].input).is_none()
@@ -9053,15 +9213,18 @@ fn process_calls(
             skipped(calls, i, &mut results, NO_WORD);
             break;
         }
+        if brought {
+            skipped(calls, i, &mut results, MORE_TO_READ);
+            break;
+        }
         let mut group: Vec<Prepared> = Vec::new();
         let mut approval: Option<ToolCall> = None;
         let mut group_forced: Option<bool> = None;
-        if let Some((call, approved)) = forced.take() {
-            group_forced = Some(approved);
-            let action = if approved {
-                Ok(Cleared::Approved)
-            } else {
-                Err("denied by the approver".to_string())
+        if let Some((call, verdict)) = forced.take() {
+            group_forced = Some(verdict.is_ok());
+            let action = match verdict {
+                Ok(()) => Ok(Cleared::Approved),
+                Err(why) => Err(why.to_string()),
             };
             let desc = descriptors.iter().find(|d| d.name == call.name);
             group.push(Prepared {
@@ -9150,7 +9313,8 @@ fn process_calls(
                 forced_disposition,
             };
         }
-        let outcomes = match execute_group(deps, cfg, &group, ownership_fence) {
+        let room = room_bytes(deps, assistant_message, &results);
+        let outcomes = match execute_group(deps, cfg, &group, room, ownership_fence) {
             Ok(outcomes) => outcomes,
             Err(err) => {
                 return CallStep {

@@ -1,0 +1,1 @@
+A backup-model mention remains owed when its final chat reply was definitely refused. Delivered or live-visible words still count once, while an ambiguous or partial delivery is not taken back. Reporting jobs can offer the same once-per-outage mention for the original one-to-one family chat, without offering it to unrelated chats, groups, guests or unasked habits.

@@ -18,6 +18,7 @@ use ouro_daemon::{
     BackgroundScheduler, Daemon, LaneExecutorRegistry, SchedulerConfig, SyntheticModel, TurnRequest,
 };
 use ouro_mind::LaneName;
+use ouro_providers::{FailoverChain, FailoverEntry};
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -857,6 +858,98 @@ fn a_job_says_which_card_it_is_for_or_that_there_is_none() {
     assert!(!no_card(Trust::Friend, Value::Null));
     std::fs::write(card.join("task.md"), "---\nstatus: cancelled\n---\n").unwrap();
     assert!(no_card(Trust::Family, json!("trips/lisbon")));
+}
+
+/// A card in progress that a job can be part of.
+fn lisbon(w: &World) {
+    let card = w.root.join("desk/trips/lisbon");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+}
+
+/// On 2027-01-02 a follow-up ask handed off for a card was noted in its log only, so the card stood
+/// 1,561st of 1,592 as one nobody had asked for.
+#[test]
+fn what_they_asked_goes_under_the_cards_asked_for_when_a_job_ends() {
+    const LINE: &str = "\n- **2026-12-27 17:00 UTC, <their name>:** \"Compare the trams. And book one.\"\n  - [ ] ";
+    const NEWS: &str = "[Scheduled Task: A job you handed off";
+    let w = world(ScriptedModel::new(|_, request| {
+        let prompt = newest_prompt(request);
+        let ends = |how: &str| prompt.contains(how) && !prompt.contains(NEWS);
+        match () {
+            () if ends("Cut off") => Err(ModelError::Invalid("the tram site is down".into())),
+            () if ends("Refuse") => Err(ModelError::Refused("cyber".into())),
+            () => Ok(say("Tram A.")),
+        }
+    }));
+    lisbon(&w);
+    // How much of the news has the line. No job does: an open line has Desk start a worker on it.
+    let told = |trust, change: Value| {
+        let mut job = comparison();
+        job["part_of"] = json!("trips/lisbon, getting about");
+        job["words"] = json!("Compare the trams.\n\nAnd book one.");
+        for (key, value) in change.as_object().unwrap() {
+            job[key] = value.clone();
+        }
+        let before = w.model.prompts().len();
+        let (text, is_error) = w.hand_off_as(trust, &job);
+        assert!(!is_error, "{text}");
+        w.settle_accepting("the ");
+        if job["job"] == "Cut off" {
+            // It is tried again first.
+            for _ in 0..5 {
+                w.clock.advance(30 * MINUTE);
+                w.settle_accepting("the ");
+            }
+        }
+        let prompts = w.model.prompts().split_off(before);
+        let (news, jobs): (Vec<_>, Vec<_>) = prompts.into_iter().partition(|p| p.contains(NEWS));
+        assert!(!news.is_empty() && !jobs.is_empty(), "{jobs:#?}\n{news:#?}");
+        assert!(!jobs.iter().any(|p| p.contains(LINE)), "{jobs:#?}");
+        news.iter().filter(|p| p.contains(LINE)).count()
+    };
+    assert_eq!(told(Trust::Family, json!({})), 1);
+    assert_eq!(told(Trust::Family, json!({"tries": 2})), 1);
+    // What a model refused isn't put to one again.
+    assert_eq!(told(Trust::Family, json!({"job": "Refuse"})), 0);
+    let news = w.model.prompts().pop().unwrap();
+    let item = "\n- **2026-12-27 17:00 UTC, <their name>:** what they asked in job `handoff-";
+    assert!(news.contains(item), "{news}");
+    for (trust, change) in [
+        (Trust::Friend, json!({})),
+        (Trust::Family, json!({"part_of": "trips/porto"})),
+        (Trust::Family, json!({"words": null, "answer_to": null})),
+    ] {
+        assert_eq!(told(trust, change.clone()), 0, "{change}");
+    }
+    // This model writes to nobody, so the news can come more than once.
+    assert!(told(Trust::Family, json!({"job": "Cut off"})) > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn what_they_ask_of_a_coding_tool_later_goes_on_the_card_too() {
+    let kit = Kit::new();
+    lisbon(&kit.w);
+    let mut job = kit.job();
+    job["part_of"] = json!("trips/lisbon");
+    job["words"] = json!("Compare the trams.");
+    let id = kit.w.hand_off(&job).remove(0);
+    let brief = kit.read(&id, "brief");
+    assert!(!brief.contains("## Asked for"), "{brief}");
+    let more = json!({"id": id, "say": "The metro too.", "words": "And the metro?"});
+    let (text, is_error) = kit.w.hand_off_as(Trust::Family, &more);
+    assert!(!is_error, "{text}");
+    kit.shows(&id, &json!({"state": "stopped", "text": "Tram A."}));
+    let news = kit.sent(1);
+    for words in ["Compare the trams.", "And the metro?"] {
+        let line = format!("\n- **2026-12-27 17:00 UTC, <their name>:** \"{words}\"\n  - [ ] ");
+        assert!(news.contains(&line), "{news}");
+    }
+    // It goes on, so no worker should start on those beside it.
+    let more = json!({"id": id, "say": "Trams B and C are missing."});
+    let (text, _) = kit.w.hand_off_as(Trust::Family, &more);
+    assert!(text.contains("take it off while the job goes on"), "{text}");
 }
 
 #[test]
@@ -2563,6 +2656,7 @@ fn a_try_that_waits_for_a_yes_holds_up_no_other() {
 #[test]
 fn a_refused_try_says_whether_another_one_has_the_work() {
     for first_refused in [true, false] {
+        let on_card = |text: &str| text.contains("has to stand on the card");
         let w = approval_world(model(move |_, request| {
             let first = |m: &ouro_core::Message| m.text().contains("This is try 1 of 2");
             let waits = request.messages.iter().any(first);
@@ -2575,9 +2669,19 @@ fn a_refused_try_says_whether_another_one_has_the_work() {
         }));
         let mut job = comparison();
         job["tries"] = json!(2);
-        let ids = w.hand_off(&job);
+        job["part_of"] = json!("trips/lisbon");
+        job["words"] = json!("Book a table.");
+        lisbon(&w);
+        let (text, is_error) = w.hand_off_as(Trust::Family, &job);
+        assert!(!is_error, "{text}");
+        let text: Value = serde_json::from_str(&text).unwrap();
+        let first = text["handed_off"][0].as_str().unwrap();
+        let second = &text["handed_off"][1];
+        let more = json!({"id": second, "say": "By the window.", "words": "By the window?"});
+        let (text, is_error) = w.hand_off_as(Trust::Family, &more);
+        assert!(!is_error, "{text}");
         w.settle();
-        decide(&w, &ids[0], true);
+        decide(&w, first, true);
         w.settle();
         w.settle();
         let sent = w.sent();
@@ -2591,6 +2695,14 @@ fn a_refused_try_says_whether_another_one_has_the_work() {
         };
         assert!(refusal.contains(told), "{refusal}");
         assert!(!refusal.contains("Nobody is on this job"), "{refusal}");
+        // Until the last one is over, another may still do it.
+        assert_eq!(on_card(refusal), !first_refused, "{refusal}");
+        assert_eq!(sent.iter().filter(|s| on_card(s)).count(), 1, "{sent:#?}");
+        // The try that was refused was told this, and the last news has it all the same.
+        let later = sent
+            .iter()
+            .any(|s| on_card(s) && s.contains("\"By the window?\""));
+        assert_eq!(later, first_refused, "{sent:#?}");
         assert!(sent.iter().any(|s| s.contains(other)), "{sent:#?}");
     }
 }
@@ -3215,6 +3327,141 @@ fn a_chats_own_turn_says_what_came_of_the_job_it_handed_off() {
     ));
     w.run_on();
     assert_eq!(w.news().len(), 1, "a restart tells it no second time");
+}
+
+#[test]
+fn a_backup_reporting_for_family_is_mentioned_once_across_jobs_and_chat() {
+    for outcome in ["delivered", "silent", "refused"] {
+        let model = model(move |prompt, request| {
+            if request.lane == "inner" && request.tools.iter().any(|t| t.name == "send_message") {
+                return Ok(if has_result(request) {
+                    say("Reported.")
+                } else {
+                    call(
+                        "report",
+                        "send_message",
+                        json!({
+                            "sense": "teams", "conversation_id": "conv-nora",
+                            "text": if request.messages.last().unwrap().text().contains("you can mention it once") {
+                                "Tram A is cheaper; a backup did this comparison."
+                            } else { "Tram A is cheaper." }
+                        }),
+                    )
+                });
+            }
+            Ok(if has_result(request) {
+                say("On it.")
+            } else if let Some((_, brought)) = prompt.split_once("[brought here by your session ") {
+                if outcome == "refused" {
+                    return Err(ModelError::Refused("synthetic refusal".into()));
+                }
+                if outcome == "silent" {
+                    return Ok(say(ouro_core::SILENT_REPLY));
+                }
+                say(brought.split_once("]\n").unwrap().1.trim())
+            } else if prompt.ends_with("compare the trams") {
+                call("off", "hand_off", comparison())
+            } else {
+                say("Nothing else to add.")
+            })
+        });
+        let mut w = world(model.clone());
+        nora_and_oli(&mut w, model.clone());
+        let unavailable =
+            ScriptedModel::new(|_, _| Err(ModelError::Unavailable("synthetic outage".into())));
+        let chain = Arc::new(
+            FailoverChain::new(
+                "inner",
+                vec![
+                    FailoverEntry::new("inner", "first", "inner-main", unavailable),
+                    FailoverEntry::new("inner", "second", "inner-backup", model.clone()),
+                ],
+                w.daemon.telemetry_sink(),
+                w.clock.clone(),
+            )
+            .unwrap(),
+        );
+        w.scheduler = BackgroundScheduler::with_lanes(
+            w.daemon.clone(),
+            LaneExecutorRegistry::new(model.clone()).with_inner(chain.clone()),
+            SchedulerConfig::default(),
+        );
+        let offers = |requests: &[ModelRequest]| {
+            requests
+                .iter()
+                .filter(|r| r.lane == "inner")
+                .filter(|r| !has_result(r))
+                .filter_map(|r| r.messages.last().map(Message::text))
+                .filter(|text| text.contains("you can mention it once"))
+                .count()
+        };
+        w.teams().nora_writes("msg-7", "compare the trams");
+        w.run_on();
+        assert_eq!(offers(&model.requests()), 1);
+        assert_eq!(
+            w.texts()
+                .iter()
+                .filter(|text| text.contains("a backup did this comparison"))
+                .count(),
+            usize::from(outcome == "delivered"),
+            "{outcome}"
+        );
+        w.teams.take().unwrap().close(&w.daemon);
+        (w.daemon, w.scheduler) = open(&w.root, &w.clock, &model);
+        w.scheduler = BackgroundScheduler::with_lanes(
+            w.daemon.clone(),
+            LaneExecutorRegistry::new(model.clone()).with_inner(chain.clone()),
+            SchedulerConfig::default(),
+        );
+        w.teams = Some(TeamsSense::connect_with(&w.daemon, &w.root, model.clone()));
+        let before = model.requests().len();
+        w.teams().nora_writes("msg-8", "compare the trams");
+        w.run_on();
+        assert_eq!(
+            offers(&model.requests()[before..]),
+            usize::from(outcome != "delivered"),
+            "{outcome}"
+        );
+        assert_eq!(
+            w.texts()
+                .iter()
+                .filter(|text| text.contains("a backup did this comparison"))
+                .count(),
+            0,
+            "the only delivered mention was before restart"
+        );
+        // The outward main is distinct and healthy; only the reporting job stood in for inner-main.
+        assert!(
+            model
+                .requests()
+                .iter()
+                .filter(|r| r.lane == "outward")
+                .all(|r| !r
+                    .messages
+                    .last()
+                    .unwrap()
+                    .text()
+                    .contains("[harness: backup model]"))
+        );
+        let told: Value = serde_json::from_str(
+            &std::fs::read_to_string(w.root.join("state/backup-model-told.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            told.get("first/inner-main").is_some(),
+            outcome == "delivered",
+            "{outcome}: {told}"
+        );
+        w.teams().nora_writes("msg-9", "Anything else?");
+        assert!(
+            !model
+                .prompts()
+                .last()
+                .unwrap()
+                .contains("you can mention it once")
+        );
+        w.teams.take().unwrap().close(&w.daemon);
+    }
 }
 
 /// The chat can only put it back on its card if it knows which one that is.

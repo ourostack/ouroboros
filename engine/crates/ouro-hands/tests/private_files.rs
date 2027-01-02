@@ -70,6 +70,7 @@ fn the_database_and_job_files_are_private_under_an_ordinary_umask() {
         approved: false,
         subagent_depth: 0,
         action_key: None,
+        room_bytes: None,
     };
     let call = ToolCall {
         id: "c".into(),

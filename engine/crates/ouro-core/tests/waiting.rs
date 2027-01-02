@@ -2100,23 +2100,64 @@ fn an_answer_still_owed_after_the_list_is_asked_for_again_when_it_is_blank() {
     }
 }
 
-/// Work sent off beside a message doesn't wait for it, and a turn that is over reads nothing.
+/// Work sent off beside a message doesn't wait for it, and a turn that was stopped reads nothing.
 #[test]
 fn what_comes_back_with_a_message_waits_for_the_calls_beside_it() {
     let stop = ("s", "shell", json!({"command": "stop"}));
-    let end = ("r", "rest", json!({}));
-    for beside in [vec![stop, end.clone()], vec![end]] {
-        let list = [vec![word("w", false)], beside].concat();
-        let steps = vec![Says(calls("", &list))];
-        let brings = Arc::new(BringsOnce::default());
-        let given = Some(Arc::clone(&brings) as Arc<dyn Brings>);
+    let list = [word("w", false), stop, ("r", "rest", json!({}))];
+    let steps = vec![Says(calls("", &list))];
+    let brings = Arc::new(BringsOnce::default());
+    let given = Some(Arc::clone(&brings) as Arc<dyn Brings>);
+    let hour = Duration::from_secs(3600);
+    let turn = CancelToken::new();
+    let ran = speak_bringing(given, turn, ari(false), hour, Vec::new(), steps);
+    assert_eq!(names(&ran)[0], "send_message");
+    assert!(!brings.0.load(Ordering::SeqCst));
+    assert_eq!(brought(&ran), 0);
+}
+
+/// An agent that answers and rests in one step hasn't read what its answer brought back.
+#[test]
+fn a_rest_beside_a_message_waits_until_what_came_back_is_read() {
+    for nothing_to_read in [false, true] {
+        let whole = calls("", &[word("w", false), ("r", "rest", json!({}))]);
+        let mut steps = vec![Says(whole)];
+        if !nothing_to_read {
+            steps.extend([Says(tells(false)), Says(rest())]);
+        }
+        let brings: Arc<dyn Brings> = Arc::new(BringsOnce(AtomicBool::new(nothing_to_read)));
         let hour = Duration::from_secs(3600);
         let turn = CancelToken::new();
-        let ran = speak_bringing(given, turn, ari(false), hour, Vec::new(), steps);
-        assert_eq!(names(&ran)[0], "send_message");
-        assert!(!brings.0.load(Ordering::SeqCst));
-        assert_eq!(brought(&ran), 0);
+        let ran = speak_bringing(Some(brings), turn, ari(false), hour, Vec::new(), steps);
+        let more = usize::from(!nothing_to_read);
+        assert_eq!(brought(&ran), more);
+        assert_eq!(reached(&ran).len(), 1 + more);
+        // A second rest in one turn fails, so the first mustn't have run.
+        let history = format!("{:?}", ran.history);
+        assert_eq!(history.matches("you hadn't read").count(), more);
     }
+}
+
+/// Nothing to read, but they write while that is being found out.
+#[derive(Debug)]
+struct TheyWriteMeanwhile(CancelToken);
+
+impl Brings for TheyWriteMeanwhile {
+    fn with(&self, _: &str, _: &CancelToken) -> Option<String> {
+        self.0.steer_said("and this", Vec::new(), BEGAN);
+        None
+    }
+}
+
+#[test]
+fn a_rest_that_waited_for_something_to_read_sees_what_they_wrote_meanwhile() {
+    let whole = calls("", &[word("w", false), ("r", "rest", json!({}))]);
+    let steps = vec![Says(whole), Says(rest())];
+    let turn = CancelToken::new();
+    let brings: Arc<dyn Brings> = Arc::new(TheyWriteMeanwhile(turn.clone()));
+    let hour = Duration::from_secs(3600);
+    let ran = speak_bringing(Some(brings), turn, ari(false), hour, Vec::new(), steps);
+    assert!(ran.read.iter().any(|read| read.contains("and this")));
 }
 
 /// A call that begins while a word is written is work, so they still wait for a word. The next

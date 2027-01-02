@@ -1,0 +1,1 @@
+When somebody asks for more on work that already has a card, and the ask is handed off as a job for that card, the chat now puts their words under the card's `## Asked for` when the job ends. What is left then ranks as something a person asked for.
