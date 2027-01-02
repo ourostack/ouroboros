@@ -837,7 +837,9 @@ pub(crate) fn tell(
                 // Of two cut short, the later stands if it got as far: a line may read green
                 // until the live check of it that comes after.
                 if let Some(now) = cut_short(&lines)
-                    && cut_short(&read.1).is_none_or(|was| now < was)
+                    && (cut_short(&read.1).is_none_or(|was| now < was)
+                        // Pre-report snapshots have no comparable count of checks.
+                        || (now == 0 && read.1.iter().any(|line| !no_report(&m, &line.area))))
                 {
                     continue;
                 }
@@ -4226,6 +4228,7 @@ mod tests {
                     sign_ins: &sign_ins,
                 },
                 &|_, _| Err(crate::doctor_build::NoAnswer::NotNow("offline".into())),
+                &|_, _| (),
             );
             crate::doctor_report::lines(&data)
         };
@@ -4388,6 +4391,34 @@ mod tests {
         both.push((there, vec![line("a2a", false, "a2a is off")]));
         let runs = runs();
         assert_eq!(runs.run(None, &both, &both)["new_red"], 2);
+    }
+
+    #[test]
+    fn a_preopening_confirmation_keeps_findings_from_an_earlier_bundle_scan() {
+        let limit = Duration::from_secs(210);
+        let scanned = json!({
+            "checking": "what it can repair in its senses",
+            "found": null,
+            "scanned": [{"severity": "warning", "code": "state_permissions_loose",
+                "message": "others can read state", "repair": "make it private",
+                "actor": "agent-runnable"}],
+            "repaired": ["created state/media"]
+        });
+        let first = crate::doctor_progress::ran_out(
+            "slugger",
+            limit,
+            Some((scanned, Duration::ZERO)),
+            None,
+        );
+        let second = crate::doctor_progress::ran_out("slugger", limit, None, None);
+        let runs = runs();
+        let did = runs.run(
+            None,
+            &[(member("slugger"), first)],
+            &[(member("slugger"), second)],
+        );
+        assert_eq!(did["new_red"], 2);
+        assert!(runs.sent.borrow()[0].contains("others can read state"));
     }
 
     #[test]

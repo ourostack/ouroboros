@@ -6054,9 +6054,12 @@ for line in sys.stdin:
         let mut d = data();
         d["senses"] = json!([{"sense": "imessage", "ok": false, "code": SENSE_ANSWERS_SLOW,
             "says": "slow", "runs_on": null}]);
-        probe_senses(&mut d, "sample", |_| {
-            Ok(json!({"ok": false, "error": "signed out"}))
-        });
+        probe_senses(
+            &mut d,
+            "sample",
+            |_, _| (),
+            |_| Ok(json!({"ok": false, "error": "signed out"})),
+        );
         let all = lines(&d);
         let line = all.iter().find(|l| l.area == "imessage").unwrap();
         assert!(!line.ok && line.says.contains("signed out"), "{line:?}");

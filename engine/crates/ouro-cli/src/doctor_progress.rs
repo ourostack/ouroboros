@@ -201,6 +201,9 @@ pub(crate) fn ran_out(
         got_to: said["step"].as_u64().unwrap_or(0),
         ..Line::default()
     });
+    if let Some(line) = lines.first_mut() {
+        line.up_ms = said["found"]["up_ms"].as_u64();
+    }
     lines
 }
 
@@ -277,5 +280,22 @@ mod tests {
         let (says, _) = last(&silent);
         assert!(says.ends_with("after 210 s, before its first check"));
         assert_eq!(silent.len(), 1);
+    }
+
+    #[test]
+    fn a_partial_report_keeps_the_daemons_uptime_for_startup_settling() {
+        let found = json!({"up_ms": 120_000, "senses": [{
+            "sense": "mail", "ok": false, "code": "sense_disconnected",
+            "says": "connecting", "fix": "wait", "actor": "agent-runnable"
+        }]});
+        let said = line_of("its peers", &found, &[]);
+        let lines = ran_out(
+            "me",
+            Duration::from_secs(210),
+            Some((said, Duration::ZERO)),
+            None,
+        );
+        assert_eq!(lines.iter().find_map(|line| line.up_ms), Some(120_000));
+        assert!(lines.iter().any(|line| line.area == "mail" && line.settles));
     }
 }
