@@ -7,7 +7,6 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};
-use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, Weak};
 
@@ -506,21 +505,34 @@ fn utf16(secret: &str, unit: fn(u16) -> [u8; 2]) -> Vec<u8> {
     secret.encode_utf16().flat_map(unit).collect()
 }
 
-/// The live database, opened to read its bytes and never closed. Closing any handle to it drops
-/// the locks SQLite holds on it for this process; see [`crate::store::not_live_db`].
-fn live_file(path: &Path) -> Result<&'static std::fs::File> {
-    static OPEN: Mutex<BTreeMap<(u64, u64), &'static std::fs::File>> = Mutex::new(BTreeMap::new());
+/// The live database, opened to read its bytes. On Unix it is never closed: closing any handle to it
+/// drops the locks SQLite holds on it for this process; see [`crate::store::not_live_db`].
+#[cfg(unix)]
+fn live_file(path: &Path) -> Result<Arc<std::fs::File>> {
+    use std::os::unix::fs::MetadataExt;
+    static OPEN: Mutex<BTreeMap<(u64, u64), Arc<std::fs::File>>> = Mutex::new(BTreeMap::new());
     let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
     let now = std::fs::metadata(path).map_err(|e| io_err(path, e))?;
     if let Some(file) = open.get(&(now.dev(), now.ino())) {
-        return Ok(file);
+        return Ok(file.clone());
     }
-    let file: &'static _ = Box::leak(Box::new(
-        std::fs::File::open(path).map_err(|e| io_err(path, e))?,
-    ));
-    let opened = file.metadata().map_err(|e| io_err(path, e))?;
-    open.insert((opened.dev(), opened.ino()), file);
+    let file = Arc::new(std::fs::File::open(path).map_err(|e| io_err(path, e))?);
+    // Kept first, so nothing below can close it.
+    open.insert((now.dev(), now.ino()), file.clone());
     Ok(file)
+}
+
+#[cfg(not(unix))]
+fn live_file(path: &Path) -> Result<Arc<std::fs::File>> {
+    let file = std::fs::File::open(path).map_err(|e| io_err(path, e))?;
+    Ok(Arc::new(file))
+}
+
+fn read_at(file: &std::fs::File, buffer: &mut [u8], at: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_at(file, buffer, at);
+    #[cfg(windows)]
+    return std::os::windows::fs::FileExt::seek_read(file, buffer, at);
 }
 
 /// Whether the bytes of a database file hold any value, in a live row or a page no longer used.
@@ -547,7 +559,7 @@ fn bytes_hold(path: &Path, file: &std::fs::File, values: &[(String, String)]) ->
 fn file_may_hold(path: &Path, values: &[(String, String)]) -> Result<bool> {
     let file = &std::fs::File::open(path).map_err(|e| io_err(path, e))?;
     let mut start = [0; 2];
-    file.read_at(&mut start, 0).map_err(|e| io_err(path, e))?;
+    read_at(file, &mut start, 0).map_err(|e| io_err(path, e))?;
     if start == [255, 254] || start == [254, 255] {
         return Ok(true);
     }
@@ -571,9 +583,7 @@ fn file_has(path: &Path, file: &std::fs::File, looked_for: &[Vec<u8>]) -> Result
     let mut buffer = vec![0; longest + (1 << 20)];
     let (mut kept, mut at) = (0, 0);
     loop {
-        let read = file
-            .read_at(&mut buffer[kept..], at)
-            .map_err(|e| io_err(path, e))?;
+        let read = read_at(file, &mut buffer[kept..], at).map_err(|e| io_err(path, e))?;
         if read == 0 {
             return Ok(false);
         }
@@ -650,7 +660,7 @@ fn blank_in_place(path: &Path, values: &[(String, String)]) -> Result<()> {
     // Blanking inside a marker would break a vault reference.
     let markers: Vec<_> = values
         .iter()
-        .map(|(_, marker)| marker.as_str())
+        .flat_map(|(_, marker)| std::iter::once(marker.as_str()).chain(item_of(marker)))
         .chain(["[REDACTED]"])
         .flat_map(|m| memchr::memmem::find_iter(&bytes, m).map(move |at| (at, at + m.len())))
         .collect();
@@ -830,7 +840,7 @@ impl ArcStore {
         drop(crate::backup::lock_backups());
         {
             // Only a rewrite keeps the store this long, and callers then wait instead of failing.
-            let file = live_file(self.path())?;
+            let file = &live_file(self.path())?;
             let rewrites = !marked(&conn, PAGES_CLEAN)? && {
                 checkpoint(&conn)?;
                 bytes_hold(self.path(), file, &values)?
