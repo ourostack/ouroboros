@@ -6533,10 +6533,11 @@ def scenario_ak(ctx: Context) -> ScenarioResult:
             return len(w.bb.agent_bubbles_with(text))
 
         go, ended = w.root / "copy", w.root / "copied"
+        chat_open = threading.Event()
         for text, said in zip(texts.values(), late_answers):
             w.model.add_rule("late", when_user_ends_with(text), Reply(text=said))
         w.model.add_rule("bread", wakes(bread), says(bread_text))
-        w.model.add_rule("oven", wakes(oven), Reply(text=oven_done))
+        w.model.add_rule("oven", wakes(oven), Reply(text=oven_done, hold=chat_open))
         w.model.add_rule("photos", wakes(photos), says(photos_text))
         w.model.add_rule("watch", when_user_ends_with(work), Reply(tool_name="shell", tool_args={
             "command": f"until [ -e '{go}' ]; do sleep 0.2; done; echo 12 photos copied; "
@@ -6572,6 +6573,9 @@ def scenario_ak(ctx: Context) -> ScenarioResult:
         early = time.time() < due
         time.sleep(max(0.0, due + 1 - time.time()))
         w.start_daemon()
+        # Said any sooner, the oven note couldn't reach the chat even if it were sent there.
+        wait_until(lambda: w.sense_connected("imessage") is True, 60)
+        chat_open.set()
         # A reminder that comes before the sense is back is refused, and tries again in a minute.
         wait_until(lambda: shown(bread_text) and shown(photos_text) and runs()[oven], 150)
         wait_until(lambda: statuses() == dict.fromkeys((bread, oven, photos), "completed"), 30)
