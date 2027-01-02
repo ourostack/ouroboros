@@ -3,7 +3,6 @@ import { join } from "path"
 import { runInNewContext } from "vm"
 
 import { describe, expect, it } from "vitest"
-import { parse } from "yaml"
 
 const folder = join(process.cwd(), ".github", "workflows")
 const workflows = readdirSync(folder).filter((file) => /\.ya?ml$/.test(file))
@@ -34,9 +33,20 @@ function concurrency(text: string, { event, id, number }: Run): { group: string;
 }
 
 describe("a pull request's runs", () => {
-  const onPullRequests = workflows.filter(({ text }) => {
-    const on = parse(text).on
-    return typeof on === "string" ? on === "pull_request" : Array.isArray(on) ? on.includes("pull_request") : Object.hasOwn(on, "pull_request")
+  // Every way to write it: a key of its own, in a list, or alone after `on:`. `pull_request_target` is another event.
+  const startsOnOne = (text: string): boolean => {
+    const on = text.match(/^(?:on|"on"|'on'):(.*\n(?:(?:[ \t#-].*)?\n)*)/m)![1].replace(/#.*/g, "")
+    return /(?<![\w-])pull_request(?![\w-])/.test(on)
+  }
+  const onPullRequests = workflows.filter(({ text }) => startsOnOne(text))
+
+  it("are found however a workflow says that it runs on them", () => {
+    for (const on of ["on: pull_request\n", "on: [push, pull_request]\n", "on:\n  - push\n  - pull_request\n", "on:\n\n  # why\n  pull_request:\n", "\"on\":\n    pull_request: {}\n"]) {
+      expect(startsOnOne(`name: a\n${on}jobs:\n`)).toBe(true)
+    }
+    for (const on of ["on: push\n", "on:\n  push: # not pull_request\n", "on:\n  pull_request_target:\n"]) {
+      expect(startsOnOne(`name: a\n${on}jobs:\n  a:\n    if: github.event_name == 'pull_request'\n`)).toBe(false)
+    }
   })
 
   it("stop when a newer commit is pushed, and no other pull request's do", () => {
