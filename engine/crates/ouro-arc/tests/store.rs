@@ -1,7 +1,7 @@
 use crate::common::{bundle, store_in};
 use ouro_arc::{
     ArcError, ArcStore, KIND_OBLIGATIONS_INNER, KIND_SCHEDULED_TASKS, Lane, Place, QueryOptions,
-    Source, TYPED_KINDS, TableLookupFilter, bundle_db_path,
+    Source, TYPED_KINDS, TableLookupFilter, bundle_db_path, sync_bundle_habits_dir,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,39 @@ fn what_a_session_saves_belongs_to_it_and_a_run_to_its_tasks_place() {
         store.create_scheduled_task_from(&task, &source).unwrap();
         session = format!("scheduled:{id}");
         assert_eq!(store.source_for_session(&session, Some(10)).unwrap(), from);
+    }
+}
+
+#[test]
+fn a_habits_run_saves_from_the_chat_it_was_asked_for_in() {
+    let b = bundle();
+    let store = store_in(b.path());
+    store.set_machine("mini").unwrap();
+    std::fs::create_dir_all(b.path().join("habits")).unwrap();
+    let saved_by = |origin: &str| {
+        let text = format!("---\ncadence: 1h\n{origin}---\nAsked for in teams:elsewhere.\n");
+        std::fs::write(b.path().join("habits/tide.md"), text).unwrap();
+        sync_bundle_habits_dir(b.path(), &store).unwrap();
+        store.source_for_session("habit:tide", Some(9)).unwrap()
+    };
+    let asked = |chat: &str| {
+        let by = "Nora (friend_id: nora)";
+        let origin = json!({"kind": "requested", "by": by, "chat": chat, "at_ms": 3});
+        format!("habit_origin: {origin}\n")
+    };
+    // Who asked and on which machine aren't claimed: the file is text anybody can edit, and it
+    // may have been made on another machine.
+    for chat in ["teams:room", "cli"] {
+        assert_eq!(saved_by(&asked(chat)), Source::session(chat, Some(3)));
+    }
+    for origin in [
+        "",
+        "habit_origin: {\"kind\":\"self\"}\n",
+        "habit_origin: teams:room\n",
+        &asked(" "),
+        &asked("scheduled:one"),
+    ] {
+        assert_eq!(saved_by(origin).place, Place::Unknown, "{origin}");
     }
 }
 

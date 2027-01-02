@@ -11,7 +11,10 @@
 use crate::error::Result;
 use crate::machine::remembered;
 use crate::util::sha256_hex;
-use crate::{ArcStore, KIND_SCHEDULED_TASKS, ScheduledTask, Tx, UNIFIED_THREAD_TRANSPORTS};
+use crate::{
+    ArcStore, HabitOrigin, KIND_HABITS, KIND_SCHEDULED_TASKS, ScheduledTask, Tx,
+    UNIFIED_THREAD_TRANSPORTS,
+};
 use ouro_core::ToolContext;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -62,7 +65,7 @@ impl Source {
     /// A direct session, before any forwarding. A scheduled session needs its saved parent.
     pub fn session(session: &str, at_ms: Option<u64>) -> Self {
         let place = match session.split_once(':').map_or(session, |(kind, _)| kind) {
-            // A habit may have been asked for in a chat, and nothing says which.
+            // Their own records say, which `Tx::session_source` reads.
             "scheduled" | "habit" => Place::Unknown,
             _ if session.trim().is_empty() => Place::Unknown,
             _ => Place::Chat(session.into()),
@@ -155,10 +158,20 @@ impl Tx<'_> {
         Ok(read.unwrap_or_default())
     }
 
-    /// Where what `session` saves now comes from: for a scheduled run, where its task does.
+    /// Where what `session` saves now comes from: for a scheduled run, where its task does, and
+    /// for a habit's run, the chat it was asked for in.
     pub fn session_source(&self, session: &str, at_ms: Option<u64>) -> Result<Source> {
         if let Some(id) = session.strip_prefix("scheduled:") {
             return self.saved_source(KIND_SCHEDULED_TASKS, id);
+        }
+        if let Some(id) = session.strip_prefix("habit:") {
+            let habit = self.get_record(KIND_HABITS, id)?;
+            let origin = habit.and_then(|habit| HabitOrigin::from_record(&habit.body));
+            if let Some(HabitOrigin::Requested { chat, at_ms, .. }) = origin {
+                // Not who asked: `said_by` decides who may approve a job in a group, and this is
+                // a line in a file that can be edited. Nor the machine, which it doesn't say.
+                return Ok(Source::session(&chat, Some(at_ms)));
+            }
         }
         let mut source = Source::session(session, at_ms);
         // Not knowing it is no reason to refuse what is being saved.
