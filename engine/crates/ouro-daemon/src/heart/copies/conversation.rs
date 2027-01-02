@@ -101,6 +101,9 @@ pub(super) struct Snapshot {
     /// What [`cards`] tells.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cards: Vec<cards::Told>,
+    /// Distinguishes a desk with no news from a build that shares chats but not cards.
+    #[serde(default)]
+    cards_supported: bool,
     /// Its changed cards couldn't be read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cards_unread: bool,
@@ -115,7 +118,7 @@ impl Snapshot {
 
     /// The cards it tells of, and whether it couldn't read them.
     pub(super) fn cards(&self) -> (&[cards::Told], bool) {
-        (&self.cards, self.cards_unread)
+        (&self.cards, self.cards_unread || !self.cards_supported)
     }
 }
 
@@ -652,6 +655,7 @@ impl Copies {
             .snapshot(daemon)
             .map_err(|_| "can't read chat history")?;
         let cards = self.cards_to_tell(daemon, &looked.cards);
+        words.cards_supported = true;
         words.cards_unread = cards.is_none();
         words.cards = cards.unwrap_or_default();
         let bytes = serde_json::to_vec(&words).map_err(|_| "can't encode chat history")?;
