@@ -2765,9 +2765,15 @@ fn a_refusal_is_told_under_no_cause_it_did_not_have() {
     client.shutdown();
 }
 
-/// Another copy of the agent that may be answering, until it says it did.
-#[derive(Default)]
-struct AnswersLater(AtomicBool);
+/// Another copy of the agent that may be answering, until this is another word. The `bool` is
+/// whether it says that it gets no iMessage.
+struct AnswersLater(Mutex<Say>, bool);
+
+impl Default for AnswersLater {
+    fn default() -> Self {
+        Self(Mutex::new(Say::Wait), false)
+    }
+}
 
 impl Copies for AnswersLater {
     fn alone(&self) -> bool {
@@ -2780,10 +2786,10 @@ impl Copies for AnswersLater {
         Say::Act
     }
     fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
-        match self.0.load(Ordering::SeqCst) {
-            true => Say::Done,
-            false => Say::Wait,
-        }
+        *self.0.lock().unwrap()
+    }
+    fn no_other_hears(&self, _: &str, _: u64) -> bool {
+        self.1
     }
     fn nobody_on(&self, _: &str, _: u64) -> bool {
         true
@@ -2833,11 +2839,126 @@ fn messages_held_for_another_copy_take_room_until_it_answers_them() {
     );
     stalled.0.wait_reached(1);
     assert_eq!(refused()["imessage"]["chats"][0], group, "each counts once");
-    other.0.store(true, Ordering::SeqCst);
+    *other.0.lock().unwrap() = Say::Done;
     wait_for("room again", || refused() == json!({}));
     stalled.0.release();
     wait_for("the next message", || from(&client, "s3").is_ok());
     client.shutdown();
+}
+
+/// Dana's iMessage chat on a quiet-period clock, beside another copy.
+fn held_chat(
+    clock: &Arc<BurstClock>,
+    other: AnswersLater,
+) -> (Rig, Arc<AnswersLater>, SenseClient, Arc<Recorder>) {
+    let runner = Scripted::new(|req, _| TurnReply::Text(req.text.clone()));
+    let rig = rig_on(clock.clone(), runner, |cfg| {
+        cfg.settle_ms = SETTLE_MS;
+        let transports = vec![TransportBinding {
+            transport: "imessage".into(),
+            trust_ceiling: Trust::Family,
+        }];
+        (cfg.senses).push(SenseBinding::new("imessage", "tok-im", transports, true));
+    });
+    let other = Arc::new(other);
+    rig.host.set_copies(other.clone());
+    let (client, rec) = connect(&rig.host, "imessage", "tok-im", typing_caps());
+    assert!(client.wait_connected(T));
+    (rig, other, client, rec)
+}
+
+#[test]
+fn a_held_message_only_this_copy_gets_has_been_quiet_since_it_came() {
+    let clock = Arc::new(BurstClock::new());
+    let (rig, other, client, rec) = held_chat(&clock, AnswersLater(Mutex::new(Say::Wait), true));
+    let text = inbound("imessage", "c1", "dana-ext", "h1", "is it done?");
+    client.send_inbound(&text).unwrap();
+    clock.settle();
+    *other.0.lock().unwrap() = Say::Act;
+    // The clock stands still from here on.
+    wait_for("the answer", || rec.texts().len() == 1);
+    assert!(rig.host.wait_idle(T));
+}
+
+/// Its answer may be on its way, and shows in the chat by the end of the quiet time.
+#[test]
+fn a_held_message_another_copy_may_answer_has_its_quiet_time_once_let_go() {
+    let clock = Arc::new(BurstClock::new());
+    let (rig, other, client, rec) = held_chat(&clock, AnswersLater::default());
+    let text = inbound("imessage", "c1", "dana-ext", "h1", "is it done?");
+    client.send_inbound(&text).unwrap();
+    clock.settle();
+    *other.0.lock().unwrap() = Say::Act;
+    wait_for("it let go", || {
+        let behind = rig.host.behind(rig.host.looks());
+        !behind.iter().any(|who| who == "the held messages")
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(rec.texts(), Vec::<String>::new());
+    clock.settle();
+    wait_for("the answer", || rec.texts().len() == 1);
+    assert!(rig.host.wait_idle(T));
+}
+
+#[test]
+fn messages_held_together_are_answered_together() {
+    let clock = Arc::new(BurstClock::new());
+    let (rig, other, client, rec) = held_chat(&clock, AnswersLater(Mutex::new(Say::Wait), true));
+    for (key, text) in [("h1", "flight is 1"), ("h2", "**4")] {
+        let text = inbound("imessage", "c1", "dana-ext", key, text);
+        client.send_inbound(&text).unwrap();
+    }
+    clock.settle();
+    let held = |since| {
+        let behind = rig.host.behind(since);
+        behind.iter().any(|who| who == "the held messages")
+    };
+    let since = rig.host.looks();
+    wait_for("a look at both", || !held(since));
+    *other.0.lock().unwrap() = Say::Act;
+    wait_for("both let go", || !held(rig.host.looks()));
+    clock.settle();
+    assert!(rig.host.wait_idle(T));
+    let said = rec.texts();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("flight is 1") && said[0].contains("**4"),
+        "{said:?}"
+    );
+}
+
+/// The first was let go already when its correction came, and that is held in turn.
+#[test]
+fn a_correction_still_held_is_part_of_the_message_it_corrects() {
+    let clock = Arc::new(BurstClock::new());
+    let (rig, other, client, rec) = held_chat(&clock, AnswersLater(Mutex::new(Say::Wait), true));
+    let say = |say| *other.0.lock().unwrap() = say;
+    let send = |key: &str, text: &str| {
+        let text = inbound("imessage", "c1", "dana-ext", key, text);
+        client.send_inbound(&text).unwrap();
+    };
+    let held = |since| {
+        let behind = rig.host.behind(since);
+        behind.iter().any(|who| who == "the held messages")
+    };
+    send("h1", "flight is 1");
+    clock.elapsed.advance(SETTLE_MS - 1);
+    say(Say::Act);
+    wait_for("the first let go", || !held(rig.host.looks()));
+    say(Say::Wait);
+    send("h2", "**4");
+    // The first has been quiet for long enough by now, and its sender hasn't.
+    clock.elapsed.advance(1);
+    let since = rig.host.looks();
+    wait_for("a look at the second", || !held(since));
+    assert_eq!(rec.texts(), Vec::<String>::new());
+    say(Say::Act);
+    wait_for("the second let go", || !held(rig.host.looks()));
+    clock.settle();
+    assert!(rig.host.wait_idle(T));
+    let said = rec.texts();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("flight is 1") && said[0].contains("**4"));
 }
 
 /// Blocks the worker that reports messages a turn never read.

@@ -3389,6 +3389,16 @@ impl OtherCopies for Copies {
         state.alone(now) && !state.absences.contains_key(sense)
     }
 
+    fn no_other_hears(&self, sense: &str, since_ms: u64) -> bool {
+        let state = lock(&self.state);
+        // One that connects it stops waiting with a read from when nobody can go by its old note
+        // any more, and that read has to show what came here.
+        let noted = state.noted_ms >= since_ms;
+        noted
+            && state.alone_hears(sense, self.clock.now_ms())
+            && state.told_and_read(sense, since_ms)
+    }
+
     fn done(&self, key: &str) -> bool {
         let state = lock(&self.state);
         state.any_says(key, |note, t| state.is_done(note, t))

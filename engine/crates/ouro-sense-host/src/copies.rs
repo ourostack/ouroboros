@@ -71,6 +71,12 @@ pub trait Copies: Send + Sync {
     fn alone_for(&self, _sense: &str) -> bool {
         self.alone()
     }
+    /// Whether there are other copies, and each says that it doesn't get what comes in by `sense`,
+    /// in notes read since `since_ms` and since this copy told them that it does, and of what had
+    /// come by `since_ms`.
+    fn no_other_hears(&self, _sense: &str, _since_ms: u64) -> bool {
+        false
+    }
     /// Whether another copy did the work `key`.
     fn done(&self, key: &str) -> bool;
     /// Whether another copy gave an answer to the message `key`: `Done` when it did, `Wait` while
@@ -180,11 +186,47 @@ impl Host {
         if waiting.iter().any(|held| held.key == job.key) {
             return;
         }
+        job.at = self.inner.clock.instant();
         waiting.push(job);
         if waiting.len() == 1 {
             self.start_judging(copies);
         }
         self.inner.looks.held_one();
+    }
+
+    /// How long until whoever wrote `first` in the chat `ck` has been quiet for long enough, going
+    /// by what of theirs is held here and can join its turn, when only this copy can answer them.
+    /// Ask before looking in the chat's own queue: a message is in that before it is held no more.
+    pub(super) fn coming(&self, first: &Job, ck: &str) -> Duration {
+        if !self.only_here(first) {
+            return Duration::ZERO;
+        }
+        let settle = Duration::from_millis(self.inner.config.settle_ms);
+        let now = self.inner.clock.instant();
+        let session = |job: &Job| {
+            let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+            session_of(&ck, &job.params)
+        };
+        let here = session_of(ck, &first.params);
+        let held = lock(&self.inner.held);
+        let theirs = held.iter().filter(|job| {
+            !job.ask_again
+                && job.sense_id == first.sense_id
+                && job.params.sender_external_id == first.params.sender_external_id
+                && session(job) == here
+        });
+        let left = |job: &Job| settle.saturating_sub(now.saturating_duration_since(job.at));
+        theirs.map(left).max().unwrap_or_default()
+    }
+
+    /// Whether no other copy can answer `job`, or have answered it.
+    fn only_here(&self, job: &Job) -> bool {
+        let copies = self.inner.copies.get();
+        let ago = (self.inner.clock.instant()).saturating_duration_since(job.at);
+        let since = self.now().saturating_sub(ago.as_millis() as u64);
+        job.came_from.is_none()
+            && !job.ask_again
+            && copies.is_some_and(|copies| copies.no_other_hears(&job.sense_id, since))
     }
 
     /// Called with the held messages locked, so nobody finds one that no thread looks at.
@@ -216,10 +258,22 @@ impl Host {
                     say = Say::Act;
                 }
                 if say == Say::Act {
-                    self.start(Job {
+                    let let_go = Job {
                         ask_again: false,
                         ..job.clone()
-                    });
+                    };
+                    let same_chat = |held: &&Job| {
+                        conv_key(&held.params.transport, &held.params.conversation_id) == chat
+                    };
+                    let in_chat = lock(&self.inner.held).iter().filter(same_chat).count();
+                    // Its quiet time ran while it was held. Of several, the first would be
+                    // answered before the next one joins it. Where another copy may answer too,
+                    // the time from here on is when its answer shows.
+                    if in_chat == 1 && self.only_here(&job) {
+                        self.start_since(let_go);
+                    } else {
+                        self.start(let_go);
+                    }
                 } else {
                     self.leave_to_other(&job.key);
                 }
