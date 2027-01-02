@@ -687,7 +687,21 @@ fn a_stop_keeps_only_its_own_five_watch_decisions_and_asks_once_after_go_ahead()
         "pause_reason":"Waiting for a separate approval","pause_until":"permanent"}),
     );
     assert!(!failed, "{reply}");
-    w.tune(&ids[4], "paused");
+    let (reply, failed) = w.call(
+        "tune_watch",
+        json!({"id":ids[4],"status":"paused","pause_reason":123}),
+    );
+    assert!(
+        failed && reply.to_string().contains("must be a string"),
+        "{reply}"
+    );
+    assert_eq!(w.status(&ids[4]), "watching");
+    let (reply, failed) = w.call(
+        "tune_watch",
+        json!({"id":ids[4],"status":"paused","pause_reason":" ",
+            "pause_until":"","review_at":"\t"}),
+    );
+    assert!(!failed, "{reply}");
     w.daemon.set_paused(true).unwrap();
     let (reply, failed) = w.call(
         "tune_watch",
