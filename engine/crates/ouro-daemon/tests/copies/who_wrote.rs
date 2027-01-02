@@ -47,11 +47,12 @@ fn serve_friends() {
 }
 
 /// How `copy` got its last answer ready. The second look after it finds the notes just read, so its
-/// row says nothing of them.
+/// row doesn't say how reading them ended.
 fn answer_ready(copy: &Copy) -> BTreeMap<String, Value> {
     let rows = copy.daemon.telemetry().into_iter();
     let mut rows = rows.filter(|e| e.name == "turn_preparation");
-    let read = rows.rfind(|e| e.attrs.contains_key("notes_read"));
+    let read =
+        rows.rfind(|e| !e.attrs.get("notes_read").unwrap_or(&Value::Null)["ended"].is_null());
     read.expect("an answer that read the notes").attrs
 }
 
