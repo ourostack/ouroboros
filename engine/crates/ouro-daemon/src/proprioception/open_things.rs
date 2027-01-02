@@ -13,7 +13,7 @@ use crate::hands::memory_reader::MemoryReader;
 use crate::heart::cards::{card_field, live_card_files};
 use ouro_core::cut::cut;
 use ouro_core::redact::SecretRedactor;
-use ouro_core::telemetry::{Level, TelemetryEvent, Turn};
+use ouro_core::telemetry::{TelemetryEvent, Turn};
 use ouro_core::turn::Brings;
 use ouro_core::{CancelToken, Trust};
 use ouro_mind::bundle::DeskRoots;

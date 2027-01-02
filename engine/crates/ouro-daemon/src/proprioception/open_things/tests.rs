@@ -157,7 +157,12 @@ impl Pip {
             &SecretRedactor::default(),
             &self.root(),
             (friend, ASK),
-            &TelemetryEvent::new("daemon", "open_things", Level::Info, 0),
+            &TelemetryEvent::new(
+                "daemon",
+                "open_things",
+                ouro_core::telemetry::Level::Info,
+                0,
+            ),
             &CancelToken::new(),
             &AtomicBool::new(false),
         )
@@ -177,7 +182,7 @@ fn what_they_have_open_comes_back_with_one_text_to_them() {
         2,
         "- **1 January, Kit:** \"ship it\"",
     );
-    let daemon = Daemon::open(&pip.root())
+    let daemon = Daemon::open(pip.root())
         .unwrap()
         .with_tools(Box::new(Sends));
     daemon.set_lane_executors(LaneExecutorRegistry::new(Arc::clone(&pip.model) as _));
