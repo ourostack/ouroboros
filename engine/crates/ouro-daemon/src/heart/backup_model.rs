@@ -48,6 +48,8 @@ pub(crate) struct Notice {
     /// Whether this turn may mention it, settled by its first step on a backup.
     may_mention: Mutex<Option<bool>>,
     stood_in: Mutex<Option<StoodIn>>,
+    /// The backup that answered the newest step.
+    answering: Mutex<Option<String>>,
 }
 
 impl Notice {
@@ -64,6 +66,7 @@ impl Notice {
             sink,
             may_mention: Mutex::new(None),
             stood_in: Mutex::new(None),
+            answering: Mutex::new(None),
         }
     }
 
@@ -129,7 +132,8 @@ impl OnBackup for Notice {
         ))
     }
 
-    fn answered(&self, main: &str, by: AnsweredBy) {
+    fn answered(&self, main: &str, by: AnsweredBy, model: &str) {
+        *lock(&self.answering) = (by != AnsweredBy::Main).then(|| model.to_string());
         let mut stood_in = lock(&self.stood_in);
         if by != AnsweredBy::Main {
             let wrote = by == AnsweredBy::BackupText || stood_in.as_ref().is_some_and(|s| s.wrote);
@@ -149,6 +153,10 @@ impl OnBackup for Notice {
             t.over = true;
             self.write(&told);
         }
+    }
+
+    fn answering(&self) -> Option<String> {
+        lock(&self.answering).clone()
     }
 
     /// The mention counts as made once a backup's own words reached them. Two chats that start at
@@ -220,7 +228,7 @@ mod tests {
         for (parts, reached) in answers {
             parts
                 .iter()
-                .for_each(|by| notice.answered("first/big", *by));
+                .for_each(|by| notice.answered("first/big", *by, "second/small"));
             reached.iter().for_each(|r| notice.answer_ended(*r));
         }
         notice.read().get("first/big").map(|t| t.over)

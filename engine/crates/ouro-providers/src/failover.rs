@@ -282,7 +282,8 @@ impl FailoverStream {
                 (true, true) => AnsweredBy::BackupText,
                 (true, false) => AnsweredBy::BackupTool,
             };
-            (teller.0).answered(&self.state.entries[0].name(), by);
+            let entries = &self.state.entries;
+            (teller.0).answered(&entries[0].name(), by, &entries[self.index].name());
         }
     }
 
