@@ -957,7 +957,7 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
     low_fric.trust = Trust::Stranger;
     let low_f = d.run_turn(&low_fric, &SyntheticModel).unwrap();
     assert!(
-        low_f.text.contains("friend trust") || low_f.text.contains("Friend or Family trust"),
+        low_f.text.contains("Friend trust or higher"),
         "{}",
         low_f.text
     );
@@ -1106,7 +1106,11 @@ fn resolve_friction_closes_records_and_sense_status_reports_the_backlog() {
         r#"/tool resolve_friction {"fingerprints":["audio-mime"],"status":"resolved","resolution":"x"}"#,
         Trust::Stranger,
     );
-    assert!(out.text.contains("needs friend trust"), "{}", out.text);
+    assert!(
+        out.text.contains("needs Friend trust or higher"),
+        "{}",
+        out.text
+    );
     // The tool refuses on its own too, for a caller that skips the turn's policy.
     let direct = DaemonTools::new(root.clone(), clock.clone()).execute(
         &ToolCall {

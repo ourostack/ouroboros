@@ -814,7 +814,7 @@ impl Copies {
         let read = {
             let _git = timed(&mut spent.git_ms, || self.git_until(until, unwanted))?;
             // Before this machine's very first beat there is nowhere to read them into.
-            if let Err(why) = self.make_repo() {
+            if let Err(why) = self.place.open() {
                 return Some(Err(why));
             }
             self.begin_read()

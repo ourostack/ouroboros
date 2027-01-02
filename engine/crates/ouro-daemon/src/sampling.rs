@@ -6,6 +6,7 @@
 //! Servers without the key are still refused, as before.
 
 use crate::providers::LaneExecutorRegistry;
+use ouro_core::exec::ModelCallLog;
 use ouro_core::telemetry::{NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
     CancelToken, Clock, Effort, Message, ModelExecutor, ModelRequest, ModelResponse, StopReason,
@@ -21,6 +22,7 @@ pub struct LaneSampler {
     model: Box<dyn Fn() -> String + Send + Sync>,
     telemetry: Arc<dyn TelemetrySink>,
     never_stand_in: Box<dyn Fn() -> Vec<String> + Send + Sync>,
+    ledger: Box<dyn Fn() -> Option<Arc<dyn ModelCallLog>> + Send + Sync>,
 }
 
 impl LaneSampler {
@@ -42,6 +44,7 @@ impl LaneSampler {
             model: Box::new(model),
             telemetry: Arc::new(NullSink),
             never_stand_in: Box::new(Vec::new),
+            ledger: Box::new(|| None),
         }
     }
 
@@ -49,6 +52,15 @@ impl LaneSampler {
     #[must_use]
     pub fn never_asking(mut self, never: impl Fn() -> Vec<String> + Send + Sync + 'static) -> Self {
         self.never_stand_in = Box::new(never);
+        self
+    }
+
+    /// Saves what its calls cost in the ledger that `ledger` gives once there is one.
+    pub(crate) fn counting(
+        mut self,
+        ledger: impl Fn() -> Option<Arc<dyn ModelCallLog>> + Send + Sync + 'static,
+    ) -> Self {
+        self.ledger = Box::new(ledger);
         self
     }
 
@@ -90,6 +102,7 @@ impl LaneSampler {
             .executor()
             .ok_or("the agent's model is not ready yet; ask again shortly")?;
         request.never_stand_in = (self.never_stand_in)();
+        let cancel = &crate::nerves::costs::counted(cancel, (self.ledger)().as_ref());
         let ask = |request: &ModelRequest| {
             executor
                 .complete(request, cancel)
@@ -282,6 +295,41 @@ mod tests {
             req.messages,
             vec![Message::user_text("a\nb"), Message::assistant_text("c")]
         );
+    }
+
+    #[test]
+    fn its_calls_are_counted() {
+        use ouro_core::exec::ModelCall;
+        #[derive(Default)]
+        struct Log(Mutex<Vec<String>>);
+        impl ModelCallLog for Log {
+            fn now_ms(&self) -> u64 {
+                1
+            }
+            fn record(&self, call: ModelCall, _: Option<u64>) {
+                self.0.lock().unwrap().push(call.model);
+            }
+            fn acted(&self) {}
+        }
+        struct Dispatches;
+        impl ModelExecutor for Dispatches {
+            fn complete(
+                &self,
+                request: &ModelRequest,
+                cancel: &CancelToken,
+            ) -> Result<ModelStream, ModelError> {
+                let call = cancel.dispatch_model(&request.model, None, None);
+                Ok(call.stream(SyntheticModel.complete(request, cancel)?))
+            }
+        }
+        let log = Arc::new(Log::default());
+        let ledger: Arc<dyn ModelCallLog> = log.clone();
+        let lanes = LaneExecutorRegistry::new(Arc::new(Dispatches));
+        LaneSampler::new(Arc::new(Mutex::new(Some(lanes))), "inner-model")
+            .counting(move || Some(Arc::clone(&ledger)))
+            .create_message(&ask(0.2))
+            .unwrap();
+        assert_eq!(log.0.lock().unwrap()[0], "inner-model");
     }
 
     #[test]

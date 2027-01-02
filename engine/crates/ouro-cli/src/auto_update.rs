@@ -1788,6 +1788,9 @@ fn finish(
 
 /// The command that puts `from` back by hand, with each agent's restart.
 fn recovery(failed: &Failure, tool: &str) -> String {
+    if crate::schema_compatibility::refused(&failed.why) {
+        return crate::schema_compatibility::REPAIR.replace("`ouro ", &format!("`{tool} "));
+    }
     let mut steps = vec![format!("`{tool} update --version {}`", failed.from)];
     steps.extend(failed.agents.iter().map(|a| {
         format!(
@@ -2745,7 +2748,7 @@ fn ask(run: launchd::Runner<'_>, agents_dir: &Path, agent: &Agent) -> Result<Don
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::Cell;
@@ -3498,6 +3501,196 @@ mod tests {
         };
         assert_eq!(areas(json!([])), ["copies", "teams bot", "work"]);
         assert_eq!(areas(json!({"unread": "git: gone"})), ["work"]);
+    }
+
+    use crate::schema_compatibility::fixture as data;
+
+    struct CompatibilityDisk {
+        world: World,
+        dir: tempfile::TempDir,
+        db: PathBuf,
+        migrate: bool,
+    }
+    impl Host for CompatibilityDisk {
+        fn now_ms(&self) -> u64 {
+            self.world.now_ms()
+        }
+        fn pause(&self, time: Duration) {
+            self.world.pause(time);
+        }
+        fn agents(&self) -> Vec<Agent> {
+            self.world.agents()
+        }
+        fn live(&self, agent: &Agent) -> Live {
+            self.world.live(agent)
+        }
+        fn newer(&self, hold: bool, failed: &[String]) -> Result<Option<String>, String> {
+            self.world.newer(hold, failed)
+        }
+        fn marked(&self) -> Vec<BadRelease> {
+            self.world.marked()
+        }
+        fn unmarked(&self, tag: &str) -> bool {
+            self.world.unmarked(tag)
+        }
+        fn priority(&self, base: &str, tag: &str) -> Result<Option<String>, String> {
+            self.world.priority(base, tag)
+        }
+        fn installed(&self) -> Option<(String, String)> {
+            self.world.installed()
+        }
+        fn on_hold(&self) -> Option<Hold> {
+            self.world.on_hold()
+        }
+        fn install(
+            &self,
+            tag: &str,
+            commit: Option<&str>,
+            hold: bool,
+            failed: &[String],
+        ) -> Result<Option<String>, String> {
+            let schema = ouro_arc::SCHEMA_VERSION - u32::from(tag == OLD);
+            data::install(self.dir.path(), tag, schema)?;
+            let tag = self.world.install(tag, commit, hold, failed)?;
+            if tag.is_some() && self.migrate {
+                data::migrate_database(self.dir.path(), &self.db);
+            }
+            Ok(tag)
+        }
+        fn put_back(&self) -> Result<(), String> {
+            previous::put_back(self.dir.path(), false)?;
+            self.world.put_back()
+        }
+        fn restart(&self, agent: &Agent) -> Result<(), String> {
+            self.world.restart(agent)
+        }
+        fn stopped(&self, agent: &Agent) -> bool {
+            self.world.stopped(agent)
+        }
+        fn restarting(&self, agent: &Agent) -> bool {
+            self.world.restarting(agent)
+        }
+        fn runs(&self, agent: &Agent, commit: &str) -> bool {
+            self.world.runs(agent, commit)
+        }
+        fn lines(&self, agent: &Agent) -> Option<Doctor> {
+            self.world.lines(agent)
+        }
+        fn state(&self) -> State {
+            self.world.state()
+        }
+        fn save(&self, state: &State) {
+            self.world.save(state);
+        }
+    }
+
+    #[test]
+    pub(crate) fn recovery_compatibility_checks_real_installed_files_and_saved_data() {
+        for migrate in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = data::prepare(dir.path(), false);
+            let (out, text) = previous::go_back(dir.path(), 1, None);
+            assert!(out.error.is_none(), "{text}");
+            let host = CompatibilityDisk {
+                world: World::new(false),
+                dir,
+                db,
+                migrate,
+            };
+            let done = run(&host);
+            let binary = data::main(host.dir.path());
+            let actual = Record::read(&binary).unwrap();
+            if migrate {
+                assert!(matches!(done, Done::Stuck { .. }), "{done:?}");
+                assert_eq!(actual.tag.as_deref(), Some(NEW));
+                data::assert_readable(&host.db, ouro_arc::SCHEMA_VERSION);
+                let failed = host.state().failed.unwrap();
+                assert!(!failed.rolled_back);
+                assert!(crate::schema_compatibility::refused(&failed.why));
+                assert!(
+                    recovery(&failed, "ouro").contains("`ouro update --version <compatible-tag>`")
+                );
+                assert!(
+                    recovery(&failed, "/opt/ouro-v2")
+                        .contains("`/opt/ouro-v2 update --version <compatible-tag>`")
+                );
+                assert!(!recovery(&failed, "ouro").contains(&format!("--version {OLD}")));
+                let before = host.world.steps.borrow().clone();
+                let unchanged = std::fs::read(&binary).unwrap();
+                assert_eq!(run(&host), Done::UpToDate);
+                assert_eq!(host.state().failed, Some(failed));
+                assert_eq!(std::fs::read(&binary).unwrap(), unchanged);
+                assert_eq!(*host.world.steps.borrow(), before);
+                data::assert_readable(&host.db, ouro_arc::SCHEMA_VERSION);
+            } else {
+                assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
+                assert_eq!(actual.tag.as_deref(), Some(OLD));
+                data::assert_readable(&host.db, ouro_arc::SCHEMA_VERSION - 1);
+            }
+        }
+    }
+
+    #[test]
+    fn marked_bad_compatibility_preserves_the_build_data_hold_and_mark_after_migration() {
+        for migrated in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = data::prepare(dir.path(), migrated);
+            let binary = data::main(dir.path());
+            let kept = previous::folder(dir.path()).join(binary.file_name().unwrap());
+            let hold_path = previous::folder(dir.path()).join("hold.json");
+            let hold = Hold {
+                from: NEWER.into(),
+                until_ms: u64::MAX,
+                named: None,
+            };
+            std::fs::write(&hold_path, serde_json::to_vec(&hold).unwrap()).unwrap();
+            let before = [
+                std::fs::read(&binary).unwrap(),
+                std::fs::read(&kept).unwrap(),
+                std::fs::read(&hold_path).unwrap(),
+            ];
+            let mut world = on_a_marked_release();
+            world.release = None;
+            *world.hold.borrow_mut() = Some(hold);
+            let mark = world.marked[0].clone();
+            let host = CompatibilityDisk {
+                world,
+                dir,
+                db,
+                migrate: false,
+            };
+            let done = run(&host);
+            if migrated {
+                let text = said(&done).0;
+                assert!(matches!(done, Done::Failed(_)), "{done:?}");
+                assert!(crate::schema_compatibility::refused(&text), "{text}");
+                assert!(
+                    text.contains("ouro update --version <compatible-tag>"),
+                    "{text}"
+                );
+                assert_eq!(
+                    [
+                        std::fs::read(&binary).unwrap(),
+                        std::fs::read(&kept).unwrap(),
+                        std::fs::read(&hold_path).unwrap(),
+                    ],
+                    before
+                );
+                assert_eq!(host.installed().unwrap().0, NEW);
+                assert_eq!(host.state().marked, Some(mark));
+                assert!(host.state().went_back.is_none());
+                assert!(host.world.steps.borrow().is_empty());
+                data::assert_readable(&host.db, ouro_arc::SCHEMA_VERSION);
+            } else {
+                assert!(
+                    matches!(done, Done::WentBack { ref back, .. } if back.to == OLD),
+                    "{done:?}"
+                );
+                assert_eq!(Record::read(&binary).unwrap().tag.as_deref(), Some(OLD));
+                assert_eq!(host.state().went_back.unwrap().bad, mark);
+                data::assert_readable(&host.db, ouro_arc::SCHEMA_VERSION - 1);
+            }
+        }
     }
 
     #[test]
@@ -5947,6 +6140,8 @@ mod tests {
         std::fs::write(&program, "#!/bin/sh\necho ran\nexec sleep 60\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let plist = json!({"ProgramArguments": [program, "up", "--bundle", root]}).to_string();
+        // What it holds is the fake `plutil`'s to say, but it's only asked about one that is there.
+        std::fs::write(dir.path().join("bot.ouro.v2.keeper.plist"), "").unwrap();
         let label = format!("{}.test-{}", launchd::UPDATE_JOB, std::process::id());
         let both_looked = std::sync::Barrier::new(2);
         let launchctl = |program: &str, args: &[&str]| {

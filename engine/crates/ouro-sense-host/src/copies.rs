@@ -34,8 +34,33 @@ pub enum Say {
     Done,
 }
 
+/// Why a sense may not be connected here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The computer with this name has the channel.
+    Has(String),
+    /// This computer was away, and can't tell yet whether another took the channel.
+    Unsure,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Has(name) => write!(f, "{name} has this channel now"),
+            Self::Unsure => write!(
+                f,
+                "this computer was away, and can't tell yet whether another has this channel now"
+            ),
+        }
+    }
+}
+
 /// What a copy of the agent knows of its other copies.
 pub trait Copies: Send + Sync {
+    /// Why `sense` takes no messages here and sends none, when it doesn't.
+    fn refuses(&self, _sense: &str) -> Option<Refusal> {
+        None
+    }
     /// A sense connected here: the other copies are told at once.
     fn connected(&self) {}
     /// A chat turn settled, including its delivery receipts.
@@ -95,6 +120,32 @@ impl Host {
     /// Tells this host about the agent's other copies.
     pub fn set_copies(&self, copies: Arc<dyn Copies>) {
         let _ = self.inner.copies.set(copies);
+    }
+
+    /// Why `sense` may not be connected here, when it may not.
+    pub fn refuses(&self, sense: &str) -> Option<Refusal> {
+        self.inner.copies.get()?.refuses(sense)
+    }
+
+    /// Whether `sense` is turned away, which is logged once for each reason.
+    pub(super) fn turned_away(&self, sense: &str) -> Option<Refusal> {
+        let why = self.refuses(sense);
+        let mut told = lock(&self.inner.turned_away);
+        let Some(why) = why else {
+            told.remove(sense);
+            return None;
+        };
+        if told.insert(sense.into(), why.clone()).as_ref() != Some(&why) {
+            drop(told);
+            self.emit(
+                "turned_away",
+                Level::Info,
+                &[("sense_id", json!(sense)), ("why", json!(why.to_string()))],
+            );
+        }
+        // Nothing is wrong with it, so nobody needs to bring it back.
+        lock(&self.inner.silent).remove(sense);
+        Some(why)
     }
 
     /// Admits a job now, or holds it while another copy may be the one to answer it.
@@ -189,11 +240,44 @@ impl Host {
     /// Records that the person has the reminder `job` hands over, once `given` says it was sent.
     /// Whether that is recorded, or there was nothing to record.
     pub(super) fn confirm_reminder(&self, job: &Job, given: Say) -> bool {
+        let Some(handed) = relay::Handed::of(&job.params)
+            .filter(|h| given == Say::Done && h.from.starts_with("scheduled:"))
+        else {
+            return true;
+        };
+        let receipt = match self.inner.store.get_side_effect(handed.key) {
+            Ok(row) => row.and_then(|row| row.receipt),
+            Err(error) => {
+                self.alert("relay_receipt_failed", &job.key, &error.to_string());
+                return false;
+            }
+        };
+        let submission = receipt
+            .as_ref()
+            .and_then(|receipt| receipt["external_message_id"].as_str())
+            .filter(|_| job.params.transport == "a2a")
+            .and_then(ouro_sense_sdk::A2aSubmission::from_receipt)
+            .map(|(submission, _)| submission)
+            .or(job.handoff_submission);
+        self.confirm_reminder_as(
+            job,
+            given,
+            submission == Some(ouro_sense_sdk::A2aSubmission::Relay),
+        )
+    }
+
+    pub(super) fn confirm_reminder_as(&self, job: &Job, given: Say, submitted: bool) -> bool {
         let handed = relay::Handed::of(&job.params);
         if given != Say::Done || !handed.is_some_and(|h| h.from.starts_with("scheduled:")) {
             return true;
         }
-        let recorded = self.inner.store.confirm_relay(&job.key, self.now());
+        let recorded = if submitted {
+            self.inner
+                .store
+                .record_relay_submission(&job.key, self.now())
+        } else {
+            self.inner.store.confirm_relay(&job.key, self.now())
+        };
         if let Err(error) = &recorded {
             self.alert("relay_receipt_failed", &job.key, &error.to_string());
         }

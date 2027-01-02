@@ -347,6 +347,22 @@ impl ScheduleTools {
         if let Some(pattern) = text(input, "on_event") {
             self.report_source(pattern, &mut payload);
         }
+        let id = payload["watch_id"]
+            .as_str()
+            .ok_or("the event watch was registered, but its reply has no watch_id")?;
+        let task = self
+            .store
+            .get_scheduled_task(id)
+            .map_err(|error| {
+                format!(
+                    "event watch `{id}` was registered, but its wake recipient could not be read: \
+                     {error}. Check `list_scheduled_tasks` before scheduling it again."
+                )
+            })?
+            .ok_or_else(|| {
+                format!("event watch `{id}` was registered, but its scheduled task is missing")
+            })?;
+        payload["wakes"] = json!(hand_off::wakes(&self.store, &task.body));
         Ok(self.scrub(&payload))
     }
 
@@ -503,6 +519,7 @@ impl ScheduleTools {
             "scheduled": true,
             "task": task,
             "next_run_utc": format_iso8601_utc(next_run_ms),
+            "wakes": hand_off::wakes(&self.store, &task),
         });
         if !one_shot {
             payload["rhythm"] =
@@ -729,7 +746,7 @@ impl ScheduleTools {
                 continue;
             }
             let runs_as = (is_active && !ctx.trust.is_guest() && will_run_as_guest(&task)).then_some(
-                "a guest's turn, which can't open your private folders; if you made this for yourself (`id` shows the session it came from), schedule it again here, then cancel this one",
+                "a turn with Friend trust or lower, which can't open your private folders; if you made this for yourself (`id` shows the session it came from), schedule it again here, then cancel this one",
             );
             let wakes = woken.get(&task.id).filter(|_| is_active);
             let wakes = wakes.map(|job| hand_off::wakes_only(&self.store, job, ctx));
@@ -1330,7 +1347,12 @@ impl ScheduleTools {
                 "If it waits for a yes, that question stays open: {e}"
             ));
         }
-        if let Some(job) = job {
+        if hand_off::of(&self.store, id).is_some() {
+            payload["job"] = json!(
+                "Any command it was running has been told to end. What was done before that \
+                 stays, and one it left in the background still runs."
+            );
+        } else if let Some(job) = job {
             payload["job"] = json!(job);
         } else if let Some(copies) = copies {
             // The same answer as when that machine is asked, before its note brings the task here.
@@ -1831,7 +1853,7 @@ impl ToolExecutor for ScheduleTools {
         vec![
             ToolDescriptor::new(
                 "schedule_task",
-                "Wake with a model turn later, on repeat or on an event. Use when every wake needs judgement; to check, filter or route, run a `shell` wake_on: line script (a flight: `ouro-v2 flight XY123 2027-03-04`), which costs a turn only when it prints. Needs title, prompt and one of run_at, in_minutes, every_minutes, cron (UTC unless time_zone says) or on_event. Needs Friend, Own or Family trust; on_event needs Own or Family trust. An on_event watch hears only events sent to you; read its `warning` or `note`. Runs day or night. Hold a message only when asked: a one-shot at the time given.",
+                "Wake with a model turn later, on repeat or on an event when each wake needs judgement. To check, filter or route, use a `shell` wake_on: line script (a flight: `ouro-v2 flight XY123 2027-03-04`); a turn only when it prints. Needs title, prompt and one of run_at, in_minutes, every_minutes, cron (UTC unless time_zone says) or on_event. Needs Friend, Own or Family trust; on_event needs Own or Family trust. Watches hear only events sent to you: read warning or note. Set once in a handed-off job with no target chat, it only wakes that job. Hold a message only when asked: one-shot at the time given.",
                 json!({
                     "type": "object",
                     "required": ["title", "prompt"],
@@ -1843,7 +1865,7 @@ impl ToolExecutor for ScheduleTools {
                         "every_minutes": {"type": "integer", "minimum": 1, "description": "Recurring interval in minutes, the soonest it runs: a run that takes longer holds up the next. Every tick is a model turn, even when nothing changed: to look for a change, loop in a `shell` wake_on: line script instead."},
                         "cron": {"type": "string", "description": "Recurring 5-field UTC cron expression (`min hour dom month dow`, for example `0 9 * * 1-5`). Every tick is a model turn, as with every_minutes."},
                         "time_zone": {"type": "string", "description": "Optional: read `run_at` and `cron` as local time here: an IANA zone (`Europe/London`) or a friend's id or name for their time (\"9am Sam's time\" is `run_at: \"9am\", time_zone: \"Sam\"`). `run_at` is then `HH:MM` or `9am` (next occurrence) or `2026-12-21T09:00`."},
-                        "target_sense": {"type": "string", "description": "Optional connected sense id (for example `teams`, `imessage`, `mail`) paired with `target_conversation_id` for proactive delivery."},
+                        "target_sense": {"type": "string", "description": "Optional: where to report, as a connected sense id (for example `teams`, `imessage`, `mail`) paired with `target_conversation_id`."},
                         "target_conversation_id": {"type": "string", "description": "Optional destination conversation, chat, or peer id paired with `target_sense`."},
                         "on_event": {"type": "string", "description": "Wake with a model turn on each event that matches this regex, for events that each need a decision. To filter further or pass events on, have a `shell` wake_on: line script follow the same lines (`tail -n0 -F state/events/events.log`) and print only what needs you. Each event is one line, `<source> <subject> <what happened>`: `github ourostack/ouroboros#2857 check_suite completed success`, `github ourostack/ouroboros#2857 pull_request closed merged`, `appstore Anyhoo appStoreVersionAppVersionStateUpdated IN_REVIEW -> READY_FOR_DISTRIBUTION`, `tailscale aris-mac-mini online`, `a2a Ouroboros dark aris-mac-mini` (an A2A peer stopped answering), `a2a Ouroboros link-broken aris-mac-mini` (it runs, but this machine can't reach it), `a2a Ouroboros program-gone aris-mac-mini` (its `ouro-v2` file is gone there) or `program-back` (the file is there again, the agent isn't; you are woken for all four anyway). An event this machine heard late, as after sleep, ends in `(late, from <time>)`; your regex isn't matched against that, and events from before you set this don't wake you. Wakes once unless max_wakes says more; expires_in_minutes defaults to a day, and you hear if nothing matched by then."},
                         "max_wakes": {"type": "integer", "minimum": 1, "description": "With on_event: how many matching events wake you before it stops (default 1)."},
@@ -1853,14 +1875,16 @@ impl ToolExecutor for ScheduleTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing(Trust::Friend)
+            .needing_for("a watch (`on_event`)", Trust::Own)
             .in_chat(),
             ToolDescriptor::new(
                 "hand_off",
-                "Move a job of more than a few minutes out of this chat, tell them you're on it and keep answering here. Just noting news, or that they settled or called something off, isn't a job: do it here with `desk_record_write`. It has your tools and this turn's trust. You are woken when it ends, asks something or goes quiet, so never wait for it; for a part you need before you reply, use a sub-agent. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on, and `say` \"wait\" holds one until \"go on\"; `cancel_scheduled_task` stops one.",
+                "Move a job of more than a few minutes out of this chat, tell them you're on it and keep answering here. Noting news, or that they settled or called something off, isn't a job: do it here with `desk_record_write`. It has your tools and this turn's trust. You are woken when it ends, asks or goes quiet, so never wait for it; for a part needed before you reply, use a sub-agent. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on, and `say` \"wait\" holds one until \"go on\". A job can't hand off another. `cancel_scheduled_task` stops one.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat, with the files, links and facts it needs. Write a limit as what mustn't happen, such as new spending, never as a stop to ask because a site may want a sign-in."},
+                        "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat, with the files, links and facts it needs. Write a limit as what mustn't happen, such as new spending, never as a stop to ask because a site may want a sign-in. Refused inside a handed-off job: use a sub-agent for a part of it, and list separate work in your result, for the conversation to hand off."},
                         "done_when": {"type": "string", "description": "What is true when it is done."},
                         "words": {"type": "string", "description": "What the person wrote, letter for letter, with anything they agreed to since. Give it with `say` too when they wrote something new: whoever tries the finished work knows only this."},
                         "part_of": {"type": "string", "description": "Always give it with job: the open card or bigger ask of theirs this helps finish, as `track/slug` and which part, or else where you looked."},
@@ -1929,10 +1953,11 @@ impl ToolExecutor for ScheduleTools {
                     "machine":{"type":"string","description":"Machine id or name from doctor, or `machine unknown` for a backup with no origin."}
                 }}),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .needing(Trust::Family),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change a habit's rhythm (`cadence`, `after_activity`), status or `machine` in `habits/<id>.md`. To pause, give `pause_reason` and `pause_until`. You'll be asked once at the time or GitHub closure, whichever comes first. Nothing resumes automatically. Status changes reach connected copies and name any that could not confirm. `none` drops a rhythm, and a blank one leaves it unchanged. Returns the rhythm and next run. To run one now, use `run_habit_now`.",
+                "Change a habit's rhythm (`cadence`, `after_activity`), status or `machine` in `habits/<id>.md`. To pause, give `pause_reason` and `pause_until`. You'll be asked once at the time or GitHub closure, whichever comes first. Nothing resumes automatically. Status changes reach connected copies and name any that could not confirm. `none` drops a rhythm, and a blank one leaves it unchanged. Returns the rhythm and next run. To run one now, use `run_habit_now`. Needs Family trust.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -1949,6 +1974,7 @@ impl ToolExecutor for ScheduleTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing(Trust::Family)
             .in_chat(),
             ToolDescriptor::new(
                 "run_habit_now",
@@ -1961,7 +1987,9 @@ impl ToolExecutor for ScheduleTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .needing_for("a habit that sets no lower `trust`", Trust::Family)
+            .needing_for("one with `trust: friend`", Trust::Own),
         ]
     }
 
@@ -2203,6 +2231,29 @@ mod source_warning_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_owner_lookup_does_not_claim_separate_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("arc.db")).unwrap();
+        let task = store.wake_task(
+            "task-check".into(),
+            "Check CI".into(),
+            "Check the result.".into(),
+            "family",
+            0,
+        );
+        store.create_local_task(&task, None).unwrap();
+        rusqlite::Connection::open(store.path())
+            .unwrap()
+            .execute_batch("DROP TABLE arc_records")
+            .unwrap();
+        let wakes = hand_off::wakes(&store, &task);
+        assert!(wakes.starts_with("unknown:"), "{wakes}");
+        assert!(wakes.contains("arc_records"), "{wakes}");
+        assert!(wakes.contains("list_scheduled_tasks"), "{wakes}");
+        assert!(!wakes.contains("a turn of its own"), "{wakes}");
+    }
 
     #[test]
     fn habit_status_changes_replace_duplicate_fields() {

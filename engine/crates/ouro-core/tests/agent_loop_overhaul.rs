@@ -1192,6 +1192,7 @@ fn a_running_turn_keeps_its_thinking_when_the_harness_adds_text() {
                 streams: false,
                 wrote: false,
                 word_within: None,
+                word_late: None,
             });
         }
         let mut news = |_: &[Message], _: &mut NewsStep| match added {
@@ -1593,7 +1594,7 @@ fn a_persons_line_has_only_a_models_own_reason() {
                 .collect(),
             then: Vec::new(),
         };
-        (fallback.label(), fallback.note())
+        (fallback.label(), fallback.note(""))
     };
     let notice = || Some(ouro_core::Said::Provider(NOTICE.into()));
     let own = || Some(ouro_core::Said::Model(REASON.into()));
@@ -1730,6 +1731,7 @@ fn an_older_model_whose_first_word_was_the_answer_still_says_so() {
         who: Some("Sam".into()),
         streams: true,
         word_within: Some(std::time::Duration::ZERO),
+        word_late: None,
         ..Waiting::default()
     });
     let mut streamed = String::new();
@@ -1793,6 +1795,274 @@ fn a_blocked_turn_is_recorded_without_what_an_earlier_request_was_told() {
         kept[0].attrs["tried"],
         json!([{"model": "test-model", "outcome": "bio"}])
     );
+}
+
+/// The chat of somebody who waits, which shows text as it is written.
+fn kiln_chat() -> Option<Waiting> {
+    Some(Waiting {
+        who: Some("Sam".into()),
+        sense: "teams".into(),
+        conversation_id: "c1".into(),
+        streams: true,
+        ..Waiting::default()
+    })
+}
+
+/// It can't keep to, or openly change, what it was never told was said (#6575).
+#[test]
+fn whoever_goes_on_after_a_block_is_told_what_was_sent_and_started() {
+    let mut first = calls(&[
+        ("n1", "write_note", json!({"text": "kiln"})),
+        ("r1", "read", json!({"tag": "a"})),
+    ]);
+    first.insert(
+        0,
+        ModelEvent::TextDelta("Looking at the kiln's log.".into()),
+    );
+    let rig = Rig::new(Scripted::with_replies(vec![
+        Ok(first),
+        blocked(),
+        Ok(calls(&[("n2", "write_note", json!({"text": "again"}))])),
+        Ok(say("It is off.")),
+    ]));
+    let mut cfg = cfg();
+    cfg.waiting = kiln_chat();
+    let user = Message::user_text("Is the kiln off?");
+    let mut nobody = |_: &str| {};
+    run_turn_streaming(&rig.deps(), &cfg, &mut Vec::new(), user, &mut nobody).unwrap();
+    let seen = rig.model.requests();
+    let note = told(&seen[2]);
+    assert!(note.contains("“Looking at the kiln's log.”"), "{note}");
+    assert!(
+        note.contains("write_note") && !note.contains("read,"),
+        "{note}"
+    );
+    assert!(note.contains("say plainly what changes"), "{note}");
+    assert!(!note.contains("start of an answer"), "{note}");
+    assert_eq!(note, told(&seen[3]), "the same for the rest of the turn");
+}
+
+/// Told that a call was made which never ran, it would say that its work is done (#6575).
+#[test]
+fn a_call_that_never_ran_is_not_told_as_made() {
+    let mut rig = Rig::new(Scripted::with_replies(vec![
+        Ok(calls(&[
+            ("d1", "deploy", json!({})),
+            ("w1", "write_note", json!({"text": "kiln"})),
+            ("s1", "send_money", json!({"amount": 5})),
+        ])),
+        blocked(),
+        Ok(say("Not paid.")),
+    ]));
+    // The note is written by the time its hook hides what came of it.
+    let blocks = [("PreToolUse", "deploy"), ("PostToolUse", "write_note")];
+    let hooks = blocks.map(|(event, matcher)| {
+        let action = json!({"decision": "block", "reason": "not now"});
+        let hook = json!({"event": event, "matcher": matcher, "action": action});
+        serde_json::from_value(hook).unwrap()
+    });
+    rig.hooks = Hooks::new(hooks.into(), Arc::clone(&rig.redactor));
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) = rig.run(&cfg(), &mut history) else {
+        panic!("expected an approval checkpoint");
+    };
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id,
+        digest: cp.digest,
+        approved: false,
+        actor_trust: Trust::Friend,
+    };
+    resume_turn(&rig.deps(), &cfg(), &mut history, &answer).unwrap();
+    let note = told(rig.model.requests().last().unwrap());
+    assert!(
+        note.contains("with their results above: write_note."),
+        "{note}"
+    );
+}
+
+#[test]
+fn a_stand_in_keeps_the_turn_through_an_approval() {
+    let rig = Rig::new(Scripted::with_replies(vec![
+        blocked(),
+        Ok(calls(&[("s1", "send_money", json!({"amount": 5}))])),
+        Ok(say("Paid.")),
+    ]));
+    let mut cfg = cfg();
+    cfg.model = MODELS[0].into();
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) = rig.run(&cfg, &mut history) else {
+        panic!("expected an approval checkpoint");
+    };
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id,
+        digest: cp.digest,
+        approved: true,
+        actor_trust: Trust::Friend,
+    };
+    resume_turn(&rig.deps(), &cfg, &mut history, &answer).unwrap();
+    let seen = rig.model.requests();
+    let last = seen.last().unwrap();
+    assert_eq!(last.fallback.as_ref().unwrap().to, MODELS[1]);
+    assert!(!last.is_handed_over());
+    assert!(told(last).contains("standing in"));
+    assert!(last.messages.iter().all(|m| m.stand_in.is_none()));
+    assert_eq!(rig.events("model_blocked").len(), 1, "one block, told once");
+}
+
+/// The model that asked for the approval was blocked only after it (#6575).
+#[test]
+fn a_stand_in_from_after_an_approval_keeps_the_turn_when_it_is_tried_again() {
+    let rig = Rig::new(Scripted::with_replies(vec![
+        Ok(calls(&[("s1", "send_money", json!({"amount": 5}))])),
+        blocked(),
+        Ok(calls(&[("r1", "read", json!({"tag": "a"}))])),
+        Ok(say("Paid.")),
+    ]));
+    let mut cfg = cfg();
+    cfg.model = MODELS[0].into();
+    let mut history = Vec::new();
+    let TurnOutcome::AwaitingApproval(cp) = rig.run(&cfg, &mut history) else {
+        panic!("expected an approval checkpoint");
+    };
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id,
+        digest: cp.digest,
+        approved: true,
+        actor_trust: Trust::Friend,
+    };
+    let mut saved = Vec::new();
+    let mut until_the_answer = |messages: &[Message], _: Option<&HistoryOwnershipFence>| {
+        if messages.last().unwrap().text().starts_with("Paid.") {
+            return Err(HistoryCommitError::Io("the disk is full".into()));
+        }
+        saved = messages.to_vec();
+        Ok(())
+    };
+    let observer = TurnObserver::default();
+    let commit = Some(&mut until_the_answer as _);
+    let failed = resume_turn_durable(&rig.deps(), &cfg, &mut history, &answer, observer, commit);
+    assert!(!failed.checkpoint_retired, "{failed:?}");
+
+    let rig = Rig {
+        model: Scripted::new(vec![say("Paid.")]),
+        ..rig
+    };
+    let observer = TurnObserver::default();
+    let done = resume_turn_durable(&rig.deps(), &cfg, &mut saved, &answer, observer, None);
+    assert!(done.result.is_ok(), "{done:?}");
+    assert_eq!(rig.model.requests()[0].asked_model(), MODELS[1]);
+    assert_eq!(rig.events("model_blocked").len(), 1, "one block, told once");
+}
+
+/// What is saved of turn `k`, whose last step `stand_in` answered, and what has it go on.
+fn cut_off(stand_in: Option<Box<ouro_core::ModelFallback>>) -> (Vec<Message>, Message) {
+    let opens = |text: &str, key: &str| Message {
+        id: Some(format!("{}{key}", ouro_core::effort::TURN_MARK)),
+        ..Message::user_text(text)
+    };
+    let step = Message {
+        stand_in,
+        ..Message::assistant(vec![ContentBlock::tool_use(
+            "t1",
+            "read",
+            json!({"tag": "a"}),
+        )])
+    };
+    let read = Message::user(vec![ContentBlock::tool_result("t1", "a:alone", false)]);
+    let history = vec![opens("Is the kiln off?", "k"), step, read];
+    (history, opens("go on", "answer"))
+}
+
+#[test]
+fn a_stand_in_keeps_the_turn_through_a_restart_unless_it_may_not_or_cannot() {
+    let from = cfg().model;
+    let to = |from: &str| {
+        Some(Box::new(ouro_core::ModelFallback {
+            from: from.into(),
+            to: MODELS[1].into(),
+            answered: true,
+            tried: vec![ouro_core::TriedModel {
+                model: from.into(),
+                outcome: "cyber".into(),
+                said: None,
+            }],
+            then: Vec::new(),
+        }))
+    };
+    let asked = |stand_in, never: &[&str], replies| {
+        let rig = Rig::new(Scripted::with_replies(replies));
+        let mut cfg = cfg();
+        cfg.never_stand_in = never.iter().map(|m| (*m).into()).collect();
+        let (mut history, go_on) = cut_off(stand_in);
+        // It asked for an approval, and is tried again under the key of the answer.
+        cfg.goes_on = Some(ouro_core::effort::GoesOn {
+            keys: vec!["k".into()],
+            from: history.len(),
+        });
+        run_turn(&rig.deps(), &cfg, &mut history, go_on).unwrap();
+        assert!(rig.events("model_blocked").is_empty());
+        let seen = rig.model.requests();
+        let asked = seen.iter().map(|r| r.asked_model().to_string());
+        asked.collect::<Vec<_>>()
+    };
+    let done = || vec![Ok(say("Done."))];
+    assert_eq!(asked(to(&from), &[], done()), [MODELS[1]]);
+    assert_eq!(
+        asked(to(&from), &["claude-opus-5"], done()),
+        [from.as_str()]
+    );
+    // The agent has another model now.
+    assert_eq!(asked(to("model-before"), &[], done()), [from.as_str()]);
+    // Out of reach now, it would otherwise end every try of this turn.
+    let gone = vec![
+        Err(ModelError::Unavailable("gone".into())),
+        Ok(say("Done.")),
+    ];
+    assert_eq!(asked(to(&from), &[], gone), [MODELS[1], from.as_str()]);
+}
+
+/// Its first words may be on their screen, and the agent's own model would write on from there.
+#[test]
+fn a_stand_in_cut_off_mid_answer_after_a_restart_is_not_written_on_by_another_model() {
+    struct Dies(Scripted);
+    impl ModelExecutor for Dies {
+        fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+            let stream = self.0.complete(r, c)?;
+            let dropped = ModelError::Unavailable("the connection dropped".into());
+            Ok(Box::new(stream.take(1).chain([Err(dropped)])))
+        }
+    }
+    let to = ouro_core::ModelFallback {
+        from: cfg().model,
+        to: MODELS[1].into(),
+        answered: true,
+        tried: vec![ouro_core::TriedModel {
+            model: cfg().model,
+            outcome: "cyber".into(),
+            said: None,
+        }],
+        then: Vec::new(),
+    };
+    let rig = Rig::new(Scripted::new(Vec::new()));
+    let model = Dies(Scripted::new(vec![say("It is "), say("It is on.")]));
+    let deps = TurnDeps {
+        model: &model,
+        ..rig.deps()
+    };
+    let (mut history, go_on) = cut_off(Some(Box::new(to)));
+    let mut cfg = cfg();
+    cfg.goes_on = Some(ouro_core::effort::GoesOn {
+        keys: vec!["k".into()],
+        from: history.len(),
+    });
+    let mut shown = String::new();
+    let mut show = |text: &str| shown.push_str(text);
+    let out = run_turn_streaming(&deps, &cfg, &mut history, go_on, &mut show);
+    assert!(out.is_err(), "{out:?}");
+    let seen = model.0.requests();
+    let asked: Vec<_> = seen.iter().map(ModelRequest::asked_model).collect();
+    assert_eq!(asked, [MODELS[1]]);
+    assert_eq!(shown, "It is ");
 }
 
 /// One out of reach doesn't hold up the others, or send the turn back to who blocked it.
@@ -1893,6 +2163,8 @@ fn words_from_before_a_block_stand_apart_and_are_not_kept() {
     run_turn_observed(&deps, &cfg(), &mut history, user, observer).unwrap();
     assert_eq!(streamed, format!("I'll look\n\nDone.\n\n{LABEL}"));
     assert!(!format!("{history:?}").contains("I'll look"));
+    let next = told(&model.0.requests()[0]);
+    assert!(next.contains("start of an answer"), "{next}");
 }
 
 #[test]
@@ -2445,6 +2717,7 @@ fn words_beside_a_rest_that_waited_for_an_approval_are_handed_back() {
             streams: true,
             wrote: false,
             word_within: None,
+            word_late: None,
         });
         let mut history = Vec::new();
         let mut on_delta = |_: &str| {};
@@ -3102,6 +3375,7 @@ fn an_overflow_is_explained_once_and_counts_images_by_their_tool() {
                 cache_control: None,
                 media: vec![picture.clone(), picture.clone()],
                 tool_search: false,
+                not_run: false,
             },
             picture,
             ContentBlock::Thinking {

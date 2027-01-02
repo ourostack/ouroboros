@@ -15,6 +15,7 @@
 mod backoff;
 mod backup;
 mod bundle;
+pub mod compatibility;
 mod error;
 mod export;
 mod family_requests;
@@ -26,6 +27,7 @@ mod journals;
 mod lines;
 mod machine;
 mod machine_work;
+mod model_calls;
 mod now;
 mod owed;
 mod pause;
@@ -86,6 +88,7 @@ pub use journals::{
 };
 pub use machine::UNKNOWN_MACHINE;
 pub use machine_work::{LEFT_ELSEWHERE, MachineWork, WatchWork};
+pub use model_calls::{CallTokens, JobHour, ModelCallRow, Spent};
 pub use now::{
     Answer, Mark, Moment, MomentKind, RunningInbound, Span, UNIFIED_THREAD_TRANSPORTS,
     UnconfirmedSend,

@@ -327,6 +327,7 @@ fn set_up_all(
                 bringing: Some(&later),
                 // One wait for the other machines' notes serves every channel.
                 hears_limit: here.hears_limit.saturating_sub(began.elapsed()),
+                brought: true,
                 ..*here
             });
         });
@@ -566,6 +567,14 @@ impl Connect<'_> {
     /// Sets this channel up from `record`, unless another computer has it.
     fn bring(&self, record: Option<&Value>) -> Brought {
         let channel = self.channel;
+        let stays = |machine: String| {
+            let text = format!(
+                "it stays on {machine}, which has it now. Once `{}` no longer runs there, run `{}` again.",
+                self.agent,
+                command(self.bundle)
+            );
+            Brought::new(channel, "elsewhere", text)
+        };
         match self.elsewhere() {
             Err(stop) => return Brought::stopped(channel, stop),
             Ok(Some(holder)) => {
@@ -620,7 +629,12 @@ impl Connect<'_> {
                 ),
             );
         };
-        Brought::of(channel, self.from(record))
+        let did = self.from(record);
+        // Another computer brought it at the same moment, and was first.
+        match self.theirs.take() {
+            Some(machine) => stays(machine),
+            None => Brought::of(channel, did),
+        }
     }
 
     fn from(&self, record: &Value) -> Result<ExecResult, Stop> {

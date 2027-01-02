@@ -508,6 +508,7 @@ impl std::fmt::Debug for ArcStore {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenPhase {
+    CompatibilityLock,
     Connect,
     Synchronous,
     ForeignKeys,
@@ -526,6 +527,7 @@ pub(crate) enum OpenPhase {
     InboundPeerBoardIndex,
     SideEffectAtIndex,
     DaemonEvents,
+    ModelCalls,
     Commit(u32),
 }
 
@@ -580,7 +582,7 @@ impl MigrationTiming {
     }
 }
 
-struct OpenWait {
+pub(crate) struct OpenWait {
     started: Instant,
     first_busy: Option<Instant>,
     budget: Duration,
@@ -589,7 +591,7 @@ struct OpenWait {
 }
 
 impl OpenWait {
-    fn new(budget: Duration) -> Self {
+    pub(crate) fn new(budget: Duration) -> Self {
         Self {
             started: Instant::now(),
             first_busy: None,
@@ -602,22 +604,31 @@ impl OpenWait {
     fn report_busy(&self, err: &ArcError, report: impl FnOnce(String)) {
         if err.is_busy()
             && let Some(first_busy) = self.first_busy
-            && let ArcError::Sqlite(rusqlite::Error::SqliteFailure(code, _)) = err
         {
+            let code = match err {
+                ArcError::Sqlite(rusqlite::Error::SqliteFailure(code, _)) => {
+                    format!("sqlite_code={}", code.extended_code)
+                }
+                ArcError::CompatibilityBusy => "compatibility_lock=busy".into(),
+                _ => return,
+            };
             let now = Instant::now();
             report(format!(
-                "open phase={:?}, passes={}, elapsed_ms={}, since_busy_ms={}, budget_ms={}, sqlite_code={}",
+                "open phase={:?}, passes={}, elapsed_ms={}, since_busy_ms={}, budget_ms={}, {}",
                 self.phase,
                 self.passes,
                 now.duration_since(self.started).as_millis(),
                 now.duration_since(first_busy).as_millis(),
                 self.budget.as_millis(),
-                code.extended_code
+                code
             ));
         }
     }
 
-    fn retry<T>(&mut self, mut op: impl FnMut(&mut OpenPhase) -> Result<T>) -> Result<T> {
+    pub(crate) fn retry<T>(
+        &mut self,
+        mut op: impl FnMut(&mut OpenPhase) -> Result<T>,
+    ) -> Result<T> {
         let mut backoff = OPEN_RETRY_INITIAL_BACKOFF;
         self.passes = 0;
         loop {
@@ -734,6 +745,9 @@ impl ArcStore {
         mut timing: Option<&mut MigrationTiming>,
         mut before_lock: Option<&mut dyn FnMut()>,
     ) -> Result<Self> {
+        let mut wait = OpenWait::new(budget);
+        let _installation = crate::compatibility::opening(path, &mut wait)
+            .inspect_err(|err| wait.report_busy(err, &mut report))?;
         if let Some(parent) = path.parent() {
             private_files::create_dir(parent).map_err(|e| io_err(parent, e))?;
         }
@@ -743,9 +757,11 @@ impl ArcStore {
         LIVE.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(path.to_path_buf());
-        let mut wait = OpenWait::new(budget);
         let mut conn = wait
-            .retry(|_| Connection::open(path).map_err(ArcError::from))
+            .retry(|phase| {
+                *phase = OpenPhase::Connect;
+                Connection::open(path).map_err(ArcError::from)
+            })
             .inspect_err(|err| wait.report_busy(err, &mut report))?;
         retry_on_busy(&mut conn, &mut wait, &mut report, configure_connection)?;
         retry_on_busy(&mut conn, &mut wait, report, |conn, phase| {
@@ -1473,6 +1489,34 @@ mod tests {
             assert!(detail.contains("sqlite_code=5"), "{detail}");
             assert!(!detail.contains("private-name"), "{detail}");
         }
+    }
+
+    #[test]
+    fn an_expired_compatibility_wait_reports_contention_without_touching_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("engine");
+        std::fs::write(&program, crate::compatibility::stamp()).unwrap();
+        let installation =
+            crate::compatibility::Installation::new(&program, &dir.path().join("tracking"))
+                .unwrap();
+        let held = installation
+            .opening(&dir.path().join("registered.db"))
+            .unwrap();
+        let path = dir.path().join("private-name.db");
+        let mut wait = OpenWait::new(Duration::ZERO);
+        let err = installation
+            .opening_with_wait(&path, &mut wait)
+            .err()
+            .unwrap();
+        let mut report = String::new();
+        wait.report_busy(&err, |detail| report = detail);
+        assert!(err.is_busy(), "{err}");
+        assert!(report.contains("phase=CompatibilityLock"), "{report}");
+        assert!(report.contains("budget_ms=0"), "{report}");
+        assert!(report.contains("compatibility_lock=busy"), "{report}");
+        assert!(!report.contains("private-name"), "{report}");
+        assert!(!path.exists());
+        drop(held);
     }
 
     #[test]

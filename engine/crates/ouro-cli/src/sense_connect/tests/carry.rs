@@ -137,6 +137,117 @@ fn what_another_computer_has_or_nobody_saved_is_left_alone() {
     here.untouched();
 }
 
+/// Gives `new` a git remote, and says what makes a computer one of those that share it.
+fn sharing(new: &Mac) -> impl Fn(&str) -> Place + use<> {
+    let bundle = new.bundle();
+    let remote = bundle.with_extension("remote");
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git").args(args).status();
+        assert!(done.unwrap().success(), "{args:?}");
+    };
+    let (at, to) = (bundle.to_str().unwrap(), remote.to_str().unwrap());
+    git(&["init", "-q", "--bare", to]);
+    git(&["init", "-q", at]);
+    git(&["-C", at, "remote", "add", "origin", to]);
+    std::fs::write(bundle.join(".gitignore"), "state/\n").unwrap();
+    move |machine| Place {
+        bundle: bundle.clone(),
+        remote: "origin".into(),
+        machine: machine.to_lowercase(),
+        name: format!("{machine} Mac"),
+        host: machine.into(),
+        vault: None,
+    }
+}
+
+/// `new` brings `channel` just after another computer took it: both had looked, neither had it.
+fn loses(new: &mut Mac, channel: &'static Channel, kept: &[Value]) {
+    let place = sharing(new);
+    let theirs = copies::claim(&place("Other"), channel.id, 1_800_000_000_000, &[]).unwrap();
+    assert!(matches!(theirs, ChannelClaim::Ours(_)), "{theirs:?}");
+    new.place = Some(place("New"));
+    new.says.replace(vec![json!({})]);
+    new.restarts.borrow_mut().clear();
+    let (said, states) = new.bring(&[channel], kept);
+    assert_eq!(states, [format!("{} elsewhere", channel.id)], "{said}");
+    assert!(said.contains("stays on Other Mac"), "{said}");
+    assert!(new.restarts.borrow().is_empty());
+}
+
+#[test]
+fn a_channel_another_computer_takes_at_the_same_moment_stays_there() {
+    let old = Mac::new();
+    old.connect(TOKEN);
+    let mut new = Mac::new().alone();
+    loses(&mut new, &TELEGRAM_BOT, &[old.record(&TELEGRAM_BOT)]);
+}
+
+#[test]
+fn a_channel_on_a_machine_declared_gone_can_be_brought_here() {
+    let old = Mac::new();
+    old.connect(TOKEN);
+    let mut new = Mac::new().alone();
+    let place = sharing(&new);
+    let claimed = copies::claim(&place("Other"), "telegram", 1_800_000_000_000, &[]).unwrap();
+    assert!(matches!(claimed, ChannelClaim::Ours(_)));
+    new.place = Some(place("New"));
+    new.copies = json!([{
+        "machine": "other", "name": "Other Mac", "here": false, "gone": true,
+        "alive": false, "seen_s_ago": 180, "senses": ["telegram"]
+    }]);
+    new.needs_a_restart(2);
+    let (said, states) = new.bring(&[&TELEGRAM_BOT], &[old.record(&TELEGRAM_BOT)]);
+    assert_eq!(states, ["telegram here"], "{said}");
+    let other = copies::claim(&place("Other"), "telegram", 1_800_000_000_000, &[]).unwrap();
+    assert!(matches!(other, ChannelClaim::Theirs(_)), "{other:?}");
+}
+
+#[test]
+fn a_phone_line_another_computer_takes_at_the_same_moment_stays_there() {
+    let old = Phones::new(vec![number(1, json!({}))]);
+    let listen = free();
+    assert_eq!(old.connect(&both(), &line(&listen)).0, "done");
+    let mut new = Phones::new(vec![number(1, json!({"voice_url": ANSWER}))]);
+    new.mac = new.mac.alone();
+    loses(&mut new.mac, &VOICE, &[old.mac.record(&VOICE)]);
+
+    // So does one that still has the line's job from before.
+    let mut back = Phones::new(vec![number(1, json!({}))]);
+    assert_eq!(back.connect(&both(), &line(&listen)).0, "done");
+    back.mac = back.mac.alone();
+    loses(&mut back.mac, &VOICE, &[old.mac.record(&VOICE)]);
+}
+
+#[test]
+fn a_channel_from_before_there_were_records_gets_one_when_it_is_set_up_again() {
+    let mut mac = Mac::new().alone();
+    assert_eq!(mac.connect(TOKEN).0, "done");
+    let place = sharing(&mac);
+    mac.place = Some(place("New"));
+    assert_eq!(mac.connect(TOKEN).0, "done");
+    let other = copies::claim(&place("Other"), "telegram", 1_800_000_000_000, &[]).unwrap();
+    assert!(matches!(other, ChannelClaim::Theirs(_)), "{other:?}");
+
+    // It works on without its remote, and says that the others weren't told.
+    let remote = mac.bundle().with_extension("remote");
+    std::fs::rename(&remote, remote.with_extension("away")).unwrap();
+    let (state, said) = mac.connect(TOKEN);
+    assert_eq!(state, "done", "{said}");
+    assert!(said.contains("couldn't be told"), "{said}");
+}
+
+/// Its address picks the computer, so it may be set up on several and needs no remote.
+#[test]
+fn a_phone_line_set_up_by_hand_asks_no_other_computer() {
+    let mut phones = Phones::new(vec![number(1, json!({}))]);
+    let place = sharing(&phones.mac);
+    let remote = phones.mac.bundle().with_extension("remote");
+    std::fs::rename(&remote, remote.with_extension("away")).unwrap();
+    phones.mac.place = Some(place("New"));
+    let (state, said) = phones.connect(&both(), &line(&free()));
+    assert_eq!(state, "done", "{said}");
+}
+
 #[test]
 fn a_busy_agent_is_restarted_once_and_says_so() {
     let old = Mac::new();

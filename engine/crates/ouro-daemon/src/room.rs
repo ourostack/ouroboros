@@ -4,6 +4,7 @@
 
 use crate::recent_exchange::{self, Said, one_line, spoken};
 use crate::{Daemon, LaneName, TurnRequest};
+use ouro_core::exec::ModelCallLog;
 use ouro_core::telemetry::{Level, TelemetryEvent, Turn};
 use ouro_core::{
     CancelToken, ContentBlock, Effort, Message, ModelExecutor, ModelRequest, SystemBlock,
@@ -11,9 +12,9 @@ use ouro_core::{
 use ouro_mind::now::ago;
 use ouro_sense_host::host::{WORDS_LEFT_OUT, split_headings};
 use ouro_sense_host::identity::{GroupChat, Participant};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The chats people write in, where a reply can be too much.
@@ -333,9 +334,14 @@ pub(crate) struct Asked {
 }
 
 impl Asked {
-    fn of(model: Arc<dyn ModelExecutor>, request: ModelRequest, group: bool) -> Self {
+    fn of(
+        model: Arc<dyn ModelExecutor>,
+        request: ModelRequest,
+        group: bool,
+        ledger: Option<&Arc<dyn ModelCallLog>>,
+    ) -> Self {
         let (tell, reply) = channel();
-        let cancel = CancelToken::new();
+        let cancel = crate::costs::counted(&CancelToken::new(), ledger);
         let stop = cancel.clone();
         let began = Instant::now();
         let turn = Turn::current();
@@ -372,18 +378,21 @@ impl Daemon {
         {
             return None;
         }
-        let (name, live) = self.pin_lane(LaneName::Inner).ok()?;
-        let model = live.or_else(|| {
-            let lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
-            lanes.as_ref().map(|lanes| lanes.executor(LaneName::Inner))
-        })?;
+        let (name, model) = self.quick_model()?;
         let mut request = question(history, req, &self.bundle().agent.name, &name);
         for block in request.messages.iter_mut().flat_map(|m| &mut m.content) {
             if let ContentBlock::Text { text, .. } = block {
                 *text = self.redactor.redact(text);
             }
         }
-        Some(Asked::of(model, request, req.group.is_some()))
+        let state = self.ensure_state().ok();
+        let ledger = state.map(|state| self.cost_ledger(&state.arc, &req.session));
+        Some(Asked::of(
+            model,
+            request,
+            req.group.is_some(),
+            ledger.as_ref(),
+        ))
     }
 
     /// The line the turn is shown, or none when the answer is late or unusable.
@@ -644,7 +653,7 @@ mod tests {
         let turn = Turn::new("cli:robin", 0);
         let _turn = Turn::enter(Some(turn.clone()));
         let request = ModelRequest::new("inner", "m", Vec::new());
-        let _asked = Asked::of(Arc::new(Tells(tell)), request, false);
+        let _asked = Asked::of(Arc::new(Tells(tell)), request, false, None);
         assert_eq!(asked_in.recv().unwrap(), Some(turn));
     }
 

@@ -67,8 +67,9 @@ impl ModelExecutor for ScriptedModel {
     fn complete(
         &self,
         request: &ModelRequest,
-        _cancel: &CancelToken,
+        cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
+        cancel.dispatch_model(request.asked_model(), None, None);
         let index = {
             let mut reqs = self.requests.lock().unwrap_or_else(|e| e.into_inner());
             reqs.push(request.clone());

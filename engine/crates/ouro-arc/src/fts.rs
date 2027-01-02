@@ -354,9 +354,10 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     if max_chars <= 3 {
         return text.chars().take(max_chars).collect();
     }
-    let mut out: String = text.chars().take(max_chars - 3).collect();
-    out.push_str("...");
-    out
+    format!(
+        "{}...",
+        ouro_core::redact::cut_before_key(text, max_chars - 3)
+    )
 }
 
 fn file_mtime_ms(path: &Path) -> Option<u64> {
@@ -2544,6 +2545,15 @@ mod tests {
         let at = said_at(&text, &["batteries".into()]).unwrap();
         assert!(around(&text, at).contains("battery died"));
         assert_eq!(said_at(&text, &["cat".into()]), None);
+    }
+
+    #[test]
+    fn shortened_record_metadata_never_holds_part_of_a_private_links_key() {
+        let text = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+        for max in 4..text.len() {
+            let shown = ouro_core::redact::hide_link_keys(&truncate_chars(text, max));
+            assert!(!shown.contains("/s/q"), "{max}: {shown}");
+        }
     }
 
     #[test]

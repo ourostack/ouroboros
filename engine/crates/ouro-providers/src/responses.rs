@@ -378,12 +378,17 @@ impl ResponsesDecoder {
             "/input_tokens_details/cached_tokens",
             "/prompt_tokens_details/cached_tokens",
         ]);
+        let written = get([
+            "/input_tokens_details/cache_write_tokens",
+            "/prompt_tokens_details/cache_write_tokens",
+        ]);
         // An empty object reports no measurement. An explicit zero does.
         input.or(output).or(cached)?;
         Some(usage_with_cache(
             input.unwrap_or(0),
             output.unwrap_or(0),
             cached.unwrap_or(0),
+            written.unwrap_or(0),
         ))
     }
 }

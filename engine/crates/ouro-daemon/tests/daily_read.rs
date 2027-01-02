@@ -245,6 +245,10 @@ fn a_thing_missed_in_the_day_is_saved_with_its_words() {
     assert_eq!(check.messages.len(), 1);
     assert_eq!(input(check)["lines"][0]["message"], MEMO);
     assert!(input(check).get("chats").is_none());
+    let spent = w.arc().spent_since(0).unwrap();
+    let read = spent.iter().filter(|s| s.job == "daily_read");
+    let asked = requests.iter().filter(|r| step(r) != "turn").count();
+    assert_eq!(read.map(|s| s.calls).sum::<u64>(), asked as u64);
 
     // The chat itself has nothing left of it, so only the line can answer.
     let own = w.recall("cli:main", Trust::Family, json!({"query": "orchard memo"}));

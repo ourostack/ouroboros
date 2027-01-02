@@ -71,14 +71,28 @@ pub const LOOK_AGAIN: &str = "[Your turn here is over. Read once more what ";
 
 /// What the agent is told in the turn that follows its answer to one person, so that a question in
 /// a burst or an ask in passing isn't missed (#4111). `who` wrote `words`, each on one line.
-pub fn look_again(who: &str, words: &[String]) -> String {
+/// `unreported` is there when it used tools since its last look and reported none of them, and
+/// names the calls that failed (#4103).
+pub fn look_again(who: &str, words: &[String], unreported: Option<&[String]>) -> String {
     let words: String = words.iter().map(|w| format!("- \"{w}\"\n")).collect();
+    let gap = unreported.map_or(String::new(), |failed| {
+        let failed = match failed {
+            [] => String::new(),
+            some => format!("These calls of yours failed: {}. ", some.join(", ")),
+        };
+        format!(
+            "{failed}If one of your own tools failed, or left out something they asked for, nobody \
+             may be on that yet, even if you found a way round it: report it with report_friction, \
+             so somebody can fix it. An empty answer, a wrong request or something you aren't \
+             allowed to see is no fault. "
+        )
+    });
     format!(
         "{LOOK_AGAIN}{who} wrote:\n{words}What you sent them has reached them, so don't say any of \
          it again. If a question there has no answer yet, write only that answer. If there is \
          something for you to do or see to that isn't finished, handed off or saved, start it with \
          hand_off if it can be done now, or save it on a desk card in their words (schedule_task \
-         where you have no desk). A bare yes or no answers only what it was written under. Thinking \
+         where you have no desk). {gap}A bare yes or no answers only what it was written under. Thinking \
          aloud, jokes, news and what they're doing themselves need nothing. If nothing is missing, \
          call rest.]"
     )
@@ -149,6 +163,9 @@ pub struct Waiting {
     /// How long they may go without a word before the turn asks for one. `None` leaves it to the
     /// model.
     pub word_within: Option<Duration>,
+    /// How long after it is asked for that word may still begin. One later than that is dropped, and
+    /// the turn goes straight on to its answer. `None` waits for it.
+    pub word_late: Option<Duration>,
 }
 
 /// How long the person has waited, and when the agent last wrote to them. Kept with the turn's
@@ -204,34 +221,62 @@ impl Wait {
 impl Waiting {
     /// What the model is asked in the one step that writes the word they are owed. It goes with
     /// that request only. A turn that has read `news` from another session keeps it for the step
-    /// after, unless waiting could hurt somebody. A `rest` then only means no word.
+    /// after, unless waiting could hurt somebody, and only when the request for their answer
+    /// `goes_on` meanwhile may the word leave it to that. A `rest` then only means no word.
     /// It asks for the voice because, in trials on 2027-01-01, a word written with little thought
     /// often came out formal without that.
     ///
     /// The word comes before the thinking, so it is asked to settle nothing (#6575). Asked for "the
     /// whole answer if you have it", claude-opus-5.6 at low effort settled 7 of 20 made-up
     /// questions that wanted a decision, and leaned on 8 more; asked like this, none (2027-01-02).
-    pub fn ask(&self, now_ms: u64, wait: &Wait, news: bool) -> String {
+    ///
+    /// What the turn has already `sent` them is quoted, so a second word doesn't go against the
+    /// first.
+    pub fn ask(
+        &self,
+        now_ms: u64,
+        wait: &Wait,
+        news: bool,
+        goes_on: bool,
+        sent: &[String],
+    ) -> String {
         let who = self.who.as_deref().unwrap_or("The person");
         let waited = span(now_ms.saturating_sub(wait.since_ms));
         let open = "You haven't thought it through yet and may come out either way, so that line has no yes or no in it, no leaning, and nothing you will do, are doing or have done beyond looking";
         let warning = "Only if somebody could be hurt by reading it a few seconds later, this line is that warning instead, saying what is wrong and what to do now; anything merely urgent can wait";
+        let answer = format!(
+            "the whole answer if nothing is left to weigh up, do or check, as with thanks or a fact you have. Anything else, above all what they want you to decide, agree to, do or change, gets {MORE} and then one short line of your own about what you're looking at first. {open}."
+        );
+        let news_waits = format!(
+            "What another of your sessions handed you stays out of it, even that it came: you are asked for that straight after. {warning}"
+        );
+        let to_come = ", without the MORE:, which only says that the answer is still to come. You go on right after, so start nothing else first.";
+        let no_answer = "If they asked for no answer, call rest instead, unless somebody is in danger and doesn't know it.";
         let (word, then) = match news {
+            true if goes_on => (
+                format!("{answer} {news_waits}"),
+                format!("{to_come} {no_answer}"),
+            ),
             true => (
                 format!(
-                    "one short line of your own about what they wrote, and end there. {open}. What another of your sessions handed you stays out of it, even that it came: you are asked for that straight after. {warning}"
+                    "one short line of your own about what they wrote, and end there. {open}. {news_waits}"
                 ),
-                ", so start nothing else first. If they asked for no answer, call rest instead, unless somebody is in danger and doesn't know it.",
+                format!(", so start nothing else first. {no_answer}"),
             ),
             false => (
-                format!(
-                    "the whole answer if nothing is left to weigh up, do or check, as with thanks or a fact you have. Anything else, above all what they want you to decide, agree to, do or change, gets {MORE} and then one short line of your own about what you're looking at first. {open}. {warning}"
-                ),
-                ", without the MORE:, which only says that the answer is still to come. You go on right after, so start nothing else first. If it needs no reply, call rest.",
+                format!("{answer} {warning}"),
+                format!("{to_come} If it needs no reply, call rest."),
+            ),
+        };
+        let sent = match sent {
+            [] => String::new(),
+            sent => format!(
+                " Earlier in this turn you already sent them {}. That still stands, and this line is only about what they have written since.",
+                crate::so_far::quoted(sent)
             ),
         };
         format!(
-            "[{who} has waited {waited} and you haven't written to them since they wrote. Write to them now, as plain text, in the voice you always write to them in: {word}. It reaches them as soon as you've written it{then}]"
+            "[{who} has waited {waited} and you haven't written to them since they wrote. Write to them now, as plain text, in the voice you always write to them in: {word}. It reaches them as soon as you've written it{then}{sent}]"
         )
     }
 
@@ -464,6 +509,7 @@ mod tests {
             streams: true,
             wrote: false,
             word_within: None,
+            word_late: None,
         }
     }
 

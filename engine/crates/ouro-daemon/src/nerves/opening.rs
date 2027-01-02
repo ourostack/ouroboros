@@ -1,5 +1,6 @@
 //! What a conversation carries before a person's first word, counted on the latest family chat
-//! turn. `ouro-v2 doctor` says it. Nothing is ever left out of a turn because of it.
+//! turn. `ouro-v2 doctor` says it. A turn's context takes the room that the rest leaves
+//! (`proprioception::room_left`); nothing else is ever left out because of it.
 
 use ouro_core::ToolDescriptor;
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ pub const OPENING_TOKENS_LIMIT: u64 = 20_000;
 
 /// Bytes a token takes in prose and in a tool's JSON, as claude-opus-5.6 counted this engine's own
 /// on 2026-12-31. Tools are denser, so one ratio for both would hide a quarter of them.
-const PROSE_BYTES: f64 = 3.4;
+pub(crate) const PROSE_BYTES: f64 = 3.4;
 const TOOL_BYTES: f64 = 2.65;
 
 pub fn prose_tokens(bytes: usize) -> f64 {

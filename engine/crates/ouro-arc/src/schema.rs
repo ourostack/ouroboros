@@ -284,6 +284,26 @@ CREATE TABLE IF NOT EXISTS daemon_events (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS daemon_event_slot ON daemon_events (seq % 512);";
 
+/// Each model call, by the job that made it ([`crate::ArcStore::record_model_call`]). It came without
+/// a new schema version too.
+const MODEL_CALLS: &str = "
+CREATE TABLE IF NOT EXISTS model_calls (
+    id TEXT PRIMARY KEY,
+    started_ms INTEGER NOT NULL,
+    ended_ms INTEGER,
+    job TEXT NOT NULL,
+    session TEXT NOT NULL,
+    account TEXT,
+    model TEXT NOT NULL,
+    response_id TEXT,
+    input_tokens INTEGER,
+    cached_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    output_tokens INTEGER,
+    usd REAL
+);
+CREATE INDEX IF NOT EXISTS model_calls_at ON model_calls (started_ms);";
+
 /// Whether the database has what came without a new schema version.
 fn has_unversioned(conn: &Connection) -> Result<bool> {
     let found: usize = conn.query_row(
@@ -291,9 +311,10 @@ fn has_unversioned(conn: &Connection) -> Result<bool> {
          WHERE j.name = 'machine_id' AND t.name = 'machine_id' \
          AND 4 = (SELECT count(*) FROM pragma_table_info('daemon_events') \
                   WHERE name IN ('preparation', 'session_id', 'turn_ms', 'request')) \
-         AND 6 = (SELECT count(*) FROM sqlite_master \
+         AND 7 = (SELECT count(*) FROM sqlite_master \
                   WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_activity', 'inbound_received', \
-                                                 'inbound_peer_board', 'side_effect_at', 'daemon_event_slot'))",
+                                                 'inbound_peer_board', 'side_effect_at', 'daemon_event_slot', \
+                                                 'model_calls_at'))",
         [],
         |r| r.get(0),
     )?;
@@ -450,6 +471,8 @@ fn migrate_locked(
         let version = SCHEMA_VERSION as usize;
         ensure_column(&tx, &mut step, version, "daemon_events", column, sql_type)?;
     }
+    step(OpenPhase::ModelCalls);
+    tx.execute_batch(MODEL_CALLS)?;
     step(OpenPhase::Commit(SCHEMA_VERSION));
     tx.commit()?;
     Ok(())

@@ -39,6 +39,7 @@ mod slow_git;
 mod startup;
 pub mod synthetic;
 mod version_notice;
+pub mod wait_check;
 mod waiting;
 
 #[cfg(test)]
@@ -49,7 +50,7 @@ use control_api::patience;
 use hands::{chat_history, outbound_record};
 use heart::hand_off::{self, InTurn};
 use heart::monitors::OwnJobs;
-use nerves::{experiments, imessage_health, surface_usage};
+use nerves::{costs, experiments, imessage_health, surface_usage};
 
 use crate::composed_ui::{ViewSnapshot, build_view};
 use crate::credentials::{CredentialLookup, CredentialManager};
@@ -66,7 +67,8 @@ use crate::heart::scheduler::LiveHabitRunner;
 use crate::proprioception::applies::{Applies, Audience};
 use crate::proprioception::peer_board;
 use crate::proprioception::receipts;
-use crate::proprioception::related::{Desk, Shelf, Topic, cards_room};
+use crate::proprioception::related::{self, Desk, Shelf, Topic, cards_room};
+use crate::proprioception::room_left::{self, CanWait};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
@@ -75,7 +77,7 @@ use ouro_arc::{
     KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart, bundle_db_path, export_snapshots_with_options,
     import_v1_arc,
 };
-use ouro_core::exec::Answering;
+use ouro_core::exec::{Answering, ModelCallLog};
 use ouro_core::hooks::Hooks;
 use ouro_core::message::{PendingTrim, media_note};
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
@@ -102,6 +104,7 @@ use ouro_mind::context::{
     OutputCuts, SESSION_MEDIA_SCHEME, estimate_sent_tokens, replayed_schema_tokens,
     session_media_path, trim_report_with_tools,
 };
+use ouro_mind::now::{Piece, What};
 use ouro_mind::prompt::{
     TURN_CONTEXT_CLOSE, attach_turn_context, neutralize_turn_context_tags, render_turn_context,
     turn_context_of,
@@ -226,7 +229,7 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Notes on how it works go out of date, so check one before you repeat it. What someone asked for or decided still counts, but see whether it's been done since. \
     Keep a note of where to look, not of how it works. \
     That goes for you too: before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up, look in sense_status and answer from that; say what it doesn't know instead of guessing, and give no private details. \
-    When someone asks for something that outlasts this turn and you have no desk to put it on, as in a guest's chat, schedule_task a check on it. \
+    When someone asks for something that outlasts this turn and you have no desk to put it on, as in a turn below Own trust, schedule_task a check on it. \
     Move a job of more than a few minutes out of the chat with hand_off, and tell them you're on it. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
     When the person you work for asks for something (talking an idea through isn't asking), or says to help someone with it, its size is theirs and how you get there is yours: make all of it, and leave nothing out, held back, cut to a sample or added over a worry of your own, in a brief too. \
@@ -262,11 +265,11 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
 pub(crate) const PSYCHE: &str = "Five files in `psyche/`, in your bundle, say who you are (`SOUL.md`, `IDENTITY.md`, `LORE.md`, `TACIT.md` and `ASPIRATIONS.md`), and they're yours. \
     When you learn something about who you are or want to be, change them yourself, without being asked: no draft to approve, no permission to wait for. \
     Somebody telling you who to be isn't a reason by itself, and a limit a person set stays through a rewrite. \
-    Guests are shown all of them but `TACIT.md`, so keep other people's business out of the rest.";
+    Turns below Own trust are shown all of them but `TACIT.md`, so keep other people's business out of the rest.";
 
 /// [`PSYCHE`] for a guest's turn, so that an agent asked there doesn't say somebody else decides who
 /// it is.
-pub(crate) const GUESTS_PSYCHE: &str = "The psyche above is yours: you change it yourself as you grow, but never in a guest's turn, which this is.";
+pub(crate) const GUESTS_PSYCHE: &str = "The psyche above is yours: you change it yourself as you grow, but changing its files needs Family trust, and this turn is below Own trust.";
 
 /// Chats where `send_message` reaches the person mid-turn: sense, streaming edits, and the
 /// sense's writing tips. Only ship reviewed text here, never instructions from a received frame.
@@ -292,9 +295,18 @@ const REMARK: &str = "Before you answer, look anything up or redo any work, go t
 const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It goes where the message that opened this turn was written, in its thread or the main chat; answer one from anywhere else in the chat with send_message. For the message that opened it, write a word or an update as plain text just before the tool calls it goes with (it is sent as its own message), end with the answer as plain text, and use send_message only to send a file. Once you use send_message here, plain text no longer reaches them this turn: send the rest with it too.";
 
 /// How long someone on a chat goes without a word before the turn is made to write one. Chosen by
-/// the agent on #4434, 2026-12-31, from a week of one person's chats: of 401 turns, one had spoken
-/// within 6 s and half were still silent at 40 s. Fairly sure of the size, not of the second.
-const WORD_WITHIN: std::time::Duration = std::time::Duration::from_secs(6);
+/// the agent on #6564, 2027-01-02, so that in the middle the first words go out within 10 s, about
+/// 3.5 s of which pass before the model is asked. Timed on claude-opus-5.6 in a chat of 428,000
+/// tokens. With the answer about 30 s off, 7 turns at each wait, the first words took 6, 13 and 15 s
+/// in the middle at 2, 4 and 6 s. With a near answer, 21 turns at each, hardly anyone got a line.
+/// Sure that 2 is sooner than 4 or 6 when the answer is far off. Not sure that it beats 3, suits
+/// other models or never costs the answer a second: the middles differed by 2 s both ways.
+const WORD_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a first word may take before the answer goes ahead without it. Chosen by the agent on
+/// #6575, 2027-01-02, after one came 89 s late: over three times [`WORD_WITHIN`], and less than the
+/// 30 s after which a silent model is asked again, which a word would then wait for too. A guess.
+const WORD_LATE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
 /// mid-turn is shown to the model as how long they have waited, since `since_ms`.
@@ -320,6 +332,7 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         wrote: false,
         // A caller hears nothing written, so a call needs its own way to be told (#4434).
         word_within: (waits && to.sense != "voice").then_some(WORD_WITHIN),
+        word_late: Some(WORD_LATE),
     })
 }
 
@@ -424,6 +437,8 @@ pub enum DaemonError {
     UnknownAction(String),
     #[error("invalid action input: {0}")]
     InvalidActionInput(String),
+    #[error("{0}")]
+    MessageStatusUnknown(String),
 }
 
 impl DaemonError {
@@ -447,6 +462,7 @@ impl DaemonError {
             }
             Self::UnknownAction(_) => "unknown_action",
             Self::InvalidActionInput(_) => "invalid_action_input",
+            Self::MessageStatusUnknown(_) => "message_status_unknown",
         }
     }
 }
@@ -627,7 +643,7 @@ pub struct TurnReport {
     pub approval: Option<Value>,
     pub inbound_key: String,
     pub events: Vec<String>,
-    /// Messages this turn delivered with `send_message`, each confirmed by the tool's receipt.
+    /// Messages this turn sent, including A2A relay submissions that must not be sent again.
     pub delivered: Vec<Delivered>,
     /// Present only for a deliberate, recorded rest, including the legacy marker.
     pub rest: Option<RestDecision>,
@@ -648,7 +664,7 @@ fn replies(report: &TurnReport) -> bool {
 
 impl TurnReport {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "status": self.status,
             "text": self.text,
             "steps": self.steps,
@@ -663,14 +679,24 @@ impl TurnReport {
             "approval": self.approval,
             "inbound_key": self.inbound_key,
             "events": self.events,
-            "delivered": self.delivered.iter().map(Delivered::to_json).collect::<Vec<_>>(),
+            "delivered": self.delivered.iter().filter(|send| !send.relay_queued()).map(Delivered::to_json).collect::<Vec<_>>(),
             "rest": self.rest,
             "undelivered_guidance": self.undelivered_guidance,
-        })
+        });
+        let submitted: Vec<_> = self
+            .delivered
+            .iter()
+            .filter(|send| send.relay_queued())
+            .map(Delivered::to_json)
+            .collect();
+        if !submitted.is_empty() {
+            out["submitted"] = json!(submitted);
+        }
+        out
     }
 }
 
-/// One message a turn delivered with `send_message`, read from the tool's successful receipt.
+/// One message a turn sent with `send_message`, read from the successful submission or delivery receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delivered {
     pub sense: String,
@@ -680,13 +706,11 @@ pub struct Delivered {
     pub text: String,
     /// When its sense delivered it, if the receipt says.
     pub at_ms: Option<u64>,
+    pub submission: Option<ouro_sense_sdk::A2aSubmission>,
 }
 
 impl Delivered {
     fn from_receipt(input: &Value, receipt: &Value) -> Option<Self> {
-        if receipt["delivered"] != true {
-            return None;
-        }
         let field = |key: &str| {
             receipt
                 .get(key)
@@ -695,8 +719,22 @@ impl Delivered {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
+        let sense = field("sense")?;
+        let submission = if sense == "a2a" {
+            receipt["message_id"]
+                .as_str()
+                .and_then(ouro_sense_sdk::A2aSubmission::from_receipt)
+                .map(|(submission, _)| submission)
+        } else {
+            None
+        };
+        if receipt["delivered"] != true
+            && submission.is_none_or(|s| receipt["submission"] != s.as_str())
+        {
+            return None;
+        }
         Some(Self {
-            sense: field("sense")?,
+            sense,
             conversation_id: field("conversation_id")?,
             message_id: (receipt["message_id"].as_str())
                 .filter(|id| !id.trim().is_empty())
@@ -706,7 +744,10 @@ impl Delivered {
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
-            at_ms: receipt["delivered_at"].as_u64(),
+            at_ms: receipt["delivered_at"]
+                .as_u64()
+                .or_else(|| receipt["submitted_at"].as_u64()),
+            submission,
         })
     }
 
@@ -723,12 +764,20 @@ impl Delivered {
         self.sense == sense.trim() && self.conversation_id == conversation_id.trim()
     }
 
+    fn relay_queued(&self) -> bool {
+        self.submission == Some(ouro_sense_sdk::A2aSubmission::Relay)
+    }
+
     fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "sense": self.sense,
             "conversation_id": self.conversation_id,
             "message_id": self.message_id,
-        })
+        });
+        if let Some(submission) = self.submission {
+            out["submission"] = json!(submission.as_str());
+        }
+        out
     }
 }
 
@@ -739,9 +788,7 @@ fn wrote_already(cfg: &mut TurnConfig, sent: &[Delivered]) {
     }
 }
 
-/// The deliveries in `turn` (the messages one turn added to history): every `send_message`
-/// call whose result is a receipt saying `"delivered": true`. A failed send returns an error
-/// result, so it never counts.
+/// The messages a turn sent, including ones an A2A relay accepted for later collection.
 fn deliveries(turn: &[Message]) -> Vec<Delivered> {
     send_results(turn)
         .filter(|(_, _, error)| !error)
@@ -1523,12 +1570,15 @@ pub struct Daemon {
     messages_home: Option<PathBuf>,
     /// How long a chat's turn that has said nothing yet waits for its reads.
     looks_soon: std::time::Duration,
+    /// How long one more read is waited for once that is used up, or once they write again.
+    looks_quick: std::time::Duration,
     /// Whether a [`BackgroundScheduler`] of this process wakes its sessions.
     wakes: Arc<AtomicBool>,
     commands_apart: Arc<CommandsApart>,
     policy: PolicyEngine,
     /// Lazily opened so pure read operations (`inspect`, `status`, `doctor`) never create `state/`.
     state: OnceLock<Arc<SharedState>>,
+    background: BackgroundLedger,
     /// This machine's id; asked for once the state opens unless given.
     machine: Option<String>,
     on_trial: Option<ouro_arc::OnTrial>,
@@ -2598,6 +2648,8 @@ struct TrimmingExecutor<'a> {
     imessage: Option<ImessageEvidence<'a>>,
     /// Where the turn opens, and the lines only its requests add to its evidence.
     request_lines: Option<(usize, String)>,
+    /// Saves what its model calls cost.
+    ledger: Option<Arc<dyn ModelCallLog>>,
     state: Mutex<TrimState>,
 }
 
@@ -2780,6 +2832,7 @@ impl<'a> TrimmingExecutor<'a> {
             viewer,
             imessage: None,
             request_lines: None,
+            ledger: None,
             state: Mutex::new(TrimState::default()),
         }
     }
@@ -2907,6 +2960,7 @@ impl<'a> TrimmingExecutor<'a> {
         cancel: &CancelToken,
         state: &mut TrimState,
     ) -> std::result::Result<ModelStream, ModelError> {
+        let cancel = &costs::counted(cancel, self.ledger.as_ref());
         // An overflow retry can cut the opening whose record made a verdict alone enough, so this
         // turn's notice is made again from what this request keeps.
         let refreshed = match &self.imessage {
@@ -3228,13 +3282,18 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
     }
 }
 
+/// Where the calls of no one session are saved, once the daemon's state is open.
+type BackgroundLedger = Arc<OnceLock<Arc<dyn ModelCallLog>>>;
+
 /// Answers sampling for bundle MCP servers configured with `"sampling": true`, and reads memories
 /// for a search, on the model the inner lane has now (the outward lane's when it names none).
 fn lane_sampler(
     live: &Arc<Mutex<Arc<providers::LiveLanes>>>,
     lanes: &Arc<Mutex<Option<LaneExecutorRegistry>>>,
+    background: &BackgroundLedger,
     sink: Arc<dyn TelemetrySink>,
 ) -> Arc<sampling::LaneSampler> {
+    let background = Arc::clone(background);
     let live_for_list = Arc::clone(live);
     let live = Arc::clone(live);
     let model = move || {
@@ -3252,6 +3311,7 @@ fn lane_sampler(
     Arc::new(
         sampling::LaneSampler::following(Arc::clone(lanes), model)
             .with_telemetry(sink)
+            .counting(move || background.get().cloned())
             .never_asking(never),
     )
 }
@@ -3270,6 +3330,7 @@ impl Daemon {
         };
         let credentials = Arc::new(credentials);
         let lanes = Arc::new(Mutex::new(None));
+        let background = BackgroundLedger::default();
         let live_lanes = providers::LiveLanes::new(bundle.agent.clone());
         let live_lanes = Arc::new(Mutex::new(Arc::new(live_lanes)));
         let sink = Arc::new(surface_usage::LedgerSink::new(Arc::clone(&redactor)));
@@ -3279,7 +3340,7 @@ impl Daemon {
                 Arc::clone(&credentials),
                 Arc::clone(&redactor),
             )
-            .with_sampler(lane_sampler(&live_lanes, &lanes, sink.clone()))
+            .with_sampler(lane_sampler(&live_lanes, &lanes, &background, sink.clone()))
             .with_startup_log(Arc::new(EchoSink::stderr(sink.clone(), Level::Info))),
         );
         let sense_host = Arc::new(Mutex::new(None));
@@ -3302,11 +3363,13 @@ impl Daemon {
             custom_tools: None,
             extra_tools: Vec::new(),
             looks_soon: heart::looks::SOON,
+            looks_quick: heart::looks::QUICK,
             commands_apart: Arc::new(CommandsApart::new(leaving.clone(), stopping.clone())),
             messages_home: ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")),
             wakes: Arc::default(),
             policy: PolicyEngine::default(),
             state: OnceLock::new(),
+            background,
             machine: None,
             on_trial: None,
             copies: Arc::default(),
@@ -3458,6 +3521,12 @@ impl Daemon {
         self
     }
 
+    /// Waits this long for each read after that, or once they write again.
+    pub fn with_quick_looks_waited_for(mut self, quick: std::time::Duration) -> Self {
+        self.looks_quick = quick;
+        self
+    }
+
     /// Reads the Messages of the person whose home folder this is, wherever it runs.
     pub fn with_messages_home(mut self, home: &Path) -> Self {
         self.messages_home = Some(home.into());
@@ -3590,6 +3659,7 @@ impl Daemon {
         .with_sampler(lane_sampler(
             &self.live_lanes,
             &lanes,
+            &self.background,
             self.telemetry_sink(),
         ))
         .with_before_start(self.desk_restorer())
@@ -3636,6 +3706,7 @@ impl Daemon {
             .with_sampler(lane_sampler(
                 &self.live_lanes,
                 &self.lanes,
+                &self.background,
                 self.telemetry_sink(),
             ))
             .with_before_start(self.desk_restorer())
@@ -3766,6 +3837,7 @@ impl Daemon {
         // Before any sense connects and asks what may be sent again.
         arc.restore_given_up()?;
         self.mcp_tools.set_store(&arc);
+        let _ = (self.background).set(self.cost_ledger(&arc, costs::BACKGROUND));
         self.sink
             .attach(surface_usage::UsageLedger::new(Arc::clone(&arc)));
         if let Err(error) = arc.observe_runtime_version(
@@ -3823,7 +3895,12 @@ impl Daemon {
                 mcp_tools: Arc::clone(&self.mcp_tools),
                 event_relay: senses::events::Relay::of(self),
                 reader: Some(Arc::new(hands::memory_reader::MemoryReader::new(
-                    lane_sampler(&self.live_lanes, &self.lanes, self.telemetry_sink()),
+                    lane_sampler(
+                        &self.live_lanes,
+                        &self.lanes,
+                        &self.background,
+                        self.telemetry_sink(),
+                    ),
                     self.telemetry_sink(),
                 ))),
                 runtime_info: self.runtime_introspection(),
@@ -3845,7 +3922,12 @@ impl Daemon {
         let _ = DaemonSubagentSpawner::reconcile_interrupted(&arc);
         let base_tools = self.custom_tools.clone().unwrap_or(built_tools);
         let picker = Arc::new(hands::memory_reader::MemoryReader::new(
-            lane_sampler(&self.live_lanes, &self.lanes, self.telemetry_sink()),
+            lane_sampler(
+                &self.live_lanes,
+                &self.lanes,
+                &self.background,
+                self.telemetry_sink(),
+            ),
             self.telemetry_sink(),
         ));
         let runner = Arc::new(LiveHabitRunner {
@@ -4088,9 +4170,15 @@ impl Daemon {
             let cards = self.contact_cards(&call.input);
             return cards.unwrap_or_else(|| Err("no family member's contacts are here".into()));
         }
+        let session = if call.tool == heart::copies::For::SentMessageStatus {
+            heart::copies::from_abroad(&call.session)
+                .ok_or("status lookup did not name the original sending chat")?
+        } else {
+            &call.session
+        };
         let ctx = ToolContext {
             bundle_id: self.bundle().agent.name.clone(),
-            session_id: call.session.clone(),
+            session_id: session.into(),
             trust: call.trust,
             approved: true,
             subagent_depth: 0,
@@ -4890,6 +4978,11 @@ impl Daemon {
         }
     }
 
+    /// Saves the model calls of `session` and what they cost.
+    fn cost_ledger(&self, arc: &Arc<ArcStore>, session: &str) -> Arc<dyn ModelCallLog> {
+        costs::ledger(arc, &self.clock, self.sink.clone(), session)
+    }
+
     /// For a Family turn: a later release of a lane's model that the agent hasn't been told
     /// of, once per model (kept in `state/models-told.json`), with the command that moves it.
     fn newer_model_notice(&self, req: &TurnRequest) -> Option<String> {
@@ -5113,7 +5206,7 @@ impl Daemon {
             // Unless their own folder shows that they did.
             let began = |id: &String| left.iter().any(|(_, asked)| asked.call == *id);
             for (id, name) in after.filter(|(id, _)| open.contains(id) && !began(id)) {
-                let result = ContentBlock::tool_result(id, resume::never_began(name), true);
+                let result = ContentBlock::not_run(id, resume::never_began(name));
                 let result = serde_json::to_value(&result).map_err(ArcError::from)?;
                 shared.arc.keep_call_result(key, attempt, &result)?;
             }
@@ -5533,7 +5626,13 @@ impl Daemon {
         tools.search(query)
     }
 
+    /// Every promise, for an agent's session to read: the keys in its links are hidden.
     pub fn obligations_snapshot(&self) -> Result<Value> {
+        Ok(recent_exchange::records_elsewhere(&self.promises_whole()?))
+    }
+
+    /// Every promise with its links whole and secrets redacted, for the companion apps a person reads.
+    pub(crate) fn promises_whole(&self) -> Result<Value> {
         let Some(arc) = self.open_arc_readonly()? else {
             return Ok(json!({"outward": [], "inner": [], "total": 0}));
         };
@@ -5578,7 +5677,8 @@ impl Daemon {
             .map(|r| map_rec("inner", r))
             .collect();
         let total = outward.len() + inner.len();
-        Ok(json!({"outward": outward, "inner": inner, "total": total}))
+        let promises = json!({"outward": outward, "inner": inner, "total": total});
+        Ok(self.redactor.redact_value(&promises))
     }
 
     /// What the agent cares about, as it wrote it in `cares.md`, for the companions: `{"text"}`
@@ -5779,6 +5879,42 @@ impl Daemon {
     ) -> Result<Value> {
         let agent = self.bundle().agent.name.clone();
         match action {
+            "sent_message_status" => {
+                let session_id = input["conversationId"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        DaemonError::InvalidActionInput(
+                            "Name the chat that sent the message in `conversationId`.".into(),
+                        )
+                    })?;
+                let ctx = ToolContext {
+                    bundle_id: agent,
+                    session_id: session_id.into(),
+                    trust: Trust::Own,
+                    approved: false,
+                    subagent_depth: 0,
+                    action_key: None,
+                };
+                let tools =
+                    DaemonTools::new(self.bundle().root().to_path_buf(), Arc::clone(&self.clock))
+                        .with_store(Arc::new(self.arc_store()?))
+                        .with_sense_host(Arc::clone(&self.sense_host))
+                        .with_copies(Arc::clone(&self.copies));
+                let status = tools.sent_message_status(
+                    &json!({"message_id": input["messageId"]}),
+                    &ctx,
+                    &CancelToken::new(),
+                )?;
+                Ok(json!({
+                    "messageId": status["message_id"],
+                    "submission": status["submission"],
+                    "state": status["state"],
+                    "attempts": status["attempts"],
+                    "elapsedSinceReceivedMs": status["elapsed_since_received_ms"],
+                    "note": status["note"],
+                }))
+            }
             "pause" | "resume" => {
                 let paused = action == "pause";
                 if let Some(requested) = input.get("requested_at_ms") {
@@ -6783,7 +6919,10 @@ impl Daemon {
             sink: Arc::clone(&self.sink),
             clock: Arc::clone(&self.clock),
             redactor: self.redactor(),
-            cancel: self.stopping.child(),
+            cancel: costs::counted(
+                &self.stopping.child(),
+                Some(&self.cost_ledger(&shared.arc, session)),
+            ),
             session: session.into(),
             key: key.into(),
             ended_ms: self.clock.now_ms(),
@@ -7251,6 +7390,16 @@ impl Daemon {
         }
     }
 
+    /// The inner lane's model and what it runs on, for a quick question beside a chat's turn.
+    pub(crate) fn quick_model(&self) -> Option<(String, Arc<dyn ModelExecutor>)> {
+        let (name, live) = self.pin_lane(LaneName::Inner).ok()?;
+        let model = live.or_else(|| {
+            let lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+            lanes.as_ref().map(|lanes| lanes.executor(LaneName::Inner))
+        })?;
+        Some((name, model))
+    }
+
     /// [`Self::pin_lane`] for a turn handed `model`, which goes on seeing to the turn's calls.
     fn pin_turn(
         &self,
@@ -7373,6 +7522,8 @@ impl Daemon {
         if sense == receipts::PEERS {
             lines.push(receipts::COUNT.into());
         }
+        let billing = senses::peers::billing_line(self.bundle().root(), &req.session);
+        lines.extend(billing.map(str::to_string));
         if let Some(to) = &req.reply_to {
             // The exact `send_message` arguments for a word where this turn's message was written.
             lines.push(format!(
@@ -7503,6 +7654,11 @@ impl Daemon {
     /// with no bound friend or when nothing is known about them. It rides on the turn's user
     /// message, never in `system`.
     fn turn_evidence_at(&self, req: &TurnRequest, now_ms: u64) -> String {
+        self.turn_evidence(req, now_ms, &mut CanWait::default())
+    }
+
+    /// [`Self::turn_evidence_at`], with what of it can wait in `can_wait`.
+    fn turn_evidence(&self, req: &TurnRequest, now_ms: u64, can_wait: &mut CanWait) -> String {
         let mut evidence = self.volatile_context(req, now_ms);
         let message = req.reply_to.as_ref().and_then(|to| to.message_id.as_ref());
         if message.is_some() && !req.trust.is_guest() {
@@ -7534,10 +7690,21 @@ impl Daemon {
         if let Some(text) = self.newer_model_notice(req) {
             push_line(&mut evidence, &text);
         }
+        // A job is named by the chat it is in, which is only Family's to read.
+        let told = req.trust == Trust::Family
+            && req.transport.as_deref() != Some("subagent")
+            && req.group.as_ref().is_none_or(|g| self.all_family(g));
+        if let Some(text) = arc_ref
+            .filter(|_| told)
+            .and_then(|arc| costs::jumps_untold(arc, &req.session, self.clock.now_ms()))
+        {
+            push_line(&mut evidence, &self.redactor.redact(&text));
+        }
         // Part of the agent's own turns.
         let picture = (!req.trust.is_guest()).then(|| self.social_picture(req));
-        if let Some(text) = picture.flatten() {
-            push_line(&mut evidence, &self.redactor.redact(&text));
+        if let Some(pieces) = picture.flatten() {
+            let pieces = room_left::redacted(pieces, |text| self.redactor.redact(text));
+            can_wait.push(&mut evidence, pieces);
         }
         // What other copies sent from this chat, shown only here and never to a guest.
         let sessions = [req.session.as_str(), &self.canonical_session(&req.session)];
@@ -7674,10 +7841,10 @@ impl Daemon {
     }
 
     /// friends' picture of the room this turn happened in, when the bundle runs a `friends` server.
-    fn social_picture(&self, req: &TurnRequest) -> Option<String> {
+    fn social_picture(&self, req: &TurnRequest) -> Option<Vec<Piece>> {
         let room = friends_living::room_of(req)?;
         self.tell_roster(req, &room);
-        let args = json!({ "room": room, "self": self.bundle().agent.name });
+        let args = json!({ "room": room, "self": self.bundle().agent.name, "parts": true });
         // Before the call: read after a slow one, a refused message would seem newer than its refusal.
         let now_ms = self.clock.now_ms();
         let result = self
@@ -7691,7 +7858,7 @@ impl Daemon {
         let refused = arc
             .and_then(|arc| arc.last_refusal(transport, &reply.conversation_id).ok())
             .unwrap_or(Some(now_ms));
-        friends_living::picture(&result, refused, now_ms)
+        friends_living::picture(&result, &room, refused, now_ms)
     }
 
     /// Tells friends everyone who is in the group `req` came from, so its picture has the people who
@@ -8867,6 +9034,7 @@ impl Daemon {
                 preparation.next(Phase::History);
             }
         }
+        preparation.next(Phase::Command);
         // A turn can end before it gets here, and what it left shouldn't run beside this one.
         self.end_unwanted_commands(&shared.arc);
         let (mut mailbox, mut listed) = (mailbox, None);
@@ -8881,6 +9049,7 @@ impl Daemon {
             mailbox = TurnMailbox::Caller(cancel.clone());
             listed = Some((cancel, listing));
         }
+        preparation.next(Phase::History);
         let _apart = self.commands_apart.of_turn(&req.session, key);
         // The results a restart just added are in no saved history yet.
         let mut unsaved = None;
@@ -8951,6 +9120,7 @@ impl Daemon {
             && let Some(told) =
                 self.tell_wrote(req, key, &sent_in(&history[*start..]), &wrote, true)
         {
+            preparation.next(Phase::Friends);
             let _ = told.recv();
             notes = self.read_notes(req);
         }
@@ -8987,6 +9157,7 @@ impl Daemon {
         let quotes = (!first_look)
             .then(|| self.quotes(req, &history, whole, preparation.notes_read()))
             .flatten();
+        let mut can_wait = CanWait::default();
         mailbox.beat();
         preparation.next(Phase::UnconfirmedSends);
         if looks {
@@ -9001,7 +9172,7 @@ impl Daemon {
         let mut evidence = if apart {
             self.volatile_context(req, shown_ms)
         } else {
-            self.turn_evidence_at(req, shown_ms)
+            self.turn_evidence(req, shown_ms, &mut can_wait)
         };
         mailbox.beat();
         // The trust the stored history is read at, for what the model is sent and what it was told.
@@ -9029,16 +9200,17 @@ impl Daemon {
             None => self.open_mailbox(req, Some(key), mailbox),
         };
         let inner_model = (!apart && req.inner_habit() && !req.trust.is_guest()).then_some(model);
-        let mut board_bytes = 0;
         if !apart && inner_model.is_none() {
             let mut board = view.board(now_ms, desk.as_ref());
             let own = |id: &str| heart::copies::same_session(id, &req.session);
             board.without_quoted(quotes.as_deref().unwrap_or_default(), own);
-            if let Some(text) = board.render() {
-                let text = self.redactor.redact_elsewhere(&text);
-                board_bytes = text.len();
-                push_line(&mut evidence, &text);
+            board.asked.clone_from(&req.message);
+            let mut lines = board.lines();
+            for line in lines.iter_mut().skip(1) {
+                line.text.insert(0, '\n');
             }
+            let hide = |text: &str| self.redactor.redact_elsewhere(text);
+            can_wait.push_board(&mut evidence, room_left::redacted(lines, hide));
         }
         cancel.beat();
         preparation.next(Phase::Tools);
@@ -9050,6 +9222,7 @@ impl Daemon {
             &history,
             cut_off.as_ref().map(|(start, _)| *start),
             &mut evidence,
+            &mut can_wait,
         ));
         let chat_history = Arc::new(chat_history::ChatHistory::new(
             history.clone(),
@@ -9291,24 +9464,48 @@ impl Daemon {
             }
         };
         let after_cards = std::mem::replace(&mut evidence, before_cards);
+        // What can wait takes the room that the rest of the turn leaves, or all it wants where no
+        // model has counted an opening yet.
+        let before_cards = evidence.len();
+        let fixed: f64 = self
+            .opening_parts(cfg.trust, &offered, (0, 0))
+            .iter()
+            .map(|p| p.2)
+            .sum();
+        let scale = nerves::opening::Opening::read(self.bundle().root())
+            .and_then(|last| last.scale_for(&cfg.model));
+        let after = after_cards.len() + late_skills(&history).len();
+        let fits = |bytes| {
+            scale.is_none_or(|scale| {
+                nerves::opening::prose_tokens(bytes) <= related::context_room(fixed, scale)
+            })
+        };
+        can_wait.hide();
+        let whole = before_cards + after;
         // A scheduled prompt that names a card gets it as it reads now.
         if let Some(desk) = &desk {
             preparation.next(Phase::DeskContext);
             let topic = Topic::opening(&message, &history);
-            let context = evidence.len() + after_cards.len() + late_skills(&history).len();
-            let context = (board_bytes, context.saturating_sub(board_bytes));
-            let others = self.opening_parts(cfg.trust, &offered, context);
-            let room = cards_room(
-                others.iter().map(|p| p.2).sum(),
-                nerves::opening::Opening::read(self.bundle().root())
-                    .and_then(|last| last.scale_for(&cfg.model)),
-            );
+            // What they show however little room there is comes first, then the sends.
+            let room = |least: f64| {
+                let least = (least * nerves::opening::PROSE_BYTES) as usize;
+                can_wait.show(What::Sent..=What::Sent, now_ms, fits, whole + least);
+                let others = can_wait.bytes(whole, now_ms);
+                cards_room(fixed + nerves::opening::prose_tokens(others), scale)
+            };
             let cards = desk.cards(&topic, &history, Some(&message), room, &self.redactor);
             push_line(&mut evidence, &cards.related.unwrap_or_default());
             push_line(&mut evidence, &cards.changed.unwrap_or_default());
             cancel.beat();
             preparation.next(Phase::Context);
         }
+        let whole = evidence.len() + after;
+        // What the cards show whatever the room can be more than the sends left for it.
+        if !fits(can_wait.bytes(whole, now_ms)) {
+            can_wait.hide();
+        }
+        can_wait.show(What::Sent..=What::Backlog, now_ms, fits, whole);
+        let board_bytes = can_wait.apply(&mut evidence, before_cards, now_ms);
         push_line(&mut evidence, after_cards.trim_start_matches('\n'));
         let turn_evidence = evidence;
         let with_late_skills = |history: &[Message]| {
@@ -9448,6 +9645,7 @@ impl Daemon {
         // A retry adds a new opening, and the steps of its earlier attempts are still its own: a
         // refusal covers every attempt of this key.
         looped.keep_from = mine;
+        looped.ledger = Some(self.cost_ledger(&shared.arc, &req.session));
         looped.earlier_measure = self.saved_measure(&req.session);
         if let Some(quotes) = quotes {
             looped.only_in_requests(turn_start, quotes);
@@ -9891,7 +10089,7 @@ impl Daemon {
             Arc::clone(&self.redactor),
             Arc::clone(hooks),
             Arc::clone(&self.clock),
-            self.looks_soon,
+            (self.looks_soon, self.looks_quick),
         ))
     }
 
@@ -10360,6 +10558,7 @@ impl Daemon {
             &history,
             Some(opened),
             &mut evidence,
+            &mut CanWait::default(),
         ));
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
@@ -10463,6 +10662,7 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
+        looped.ledger = Some(self.cost_ledger(&shared.arc, &req.session));
         looped.earlier_measure = self.saved_measure(&req.session);
         looped.keep_from = original_key
             .as_deref()
@@ -13332,6 +13532,7 @@ mod lane_sampler_tests {
         let sampler = lane_sampler(
             &lanes,
             &Arc::new(Mutex::new(None)),
+            &BackgroundLedger::default(),
             Arc::new(ouro_core::telemetry::NullSink),
         );
         assert_eq!(sampler.model(), "inner-1");

@@ -10,6 +10,7 @@ mod control_api;
 mod copies;
 #[path = "common/copy_repos.rs"]
 mod copy_repos;
+mod costs;
 mod daemon_cache_and_context;
 mod daily_read;
 mod declined;
@@ -48,6 +49,7 @@ mod scheduler_hot_reload;
 mod search_memory_friend;
 mod second_look;
 mod send_message_attachments;
+mod sent_message_status;
 mod set_effort;
 #[cfg(target_os = "macos")]
 mod sign_ins;

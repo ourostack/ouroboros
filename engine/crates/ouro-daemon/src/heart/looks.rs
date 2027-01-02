@@ -34,7 +34,7 @@ pub(crate) const SOON: Duration = Duration::from_secs(5);
 /// What each look gets once that is used up, or once the person writes again after a word, so
 /// quick ones still answer at once.
 // 500 ms: agent ouroboros 2026-12-30, ten in a row add 5 s, not a minute; guess
-const QUICK: Duration = Duration::from_millis(500);
+pub(crate) const QUICK: Duration = Duration::from_millis(500);
 /// How often a call that waits for its look checks whether the turn was stopped.
 const CHECK: Duration = Duration::from_millis(100);
 /// How long what one look found waits for the others of its chat, so they're told together.
@@ -151,6 +151,26 @@ struct Silence {
     since: Option<Instant>,
 }
 
+impl Silence {
+    /// Until when a look that starts `now` is waited for.
+    fn starts(&mut self, now: Instant, soon: Duration, quick: Duration) -> Instant {
+        let since = *self.since.get_or_insert(now);
+        self.now += 1;
+        let waited = self.waited + now.duration_since(since);
+        now + soon.saturating_sub(waited).max(quick)
+    }
+
+    /// One of them is waited for no longer.
+    fn ends(&mut self, now: Instant) {
+        self.now = self.now.saturating_sub(1);
+        if self.now == 0
+            && let Some(since) = self.since.take()
+        {
+            self.waited += now.duration_since(since);
+        }
+    }
+}
+
 /// The chat whose turn makes the looks.
 pub(crate) struct Chat {
     pub session: String,
@@ -171,6 +191,8 @@ pub(crate) struct Looks {
     looks: Mutex<HashSet<String>>,
     /// How long they are waited for: [`SOON`], unless the daemon was told otherwise.
     soon: Duration,
+    /// How long after that: [`QUICK`], unless the daemon was told otherwise.
+    quick: Duration,
     after: Arc<After>,
     silence: Mutex<Silence>,
 }
@@ -192,12 +214,13 @@ impl Looks {
         redactor: Arc<SecretRedactor>,
         hooks: Arc<Hooks>,
         clock: Arc<dyn Clock>,
-        soon: Duration,
+        (soon, quick): (Duration, Duration),
     ) -> Self {
         Self {
             tools,
             looks: Mutex::default(),
             soon,
+            quick,
             after: Arc::new(After {
                 chat,
                 store,
@@ -206,26 +229,6 @@ impl Looks {
                 clock,
             }),
             silence: Mutex::default(),
-        }
-    }
-
-    /// Until when a look that starts now is waited for.
-    fn waits_until(&self) -> Instant {
-        let mut silence = locked(&self.silence);
-        let now = Instant::now();
-        let since = *silence.since.get_or_insert(now);
-        silence.now += 1;
-        let waited = silence.waited + now.duration_since(since);
-        now + self.soon.saturating_sub(waited).max(QUICK)
-    }
-
-    fn waited(&self) {
-        let mut silence = locked(&self.silence);
-        silence.now = silence.now.saturating_sub(1);
-        if silence.now == 0
-            && let Some(since) = silence.since.take()
-        {
-            silence.waited += since.elapsed();
         }
     }
 
@@ -325,7 +328,7 @@ impl Looks {
             }
             // One waited for to its end has a moment left once they write again.
             if until.is_none() && self.after.chat.one_waits && cancel.has_waiting_message() {
-                until = Some(Instant::now() + QUICK);
+                until = Some(Instant::now() + self.quick);
             }
             if until.is_some_and(|until| Instant::now() >= until) {
                 // Saved before the turn goes on. One that can't be is waited for after all.
@@ -453,10 +456,11 @@ impl ToolExecutor for Looks {
         let Some(running) = self.join_or_start(call, ctx, cancel.is_granted()) else {
             return self.tools.execute_cancellable(call, ctx, cancel);
         };
-        let until = (unheard || locked(&running.slot).let_go).then(|| self.waits_until());
+        let until = (unheard || locked(&running.slot).let_go)
+            .then(|| locked(&self.silence).starts(Instant::now(), self.soon, self.quick));
         let out = self.wait(&running, until, cancel);
         if until.is_some() {
-            self.waited();
+            locked(&self.silence).ends(Instant::now());
         }
         out
     }
@@ -663,4 +667,99 @@ fn reminder(arc: &ArcStore, back: &[&Record<Look>], now_ms: u64) -> ouro_arc::Sc
     task.target_sense = to("sense");
     task.target_conversation_id = to("conversation_id");
     task
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::patience::{PATIENCE, until};
+
+    /// A read that isn't back while the test holds the lock.
+    struct Held(Arc<Mutex<()>>);
+
+    impl ToolExecutor for Held {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![ToolDescriptor::new("tide", "Looks up the tide.", json!({}))]
+        }
+
+        fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+            drop(locked(&self.0));
+            ToolOutcome::ok("High at nine.")
+        }
+    }
+
+    #[test]
+    fn a_look_gets_only_a_moment_once_others_have_used_the_wait_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Mutex::new(()));
+        let chat = Chat {
+            session: "teams:conv-nora".into(),
+            trust: Trust::Friend,
+            to: json!({}),
+            asked: "what's the tide?".into(),
+            place: None,
+            one_waits: true,
+        };
+        // One that got the whole wait again would outlast the test.
+        let whole = PATIENCE * 10;
+        let looks = Arc::new(Looks::new(
+            Arc::new(Held(Arc::clone(&gate))),
+            chat,
+            Arc::new(ArcStore::open_bundle(dir.path()).unwrap()),
+            Arc::new(SecretRedactor::new()),
+            Arc::new(Hooks::empty()),
+            Arc::new(ouro_core::SystemClock),
+            (whole, Duration::ZERO),
+        ));
+        looks.descriptors();
+        locked(&looks.silence).waited = whole;
+        let held = locked(&gate);
+        for day in ["Saturday", "Sunday"] {
+            let looks = Arc::clone(&looks);
+            let look = std::thread::spawn(move || {
+                let call = ToolCall {
+                    id: day.into(),
+                    name: "tide".into(),
+                    input: json!({"day": day}),
+                };
+                let ctx = ToolContext {
+                    bundle_id: "b".into(),
+                    session_id: "teams:conv-nora".into(),
+                    trust: Trust::Friend,
+                    approved: false,
+                    subagent_depth: 0,
+                    action_key: None,
+                };
+                let cancel = CancelToken::new();
+                cancel.set_unheard(true);
+                looks.execute_cancellable(&call, &ctx, &cancel)
+            });
+            until("the look let go", || look.is_finished());
+            let out = look.join().unwrap().content;
+            assert!(out.starts_with("Still looking."), "{out}");
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn looks_in_a_row_share_one_wait_and_then_get_a_moment_each() {
+        let mut silence = Silence::default();
+        let mut now = Instant::now();
+        let waits = [(); 4].map(|()| {
+            let until = silence.starts(now, SOON, QUICK);
+            let wait = until - now;
+            now = until;
+            silence.ends(now);
+            wait
+        });
+        assert_eq!(waits, [SOON, QUICK, QUICK, QUICK]);
+        // Two at once take up the time of one.
+        let mut silence = Silence::default();
+        let both = [(); 2].map(|()| silence.starts(now, SOON, QUICK));
+        assert_eq!(both, [now + SOON; 2]);
+        silence.ends(now + SOON);
+        silence.ends(now + SOON);
+        assert_eq!(silence.waited, SOON);
+    }
 }

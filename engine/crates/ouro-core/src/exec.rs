@@ -277,6 +277,8 @@ struct Steering {
     read_news: bool,
     /// Whether the turn has read nothing that a person wrote for it to answer.
     unasked: bool,
+    /// The request that a message lets go unless it has begun to answer.
+    gives_way: Option<Beside>,
 }
 
 impl Steering {
@@ -286,6 +288,12 @@ impl Steering {
                 .queued
                 .iter()
                 .any(|piece| piece.note_id.as_deref() == Some(id))
+    }
+
+    fn let_go(&mut self) {
+        if let Some(request) = self.gives_way.take() {
+            request.mark(GAVE_WAY, FIRST_BEGAN);
+        }
     }
 
     fn take(&mut self, count: usize) -> impl Iterator<Item = (String, Vec<ContentBlock>)> + '_ {
@@ -704,6 +712,26 @@ struct Paused {
     before: Duration,
     /// How many times the commands then under way were stopped.
     stops: u64,
+    /// The calls under way, by number, and how many there ever were.
+    calls: Vec<(u64, UnderWay)>,
+    begun: u64,
+}
+
+/// A tool call that runs now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnderWay {
+    pub name: String,
+    pub input: Value,
+    pub cannot_undo: bool,
+}
+
+/// A call under way, until it is dropped ([`CancelToken::in_tool`]).
+pub(crate) struct InTool(Arc<Pause>, u64);
+
+impl Drop for InTool {
+    fn drop(&mut self) {
+        self.0.state().calls.retain(|(n, _)| *n != self.1);
+    }
 }
 
 impl Pause {
@@ -731,6 +759,12 @@ impl Pause {
         if let Some(since) = state.since.take() {
             state.before += since.elapsed();
         }
+    }
+
+    /// The calls under way in all it freezes, oldest first.
+    pub fn under_way(&self) -> Vec<UnderWay> {
+        let state = self.state();
+        state.calls.iter().map(|(_, call)| call.clone()).collect()
     }
 
     /// Ends the commands under way, frozen or not. What the turn does next is up to it.
@@ -840,6 +874,10 @@ const FIRST_ENDED: u8 = 8;
 const WORD_STAYS: u8 = 16;
 /// The first request wrote a whole answer that goes out, so nobody needs the word.
 const FIRST_ANSWERED: u8 = 32;
+/// Somebody wrote before the first request began, so it is asked again with what they wrote.
+const GAVE_WAY: u8 = 64;
+/// The turn gave the word up as late, so it can no longer begin.
+const WORD_OVER: u8 = 128;
 
 impl Beside {
     fn stands(&self) -> u8 {
@@ -863,10 +901,14 @@ impl Beside {
         }
     }
 
-    /// Whether this is a word that the first request left no room for before it began.
+    /// Whether it was let go before it began: a word that the first request left no room for, or a
+    /// first request that gave way to a message.
     fn let_go(&self) -> bool {
         let now = self.stands();
-        self.is_word && now & WORD_BEGAN == 0 && now & Self::ends_a_word(now) != 0
+        match self.is_word {
+            true => now & WORD_BEGAN == 0 && now & Self::ends_a_word(now) != 0,
+            false => now & GAVE_WAY != 0,
+        }
     }
 }
 
@@ -1123,6 +1165,22 @@ impl CancelToken {
         self.pause().is_some_and(|(pause, _)| pause.is_paused())
     }
 
+    /// Has the turn's [`Pause`], if it heeds one, list `call` while it runs.
+    pub(crate) fn in_tool(&self, call: &ToolCall, cannot_undo: bool) -> Option<InTool> {
+        let (pause, _) = self.pause()?;
+        let mut state = pause.state();
+        state.begun += 1;
+        let n = state.begun;
+        let call = UnderWay {
+            name: call.name.clone(),
+            input: call.input.clone(),
+            cannot_undo,
+        };
+        state.calls.push((n, call));
+        drop(state);
+        Some(InTool(Arc::clone(pause), n))
+    }
+
     /// How long the turn has been paused: no deadline of its counts that time.
     pub fn paused_for(&self) -> Duration {
         self.pause().map_or(Duration::ZERO, |(pause, before)| {
@@ -1223,6 +1281,8 @@ impl CancelToken {
         let Some(beside) = &first.0.beside else {
             return self.child();
         };
+        // This word is another than the one given up before it.
+        beside.both.fetch_and(!WORD_OVER, Ordering::SeqCst);
         self.requesting(Beside {
             both: Arc::clone(&beside.both),
             is_word: true,
@@ -1243,11 +1303,31 @@ impl CancelToken {
         self.0.request()?.beside.as_ref()
     }
 
-    /// This request begins to answer, with words or a call. False for a word that was let go.
+    /// Lets this first request go if they write before it begins to answer, or already did.
+    pub(crate) fn gives_way(&self) {
+        let mut steering = self.steering();
+        steering.gives_way = self.beside().cloned();
+        if steering.queued.iter().any(|piece| piece.sent_ms.is_some()) {
+            steering.let_go();
+        }
+    }
+
+    /// Whether this first request was let go because they wrote.
+    pub(crate) fn gave_way(&self) -> bool {
+        self.beside()
+            .is_some_and(|beside| !beside.is_word && beside.let_go())
+    }
+
+    /// The request that [gives way](Self::gives_way) no longer does.
+    pub(crate) fn stays(&self) {
+        self.steering().gives_way = None;
+    }
+
+    /// This request begins to answer, with words or a call. False when it was let go.
     pub fn begin(&self) -> bool {
         self.beside().is_none_or(|beside| match beside.is_word {
-            true => beside.mark(WORD_BEGAN, Beside::ends_a_word(beside.stands())),
-            false => beside.mark(FIRST_BEGAN, 0),
+            true => beside.mark(WORD_BEGAN, WORD_OVER | Beside::ends_a_word(beside.stands())),
+            false => beside.mark(FIRST_BEGAN, GAVE_WAY),
         })
     }
 
@@ -1260,15 +1340,40 @@ impl CancelToken {
 
     /// Says that this first request wrote a whole answer that goes out, and no call.
     pub fn answered(&self) {
-        if let Some(beside) = self.beside() {
+        if let Some(beside) = self.beside().filter(|beside| !beside.is_word) {
             beside.mark(FIRST_ANSWERED, 0);
         }
     }
 
+    /// The turn goes on without this word, even if it begins just now, and the first request may be
+    /// asked twice again.
+    pub fn give_up(&self) {
+        if let Some(beside) = self.beside().filter(|beside| beside.is_word) {
+            let over = |now| Some((now & !(WORD_BEGAN | WORD_STAYS)) | WORD_OVER);
+            let _ = beside
+                .both
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, over);
+        }
+        self.cancel();
+    }
+
     /// Says that the first request ended, whatever it came to.
     pub fn end(&self) {
-        if let Some(beside) = self.beside() {
+        if let Some(beside) = self.beside().filter(|beside| !beside.is_word) {
             beside.mark(FIRST_ENDED, 0);
+        }
+    }
+
+    /// Whether this is the word asked for beside a first request.
+    pub(crate) fn is_word(&self) -> bool {
+        self.beside().is_some_and(|beside| beside.is_word)
+    }
+
+    /// Whether this request may still be given up on for saying nothing.
+    pub(crate) fn is_silent(&self) -> bool {
+        match self.beside() {
+            Some(word) if word.is_word => word.stands() & WORD_BEGAN == 0,
+            _ => self.leaves_room(),
         }
     }
 
@@ -1496,7 +1601,7 @@ impl CancelToken {
     }
 
     /// Says whether somebody waits on the turn and has had no word since they wrote.
-    pub(crate) fn set_unheard(&self, unheard: bool) {
+    pub fn set_unheard(&self, unheard: bool) {
         self.0.root().unheard.store(unheard, Ordering::SeqCst);
     }
 
@@ -1852,6 +1957,9 @@ impl CancelToken {
             .is_some_and(|id| steering.knows(id))
         {
             return false;
+        }
+        if piece.sent_ms.is_some() {
+            steering.let_go();
         }
         steering.queued.push(piece);
         true
@@ -2559,8 +2667,19 @@ impl ModelFallback {
         label
     }
 
-    /// What the model that stands in is told.
-    pub fn note(&self) -> String {
+    /// Whether it may go on with a turn that stopped: `model` is still the one it stands in for, and
+    /// it isn't among those who may `never` stand in, however their ids are written.
+    pub(crate) fn may_go_on(&self, model: &str, never: &[String]) -> bool {
+        let same = |a: &str, b: &str| model_name(a) == model_name(b);
+        same(&self.from, model) && !never.iter().any(|never| same(never, &self.to))
+    }
+
+    /// What the model that stands in is told, with what the turn said and did `before` it.
+    pub fn note(&self, before: &str) -> String {
+        let before = match before {
+            "" => "What was said or done earlier in this turn still stands.",
+            before => before,
+        };
         let tried: Vec<_> = (self.tried.iter().filter(|t| t.was_listed()))
             .map(TriedModel::describe_with_notice)
             .collect();
@@ -2568,7 +2687,7 @@ impl ModelFallback {
             "[harness: who is answering] You are {to}, standing in for {from}, this agent's usual model, until this turn ends. \
              What happened: the model provider's safety check stopped this turn. Tried so far: {tried}. The request reached you as it was. \
              Whoever reads your answer gets a line with it that says who answered and why, so leave that out. \
-             What was said or done earlier in this turn still stands. Judge the request yourself, as you would any other.",
+             {before} Judge the request yourself, as you would any other.",
             to = model_name(&self.to),
             from = model_name(&self.from),
             tried = tried.join("; "),
@@ -3367,6 +3486,15 @@ impl Trust {
         }
     }
 
+    /// The level as the least a call needs, in the names a turn's context uses.
+    pub fn at_least(self) -> String {
+        match self {
+            Self::Own => "Own or Family trust".into(),
+            Self::Family => "Family trust".into(),
+            _ => format!("{self:?} trust or higher"),
+        }
+    }
+
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|level| level.as_str() == name)
     }
@@ -3501,6 +3629,9 @@ pub fn given<'a>(input: &'a serde_json::Value, key: &str) -> Option<&'a serde_js
 pub struct ToolOutcome {
     pub content: String,
     pub is_error: bool,
+    /// The call never ran, as in [`ContentBlock::ToolResult`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_run: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<ContentBlock>,
 }
@@ -3510,6 +3641,7 @@ impl ToolOutcome {
         Self {
             content: content.into(),
             is_error: false,
+            not_run: false,
             media: Vec::new(),
         }
     }
@@ -3518,6 +3650,7 @@ impl ToolOutcome {
         Self {
             content: content.into(),
             is_error: false,
+            not_run: false,
             media,
         }
     }
@@ -3526,7 +3659,16 @@ impl ToolOutcome {
         Self {
             content: content.into(),
             is_error: true,
+            not_run: false,
             media: Vec::new(),
+        }
+    }
+
+    /// Why a call never ran.
+    pub fn not_run(why: impl Into<String>) -> Self {
+        Self {
+            not_run: true,
+            ..Self::error(why)
         }
     }
 }

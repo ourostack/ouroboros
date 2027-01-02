@@ -409,7 +409,8 @@ mod tests {
             "claude-sonnet-5",
         ];
         assert_eq!(skipped, expect);
-        assert!(!fallback.note().contains("Opus 4.8"), "{}", fallback.note());
+        let note = fallback.note("");
+        assert!(!note.contains("Opus 4.8"), "{note}");
     }
 
     #[test]

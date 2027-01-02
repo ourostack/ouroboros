@@ -1040,6 +1040,7 @@ fn run() -> Result<(), String> {
     cfg.peers_file = peers_file.clone();
     cfg.board_file = peers_file.as_deref().map(board_file_in);
     if let Some(bundle) = &bundle {
+        cfg.agent_file = Some(bundle.join("agent.json"));
         cfg.own_handoffs = own_handoffs(bundle).unwrap_or_else(|e| {
             eprintln!("sense-a2a: peers that missed a key change may refuse this agent: {e}");
             Vec::new()

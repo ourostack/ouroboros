@@ -21,6 +21,7 @@
 //! trust. Without a `friends` server, nothing here runs.
 
 use crate::{Delivered, RestDecision, TurnRequest, format_utc_iso8601};
+use ouro_mind::now::{Piece, What};
 use ouro_sense_host::friends::FriendRecord;
 use ouro_sense_host::host::Said;
 use ouro_sense_host::runner::TurnReply;
@@ -212,7 +213,9 @@ pub fn to_room<'a>(
     delivered: &'a [Delivered],
 ) -> impl Iterator<Item = &'a Delivered> {
     let reply = req.reply_to.as_ref();
-    (delivered.iter()).filter(move |d| reply.is_some_and(|r| d.is_to(&r.sense, &r.conversation_id)))
+    delivered.iter().filter(move |d| {
+        !d.relay_queued() && reply.is_some_and(|r| d.is_to(&r.sense, &r.conversation_id))
+    })
 }
 
 /// One message the agent wrote, answering `reply_to`.
@@ -299,6 +302,15 @@ pub fn outbound_observation(
         event
     };
     let mut events = untold(req, delivered, told, now_ms);
+    if events.is_empty()
+        && told.wrote == 0
+        && rest.is_none()
+        && delivered
+            .iter()
+            .any(|d| d.relay_queued() && d.is_to(&reply.sense, &reply.conversation_id))
+    {
+        return None;
+    }
     if events.is_empty() && told.wrote > 0 {
         // It answered already. What it read after that it either chose to leave, or still owes.
         let left = rest.is_some_and(|r| !r.via_hook && r.react.is_none());
@@ -365,8 +377,33 @@ const NOT_QUOTED: &str = "(words left out: the model refused a turn here)";
 /// `perceive`'s picture, as the lines that go into the turn's context. friends isn't told that a
 /// model `refused` a turn, so it still counts that message as owed and quotes it. Its words would
 /// have this turn refused too, and every one after it, so nothing owed from before then is quoted.
-pub fn picture(result: &Value, refused: Option<u64>, now_ms: u64) -> Option<String> {
-    let mut text = result.get("text").and_then(Value::as_str)?.to_string();
+/// Its pieces that can wait say so; a friends that doesn't say which gives one that can't.
+pub(crate) fn picture(
+    result: &Value,
+    room: &str,
+    refused: Option<u64>,
+    now_ms: u64,
+) -> Option<Vec<Piece>> {
+    let text = result.get("text").and_then(Value::as_str)?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let read = format!("`mcp__friends__perceive {}`", json!({ "room": room }));
+    let parts = result["parts"].as_array().into_iter().flatten();
+    let mut pieces: Vec<Piece> = parts
+        .map(|part| {
+            let text = part["text"].as_str().unwrap_or_default().to_string();
+            let count = part["count"].as_u64().unwrap_or(1) as usize;
+            match part["waits"].as_str() {
+                Some("about") => Piece::waits(text, What::About, count, &read),
+                Some("where") => Piece::waits(text, What::Where, count, &read),
+                _ => text.into(),
+            }
+        })
+        .collect();
+    if pieces.iter().map(|p| p.text.as_str()).collect::<String>() != text {
+        pieces = vec![text.to_string().into()];
+    }
     for owed in result["now"]["owed"].as_array().into_iter().flatten() {
         let (Some(refused), Some(quote)) = (refused, owed["quote"].as_str()) else {
             continue;
@@ -374,11 +411,14 @@ pub fn picture(result: &Value, refused: Option<u64>, now_ms: u64) -> Option<Stri
         // friends rounds the age to a second. One with no age may be the refused one.
         let age_ms = owed["ageSeconds"].as_u64().map(|s| s.saturating_mul(1_000));
         if age_ms.is_none_or(|age| now_ms.saturating_sub(age) <= refused.saturating_add(1_000)) {
-            text = text.replace(&format!("(\"{quote}\")"), NOT_QUOTED);
+            for piece in &mut pieces {
+                piece.text = piece.text.replace(&format!("(\"{quote}\")"), NOT_QUOTED);
+            }
         }
     }
-    let text = text.trim();
-    (!text.is_empty()).then(|| format!("social picture (friends, private to you):\n{text}"))
+    let head = "social picture (friends, private to you):\n".to_string();
+    pieces.insert(0, head.into());
+    Some(pieces)
 }
 
 #[cfg(test)]
@@ -408,6 +448,43 @@ mod tests {
     }
 
     const NOW: u64 = 1_798_113_600_500;
+
+    #[test]
+    fn a_relay_submission_does_not_answer_the_chat_in_friends() {
+        let mut req = turn(false);
+        req.reply_to.as_mut().unwrap().sense = "a2a".into();
+        let relay = Delivered {
+            sense: "a2a".into(),
+            submission: Some(ouro_sense_sdk::A2aSubmission::Relay),
+            ..sent("chat1", Some("relay:first"))
+        };
+        assert!(
+            sent_observation(
+                &req,
+                std::slice::from_ref(&relay),
+                &ToldSoFar::default(),
+                NOW
+            )
+            .is_none()
+        );
+        assert!(
+            outbound_observation(
+                &req,
+                "completed",
+                "",
+                std::slice::from_ref(&relay),
+                None,
+                &ToldSoFar::default(),
+                NOW
+            )
+            .is_none()
+        );
+        let direct = Delivered {
+            submission: Some(ouro_sense_sdk::A2aSubmission::Receiver),
+            ..relay
+        };
+        assert!(sent_observation(&req, &[direct], &ToldSoFar::default(), NOW).is_some());
+    }
 
     #[test]
     fn a_message_has_the_time_it_was_sent_unless_that_is_still_to_come() {
@@ -566,6 +643,7 @@ mod tests {
             message_id: id.map(str::to_string),
             text: "on it".into(),
             at_ms: Some(1_798_113_600_123),
+            submission: None,
         }
     }
 
@@ -700,7 +778,8 @@ mod tests {
     #[test]
     fn a_second_look_that_finds_nothing_settles_nothing() {
         let mut look = turn(true);
-        look.message = ouro_core::waiting::look_again("Theo", &["can you look at this?".into()]);
+        look.message =
+            ouro_core::waiting::look_again("Theo", &["can you look at this?".into()], None);
         let quiet = rested("nothing missed", None);
         let observed = |heard, rest| {
             let told = ToldSoFar {
@@ -747,14 +826,54 @@ mod tests {
         );
     }
 
+    fn shown(seen: &Value, refused: Option<u64>) -> Option<String> {
+        let pieces = picture(seen, "imessage:club", refused, NOW)?;
+        Some(pieces.into_iter().map(|p| p.text).collect())
+    }
+
     #[test]
     fn the_picture_is_perceives_text() {
         assert_eq!(
-            picture(&json!({ "ok": true, "text": "Room: X (group, 2 people).\nAri (family), 4:02pm Sun, usually awake" }), None, NOW).unwrap(),
+            shown(&json!({ "ok": true, "text": "Room: X (group, 2 people).\nAri (family), 4:02pm Sun, usually awake" }), None).unwrap(),
             "social picture (friends, private to you):\nRoom: X (group, 2 people).\nAri (family), 4:02pm Sun, usually awake"
         );
-        assert!(picture(&json!({ "text": "  " }), None, NOW).is_none());
-        assert!(picture(&json!({ "status": "not_found" }), None, NOW).is_none());
+        assert!(shown(&json!({ "text": "  " }), None).is_none());
+        assert!(shown(&json!({ "status": "not_found" }), None).is_none());
+    }
+
+    #[test]
+    fn only_what_friends_says_can_wait_does() {
+        let owed = "\nNow: owed by you: Sam (\"SECRET?\").";
+        let mut seen = json!({
+            "text": format!("Room: X.\nSam (family): likes tea{owed}"),
+            "parts": [
+                { "text": "Room: X." },
+                { "text": "\nSam (family)" },
+                { "text": ": likes tea", "waits": "about", "count": 1 },
+                { "text": owed },
+            ],
+            "now": { "owed": [{ "quote": "SECRET?", "ageSeconds": 300 }] },
+        });
+        let of = |seen: &Value| picture(seen, "imessage:club", Some(NOW), NOW).unwrap();
+        let waits: Vec<_> = of(&seen)
+            .into_iter()
+            .filter(|p| p.waits.is_some())
+            .collect();
+        let read = r#"`mcp__friends__perceive {"room":"imessage:club"}`"#;
+        let tea = Piece::waits(": likes tea".into(), What::About, 1, read);
+        assert_eq!(waits, [tea]);
+        assert!(!of(&seen).iter().any(|p| p.text.contains("SECRET")));
+        // A kind this engine doesn't know stays, and so does a text that its parts don't make up.
+        seen["parts"][2]["waits"] = json!("weather");
+        assert!(of(&seen).iter().all(|p| p.waits.is_none()));
+        seen["parts"][2]["waits"] = json!("about");
+        seen["parts"][0]["text"] = json!("Room:");
+        assert!(of(&seen).iter().all(|p| p.waits.is_none()));
+        assert!(
+            shown(&seen, None)
+                .unwrap()
+                .contains("Room: X.\nSam (family): likes tea")
+        );
     }
 
     #[test]
@@ -766,17 +885,17 @@ mod tests {
         });
         // Refused four minutes ago, on a message from a minute before that.
         assert_eq!(
-            picture(&seen, Some(NOW - 240_000), NOW).unwrap(),
+            shown(&seen, Some(NOW - 240_000)).unwrap(),
             "social picture (friends, private to you):\nNow: owed by you: Sam asked you 5 min ago \
              (words left out: the model refused a turn here); Sam wrote to you just now (\"lunch\"). Answer."
         );
         // With no refusal here, or one from before it was sent, nothing changes.
         for refused in [None, Some(NOW - 600_000)] {
-            assert!(picture(&seen, refused, NOW).unwrap().contains("SECRET"));
+            assert!(shown(&seen, refused).unwrap().contains("SECRET"));
         }
         let mut ageless = seen.clone();
         ageless["now"]["owed"][0] = owed("SECRET?", None);
-        let told = picture(&ageless, Some(NOW - 600_000), NOW).unwrap();
+        let told = shown(&ageless, Some(NOW - 600_000)).unwrap();
         assert!(!told.contains("SECRET"), "{told}");
     }
 }

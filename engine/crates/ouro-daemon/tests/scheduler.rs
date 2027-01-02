@@ -1901,7 +1901,10 @@ fn a_scheduled_task_into_a_chat_sees_the_recent_exchange_there() {
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
 
     // Ari asks in the group at 08:00 and the agent answers there.
-    let mut ask = TurnRequest::new("teams:conv-group", "Is dinner booked for Friday?");
+    // Made up: it opens nothing. The task runs outside the chat, so the link's key is hidden.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let question = format!("Is dinner booked for Friday? {link}");
+    let mut ask = TurnRequest::new("teams:conv-group", &question);
     ask.transport = Some("teams".into());
     ask.sender_name = Some("Ari".into());
     daemon.run_turn(&ask, &SyntheticModel).unwrap();
@@ -1954,9 +1957,16 @@ fn a_scheduled_task_into_a_chat_sees_the_recent_exchange_there() {
         .expect("the follow-up ran");
     assert!(
         followup.contains(
-            "- 60 min ago (2026-12-10T08:00:00Z), Ari: Is dinner booked for Friday?\n\
-             - 60 min ago (2026-12-10T08:00:00Z), you: synthetic reply: Is dinner booked for Friday?"
+            "- 60 min ago (2026-12-10T08:00:00Z), Ari: Is dinner booked for Friday? \
+             https://plans.example/s/[REDACTED:link-key]\n\
+             - 60 min ago (2026-12-10T08:00:00Z), you: synthetic reply: Is dinner booked for \
+             Friday? https://plans.example/s/[REDACTED:link-key]"
         ),
+        "{followup}"
+    );
+    assert!(!followup.contains(link), "{followup}");
+    assert!(
+        followup.contains("ouro-v2 sessions --message"),
         "{followup}"
     );
     assert!(followup.contains("NO_REPLY"), "{followup}");

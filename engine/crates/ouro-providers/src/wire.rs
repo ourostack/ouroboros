@@ -910,12 +910,13 @@ pub fn json_u64(v: &Value, pointer: &str) -> u64 {
     v.pointer(pointer).and_then(Value::as_u64).unwrap_or(0)
 }
 
-pub fn usage_with_cache(input_total: u64, output: u64, cached: u64) -> Usage {
+/// `input_total` has what was read from the cache and written to it in it, as OpenAI counts.
+pub fn usage_with_cache(input_total: u64, output: u64, cached: u64, cache_write: u64) -> Usage {
     Usage {
-        input_tokens: input_total.saturating_sub(cached),
+        input_tokens: input_total.saturating_sub(cached.saturating_add(cache_write)),
         output_tokens: output,
         cache_read_tokens: cached,
-        cache_write_tokens: 0,
+        cache_write_tokens: cache_write,
     }
 }
 

@@ -158,6 +158,8 @@ pub struct SenseLink {
     told_paused: Mutex<bool>,
     /// Told of a resume since [`Self::take_resumed`] last asked.
     resumed: AtomicBool,
+    /// Whether another computer has the channel by now, so nothing may go out here.
+    refused: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl SenseLink {
@@ -184,6 +186,14 @@ impl SenseLink {
             heard_ms: AtomicU64::new(0),
             told_paused: Mutex::new(paused),
             resumed: AtomicBool::new(false),
+            refused: Box::new(|| false),
+        }
+    }
+
+    pub(crate) fn refused_when(self, refused: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            refused: Box::new(refused),
+            ..self
         }
     }
 
@@ -262,6 +272,10 @@ impl SenseLink {
         build: impl FnOnce(&mut Value) -> Result<Frame, LinkError>,
         params: Value,
     ) -> Result<(), LinkError> {
+        // A computer that slept can wake in the middle of an answer.
+        if (self.refused)() {
+            self.close();
+        }
         let mut w = lock(&self.writer);
         if !self.is_open() {
             return Err(LinkError::BeforeWrite);

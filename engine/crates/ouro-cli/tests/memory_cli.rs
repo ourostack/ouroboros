@@ -636,6 +636,39 @@ fn memory_search_finds_words_anywhere_in_a_message_and_says_how_to_read_it_whole
     let text = call(&["memory", "search", "ens", "--bundle", b]).stdout;
     assert_eq!(text, "nothing matches `ens`; try other words\n");
 
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    deliver(
+        "private-plan",
+        "sam-chat",
+        "sam-phone",
+        &format!("The private plan is at {link}"),
+        JUN_2026,
+    );
+    let (_, seen) = call_json(&["memory", "search", "private", "plan", "--bundle", b]);
+    assert_eq!(seen["data"]["message_count"], 1, "{seen}");
+    assert!(
+        seen["data"]["messages"][0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("/s/[REDACTED:link-key]"),
+        "{seen}"
+    );
+    assert!(!seen.to_string().contains("q7Zt0VbX3nLr"), "{seen}");
+    assert!(
+        seen["data"]["hidden"]
+            .as_str()
+            .unwrap()
+            .contains("sessions --message"),
+        "{seen}"
+    );
+    let whole = seen["data"]["messages"][0]["whole"].as_str().unwrap();
+    let words: Vec<&str> = whole
+        .split(' ')
+        .skip(1)
+        .map(|word| word.trim_matches(['\'', '"']))
+        .collect();
+    assert!(call(&words).stdout.contains(link));
+
     // A coding tool's message has no sender's id, but its session says whose it is.
     let payload = json!({"session": "mcp:sam:tool", "message": "Is the canoe dry?"});
     let event = InboundEvent {
@@ -1028,7 +1061,7 @@ fn obligations_show_gives_one_promise_whole() {
             .unwrap();
     };
 
-    // Made up: it opens nothing. Any session can run the command, so the key is hidden.
+    // Made up: it opens nothing. A list hides its key, and `--show` with the id reads it whole.
     let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
     put(
         "obligations",
@@ -1036,11 +1069,24 @@ fn obligations_show_gives_one_promise_whole() {
                "createdAt": "2026-12-02T09:00:00Z"}),
     );
     let (out, v) = show("plan-link");
-    assert!(!out.stdout.contains(link), "{v}");
-    assert_eq!(
-        v["data"]["promise"],
-        "Update https://plans.example/s/[REDACTED:link-key]"
-    );
+    assert_eq!(out.exit, EXIT_DONE);
+    assert_eq!(v["data"]["promise"], format!("Update {link}"));
+    let text = call(&["obligations", "--show", "plan-link", "--bundle", b]).stdout;
+    assert!(text.contains(link), "{text}");
+    for args in [
+        &["obligations", "--bundle", b][..],
+        &["obligations", "--status", "all", "--bundle", b],
+        &["memory", "search", "update", "--bundle", b],
+    ] {
+        let (_, v) = call_json(args);
+        let how = v["data"]["hidden"].as_str().unwrap_or_default();
+        assert!(how.contains("ouro-v2 obligations --show"), "{args:?}: {v}");
+        for text in [v.to_string(), call(args).stdout] {
+            assert!(text.contains("/s/[REDACTED:link-key]"), "{args:?}: {text}");
+            assert!(text.contains(how), "{args:?}: {text}");
+            assert!(!text.contains("q7Zt0VbX3nLr"), "{args:?}: {text}");
+        }
+    }
 
     // The list leads to it, and it leads to the conversation it was made in.
     let (_, v) = call_json(&["obligations", "--friend", "jordan", "--bundle", b]);

@@ -13,6 +13,7 @@
 //!   away, and one that gets there after a newer one is refused, whoever still sends it. Of those
 //!   that are slow only once they are there, one at a time gets through.
 
+use super::channels::CHANNELS;
 use super::*;
 use std::sync::atomic::AtomicU64;
 
@@ -68,6 +69,8 @@ pub(super) struct Came {
     /// The notes that came, or `None` if git couldn't list them.
     pub(super) notes: Option<(Vec<Note>, Unread)>,
     pub(super) words: Words,
+    /// The records of who has which channel.
+    owners: channels::Owners,
 }
 
 /// How long what goes to the remote may take.
@@ -161,7 +164,7 @@ impl Copies {
         if left.is_zero() {
             return Err("git: no time left to reach the remote".into());
         }
-        let mut c = self.git_in_bundles_terms(&self.place.repo());
+        let mut c = self.place.git_in_bundles_terms(&self.place.repo());
         c.envs(env.iter().copied());
         // `send` looks for a word that git would otherwise translate.
         c.env("LC_ALL", "C");
@@ -197,6 +200,7 @@ impl Copies {
         let place = read.place();
         let refs = format!("+{REFS}*:{place}copies/*");
         let words = format!("+{WORDS}*:{place}words/*");
+        let channels = format!("+{CHANNELS}*:{place}channels/*");
         let args = [
             "fetch",
             "-q",
@@ -208,6 +212,7 @@ impl Copies {
             &self.place.remote,
             &refs,
             &words,
+            &channels,
         ];
         self.git_to_remote(&args, &[], time, stop, meanwhile)
             .map(|_| ())
@@ -223,7 +228,9 @@ impl Copies {
         let format = "--format=%(refname) %(objectname) %(committerdate:unix) %(contents:subject)";
         let said = self.git(&["for-each-ref", format, "refs/ouro/"], None)?;
         let (mut refs, mut notes) = (BTreeMap::new(), String::new());
+        let mut owners = channels::Owners::new();
         let place = format!("{}copies/", read.place());
+        let records = format!("{}channels/", read.place());
         for line in said.lines() {
             let mut parts = line.splitn(3, ' ');
             let (Some(at), Some(id)) = (parts.next(), parts.next()) else {
@@ -232,6 +239,10 @@ impl Copies {
             refs.insert(at.to_string(), id.to_string());
             if let Some(machine) = at.strip_prefix(&place) {
                 notes += &format!("{REFS}{machine} {}\n", parts.next().unwrap_or_default());
+            } else if let Some(sense) = at.strip_prefix(&records) {
+                let words = parts.next().and_then(|rest| rest.split_once(' '));
+                let owner = words.and_then(|(_, words)| channels::Owner::read(words));
+                owners.extend(owner.map(|(owner, _)| (sense.to_string(), owner)));
             }
         }
         let notes = unseal_notes(&self.place, &notes).ok();
@@ -240,6 +251,7 @@ impl Copies {
             refs,
             notes,
             words: words.unwrap_or_default(),
+            owners,
         }))
     }
 
@@ -279,7 +291,9 @@ impl Copies {
                 change += &format!("update {at} {id}\n");
             }
             let kept = refs.keys().filter(|at| {
-                (at.starts_with(REFS) || at.starts_with(WORDS))
+                [REFS, WORDS, CHANNELS]
+                    .iter()
+                    .any(|kind| at.starts_with(kind))
                     && !came.contains_key(*at)
                     && !stays(at)
             });
@@ -307,6 +321,9 @@ impl Copies {
         }
         if !change.is_empty() {
             self.git(&["update-ref", "--stdin"], Some(&change))?;
+        }
+        if latest {
+            self.learn_owners(read.from, listed.owners.clone());
         }
         let mut state = lock(&self.state);
         if latest {

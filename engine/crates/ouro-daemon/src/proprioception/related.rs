@@ -56,9 +56,15 @@ const MORE_THERE: &str = "more on it, which your next turns here show";
 /// guess
 const CARD_TOKENS: f64 = 600.0;
 
-/// What the cards leave free of a turn's [`OPENING_TOKENS_LIMIT`], for what an estimate misses.
+/// What a turn's context leaves free of a turn's [`OPENING_TOKENS_LIMIT`], for what an estimate misses.
 /// 300: Slugger 2027-01-01, "less 300 to spare"; guess
 const SPARE_TOKENS: f64 = 300.0;
+
+/// The estimated tokens a turn's context may take beside a `fixed` part, for a model that counts
+/// `scale` for each estimated one.
+pub(crate) fn context_room(fixed: f64, scale: f64) -> f64 {
+    (OPENING_TOKENS_LIMIT as f64 - SPARE_TOKENS) / scale - fixed
+}
 
 /// The estimated tokens the cards may take in a turn whose opening has `others` estimated beside
 /// them: what is left of the limit, up to [`CARD_TOKENS`] by the estimate and by the model's count,
@@ -67,8 +73,7 @@ pub(crate) fn cards_room(others: f64, scale: Option<f64>) -> f64 {
     let Some(scale) = scale else {
         return CARD_TOKENS;
     };
-    let left = OPENING_TOKENS_LIMIT as f64 - SPARE_TOKENS - others * scale;
-    (left.clamp(0.0, CARD_TOKENS) / scale).min(CARD_TOKENS)
+    context_room(others, scale).clamp(0.0, CARD_TOKENS / scale.max(1.0))
 }
 
 /// How [`Desk::related`] names the card a turn is about.
@@ -1107,7 +1112,8 @@ impl Desk {
         shared / (10.0 + passage.words.len() as f64).sqrt()
     }
 
-    /// What the cards say that a turn should have in front of it, within `room`: first the
+    /// What the cards say that a turn should have in front of it, within what `room` gives for the
+    /// tokens that are shown whatever it says: first the
     /// newest a person said on the open card and what they said there that fits `topic`, then its
     /// next step, then the cards named in this chat whose plan changed, the one talked about last
     /// first, then the open card's other lines. What there is no room for is named with where to
@@ -1117,7 +1123,7 @@ impl Desk {
         topic: &Topic,
         history: &[Message],
         asked: Option<&Message>,
-        room: f64,
+        mut room: impl FnMut(f64) -> f64,
         redactor: &SecretRedactor,
     ) -> Cards {
         let mut excerpt = self.related(topic, history, redactor);
@@ -1167,6 +1173,7 @@ impl Desk {
             }))
             .collect();
         let own = changed.iter().position(|c| c.own);
+        let mut tokens = render(&excerpt, &changed).tokens();
         let mut show = |at: usize, shown: bool| {
             match &mut excerpt {
                 Some(excerpt) if at < lines => excerpt.lines[at].shown = shown,
@@ -1175,21 +1182,28 @@ impl Desk {
             render(&excerpt, &changed).tokens()
         };
         // The ids can leave no room for any card's news, and then one a turn still shows.
-        let crowded = own.is_some_and(|own| {
-            let over = show(lines + own, true) > room;
+        let alone = own.map_or(0.0, |own| {
+            let alone = show(lines + own, true);
             show(lines + own, false);
-            over
+            alone
         });
         // Older words don't show without the newer ones that may have changed them.
         let mut left_out = false;
-        for (n, at) in order.into_iter().enumerate() {
-            if left_out && quotes[at] {
-                continue;
+        let (mut limit, mut crowded) = (CARD_TOKENS, false);
+        for n in 0..=order.len() {
+            if n == words {
+                limit = room(tokens);
+                crowded = alone > limit;
             }
-            let room = if n < words { CARD_TOKENS } else { room };
-            if show(at, true) > room && !always.contains(&at) {
+            let Some(&at) = order.get(n).filter(|at| !(left_out && quotes[**at])) else {
+                continue;
+            };
+            let with = show(at, true);
+            if with > limit && !always.contains(&at) {
                 show(at, false);
                 left_out |= newest.contains(&at);
+            } else {
+                tokens = with;
             }
         }
         if let Some(excerpt) = excerpt.as_mut().filter(|_| left_out) {
@@ -1469,7 +1483,13 @@ impl Desk {
 
     /// [`Self::cards`] and [`lessons::again`] for a turn already running, as its news.
     pub(crate) fn news(&self, history: &[Message], redactor: &SecretRedactor) -> Vec<String> {
-        let cards = self.cards(&Topic::step(history), history, None, CARD_TOKENS, redactor);
+        let cards = self.cards(
+            &Topic::step(history),
+            history,
+            None,
+            |_| CARD_TOKENS,
+            redactor,
+        );
         let again = lessons::again(self, history, redactor);
         let news = cards.changed.into_iter().chain(cards.related).chain(again);
         news.map(|text| format!("{NEWS_PREFIX} {text}")).collect()
@@ -1552,8 +1572,14 @@ mod tests {
     fn shown(desk: &Desk, about: &str) -> Option<String> {
         let message = Message::user_text(about);
         let topic = Topic::opening(&message, &[]);
-        desk.cards(&topic, &[], None, CARD_TOKENS, &SecretRedactor::default())
-            .related
+        desk.cards(
+            &topic,
+            &[],
+            None,
+            |_| CARD_TOKENS,
+            &SecretRedactor::default(),
+        )
+        .related
     }
 
     #[test]
@@ -1701,7 +1727,7 @@ mod tests {
                 &topic,
                 history,
                 None,
-                CARD_TOKENS,
+                |_| CARD_TOKENS,
                 &SecretRedactor::default(),
             )
             .related
@@ -1741,7 +1767,13 @@ mod tests {
         let ask = Message::user_text(ids.join(", "));
         let redactor = SecretRedactor::default();
         let desk = seen(root, &shelf);
-        let opening = desk.cards(&Topic::default(), &[], Some(&ask), CARD_TOKENS, &redactor);
+        let opening = desk.cards(
+            &Topic::default(),
+            &[],
+            Some(&ask),
+            |_| CARD_TOKENS,
+            &redactor,
+        );
         let opening = opening.changed.unwrap();
         assert!(opening.contains("site/crate-3, next: Pack"), "{opening}");
         assert!(opening.contains("site/crate-1, site/crate-0"), "{opening}");

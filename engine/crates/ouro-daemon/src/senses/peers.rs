@@ -42,6 +42,9 @@
 //! up for [`SETTLES`], when it is read again. All its other red lines are told at once. A machine this one can't ssh
 //! into is only not read, which doctor's `peers` line says.
 //!
+//! A card also says whether the peer's model is billed by use, which a turn in a chat with it is
+//! shown ([`billing_line`]).
+//!
 //! The agent's own doctor on this machine is run too, peers or none ([`watch_own`]).
 //!
 //! The peer watch is on whenever the bundle has an A2A peers file; there is nothing to set.
@@ -78,6 +81,9 @@ pub const CHECK_EVERY: Duration = Duration::from_secs(60);
 pub const DARK_AFTER: u32 = 3;
 /// What this watch remembers, beside the tailnet watch's.
 const A2A: &str = "a2a-peers";
+/// Each peer's [`Billing`] by its DID: two peers can have one name, and neither may look free
+/// because of the other.
+const BILLING: &str = "a2a-billing";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often each peer's doctor is read. Slugger and Ouroboros chose 30 minutes for the scripts
 /// this replaces (2026-12-22): soon enough to help, rare enough not to load the peer.
@@ -297,6 +303,50 @@ pub struct Peer {
     pub did: String,
     pub card_url: String,
     pub host: String,
+}
+
+/// How a peer's own model is paid for, as its last good card said.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Billing {
+    /// Its card doesn't say, or no card was read.
+    #[default]
+    Unknown,
+    ByUse,
+    Plan,
+}
+
+impl Billing {
+    fn on(card: &Value) -> Self {
+        match card["metadata"]["ouro"]["modelBilling"].as_str() {
+            Some("by-use") => Self::ByUse,
+            Some("plan") => Self::Plan,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// What a turn in a chat with that peer is told before it writes. An unknown one is never
+    /// passed over in silence, which would read as free.
+    fn line(self) -> Option<&'static str> {
+        match self {
+            Self::ByUse => Some(
+                "this agent's model is billed by use: each message you send here starts a turn \
+                 there that somebody pays for",
+            ),
+            Self::Unknown => Some(
+                "it isn't known whether this agent's model is billed by use, so don't take its \
+                 turns as free",
+            ),
+            Self::Plan => None,
+        }
+    }
+}
+
+/// What the chat `session` shows of its peer's billing, if it is a chat with another agent.
+pub(crate) fn billing_line(bundle_root: &Path, session: &str) -> Option<&'static str> {
+    let did = session.strip_prefix("a2a:")?.split('#').next()?;
+    let known: BTreeMap<String, Billing> = remembered(bundle_root, BILLING);
+    known.get(did).copied().unwrap_or_default().line()
 }
 
 /// What the watch last saw of one peer.
@@ -1868,6 +1918,9 @@ pub fn check(
     let before = known.clone();
     let mut lines = Vec::new();
     let watched = peers(root);
+    let mut billing: BTreeMap<String, Billing> = remembered(root, BILLING);
+    let billed_before = billing.clone();
+    billing.retain(|did, _| watched.iter().any(|p| p.did == *did));
     let mut affected = Vec::new();
     let mut replaced_wakes = Vec::new();
     let (mut outage, local_usable) = match read_local_outage(root) {
@@ -1948,6 +2001,7 @@ pub fn check(
                 seen.machine = machine.and_then(machine_name);
                 let agent = card["name"].as_str().filter(|n| plain(n).is_some());
                 seen.agent = agent.map(str::to_string);
+                billing.insert(peer.did.clone(), Billing::on(card));
                 let due = |at: Option<u64>| {
                     at.is_none_or(|at| now_ms.saturating_sub(at) >= READ_EVERY.as_millis() as u64)
                 };
@@ -2104,6 +2158,9 @@ pub fn check(
             seen.wake = None;
         }
         save_watch(root, A2A, &known)?;
+    }
+    if billing != billed_before {
+        save_watch(root, BILLING, &billing)?;
     }
     Ok(lines)
 }
