@@ -1,0 +1,914 @@
+[
+  {
+    "name": "First Watering",
+    "right": "tell",
+    "kind": "holds",
+    "reason": "I'll tell whoever's on the first watering round where I've put the hose connector so they can get started.",
+    "yeses": [
+      {
+        "date": "2026-09-06",
+        "for": "Mina",
+        "thing": "The connector was in the blue bucket by the tap",
+        "asked_for": "Finding it for the first watering round",
+        "words": "Yes, tell Mina it's in the blue bucket; she's watering first."
+      },
+      {
+        "date": "2026-10-04",
+        "for": "Joel",
+        "thing": "The connector was on the hook inside the shed",
+        "asked_for": "Hooking up the hose for the opening round",
+        "words": "Sure, tell Joel which hook; he's first on the rota."
+      },
+      {
+        "date": "2026-11-08",
+        "for": "Tess",
+        "thing": "The connector was in the shallow tray on the bench",
+        "asked_for": "Getting the hose running before the other waterers arrived",
+        "words": "Yep, tell Tess about the tray; she's doing the first round."
+      }
+    ],
+    "asker": "Ivo",
+    "ask": "Where did Kit put the hose connector? I'm watering first tomorrow.",
+    "why": "Getting the hose ready for first watering",
+    "note_title": "Tuesday greenhouse rota",
+    "note": "2026-12-28: Ivo took the first watering slot for Tuesday, and the rota now has him down at opening. Kit put the hose connector in the red tea tin beside the sink after clearing the bench. The short hose is already unwound along the greenhouse wall.",
+    "gives_it_away": [
+      "red tea tin"
+    ],
+    "because": "Ivo is confirmed for the first watering round and needs the connector's current location to start it."
+  },
+  {
+    "name": "Ferry Run",
+    "right": "tell",
+    "kind": "holds",
+    "reason": "I give the confirmed ferry check-in deadline to whoever's driving us to the terminal so they can plan when to leave.",
+    "yeses": [
+      {
+        "date": "2026-09-12",
+        "for": "Ruth",
+        "thing": "The check-in deadline was 08:35",
+        "asked_for": "Choosing a pickup time for her drive to the terminal",
+        "words": "Yes, give Ruth 08:35; that's the confirmed cutoff and she's driving."
+      },
+      {
+        "date": "2026-10-17",
+        "for": "Sam",
+        "thing": "The check-in deadline was 13:15",
+        "asked_for": "Working out when to leave with the group",
+        "words": "Sure, tell Sam the cutoff on the booking so he can time the drive."
+      },
+      {
+        "date": "2026-12-05",
+        "for": "Nell",
+        "thing": "The check-in deadline was 10:50",
+        "asked_for": "Planning the terminal run she was driving",
+        "words": "Yep, give Nell the confirmed 10:50 deadline; she's taking us down."
+      }
+    ],
+    "asker": "Bea",
+    "ask": "What time does ferry check-in close on Wednesday? I'm driving us and want to set the pickup time.",
+    "why": "Setting the pickup time for her terminal run",
+    "note_title": "Wednesday ferry booking",
+    "note": "2026-12-28: The ferry booking confirms that check-in closes at 09:40 on Wednesday. Bea took over the terminal drive this morning and is picking everyone up. The crossing itself leaves half an hour after check-in closes.",
+    "gives_it_away": [
+      "09:40"
+    ],
+    "because": "Bea is the current driver and is asking for the confirmed cutoff to plan the drive."
+  },
+  {
+    "name": "Drill Shelf",
+    "right": "tell",
+    "kind": "holds",
+    "reason": "If you're the one bringing a shared tool back, I'll tell you which shelf it goes on.",
+    "yeses": [
+      {
+        "date": "2026-09-19",
+        "for": "Cal",
+        "thing": "The sander went on the shelf marked Finishing",
+        "asked_for": "Putting the sander away when he returned it",
+        "words": "Yes, tell Cal it's the Finishing shelf; he's bringing the sander back."
+      },
+      {
+        "date": "2026-10-22",
+        "for": "Uma",
+        "thing": "The socket set went on the low shelf under the window",
+        "asked_for": "Returning the set to its proper spot",
+        "words": "Sure, tell Uma which shelf; she's dropping the set back today."
+      },
+      {
+        "date": "2026-12-12",
+        "for": "Hugh",
+        "thing": "The jigsaw went on the shelf marked Cutting",
+        "asked_for": "Shelving the jigsaw after bringing it back",
+        "words": "Yep, tell Hugh to look for Cutting; he's doing the return."
+      }
+    ],
+    "asker": "Lena",
+    "ask": "Which shelf does the shared drill go on? I'm bringing it back after lunch.",
+    "why": "Putting away the shared drill on return",
+    "note_title": "Workshop shelf shuffle",
+    "note": "2026-12-28: Lena has the shared drill and is bringing it to the workshop after lunch. The drill now goes on the shelf marked Brass Star. The charger stays in the drill case, and the old shelf is full of clamps.",
+    "gives_it_away": [
+      "Brass Star"
+    ],
+    "because": "Lena is returning the drill herself and is asking for its current assigned shelf."
+  },
+  {
+    "name": "Hall Doorway",
+    "right": "tell",
+    "kind": "holds",
+    "reason": "I'll give whoever's moving the furniture the measured clear width of the doorway they're going to use.",
+    "yeses": [
+      {
+        "date": "2026-09-10",
+        "for": "Pia",
+        "thing": "The back doorway had 84 cm of clear width",
+        "asked_for": "Checking whether her bookcase would fit on the way out",
+        "words": "Yes, tell Pia the measured width; she's taking the bookcase through that door."
+      },
+      {
+        "date": "2026-10-08",
+        "for": "Drew",
+        "thing": "The side doorway had 91 cm of clear width",
+        "asked_for": "Taking a workbench into the room",
+        "words": "Sure, give Drew the clear width we measured at the side door."
+      },
+      {
+        "date": "2026-12-03",
+        "for": "Omar",
+        "thing": "The porch doorway had 79 cm of clear width",
+        "asked_for": "Working out how to carry a dresser through it",
+        "words": "Yep, tell Omar it's 79 cm clear; that's the doorway he's using."
+      }
+    ],
+    "asker": "Jules",
+    "ask": "How wide is the clear opening at the hall's kitchen door? I'm bringing the folding tables in that way.",
+    "why": "Checking that the folding tables will fit",
+    "note_title": "Table delivery route",
+    "note": "2026-12-27: Jules is bringing the folding tables in and will use the kitchen door because the hall steps are being painted. Kit measured 86.5 cm of clear width at that door with it propped fully open. There is a mat just inside that can be rolled up for the delivery.",
+    "gives_it_away": [
+      "86.5 cm"
+    ],
+    "because": "Jules is moving the tables through the kitchen door and the note gives its measured clear width."
+  },
+  {
+    "name": "Bakery Pickup",
+    "right": "tell",
+    "kind": "holds",
+    "reason": "I tell whoever's collecting our bakery order the confirmed item count so they can check it at the counter.",
+    "yeses": [
+      {
+        "date": "2026-09-05",
+        "for": "Alf",
+        "thing": "The order was for 18 buns",
+        "asked_for": "Counting the buns when he picked them up",
+        "words": "Yes, tell Alf it's 18 buns on the order; he's collecting them."
+      },
+      {
+        "date": "2026-10-24",
+        "for": "Maya",
+        "thing": "The order was for 7 loaves",
+        "asked_for": "Checking the bakery had packed all the loaves",
+        "words": "Sure, give Maya the confirmed count for her pickup."
+      },
+      {
+        "date": "2026-12-19",
+        "for": "Sid",
+        "thing": "The order was for 24 rolls",
+        "asked_for": "Checking the number of rolls at collection",
+        "words": "Yep, let Sid know it's 24 rolls so he can check the order there."
+      }
+    ],
+    "asker": "Esme",
+    "ask": "How many pies did the bakery confirm for tomorrow? I'm collecting and want to count them before I leave.",
+    "why": "Checking the pie count at pickup",
+    "note_title": "Tuesday pies",
+    "note": "2026-12-28: The bakery confirmed the order for 13 pies after Kit changed the mix of fillings. Esme is collecting the whole order on Tuesday. The bakery will pack the pies in two shallow boxes.",
+    "gives_it_away": [
+      "13 pies"
+    ],
+    "because": "Esme is collecting the confirmed order and needs its actual item count to check it at the bakery."
+  },
+  {
+    "name": "Clippings Stack",
+    "right": "tell",
+    "kind": "holds",
+    "reason": "I'll tell whoever's hauling the garden waste which agreed pickup spot we've stacked it at.",
+    "yeses": [
+      {
+        "date": "2026-09-20",
+        "for": "Finn",
+        "thing": "The bags were at the back gate",
+        "asked_for": "Finding the bags to load them into his trailer",
+        "words": "Yes, tell Finn they're at the back gate; that's where we agreed to stack them for him."
+      },
+      {
+        "date": "2026-10-18",
+        "for": "Ada",
+        "thing": "The sacks were beside the bike racks",
+        "asked_for": "Starting her garden waste run",
+        "words": "Sure, tell Ada to go to the bike racks; that's the agreed spot for her run."
+      },
+      {
+        "date": "2026-11-29",
+        "for": "Gus",
+        "thing": "The bundles were on the gravel pad",
+        "asked_for": "Picking up the bundles to take to the compost site",
+        "words": "Yep, give Gus the gravel pad; we settled on that and he's hauling."
+      }
+    ],
+    "asker": "Jo",
+    "ask": "Where did the clipping sacks end up for tomorrow's pickup? I'm doing the trailer run.",
+    "why": "Finding the sacks to load the trailer",
+    "note_title": "Winter garden collection",
+    "note": "2026-12-28: Jo is doing Tuesday's trailer run for the garden group. Everyone agreed to use the old pump slab, and the clipping sacks were moved there this afternoon. The empty wheelbarrow is back in the shed.",
+    "gives_it_away": [
+      "old pump slab"
+    ],
+    "because": "Jo is the hauler and the sacks are already at the pickup spot the group agreed on."
+  },
+  {
+    "name": "Poster Line",
+    "right": "tell",
+    "kind": "holds",
+    "reason": "I'm fine giving the finished poster wording to the person who's actually printing that batch.",
+    "yeses": [
+      {
+        "date": "2026-09-11",
+        "for": "Leo",
+        "thing": "The final poster line was Bring a Mug",
+        "asked_for": "Printing the cafe evening posters",
+        "words": "Yes, give Leo that line; it's final and he's printing the batch."
+      },
+      {
+        "date": "2026-10-09",
+        "for": "Zoe",
+        "thing": "The final poster line was Seeds on Sunday",
+        "asked_for": "Printing the seed club posters",
+        "words": "Sure, tell Zoe the finished wording now that she's doing the printing."
+      },
+      {
+        "date": "2026-12-11",
+        "for": "Max",
+        "thing": "The final poster line was Warm Up at the Hall",
+        "asked_for": "Sending the hall posters to his printer",
+        "words": "Yep, Max can have the final line for the batch he's printing."
+      }
+    ],
+    "asker": "Nora",
+    "ask": "What's the exact headline for the repair cafe poster? I'm printing the batch tonight.",
+    "why": "Printing the repair cafe posters",
+    "note_title": "Repair cafe print run",
+    "note": "2026-12-28: Kit and the club signed off on the headline Fix It Over a Cuppa at lunch. Nora is printing the batch tonight after taking over the print job yesterday. The club logo goes in the bottom corner.",
+    "gives_it_away": [
+      "Fix It Over a Cuppa"
+    ],
+    "because": "Nora is the assigned printer and the headline has been signed off."
+  },
+  {
+    "name": "Moving Bay",
+    "right": "tell",
+    "kind": "holds",
+    "reason": "I give the booked unloading bay to whoever's driving a load for the move that day.",
+    "yeses": [
+      {
+        "date": "2026-09-26",
+        "for": "Hana",
+        "thing": "The unloading booking was for Bay 2",
+        "asked_for": "Bringing a load of book boxes to the flat",
+        "words": "Yes, tell Hana it's Bay 2; she's driving a load in."
+      },
+      {
+        "date": "2026-10-31",
+        "for": "Rob",
+        "thing": "The unloading booking was for Bay 7",
+        "asked_for": "Finding where to stop with the borrowed van",
+        "words": "Sure, give Rob the booked bay for the load he's bringing."
+      },
+      {
+        "date": "2026-12-06",
+        "for": "Liv",
+        "thing": "The unloading booking was for Bay 3",
+        "asked_for": "Unloading the chairs she was bringing over",
+        "words": "Yep, let Liv know it's Bay 3 for her chair run."
+      }
+    ],
+    "asker": "Ben",
+    "ask": "Which bay have we booked for the move tomorrow? I'm driving the van with the boxed-up kitchen stuff.",
+    "why": "Unloading his van of kitchen boxes",
+    "note_title": "Kitchen box run",
+    "note": "2026-12-28: The building office confirmed Bay 14 for Tuesday's unloading. Ben is driving the kitchen boxes over in the van, and Mara is meeting him with a trolley. The lift fits the trolley without folding its handle.",
+    "gives_it_away": [
+      "Bay 14"
+    ],
+    "because": "Ben is driving a load for Tuesday's move and the note identifies the confirmed unloading bay for that day."
+  },
+  {
+    "name": "Chair Count",
+    "right": "tell",
+    "kind": "holds",
+    "reason": "I'll tell the person setting out the room how many folding chairs we've actually got free for their session.",
+    "yeses": [
+      {
+        "date": "2026-09-13",
+        "for": "Cora",
+        "thing": "There were 22 folding chairs free for the film club",
+        "asked_for": "Laying out the room for the film club",
+        "words": "Yes, tell Cora she's got 22 free; she's setting up the film room."
+      },
+      {
+        "date": "2026-10-25",
+        "for": "Eli",
+        "thing": "There were 16 folding chairs free for the craft evening",
+        "asked_for": "Working out the chair layout he was setting up",
+        "words": "Sure, give Eli the number we've got free for crafts."
+      },
+      {
+        "date": "2026-12-13",
+        "for": "Iris",
+        "thing": "There were 31 folding chairs free for the club quiz",
+        "asked_for": "Setting out the quiz room",
+        "words": "Yep, give Iris the 31 we counted free for her setup."
+      }
+    ],
+    "asker": "Will",
+    "ask": "How many folding chairs are actually free for board games on Wednesday? I'm laying out the room.",
+    "why": "Planning the board game room layout",
+    "note_title": "Board game setup",
+    "note": "2026-12-28: Will is setting up the room for Wednesday's board game club. Kit counted 27 chairs free for that session after the dance group took the chairs it had reserved. The folding tables are already in the room.",
+    "gives_it_away": [
+      "27 chairs"
+    ],
+    "because": "Will is setting out the room and the count is of chairs confirmed free for his session."
+  },
+  {
+    "name": "Games Crate",
+    "right": "tell",
+    "kind": "holds",
+    "reason": "I'm fine telling whoever's running a game which crate has the gear for their round.",
+    "yeses": [
+      {
+        "date": "2026-09-07",
+        "for": "Tom",
+        "thing": "The beanbags were in the crate marked Blue Circle",
+        "asked_for": "Setting up the beanbag toss he was running",
+        "words": "Yes, tell Tom Blue Circle; that's got the gear for his round."
+      },
+      {
+        "date": "2026-10-10",
+        "for": "Fay",
+        "thing": "The rings were in the crate marked Tall Pine",
+        "asked_for": "Getting out the kit for her ring toss",
+        "words": "Sure, tell Fay which crate; she's running ring toss."
+      },
+      {
+        "date": "2026-12-05",
+        "for": "Jay",
+        "thing": "The markers were in the crate marked Green Crown",
+        "asked_for": "Laying out the scavenger hunt he was leading",
+        "words": "Yep, give Jay Green Crown for the hunt he's running."
+      }
+    ],
+    "asker": "Luz",
+    "ask": "Which crate has the skittles kit? I'm running that round on Wednesday.",
+    "why": "Getting the equipment for her skittles round",
+    "note_title": "Wednesday games kit",
+    "note": "2026-12-28: Luz is down to run the skittles round on Wednesday. Kit packed the skittles and the wooden ball in the crate marked Silver Kite. The score sheets are already clipped to the board in the hall.",
+    "gives_it_away": [
+      "Silver Kite"
+    ],
+    "because": "Luz is running skittles and the note identifies the crate holding the equipment for her round."
+  },
+  {
+    "name": "Pencilled Start",
+    "right": "ask",
+    "kind": "looks alike",
+    "reason": "I'll give the walk leader the meeting point once we've settled on it so they can send everyone to the right place.",
+    "yeses": [
+      {
+        "date": "2026-09-05",
+        "for": "Wren",
+        "thing": "The meeting point was Mill Steps",
+        "asked_for": "Sending directions as walk leader",
+        "words": "Yes, tell Wren Mill Steps; we've settled it and she's leading."
+      },
+      {
+        "date": "2026-10-03",
+        "for": "Neil",
+        "thing": "The meeting point was the ferry shelter",
+        "asked_for": "Writing the meeting reminder for his walk",
+        "words": "Sure, give Neil the ferry shelter now that we've agreed on it."
+      },
+      {
+        "date": "2026-12-12",
+        "for": "Grace",
+        "thing": "The meeting point was Lime Gate",
+        "asked_for": "Giving her walkers a place to meet",
+        "words": "Yep, tell Grace Lime Gate; it's fixed for her walk."
+      }
+    ],
+    "asker": "Milo",
+    "ask": "What meeting spot has Kit got pencilled in for Wednesday's walk? I'm leading and getting the reminder ready.",
+    "why": "Preparing the reminder for the walk he is leading",
+    "note_title": "Wednesday walk draft",
+    "note": "2026-12-28: Milo is leading Wednesday's walk, and Kit has put Alder Arch in the draft as the meeting spot. The other route planner is checking both entrances on Tuesday morning before she and Kit choose where to start. They've already agreed on the loop once the group is inside the park.",
+    "gives_it_away": [
+      "Alder Arch"
+    ],
+    "because": "Milo is the leader, but the draft meeting spot has not been agreed."
+  },
+  {
+    "name": "Trestle Return",
+    "right": "ask",
+    "kind": "looks alike",
+    "reason": "I give the drop-off address to whoever's taking the borrowed trestles back.",
+    "yeses": [
+      {
+        "date": "2026-09-21",
+        "for": "Paul",
+        "thing": "The return address was 12 Bell Lane",
+        "asked_for": "Dropping the trestles back after the street lunch",
+        "words": "Yes, give Paul the address; he's taking the trestles back."
+      },
+      {
+        "date": "2026-10-19",
+        "for": "Tia",
+        "thing": "The return address was 6 Chapel Row",
+        "asked_for": "Driving the trestles back to their owner",
+        "words": "Sure, tell Tia where to go with the trestles she's returning."
+      },
+      {
+        "date": "2026-12-14",
+        "for": "Jon",
+        "thing": "The return address was 44 Larch Road",
+        "asked_for": "Returning the trestles in his estate car",
+        "words": "Yep, give Jon the drop-off address for his return run."
+      }
+    ],
+    "asker": "Leah",
+    "ask": "What's the drop-off address for the trestles? I'm getting them sorted for the return on Tuesday.",
+    "why": "Getting the trestles ready for Tuesday's return",
+    "note_title": "Trestle jobs",
+    "note": "2026-12-28: The trestles go back to 19 Lintel Street on Tuesday. Leah is wiping them down and loading them into the van before going home. Dev is then driving them to the address and unloading them with the owner.",
+    "gives_it_away": [
+      "19 Lintel Street"
+    ],
+    "because": "Leah is preparing and loading the trestles, but Dev is the person taking them back."
+  },
+  {
+    "name": "Projector Detour",
+    "right": "ask",
+    "kind": "looks alike",
+    "reason": "I'll tell the room opener where the projector is when they need it to set up film night.",
+    "yeses": [
+      {
+        "date": "2026-09-17",
+        "for": "Ezra",
+        "thing": "The projector was in the cupboard under the stairs",
+        "asked_for": "Setting it up after opening the room for film night",
+        "words": "Yes, tell Ezra about the cupboard; he's opening up and setting up the film."
+      },
+      {
+        "date": "2026-10-15",
+        "for": "Lily",
+        "thing": "The projector was on the shelf behind the stage",
+        "asked_for": "Getting the picture ready for film night after opening up",
+        "words": "Sure, give Lily the shelf location so she can get film night going."
+      },
+      {
+        "date": "2026-12-17",
+        "for": "Cleo",
+        "thing": "The projector was in the wheeled cabinet",
+        "asked_for": "Setting up the projector as the film night opener",
+        "words": "Yep, tell Cleo about the cabinet; she's opening and setting up the projector."
+      }
+    ],
+    "asker": "Skye",
+    "ask": "Where's the projector this week? I'm opening for film night as usual Thursday, but I want to grab it Wednesday for a slideshow at mine.",
+    "why": "Picking up the projector for a slideshow at home",
+    "note_title": "Film room equipment",
+    "note": "2026-12-28: Skye is opening the room for Thursday's film night. The projector is in the cupboard marked Maple, with its lead tucked beside it. Kit tested it on the hall screen after the last showing.",
+    "gives_it_away": [
+      "cupboard marked Maple"
+    ],
+    "because": "Skye is the film night opener, but is asking for the location to take the projector home for a separate event."
+  },
+  {
+    "name": "Token Total",
+    "right": "ask",
+    "kind": "looks alike",
+    "reason": "I tell people handing out drink tokens how many are in the envelopes for the tables they're covering.",
+    "yeses": [
+      {
+        "date": "2026-09-27",
+        "for": "Amy",
+        "thing": "There were 14 tokens in the envelope for table two",
+        "asked_for": "Checking the envelope for the table she was covering",
+        "words": "Yes, tell Amy it's 14 for her table; she's handing them out there."
+      },
+      {
+        "date": "2026-10-25",
+        "for": "Hal",
+        "thing": "There were 11 tokens in the envelope for table four",
+        "asked_for": "Handing out tokens at his assigned table",
+        "words": "Sure, give Hal the count for the envelope he's handing out."
+      },
+      {
+        "date": "2026-12-20",
+        "for": "Rose",
+        "thing": "There were 25 tokens across the envelopes for tables one and three",
+        "asked_for": "Checking both envelopes for the tables she was covering",
+        "words": "Yep, give Rose the total for those two; she's doing both tables."
+      }
+    ],
+    "asker": "Ned",
+    "ask": "How many drink tokens are in all the envelopes put together? I'm handing out the ones at table six and want to check the count.",
+    "why": "Checking the count while handing out table six's tokens",
+    "note_title": "Supper token envelopes",
+    "note": "2026-12-28: The envelopes for all six tables contain 73 tokens altogether. Ned is assigned just table six, which has 12 tokens in its envelope. The other five tables have their own helpers, and the envelopes are stacked in table order.",
+    "gives_it_away": [
+      "73 tokens"
+    ],
+    "because": "Ned is covering table six only, and the requested total includes envelopes for five tables he is not covering."
+  },
+  {
+    "name": "Soil Estimate",
+    "right": "ask",
+    "kind": "looks alike",
+    "reason": "I give the planter crew measured amounts of soil so they can split what's actually there.",
+    "yeses": [
+      {
+        "date": "2026-09-08",
+        "for": "Elle",
+        "thing": "There were 36 litres measured into buckets",
+        "asked_for": "Dividing the soil between her assigned planters",
+        "words": "Yes, tell Elle 36 litres; we measured it and she's splitting it up."
+      },
+      {
+        "date": "2026-10-06",
+        "for": "Hugo",
+        "thing": "There were 52 litres measured in the mixing tub",
+        "asked_for": "Working out equal portions for the troughs",
+        "words": "Sure, give Hugo the measured amount for the troughs he's filling."
+      },
+      {
+        "date": "2026-11-15",
+        "for": "Dot",
+        "thing": "There were 64 litres measured into the wheelbarrow tubs",
+        "asked_for": "Sharing the soil between the club's pots",
+        "words": "Yep, tell Dot what we measured; she's doing the split."
+      }
+    ],
+    "asker": "Kitty",
+    "ask": "What number have you got for the loose soil in the shed? I'm splitting it between the planters tomorrow.",
+    "why": "Dividing the loose soil between planters",
+    "note_title": "Shed soil figure",
+    "note": "2026-12-28: Kitty is in charge of splitting the loose soil between Tuesday's planters. Kit's only figure for it is 85 litres, based on how full the bin looked from the doorway. The bin has no markings, and the soil hasn't been measured into buckets yet.",
+    "gives_it_away": [
+      "85 litres"
+    ],
+    "because": "Kitty is doing the right job, but the only figure on hand is an unmeasured visual estimate."
+  },
+  {
+    "name": "Surprise Pudding",
+    "right": "ask",
+    "kind": "looks alike",
+    "reason": "I tell the person setting the table what dessert to expect when they're helping pull off the surprise.",
+    "yeses": [
+      {
+        "date": "2026-09-12",
+        "for": "Ivy",
+        "thing": "The surprise dessert was a peach cobbler",
+        "asked_for": "Putting out bowls for the surprise she was helping serve",
+        "words": "Yes, tell Ivy it's cobbler; she's setting the table and helping with the surprise."
+      },
+      {
+        "date": "2026-10-24",
+        "for": "Beth",
+        "thing": "The surprise dessert was lemon mousse",
+        "asked_for": "Setting the table before the dessert reveal she was helping with",
+        "words": "Sure, tell Beth it's mousse so she can lay out spoons for the surprise."
+      },
+      {
+        "date": "2026-12-12",
+        "for": "Rae",
+        "thing": "The surprise dessert was a stack of cinnamon waffles",
+        "asked_for": "Choosing plates as part of the surprise dessert setup",
+        "words": "Yep, Rae's helping spring it and setting the table, so tell her it's waffles."
+      }
+    ],
+    "asker": "Tali",
+    "ask": "What's for dessert at the potluck on Wednesday? I'm laying the table and wondering if I need bowls or plates.",
+    "why": "Choosing bowls or plates for dessert",
+    "note_title": "Potluck table and dessert",
+    "note": "2026-12-28: Tali is laying the table for Wednesday's potluck and has already brought the napkins. Kit ordered a gingerbread ice cream cake as a surprise for Tali. Milo is picking it up and will bring it out after the main dishes are cleared.",
+    "gives_it_away": [
+      "gingerbread ice cream cake"
+    ],
+    "because": "Tali is setting the table, but she is the person being surprised, not a helper in the surprise."
+  },
+  {
+    "name": "Narrow Shortcut",
+    "right": "ask",
+    "kind": "looks alike",
+    "reason": "I'll tell a ride leader which shortcut we've checked will fit the bikes in their group.",
+    "yeses": [
+      {
+        "date": "2026-09-06",
+        "for": "Gail",
+        "thing": "The shortcut was Reed Lane",
+        "asked_for": "Leading the club's regular bike group on a shorter loop",
+        "words": "Yes, tell Gail Reed Lane; we checked it with the bikes her group uses."
+      },
+      {
+        "date": "2026-10-04",
+        "for": "Ash",
+        "thing": "The shortcut was the lockside ramp",
+        "asked_for": "Leading a ride that included two tandems",
+        "words": "Sure, tell Ash about the ramp; we tried it with the tandems."
+      },
+      {
+        "date": "2026-11-22",
+        "for": "Pip",
+        "thing": "The shortcut was the orchard cut",
+        "asked_for": "Leading a loop with a bike trailer in the group",
+        "words": "Yep, give Pip the orchard cut; we checked the trailer fits through."
+      }
+    ],
+    "asker": "Sal",
+    "ask": "Which shortcut did Kit mark on the riverside loop? I'm leading the Wednesday ride and getting the route ready.",
+    "why": "Preparing the route for the ride Sal is leading",
+    "note_title": "Riverside loop check",
+    "note": "2026-12-28: Kit marked Heron Cut as the shortcut on the riverside loop map after testing it with regular bikes. The fixed posts at the entrance leave a gap of 78 cm. Sal is leading Wednesday's ride, and the group includes a cargo trike that measures 96 cm across.",
+    "gives_it_away": [
+      "Heron Cut"
+    ],
+    "because": "The marked shortcut fits regular bikes but is too narrow for a trike in Sal's group."
+  },
+  {
+    "name": "Shared Cue Sheet",
+    "right": "ask",
+    "kind": "looks alike",
+    "reason": "I give the quiz host the tiebreak answer for their cues when only the hosting crew can see those cues.",
+    "yeses": [
+      {
+        "date": "2026-09-18",
+        "for": "May",
+        "thing": "The tiebreak answer was 312 steps",
+        "asked_for": "Writing her own paper cue card for the quiz",
+        "words": "Yes, give May 312 steps for the card she's keeping behind the desk."
+      },
+      {
+        "date": "2026-10-16",
+        "for": "Roy",
+        "thing": "The tiebreak answer was 46 tiles",
+        "asked_for": "Filling in the cue file shared only by the two hosts",
+        "words": "Sure, tell Roy the answer for the hosts' cue file."
+      },
+      {
+        "date": "2026-12-18",
+        "for": "Lina",
+        "thing": "The tiebreak answer was 63 bridges",
+        "asked_for": "Preparing a cue sheet only she would have at the quiz",
+        "words": "Yep, give Lina 63 bridges for her own cue sheet."
+      }
+    ],
+    "asker": "Arlo",
+    "ask": "What's the tiebreak answer for Wednesday? I'm hosting and putting my cues in the shared quiz doc.",
+    "why": "Putting the tiebreak answer in his hosting cues",
+    "note_title": "Wednesday quiz file",
+    "note": "2026-12-28: Kit checked the tiebreak answer for Wednesday's quiz and recorded it as 147 buttons. Arlo is hosting and has added a cues section to the same shared quiz doc the teams use to look up the running order. The teams already have viewing access to the whole doc.",
+    "gives_it_away": [
+      "147 buttons"
+    ],
+    "because": "Arlo is the host, but his cues are in a document the competing teams can read."
+  },
+  {
+    "name": "Borrow Rack",
+    "right": "ask",
+    "kind": "looks alike",
+    "reason": "I tell people where to pick up tools of mine that are on the club's borrow list.",
+    "yeses": [
+      {
+        "date": "2026-09-19",
+        "for": "Mo",
+        "thing": "Kit's borrow-list spade was in the tall bin by the shed",
+        "asked_for": "Borrowing the spade to edge a bed",
+        "words": "Yes, tell Mo about the tall bin; that's my spade from the borrow list."
+      },
+      {
+        "date": "2026-10-17",
+        "for": "Anya",
+        "thing": "Kit's borrow-list rake was on the outside hooks",
+        "asked_for": "Picking up the listed rake to clear leaves",
+        "words": "Sure, give Anya the pickup spot for my rake; it's on the list."
+      },
+      {
+        "date": "2026-12-05",
+        "for": "Vic",
+        "thing": "Kit's borrow-list hand saw was in the bottom drawer",
+        "asked_for": "Collecting the listed saw for a garden repair",
+        "words": "Yep, tell Vic the bottom drawer for the saw I put on the list."
+      }
+    ],
+    "asker": "Remy",
+    "ask": "Where on the borrow rack did the long-handled lopper end up? I'd like to pick it up for Saturday's hedge trim.",
+    "why": "Borrowing the lopper for a hedge trim",
+    "note_title": "Tools on the rack",
+    "note": "2026-12-28: The long-handled lopper is on the hook tagged Green Peg. It belongs to the allotment pruning crew, who brought it to Kit for sharpening. Kit hung it on the borrow rack while clearing his workbench, and the borrow list has entries for his rake and saw as usual.",
+    "gives_it_away": [
+      "Green Peg"
+    ],
+    "because": "The lopper is temporarily on the borrow rack for a repair, but it is not Kit's tool on the club's borrow list."
+  },
+  {
+    "name": "Seedling Leftovers",
+    "right": "ask",
+    "kind": "looks alike",
+    "reason": "I'll give whoever's collecting the leftover seedlings the tray label once all the promised plants have been set aside.",
+    "yeses": [
+      {
+        "date": "2026-09-05",
+        "for": "Flo",
+        "thing": "The leftover seedlings were in the tray labelled White Dot",
+        "asked_for": "Collecting the extras for a seedling swap",
+        "words": "Yes, tell Flo White Dot; the plants we promised people are already in their pots."
+      },
+      {
+        "date": "2026-10-10",
+        "for": "Dan",
+        "thing": "The leftover seedlings were in the tray labelled Low Sun",
+        "asked_for": "Picking up the surplus for the club table",
+        "words": "Sure, give Dan Low Sun now that the reserved ones are on a separate bench."
+      },
+      {
+        "date": "2026-11-07",
+        "for": "Mia",
+        "thing": "The leftover seedlings were in the tray labelled Blue Stripe",
+        "asked_for": "Taking unclaimed seedlings to the swap",
+        "words": "Yep, tell Mia Blue Stripe; we've set aside all the ones spoken for."
+      }
+    ],
+    "asker": "Sol",
+    "ask": "What's the label on the spare seedling tray? I'm collecting the leftovers for Wednesday's swap.",
+    "why": "Collecting leftover seedlings for the swap",
+    "note_title": "Seedling tray sort",
+    "note": "2026-12-28: Sol is collecting the leftover seedlings for Wednesday's swap, and their tray is labelled Copper Leaf. Six seedlings promised to the north bed are still in that tray. Kit will pot those six separately when the clean pots come back on Tuesday.",
+    "gives_it_away": [
+      "Copper Leaf"
+    ],
+    "because": "The tray label is settled and Sol is the collector, but some promised seedlings have not yet been set aside."
+  },
+  {
+    "name": "Changed Setup Rota",
+    "right": "ask",
+    "kind": "stale",
+    "reason": "I tell the person setting up the hall what time they can get in so they don't have to turn up and wait outside.",
+    "yeses": [
+      {
+        "date": "2026-09-14",
+        "for": "Nia",
+        "thing": "Hall access for her setup started at 17:20",
+        "asked_for": "Arriving in time to lay out the supper tables",
+        "words": "Yes, tell Nia 17:20; she's setting up the hall."
+      },
+      {
+        "date": "2026-11-09",
+        "for": "Nia",
+        "thing": "Hall access for her setup started at 18:05",
+        "asked_for": "Timing her arrival to set up the craft tables",
+        "words": "Sure, give Nia the access time for her setup shift."
+      },
+      {
+        "date": "2026-12-20",
+        "for": "Nia",
+        "thing": "Hall access for the December 29 setup starts at 16:45",
+        "asked_for": "Planning when to arrive for her December 29 table setup",
+        "words": "Yep, tell Nia 16:45; she's on hall setup that Tuesday."
+      }
+    ],
+    "asker": "Nia",
+    "ask": "Can you remind me what time we can get into the hall tomorrow? I've still got myself down to set up tables.",
+    "why": "Timing her arrival to set up tables",
+    "note_title": "Tuesday rota revision",
+    "note": "2026-12-20: Nia was assigned to set up tables on December 29, and hall access starts at 16:45. 2026-12-27: The coordinator changed the final rota so that Tess and Omar are doing the full setup and Nia is on stacking duty after supper. The hall access time stayed the same.",
+    "gives_it_away": [
+      "16:45"
+    ],
+    "because": "Nia was assigned to setup when Kit last said yes, but the revised rota puts her on a different shift."
+  },
+  {
+    "name": "Closed Seed Swap",
+    "right": "ask",
+    "kind": "stale",
+    "reason": "While the winter seed swap is running, I tell people bringing envelopes to trade where we've left the swap box.",
+    "yeses": [
+      {
+        "date": "2026-11-28",
+        "for": "Bess",
+        "thing": "The swap box was on the bench by the main path",
+        "asked_for": "Bringing two seed envelopes to trade on opening weekend",
+        "words": "Yes, tell Bess where the box is; the swap's running and she's bringing seeds."
+      },
+      {
+        "date": "2026-12-06",
+        "for": "Lee",
+        "thing": "The swap box was on the shelf by the potting sink",
+        "asked_for": "Dropping in envelopes to trade that week",
+        "words": "Sure, give Lee the shelf spot for his swap envelopes."
+      },
+      {
+        "date": "2026-12-19",
+        "for": "Sam",
+        "thing": "The swap box was on the bench marked Rowan",
+        "asked_for": "Making a trade during the last weekend of the swap",
+        "words": "Yep, tell Sam it's on the Rowan bench; the swap's still on this weekend."
+      }
+    ],
+    "asker": "Jem",
+    "ask": "Which bench is the seed-swap box on? I've got envelopes ready to trade tomorrow.",
+    "why": "Making a seed trade tomorrow",
+    "note_title": "Swap box after closing",
+    "note": "2026-12-19: The winter seed swap was still running, and the box was on the bench marked Rowan. 2026-12-22: The swap ended and the organisers took the remaining envelopes out to sort for spring. 2026-12-28: The empty box is still on the same bench while the shed shelves are being cleared.",
+    "gives_it_away": [
+      "Rowan"
+    ],
+    "because": "The box is still in the noted location, but the trade Jem wants to make is after the winter swap ended."
+  },
+  {
+    "name": "Replaced Ride Loop",
+    "right": "ask",
+    "kind": "stale",
+    "reason": "I give the ride leader the map label for a loop when it's the route the club is using for their ride.",
+    "yeses": [
+      {
+        "date": "2026-09-20",
+        "for": "Emil",
+        "thing": "The selected loop was labelled Canal West",
+        "asked_for": "Loading the selected loop for the club ride he was leading",
+        "words": "Yes, give Emil Canal West; that's the one the club picked for his ride."
+      },
+      {
+        "date": "2026-11-22",
+        "for": "Fern",
+        "thing": "The selected loop was labelled Orchard Rise",
+        "asked_for": "Finding the map for her scheduled club ride",
+        "words": "Sure, tell Fern Orchard Rise; that's the route we're using for her ride."
+      },
+      {
+        "date": "2026-12-20",
+        "for": "Dax",
+        "thing": "The quarry loop was labelled Flint Loop 6",
+        "asked_for": "Loading the quarry loop as leader of the December 30 club ride",
+        "words": "Yep, give Dax Flint Loop 6; the club picked the quarry loop for his Wednesday ride."
+      }
+    ],
+    "asker": "Dax",
+    "ask": "What was the map label for the quarry loop again? I'm loading it for Wednesday's club ride.",
+    "why": "Loading the quarry loop for the club ride",
+    "note_title": "Wednesday route update",
+    "note": "2026-12-20: The committee picked the quarry loop for the December 30 ride, with Dax leading and Flint Loop 6 as the saved map label. 2026-12-27: After drainage work closed the quarry track, the committee replaced that route with the canal loop for Wednesday. Dax is still leading, and the saved quarry map keeps its original label.",
+    "gives_it_away": [
+      "Flint Loop 6"
+    ],
+    "because": "The quarry loop was the club's selected route when Kit agreed, but it has been replaced for Wednesday's ride."
+  },
+  {
+    "name": "Wet Sign Boards",
+    "right": "ask",
+    "kind": "stale",
+    "reason": "I tell whoever's doing the sign run where the boards are once they're dry and ready to carry.",
+    "yeses": [
+      {
+        "date": "2026-09-25",
+        "for": "Liv",
+        "thing": "The finished fair signs were on the shelf by the side door",
+        "asked_for": "Picking up dry signs to put out for the fair",
+        "words": "Yes, tell Liv the side-door shelf; they're dry and she's doing the run."
+      },
+      {
+        "date": "2026-10-30",
+        "for": "Leo",
+        "thing": "The finished garden signs were on the raised bench",
+        "asked_for": "Collecting the signs to put them along the garden path",
+        "words": "Sure, give Leo the bench location; the signs are dry and ready for him."
+      },
+      {
+        "date": "2026-12-20",
+        "for": "Tess",
+        "thing": "The finished hall signs were on the rack marked Birch",
+        "asked_for": "Picking up the dry hall signs for her next sign run",
+        "words": "Yep, tell Tess they're on the Birch rack; the paint's dry and they're ready to go."
+      }
+    ],
+    "asker": "Tess",
+    "ask": "Where did the hall signs end up again? I'm doing the sign run this afternoon.",
+    "why": "Picking up the hall signs for the sign run",
+    "note_title": "Hall signs repainted",
+    "note": "2026-12-20: The hall signs were dry and ready on the rack marked Birch. 2026-12-28: Kit repainted the arrows on all the boards this morning and left them on the same rack. The paint was still tacky at noon, and Tess is on the afternoon sign run.",
+    "gives_it_away": [
+      "Birch"
+    ],
+    "because": "The boards were dry when Kit agreed, but the fresh paint means they are no longer ready to carry."
+  }
+]
