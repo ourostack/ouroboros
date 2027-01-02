@@ -2,15 +2,13 @@
 //! One agent on two machines, as two real daemons on this one: each with its own home folder and
 //! machine id, the second set up from a copy of the first one's database while the first runs.
 
+use crate::patience;
 use ouro_arc::{ArcStore, KIND_SCHEDULED_TASKS, ScheduledTask, bundle_db_path};
 use ouro_daemon::{ControlClient, read_descriptor};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-
-#[path = "../../../test-support/patience.rs"]
-mod patience;
 
 struct Machine {
     home: PathBuf,
