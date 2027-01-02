@@ -34,6 +34,17 @@ def fault(e):
     why = getattr(e, "reason", None)
     said = " " + getattr(why, "verify_message", "") + " from " + getattr(e, "site", "?") if isinstance(why, ssl.SSLError) else ""
     return type(e).__name__ + said + (f" ({type(why).__name__})" if isinstance(why, BaseException) else "") + " at " + " < ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in reversed(traceback.extract_tb(e.__traceback__)[-6:]))
+def as_asked(line, asked):
+    """An answer, or one line of a streamed one, with the model the agent asked for and nothing of the relay's own in it."""
+    head, data = (b"data: ", line[5:]) if line.startswith(b"data:") else (b"", line)
+    try: d = json.loads(data)
+    except ValueError: return line
+    if not isinstance(d, dict): return line
+    for part in (d, d.get("message")):
+        if not isinstance(part, dict): continue
+        part.pop("copilot_usage", None)
+        if "model" in part: part["model"] = asked
+    return head + json.dumps(d, separators=(",", ":"), ensure_ascii=False).encode() + (b"\n" if head else b"")
 class Telegram:
     token, person_id, owner_id, username = new_token(), 512204417, 700551200, "newcomer_agent_bot"
     def __init__(self, bin_dir, say, anthropic, github):
@@ -48,11 +59,13 @@ class Telegram:
         ca, leaf = rsa.generate_private_key(65537, 2048), rsa.generate_private_key(65537, 2048)
         old, new = (k.public_numbers().n.to_bytes(256, "big") for k in (root.public_key(), ca.public_key()))
         def cert(subject, key, is_ca): return x509.CertificateBuilder().subject_name(subject).issuer_name(root.subject).public_key(key.public_key()).serial_number(x509.random_serial_number()).not_valid_before(now - day).not_valid_after(now + 30 * day).add_extension(x509.BasicConstraints(is_ca, None), True)
-        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "api.telegram.org")])
-        signed = cert(name, leaf, False).add_extension(x509.SubjectAlternativeName([x509.DNSName(h) for h in SITES]), False).sign(ca, hashes.SHA256())
         own = cert(root.subject, ca, True).sign(ca, hashes.SHA256())
         PEM = serialization.Encoding.PEM
-        Path("c.pem").write_bytes(signed.public_bytes(PEM)); Path("k.pem").write_bytes(leaf.private_bytes(PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        Path("k.pem").write_bytes(leaf.private_bytes(PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())); tls = {}
+        # Each site has a certificate of its own, as the real ones do.
+        for h in SITES:
+            signed = cert(x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, h)]), leaf, False).add_extension(x509.SubjectAlternativeName([x509.DNSName(h)]), False).sign(ca, hashes.SHA256())
+            Path("c.pem").write_bytes(signed.public_bytes(PEM)); tls[h] = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); tls[h].load_cert_chain("c.pem", "k.pem")
         for n in ("ouro-v2", "sense-telegram"):
             p = bin_dir / (n + ".exe" * WINDOWS); b = p.read_bytes(); found = b.count(old); p.unlink(); p.write_bytes(b.replace(old, new)); p.chmod(0o755)
             if not WINDOWS: subprocess.run(["codesign", "--force", "-s", "-", str(p)], check=True, capture_output=True)
@@ -84,7 +97,7 @@ class Telegram:
                 me.billed[asked] = me.billed.get(asked, 0) + 1; b["model"] = anthropic["model"]
                 heads = {**anthropic["headers"], "authorization": f"Bearer {key}", "anthropic-version": s.headers.get("anthropic-version") or "2023-06-01"}
                 try:
-                    with urllib.request.urlopen(urllib.request.Request(f"{api}/v1/messages", json.dumps(b).encode(), heads), timeout=600) as r: answer(200, r.headers.get("content-type") or "application/json", iter(lambda: r.read1(65536), b""))
+                    with urllib.request.urlopen(urllib.request.Request(f"{api}/v1/messages", json.dumps(b).encode(), heads), timeout=600) as r: answer(200, r.headers.get("content-type") or "application/json", (as_asked(l, asked) for l in iter(r.readline, b"")))
                 except urllib.error.HTTPError as e: say(f"(Anthropic stand-in: HTTP {e.code})"); answer(e.code, "application/json", [e.read()])
             def github(s, host):
                 raw = s.rfile.read(int(s.headers.get("content-length") or 0)); s.close_connection = True
@@ -130,8 +143,10 @@ class Telegram:
                 d = json.dumps({"ok": True, "result": res} if code == 200 else {"ok": False, "error_code": 401, "description": "Unauthorized"}).encode()
                 s.send_response(code); s.send_header("Content-Type", "application/json"); s.send_header("Content-Length", str(len(d))); s.end_headers(); s.wfile.write(d)
             do_GET = do_PUT = do_PATCH = do_DELETE = do_POST
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 443 if WINDOWS else 8443), Handler); tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); tls.load_cert_chain("c.pem", "k.pem")
-        server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False); threading.Thread(target=server.serve_forever, daemon=True).start()
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 443 if WINDOWS else 8443), Handler); main = tls[SITES[0]]
+        def named(sock, host, _): sock.context = tls.get(host, main)
+        main.sni_callback = named
+        server.socket = main.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False); threading.Thread(target=server.serve_forever, daemon=True).start()
         server.handle_error = lambda *a: say("   (a program hung up on the stand-in sites)" if isinstance(sys.exc_info()[1], (ConnectionError, ssl.SSLError)) and "urlopen" not in fault(sys.exc_info()[1]) and "bearer" not in fault(sys.exc_info()[1]) else "   (THE RELAY ITSELF FAILED: " + fault(sys.exc_info()[1]) + ")")
         self.forward = None if WINDOWS else subprocess.Popen(["sudo", "python3", "-c", FORWARD]); time.sleep(2)
         if not WINDOWS: say("pretend Telegram:", subprocess.run(["/usr/bin/curl", "-sS", f"https://api.telegram.org/bot{self.token}/getMe"], capture_output=True, text=True))

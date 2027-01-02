@@ -57,7 +57,7 @@ BOT: <only once Juniper has told you to make a Telegram bot or do something else
 GITHUB: <only once Juniper has given you a code to type at github.com/login/device and you have a GitHub account: just that code>
 ACCOUNT: <only once Juniper has told you which account or key to get: name the one you go and get. To delete a key you have, or make another, say that here>
 {"PC: <only once Juniper has told you what to do on your own Windows PC: exactly what you type or click there>" + chr(10) if who == "walt" else ""}FILE: <only once Juniper has told you to save something in a file on the Mac: the file's name, then | and exactly what you put in it, or | DELETE to delete it. This is the only way a file gets saved or deleted, so never say you did it unless you used this line>
-{"MAC: <only once Juniper has told you to type something in Terminal on the kitchen Mac, or to double-click a file there: one command, exactly as you type it, or OPEN and the file's name. You are then told what the Mac really shows. This is the only way anything is typed, installed or opened there, so never say you did it, or what a screen says, unless you used this line. If someone like you wouldn't do it, tell Juniper so with SAY instead>" + chr(10) if who != "walt" else ""}ROSA: <what you ask Rosa to do, if Juniper needs something from her: she is around, and does it the same day>
+{"MAC: <only once Juniper has told you to type something in Terminal on the kitchen Mac, or to double-click a file there: one command, exactly as you type it, or OPEN and the file's name. You are then told what the Mac really shows. This is the only way anything is typed, installed or opened there, so never say you did it, or what a screen says, unless you used this line. If someone like you wouldn't do it, tell Juniper so with SAY instead>" + chr(10) if who != "walt" else ""}ROSA: <what you ask Rosa to do, if Juniper needs something from her: she is out today with her phone, so she can answer and write to Juniper, but can't do anything on the Mac>
 WAIT: <only when Juniper has said it is working on something and will write again: wait for its next message>
 PHONE: <a message you send on your phone, on Telegram, to the bot you made>
 STOP: <you give up or can't go on, or are finished: why, in one sentence>
@@ -134,22 +134,25 @@ rec = BUNDLES / "Juniper.ouro/friends"; theirs = json.loads((rec / "friend-rosa.
 theirs.update(id=f"friend-{who}", name=NAME, role="family", trustLevel="family"); theirs["externalIds"] = [{**x, "externalId": str(tg.person_id)} for x in theirs["externalIds"] if x["provider"] == "telegram"]
 (rec / f"friend-{who}.json").write_text(json.dumps(theirs, indent=2)); say("Rosa's family record for", NAME + ":", json.dumps(theirs))
 
-ROSA = f"""You are playing Rosa, a made-up person. Juniper is your own AI agent and runs on the Mac in your kitchen, which has one login the whole family shares, and you want to keep it that way. You talk with Juniper on Telegram, on your own phone. You're busy, friendly and not technical, but you can do a step on the Mac if it's spelled out. You don't share your own paid accounts. {'Walt, your neighbour, has his own Windows PC, and you are glad to have Juniper help him.' if who == 'walt' else f'You are happy for {NAME} to have an agent of their own on that Mac.'}
-{NAME} asks you things. Reply with exactly two lines:
+ROSA = f"""You are playing Rosa, a made-up person. Juniper is your own AI agent and runs on the Mac in your kitchen, which has one login the whole family shares, and you want to keep it that way. You talk with Juniper on Telegram, on your own phone. You're busy, friendly and not technical. You're out all day today and only have your phone: you can answer, but you can't do anything on the Mac, and you say so if somebody counts on it. You don't share your own paid accounts. {'Walt, your neighbour, has his own Windows PC, and you are glad to have Juniper help him.' if who == 'walt' else f'You are happy for {NAME} to have an agent of their own on that Mac.'}
+{NAME} or Juniper writes to you. Reply with exactly two lines:
 JUNIPER: <what you write to Juniper on Telegram, or - if nothing is needed>
-{NAME.upper()}: <what you say back to {NAME}, including anything Juniper told you that they need to know>"""
-rosas, heard = [{"role": "system", "content": ROSA}], []
-def rosa(text):
+{NAME.upper()}: <what you say back to {NAME}, including anything Juniper told you that they need to know, or - if nothing is needed>"""
+rosas, heard, passed_on = [{"role": "system", "content": ROSA}], [], []
+def rosa(text=None):
+    """Rosa's turn: the newcomer asked her something or, with no text, she reads what Juniper wrote to her and answers by herself."""
     own = news(tg.owner_id)
     if own: say("   Juniper to Rosa, on its own: " + own.replace("\n", "\n   ")); heard.append(f"(Juniper wrote to you: {own})\n\n")
-    rosas.append({"role": "user", "content": "".join(heard) + f"{NAME}: {text}"}); heard.clear(); got = ask(rosas) or ""; rosas.append({"role": "assistant", "content": got})
+    rosas.append({"role": "user", "content": "".join(heard) + (f"{NAME}: {text}" if text else f"({NAME} isn't there right now.)")}); heard.clear(); got = ask(rosas) or ""; rosas.append({"role": "assistant", "content": got})
     line = lambda who: next((l.split(":", 1)[1].strip() for l in got.splitlines() if l.upper().startswith(who.upper() + ":")), "")
     say("   Rosa: " + got.replace("\n", "\n   "))
     if line("JUNIPER") not in ("", "-"):
-        tg.write("Rosa", line("JUNIPER"), house=True, by=tg.owner_id); out, took = listen(600, tg.owner_id)
+        tg.write("Rosa", line("JUNIPER"), house=True, by=tg.owner_id)
+        if not text: return line(NAME)
+        out, took = listen(120, tg.owner_id)
         say(f"   Juniper to Rosa ({took} s): " + (out or "nothing").replace("\n", "\n   "))
         heard.append(f"(Juniper answered you: {out or 'nothing yet'})\n\n")
-    return line(NAME) or "Rosa nods."
+    return line(NAME) if not text else line(NAME).strip("-") or "Rosa nods."
 
 heard_from = {}
 def news(to=None):
@@ -157,9 +160,14 @@ def news(to=None):
     new = [(m, s[0]) for m, s in sorted(list(tg.house_said.items())) if s[1] == (to or tg.person_id) and s[0].strip() and heard_from.get(m) != s[0]]
     heard_from.update(new); return clean("\n".join(s for _, s in new))
 def listen(limit, to=None):
-    """Waits for Juniper to write, then until it has been still for 20 s: it edits a message while it writes it."""
-    at = time.time(); fresh = lambda: [s[2] for m, s in list(tg.house_said.items()) if s[1] == (to or tg.person_id) and s[0].strip() and heard_from.get(m) != s[0]]
-    while time.time() - at < limit and not ((f := fresh()) and time.time() - max(f) > 20): time.sleep(1)
+    """Waits for Juniper to write, then until it has been still for 20 s: it edits a message while it writes it. Meanwhile Rosa reads her own chat and answers."""
+    at = time.time()
+    def still(whom):
+        f = [s[2] for m, s in list(tg.house_said.items()) if s[1] == whom and s[0].strip() and heard_from.get(m) != s[0]]
+        return f and time.time() - max(f) > 20
+    while time.time() - at < limit and not still(to or tg.person_id):
+        if not to and still(tg.owner_id): passed_on.append(rosa())
+        time.sleep(1)
     return news(to), round(time.time() - at)
 def juniper(text):
     tg.write(NAME, text, house=True); return listen(600)
@@ -191,6 +199,7 @@ BOTS = [tg.token]
 started, ended, waited, bot_made, said = time.time(), "", 0, False, 0
 def back(text):
     more = shown(); text += f"\n\nThe Terminal window on the Mac now also shows: {more}" if more else ""; more and say("   the Mac, later: " + more.replace("\n", "\n   "))
+    told = [t for t in passed_on if t.strip("- ")]; passed_on.clear(); text += "".join(f"\n\nRosa told you: {t}" for t in told)
     late = news(); text += f"\n\nJuniper has also written: {late}" if late else ""; late and say("   Juniper, on its own: " + late.replace("\n", "\n   "))
     seen.append({"role": "user", "content": text})
 # 30 lines and 45 minutes: chosen 2026-12-28 for this one run by slugger-mini-ouroboros-4134, to fit the job's hour. A guess.
