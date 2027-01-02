@@ -140,24 +140,34 @@ fn main() {
                     self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
 
     @unittest.skipUnless(sys.platform == "darwin", "Exercises the Mac queue's native startup gate")
-    def test_the_mac_queue_starts_every_program_and_rejects_a_wrong_identity(self):
+    def test_the_mac_queue_starts_every_program_and_rejects_a_wrong_identity_or_missing_notes(self):
         ahead = Path(__file__).with_name("release_ahead_macos.sh").read_text()
         gate = "verify() {" + ahead.split("\nverify() {", 1)[1].split("\n}\n", 1)[0] + '\n}\nverify "$OUT"'
         commit = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
         for name in NAMES:
             self.binary(name).with_suffix(".reply").write_text(f"{name} {VERSION} ({commit})")
         env = dict(os.environ, OUT=str(self.directory), OURO_V2_VERSION=VERSION)
-        for accepted in (True, False):
-            with self.subTest(accepted=accepted):
-                if not accepted:
-                    self.binary("sense-mail").with_suffix(".reply").write_text(f"other {VERSION} ({commit})")
-                result = subprocess.run(
-                    ["bash", "-e", "-o", "pipefail", "-c", gate],
-                    cwd=Path(__file__).parents[2], env=env, capture_output=True, text=True, timeout=30,
-                )
-                self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
-                if not accepted:
-                    self.assertIn("sense-mail", result.stderr)
+
+        def verify():
+            return subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", gate],
+                cwd=Path(__file__).parents[2], env=env, capture_output=True, text=True, timeout=30,
+            )
+
+        result = verify()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("ouro-v2 carries no change notes", result.stderr)
+
+        # A real ouro-v2 has its change notes compiled in.
+        with self.binary("ouro-v2").open("ab") as program:
+            program.write(f'"version": "{VERSION}"'.encode())
+        result = verify()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        self.binary("sense-mail").with_suffix(".reply").write_text(f"other {VERSION} ({commit})")
+        result = verify()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("sense-mail", result.stderr)
 
 
 if __name__ == "__main__":
