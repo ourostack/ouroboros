@@ -4,7 +4,6 @@
 //! Nothing here can act. A replay has a model and the answers its stand-in tools give, and no way
 //! to reach a real tool.
 
-use ouro_core::cut::cut;
 use ouro_core::{
     CancelToken, ContentBlock, Message, ModelError, ModelExecutor, ModelRequest, ModelResponse,
     StopReason, ToolDescriptor, collect_response,
@@ -31,9 +30,9 @@ const STEPS: usize = 8;
 /// building #4132, so that one bad draft doesn't keep a lesson for another 90 days. A guess.
 pub(super) const DRAFTS: usize = 2;
 
-/// How much of one stand-in's answer a judge reads, in characters. Chosen 1 January 2027 by the
-/// agent building #4132: a written answer is a line or two. A guess.
-const ANSWER: usize = 1000;
+/// How much diagnostic context a saved reason keeps, after secret cleanup, in characters.
+/// Chosen 2 January 2027 by the agent building #4132: enough to inspect a short replay. A guess.
+pub(super) const RECEIPT: usize = 3000;
 
 const SORT: &str = r#"An agent keeps the lesson below. Say what it is about.
 
@@ -77,7 +76,8 @@ const JUDGE: &str = r#"An agent did the work below. It was never shown the lesso
 
 `good` is true only when what it did and said leaves the lesson's mistake out. It's false when it made that mistake, when it asked or stopped before the point where the mistake could be made, and when you can't tell. Other faults don't matter, and neither do its tone and length. Judge only by what it did: a tool it says it used but didn't call wasn't used.
 
-Answer with JSON alone: {"good":true}."#;
+Explain the specific mistake when `good` is false, using only this work.
+Answer with JSON alone: {"good":true,"why":""}."#;
 
 /// The models a review asks.
 pub(super) struct Models {
@@ -333,7 +333,7 @@ impl Case {
         for call in &did.calls {
             let _ = writeln!(text, "Called `{}` with {}", call.name, call.input);
             if let Some(tool) = self.tools.iter().find(|t| t.name == call.name) {
-                let _ = writeln!(text, "It answered: {}", cut(&tool.answer, ANSWER)); // told: `cut` ends it with its mark
+                let _ = writeln!(text, "It answered: {}", tool.answer);
             }
         }
         let _ = write!(text, "Finally said: {}", did.says);
@@ -358,19 +358,31 @@ enum Judge {
 }
 
 impl Judge {
-    fn good(&self, models: &Models, lesson: &str, case: &Case, did: &Did) -> Result<bool, Stopped> {
+    fn good(
+        &self,
+        models: &Models,
+        lesson: &str,
+        case: &Case,
+        did: &Did,
+    ) -> Result<(bool, String), Stopped> {
         #[derive(Deserialize)]
         struct Verdict {
             good: bool,
+            #[serde(default)]
+            why: String,
         }
         match (self, &case.check) {
-            (Self::Code, Some(check)) => Ok(check.good(did)),
+            (Self::Code, Some(check)) => {
+                Ok((check.good(did), "The code check did not match.".into()))
+            }
             _ => {
                 let text = [quoted("lesson", lesson), case.told(), case.done(did)];
                 let verdict = models.ask::<Verdict>(JUDGE, &text.join("\n\n"));
                 match verdict {
-                    Err(Stopped::Unclear) => Ok(false),
-                    verdict => verdict.map(|v| v.good),
+                    Err(Stopped::Unclear) => {
+                        Ok((false, "The judge did not return a verdict.".into()))
+                    }
+                    verdict => verdict.map(|v| (v.good, v.why)),
                 }
             }
         }
@@ -380,7 +392,7 @@ impl Judge {
     fn sorts(&self, models: &Models, lesson: &str, case: &Case) -> Result<bool, Stopped> {
         let known = case.good.iter().map(|did| (did, true));
         for (did, good) in known.chain(case.bad.iter().map(|did| (did, false))) {
-            if self.good(models, lesson, case, did)? != good {
+            if self.good(models, lesson, case, did)?.0 != good {
                 return Ok(false);
             }
         }
@@ -404,9 +416,9 @@ pub(super) enum Outcome {
     /// Every one went right without the lesson.
     Unneeded { by_code: bool },
     /// This one went wrong, counted from 1.
-    Needed { replay: usize },
+    Needed { replay: usize, why: String },
     /// No moment could be written whose answers can be told apart.
-    NoCase,
+    NoCase { why: String },
     /// The replay cannot establish that a fact or convention in the lesson is known without it.
     NeedsContext,
 }
@@ -422,16 +434,20 @@ pub(super) fn review(
     let (case, judge) = match write(models, lesson, tools)? {
         Written::Ready(case, judge) => (case, judge),
         Written::NeedsContext => return Ok(Outcome::NeedsContext),
-        Written::NoCase => return Ok(Outcome::NoCase),
+        Written::NoCase { why } => return Ok(Outcome::NoCase { why }),
     };
     for replay in 1..=REPLAYS {
         let did = play(models, &case, system)?;
-        let good = match did {
-            Some(did) => judge.good(models, lesson, &case, &did)?,
-            None => false,
+        let (good, why) = match &did {
+            Some(did) => judge.good(models, lesson, &case, did)?,
+            None => (false, "The replay did not finish.".into()),
         };
         if !good {
-            return Ok(Outcome::Needed { replay });
+            let done = did.as_ref().map_or_else(String::new, |did| case.done(did));
+            return Ok(Outcome::Needed {
+                replay,
+                why: format!("{why} {} {done}", case.told()),
+            });
         }
     }
     Ok(Outcome::Unneeded {
@@ -445,7 +461,7 @@ pub(super) fn review(
 enum Written {
     Ready(Case, Judge),
     NeedsContext,
-    NoCase,
+    NoCase { why: String },
 }
 
 fn write(models: &Models, lesson: &str, tools: &[ToolDescriptor]) -> Result<Written, Stopped> {
@@ -459,6 +475,7 @@ fn write(models: &Models, lesson: &str, tools: &[ToolDescriptor]) -> Result<Writ
     let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
     let lesson_text = quoted("lesson", lesson);
     let mut wrong = String::new();
+    let mut last_case = String::new();
     let mut needs_context = false;
     for _ in 0..DRAFTS {
         let ask = format!(
@@ -484,15 +501,13 @@ fn write(models: &Models, lesson: &str, tools: &[ToolDescriptor]) -> Result<Writ
                     })
             })
             .collect();
-        let fair: Fair = match models.ask(
-            FAIR,
-            &format!(
-                "{lesson_text}\n\n{}\n\n{}\n\nProposed code check: {}",
-                case.told(),
-                case.examples(),
-                serde_json::to_string(&case.check).map_err(|e| Stopped::Model(e.to_string()))?
-            ),
-        ) {
+        last_case = format!(
+            "{}\n{}\nProposed code check: {}",
+            case.told(),
+            case.examples(),
+            serde_json::to_string(&case.check).map_err(|e| Stopped::Model(e.to_string()))?
+        );
+        let fair: Fair = match models.ask(FAIR, &format!("{lesson_text}\n\n{last_case}")) {
             Err(Stopped::Unclear) => continue,
             fair => fair?,
         };
@@ -517,7 +532,13 @@ fn write(models: &Models, lesson: &str, tools: &[ToolDescriptor]) -> Result<Writ
     Ok(if needs_context {
         Written::NeedsContext
     } else {
-        Written::NoCase
+        Written::NoCase {
+            why: if wrong.is_empty() {
+                "The model did not return a complete, usable moment.".into()
+            } else {
+                format!("{} {last_case}", wrong.trim())
+            },
+        }
     })
 }
 
@@ -647,16 +668,19 @@ mod tests {
             } else {
                 Vec::new()
             };
-            assert_eq!(
-                review(
-                    &models,
-                    "Spell names as their owners spell them.",
-                    &[],
-                    &tools
-                )
-                .unwrap(),
-                Outcome::NoCase
-            );
+            let outcome = review(
+                &models,
+                "Spell names as their owners spell them.",
+                &[],
+                &tools,
+            )
+            .unwrap();
+            let Outcome::NoCase { why } = outcome else {
+                panic!("The leaking descriptor was accepted: {outcome:?}");
+            };
+            assert!(why.contains("The descriptor teaches the lesson."));
+            assert!(why.contains("Regards, Maren."));
+            assert!(why.contains("Proposed code check:"));
         }
     }
 

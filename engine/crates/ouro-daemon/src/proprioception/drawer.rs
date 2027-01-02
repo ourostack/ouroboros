@@ -335,18 +335,22 @@ fn with(page: &str, heading: &str, text: &str) -> String {
 /// Writes all of `text` to `path` or nothing.
 fn write(root: &Path, path: &Path, text: &str) -> std::io::Result<()> {
     ouro_arc::with_hidden_history(&root.join("state"), text, |hidden| {
-        let dir = path.parent().unwrap_or(path);
-        std::fs::create_dir_all(dir)?;
-        let mut new = tempfile::NamedTempFile::new_in(dir)?;
-        new.write_all(hidden.as_bytes())?;
-        if let Ok(old) = std::fs::metadata(path) {
-            new.as_file().set_permissions(old.permissions())?;
-        }
-        new.as_file().sync_all()?;
-        new.persist(path)?;
-        Ok(())
+        write_hidden(path, hidden)
     })
     .map_err(std::io::Error::other)?
+}
+
+fn write_hidden(path: &Path, hidden: &str) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(path);
+    std::fs::create_dir_all(dir)?;
+    let mut new = tempfile::NamedTempFile::new_in(dir)?;
+    new.write_all(hidden.as_bytes())?;
+    if let Ok(old) = std::fs::metadata(path) {
+        new.as_file().set_permissions(old.permissions())?;
+    }
+    new.as_file().sync_all()?;
+    new.persist(path)?;
+    Ok(())
 }
 
 fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -374,8 +378,19 @@ fn records(root: &Path, from: From) -> BTreeMap<String, Record> {
 }
 
 fn put(root: &Path, from: From, id: &str, record: &Record) -> Result<(), String> {
-    save(root, &from.records(root).join(format!("{id}.json")), record)
-        .map_err(|e| format!("Could not write down what became of a lesson: {e}"))
+    let text = serde_json::to_string(record).map_err(|e| e.to_string())?;
+    ouro_arc::with_hidden_history(&root.join("state"), &text, |hidden| {
+        let mut record: Record = serde_json::from_str(hidden)?;
+        record.why = ouro_core::cut::cut(&record.why, replay::RECEIPT); // told: the saved reason carries its cut mark
+        write_hidden(
+            &from.records(root).join(format!("{id}.json")),
+            &format!("{}\n", serde_json::to_string_pretty(&record)?),
+        )
+    })
+    .map_err(|e| format!("Could not write down what became of a lesson: {e}"))
+    .and_then(|saved| {
+        saved.map_err(|e| format!("Could not write down what became of a lesson: {e}"))
+    })
 }
 
 fn tacit(root: &Path) -> Result<String, String> {
@@ -920,9 +935,9 @@ impl Daemon {
                 ),
                 protected,
             )),
-            Ok(Outcome::Needed { replay }) => Ok(record(
+            Ok(Outcome::Needed { replay, why }) => Ok(record(
                 State::Kept,
-                &format!("Replay {replay} without it went wrong."),
+                &format!("Replay {replay} without it went wrong. {why}"),
                 protected,
             )),
             Ok(Outcome::NeedsContext) => Ok(record(
@@ -930,7 +945,12 @@ impl Daemon {
                 "The right action needs a fact or convention the replay cannot establish without this lesson.",
                 protected,
             )),
-            Ok(Outcome::NoCase) | Err(Stopped::Unclear) => Ok(record(
+            Ok(Outcome::NoCase { why }) => Ok(record(
+                State::Kept,
+                &format!("No moment could be written that shows whether it is needed. {why}"),
+                protected,
+            )),
+            Err(Stopped::Unclear) => Ok(record(
                 State::Kept,
                 "No moment could be written that shows whether it is needed.",
                 protected,

@@ -483,6 +483,20 @@ fn one_persons_ruling_moves_to_the_note_about_them() {
 }
 
 #[test]
+fn a_failed_replay_keeps_the_work_that_explains_its_verdict() {
+    let pip = Pip::new(&LESSONS[..1]);
+    pip.model.needs.lock().unwrap().insert(LESSONS[0]);
+    pip.try_all();
+    let record = records(pip.root(), From::Tacit)
+        .remove(&id_of(&format!("- {}", LESSONS[0])))
+        .unwrap();
+    assert!(record.why.contains("Replay 1"));
+    assert!(record.why.contains("Moment 0"));
+    assert!(record.why.contains("went wrong"));
+    assert!(pip.page().contains(LESSONS[0]));
+}
+
+#[test]
 fn a_lesson_that_was_never_right_goes_and_that_is_said() {
     let pip = Pip::new(&LESSONS[..3]);
     pip.model.needs.lock().unwrap().extend(&LESSONS[..3]);
@@ -703,7 +717,8 @@ fn a_fresh_review_cannot_republish_a_secret_after_its_copies_are_hidden() {
     let text = format!("The guest's phrase is {secret}.");
     let pip = Pip::new(&[&text]);
     let lesson = in_tacit(pip.root()).pop().unwrap();
-    let mut review = Record::of(&lesson, State::Kept, "a local convention", NOON);
+    let why = format!("{} {secret}", "x".repeat(replay::RECEIPT - 16));
+    let mut review = Record::of(&lesson, State::Kept, &why, NOON);
     review.protected = Some(false);
     let store = pip.daemon.arc_store().unwrap();
     ouro_sense_host::chat_secrets::keep(
@@ -722,6 +737,7 @@ fn a_fresh_review_cannot_republish_a_secret_after_its_copies_are_hidden() {
         .join(format!("{}.json", lesson.id));
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(!saved.contains(secret), "{saved}");
+    assert!(!saved.contains("fictional rose"), "{saved}");
     assert!(saved.contains("[REDACTED:chat-secrets/"), "{saved}");
 
     bring_back(

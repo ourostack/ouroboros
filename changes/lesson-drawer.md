@@ -4,3 +4,5 @@ A lesson whose mistake comes back twice says that it isn't working. One that was
 Replays keep a lesson when it supplies a local fact or convention, even if a made-up task supplies that fact too. Their examples and every tool description and input schema get a separate reading before a judge is calibrated. An incomplete first task gets another draft instead of treating missing source material as proof that a general skill must stay. Money, destructive actions and private records remain protected. The fictional trial checks the actual drawer, restoration and a never-right lesson as well as each keep-or-remove decision.
 
 Once a secret has been captured and hidden, an earlier lesson review cannot write it back into the drawer, a restored lesson, a person's note or the diary.
+
+When a replay fails, its saved reason now includes the bounded fictional task, what the agent did and the judge's explanation. An unusable task keeps the reason it was rejected instead of hiding why the lesson stayed.
