@@ -757,7 +757,7 @@ impl CopilotProvider {
         call.report().response(
             value["id"].as_str(),
             value["model"].as_str(),
-            responses::ResponsesDecoder::usage(&value["usage"]),
+            responses::ResponsesDecoder::reported_usage(&value["usage"]),
         );
         Ok(parse_copilot_search(&value, max_results))
     }
