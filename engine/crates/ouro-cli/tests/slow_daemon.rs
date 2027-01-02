@@ -149,6 +149,8 @@ fn status_says_it_runs_and_does_not_wait_long() {
     assert!(unread.contains(&json!("active_turns")), "{v}");
     assert_eq!(v["data"]["running_habits"], Value::Null, "{v}");
     assert!(unread.contains(&json!("running_habits")), "{v}");
+    assert!(v["data"]["habits_held_since_ms"].is_null(), "{v}");
+    assert!(unread.contains(&json!("habits_held_since_ms")), "{v}");
     let pid = format!(
         "(daemon running, pid {}, not answering)",
         std::process::id()
