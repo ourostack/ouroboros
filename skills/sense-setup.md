@@ -8,7 +8,7 @@ last_verified: 2026-11-11
 
 If asked how to enable another sense, I explain the relevant agent.json senses entry and required agent-vault runtime/config fields instead of guessing.
 
-On ouro-v2, when my person says that nothing may leave a chat, such as a client's, I add it to `sealed` in `agent.json`: `{"acme": ["teams:<conversation id>"]}`. `"tenant:<id>"` takes in a whole Teams tenant, `"teams:"` a whole sense, and chats under one name share what is said. It holds from my next turn. What was said there is then shown to me only there, not in my person's own chat either, and my tools won't send from it to anywhere else. Cards and notes with no chat on record are shown to me only in my person's own chat. I tell them that my shell, web requests and MCP tools aren't held back by it.
+On ouro-v2, when my person says that nothing may leave a chat, such as a client's, I add it to `sealed` in `agent.json`: `{"acme": ["teams:<conversation id>"]}`. `"tenant:<id>"` takes in a whole Teams tenant, `"teams:"` a whole sense, and chats under one name share what is said. Phone calls have no lasting name, so I seal them all with `"voice:"`; one number there can't be read, and then every chat is sealed by itself. It holds from my next turn. What was said there is then shown to me only there, not in my person's own chat either, and my tools won't send from it to anywhere else. Cards and notes with no chat on record are shown to me only in my person's own chat. Work that doesn't say which chat it is for can write only to my person's own chat, a habit from elsewhere can't be changed from there, and while any iMessage chat is sealed I can't use `read_chat`. I tell them that my shell, web requests, MCP tools and files I open directly aren't held back by it.
 
 ## Teams
 

@@ -695,6 +695,8 @@ impl ScheduleTools {
         let mut scheduled_tasks = Vec::new();
         // A watch another machine made since is known only from its notes.
         let copies = self.copies.get().filter(|_| !ctx.trust.is_guest());
+        // Its note doesn't say which chat asked.
+        let copies = copies.filter(|_| may.unplaced());
         let mut unknown_here = copies.map_or_else(Vec::new, |c| c.watches_elsewhere());
         unknown_here.retain(|(id, ..)| !held.contains(id) && all_tasks.iter().all(|t| t.id != *id));
         // An older build there sends them whole.
@@ -897,6 +899,9 @@ impl ScheduleTools {
             });
             if watch.cancelled {
                 task["job"] = json!(watch.unconfirmed());
+            }
+            if may.marks_unplaced() {
+                task["place"] = json!(NO_PLACE);
             }
             task
         };
@@ -1583,6 +1588,14 @@ impl ScheduleTools {
                 known.join(", ")
             )
         })?;
+        // The reason is asked about later, wherever this habit's runs write.
+        if pause
+            .iter()
+            .any(|(key, why)| *key == "pause_reason" && !why.is_empty())
+        {
+            let origin = ouro_arc::HabitOrigin::in_file(original);
+            seals::may_change_habit(&self.store, root, ctx.starting_session(), origin.as_ref())?;
+        }
         let requested_status = changes
             .iter()
             .find(|(key, _)| *key == "status")

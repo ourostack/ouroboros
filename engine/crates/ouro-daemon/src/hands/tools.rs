@@ -953,7 +953,7 @@ impl DaemonTools {
                 Err(why) => missed = format!("{missed}\n{why}"),
             }
         }
-        let here = self.last_pin(&person)?;
+        let here = self.last_pin(&person, &self.shown_to(ctx))?;
         // The newer of the two last known places.
         if let Some(there) = there
             && here
@@ -1151,7 +1151,7 @@ impl DaemonTools {
     }
 
     /// The newest location `person` sent in a message.
-    fn last_pin(&self, person: &FriendRecord) -> Result<Option<Moment>, String> {
+    fn last_pin(&self, person: &FriendRecord, may: &Shown) -> Result<Option<Moment>, String> {
         let Some(store) = &self.store else {
             return Ok(None);
         };
@@ -1162,6 +1162,7 @@ impl DaemonTools {
             let transport = m.session.split(':').next().unwrap_or_default();
             m.kind == MomentKind::Received
                 && m.text.contains(PIN)
+                && may.moment(store, m)
                 && m.sender.as_ref().is_some_and(|sender| {
                     let ids = &mut person.external_ids.iter();
                     ids.any(|e| e.matches(transport, sender, e.tenant_id.as_deref()))
@@ -1234,12 +1235,20 @@ impl DaemonTools {
         };
         if blank_field(&input["folder"]) && input["close"].is_null() {
             let open = place.all_open()?.into_iter();
+            let may = self.shown_to(ctx);
             let open = open.filter(|(_, to)| any_chat || *to == chat);
-            let open = open.map(|(folder, to)| format!("`{folder}` to {}", labels.session(&to)));
+            let (open, held): (Vec<_>, Vec<_>) = open.partition(|(_, to)| may.session(store, to));
+            let held = match held.is_empty() {
+                true => "",
+                false => " Some are open to a chat kept from this one, which isn't named here.",
+            };
+            let open = open
+                .into_iter()
+                .map(|(folder, to)| format!("`{folder}` to {}", labels.session(&to)));
             let open = open.collect::<Vec<_>>().join("; ");
             let open = if open.is_empty() { "none" } else { &open };
             return Ok(format!(
-                "Folders open to {} on this machine now: {open}. Every chat can also read `skills`. {EACH_ITS_OWN}",
+                "Folders open to {} on this machine now: {open}.{held} Every chat can also read `skills`. {EACH_ITS_OWN}",
                 if any_chat { "a chat" } else { "that chat" },
             ));
         }
@@ -2366,7 +2375,19 @@ impl DaemonTools {
                 .filter(|_| ctx.trust < Trust::Family || filled("call_id").is_none()),
         };
         let trust = ctx.trust.max(Trust::Family);
+        // One made for another machine was looked at there.
+        let made_here = ctx.action_key.as_deref() != Some(call_id);
+        let may_go = |sense: &str, to: &str| {
+            let store = self.store.as_ref().filter(|_| made_here);
+            store.map_or(Ok(()), |store| {
+                seals::may_send(store, &self.bundle_root, &ctx.session_id, sense, to)
+            })
+        };
         if let Some(on) = filled("call_id") {
+            if filled("answer").is_some() {
+                let to = put.as_ref().and_then(|(_, call)| call["to"].as_str());
+                may_go(VOICE_SENSE, to.unwrap_or_default())?;
+            }
             let answer = filled("answer").map(|text| {
                 // The same call to this tool, made again, gives the same answer.
                 let id = action_id(ctx, call_id);
@@ -2398,7 +2419,6 @@ impl DaemonTools {
         });
         // One made for another machine goes no further, as with a message. An older machine gives no
         // opening.
-        let made_here = ctx.action_key.as_deref() != Some(call_id);
         let opening = match made_here {
             true => required_str(input, "opening")?.trim(),
             false => input["opening"].as_str().unwrap_or_default().trim(),
@@ -2431,6 +2451,7 @@ impl DaemonTools {
             && !begun(&host).map_err(|e| e.to_string())?
             && let Some((sense, asked)) = host.chat_of(to, named, &ctx.session_id)?
         {
+            may_go(&sense, &asked.conversation_id)?;
             let why = match purpose {
                 "" => String::new(),
                 why => format!("\nWhy: {why}"),
@@ -2455,6 +2476,7 @@ impl DaemonTools {
             }
             return Ok(handed_over(&sense, &asked.conversation_id, &note).to_string());
         }
+        may_go(VOICE_SENSE, &to_dial(to))?;
         if let Some(copies) = copies {
             let here = self.host().is_some_and(|h| phones(&h));
             if copies.carries(here, &ctx.session_id, &key, &input) {
@@ -3029,6 +3051,17 @@ impl DaemonTools {
                 .filter(|s| !s.is_empty())
         };
         if let Some(id) = text("accept").or(text("check")) {
+            let open = crate::nerves::friction::Backlog::scan(&self.bundle_root).open;
+            let may = self.shown_to(ctx);
+            let held = |store: &Arc<ArcStore>| {
+                (open
+                    .iter()
+                    .filter(|e| crate::nerves::friction::offer_id(e) == Some(id)))
+                .any(|entry| !may.report(store, entry))
+            };
+            if self.store.as_ref().is_some_and(held) {
+                return Err("This was reported in a chat kept from this one, so it can't be read or taken here. Leave it to that chat.".into());
+            }
             let machine = machine.ok_or("Check or accept on the original machine in a top-level session where only Family reads the now board.")?;
             let given = input.as_object().into_iter().flatten();
             if given.filter(|(_, value)| !blank_field(value)).count() != 1 {
@@ -3061,7 +3094,11 @@ impl DaemonTools {
             .map(str::to_ascii_lowercase)
             .filter(|s| crate::nerves::friction::severity_rank(s).is_some())
             .ok_or("`severity` must be one of `low`, `medium`, `high`, or `critical`")?;
+        let public = (self.store.as_ref()).map_or(Ok(()), |store| {
+            seals::may_publish(store, &self.bundle_root, &ctx.session_id)
+        });
         let report = crate::nerves::friction::Report {
+            sealed: public.is_err(),
             component: self.redactor.redact(component),
             severity,
             symptom: self
@@ -3089,6 +3126,9 @@ impl DaemonTools {
         let mut result =
             crate::nerves::friction::record(&self.bundle_root, report, &ctx.session_id, now)?;
         let mut issue = match (text("public_title"), text("public_body")) {
+            (Some(_), Some(_)) if let Err(why) = &public => {
+                friction_issue::local(&format!("It stays in your own records: {why}."))
+            }
             (Some(title), Some(body)) if result["offer"].is_string() => {
                 if self.redactor.redact(title) != title || self.redactor.redact(body) != body {
                     friction_issue::local("Remove secrets from public_title and public_body.")
@@ -3695,7 +3735,9 @@ impl ToolExecutor for DaemonTools {
             "costs" => ctx.needs_own("costs").and_then(|()| {
                 let store = self.store.as_ref().ok_or("nothing is counted here yet")?;
                 let zone = jiff::tz::TimeZone::system();
-                let costs = crate::costs::report(store, self.clock.now_ms(), &zone)?;
+                let may = self.shown_to(ctx);
+                let named = |job: &str| may.session(store, job);
+                let costs = crate::costs::report(store, self.clock.now_ms(), &zone, &named)?;
                 Ok(self.redactor.redact(&costs.to_string()))
             }),
             "sense_status" => self.sense_status(ctx),
@@ -4673,6 +4715,7 @@ pub fn build_base_tools_with_credentials(
     if let Some(home) = spec.messages_home {
         members.push(Arc::new(MessagesTools {
             home,
+            bundle_root: spec.bundle_root.to_path_buf(),
             store,
             copies: spec.copies,
             kvm: crate::senses::peers::this_kvm,

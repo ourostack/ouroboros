@@ -51,6 +51,8 @@ pub struct FamilyReview {
 /// An undecided request, without its lower-trust words.
 pub struct PendingFamilyRequest {
     pub id: String,
+    /// The session that left it.
+    pub session: String,
     pub at_ms: u64,
     pub waiting: Option<String>,
     /// Where the turn started for it stands, as far as its task shows.
@@ -65,7 +67,7 @@ pub fn family_review_task(id: &str) -> String {
 }
 
 /// The request that `session`, or a session it started, was made to review.
-fn reviewed_in(session: &str) -> Option<&str> {
+pub fn reviewed_in(session: &str) -> Option<&str> {
     let id = session
         .strip_prefix("scheduled:")?
         .strip_prefix(TASK_PREFIX)?;
@@ -200,7 +202,8 @@ impl ArcStore {
                      json_extract(b.body, '$.review_started_at_ms'),
                      json_extract(t.body, '$.status'), json_extract(t.body, '$.machine_id'),
                      json_extract(b.body, '$.machine'), json_extract(t.body, '$.last_run_ms'),
-                     json_extract(b.body, '$.waiting_machine')
+                     json_extract(b.body, '$.waiting_machine'),
+                     coalesce(json_extract(b.body, '$.request.session'), '')
                  FROM runtime_blobs b LEFT JOIN scheduled_tasks t
                      ON t.id = ?1 || substr(b.key, length('family_request:') + 1)
                  WHERE b.key GLOB 'family_request:*' AND json_type(b.body, '$.decision') IS NULL
@@ -226,6 +229,7 @@ impl ArcStore {
                 };
                 Ok(PendingFamilyRequest {
                     id: r.get(0)?,
+                    session: r.get(9)?,
                     at_ms: r.get(1)?,
                     waiting,
                     turn,

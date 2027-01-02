@@ -256,14 +256,14 @@ fn parse_auto_update(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> b
 }
 
 fn sealed_diagnostic(obj: &Map<String, Value>) -> Option<Diagnostic> {
-    let sealed = Sealed::of(obj.get("sealed").unwrap_or(&Value::Null));
+    let sealed = Sealed::of(&Value::Object(obj.clone()));
     (sealed == Sealed::Unreadable).then(|| {
         Diagnostic::new(
             Severity::Warning,
             codes::SEALED_INVALID,
             "`sealed` in agent.json can't be read, so every chat is sealed by itself: what is said in one is shown in no other",
             RepairActor::AgentRunnable,
-            "Write `sealed` as names with lists of chats, such as {\"acme\": [\"tenant:<id>\", \"teams:<chat>\"]}, or remove it to seal nothing.",
+            "Write `sealed` as names with lists of chats, each starting with a sense you have, such as {\"acme\": [\"tenant:<id>\", \"teams:<chat>\"]}, or remove it to seal nothing.",
         )
     })
 }

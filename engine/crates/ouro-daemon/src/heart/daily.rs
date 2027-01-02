@@ -16,6 +16,8 @@
 
 use crate::heart::scheduler::scheduler_lane;
 use crate::proprioception::now_board::Labels;
+use crate::proprioception::seals::Seals;
+use crate::proprioception::shown::Shown;
 use crate::recent_exchange::harness_wrote;
 use crate::{Daemon, LaneExecutorRegistry};
 use ouro_arc::{
@@ -414,12 +416,14 @@ fn writer(friends: &BundleFriends, arc: &ArcStore, moment: &Moment) -> Option<Fr
     (known && friend.kind.as_deref() != Some("agent")).then_some(friend)
 }
 
-/// What is written down about `person` already: their note, the day's diary and their lines.
+/// What is written down about `person` already: their note, the day's diary and their lines. In
+/// `part`, only the lines from there, as a note doesn't say which chat it is from.
 fn saved_about(
     root: &Path,
     arc: &ArcStore,
     person: &FriendRecord,
     days: &[String],
+    part: Option<(&Seals, &str)>,
 ) -> Answer<Value> {
     let record = root.join("desk/_record");
     let id = person.id.strip_prefix("friend-").unwrap_or(&person.id);
@@ -432,9 +436,16 @@ fn saved_about(
         .list(KIND_KEPT_WORDS)?
         .into_iter()
         .filter(|line| line.body["friendId"] == json!(person.id))
+        .filter(|line| {
+            let session = line.body["session"].as_str().unwrap_or_default();
+            part.is_none_or(|(seals, part)| seals.beside(arc, session) == part)
+        })
         .map(|line| json!({"words": line.body["words"], "why": line.body["title"]}))
         .collect();
-    Ok(json!({"note": note, "diary": diary, "lines": lines}))
+    Ok(match part {
+        Some(_) => json!({"lines": lines}),
+        None => json!({"note": note, "diary": diary, "lines": lines}),
+    })
 }
 
 impl Daemon {
@@ -574,14 +585,25 @@ impl Daemon {
             .collect();
         let until = progress.through.saturating_add(DAY_MS);
         let days = [day_from_ms(progress.through), day_from_ms(until)];
-        let saved = saved_about(root, arc, friend, &days)?;
-        let found = reader.read(&friend.name, &talk, 0..talk.len(), Some(&saved))?;
-        let found_count = found.len();
-        let lines = reader.check(&friend.name, &talk, found)?;
+        let messages = talk.iter().filter(|said| said.theirs).count();
+        // What is read together can end up in one line, so each sealed place is read by itself.
+        let seals = Seals::read(root);
+        let mut parts: BTreeMap<String, Vec<Said>> = BTreeMap::new();
+        for said in talk {
+            let part = seals.as_ref();
+            let part = part.map_or_else(String::new, |s| s.beside(arc, &said.moment.session));
+            parts.entry(part).or_default().push(said);
+        }
         let redactor = self.redactor();
-        let records: Vec<_> = lines
-            .iter()
-            .map(|line| {
+        let mut found_count = 0;
+        let mut records = Vec::new();
+        for (part, talk) in &parts {
+            let part = seals.as_ref().map(|seals| (seals, part.as_str()));
+            let saved = saved_about(root, arc, friend, &days, part)?;
+            let found = reader.read(&friend.name, talk, 0..talk.len(), Some(&saved))?;
+            found_count += found.len();
+            let lines = reader.check(&friend.name, talk, found)?;
+            records.extend(lines.iter().map(|line| {
                 let said = &talk[line.at];
                 let body = json!({
                     "friendId": friend.id,
@@ -596,8 +618,8 @@ impl Daemon {
                     "readThroughMs": until,
                 });
                 (short_id(&[&said.moment.key, &line.words]), body)
-            })
-            .collect();
+            }));
+        }
         progress.done.push(friend.id.clone());
         let saved = arc.transaction(|tx| {
             for (id, body) in &records {
@@ -612,7 +634,6 @@ impl Daemon {
             return Err(e.into());
         }
         self.mark_snapshots_dirty();
-        let messages = talk.iter().filter(|said| said.theirs).count();
         self.telemetry_sink().emit(
             TelemetryEvent::new(
                 "scheduler",
@@ -634,8 +655,15 @@ impl Daemon {
         let read = |line: &&Record| line.body["readThroughMs"].as_u64();
         let new = |line: &&Record| read(line) == Some(until);
         let since = until.saturating_sub(JOIN_DAYS * DAY_MS);
+        // What is asked and what is told belong to no chat, so nothing sealed goes in.
+        let may = Shown::to(arc, self.bundle().root(), "", None, None, until);
+        let open = |line: &&Record| {
+            let session = line.body["session"].as_str();
+            !may.any_sealed() || session.is_some_and(|session| may.session(arc, session))
+        };
         let lines: Vec<_> = kept
             .iter()
+            .filter(open)
             .filter(|line| read(line).is_some_and(|at| at > since && at <= until))
             .collect();
         if chats(&lines).len() < 2 || !lines.iter().any(new) {

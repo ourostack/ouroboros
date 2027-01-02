@@ -51,6 +51,21 @@ impl HabitOrigin {
             _ => Some(origin),
         }
     }
+
+    /// The origin that `text`, a whole habit file, has in its header.
+    pub fn in_file(text: &str) -> Option<Self> {
+        let (_, head, _) = frontmatter(text)?;
+        let line = head.lines().rfind(|line| key(line) == Some(ORIGIN))?;
+        let origin = line.split_once(':')?.1.trim();
+        Self::from_record(&json!({"frontmatter": {ORIGIN: origin}}))
+    }
+}
+
+/// What a header's `line` is about.
+fn key(line: &str) -> Option<&str> {
+    line.split_once(':')
+        .map(|(k, _)| k.trim())
+        .filter(|k| !k.is_empty())
 }
 
 /// Summary of syncing bundle habit markdown files into SQLite.
@@ -154,11 +169,6 @@ pub fn with_habit_origin<'a>(
     let Some((opening, head, tail)) = frontmatter(text) else {
         return Cow::Borrowed(text);
     };
-    fn key(line: &str) -> Option<&str> {
-        line.split_once(':')
-            .map(|(k, _)| k.trim())
-            .filter(|k| !k.is_empty())
-    }
     let is_origin = |line: &&str| key(line) == Some(ORIGIN);
     let definition = |head: &str| head.lines().filter_map(key).any(|k| k != ORIGIN);
     let old = previous
@@ -199,10 +209,13 @@ pub fn with_habit_origin<'a>(
 /// Whether `text` would replace a habit with the start of one whose header isn't closed yet. The
 /// part that closes it couldn't tell whose habit it had been.
 pub fn cuts_habit_header(previous: &str, text: &str) -> bool {
+    frontmatter(previous).is_some() && opens_habit_header(text)
+}
+
+/// Whether `text` is the start of a habit whose header isn't closed yet.
+pub fn opens_habit_header(text: &str) -> bool {
     let first = text.lines().next().unwrap_or_default();
-    frontmatter(previous).is_some()
-        && first.trim_start_matches('\u{feff}').trim_end() == "---"
-        && frontmatter(text).is_none()
+    first.trim_start_matches('\u{feff}').trim_end() == "---" && frontmatter(text).is_none()
 }
 
 fn split_frontmatter(text: &str) -> Option<(BTreeMap<String, String>, String)> {

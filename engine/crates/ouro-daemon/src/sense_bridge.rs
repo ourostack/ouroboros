@@ -1101,6 +1101,10 @@ impl TurnRunner for DaemonTurnRunner {
 
     /// Writes `note` to `desk/_friction/` as a `high` report, as `report_friction` would.
     fn report_friction(&self, note: &FrictionNote) {
+        let root = self.daemon.bundle().root().to_owned();
+        let sealed = self.daemon.arc_store().is_ok_and(|store| {
+            crate::proprioception::seals::may_publish(&store, &root, &note.session_id).is_err()
+        });
         let report = crate::nerves::friction::Report {
             component: note.component.clone(),
             severity: "high".into(),
@@ -1109,10 +1113,10 @@ impl TurnRunner for DaemonTurnRunner {
             evidence: Some(self.daemon.redactor().redact(&note.evidence)),
             suggested_fix: None,
             board: None,
+            sealed,
         };
-        let root = self.daemon.bundle().root();
         let now = self.daemon.clock.now_ms();
-        if let Err(error) = crate::nerves::friction::record(root, report, &note.session_id, now) {
+        if let Err(error) = crate::nerves::friction::record(&root, report, &note.session_id, now) {
             self.daemon.sink.emit(
                 TelemetryEvent::new("daemon", "sense_friction_failed", Level::Warn, now)
                     .attr("session_id", note.session_id.as_str())
