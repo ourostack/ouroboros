@@ -496,7 +496,7 @@ export async function executeTelegramEffect(
       let firstRequest = true
       let requestStarted = false
       const authorizedApi: TelegramBotApi = {
-        stop: api.stop.bind(api),
+        stop: api.stop,
         request: async (method, body, requestSignal) => {
           requestStarted = false
           const current = firstRequest ? authorization : await authorize()
