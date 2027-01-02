@@ -1531,32 +1531,6 @@ impl ArcStore {
         claim_token: &str,
         outcome: &str,
     ) -> Result<Option<ScheduledTask>> {
-        self.finish_scheduled_task(id, claim_token, outcome, None)
-    }
-
-    /// Replace the waiting receipt and end its claim together. A cancelled or superseded
-    /// occurrence must neither change the receipt nor report another failure.
-    pub fn finish_handed_reminder(
-        &self,
-        claim_token: &str,
-        receipt: &HabitReceipt,
-    ) -> Result<bool> {
-        self.finish_scheduled_task(
-            &receipt.habit_id,
-            claim_token,
-            &receipt.outcome,
-            Some(receipt),
-        )
-        .map(|finished| finished.is_some())
-    }
-
-    fn finish_scheduled_task(
-        &self,
-        id: &str,
-        claim_token: &str,
-        outcome: &str,
-        handed: Option<&HabitReceipt>,
-    ) -> Result<Option<ScheduledTask>> {
         self.transaction(|tx| {
             let Some(rec) = tx.get_record(KIND_SCHEDULED_TASKS, id)? else {
                 return Ok(None);
@@ -1569,16 +1543,7 @@ impl ArcStore {
                 })?;
             // If cancelled externally while running, respect cancellation.
             if task.status == "cancelled" || task.claim_token.as_deref() != Some(claim_token) {
-                return Ok(handed.is_none().then_some(task));
-            }
-            if let Some(receipt) = handed {
-                let key = &receipt.id;
-                let body = serde_json::to_value(receipt)?;
-                if let Some(old) = tx.get_record(KIND_HABIT_RECEIPTS, key)? {
-                    tx.cas_update(KIND_HABIT_RECEIPTS, key, old.generation, &body)?;
-                } else {
-                    tx.put_record(KIND_HABIT_RECEIPTS, key, &body)?;
-                }
+                return Ok(Some(task));
             }
             task.claim_token = None;
             task.claimed_at_ms = None;

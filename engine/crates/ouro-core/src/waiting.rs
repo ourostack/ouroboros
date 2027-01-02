@@ -14,6 +14,7 @@
 //! turn's next step, unless the word was the whole answer. Only a word that opens with [`MORE`]
 //! isn't, so an answer never goes out twice.
 
+use crate::chat_names::one_chat;
 use crate::exec::{ModelResponse, StopReason, ToolCall};
 use crate::message::{AS_SAID, ContentBlock, SILENT_REPLY};
 use serde::{Deserialize, Serialize};
@@ -334,8 +335,11 @@ impl Waiting {
             && arg("conversation_id").is_some_and(|id| {
                 // `send_message` also takes the session id, `<sense>:<conversation>`.
                 let bare = id.strip_prefix(&self.sense);
-                id == self.conversation_id
-                    || bare.and_then(|b| b.strip_prefix(':')) == Some(&self.conversation_id)
+                let bare = bare.and_then(|b| b.strip_prefix(':'));
+                [Some(id), bare]
+                    .into_iter()
+                    .flatten()
+                    .any(|id| one_chat(id, &self.conversation_id))
             })
     }
 
@@ -458,20 +462,56 @@ pub(crate) enum StillGoes {
     Again,
 }
 
+/// The words of `answer` when it is whole and holds nothing else.
+fn only_words(answer: &ModelResponse) -> Option<String> {
+    let words = |b: &ContentBlock| b.is_thinking() || matches!(b, ContentBlock::Text { .. });
+    (answer.stop == StopReason::EndTurn && answer.blocks.iter().all(words))
+        .then(|| answer.text().trim().to_string())
+}
+
 /// Only a whole answer that is one of the words and nothing else counts, or one with a `rest`,
 /// which is silence whatever is beside it.
 pub(crate) fn go_ahead(answer: &ModelResponse) -> StillGoes {
-    let blocks = || answer.blocks.iter();
-    let only_words = blocks().all(|b| b.is_thinking() || matches!(b, ContentBlock::Text { .. }));
-    let rests = blocks().any(is_rest);
-    match (&answer.stop, answer.text().trim()) {
-        (StopReason::EndTurn | StopReason::ToolUse, _) if rests => StillGoes::Silence,
-        (StopReason::EndTurn, "SEND") if only_words => StillGoes::Yes,
-        (StopReason::EndTurn, "SEND NOW") if only_words => StillGoes::Now,
-        (StopReason::EndTurn, SILENT_REPLY) if only_words => StillGoes::Silence,
+    let whole = matches!(answer.stop, StopReason::EndTurn | StopReason::ToolUse);
+    if whole && answer.blocks.iter().any(is_rest) {
+        return StillGoes::Silence;
+    }
+    match only_words(answer).as_deref() {
+        Some("SEND") => StillGoes::Yes,
+        Some("SEND NOW") => StillGoes::Now,
+        Some(SILENT_REPLY) => StillGoes::Silence,
         _ => StillGoes::Again,
     }
 }
+
+/// What a turn is asked about `call` once it is approved, when the conversation went on between its
+/// request and the yes. [`runs`] reads the answer, which nobody else sees.
+pub(crate) fn still_runs(call: &ToolCall) -> String {
+    format!(
+        "[They have now approved this call, which hasn't run yet:\n---\n{} {}\n---\n\
+         Their yes is to exactly that, as it stood when you asked. Read everything said here since \
+         you asked, by them, by others and by you. Then answer with one of these words and nothing \
+         else. RUN: nothing said since changes whether this exact call should run, as when the \
+         talk was about something else or they only asked about it. STOP: it shouldn't run as it \
+         is, because somebody set a condition it doesn't meet or you can't tell that it meets, \
+         wants it otherwise or later, or what it rests on is no longer true. Nobody sees this \
+         answer.]",
+        call.name, call.input
+    )
+}
+
+/// Whether an answer to [`still_runs`] lets the call go: only a whole one that is the word and
+/// nothing else.
+pub(crate) fn runs(answer: &ModelResponse) -> bool {
+    only_words(answer).as_deref() == Some("RUN")
+}
+
+/// What the turn is told in the place of a result, when [`runs`] said no.
+pub(crate) const APPROVED_BUT_NOT_RUN: &str = "this did not run: they approved it, but what was said here after you asked means it shouldn't run as it was. If it is still wanted, ask again with what is true now. Otherwise say that it didn't run, and why";
+
+/// What the turn is told in the place of a result, when words written since it asked can't be shown
+/// to it ([`crate::CancelToken::miss_words`]).
+pub(crate) const APPROVED_BUT_UNREAD: &str = "this did not run: they approved it, but something sent here after you asked isn't all in front of you, and it may change what they want. If it is a file, open it and read all of it. If it is words you can't read, such as a message that a model refused, ask them what it said. Tell them that it didn't run and why. Then ask again with what is true now, if it is still wanted";
 
 #[cfg(test)]
 mod tests {
@@ -564,6 +604,14 @@ mod tests {
         assert!(ari().reaches_them(&send(" teams ", " chat-1 ")));
         assert!(!ari().reaches_them(&send("teams", "chat-2")));
         assert!(!ari().reaches_them(&send("telegram", "chat-1")));
+        let in_messages = Waiting {
+            sense: "imessage".into(),
+            conversation_id: "any;-;+15550100".into(),
+            ..ari()
+        };
+        for chat in ["iMessage;-;+15550100", "imessage:iMessage;-;+15550100"] {
+            assert!(in_messages.reaches_them(&send("imessage", chat)), "{chat}");
+        }
         let mut shell = send("teams", "chat-1");
         shell.name = "shell".into();
         assert!(!ari().reaches_them(&shell));

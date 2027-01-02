@@ -22,6 +22,7 @@ pub mod find_my;
 pub mod format;
 pub mod health;
 mod late_files;
+mod names;
 pub mod outbound;
 #[cfg(unix)]
 mod push;
@@ -159,7 +160,8 @@ impl IMessageSense {
                 },
                 Arc::clone(&send_health),
             )
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
+            .with_chat_names(cfg.staging_dir.join("chat-names.json")),
         );
         let shutdown = Arc::new(ShutdownSignal::default());
         let handler = Arc::new(

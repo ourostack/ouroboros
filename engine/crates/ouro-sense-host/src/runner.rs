@@ -4,7 +4,7 @@
 use crate::host::{Host, Said};
 use crate::identity::{BoundSender, GroupChat};
 use crate::media::StagedMedia;
-use crate::relay::{About, Handed};
+use crate::relay::About;
 use ouro_core::exec::{
     CancelToken, Clock, ModelExecutor, OsRng, Rng, SystemClock, ToolExecutor, Trust,
 };
@@ -382,23 +382,6 @@ pub struct Unplaced<'a> {
     pub from_a_group: bool,
 }
 
-/// The chat's replies since this particular line was handed over, oldest first.
-pub struct Omission<'a> {
-    pub line: Handed<'a>,
-    pub got: &'a [String],
-}
-
-/// A runner that can durably record one wake for several lines or fail the whole group.
-pub trait OmissionBatcher {
-    fn left_out_together(
-        &self,
-        sense: &str,
-        conversation_id: &str,
-        lines: &[Omission<'_>],
-        trust: Trust,
-    ) -> Result<(), String>;
-}
-
 /// Where a new message was written, for [`TurnRunner::hears`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hears {
@@ -565,48 +548,6 @@ pub trait TurnRunner: Send + Sync {
         _text: &str,
         _from_session: Option<&str>,
     ) {
-    }
-
-    /// Sends a message another session handed to a chat whose turn ended without saying it. A
-    /// runner that keeps histories records it there too.
-    fn send_handed(
-        &self,
-        host: &Host,
-        sense: &str,
-        conversation_id: &str,
-        handed: &Handed<'_>,
-    ) -> Result<(), String> {
-        host.send_proactive_with_attachments(
-            sense,
-            conversation_id,
-            handed.in_reply_to,
-            handed.text,
-            &[],
-            handed.key,
-        )
-        .map(|_| host.pass_on(sense, conversation_id, handed))
-    }
-
-    /// Gives a handed message back to the agent to judge: the turn in its chat read it, and the
-    /// person has since got `got`, oldest first, which doesn't hold its words. When `unsure`, a
-    /// message that may not have arrived does, and won't be sent again. It was written by a
-    /// session of `trust`, so the turn it starts has that and no more, and only Family is shown
-    /// `got`. An error has the host try again later.
-    fn left_out(
-        &self,
-        _sense: &str,
-        _conversation_id: &str,
-        _handed: &Handed<'_>,
-        _trust: Trust,
-        _got: &[String],
-        _unsure: bool,
-    ) -> Result<(), String> {
-        Err("this runner has no agent to wake".into())
-    }
-
-    /// Other runners keep their independent per-line outcomes, including retries.
-    fn omission_batcher(&self) -> Option<&dyn OmissionBatcher> {
-        None
     }
 
     /// Someone wrote and got no turn, though the agent's family member may well know them. Called

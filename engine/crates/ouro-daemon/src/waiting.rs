@@ -7,6 +7,7 @@
 
 use crate::heart::scheduler::is_occurrence;
 use crate::imessage_health::{STOOD_STILL, STOPPED_ON_REQUEST};
+use crate::in_front::Said;
 use crate::{
     Daemon, DaemonError, Result, TrustSource, TurnRequest, local_time,
     neutralize_turn_context_tags, resume,
@@ -401,6 +402,34 @@ impl Daemon {
             text.push_str(&neutralize_turn_context_tags(&line));
         }
         Ok(Some((text, keys)))
+    }
+
+    /// Shows the turn of `cancel`, which goes on in `session` with a call it asked about, what of
+    /// `since` it may not have read. What it shows is added to `shown`, and isn't shown again. A
+    /// sense shows its own messages when the turn goes on in its chat (`in_chat`).
+    pub(crate) fn show_unanswered(
+        &self,
+        since: &[Said],
+        session: &str,
+        in_chat: bool,
+        cancel: &ouro_core::CancelToken,
+        shown: &mut HashSet<String>,
+    ) {
+        for said in since.iter().filter(|said| said.is_new_to(session)) {
+            let text = said.words();
+            if in_chat && said.is_from_a_sense() || text.trim().is_empty() {
+                continue;
+            }
+            if shown.insert(said.key.clone()) {
+                let answered = match said.unanswered {
+                    true => ", and has no answer",
+                    false => " in another thread",
+                };
+                cancel.steer_overheard(self.redactor().redact(&format!(
+                    "[This was written here after you asked{answered}.]\n{text}"
+                )));
+            }
+        }
     }
 
     /// The failed messages that a wake running on this machine lists.

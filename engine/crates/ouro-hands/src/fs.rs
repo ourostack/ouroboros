@@ -440,7 +440,7 @@ impl Place {
         let sent = self.store.as_ref().map(|s| s.files_sent_in(&chat));
         let sent = sent.and_then(Result::ok).unwrap_or_default();
         let state = self.bundle().join("state");
-        let real = sent.iter().filter_map(|p| p.canonicalize().ok());
+        let real = (sent.iter()).filter_map(|f| Path::new(f["path"].as_str()?).canonicalize().ok());
         real.filter(|p| p.starts_with(&state) && p.is_file())
             .collect()
     }

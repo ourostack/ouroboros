@@ -788,7 +788,10 @@ fn media_is_validated_and_every_attachment_reaches_the_model_with_its_path() {
 }
 
 fn approval_runner() -> Arc<FnRunner> {
-    let mut r = FnRunner::new(|_, _| {
+    let mut r = FnRunner::new(|req, _| {
+        if req.text.contains("Tell them so.]") {
+            return TurnReply::Text(format!("told: {}", req.text));
+        }
         TurnReply::NeedsApproval(ApprovalPrompt {
             checkpoint_id: "cp1".into(),
             digest: "dig1".into(),
@@ -883,7 +886,7 @@ fn composed_ui_degrades_to_numbered_text_and_back_to_a_card() {
     }];
     client.send_inbound(&stale).unwrap();
     wait_for("refusal", || rec.texts().len() == 2);
-    assert!(rec.texts()[1].contains("isn't current"));
+    assert!(rec.texts()[1].contains("isn't open here any more"));
     // Card-style answers (Teams/Telegram send action id `"approve"`/`"deny"`, AHP sends `"approval-<out_key>"`)
     // work when bound to the exact digest.
     let mut wrong_id = dm("b2b", "");
@@ -894,7 +897,7 @@ fn composed_ui_degrades_to_numbered_text_and_back_to_a_card() {
     }];
     client.send_inbound(&wrong_id).unwrap();
     wait_for("wrong id refused", || rec.texts().len() == 3);
-    assert!(rec.texts()[2].contains("isn't current"));
+    assert!(rec.texts()[2].contains("isn't open here any more"));
     let mut good = dm("b3", "");
     good.content_blocks = vec![ContentBlock::ApprovalAnswer {
         request_id: "deny".into(),
@@ -1029,14 +1032,17 @@ fn low_trust_cannot_approve() {
     p.transport_meta = json!({"admitted": true});
     client.send_inbound(&p).unwrap();
     wait_for("refusal", || rec.texts().len() == 2);
-    assert!(rec.texts()[1].contains("higher trust"));
+    assert!(rec.texts()[1].contains("don't have the trust to"));
     client.shutdown();
 }
 
 #[test]
 fn a_friend_can_take_back_a_call_only_the_owner_can_approve() {
     let mut runner = approval_runner();
-    Arc::get_mut(&mut runner).unwrap().run = Box::new(|_, _| {
+    Arc::get_mut(&mut runner).unwrap().run = Box::new(|req, _| {
+        if req.text.contains("Tell them so.]") {
+            return TurnReply::Text(format!("told: {}", req.text));
+        }
         TurnReply::NeedsApproval(ApprovalPrompt {
             checkpoint_id: "cp1".into(),
             digest: "dig1".into(),
@@ -1050,7 +1056,7 @@ fn a_friend_can_take_back_a_call_only_the_owner_can_approve() {
     let bob = |key: &str, text: &str| inbound("chat-dm", "c1", "bob-ext", key, text);
     for (n, (key, text, said)) in [
         ("f1", "pay Robin", "Family trust or higher"),
-        ("f2", "1", "higher trust"),
+        ("f2", "1", "don't have the trust to"),
         ("f3", "2", "approved=false"),
     ]
     .into_iter()

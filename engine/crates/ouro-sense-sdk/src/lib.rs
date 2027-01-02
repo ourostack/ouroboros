@@ -22,6 +22,7 @@ pub mod waiting;
 pub use client::{ClientConfig, ClientError, ReconnectPolicy, SenseClient, SenseHandler, now_ms};
 pub use health_publisher::HealthPublisher;
 pub use offset::OffsetFile;
+pub use ouro_core::chat_names;
 pub use ouro_core::exec::OutputOnceEnded;
 pub use ouro_core::panics;
 pub use ouro_core::telemetry::{self, MemorySink, NullSink, TelemetrySink};

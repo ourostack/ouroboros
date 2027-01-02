@@ -3,21 +3,25 @@
 //! A turn's opening message carries its inbound key ([`mark`]), and history is saved before each
 //! batch of calls runs and again with their results. So the next attempt of that key finds what
 //! the turn already did: a turn that had replied answers with that reply, and any other goes on
-//! after its last step. A call cut off while it ran is never run again here. It is answered from
-//! its receipt when it left one, and otherwise the agent is told its outcome is unknown.
+//! after its last step. A call cut off while it ran is answered from its receipt when it left one,
+//! and otherwise the agent is told its outcome is unknown. Only one that was putting a message in
+//! another chat is made again ([`settle_sends`]).
 
+use crate::hands::tools::{self, CutOff};
 use crate::recent_exchange::evidence_of;
-use crate::{Delivered, TurnRequest, declined, deliveries, hands::tools};
+use crate::{Delivered, TurnRequest, declined, deliveries};
 use ouro_arc::ArcStore;
 use ouro_core::message::cut_off_call;
-use ouro_core::policy::ApprovalCheckpoint;
+use ouro_core::policy::{ApprovalCheckpoint, ApprovalStage};
 use ouro_core::turn::{
     EXPIRED_TOOL_RESULT_PREFIX, GO_ON, HOOK_BLOCKED_TOOL_RESULT_PREFIX,
-    INTERRUPTED_TOOL_RESULT_PREFIX, LET_GO, SKIPPED_TOOL_RESULT_PREFIX,
+    INTERRUPTED_TOOL_RESULT_PREFIX, LET_GO, SKIPPED_TOOL_RESULT_PREFIX, TurnConfig, TurnDeps,
+    make_again,
 };
-use ouro_core::{ContentBlock, Message, Role};
-use ouro_mind::prompt::turn_context_of;
-use ouro_sense_host::relay;
+use ouro_core::{ContentBlock, Message, Role, ToolCall, Trust};
+use ouro_mind::prompt::{attach_turn_context, render_turn_context, turn_context_of};
+use ouro_sense_host::host::Host;
+use serde_json::Value;
 
 /// The result of a call that was running when its turn was cut off, with no receipt to say how
 /// it ended.
@@ -31,6 +35,10 @@ pub(crate) fn never_began(tool: &str) -> String {
         "`{tool}` did not run: the daemon restarted before its turn came. Call it again if you still want it."
     )
 }
+
+/// Added to [`never_began`] for a message with files.
+const LOOK_AT_ITS_FILES: &str =
+    " Nothing of it is in that chat. Look at its files first: they may have changed since.";
 
 /// Which of `calls`, in the order they run, can't have begun when their step was cut off: those that
 /// change something, after a wait for a sub-agent that hadn't ended. Such a call runs alone once all
@@ -61,6 +69,7 @@ const NOTE_MARK: &str = "note:";
 pub(crate) const REFUSED: &str = "model refused the turn";
 const CLOSED: &str = "You opened this message by its id earlier. What it said isn't kept \
      here, in case a model refuses it. Make the same call to read it again.";
+pub(crate) use ouro_core::effort::ANSWERED_LATER;
 
 /// A refusal can hide a whole span, including messages with no id. Use the full projection
 /// for affected histories and for notes, which have independent receipt rules.
@@ -307,9 +316,15 @@ pub(crate) fn waited(history: &[Message], key: &str) -> Option<ouro_core::waitin
     wait
 }
 
-/// Counts the calls turn `key` already made whose number matters: its iMessages, and its calls of
-/// MCP tools, so buying the same thing again on purpose is another order after a restart too. An
-/// MCP call that was cut off keeps its number for the next try. A call that was skipped or held,
+/// Whether the call `id` of `tool` was skipped or held, or its turn never came, as `results` say.
+fn never_ran(results: &Message, id: &str, tool: &str) -> bool {
+    results.content.iter().any(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, content, is_error: true, .. }
+        if tool_use_id == id && (content.starts_with(SKIPPED_TOOL_RESULT_PREFIX) || content.starts_with(&never_began(tool)))))
+}
+
+/// Counts the calls turn `key` already made whose number matters: its messages, and its calls of
+/// MCP tools, so buying the same thing again on purpose is another order after a restart too. One
+/// that was cut off keeps its number for the next try, unless it is an iMessage. A call that was skipped or held,
 /// or whose turn never came, never ran, so it had no number.
 pub(crate) fn restore_calls(history: &[Message], key: &str, cfg: &ouro_core::turn::TurnConfig) {
     let Some(cause) = &cfg.cause else { return };
@@ -325,9 +340,8 @@ pub(crate) fn restore_calls(history: &[Message], key: &str, cfg: &ouro_core::tur
                     ContentBlock::ToolResult {
                         tool_use_id,
                         content,
-                        is_error,
                         ..
-                    } if tool_use_id == id => Some((content.as_str(), *is_error)),
+                    } if tool_use_id == id => Some(content.as_str()),
                     _ => None,
                 })
             };
@@ -337,13 +351,10 @@ pub(crate) fn restore_calls(history: &[Message], key: &str, cfg: &ouro_core::tur
                         .as_str()
                         .is_some_and(|s| s.trim() == "imessage");
                 let result = result(id);
-                let ended = result.is_some_and(|(text, _)| text != OUTCOME_UNKNOWN);
-                let never_ran = result.is_some_and(|(text, is_error)| {
-                    is_error
-                        && (text.starts_with(SKIPPED_TOOL_RESULT_PREFIX)
-                            || text == never_began(name))
-                });
-                if !never_ran && (imessage || (name.starts_with("mcp__") && ended)) {
+                let ended = result.is_some_and(|text| text != OUTCOME_UNKNOWN);
+                let never_ran = (history.get(at + 1)).is_some_and(|m| never_ran(m, id, name));
+                let counts = name == "send_message" || name.starts_with("mcp__");
+                if !never_ran && (imessage || (counts && ended)) {
                     cause.remember_call(name, input);
                 }
             }
@@ -444,8 +455,7 @@ pub(crate) fn interrupted_sends(
     let mut pending = Vec::new();
     for (id, name, input) in last.tool_uses() {
         if name == "send_message"
-            && let Some(send) =
-                store.bound_send(&tools::send_binding(&req.session, key, step, id, input))?
+            && let Some(send) = tools::bound_send(store, &req.session, key, step, id, input)?
         {
             pending.push(send);
         }
@@ -615,6 +625,126 @@ fn moved(ran_on: Option<&str>, now_on: &str) -> Option<String> {
     ))
 }
 
+/// Where in `history` the step that `waiting` stopped is.
+pub(crate) fn asked_at(history: &[Message], waiting: &ApprovalCheckpoint) -> Option<usize> {
+    let id = waiting.assistant_message_id.as_deref()?;
+    history
+        .iter()
+        .rposition(|m| m.role == Role::Assistant && m.id.as_deref() == Some(id))
+}
+
+/// Other turns can run while a call waits for approval, and a turn only goes on from the end of
+/// its history. So the step that asked moves there once it is answered, behind a note that opens
+/// its turn again, and the turn reads what was said meanwhile. Only the copy in memory changes:
+/// the turn saves it when it takes the answer up, and a crash before that starts over from here.
+/// `trust` is for a turn whose opening is no longer on record. `unsaved` gives what was said in the
+/// chat meanwhile that its history couldn't take yet.
+pub(crate) fn bring_back(
+    history: &mut Vec<Message>,
+    waiting: &ApprovalCheckpoint,
+    trust: Trust,
+    now_ms: u64,
+    unsaved: impl FnOnce(&[Message]) -> Result<Vec<Message>, String>,
+) -> Result<(), String> {
+    let expires = matches!(
+        waiting.stage,
+        ApprovalStage::Pending | ApprovalStage::Expiring { .. }
+    );
+    if expires && now_ms >= waiting.expires_at_ms {
+        // An expired call is settled where it is.
+        return Ok(());
+    }
+    let at = asked_at(history, waiting);
+    let step = match at {
+        Some(at) => {
+            let answered = |m: &Message| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::ToolResult { tool_use_id, .. }
+                        if *tool_use_id == waiting.tool_call.id)
+                })
+            };
+            if history.get(at + 1).is_some_and(answered) {
+                return Ok(());
+            }
+            let unsaved = unsaved(history)?;
+            history.extend(unsaved);
+            if history.len() == at + 1 {
+                return Ok(());
+            }
+            Some(at)
+        }
+        // The checkpoint still holds a step that was never saved, and the turn adds it itself.
+        None if waiting.assistant_message_id.is_some()
+            && waiting.assistant_message.is_some()
+            && matches!(
+                waiting.stage,
+                ApprovalStage::Pending | ApprovalStage::Executing { .. }
+            )
+            && history.last().is_some_and(|m| m.role == Role::Assistant) =>
+        {
+            None
+        }
+        None => return Ok(()),
+    };
+    let opening = step.and_then(|at| {
+        let asked = &history[..=at];
+        asked.get(opened(asked))
+    });
+    let who = opening
+        .and_then(turn_context_of)
+        .and_then(crate::recent_exchange::routing);
+    // The note opens the turn now, so it has to say who reads the reply. A group that a guest has
+    // joined since, or whose opening isn't on record, counts as one with a guest in it.
+    let guest_since = (history.iter().skip(step.map_or(0, |at| at + 1))).any(|m| {
+        crate::recent_exchange::opened_in_group(m)
+            && (opening.is_none() || m.group_all_family != Some(true))
+    });
+    let audience = if guest_since {
+        Some(false)
+    } else {
+        opening.and_then(|m| m.group_all_family)
+    };
+    let note = Message::user_text(format!(
+        "{ANSWERED_LATER} It waits no longer: your step that called `{}` \
+         follows, with what came of it. Go on from there, and mind what was said since you asked.]",
+        waiting.tool_call.name
+    ));
+    let mut note = attach_turn_context(&note, "");
+    let who =
+        who.or_else(|| render_turn_context(&format!("trust: {}", crate::format_trust(trust))));
+    if let Some(who) = who {
+        note.content.insert(0, ContentBlock::text(who));
+    }
+    // Without its own opening it still can't pass for part of the turn that came before the note.
+    note = match opening.and_then(turn_key) {
+        Some(key) => mark(note, key),
+        None => mark(note, &format!("approval:{}", waiting.id)),
+    };
+    note.group_all_family = audience;
+    let step = step.map(|at| history.remove(at));
+    history.push(note);
+    history.extend(step.map(|step| Message {
+        removed: None,
+        ..step
+    }));
+    Ok(())
+}
+
+/// The messages of turn `key` in `history`, wherever it stopped and went on.
+pub(crate) fn own_steps(history: &[Message], key: &str) -> Vec<Message> {
+    let mut own = false;
+    let mut steps = Vec::new();
+    for message in history {
+        if let Some(turn) = turn_key(message) {
+            own = turn == key;
+        }
+        if own {
+            steps.push(message.clone());
+        }
+    }
+    steps
+}
+
 /// Where the turn that `history` ends in opened.
 pub(crate) fn opened(history: &[Message]) -> usize {
     let opening = |m: &Message| turn_key(m).is_some();
@@ -636,23 +766,6 @@ pub(crate) enum Found {
         ask: String,
         added: Option<usize>,
     },
-}
-
-/// What turn `key` was handed that the host still leaves to it, as it read it.
-fn left_with(store: &ArcStore, key: &str) -> ouro_arc::Result<Vec<String>> {
-    let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
-    let mut left = Vec::new();
-    for joined in store.joined_to(key)? {
-        if let Some(payload) = store.find_payload(sql, &[&joined])? {
-            let text = &payload["params"]["content_blocks"][0]["text"];
-            left.extend(
-                text.as_str()
-                    .filter(|t| relay::holds_handed(t))
-                    .map(str::to_string),
-            );
-        }
-    }
-    Ok(left)
 }
 
 /// Whether other turns ran in this conversation since one left off, given what follows its steps.
@@ -789,23 +902,6 @@ pub(crate) fn find_with(
     if let Some(said) = moved(ran_on.as_deref(), crate::ENGINE_VERSION) {
         ask = format!("{ask}\n\n{said}");
     }
-    // The host left the turn what it was handed before it last wrote, and settles the rest itself.
-    // Ask what it did: a turn can write in ways its history doesn't show going out.
-    let texts = history[start..end]
-        .iter()
-        .rev()
-        .flat_map(|m| m.content.iter().rev());
-    let mut handed = texts.filter_map(|b| match b {
-        ContentBlock::Text { text, .. } if relay::holds_handed(text) => Some(text),
-        _ => None,
-    });
-    if let Some(last) = handed.next()
-        && !left_with(store, key)?
-            .iter()
-            .any(|kept| last.contains(kept))
-    {
-        ask = format!("{ask}\n\n{}", relay::SEEN_TO);
-    }
     let changed = changed_files(&history[start + 1..end]);
     if !changed.is_empty() {
         ask = format!("{ask}\n\n{CHANGED}\n{}", changed.join("\n"));
@@ -814,6 +910,117 @@ pub(crate) fn find_with(
         ask = format!("{ask}\n\nThe message you were answering:\n{}", req.message);
     }
     Ok(Found::Steps { start, ask, added })
+}
+
+/// A `send_message` that a restart cut off, and its result when its chat has it already.
+pub(crate) struct CutOffSend {
+    call: ToolCall,
+    said: Option<String>,
+    added: usize,
+}
+
+/// The calls `history` was cut off in that were putting a message in another chat: nobody else has
+/// that message, so it can't wait for the agent to guess that it is lost. Until
+/// [`settle_sends`], their results in `added` ([`Found::Steps`]) say that they did not run. One
+/// behind another call that may have run keeps that result: the agent decides once it knows. So does
+/// one with files: nobody kept what they held.
+pub(crate) fn cut_off_sends(
+    host: Option<&Host>,
+    cfg: &TurnConfig,
+    history: &mut [Message],
+    added: Option<usize>,
+) -> Vec<CutOffSend> {
+    let (Some(host), Some(added)) = (host, added) else {
+        return Vec::new();
+    };
+    let cause = cfg.cause.as_deref();
+    let (before, results) = history.split_at_mut(added);
+    let Some(calls) = before.last() else {
+        return Vec::new();
+    };
+    // The saved history doesn't say which of two calls alike a key belongs to. Without a cause the
+    // key is the call's id, which some models use again in a later step.
+    let alone = |id: &str, name: &str, input: &Value| {
+        let digest = |id: &str, input: &Value| match cause {
+            Some(cause) => cause.call_digest(name, input),
+            None => id.to_owned(),
+        };
+        let this = digest(id, input);
+        let alike = |calls: &Message, results: &Message| {
+            let calls = calls.tool_uses().into_iter();
+            let ran = calls.filter(|(id, n, _)| *n == name && !never_ran(results, id, n));
+            ran.filter(|(id, _, i)| digest(id, i) == this).count()
+        };
+        let key = before.iter().rev().find_map(turn_key);
+        let own = before.iter().position(|m| turn_key(m) == key).unwrap_or(0);
+        let earlier = before[own..].windows(2).map(|m| alike(&m[0], &m[1]));
+        earlier.sum::<usize>() + alike(calls, &results[0]) == 1
+    };
+    let mut first = true;
+    let mut not_run = Vec::new();
+    let mut found = Vec::new();
+    for (id, name, input) in calls.tool_uses_in_execution_order() {
+        let unknown = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { tool_use_id, content, .. } if tool_use_id == id && content == OUTCOME_UNKNOWN);
+        let Some(at) = results[0].content.iter().position(unknown) else {
+            continue;
+        };
+        let first = std::mem::take(&mut first);
+        if name != "send_message" || !alone(id, name, input) {
+            continue;
+        }
+        let call = ToolCall {
+            id: id.into(),
+            name: name.into(),
+            input: input.clone(),
+        };
+        let Ok(Some(left)) = tools::cut_off_send(host, &cfg.session_id, cause, &call) else {
+            continue;
+        };
+        let mut told = never_began(name);
+        let (said, goes) = match left {
+            CutOff::InChat(said) => (Some(said), true),
+            CutOff::NotBegun => (None, first),
+            CutOff::WithFiles => {
+                told.push_str(LOOK_AT_ITS_FILES);
+                (None, false)
+            }
+        };
+        not_run.push((at, ContentBlock::tool_result(id, told, true)));
+        if goes {
+            found.push(CutOffSend { call, said, added });
+        }
+    }
+    for (at, result) in not_run {
+        results[0].content[at] = result;
+    }
+    found
+}
+
+/// Makes each of `sends` once more, unless its chat has it, and puts what came of it in `history`.
+pub(crate) fn settle_sends(
+    sends: Vec<CutOffSend>,
+    host: Option<&Host>,
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &mut [Message],
+) {
+    let safe = |call: &ToolCall| {
+        host.is_some_and(|host| {
+            let left = tools::cut_off_send(host, &cfg.session_id, cfg.cause.as_deref(), call);
+            matches!(left, Ok(Some(CutOff::NotBegun)))
+        })
+    };
+    for CutOffSend { call, said, added } in sends {
+        let result = match said {
+            Some(said) => ContentBlock::tool_result(&call.id, said, false),
+            None => make_again(deps, cfg, &history[..added], &call, safe)
+                .unwrap_or_else(|| ContentBlock::tool_result(&call.id, OUTCOME_UNKNOWN, true)),
+        };
+        let of_it = |b: &&mut ContentBlock| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if *tool_use_id == call.id);
+        if let Some(block) = history[added].content.iter_mut().find(of_it) {
+            *block = result;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1064,6 +1271,8 @@ mod tests {
         };
         let first = ouro_core::turn::Cause::new("k").action_key("mcp__shop__buy", &pay);
         assert_eq!(key(never_began("mcp__shop__buy")), first);
+        let with_files = never_began("mcp__shop__buy") + LOOK_AT_ITS_FILES;
+        assert_eq!(key(with_files), first);
         assert_ne!(key("sold out".into()), first, "that one was made");
     }
 
@@ -1093,6 +1302,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ArcStore::open_bundle(dir.path()).unwrap();
         (dir, store)
+    }
+
+    fn back(history: &mut Vec<Message>, waiting: &ApprovalCheckpoint, trust: Trust, now: u64) {
+        bring_back(history, waiting, trust, now, |_| Ok(Vec::new())).unwrap();
     }
 
     #[test]
@@ -1149,6 +1362,67 @@ mod tests {
             cancel.steer_notes().read,
             ["send:one:line", "send:two:line"]
         );
+    }
+
+    #[test]
+    fn an_answered_step_moves_behind_what_was_said_since_and_keeps_its_turn() {
+        let waiting: ApprovalCheckpoint = serde_json::from_value(json!({
+            "id": "cp", "bundle_id": "b", "session_id": "desk", "nonce": "n", "digest": "d",
+            "tool_call": {"id": "pay", "name": "wire_money", "input": {}},
+            "expires_at_ms": 100, "min_approver_trust": "family", "call_index": 0,
+            "completed": [], "assistant_message_id": "step",
+        }))
+        .unwrap();
+        let sent = json!({"sense": "chat", "conversation_id": "c", "text": "On it"});
+        let asked = vec![
+            opening("pay the invoice", "asked"),
+            call("say", "send_message", sent),
+            Message::user(vec![ContentBlock::tool_result("say", "sent", false)]),
+            call("pay", "wire_money", json!({})).with_id("step"),
+        ];
+
+        let mut last = asked.clone();
+        back(&mut last, &waiting, Trust::Friend, 1);
+        assert_eq!(last, asked, "a step still at the end stays where it is");
+
+        let mut history = asked.clone();
+        history.push(opening("what's the weather", "later"));
+        history.push(Message::assistant_text("Dry."));
+        let mut late = history.clone();
+        back(&mut late, &waiting, Trust::Friend, 100);
+        assert_eq!(late, history, "an expired call is settled where it is");
+
+        back(&mut history, &waiting, Trust::Friend, 1);
+        let ids: Vec<_> = history.iter().map(|m| m.id.as_deref()).collect();
+        assert_eq!(ids.last(), Some(&Some("step")));
+        assert_eq!(ids.iter().filter(|id| **id == Some("step")).count(), 1);
+        let note = &history[history.len() - 2];
+        assert!(note.text().contains(ANSWERED_LATER), "{}", note.text());
+        assert!(note.text().contains("trust: Friend"), "{}", note.text());
+        assert_eq!(turn_key(note), Some("asked"));
+        // What the turn did before it waited is still its own; the later turn's reply isn't.
+        let own = own_steps(&history, "asked");
+        assert_eq!(own.len(), 5);
+        assert_eq!(own[1], asked[1]);
+        assert!(own.iter().all(|m| m.text() != "Dry."));
+
+        // A step whose own opening is gone never passes for the turn that came after it.
+        let mut cut = vec![asked[3].clone(), opening("what's the weather", "later")];
+        back(&mut cut, &waiting, Trust::Family, 1);
+        let note = &cut[cut.len() - 2];
+        assert_eq!(turn_key(note), Some("approval:cp"));
+        assert_eq!(opened(&cut), cut.len() - 2);
+        assert!(note.text().contains("trust: Family"), "{}", note.text());
+        assert_eq!(note.group_all_family, None);
+
+        // In a group it can't be known that everyone there may hear what Family may.
+        let mut later = opening("what's the weather", "later");
+        let context = "time_utc: t\nchat: group (Orchard)\ntrust: Family (saved)";
+        let context = render_turn_context(context).unwrap();
+        later.content.insert(0, ContentBlock::text(context));
+        let mut cut = vec![asked[3].clone(), later];
+        back(&mut cut, &waiting, Trust::Family, 1);
+        assert_eq!(cut[cut.len() - 2].group_all_family, Some(false));
     }
 
     #[test]
@@ -1227,60 +1501,6 @@ mod tests {
         );
     }
 
-    /// What it wrote before a tool call goes out on some chats and not on others, and its history
-    /// looks the same: only the host knows whether the line still waits for it.
-    #[test]
-    fn a_retry_leaves_out_a_handed_line_only_when_the_host_did_not_leave_it_to_the_turn() {
-        let (_dir, store) = store();
-        let handed = |key: &str, text| {
-            let line = relay::Handed {
-                from: "cli",
-                text,
-                in_reply_to: None,
-                key,
-            };
-            let framed = line.framed();
-            let payload = json!({"params": {"content_blocks": [{"type": "text", "text": framed}]}});
-            let event = ouro_arc::InboundEvent {
-                transport: "teams",
-                idempotency_key: key,
-                payload: &payload,
-            };
-            store.record_inbound(&event, 1).unwrap();
-            framed
-        };
-        let (train, gate) = (
-            handed("train", "Your train is at 9"),
-            handed("gate", "It's gate 4"),
-        );
-        let history = |last: &[&str]| {
-            let mut history = vec![
-                opening("book it", "k"),
-                Message::user_text(&train),
-                Message::assistant(vec![
-                    ContentBlock::text("Let me check."),
-                    ContentBlock::tool_use("t1", "lookup", json!({})),
-                ]),
-                Message::user(vec![ContentBlock::tool_result("t1", "ok", false)]),
-            ];
-            history.extend(last.iter().map(|text| Message::user_text(*text)));
-            history
-        };
-        let told = |last: &[&str]| match found(&store, &mut history(last)) {
-            Found::Steps { ask, .. } => ask.contains(relay::SEEN_TO),
-            _ => panic!("the turn goes on from its steps"),
-        };
-        assert!(told(&[]), "it has gone out as written");
-        store.join_turn("k", "train", 2).unwrap();
-        assert!(!told(&[]), "the host waits for this turn to say it");
-        assert!(told(&[&gate]), "one read since it last wrote");
-        store.join_turn("k", "gate", 3).unwrap();
-        assert!(!told(&[&gate]));
-        store.leave_turn("k", "train").unwrap();
-        store.leave_turn("k", "gate").unwrap();
-        assert!(told(&[&gate]));
-    }
-
     #[test]
     fn a_message_that_went_out_before_the_cut_counts_as_sent_and_any_other_is_unknown() {
         let (_dir, store) = store();
@@ -1331,7 +1551,7 @@ mod tests {
     }
 
     #[test]
-    fn a_message_another_copy_handed_to_a_turn_is_not_called_delivered() {
+    fn a_message_another_copy_put_in_a_chat_is_not_called_said_there() {
         let (_dir, store) = store();
         let send = json!({"sense": "teams", "conversation_id": "sam", "text": "On my way"});
         let key = tools::sent_key("desk", "call_0", &send).unwrap();
@@ -1343,7 +1563,8 @@ mod tests {
             call("call_0", "send_message", send),
         ];
         assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
-        assert!(delivered(&history, "k").is_empty(), "{:?}", history[2]);
+        let went = delivered(&history, "k");
+        assert!(went[0].handed && !went[0].is_to("teams", "sam"), "{went:?}");
         let result = serde_json::to_string(&history[2].content[0]).unwrap();
         assert!(result.contains("handed"), "{result}");
     }

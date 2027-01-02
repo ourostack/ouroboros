@@ -13,9 +13,9 @@ use crate::machine::remembered;
 use crate::owed::{joined_flag, waited_flag};
 use crate::store::{ArcStore, Tx};
 use crate::util::{day_from_ms, from_i64, to_i64};
+use ouro_core::chat_names::other_name;
 use rusqlite::{OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
-use std::path::PathBuf;
 use std::sync::PoisonError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,48 +73,6 @@ pub struct InboundEvent<'a> {
 pub enum InboundOutcome {
     Fresh { seq: u64 },
     Duplicate { turn_status: TurnStatus },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ReminderRelay {
-    Waiting,
-    Delivered,
-    Unconfirmed,
-}
-
-/// Holding machine, send key and, for an unanswered call, its admission deadline.
-pub type ForwardedReminder = (String, String, Option<u64>);
-
-/// All the lines sent to the target in one occurrence, including any held on another
-/// machine. Waiting takes precedence: an early send cannot speak for a later one.
-#[derive(Default)]
-pub struct ReminderHandoffs {
-    pub outcome: Option<ReminderRelay>,
-    pub forwarded: Vec<ForwardedReminder>,
-    /// A line wasn't confirmed, and its chat here never settled it, so nobody was woken about it
-    /// here. Whether another machine woke the agent about a forwarded one isn't known.
-    pub untold: bool,
-}
-
-impl ReminderHandoffs {
-    fn include(&mut self, next: ReminderRelay) {
-        use ReminderRelay::*;
-        self.outcome = Some(match (self.outcome, next) {
-            (Some(Waiting), _) | (_, Waiting) => Waiting,
-            (Some(Unconfirmed), _) | (_, Unconfirmed) => Unconfirmed,
-            _ => Delivered,
-        });
-    }
-}
-
-fn bind_relay(tx: &Tx<'_>, run: &str, binding: &Value) -> Result<()> {
-    tx.conn().execute(
-        "INSERT INTO runtime_blobs (key, body) VALUES ('reminder-relay:' || ?1, json_array(json(?2))) \
-         ON CONFLICT(key) DO UPDATE SET body = json_insert(body, '$[#]', json(?2)), generation = generation + 1 \
-         WHERE NOT EXISTS (SELECT 1 FROM json_each(body) WHERE value = json(?2))",
-        params![run, serde_json::to_string(binding)?],
-    )?;
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,8 +190,7 @@ pub struct RecentTurn {
     pub limit_ms: u64,
     /// Whether an answer of its, or of the turn it joined, may have reached the chat: `false` when
     /// each certainly never left ([`ArcStore::mark_unsent`]), `None` when there was none or its
-    /// build doesn't say. One written with `send_message` counts ([`ArcStore::mark_wrote`]). For a
-    /// line handed to the chat, `true` once the person has it ([`ArcStore::confirm_relay`]).
+    /// build doesn't say. One written with `send_message` counts ([`ArcStore::mark_wrote`]).
     #[serde(default)]
     pub went_out: Option<bool>,
 }
@@ -259,8 +216,6 @@ SELECT i.idempotency_key,
        END,
        coalesce((SELECT b.generation FROM runtime_blobs b WHERE b.key =
                  'session_history:' || json_extract(i.payload, '$.session')), 0),
-       coalesce((SELECT 1 FROM control_flags
-                 WHERE name = 'relay-sent:' || i.idempotency_key AND value = 1),
        (SELECT max({wrote}
                    OR NOT (j.receipt IS NULL AND j.attempts = 1
                            AND EXISTS (SELECT 1 FROM control_flags f
@@ -274,7 +229,7 @@ SELECT i.idempotency_key,
                 AND name < 'waited:' || i.idempotency_key || char(11)) a
         LEFT JOIN side_effect_journal j ON j.idempotency_key > 'out:' || a.key || ':'
         AND j.idempotency_key < 'out:' || a.key || ';'
-        WHERE j.idempotency_key IS NOT NULL OR {wrote}))
+        WHERE j.idempotency_key IS NOT NULL OR {wrote})
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE {which}
 ORDER BY i.seq DESC LIMIT ?1"
@@ -677,17 +632,6 @@ impl ArcStore {
     /// Durably journals an inbound event before acknowledgement. A repeated idempotency key
     /// is a `Duplicate` and must not run a second turn.
     pub fn record_inbound(&self, ev: &InboundEvent<'_>, now_ms: u64) -> Result<InboundOutcome> {
-        self.record_inbound_for_reminder(ev, now_ms, None)
-    }
-
-    /// Link a reminder's (occurrence, send key) to the relay in the commit that queues it.
-    /// The process can stop before the tool returns or saves its result.
-    pub fn record_inbound_for_reminder(
-        &self,
-        ev: &InboundEvent<'_>,
-        now_ms: u64,
-        reminder: Option<(&str, &str)>,
-    ) -> Result<InboundOutcome> {
         self.transaction(|tx| {
             let c = tx.conn();
             let inserted = c.execute(
@@ -707,19 +651,6 @@ impl ArcStore {
                      VALUES (?1, 0, 'pending', 1, ?2)",
                     params![ev.idempotency_key, remembered(tx)?],
                 )?;
-                if let Some((run, send)) = reminder {
-                    bind_relay(tx, run, &json!({"relay":ev.idempotency_key, "send":send}))?;
-                    if run.starts_with("forwarded:") {
-                        // The caller may stop before publishing its note. The holder
-                        // must know which occurrence it owns as soon as it accepts it.
-                        c.execute(
-                            "INSERT OR IGNORE INTO runtime_blobs (key,body) \
-                             SELECT 'holding-reminder:' || json_extract(body, '$.run'), body \
-                             FROM runtime_blobs WHERE key = 'incoming-reminder:' || ?1",
-                            [send],
-                        )?;
-                    }
-                }
                 return Ok(InboundOutcome::Fresh {
                     seq: from_i64(seq, "inbound_journal", ev.idempotency_key, "seq")?,
                 });
@@ -732,144 +663,6 @@ impl ArcStore {
             Ok(InboundOutcome::Duplicate {
                 turn_status: TurnStatus::parse(&status, ev.idempotency_key)?,
             })
-        })
-    }
-
-    /// The person has the handed words, whether from the host or in the chat's own answer.
-    pub fn confirm_relay(&self, key: &str, now_ms: u64) -> Result<()> {
-        self.set_flag(&format!("relay-sent:{key}"), true, now_ms)
-    }
-
-    /// Retire a sender made replayable by recovery, never a live attempt that won the race.
-    pub fn retire_recovered_sender(&self, run: &str) -> Result<()> {
-        self.transaction(|tx| {
-            if let Some(turn) = load_turn(tx, run)?
-                && turn.status == TurnStatus::Pending
-            {
-                set_turn(tx, run, TurnStatus::Completed, turn.attempts, None, None)?;
-            }
-            Ok(())
-        })
-    }
-
-    /// Only a request without an answer has a last possible start. A confirmed
-    /// hand-off can wait in the chat as long as it needs.
-    pub fn forward_reminder(
-        &self,
-        run: &str,
-        machine: &str,
-        send: &str,
-        start_before: Option<u64>,
-    ) -> Result<()> {
-        self.transaction(|tx| {
-            bind_relay(
-                tx,
-                run,
-                &json!({"machine":machine, "send":send, "start_before":start_before}),
-            )
-        })
-    }
-
-    /// The receiving copy knows who asked even before it knows the task. This does
-    /// not reserve the occurrence: only actually journaling a relay does that.
-    pub fn expect_forwarded_reminder(&self, run: &str, sender: &str, send: &str) -> Result<()> {
-        let Some((session, _)) = run.rsplit_once(':') else {
-            return Err(ArcError::Invalid {
-                what: "forwarded reminder",
-                detail: run.into(),
-            });
-        };
-        let Some(task) = session.strip_prefix("scheduled:") else {
-            return Err(ArcError::Invalid {
-                what: "forwarded reminder",
-                detail: run.into(),
-            });
-        };
-        self.transaction(|tx| {
-            tx.conn().execute(
-                "INSERT OR IGNORE INTO runtime_blobs (key, body) \
-                 VALUES ('incoming-reminder:' || ?1, json_object('run', ?2, 'sender', ?3, 'task', ?4))",
-                params![send, run, sender, task],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// The runs held for other senders, until their completed or cancelled task arrives.
-    pub fn held_reminders(&self) -> Result<std::collections::HashMap<String, String>> {
-        self.read_transaction(|tx| {
-            let mut stmt = tx.conn().prepare(
-                "SELECT json_extract(b.body, '$.run'), json_extract(b.body, '$.sender') \
-                 FROM runtime_blobs b LEFT JOIN scheduled_tasks t ON t.id = json_extract(b.body, '$.task') \
-                 WHERE b.key >= 'holding-reminder:' AND b.key < 'holding-reminder;' \
-                 AND (t.id IS NULL OR json_extract(t.body, '$.enabled') = 1)",
-            )?;
-            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
-    }
-
-    /// Store another copy's final verdict only against the send we asked it about.
-    pub fn settle_forwarded_reminder(
-        &self,
-        machine: &str,
-        send: &str,
-        status: ReminderRelay,
-    ) -> Result<()> {
-        if status == ReminderRelay::Waiting {
-            return Ok(());
-        }
-        self.transaction(|tx| {
-            tx.conn().execute(
-                "INSERT INTO runtime_blobs (key, body) VALUES ('relay-answer:' || json_array(?1, ?2), ?3) \
-                 ON CONFLICT(key) DO NOTHING",
-                params![machine, send, serde_json::to_string(&status)?],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// A relay that woke the agent about a missing line also ends `completed`. Look for
-    /// the host's confirmation or the exact outbound receipt, even after a crash mid-send.
-    pub fn reminder_handoffs(&self, run: &str) -> Result<ReminderHandoffs> {
-        self.read_transaction(|tx| {
-            let sql = "SELECT t.status, coalesce(f.value, 0) OR j.receipt IS NOT NULL, \
-                 json_extract(r.value, '$.machine'), json_extract(r.value, '$.send'), a.body, \
-                 json_extract(r.value, '$.start_before') \
-                 FROM runtime_blobs b, json_each(b.body) r \
-                 LEFT JOIN turn_attempts t ON t.inbound_key = json_extract(r.value, '$.relay') \
-                 LEFT JOIN control_flags f ON f.name = 'relay-sent:' || json_extract(r.value, '$.relay') \
-                 LEFT JOIN side_effect_journal j ON j.idempotency_key = json_extract(r.value, '$.send') \
-                   AND j.action = 'sense.outbound' AND j.status = 'receipt' \
-                 LEFT JOIN runtime_blobs a ON a.key = 'relay-answer:' || \
-                   json_array(json_extract(r.value, '$.machine'), json_extract(r.value, '$.send')) \
-                 WHERE b.key = 'reminder-relay:' || ?1";
-            let mut stmt = tx.conn().prepare(sql)?;
-            let mut rows = stmt.query([run])?;
-            let mut result = ReminderHandoffs::default();
-            while let Some(row) = rows.next()? {
-                if let Some(machine) = row.get::<_, Option<String>>(2)? {
-                    if let Some(answer) = row.get::<_, Option<String>>(4)? {
-                        let answer = serde_json::from_str(&answer)?;
-                        result.untold |= answer == ReminderRelay::Unconfirmed;
-                        result.include(answer);
-                    } else {
-                        result.forwarded.push((machine, row.get(3)?, row.get(5)?));
-                        result.include(ReminderRelay::Waiting);
-                    }
-                    continue;
-                }
-                let status: Option<String> = row.get(0)?;
-                let sent: bool = row.get(1)?;
-                let over = matches!(status.as_deref(), Some("running" | "pending" | "completed"));
-                result.untold |= !sent && !over;
-                result.include(match (sent, status.as_deref()) {
-                    (true, _) => ReminderRelay::Delivered,
-                    (_, Some("running" | "pending")) => ReminderRelay::Waiting,
-                    _ => ReminderRelay::Unconfirmed,
-                });
-            }
-            Ok(result)
         })
     }
 
@@ -945,6 +738,23 @@ impl ArcStore {
         Ok(found.map(|raw| serde_json::from_str(&raw)).transpose()?)
     }
 
+    /// What another session put in a chat here since `since_ms`, each as it was journaled, oldest
+    /// first.
+    pub fn brought_since(&self, since_ms: u64) -> Result<Vec<Value>> {
+        let since = to_i64(since_ms, "since_ms")?;
+        let found = self.read_transaction(|tx| {
+            let mut rows = tx.conn().prepare(
+                "SELECT payload FROM inbound_journal WHERE received_at_ms >= ?1
+                 AND json_extract(payload, '$.params.transport_meta.relay.from') IS NOT NULL
+                 ORDER BY seq",
+            )?;
+            let found = rows.query_map([since], |r| r.get(0))?;
+            Ok(found.collect::<rusqlite::Result<Vec<String>>>()?)
+        })?;
+        let parsed = found.iter().map(|raw| serde_json::from_str(raw));
+        Ok(parsed.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Each send since `since_ms` whose key starts with `prefix`, with its payload, oldest first.
     pub fn sends_since(
         &self,
@@ -978,10 +788,13 @@ impl ArcStore {
         let since = to_i64(since_ms, "since_ms")?;
         self.read_transaction(|tx| {
             let last: Option<i64> = tx.conn().query_row(
-                "SELECT max(j.resolved_at_ms) FROM side_effect_journal j
-                 JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
-                 WHERE j.attempted_at_ms >= ?1 AND j.receipt IS NOT NULL
-                 AND json_extract(p.payload, '$.conversation_id') = ?2",
+                concat!(
+                    "SELECT max(j.resolved_at_ms) FROM side_effect_journal j
+                     JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
+                     WHERE j.attempted_at_ms >= ?1 AND j.receipt IS NOT NULL
+                     AND json_extract(p.payload, '$.conversation_id') ",
+                    crate::in_chat_sql!("?2")
+                ),
                 params![since, conversation_id],
                 |r| r.get(0),
             )?;
@@ -1068,16 +881,41 @@ impl ArcStore {
         })
     }
 
+    /// The name a chat goes by now: the one its newest message was kept under, of the two that an
+    /// iMessage chat can have, or the one given when none was.
+    pub fn chat_now(&self, transport: &str, chat: &str) -> Result<String> {
+        let Some(other) = other_name(chat) else {
+            return Ok(chat.into());
+        };
+        self.read_transaction(|tx| {
+            let newest = |name: &str| -> rusqlite::Result<Option<i64>> {
+                tx.conn().query_row(
+                    "SELECT max(seq) FROM inbound_journal WHERE transport = ?1 \
+                     AND json_extract(payload, '$.params.conversation_id') = ?2",
+                    [transport, name],
+                    |r| r.get(0),
+                )
+            };
+            Ok(match newest(&other)? > newest(chat)? {
+                true => other.clone(),
+                false => chat.into(),
+            })
+        })
+    }
+
     /// When a model last refused a turn on a message of this chat, here or on another of the
     /// agent's machines, if one ever did.
     pub fn last_refusal(&self, transport: &str, conversation_id: &str) -> Result<Option<u64>> {
         self.read_transaction(|tx| {
             let at: Option<i64> = tx.conn().query_row(
-                "SELECT max(f.changed_at_ms) FROM control_flags f \
-                 CROSS JOIN inbound_journal i ON i.idempotency_key = substr(f.name, 14) \
-                 WHERE f.name > 'turn-refused:' AND f.name < 'turn-refused;' AND f.value = 1 \
-                 AND i.transport = ?1 \
-                 AND json_extract(i.payload, '$.params.conversation_id') = ?2",
+                concat!(
+                    "SELECT max(f.changed_at_ms) FROM control_flags f \
+                     CROSS JOIN inbound_journal i ON i.idempotency_key = substr(f.name, 14) \
+                     WHERE f.name > 'turn-refused:' AND f.name < 'turn-refused;' AND f.value = 1 \
+                     AND i.transport = ?1 \
+                     AND json_extract(i.payload, '$.params.conversation_id') ",
+                    crate::in_chat_sql!("?2")
+                ),
                 [transport, conversation_id],
                 |r| r.get(0),
             )?;
@@ -1706,25 +1544,25 @@ impl ArcStore {
         })
     }
 
-    /// Where the files people sent in `session` are kept.
-    pub fn files_sent_in(&self, session: &str) -> Result<Vec<PathBuf>> {
+    /// The files sent in `session`, newest first, as their messages describe them.
+    pub fn files_sent_in(&self, session: &str) -> Result<Vec<Value>> {
         let unified = serde_json::json!(crate::UNIFIED_THREAD_TRANSPORTS).to_string();
         self.read_transaction(|tx| {
             let mut sent = tx.conn().prepare(
                 "WITH sent AS (
-                   SELECT payload, json_extract(payload, '$.session') AS named,
+                   SELECT seq, payload, json_extract(payload, '$.session') AS named,
                           coalesce(json_extract(payload, '$.params.transport'), transport) AS via,
                           json_extract(payload, '$.params.conversation_id') AS conv,
                           json_extract(payload, '$.params.thread_id') AS thread
                    FROM inbound_journal WHERE json_array_length(payload, '$.params.attachments') > 0)
-                 SELECT DISTINCT json_extract(file.value, '$.path') AS path
-                 FROM sent, json_each(payload, '$.params.attachments') file
-                 WHERE path IS NOT NULL AND ?1 = coalesce(named, via || ':' || conv || CASE
+                 SELECT file.value FROM sent, json_each(payload, '$.params.attachments') file
+                 WHERE json_extract(file.value, '$.path') IS NOT NULL AND ?1 = coalesce(named, via || ':' || conv || CASE
                    WHEN thread IS NULL OR via IN (SELECT value FROM json_each(?2)) THEN ''
-                   ELSE '#' || thread END)",
+                   ELSE '#' || thread END) ORDER BY seq DESC",
             )?;
-            let paths = sent.query_map([session, &unified], |row| row.get::<_, String>(0))?;
-            Ok(paths.map(|p| p.map(PathBuf::from)).collect::<rusqlite::Result<_>>()?)
+            let files = sent.query_map([session, &unified], |row| row.get::<_, String>(0))?;
+            let files = files.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(files.iter().filter_map(|f| serde_json::from_str(f).ok()).collect())
         })
     }
 
@@ -2169,6 +2007,56 @@ impl ArcStore {
         })
     }
 
+    /// The turns of one conversation that aren't settled yet and have a payload saved under
+    /// `prefix` and their key, oldest first, each with that payload.
+    pub fn unsettled_turns_with(
+        &self,
+        transport: &str,
+        conversation: &str,
+        prefix: &str,
+    ) -> Result<Vec<(String, Value)>> {
+        let rows: Vec<(String, String)> = self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT t.inbound_key, p.payload FROM turn_attempts t \
+                 JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
+                 JOIN side_effect_payloads p ON p.idempotency_key = ?3 || t.inbound_key \
+                 WHERE t.status IN ('pending','running') AND i.transport = ?1 \
+                 AND json_extract(i.payload, '$.params.conversation_id') = ?2 \
+                 ORDER BY i.seq",
+            )?;
+            let rows = stmt.query_map(params![transport, conversation, prefix], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })?;
+        rows.into_iter()
+            .map(|(key, raw)| Ok((key, serde_json::from_str(&raw)?)))
+            .collect()
+    }
+
+    /// The turns of one conversation that aren't settled yet and whose message was journaled with
+    /// text at `path`, oldest first, each with that text.
+    pub fn unsettled_turns_noting(
+        &self,
+        transport: &str,
+        conversation: &str,
+        path: &str,
+    ) -> Result<Vec<(String, String)>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT t.inbound_key, json_extract(i.payload, ?3) FROM turn_attempts t \
+                 JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
+                 WHERE t.status IN ('pending','running') AND i.transport = ?1 \
+                 AND json_extract(i.payload, '$.params.conversation_id') = ?2 \
+                 AND json_type(i.payload, ?3) = 'text' ORDER BY i.seq",
+            )?;
+            let rows = stmt.query_map(params![transport, conversation, path], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
     /// [`Self::recover_incomplete`] over only the turns `claim` accepts, decided before any
     /// state changes. A turn it declines (one still live, or another sense's) is left exactly
     /// as it is, so the worker running it can still settle it.
@@ -2472,7 +2360,7 @@ impl ArcStore {
         let message = crate::owed::answers(turn);
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
-                "SELECT json_extract(p.payload, '$.text'), json_extract(owner.body, '$')
+                concat!("SELECT json_extract(p.payload, '$.text'), json_extract(owner.body, '$')
                  FROM side_effect_journal j
                  JOIN side_effect_payloads p USING (idempotency_key)
                  JOIN runtime_blobs owner ON owner.key = 'send-turn:' || j.idempotency_key
@@ -2480,7 +2368,7 @@ impl ArcStore {
                         OR substr(json_extract(owner.body, '$'), 1, length(?4)) = ?4)
                    AND j.action = 'sense.outbound' AND j.status IN ('attempted', 'unknown', 'receipt')
                    AND json_extract(p.payload, '$.transport') = 'imessage'
-                   AND json_extract(p.payload, '$.conversation_id') = ?2",
+                   AND json_extract(p.payload, '$.conversation_id') ", crate::in_chat_sql!("?2"), ""),
             )?;
             let replay = crate::owed::OWED_REPLAY_PREFIX;
             let mut rows = stmt.query(params![turn, chat, message, replay])?;
@@ -2516,17 +2404,19 @@ impl ArcStore {
             let Some(turn) = turn else {
                 return Ok(false);
             };
-            let mut stmt = tx.conn().prepare(
+            let mut stmt = tx.conn().prepare(concat!(
                 "SELECT json_extract(owner.body, '$')
                  FROM side_effect_journal j
                  JOIN side_effect_payloads p USING (idempotency_key)
                  JOIN runtime_blobs owner ON owner.key = 'send-turn:' || j.idempotency_key
                  WHERE j.action = 'sense.outbound' AND j.status = 'receipt'
                    AND json_extract(p.payload, '$.transport') = 'imessage'
-                   AND json_extract(p.payload, '$.conversation_id') = ?1
+                   AND json_extract(p.payload, '$.conversation_id') ",
+                crate::in_chat_sql!("?1"),
+                "
                    AND json_extract(p.payload, '$.text') = ?2
-                   AND coalesce(json_extract(p.payload, '$.attachments'), '[]') = ?3",
-            )?;
+                   AND coalesce(json_extract(p.payload, '$.attachments'), '[]') = ?3"
+            ))?;
             let mut rows = stmt.query(params![chat, text, attachments.to_string()])?;
             while let Some(row) = rows.next()? {
                 let other: String = row.get(0)?;
@@ -2551,7 +2441,7 @@ impl ArcStore {
     ) -> Result<Option<SideEffectRecord>> {
         self.read_transaction(|tx| {
             let key: Option<String> = tx.conn().query_row(
-                "SELECT j.idempotency_key FROM side_effect_journal j
+                concat!("SELECT j.idempotency_key FROM side_effect_journal j
                  JOIN side_effect_payloads p USING (idempotency_key)
                  WHERE j.action = 'sense.outbound'
                    AND j.idempotency_key IS NOT ?2 AND p.payload_kind = 'non_approval'
@@ -2560,13 +2450,13 @@ impl ArcStore {
                        (?2 IS NOT NULL AND j.status = 'receipt' AND EXISTS
                          (SELECT 1 FROM runtime_blobs WHERE key = 'send-check:' || j.idempotency_key)))
                    AND json_extract(p.payload, '$.transport') = 'imessage'
-                   AND json_extract(p.payload, '$.conversation_id') = ?3
+                   AND json_extract(p.payload, '$.conversation_id') ", crate::in_chat_sql!("?3"), "
                    AND json_extract(p.payload, '$.kind') = 'message'
                    AND json_extract(p.payload, '$.composed_ui') IS NULL
                    AND json_extract(p.payload, '$.in_reply_to') IS ?4
                    AND json_extract(p.payload, '$.text') = ?5
                    AND coalesce(json_extract(p.payload, '$.attachments'), '[]') = ?6
-                 ORDER BY j.attempted_at_ms DESC LIMIT 1",
+                 ORDER BY j.attempted_at_ms DESC LIMIT 1"),
                 params![to_i64(since_ms, "since_ms")?, sending, chat, reply_to, text, attachments.to_string()],
                 |r| r.get(0),
             ).optional()?;
@@ -3000,11 +2890,6 @@ impl ArcStore {
         self.store_refusal(key, turn_key, None, now_ms)
     }
 
-    /// Whether `key` was refused in a way that rules out another attempt under it.
-    pub fn refused_for_good(&self, key: &str) -> Result<bool> {
-        self.read_transaction(|tx| terminal_refusal(tx, key))
-    }
-
     /// A recovery refusal, like a recovery receipt, can only settle its own attempt.
     pub fn record_attempt_refusal(&self, key: &str, attempt: u32, now_ms: u64) -> Result<()> {
         self.store_refusal(key, None, Some(attempt), now_ms)
@@ -3096,21 +2981,6 @@ impl ArcStore {
             }
             set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
             flight(tx, now_ms, "side_effect.cleared", &rec)
-        })
-    }
-
-    /// The same for the attempt `attempt` alone. False if that one is over already: a newer one
-    /// must get its own chance to settle.
-    pub fn clear_attempt(&self, key: &str, attempt: u32, now_ms: u64) -> Result<bool> {
-        let _guard = self.receipt_mutation(key)?;
-        self.transaction(|tx| {
-            let rec = require_side_effect(tx, key)?;
-            if rec.attempts != attempt || rec.status != SideEffectStatus::Attempted {
-                return Ok(false);
-            }
-            set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
-            flight(tx, now_ms, "side_effect.cleared", &rec)?;
-            Ok(true)
         })
     }
 

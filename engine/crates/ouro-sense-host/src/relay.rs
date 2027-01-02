@@ -1,24 +1,6 @@
-//! One voice per chat: a message another of the agent's sessions wants a person to get goes out
-//! through the turn running in that person's chat, so the two don't talk past each other.
-//!
-//! [`crate::host::Host::relay`] puts the message in that turn's context before its next step, so
-//! the turn says it in its own next message. It costs no model turn of its own, ever: what the
-//! turn ends without saying (it never read it, rested, failed, or waits on an approval) is sent
-//! as written, once, right after it. So is a message from a session trusted below the person the
-//! turn answers, which the turn never reads. When the turn read it and wrote something without
-//! it, or a message holding it may not have arrived, the agent is woken to judge
-//! ([`crate::runner::TurnRunner::left_out`]), once no send still being tried and no failed
-//! turn's next attempt can say it. Ordinary omissions from one turn with the same writer trust
-//! share a wake, but keep their own journal entries. A message that may not have arrived wakes it
-//! once: see [`IN_DOUBT`].
-//!
-//! With no turn in the chat, or an authorized sender and a turn already still or a person
-//! already waiting for a word, relay declines with [`Relayed::NoRunningTurn`] and journals
-//! nothing, and the caller sends the message itself.
-//!
-//! A handed message is journaled like an inbound one, under the key its direct send would have
-//! used, so a retry or a restart never says it twice. It is marked `transport_meta.relay`, so it
-//! is never taken for the person's words.
+//! What another of the agent's sessions has for a chat, as that chat's turn reads it
+//! ([`crate::host::Host::put_in_chat`]). It is a message like a person's, marked
+//! `transport_meta.relay` so that it is never taken for the person's words.
 
 use crate::runner::Wrote;
 use ouro_core::ModelError;
@@ -26,26 +8,33 @@ use ouro_core::exec::Trust;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 /// The `transport_meta` key marking a relayed item, holding the session it came from.
 pub const RELAY_META: &str = "relay";
 
-/// What starts the journal key of a handed message, before its send's own key.
-const KEY_PREFIX: &str = "relay:";
+/// What came before the key of a message an older version handed to a chat's turn.
+pub(crate) const OLD_KEY: &str = "relay:";
 
-/// What a turn reads first of a handed message.
+/// What a turn read first of such a message.
 pub const HEAD: &str = "[from your session ";
 
 /// What a turn reads first of what another session has for its chat ([`crate::host::Host::put_in_chat`]).
 pub const BROUGHT: &str = "[brought here by your session ";
 
+/// Said above it to a turn that runs there already. People who keep writing go first, for as long
+/// as they do.
+pub(crate) const TO_COME: &str = "[This gets a turn of its own once nobody here waits for an \
+     answer. If it can't wait for that, or changes what you're about to say, use it now, and say \
+     there only what is left.]";
+
+const DECIDE: &str = "Decide here what to say to them, if anything.]";
+
 /// `text` from the session `from`, as the chat's turn reads it. The line is part of the message, so
 /// its words are never taken for a command or for a yes to an approval.
 pub(crate) fn brought(from: &str, text: &str) -> String {
     format!(
-        "{BROUGHT}{from}, for this chat; the person here didn't write it and hasn't seen it. \
-         Decide here what to say to them, if anything.]\n{text}"
+        "{BROUGHT}{from}, for this chat. The person here didn't write it, and has only what you've \
+         told them in this chat. {DECIDE}\n{text}"
     )
 }
 
@@ -259,7 +248,28 @@ pub fn is_brought(text: &str) -> bool {
             .any(|start| line.starts_with(start))
     };
     let line = (text.lines()).find(|line| !line.starts_with('[') || ours(line));
-    line.is_some_and(|line| ours(&line))
+    line.is_some_and(|line| ours(&line)) || text.starts_with(HEAD)
+}
+
+/// The message `p` journals. One an older version handed over told the turn that its words would go
+/// out as written; it reads like any other now, and still says when the person may have it already.
+pub(crate) fn read(mut p: InboundParams) -> InboundParams {
+    let [ContentBlock::Text { text }] = &mut p.content_blocks[..] else {
+        return p;
+    };
+    let Some((line, words)) = text.strip_prefix(HEAD).and_then(|t| t.split_once('\n')) else {
+        return p;
+    };
+    let told = [" Say it in your next", " If they do, leave"];
+    let end = told.iter().find_map(|told| line.find(told));
+    *text = format!(
+        "{BROUGHT}{} {DECIDE}\n{words}",
+        &line[..end.unwrap_or(line.len())]
+    );
+    if let Some(id) = p.transport_meta[RELAY_META]["in_reply_to"].as_str() {
+        p.transport_meta["reply_to"] = json!({"message_id": id});
+    }
+    p
 }
 
 /// Who asked for something and where, as `p` says it: its sender, chat and thread, without what
@@ -289,235 +299,11 @@ pub fn asked(p: &InboundParams) -> InboundParams {
     }
 }
 
-/// How the id of a task starts that wakes the agent about a message it may have said already: one
-/// held by a reply that may not have arrived, or left out after that. What its session hands to
-/// a chat wakes nobody when it ends in doubt again, or every lost reply could bring another copy.
-pub const IN_DOUBT: &str = "in-doubt-";
-
-/// What a turn tried again reads when its saved steps hold a handed message ([`holds_handed`])
-/// that the host didn't leave with it, since the turn wrote nothing after reading it: saying it too
-/// would tell the person twice. One it did write after waits for it.
-pub const SEEN_TO: &str = "What another of your sessions gave you to say here, above, since you \
-     last wrote to them is seen to apart from this turn now. Leave it out.";
-
-/// What [`crate::host::Host::relay`] did with an item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Relayed {
-    /// The chat's turn has it, or it goes out right after that turn.
-    Handed,
-    /// Nothing was journaled; the caller sends it, without waiting on the chat's turn.
-    NoRunningTurn,
-    /// The same item was handed over before; nothing new happened.
-    AlreadyHanded,
-}
-
-/// A message from the agent's session `from` to a chat, sent under `key`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Handed<'a> {
-    pub from: &'a str,
-    pub text: &'a str,
-    /// The message it answers inline.
-    pub in_reply_to: Option<&'a str>,
-    pub key: &'a str,
-}
-
-/// What the message sent under `key` is journaled as when it is handed over.
-pub(crate) fn journal_key(key: &str) -> String {
-    format!("{KEY_PREFIX}{key}")
-}
-
-pub(crate) fn turn_key(sense_id: &str, transport: &str, key: &str) -> String {
-    format!("{sense_id}:{transport}:{}", journal_key(key))
-}
-
-impl<'a> Handed<'a> {
-    /// The handed message `p` journals, if it is one.
-    pub fn of(p: &'a InboundParams) -> Option<Self> {
-        let relay = p.transport_meta.get(RELAY_META)?;
-        let [ContentBlock::Text { text }] = &p.content_blocks[..] else {
-            return None;
-        };
-        Some(Self {
-            from: relay["from"].as_str()?,
-            text: text.split_once('\n')?.1,
-            in_reply_to: relay["in_reply_to"].as_str(),
-            key: p.idempotency_key.strip_prefix(KEY_PREFIX)?,
-        })
-    }
-
-    pub fn journal_key(&self) -> String {
-        journal_key(self.key)
-    }
-
-    /// Its short name, the same after a restart.
-    pub(crate) fn id(&self) -> String {
-        let hash = Sha256::digest(self.key);
-        hash[..8].iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    pub fn meta(&self, trust: Trust) -> Value {
-        json!({"from": self.from, "in_reply_to": self.in_reply_to, "trust": trust.as_str()})
-    }
-
-    /// The trust of the session that wrote the message `p` journals. A message an older build
-    /// journaled doesn't say, so it gets the least that may hand one over.
-    pub(crate) fn trust_of(p: &InboundParams) -> Trust {
-        let trust = p.transport_meta[RELAY_META]["trust"].as_str();
-        trust.and_then(Trust::parse).unwrap_or(Trust::Friend)
-    }
-
-    /// Whether an earlier copy may have arrived: its session was woken about that ([`IN_DOUBT`]).
-    pub fn in_doubt(&self) -> bool {
-        let task = self.from.strip_prefix("scheduled:");
-        task.is_some_and(|id| id.starts_with(IN_DOUBT))
-    }
-
-    /// The words the chat's turn reads: one line saying what this is, then the message.
-    pub fn framed(&self) -> String {
-        if self.in_doubt() {
-            return self.headed(
-                "the person here didn't write it and may already have it, from a message that \
-                 may not have arrived. If they do, leave it out of your next message, and it \
-                 comes back to you later. If not, say it there, in these words where you can. If \
-                 you send none, it goes out as written.",
-            );
-        }
-        self.headed(
-            "the person here didn't write it and hasn't seen it. Say it in your next message, in \
-             these words where you can; if you send none, it goes out as written, and if you \
-             leave it out, it comes back to you later.",
-        )
-    }
-
-    /// The words it reads instead once the message has gone out some other way.
-    pub(crate) fn went(&self) -> String {
-        self.headed("it has gone out since, so they have it. Don't send it again.")
-    }
-
-    /// Whether `text`, from a turn that had read it, says it: its words in a row as whole
-    /// sentences, however they are set. "I'll check whether the flight is on time" doesn't say
-    /// "The flight is on time", and nor does asking it. An "and" or "also" may open the first one,
-    /// as when it is the next of several messages. Past the start of `text` it needs its capital:
-    /// "I can't promise your bag, the gate, etc. and the flight is on time" goes on. One or two
-    /// words turn up in other answers ("yes"), so they must be all `text` says (Slugger,
-    /// 2026-12-26, reviewing ouroboros#3830: a wrong "not said" costs one turn, a wrong "said"
-    /// loses the message).
-    pub(crate) fn is_said_in(&self, text: &str) -> bool {
-        let (own, text) = (words(self.own()), words(text));
-        let says = |said: &[Word]| {
-            let same = |(own, said): (&Word, &Word)| own.is(said) && own.ends == said.ends;
-            own.len() == said.len() && own.iter().zip(said).all(same)
-        };
-        let opens = |at: usize| at == 0 || text[at - 1].ends.is_some();
-        let joins = |at: usize| {
-            let joint = &text[at - 1];
-            matches!(&*joint.word, "and" | "also") && (at == 1 || (joint.capital && opens(at - 1)))
-        };
-        let sentences = |(at, said): (usize, &[Word])| says(said) && (opens(at) || joins(at));
-        says(&text) || (own.len() > 2 && text.windows(own.len()).enumerate().any(sentences))
-    }
-
-    /// Whether `text` has its words in a row, even inside a sentence that says something else.
-    pub fn has_words_in(&self, text: &str) -> bool {
-        let (own, text) = (words(self.own()), words(text));
-        // One or two words turn up in other answers ("Yes, still looking").
-        let same = |said: &[Word]| own.iter().zip(said).all(|(own, said)| own.is(said));
-        own.len() > 2 && text.windows(own.len()).any(same)
-    }
-
-    fn own(&self) -> &str {
-        own(self.text)
-    }
-
-    fn headed(&self, so: &str) -> String {
-        let answers = self
-            .in_reply_to
-            .map(|id| format!(", answering message {id}"))
-            .unwrap_or_default();
-        format!(
-            "{HEAD}{}, for this chat{answers}; {so}]\n{}",
-            self.from, self.text
-        )
-    }
-}
-
-/// What the agent wrote of `text`, without the tools its harness says it ran.
-fn own(text: &str) -> &str {
-    text.split(crate::host::RAN_MARK)
-        .next()
-        .unwrap_or_default()
-        .trim()
-}
-
-/// A word of a message in lower case, and whether it had a `capital`; `to`, the address, when a
-/// Markdown link ends at it; and what a sentence `ends` with there: `?`, or `.` for any other end.
-struct Word {
-    word: String,
-    capital: bool,
-    to: Option<String>,
-    ends: Option<char>,
-}
-
-impl Word {
-    /// Whether `said` is this word. It may have gained a link; one this word has must go to the
-    /// same place, or its address was never said.
-    fn is(&self, said: &Word) -> bool {
-        self.word == said.word && (self.to.is_none() || self.to == said.to)
-    }
-}
-
-/// The last word of a Markdown link's label and where the link goes, from `label](address`.
-/// `None` when more is stuck to the link, or that word has no letter or digit, or looks like an
-/// address the link could contradict (a `/` or an `@`): those stay one word.
-fn linked(word: &str) -> Option<(&str, &str)> {
-    let (label, to) = word.split_once("](")?;
-    let link = to.contains("://") && !to.contains(')');
-    let names = label.contains(char::is_alphanumeric) && !label.contains(['/', '@']);
-    (link && names).then_some((label, to))
-}
-
-/// The words of `text`, however they are set. A sign or a mark inside a word or a number counts:
-/// "-5" isn't "5". A line ends a sentence unless it leads on to the next one ("Not confirmed:"),
-/// past any blank lines.
-fn words(text: &str) -> Vec<Word> {
-    const AROUND: &[char] = &[
-        '*', '_', '`', '"', '\'', '(', ')', '[', ']', '\u{201c}', '\u{201d}',
-    ];
-    const LEADS_ON: &[char] = &[',', ';', ':'];
-    const ENDS: &[char] = &['.', '!', '?', '\u{2026}'];
-    let trails = |c: char| [AROUND, LEADS_ON, ENDS].iter().any(|set| set.contains(&c));
-    let text = text.replace(['\u{2018}', '\u{2019}'], "'");
-    let mut all = Vec::new();
-    let mut leads_on = false;
-    for line in text.lines() {
-        for raw in line.split_whitespace() {
-            let raw = raw.trim_start_matches(AROUND);
-            let whole = raw.trim_end_matches(trails);
-            let (label, to) = linked(whole).map_or((whole, None), |(label, to)| (label, Some(to)));
-            let word = label.trim_end_matches(trails);
-            // What follows the word: its label's own marks, then those after the link.
-            let after = [&label[word.len()..], &raw[whole.len()..]].concat();
-            leads_on = after.contains(LEADS_ON) || (leads_on && word.is_empty());
-            let ends = after.contains(ENDS).then_some('.');
-            if !word.is_empty() {
-                all.push(Word {
-                    word: word.to_lowercase(),
-                    capital: word.starts_with(char::is_uppercase),
-                    to: to.map(str::to_string),
-                    ends: after.contains('?').then_some('?').or(ends),
-                });
-            }
-        }
-        if let Some(last) = all.last_mut().filter(|_| !leads_on) {
-            last.ends.get_or_insert('.');
-        }
-    }
-    all
-}
-
-/// Whether `text` is a handed message as a turn reads it.
-pub fn holds_handed(text: &str) -> bool {
-    text.starts_with(HEAD)
+/// The trust of the session that brought `p`. A message an older version journaled may not say, so
+/// it gets the least that could hand one over.
+pub(crate) fn trust_of(p: &InboundParams) -> Trust {
+    let trust = p.transport_meta[RELAY_META]["trust"].as_str();
+    trust.and_then(Trust::parse).unwrap_or(Trust::Friend)
 }
 
 /// Whether an inbound item was relayed from another session.

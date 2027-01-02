@@ -4,9 +4,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use ouro_arc::{
-    InboundEvent, ScheduledTask, SideEffectAttempt, format_iso8601_utc, parse_iso8601_utc_ms,
-};
+use ouro_arc::{ScheduledTask, format_iso8601_utc, parse_iso8601_utc_ms};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
@@ -339,6 +337,17 @@ impl TeamsSense {
             "sender_external_id": "nora-ext", "sent_at": 0,
             "content_blocks": [{"kind": "text", "text": text}],
             "transport_meta": meta,
+        }));
+        assert!(self.client.send_inbound(&params.unwrap()).unwrap().accepted);
+    }
+
+    /// `who` writes message `id` in the group "room", which has it before this returns.
+    pub(crate) fn room_hears(&self, who: &str, id: &str, text: &str) {
+        let params = serde_json::from_value(json!({
+            "idempotency_key": id, "transport": "teams", "conversation_id": "room",
+            "sender_external_id": who, "sent_at": 1,
+            "content_blocks": [{"kind": "text", "text": text}],
+            "transport_meta": {"message_id": id, "is_group": true, "admitted": true},
         }));
         assert!(self.client.send_inbound(&params.unwrap()).unwrap().accepted);
     }
@@ -722,204 +731,6 @@ fn a_reminder_answered_only_in_prose_is_retried_then_reported_undelivered() {
 }
 
 #[test]
-fn a_handed_reminder_lost_before_the_first_checkpoint_is_not_saved_by_a_reaction() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), "lost-agent", json!({}));
-    let clock = Arc::new(ManualClock::new(1_000));
-    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
-    let store = daemon.arc_store().unwrap();
-    store
-        .create_scheduled_task(&reminder("lost", 1_000))
-        .unwrap();
-    store
-        .claim_due_scheduled_task(1_000, "old", false, &[])
-        .unwrap()
-        .unwrap();
-    let run = "scheduled:lost:1000";
-    store
-        .record_inbound(
-            &InboundEvent {
-                transport: "scheduler",
-                idempotency_key: run,
-                payload: &json!({"session":"scheduled:lost"}),
-            },
-            1_000,
-        )
-        .unwrap();
-    store.begin_turn(run, 3, 1_000).unwrap();
-    let relay = "teams:teams:relay:send";
-    store
-        .record_inbound_for_reminder(
-            &InboundEvent {
-                transport: "teams",
-                idempotency_key: relay,
-                payload: &json!({"sense_id":"teams","params":{"conversation_id":"conv-owner"}}),
-            },
-            1_000,
-            Some((run, "send")),
-        )
-        .unwrap();
-    // The sender stopped before saving any step. A different relay and a tapback landed.
-    store
-        .recover_incomplete_where(3, |t| t.inbound_key == run)
-        .unwrap();
-    store
-        .confirm_relay("teams:teams:relay:other", 1_001)
-        .unwrap();
-    let reaction = SideEffectAttempt {
-        idempotency_key: "send",
-        action: ouro_sense_sdk::method::REACTION,
-        digest: "reaction",
-        supports_idempotency: false,
-        can_reconcile: false,
-    };
-    store.begin_side_effect(&reaction, 1_001).unwrap();
-    store
-        .record_receipt(reaction.idempotency_key, &json!({"reacted":true}), 1_002)
-        .unwrap();
-    let model = ScriptedModel::replying("The reminder must not run again.");
-    let scheduler = BackgroundScheduler::new(daemon, model.clone(), SchedulerConfig::default());
-    clock.advance(360_000);
-    let waiting = scheduler.tick();
-    assert!(
-        waiting.tasks_ran.is_empty() && waiting.errors.is_empty(),
-        "{waiting:?}"
-    );
-    let task = || store.get_scheduled_task("lost").unwrap().unwrap().body;
-    assert_eq!(task().status, "running");
-    assert!(store.cut_off_turns("scheduled:lost").unwrap().is_empty());
-    store.fail_turn(relay, "the sense gave up", 0).unwrap();
-    let failed = scheduler.tick();
-    assert!(
-        failed.errors.iter().any(|e| e.contains("lost")),
-        "{failed:?}"
-    );
-    assert_eq!(task().status, "failed");
-    assert_eq!(
-        store.latest_habit_receipt("lost").unwrap().unwrap().outcome,
-        "undelivered"
-    );
-    // The chat never settled it, so nothing else tells the agent.
-    assert_eq!(failed.tasks_ran, ["cut-off-lost-1000"]);
-    assert_eq!(model.count(), 1);
-    let prompt = model.prompts().pop().unwrap();
-    for says in ["nothing shows that it was said", "`conv-owner`"] {
-        assert!(prompt.contains(says), "{says}: {prompt}");
-    }
-    clock.advance(24 * 3_600_000);
-    assert!(scheduler.tick().tasks_ran.is_empty());
-}
-
-/// The daemon stopped before it noted the hand-off, and the next one can't write the wake at first.
-#[test]
-fn a_lost_handed_reminder_is_told_of_once_the_wake_can_be_written() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), "full-agent", json!({}));
-    let clock = Arc::new(ManualClock::new(1_000));
-    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
-    let store = daemon.arc_store().unwrap();
-    let task = reminder("full", 1_000);
-    store.create_scheduled_task(&task).unwrap();
-    (store
-        .claim_due_scheduled_task(1_000, "old", false, &[])
-        .unwrap())
-    .unwrap();
-    let run = "scheduled:full:1000";
-    let event = |key, payload| InboundEvent {
-        transport: "test",
-        idempotency_key: key,
-        payload,
-    };
-    let (of_run, of_relay) = (json!({"session": "scheduled:full"}), json!({}));
-    store.record_inbound(&event(run, &of_run), 1_000).unwrap();
-    store.begin_turn(run, 3, 1_000).unwrap();
-    let relay = event("relay", &of_relay);
-    (store.record_inbound_for_reminder(&relay, 1_000, Some((run, "send")))).unwrap();
-    store.fail_turn("relay", "the sense gave up", 0).unwrap();
-    store.complete_turn(run).unwrap();
-
-    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER no_wake BEFORE INSERT ON scheduled_tasks \
-         BEGIN SELECT RAISE(ABORT, 'no room'); END",
-    )
-    .unwrap();
-    let model = ScriptedModel::replying("I'll look.");
-    let scheduler = BackgroundScheduler::new(daemon, model.clone(), SchedulerConfig::default());
-    for _ in 0..2 {
-        let stuck = scheduler.tick();
-        assert!(
-            stuck.errors.iter().any(|e| e.contains("no room")),
-            "{stuck:?}"
-        );
-    }
-    db.execute_batch("DROP TRIGGER no_wake").unwrap();
-    for _ in 0..3 {
-        clock.advance(600_000);
-        scheduler.tick();
-    }
-    let status = |id: &str| store.get_scheduled_task(id).unwrap().unwrap().body.status;
-    assert_eq!(status("full"), "failed");
-    assert_eq!(status("cut-off-full-1000"), "completed");
-    assert_eq!(model.count(), 1);
-}
-
-#[test]
-fn a_handed_reminder_needs_each_line_and_retires_a_late_recovered_sender() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), "two-lines", json!({}));
-    let clock = Arc::new(ManualClock::new(1_000));
-    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
-    let store = daemon.arc_store().unwrap();
-    store
-        .create_scheduled_task(&reminder("two", 1_000))
-        .unwrap();
-    store
-        .claim_due_scheduled_task(1_000, "old", false, &[])
-        .unwrap()
-        .unwrap();
-    let run = "scheduled:two:1000";
-    store
-        .record_inbound(
-            &InboundEvent {
-                transport: "scheduler",
-                idempotency_key: run,
-                payload: &json!({"session":"scheduled:two"}),
-            },
-            1_000,
-        )
-        .unwrap();
-    store.begin_turn(run, 3, 1_000).unwrap();
-    for key in ["intro", "stretch"] {
-        store
-            .record_inbound_for_reminder(
-                &InboundEvent {
-                    transport: "teams",
-                    idempotency_key: key,
-                    payload: &json!({"sense_id":"teams"}),
-                },
-                1_000,
-                Some((run, key)),
-            )
-            .unwrap();
-    }
-    store.confirm_relay("intro", 1_001).unwrap();
-    let model = ScriptedModel::replying("Do not run.");
-    let scheduler = BackgroundScheduler::new(daemon, model.clone(), SchedulerConfig::default());
-    assert!(scheduler.tick().tasks_ran.is_empty());
-    let task = || store.get_scheduled_task("two").unwrap().unwrap().body;
-    assert_eq!(task().status, "running");
-    store
-        .recover_incomplete_where(3, |turn| turn.inbound_key == run)
-        .unwrap();
-    store.complete_turn("stretch").unwrap();
-    assert!(scheduler.tick().tasks_ran.is_empty());
-    assert_eq!(task().status, "failed");
-    assert!(store.cut_off_turns("scheduled:two").unwrap().is_empty());
-    assert_eq!(model.count(), 0);
-}
-
-#[test]
 fn a_reminder_completes_once_its_send_message_receipt_is_recorded() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "receipt-agent", json!({}));
@@ -956,6 +767,7 @@ fn a_reminder_completes_once_its_send_message_receipt_is_recorded() {
     let second = scheduler.tick();
     assert_eq!(second.tasks_ran, ["rem-send"]);
     assert!(second.errors.is_empty(), "{:?}", second.errors);
+    sense.idle();
     let sent = sense.sent();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].conversation_id, "conv-owner");
@@ -969,7 +781,9 @@ fn a_reminder_completes_once_its_send_message_receipt_is_recorded() {
     assert_eq!(receipt.summary, "Sent the stretch reminder.");
     let ran = events(&daemon, "scheduler", "scheduled_task_ran");
     let last = ran.last().unwrap();
-    assert_eq!(last.attrs["delivered"], true);
+    // Its chat has it, and nobody has been told anything by this turn.
+    assert_eq!(last.attrs["delivered"], false);
+    assert_eq!(last.attrs["handed"], true);
     assert_eq!(last.attrs["attempt"], 2);
     assert_eq!(
         events(&daemon, "scheduler", "reminder_delivery_unverified").len(),
@@ -1063,6 +877,7 @@ fn a_reminder_that_meets_a_model_outage_runs_again_and_is_sent() {
 
     clock.advance(60_000);
     assert_eq!(scheduler.tick().tasks_ran, ["rem-outage"]);
+    sense.idle();
     assert_eq!(sense.sent().len(), 1);
     assert_eq!(task().status, "completed");
 }
@@ -1153,6 +968,7 @@ fn a_run_whose_history_is_refused_tells_the_next_one_what_it_did() {
     ] {
         assert!(read.contains(told), "{told}: {read}");
     }
+    sense.idle();
     assert_eq!(sense.sent().len(), 1);
     sense.close(&daemon);
 }
@@ -1285,6 +1101,7 @@ fn a_reminder_whose_turn_fails_after_the_send_is_not_sent_again() {
         "{:?}",
         ran.errors
     );
+    sense.idle();
     assert_eq!(sense.sent().len(), 1);
     let task = store.get_scheduled_task("rem-late").unwrap().unwrap().body;
     assert_eq!(task.status, "completed");

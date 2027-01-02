@@ -141,21 +141,16 @@ fn the_agent_says_that_an_answer_cannot_be_used() {
     client.shutdown();
 }
 
-/// A turn in the chat would leave the waiting request unanswerable (ourostack/ouroboros#4405).
 #[test]
-fn while_a_card_waits_the_line_goes_out_and_the_card_can_still_be_answered() {
-    let (runner, seen) = says("never asked");
+fn the_agent_says_it_while_a_card_waits_and_the_card_can_still_be_answered() {
+    let (runner, _) = says("noted");
     let (rig, client, rec) = start(&runner);
     send(&rig, &client, OWNER_CHAT, "a1", "deploy it");
     answer_card(&rig, &client, "a2", "other");
     send(&rig, &client, OWNER_CHAT, "a3", "/pause");
     send(&rig, &client, OWNER_CHAT, "a4", "/resume");
     send(&rig, &client, GROUP, "g1", "break");
-    let sent = sent_to(&rec, OWNER_CHAT);
-    assert!(sent[1].contains("isn't current"), "{sent:?}");
-    assert!(sent[2].starts_with("Paused") && sent[3].starts_with("Resumed"));
-    assert!(sent[4].contains("and I couldn't recover"), "{sent:?}");
-    assert!(!seen.lock().unwrap().iter().any(|t| t.contains("Tell them")));
+    assert_eq!(sent_to(&rec, OWNER_CHAT)[1..], ["noted"; 4]);
     answer_card(&rig, &client, "a5", "dig1");
     assert_eq!(sent_to(&rec, OWNER_CHAT)[5], "approved=true");
     client.shutdown();
@@ -696,8 +691,12 @@ impl Copies for Other {
     fn given(&self, _: &str) -> Say {
         Say::Act
     }
-    fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
-        Say::Act
+    /// It may be about to tell them too.
+    fn say(&self, key: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        match key.starts_with("tell:") {
+            true => Say::Wait,
+            false => Say::Act,
+        }
     }
     fn nobody_on(&self, _: &str, _: u64) -> bool {
         true
@@ -710,6 +709,7 @@ fn beside_another(runner: Arc<FnRunner>) -> (Rig, Arc<Other>, SenseClient, Arc<R
         runner,
         |c| {
             c.tell_within_ms = 30_000;
+            c.max_queued_turns = 1;
             let transports = vec![TransportBinding {
                 transport: "imessage".into(),
                 trust_ceiling: Trust::Family,
@@ -813,5 +813,22 @@ fn what_another_copy_has_told_the_owner_asks_no_model() {
     assert_eq!(sent_to(&rec, OWNER_CHAT), ["fine"]);
     let seen = seen.lock().unwrap();
     assert!(!seen.iter().any(|t| t.contains("Tell them")), "{seen:?}");
+    client.shutdown();
+}
+
+/// It waited for a place, and another copy may be telling them too. It is this copy's to say all the
+/// same, so neither it nor what they write after it waits for that copy.
+#[test]
+fn what_the_owner_writes_does_not_wait_for_a_copy_that_may_tell_them_too() {
+    let (runner, _) = says("the book club chat broke");
+    let (_rig, _other, client, rec) = beside_another(runner);
+    text_from(&client, OWNER_CHAT, "o1", "hi");
+    wait_for("the first answer", || sent_to(&rec, OWNER_CHAT).len() == 1);
+    text_from(&client, GROUP, "g1", "break");
+    wait_for("the telling", || sent_to(&rec, OWNER_CHAT).len() == 2);
+    text_from(&client, OWNER_CHAT, "o2", "hello?");
+    wait_for("the next answer", || sent_to(&rec, OWNER_CHAT).len() == 3);
+    let sent = sent_to(&rec, OWNER_CHAT);
+    assert_eq!(sent, ["fine", "the book club chat broke", "fine"]);
     client.shutdown();
 }

@@ -566,6 +566,18 @@ fn system_stays_byte_identical_across_turns_and_turn_evidence_rides_on_the_user_
     assert_eq!(read["messages"][0]["text"], "hello");
     assert_eq!(read["messages"][1]["text"], "reply 0");
     assert_eq!(read["messages"][2]["text"], "second turn");
+
+    // What is noted about somebody stays out of a turn for a person no longer known.
+    let mut third = turn("cache-s", "third turn", "k3");
+    third.friend_id = Some("friend-alex".into());
+    third.trust = Trust::Stranger;
+    assert_completed(&d.run_turn(&third, model.as_ref()).unwrap());
+    let calls = model.requests(Call::Loop);
+    let evidence3 = turn_context_of(calls[2].messages.last().unwrap()).unwrap();
+    assert!(
+        evidence3.contains("trust: Stranger") && !evidence3.contains("friend_context:"),
+        "{evidence3}"
+    );
 }
 
 #[test]

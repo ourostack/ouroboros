@@ -3240,63 +3240,69 @@ def scenario_d(ctx: Context) -> ScenarioResult:
 
 def scenario_e(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("E", TITLES["E"])
-    # The owner asks at the CLI; the agent texts the friend itself with its `send_message` tool.
+    # The owner asks at the CLI. What `send_message` has for the friend goes in their chat, whose
+    # own turn says it.
     owner_ask = "Please text Alex that the car service is booked for 8am tomorrow."
     tool_text = "Hi Alex, the car service is booked for 8am tomorrow."
-    owner_done = "Done: I texted Alex about the car service."
+    tool_said = "Alex, your car is booked in for a service at 8am tomorrow."
+    owner_done = "Done: Alex will hear about the car service."
     # Then a reminder goes out through the control API, as a scheduler or another agent sends it.
     proactive = "Reminder: the car service is booked for 8am tomorrow."
+    said = "Don't forget, the garage has your car at 8am tomorrow."
     follow = "Thanks. Can you move it to 9?"
     answer = "I will ask the garage to move it to 9am."
     with World("E", ctx) as w:
-        w.model.add_rule("text-alex", when_user_says(owner_ask), Reply(
+        w.model.add_rule("text-alex", when_user_ends_with(owner_ask), Reply(
             tool_name="send_message",
             tool_args={"sense": "imessage", "conversation_id": CHAT_GUID, "text": tool_text}))
-        w.model.add_rule("texted", when_tool_returns('"delivered"'), Reply(text=owner_done))
+        w.model.add_rule("texted", when_tool_returns('"handed"'), Reply(text=owner_done))
+        w.model.add_rule("tell", when_user_ends_with(tool_text), Reply(text=tool_said))
+        w.model.add_rule("remind", when_user_ends_with(proactive), Reply(text=said))
         w.model.add_rule("move", when_user_says(follow), Reply(text=answer))
         w.start()
         owner_status, _ = w.control("POST", "/v1/conversations/cli/messages", {
             "message": owner_ask, "trust": "family"}, timeout=60)
-        tool_landed = wait_until(lambda: w.bb.agent_bubbles_with(tool_text), 10)
-        results = w.model.requests_where(when_tool_returns('"delivered"'))
+        tool_landed = wait_until(lambda: w.bb.agent_bubbles_with(tool_said), 10)
+        results = w.model.requests_where(when_tool_returns('"handed"'))
         receipt = _tool_result(results[-1].final_text()) if results else {}
         status, _ = w.control("POST", "/v1/senses/imessage/send", {
             "conversation_id": CHAT_GUID, "text": proactive,
             "idempotency_key": "li-e-proactive-1"})
-        landed = wait_until(lambda: w.bb.agent_bubbles_with(proactive), 10)
-        tool_copies = len(w.bb.agent_bubbles_with(tool_text))
-        copies = len(w.bb.agent_bubbles_with(proactive))
+        landed = wait_until(lambda: w.bb.agent_bubbles_with(said), 10)
+        tool_copies = len(w.bb.agent_bubbles_with(tool_said))
+        copies = len(w.bb.agent_bubbles_with(said))
+        as_written = len(w.bb.agent_bubbles_with(tool_text) + w.bb.agent_bubbles_with(proactive))
         w.deliver("li-e-1", follow)
         replied = w.wait_reply("li-e-1", answer)
         asked = w.model.asked(follow)
         prompt = asked[-1].all_texts() if asked else []
-        seen = {text: sum(t.count(text) for t in prompt) for text in (tool_text, proactive)}
+        seen = {text: sum(t.count(text) for t in prompt) for text in (tool_said, said)}
         r.metrics.update({
             "owner_turn_status": owner_status,
-            "send_message_receipt": {k: receipt.get(k) for k in ("delivered", "session_record", "error")
+            "send_message_receipt": {k: receipt.get(k) for k in ("handed", "delivered", "error")
                                      if k in receipt},
             "send_message_copies": tool_copies,
             "send_status": status,
             "proactive_copies": copies,
+            "sent_as_written": as_written,
             "times_in_followup_prompt": seen,
         })
         r.check("send_message_delivered", owner_status == 200 and tool_landed and tool_copies == 1,
                 f"the owner's turn answered {owner_status}; the friend got {tool_copies} copy(ies) "
-                "of the agent's send_message text")
-        # The receipt names session_record only when saving into the chat's history failed.
-        recorded = receipt.get("delivered") is True and "session_record" not in receipt
-        r.check("send_message_recorded", recorded,
-                "send_message delivered and saved it into the chat's history" if recorded
-                else f"send_message returned {json.dumps(receipt)[:400]}")
+                "of what the chat's turn said of it")
+        handed = receipt.get("handed") is True and "message_id" not in receipt
+        r.check("send_message_handed", handed and as_written == 0,
+                f"send_message returned {json.dumps(receipt)[:400]}; {as_written} message(s) went "
+                "out as the other session wrote them")
         r.check("proactive_delivered", status == 200 and landed and copies == 1,
                 f"control API answered {status}; the recipient got {copies} copy(ies)")
         r.check("followup_answered", replied, "the follow-up was answered" if replied
                 else "the follow-up went unanswered")
-        r.check("model_sees_send_message_text", seen[tool_text] == 1,
-                f"the follow-up's prompt holds the agent's send_message text {seen[tool_text]} "
+        r.check("model_sees_send_message_text", seen[tool_said] == 1,
+                f"the follow-up's prompt holds what was said of it {seen[tool_said]} "
                 "time(s)")
-        r.check("model_sees_proactive_text", seen[proactive] == 1,
-                f"the follow-up's prompt holds the proactive message {seen[proactive]} time(s)")
+        r.check("model_sees_proactive_text", seen[said] == 1,
+                f"the follow-up's prompt holds what was said of the reminder {seen[said]} time(s)")
     return r
 
 
@@ -3480,8 +3486,10 @@ def scenario_h(ctx: Context) -> ScenarioResult:
 
 def scenario_i(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("I", TITLES["I"])
-    # The owner asks at the CLI; the agent texts the friend a screenshot with `send_message`.
+    # The owner asks at the CLI. `send_message` puts the screenshot in the friend's chat, whose own
+    # turn sends it by the id it reads there.
     owner_ask = "Please send Alex a screenshot of tomorrow's train times."
+    brought = "Tomorrow's train times, which Alex wanted."
     caption = "Here are tomorrow's train times."
     owner_done = "Done: I sent Alex the screenshot of the train times."
     png = synthetic_png(9, 16, (30, 90, 200))  # a phone screenshot's shape, in miniature
@@ -3491,11 +3499,25 @@ def scenario_i(ctx: Context) -> ScenarioResult:
         shot = w.bundle / "screenshots" / SCREENSHOT_NAME
         w._run.mkdir(shot.parent)
         shot.write_bytes(png)
-        w.model.add_rule("screenshot", when_user_says(owner_ask), Reply(
+        w.model.add_rule("screenshot", when_user_ends_with(owner_ask), Reply(
             tool_name="send_message",
-            tool_args={"sense": "imessage", "conversation_id": CHAT_GUID, "text": caption,
+            tool_args={"sense": "imessage", "conversation_id": CHAT_GUID, "text": brought,
                        "attachments": [{"path": str(shot)}]}))
-        w.model.add_rule("sent", when_tool_returned(), Reply(text=owner_done))
+        by_id: Dict[str, Any] = {}
+
+        def reads_it(q: ModelRequest) -> bool:
+            found = re.search(r"attachment:[\w-]+:[\w-]+", q.final_text())
+            if q.final_role() != "user" or brought not in q.final_text() or not found:
+                return False
+            by_id["id"] = found.group()
+            return True
+
+        w.model.add_rule("show", reads_it, Reply(tool_name="send_message", tool_args={
+            "sense": "imessage", "conversation_id": CHAT_GUID, "text": caption,
+            "attachments": [by_id]}))
+        w.model.add_rule("sent", when_tool_returns('"handed"'), Reply(text=owner_done))
+        w.model.add_rule("shown", when_tool_returns('"delivered"'), Reply(
+            tool_name="rest", tool_args={"reason": "The screenshot is sent."}))
         w.start()
         owner_status, _ = w.control("POST", "/v1/conversations/cli/messages", {
             "message": owner_ask, "trust": "family"}, timeout=60)
@@ -3511,7 +3533,7 @@ def scenario_i(ctx: Context) -> ScenarioResult:
         agent = [b for b in w.bb.snapshot()["bubbles"] if b["sender"] == "agent"]
         sees = [(b["kind"], b["text"]) for b in agent]
         guids = [b["guid"] for b in agent]
-        results = w.model.requests_where(when_tool_returned())
+        results = w.model.requests_where(when_tool_returns('"delivered"'))
         receipt = _tool_result(results[-1].final_text()) if results else {}
         attached = receipt.get("attachments")
         r.metrics.update({

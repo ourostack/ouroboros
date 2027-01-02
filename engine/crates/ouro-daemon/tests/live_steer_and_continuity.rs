@@ -6,12 +6,11 @@
 
 use crate::patience::{PATIENCE as WAIT, until as wait_for};
 use crate::quiet_looks::build_sense_host;
-use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ScheduledTask};
+use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
-    CancelToken, Clock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
-    StopReason, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
-    Trust,
+    CancelToken, Clock, Effect, ManualClock, Message, ModelEvent, ModelExecutor, StopReason,
+    SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, DaemonTurnRunner, SchedulerConfig,
@@ -22,10 +21,7 @@ use ouro_mind::prompt::{TURN_CONTEXT_OPEN, turn_context_of};
 use ouro_mind::testing::ScriptedModel;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::identity::BoundSender;
-use ouro_sense_host::relay::{Handed, IN_DOUBT, Relayed};
-use ouro_sense_host::runner::{
-    Omission, OmissionBatcher, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner, Unplaced,
-};
+use ouro_sense_host::runner::{TurnReply, TurnRequest as SenseTurnRequest, TurnRunner, Unplaced};
 use ouro_sense_host::steer::SteerError;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
@@ -106,7 +102,6 @@ struct Gate {
     /// Arrivals so far, and how many of them the test has let go.
     state: Mutex<(usize, usize)>,
     cv: Condvar,
-    patience: Mutex<Option<Duration>>,
 }
 
 impl Gate {
@@ -115,10 +110,9 @@ impl Gate {
         state.0 += 1;
         let me = state.0;
         self.cv.notify_all();
-        let patience = self.patience.lock().unwrap().unwrap_or(PARKED);
         let (_state, wait) = self
             .cv
-            .wait_timeout_while(state, patience, |s| s.1 < me)
+            .wait_timeout_while(state, PARKED, |s| s.1 < me)
             .unwrap();
         assert!(!wait.timed_out(), "arrival {me} was never let go");
     }
@@ -233,9 +227,6 @@ fn engine_saw(daemon: &Daemon, name: &str) -> bool {
 #[derive(Default)]
 struct Outbox {
     sent: Mutex<Vec<(String, String)>>,
-    params: Mutex<Vec<OutboundParams>>,
-    refusal: Mutex<Option<RpcError>>,
-    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     arrived: Condvar,
 }
 
@@ -260,14 +251,6 @@ impl Outbox {
 
 impl SenseHandler for Outbox {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        self.params.lock().unwrap().push(params.clone());
-        let during = self.during.lock().unwrap().take();
-        if let Some(during) = during {
-            during();
-        }
-        if let Some(error) = self.refusal.lock().unwrap().take() {
-            return Err(error);
-        }
         let mut sent = self.sent.lock().unwrap();
         sent.push((params.conversation_id, params.text));
         let external_message_id = format!("imsg-{}", sent.len());
@@ -282,15 +265,6 @@ impl SenseHandler for Outbox {
 
 /// Connects a plugin for `imessage` to `host` over an in-memory connection.
 fn connect(host: &Host, token: &str, outbox: Arc<Outbox>) -> SenseClient {
-    connect_transport(host, token, outbox, "imessage")
-}
-
-fn connect_transport(
-    host: &Host,
-    token: &str,
-    outbox: Arc<Outbox>,
-    transport: &str,
-) -> SenseClient {
     let host = host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (plugin_end, host_end) = duplex();
@@ -300,7 +274,7 @@ fn connect_transport(
     };
     let plugin = SenseClient::start(
         ClientConfig::new(
-            transport,
+            "imessage",
             token,
             Capabilities {
                 typing: true,
@@ -334,34 +308,8 @@ impl SenseWorld {
     }
 
     fn with(model: Arc<ScriptedModel>, clock: Arc<dyn Clock>) -> Self {
-        Self::with_transport(model, clock, "imessage")
-    }
-
-    fn with_transport(model: Arc<ScriptedModel>, clock: Arc<dyn Clock>, transport: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = bundle(dir.path());
-        if transport == "teams" {
-            write(
-                &root,
-                "agent.json",
-                &json!({
-                    "name":"steady",
-                    "outward":{"provider":"synthetic","model":"synthetic-1"},
-                    "inner":{"provider":"synthetic","model":"synthetic-1"},
-                    "senses":{"cli":{"enabled":true},"teams":{"enabled":true}}
-                })
-                .to_string(),
-            );
-            write(
-                &root,
-                "friends/friend-sam.json",
-                &json!({
-                    "id":"friend-sam","name":"Sam Rivera","trustLevel":"family",
-                    "externalIds":[{"provider":"teams","externalId":SAM_PHONE}]
-                })
-                .to_string(),
-            );
-        }
         let gate = Arc::new(Gate::default());
         let tools = TripTools::new(&gate);
         let daemon = Daemon::open(&root).unwrap().with_clock(clock);
@@ -379,9 +327,9 @@ impl SenseWorld {
         )
         .unwrap();
         daemon.attach_sense_host(host.clone());
-        let (_, token) = ensure_sense_token(&root, transport).unwrap();
+        let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
         let outbox = Arc::new(Outbox::default());
-        let plugin = connect_transport(&host, &token, Arc::clone(&outbox), transport);
+        let plugin = connect(&host, &token, Arc::clone(&outbox));
         Self {
             dir,
             daemon,
@@ -408,24 +356,13 @@ impl SenseWorld {
     }
 
     fn send_to(&self, chat: &str, key: &str, text: &str, attachments: Vec<AttachmentRef>) {
-        self.send_to_in_thread(chat, key, text, attachments, None);
-    }
-
-    fn send_to_in_thread(
-        &self,
-        chat: &str,
-        key: &str,
-        text: &str,
-        attachments: Vec<AttachmentRef>,
-        thread: Option<&str>,
-    ) {
         let ack = self
             .plugin()
             .send_inbound(&InboundParams {
                 idempotency_key: key.into(),
                 transport: "imessage".into(),
                 conversation_id: chat.into(),
-                thread_id: thread.map(str::to_string),
+                thread_id: None,
                 sender_external_id: SAM_PHONE.into(),
                 sent_at: 0,
                 content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: text.into() }],
@@ -1193,7 +1130,7 @@ fn what_an_older_versions_side_turn_did_can_still_be_read() {
 
 const TRAIN: &str = "Your train is at 9, from platform 2.";
 
-/// The reminder hands its message to Sam's chat while the lookup is still running.
+/// The reminder puts its message in Sam's chat while the lookup is still running.
 fn busy_reminder(
     reply: &'static str,
 ) -> (
@@ -1204,7 +1141,10 @@ fn busy_reminder(
 ) {
     let clock = Arc::new(ManualClock::new(NOW));
     let chat = ScriptedModel::new(Box::new(move |_, step| {
-        Ok(if step == 0 {
+        // Its own turn finds the reminder told already.
+        Ok(if step > 1 {
+            says("NO_REPLY")
+        } else if step == 0 {
             vec![
                 ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
                 ModelEvent::Stop(StopReason::ToolUse),
@@ -1244,7 +1184,12 @@ fn busy_reminder(
         BackgroundScheduler::new(w.daemon.clone(), model.clone(), SchedulerConfig::default());
     let first = scheduler.tick();
     assert_eq!(first.tasks_ran, ["train"], "{first:?}");
-    assert_eq!(events(&w.daemon, "sense_host", "relay_handed").len(), 1);
+    let task = store.get_scheduled_task("train").unwrap().unwrap().body;
+    let receipt = store.latest_habit_receipt("train").unwrap().unwrap();
+    assert_eq!(
+        (&*task.status, &*receipt.outcome),
+        ("completed", "completed")
+    );
     assert!(w.outbox.sent().is_empty());
     (w, clock, model, scheduler)
 }
@@ -1399,136 +1344,6 @@ fn a_reply_to_the_later_of_two_messages_in_a_thread_answers_both() {
     assert!(!told[3].contains("van come"), "{told:?}");
 }
 
-#[test]
-fn a_handed_reminder_waits_for_its_words_in_the_busy_chats_reply() {
-    let (w, clock, model, scheduler) = busy_reminder(TRAIN);
-    let store = w.daemon.arc_store().unwrap();
-    let task = || store.get_scheduled_task("train").unwrap().unwrap().body;
-    let receipt = || store.latest_habit_receipt("train").unwrap().unwrap();
-    w.host
-        .send_proactive("imessage", SAM_CHAT, "Still looking.", "unrelated")
-        .unwrap();
-    clock.advance(360_000);
-    let waiting = scheduler.tick();
-    w.gate.release();
-    assert!(waiting.tasks_ran.is_empty(), "{waiting:?}");
-    assert_eq!(task().status, "running");
-    assert_eq!(receipt().outcome, "handed");
-    assert!(w.host.wait_idle(WAIT));
-    assert!(scheduler.tick().tasks_ran.is_empty());
-    assert_eq!(task().status, "completed");
-    assert_eq!(receipt().outcome, "completed");
-    assert_eq!(store.list_habit_receipts(Some("train")).unwrap().len(), 1);
-    assert!(scheduler.tick().tasks_ran.is_empty());
-    assert_eq!(model.requests().len(), 2);
-    let texts: Vec<_> = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
-    assert_eq!(texts, ["Still looking.", TRAIN]);
-}
-
-#[test]
-fn a_handed_reminder_left_out_of_the_reply_is_reported_once() {
-    let (w, _, _, scheduler) = busy_reminder("There's a table at 8.");
-    w.gate.release();
-    assert!(w.host.wait_idle(WAIT));
-    let store = w.daemon.arc_store().unwrap();
-    let report = scheduler.tick();
-    assert!(!report.tasks_ran.iter().any(|id| id == "train"));
-    assert_eq!(
-        store
-            .get_scheduled_task("train")
-            .unwrap()
-            .unwrap()
-            .body
-            .status,
-        "failed"
-    );
-    let receipt = store.latest_habit_receipt("train").unwrap().unwrap();
-    assert_eq!(receipt.outcome, "undelivered");
-    assert!(receipt.summary.contains("Not delivered"), "{receipt:?}");
-    scheduler.tick();
-    assert_eq!(
-        events(&w.daemon, "scheduler", "reminder_delivery_failed").len(),
-        1
-    );
-    assert_eq!(
-        w.outbox.sent(),
-        [(SAM_CHAT.to_owned(), "There's a table at 8.".to_owned())]
-    );
-}
-
-#[test]
-fn a_handed_reminder_outlives_the_daemon_before_its_send() {
-    let (mut w, clock, model, scheduler) = busy_reminder("NO_REPLY");
-    let store = w.daemon.arc_store().unwrap();
-    store.set_flag("paused", true, NOW).unwrap();
-    w.gate.release();
-    assert!(w.host.wait_idle(WAIT));
-    assert!(w.outbox.sent().is_empty());
-    drop(scheduler);
-    w.plugin.take().unwrap().shutdown();
-    w.daemon.detach_sense_host();
-    w.host.shutdown();
-    store.set_flag("paused", false, NOW).unwrap();
-    let root = w.daemon.bundle().root();
-    let daemon = Arc::new(Daemon::open(root).unwrap().with_clock(clock.clone()));
-    let scheduler =
-        BackgroundScheduler::new(daemon.clone(), model.clone(), SchedulerConfig::default());
-    clock.advance(360_000);
-    assert!(scheduler.tick().tasks_ran.is_empty());
-    let store = daemon.arc_store().unwrap();
-    let task = || store.get_scheduled_task("train").unwrap().unwrap().body;
-    assert_eq!(task().status, "running");
-    let host =
-        build_sense_host(daemon.clone(), w.model.clone(), LaneName::Outward, vec![]).unwrap();
-    daemon.attach_sense_host(host.clone());
-    let (_, token) = ensure_sense_token(root, "imessage").unwrap();
-    let plugin = connect(&host, &token, w.outbox.clone());
-    w.outbox.wait_for(1);
-    assert!(host.wait_idle(WAIT));
-    assert!(scheduler.tick().tasks_ran.is_empty());
-    assert_eq!(task().status, "completed");
-    assert_eq!(model.requests().len(), 2);
-    assert_eq!(w.outbox.sent(), [(SAM_CHAT.to_owned(), TRAIN.to_owned())]);
-    plugin.shutdown();
-    daemon.detach_sense_host();
-    host.shutdown();
-}
-
-/// Sam's chat, busy with a lookup when another session gives it the train line to say. The turn
-/// reads the line, then takes `steps`. Returns what Sam got and what the agent is woken with.
-fn after_a_handed_train_line(steps: Vec<Vec<ModelEvent>>) -> (Vec<String>, Vec<ScheduledTask>) {
-    let model = ScriptedModel::new(Box::new(move |_, call| {
-        Ok(match call.checked_sub(1) {
-            None => vec![
-                ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
-                ModelEvent::Stop(StopReason::ToolUse),
-            ],
-            Some(step) => steps[step].clone(),
-        })
-    }));
-    let w = SenseWorld::with(Arc::new(model), Arc::new(SystemClock));
-    w.sam_writes("k1", "find a table for tonight");
-    w.gate.wait_reached(1);
-    let handed = Handed {
-        from: "cli",
-        text: TRAIN,
-        in_reply_to: None,
-        key: "train",
-    };
-    let relayed = w.host.relay("imessage", SAM_CHAT, &handed, Trust::Family);
-    assert_eq!(relayed, Ok(Relayed::Handed));
-    w.gate.release();
-    assert!(w.host.wait_idle(WAIT));
-    let asked = w.model.requests().pop().unwrap();
-    assert!(
-        serde_json::to_string(&asked).unwrap().contains(TRAIN),
-        "the turn read it"
-    );
-    let got = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
-    let store = w.daemon.arc_store().unwrap();
-    (got, store.list_scheduled_tasks().unwrap())
-}
-
 fn says(text: &str) -> Vec<ModelEvent> {
     vec![
         ModelEvent::TextDelta(text.into()),
@@ -1536,1006 +1351,63 @@ fn says(text: &str) -> Vec<ModelEvent> {
     ]
 }
 
-fn dispatch_model(call: Value) -> Arc<ScriptedModel> {
-    Arc::new(ScriptedModel::new(Box::new(move |req, step| {
-        if step == 0 {
-            return Ok(vec![
-                ModelEvent::Block(ouro_core::ContentBlock::tool_use(
-                    "send-1",
-                    "send_message",
-                    call.clone(),
-                )),
-                ModelEvent::Stop(StopReason::ToolUse),
-            ]);
-        }
-        let result = req
-            .messages
-            .last()
-            .unwrap()
-            .content
-            .iter()
-            .find_map(|b| match b {
-                ouro_core::ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
-                _ => None,
-            })
-            .expect("the send returned a tool result");
-        Ok(says(result))
-    })))
-}
-
-fn other_session_sends(w: &SenseWorld, reply: Option<&str>, key: &str) -> Value {
-    let call = json!({
-        "sense": "imessage", "conversation_id": SAM_CHAT,
-        "text": TRAIN, "in_reply_to": reply,
-    });
-    let mut req = TurnRequest::new("cli:dispatch", &format!("/tool send_message {call}"));
-    req.trust = Trust::Family;
-    req.inbound_key = Some(key.into());
-    let report = w.daemon.run_turn_arc(&req, dispatch_model(call)).unwrap();
-    assert_eq!(report.status, "completed", "{}", report.text);
-    let receipt = &report.text;
-    serde_json::from_str(receipt).unwrap_or_else(|e| panic!("{receipt}: {e}"))
-}
-
+/// A reminder is done once its message is in the chat, whose own turn decides what to say of it.
 #[test]
-fn an_answer_reaches_an_already_stuck_chat_without_waiting_for_either_turn() {
-    for stuck_model in [false, true] {
-        for reply in [None, Some("question-1")] {
-            let model_gate = Arc::new(Gate::default());
-            let busy = model_gate.clone();
-            let model = ScriptedModel::new(Box::new(move |_, call| {
-                if call == 0 {
-                    if stuck_model {
-                        busy.pass();
-                    }
-                    return Ok(vec![
-                        ModelEvent::Block(ouro_core::ContentBlock::tool_use(
-                            "lookup-1",
-                            "lookup",
-                            json!({}),
-                        )),
-                        ModelEvent::Stop(StopReason::ToolUse),
-                    ]);
-                }
-                Ok(says("NO_REPLY"))
-            }));
-            let clock = Arc::new(ManualClock::new(NOW));
-            let w = SenseWorld::with(Arc::new(model), clock.clone());
-            w.sam_writes("question-1", "find a table");
-            if stuck_model {
-                model_gate.wait_reached(1);
-            } else {
-                w.gate.wait_reached(1);
-            }
-            clock.advance(31_000);
-            let began = Instant::now();
-            let receipt = other_session_sends(&w, reply, "answer-1");
-            assert_eq!(receipt["delivered"], true, "{receipt}");
-            assert!(receipt.get("handed").is_none(), "{receipt}");
-            assert!(began.elapsed() < WAIT, "the answer waited on the busy turn");
-            assert_eq!(w.outbox.sent(), [(SAM_CHAT.into(), TRAIN.into())]);
-            let sent = w.outbox.params.lock().unwrap();
-            assert_eq!(sent[0].in_reply_to.as_deref(), reply);
-            let send_key = sent[0].idempotency_key.clone();
-            drop(sent);
-            assert!(
-                w.host
-                    .store()
-                    .turn_attempt(&format!("imessage:imessage:relay:{send_key}"))
-                    .unwrap()
-                    .is_none()
-            );
-            let replay = w
-                .host
-                .send_proactive_with_receipt("imessage", SAM_CHAT, reply, TRAIN, &[], &send_key)
-                .unwrap();
-            assert!(replay.1, "a retry didn't return the original receipt");
-            assert_eq!(w.outbox.sent().len(), 1);
-            if stuck_model {
-                model_gate.release();
-                w.gate.wait_reached(1);
-            }
-            w.gate.release();
-            assert!(w.host.wait_idle(WAIT));
-            assert_eq!(w.outbox.sent(), [(SAM_CHAT.into(), TRAIN.into())]);
-            let requests = w.model.requests();
-            let resumed = serde_json::to_string(requests.last().unwrap()).unwrap();
-            assert!(
-                resumed.contains(TRAIN),
-                "the original turn didn't learn the send: {resumed}"
-            );
-            assert!(resumed.contains("you sent this"), "{resumed}");
-        }
-    }
-}
-
-#[test]
-fn a_failed_answer_to_an_already_stuck_chat_never_claims_delivery() {
-    let model = ScriptedModel::new(Box::new(move |_, call| {
-        Ok(if call == 0 {
-            vec![
-                ModelEvent::Block(ouro_core::ContentBlock::tool_use(
-                    "lookup-1",
-                    "lookup",
-                    json!({}),
-                )),
-                ModelEvent::Stop(StopReason::ToolUse),
-            ]
-        } else {
-            says("NO_REPLY")
-        })
-    }));
-    let clock = Arc::new(ManualClock::new(NOW));
-    let w = SenseWorld::with(Arc::new(model), clock.clone());
-    w.sam_writes("question-1", "find a table");
-    w.gate.wait_reached(1);
-    clock.advance(31_000);
-    *w.outbox.refusal.lock().unwrap() = Some(RpcError::new(
-        ouro_sense_sdk::code::TERMINAL,
-        "synthetic refusal",
-    ));
-    let call = json!({"sense":"imessage","conversation_id":SAM_CHAT,"text":TRAIN,"in_reply_to":"question-1"});
-    let mut req = TurnRequest::new("cli:dispatch", &format!("/tool send_message {call}"));
-    req.trust = Trust::Family;
-    req.inbound_key = Some("failed-answer".into());
-    let report = w.daemon.run_turn_arc(&req, dispatch_model(call)).unwrap();
-    assert!(report.text.contains("synthetic refusal"), "{}", report.text);
-    assert!(
-        !report.text.contains("\"delivered\":true"),
-        "{}",
-        report.text
-    );
-    assert!(w.outbox.sent().is_empty());
-    w.gate.release();
-    assert!(w.host.wait_idle(WAIT));
-    let resumed = serde_json::to_string(w.model.requests().last().unwrap()).unwrap();
-    assert!(
-        !resumed.contains(TRAIN),
-        "a failed send taught success: {resumed}"
-    );
-}
-
-#[test]
-fn completion_racing_an_answer_receipt_does_not_send_the_same_text_twice() {
-    let model = ScriptedModel::new(Box::new(move |_, call| {
-        Ok(if call == 0 {
-            vec![
-                ModelEvent::Block(ouro_core::ContentBlock::tool_use(
-                    "lookup-1",
-                    "lookup",
-                    json!({}),
-                )),
-                ModelEvent::Stop(StopReason::ToolUse),
-            ]
-        } else {
-            says(TRAIN)
-        })
-    }));
-    let clock = Arc::new(ManualClock::new(NOW));
-    let w = SenseWorld::with(Arc::new(model), clock.clone());
-    w.sam_writes("question-1", "find a table");
-    w.gate.wait_reached(1);
-    clock.advance(31_000);
-    let sending = Arc::new(Gate::default());
-    let held = sending.clone();
-    *w.outbox.during.lock().unwrap() = Some(Box::new(move || held.pass()));
-    std::thread::scope(|scope| {
-        let sender = scope.spawn(|| other_session_sends(&w, Some("question-1"), "racing-answer"));
-        sending.wait_reached(1);
-        w.gate.release();
-        wait_for("the original answer's duplicate check", || {
-            !events(&w.daemon, "sense_host", "answer_waiting_beside").is_empty()
-        });
-        sending.release();
-        assert_eq!(sender.join().unwrap()["delivered"], true);
-    });
-    assert!(w.host.wait_idle(WAIT));
-    assert_eq!(w.outbox.sent(), [(SAM_CHAT.into(), TRAIN.into())]);
-    clock.advance(1);
-    w.sam_writes("later", "anything else?");
-    assert!(w.host.wait_idle(WAIT));
-    let resumed = serde_json::to_string(w.model.requests().last().unwrap()).unwrap();
-    assert!(
-        resumed.contains(TRAIN) && resumed.contains("you sent this"),
-        "{resumed}"
-    );
-    assert_eq!(
-        w.outbox.sent().len(),
-        2,
-        "only the new question gets another answer"
-    );
-}
-
-fn train_completion_model() -> Arc<ScriptedModel> {
-    Arc::new(ScriptedModel::new(Box::new(move |_, call| {
-        Ok(if call == 0 {
-            vec![
-                ModelEvent::Block(ouro_core::ContentBlock::tool_use(
-                    "lookup-1",
-                    "lookup",
-                    json!({}),
-                )),
-                ModelEvent::Stop(StopReason::ToolUse),
-            ]
-        } else {
-            says(TRAIN)
-        })
-    })))
-}
-
-#[test]
-fn a_thread_answer_survives_a_new_question_and_silent_original_completion() {
-    for newer in [false, true] {
-        for retired in [false, true] {
-            let model = Arc::new(ScriptedModel::new(Box::new(move |_, call| {
-                Ok(if call == 0 {
-                    vec![
-                        ModelEvent::Block(ouro_core::ContentBlock::tool_use(
-                            "lookup-1",
-                            "lookup",
-                            json!({}),
-                        )),
-                        ModelEvent::Stop(StopReason::ToolUse),
-                    ]
-                } else {
-                    says("NO_REPLY")
-                })
-            })));
-            let clock = Arc::new(ManualClock::new(NOW));
-            let w = SenseWorld::with(model, clock.clone());
-            w.send_to_in_thread(
-                SAM_CHAT,
-                "question-1",
-                "find a table",
-                vec![],
-                Some(if newer { "A" } else { "B" }),
-            );
-            w.gate.wait_reached(1);
-            clock.advance(31_000);
-            let answer_to = if newer {
-                let update = Handed {
-                    from: "cli:dispatch",
-                    text: "Still on the table.",
-                    in_reply_to: Some("question-1"),
-                    key: "A-update",
-                };
-                assert_eq!(
-                    w.host.relay("imessage", SAM_CHAT, &update, Trust::Family),
-                    Ok(Relayed::NoRunningTurn)
-                );
-                clock.advance(1);
-                w.send_to_in_thread(
-                    SAM_CHAT,
-                    "question-2",
-                    "what time is the train?",
-                    vec![],
-                    Some("B"),
-                );
-                clock.advance(29_000);
-                w.host
-                    .send_proactive_with_receipt(
-                        "imessage",
-                        SAM_CHAT,
-                        update.in_reply_to,
-                        update.text,
-                        &[],
-                        update.key,
-                    )
-                    .unwrap();
-                w.host
-                    .finish_direct_answer("imessage", SAM_CHAT, update.key);
-                assert_eq!(
-                    w.outbox
-                        .params
-                        .lock()
-                        .unwrap()
-                        .last()
-                        .unwrap()
-                        .thread_id
-                        .as_deref(),
-                    Some("A")
-                );
-                clock.advance(2_000);
-                "question-2"
-            } else {
-                "question-1"
-            };
-            let answer = Handed {
-                from: "cli:dispatch",
-                text: TRAIN,
-                in_reply_to: Some(answer_to),
-                key: "B-answer",
-            };
-            assert_eq!(
-                w.host.relay("imessage", SAM_CHAT, &answer, Trust::Family),
-                Ok(Relayed::NoRunningTurn)
-            );
-            if retired {
-                w.gate.release();
-                wait_for("the original's silent completion", || {
-                    w.host.active_turns_snapshot().is_empty()
-                });
-            }
-            let (receipt, replayed) = w
-                .host
-                .send_proactive_with_receipt(
-                    "imessage",
-                    SAM_CHAT,
-                    answer.in_reply_to,
-                    answer.text,
-                    &[],
-                    answer.key,
-                )
-                .unwrap();
-            assert!(!receipt.is_empty() && !replayed);
-            w.host
-                .finish_direct_answer("imessage", SAM_CHAT, answer.key);
-            let params = w.outbox.params.lock().unwrap().last().unwrap().clone();
-            assert_eq!(params.thread_id.as_deref(), Some("B"));
-            assert_eq!(params.in_reply_to.as_deref(), Some(answer_to));
-            if !retired {
-                w.gate.release();
-            }
-            assert!(w.host.wait_idle(WAIT));
-            let replay = w
-                .host
-                .send_proactive_with_receipt(
-                    "imessage",
-                    SAM_CHAT,
-                    answer.in_reply_to,
-                    answer.text,
-                    &[],
-                    answer.key,
-                )
-                .unwrap();
-            assert_eq!(replay, (receipt, true));
-            assert_eq!(
-                w.outbox
-                    .sent()
-                    .iter()
-                    .filter(|(_, text)| text == TRAIN)
-                    .count(),
-                1
-            );
-        }
-    }
-}
-
-#[test]
-fn a_priority_answer_reaches_the_actual_thread_turn_and_its_next_request() {
-    let model = Arc::new(ScriptedModel::new(Box::new(|_, call| {
-        Ok(if call == 0 {
-            vec![
-                ModelEvent::Block(ouro_core::ContentBlock::tool_use(
-                    "lookup-1",
-                    "lookup",
-                    json!({}),
-                )),
-                ModelEvent::Stop(StopReason::ToolUse),
-            ]
-        } else {
-            says("NO_REPLY")
-        })
-    })));
-    let clock = Arc::new(ManualClock::new(NOW));
-    let w = SenseWorld::with_transport(model, clock.clone(), "teams");
-    // Builder, 2026-12-30: the required real 31-second tool hold needs 60 seconds of test headroom.
-    *w.gate.patience.lock().unwrap() = Some(Duration::from_secs(60));
-    let incoming = InboundParams {
-        idempotency_key: "question-1".into(),
-        transport: "teams".into(),
-        conversation_id: SAM_CHAT.into(),
-        thread_id: Some("B".into()),
-        sender_external_id: SAM_PHONE.into(),
-        sent_at: NOW,
-        content_blocks: vec![ouro_sense_sdk::ContentBlock::Text {
-            text: "find a table".into(),
-        }],
-        attachments: vec![],
-        transport_meta: json!({"message_id":"question-1"}),
-    };
-    w.plugin().send_inbound(&incoming).unwrap();
-    w.gate.wait_reached(1);
-    std::thread::sleep(Duration::from_secs(31));
-    clock.advance(31_000);
-    let call = json!({
-        "sense":"teams","conversation_id":SAM_CHAT,"text":TRAIN,"in_reply_to":"question-1"
-    });
-    let mut req = TurnRequest::new("cli:dispatch", &format!("/tool send_message {call}"));
-    req.trust = Trust::Family;
-    req.inbound_key = Some("thread-answer".into());
-    let report = w.daemon.run_turn_arc(&req, dispatch_model(call)).unwrap();
-    assert_eq!(report.status, "completed", "{}", report.text);
-    let receipt: Value = serde_json::from_str(&report.text).unwrap();
-    assert_eq!(receipt["delivered"], true, "{receipt}");
-    assert_eq!(
-        receipt["session"],
-        format!("teams:{SAM_CHAT}#B"),
-        "{receipt}"
-    );
-    assert_eq!(receipt["steered_running_turn"], true, "{receipt}");
-    let params = w.outbox.params.lock().unwrap().last().unwrap().clone();
-    assert_eq!(params.thread_id.as_deref(), Some("B"));
-    assert_eq!(params.in_reply_to.as_deref(), Some("question-1"));
-    w.gate.release();
-    assert!(w.host.wait_idle(WAIT));
-    let requests = w.model.requests();
-    let resumed = serde_json::to_string(requests.last().unwrap()).unwrap();
-    assert!(
-        resumed.contains(TRAIN) && resumed.contains("you sent"),
-        "{resumed}"
-    );
-    let session = format!("teams:{SAM_CHAT}#B");
-    let history = w
-        .host
-        .store()
-        .session_history_blob(&session)
-        .unwrap()
-        .unwrap();
-    assert!(history.contains(TRAIN), "{history}");
-    assert!(
-        w.host
-            .store()
-            .session_history_blob(&format!("teams:{SAM_CHAT}"))
-            .unwrap()
-            .is_none()
-    );
-    let mut next = incoming;
-    next.idempotency_key = "question-2".into();
-    next.content_blocks = vec![ouro_sense_sdk::ContentBlock::Text {
-        text: "what did you tell me?".into(),
-    }];
-    next.transport_meta = json!({"message_id":"question-2"});
-    w.plugin().send_inbound(&next).unwrap();
-    assert!(w.host.wait_idle(WAIT));
-    let later = serde_json::to_string(w.model.requests().last().unwrap()).unwrap();
-    assert!(later.contains(TRAIN), "{later}");
-    assert_eq!(w.outbox.sent(), [(SAM_CHAT.into(), TRAIN.into())]);
-}
-
-#[test]
-fn a_new_question_joining_the_turn_can_receive_the_same_answer() {
-    let clock = Arc::new(ManualClock::new(NOW));
-    let w = SenseWorld::with(train_completion_model(), clock.clone());
-    w.sam_writes("question-1", "find a table");
-    w.gate.wait_reached(1);
-    clock.advance(31_000);
-    assert_eq!(
-        other_session_sends(&w, None, "first-answer")["delivered"],
-        true
-    );
-    clock.advance(1);
-    w.sam_writes("question-2", "say that again?");
-    w.gate.release();
-    assert!(w.host.wait_idle(WAIT));
-    let resumed = serde_json::to_string(w.model.requests().last().unwrap()).unwrap();
-    assert!(resumed.contains("say that again?"), "{resumed}");
-    assert_eq!(
-        w.outbox.sent(),
-        [
-            (SAM_CHAT.into(), TRAIN.into()),
-            (SAM_CHAT.into(), TRAIN.into())
-        ]
-    );
-}
-
-#[test]
-fn a_fresh_question_in_another_thread_does_not_postpone_an_older_answer() {
-    let model = Arc::new(ScriptedModel::new(Box::new(move |_, call| {
-        Ok(if call == 0 {
-            vec![
-                ModelEvent::Block(ouro_core::ContentBlock::tool_use(
-                    "lookup-1",
-                    "lookup",
-                    json!({}),
-                )),
-                ModelEvent::Stop(StopReason::ToolUse),
-            ]
-        } else {
-            says("NO_REPLY")
-        })
-    })));
-    let clock = Arc::new(ManualClock::new(NOW));
-    let w = SenseWorld::with(model, clock.clone());
-    w.send_to_in_thread(SAM_CHAT, "question-1", "find a table", vec![], Some("A"));
-    w.gate.wait_reached(1);
-    clock.advance(31_000);
-    clock.advance(1);
-    w.send_to_in_thread(SAM_CHAT, "question-2", "and tomorrow?", vec![], Some("B"));
-    assert_eq!(
-        other_session_sends(&w, Some("question-1"), "older-answer")["delivered"],
-        true
-    );
-    let params = w.outbox.params.lock().unwrap().last().unwrap().clone();
-    assert_eq!(params.thread_id.as_deref(), Some("A"));
-    assert_eq!(params.in_reply_to.as_deref(), Some("question-1"));
-    let fresh = Handed {
-        from: "cli:dispatch",
-        text: "Tomorrow too.",
-        in_reply_to: Some("question-2"),
-        key: "fresh-answer",
-    };
-    assert_eq!(
-        w.host.relay("imessage", SAM_CHAT, &fresh, Trust::Family),
-        Ok(Relayed::Handed)
-    );
-    w.gate.release();
-    assert!(w.host.wait_idle(WAIT));
-    assert_eq!(
-        w.outbox
-            .sent()
-            .iter()
-            .filter(|(_, text)| text == TRAIN)
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn completion_after_a_definitive_direct_refusal_keeps_its_answer() {
-    let clock = Arc::new(ManualClock::new(NOW));
-    let w = SenseWorld::with(train_completion_model(), clock.clone());
-    w.sam_writes("question-1", "find a table");
-    w.gate.wait_reached(1);
-    clock.advance(31_000);
-    let sending = Arc::new(Gate::default());
-    let held = sending.clone();
-    *w.outbox.during.lock().unwrap() = Some(Box::new(move || held.pass()));
-    let mut refusal = RpcError::new(
-        ouro_sense_sdk::code::RETRYABLE,
-        "synthetic definitive refusal",
-    );
-    refusal.data = Some(json!({"nothing_sent": true}));
-    *w.outbox.refusal.lock().unwrap() = Some(refusal);
-    std::thread::scope(|scope| {
-        let sender = scope.spawn(|| {
-            let call = json!({"sense":"imessage","conversation_id":SAM_CHAT,"text":TRAIN,"in_reply_to":"question-1"});
-            let mut req = TurnRequest::new("cli:dispatch", "answer the question");
-            req.trust = Trust::Family;
-            req.inbound_key = Some("refused-answer".into());
-            w.daemon.run_turn_arc(&req, dispatch_model(call)).unwrap().text
-        });
-        sending.wait_reached(1);
-        w.gate.release();
-        wait_for("the original answer waiting on delivery", || {
-            !events(&w.daemon, "sense_host", "answer_waiting_beside").is_empty()
-        });
-        sending.release();
-        let report = sender.join().unwrap();
-        assert!(report.contains("synthetic definitive refusal"), "{report}");
-        assert!(!report.contains("\"delivered\":true"), "{report}");
-    });
-    assert!(w.host.wait_idle(WAIT));
-    assert_eq!(w.outbox.sent(), [(SAM_CHAT.into(), TRAIN.into())]);
-}
-
-#[test]
-fn an_answer_already_on_the_wire_is_not_sent_again_by_dispatch() {
-    let clock = Arc::new(ManualClock::new(NOW));
-    let w = SenseWorld::with(train_completion_model(), clock.clone());
-    w.sam_writes("question-1", "find a table");
-    w.gate.wait_reached(1);
-    clock.advance(31_000);
-    let sending = Arc::new(Gate::default());
-    let held = sending.clone();
-    *w.outbox.during.lock().unwrap() = Some(Box::new(move || held.pass()));
-    w.gate.release();
-    sending.wait_reached(1);
-    let call = json!({"sense":"imessage","conversation_id":SAM_CHAT,"text":TRAIN,"in_reply_to":"question-1"});
-    let mut req = TurnRequest::new("cli:dispatch", "answer the question");
-    req.trust = Trust::Family;
-    req.inbound_key = Some("racing-answer".into());
-    std::thread::scope(|scope| {
-        let sender = scope.spawn(|| {
-            w.daemon
-                .run_turn_arc(&req, dispatch_model(call))
-                .unwrap()
-                .text
-        });
-        wait_for("dispatch waiting on the original's receipt", || {
-            !events(&w.daemon, "sense_host", "answer_waiting_beside").is_empty()
-        });
-        sending.release();
-        let report = sender.join().unwrap();
-        assert!(report.contains("\"delivered\":true"), "{report}");
-    });
-    assert!(w.host.wait_idle(WAIT));
-    assert_eq!(w.outbox.sent(), [(SAM_CHAT.into(), TRAIN.into())]);
-}
-
-/// The turn that read another session's words answers without them: nobody would know.
-#[test]
-fn a_handed_line_an_ordinary_reply_leaves_out_wakes_the_agent() {
-    let (got, woken) = after_a_handed_train_line(vec![says("There's a table at 8.")]);
-    assert_eq!(got, ["There's a table at 8."]);
-    let [woken] = &woken[..] else {
-        panic!("one wake-up expected, got {woken:?}");
-    };
-    assert_eq!(woken.trust.as_deref(), Some("family"));
-    for part in [TRAIN, "There's a table at 8.", "`cli`", SAM_CHAT] {
-        assert!(woken.prompt.contains(part), "{part}: {woken:?}");
-    }
-}
-
-fn omitted_lines(chats: &[&str]) -> SenseWorld {
-    let busy = chats.len();
-    let model = ScriptedModel::new(Box::new(move |_, call| {
-        Ok(if call < busy {
-            vec![
-                ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
-                ModelEvent::Stop(StopReason::ToolUse),
-            ]
-        } else {
-            says("There's a table at 8.")
-        })
-    }));
-    let w = SenseWorld::with(Arc::new(model), Arc::new(SystemClock));
-    for (i, chat) in chats.iter().enumerate() {
-        w.send_to(chat, chat, "find a table", Vec::new());
-        w.gate.wait_reached(i + 1);
-    }
-    for n in 1..=6 {
-        let thread = format!("thread-{n}");
-        for chat in chats {
-            let item = Handed {
-                from: &format!("writer-{n}"),
-                text: &format!("News for {chat}, item {n}."),
-                key: &format!("{chat}-{n}"),
-                in_reply_to: Some(&thread),
-            };
-            let result = w.host.relay("imessage", chat, &item, Trust::Family);
-            assert_eq!(result, Ok(Relayed::Handed));
-        }
-    }
-    for _ in chats {
-        w.gate.release();
-    }
-    assert!(w.host.wait_idle(WAIT));
-    let store = w.daemon.arc_store().unwrap();
-    let wakes = store.list_scheduled_tasks().unwrap();
-    assert_eq!(wakes.len(), busy, "{wakes:?}");
-    assert_eq!(w.outbox.sent().len(), busy);
-    for chat in chats {
-        let wake = wakes.iter().find(|t| t.title.contains(*chat)).unwrap();
-        assert_eq!(wake.prompt.matches("There's a table at 8.").count(), 1);
-        assert_eq!(wake.prompt.matches("News for ").count(), 6);
-        let source = store.record_source(ouro_arc::KIND_SCHEDULED_TASKS, &wake.id);
-        assert_eq!(source.unwrap(), ouro_arc::Source::default(), "six writers");
-        for n in 1..=6 {
-            let line = format!("News for {chat}, item {n}.");
-            assert_eq!(wake.prompt.matches(line.as_str()).count(), 1);
-            assert!(wake.prompt.contains(&format!("writer-{n}")));
-            assert!(wake.prompt.contains(&format!("thread-{n}")));
-            let key = format!("imessage:imessage:relay:{chat}-{n}");
-            let turn = store.turn_attempt(&key).unwrap().unwrap();
-            assert_eq!(turn.status, ouro_arc::TurnStatus::Completed);
-        }
-    }
-    w
-}
-
-#[test]
-fn six_omitted_lines_wake_once_even_after_restart() {
-    let mut w = omitted_lines(&[SAM_CHAT]);
-    w.plugin.take().unwrap().shutdown();
-    w.host.shutdown();
-    let root = w.dir.path().join("steady.ouro");
-    // Crash after saving the wake and settling the first three lines. Only the tail replays.
-    let pending = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root))
-        .unwrap()
-        .execute(
-            "UPDATE turn_attempts SET status = 'running' \
-             WHERE inbound_key GLOB 'imessage:imessage:relay:chat-sam-[456]'",
-            [],
-        )
-        .unwrap();
-    assert_eq!(pending, 3);
-    let daemon = Arc::new(Daemon::open(&root).unwrap());
-    let host =
-        build_sense_host(daemon.clone(), w.model.clone(), LaneName::Outward, vec![]).unwrap();
-    let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
-    let plugin = connect(&host, &token, w.outbox.clone());
-    assert!(host.wait_idle(WAIT));
-    let store = daemon.arc_store().unwrap();
-    for n in 1..=6 {
-        let key = format!("imessage:imessage:relay:chat-sam-{n}");
-        let turn = store.turn_attempt(&key).unwrap().unwrap();
-        assert_eq!(turn.status, ouro_arc::TurnStatus::Completed);
-        assert_eq!(turn.attempts, if n <= 3 { 1 } else { 2 });
-    }
-    assert_eq!(store.list_scheduled_tasks().unwrap().len(), 1);
-    assert_eq!(w.outbox.sent().len(), 1);
-    assert_eq!(w.model.call_count(), 2);
-    plugin.shutdown();
-    host.shutdown();
-}
-
-#[test]
-fn six_omitted_lines_in_each_busy_chat_wake_once_per_chat() {
-    omitted_lines(&[SAM_CHAT, "chat-other"]);
-}
-
-#[test]
-fn a_replayed_line_does_not_hide_a_new_one_or_show_a_friend_the_chat() {
-    let chat = Conversation::new(&[]);
-    let item = |key, text| Handed {
-        from: "cli",
-        key,
-        text,
-        in_reply_to: None,
-    };
-    let got = ["Private: bring a coat. Pack your lunch.".to_string()];
-    let tell = |lines: &[Omission<'_>]| {
-        chat.runner
-            .left_out_together("imessage", SAM_CHAT, lines, Trust::Friend)
-            .unwrap();
-    };
-    let first = item("one", "The train is early.");
-    let second = item("two", "Bring a coat.");
-    let third = item("three", "Pack your lunch.");
-    tell(&[
-        Omission {
-            line: first,
-            got: &got,
-        },
-        Omission {
-            line: second,
-            got: &[],
-        },
-    ]);
-    tell(&[
-        Omission {
-            line: second,
-            got: &[],
-        },
-        Omission {
-            line: third,
-            got: &got,
-        },
-    ]);
-    let wakes = chat
-        .daemon
-        .arc_store()
-        .unwrap()
-        .list_scheduled_tasks()
-        .unwrap();
-    assert_eq!(wakes.len(), 2);
-    for wake in &wakes {
-        assert_eq!(wake.trust.as_deref(), Some("friend"));
-        assert!(!wake.prompt.contains("Private:"));
-        assert_eq!(
-            wake.prompt.contains("most likely"),
-            wake.prompt.contains(third.text),
-            "only the last line has matching words in a later reply: {wake:?}"
-        );
-    }
-    for line in [first, second, third] {
-        assert_eq!(
-            wakes
-                .iter()
-                .filter(|w| w.prompt.contains(line.text))
-                .count(),
-            1
-        );
-    }
-}
-
-#[test]
-fn a_shared_wake_distinguishes_replies_sent_before_a_later_line() {
-    let chat = Conversation::new(&[]);
-    let first = Handed {
-        from: "cli",
-        text: TRAIN,
-        key: "first",
-        in_reply_to: Some("m1"),
-    };
-    let later = Handed {
-        text: "Bring a coat.",
-        key: "later",
-        in_reply_to: Some("m2"),
-        ..first
-    };
-    let replies = [
-        "Did you bring a coat?".to_string(),
-        "Booked for 8.".to_string(),
-    ];
-    let lines = [
-        Omission {
-            line: first,
-            got: &replies,
-        },
-        Omission {
-            line: later,
-            got: &replies[1..],
-        },
-    ];
-    chat.runner
-        .left_out_together("imessage", SAM_CHAT, &lines, Trust::Family)
-        .unwrap();
-    let store = chat.daemon.arc_store().unwrap();
-    let wakes = store.list_scheduled_tasks().unwrap();
-    let [wake] = &wakes[..] else {
-        panic!("expected one wake")
-    };
-    let source = store.record_source(ouro_arc::KIND_SCHEDULED_TASKS, &wake.id);
-    assert_eq!(source.unwrap().place, ouro_arc::Place::Chat("cli".into()));
-    for reply in &replies {
-        assert_eq!(wake.prompt.matches(reply.as_str()).count(), 1);
-    }
-    assert!(wake.prompt.contains("`m1`, replies 1, 2"));
-    assert!(wake.prompt.contains("`m2`, replies 2"));
-}
-
-/// The wake runs in a session of its own, and may have to send the handed line.
-#[test]
-fn a_shared_wake_hides_the_keys_of_links_in_replies_and_keeps_the_handed_ones() {
-    // Made up: neither opens anything.
-    let handed = "https://trains.example/s/m4Xc9TqLw2RzB7nHj5VkYd8GsPf3uEaK6iQo1WtZ";
-    let replied = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ/week";
-    let line = |key, in_reply_to| Handed {
-        from: "cli",
-        text: handed,
-        key,
-        in_reply_to,
-    };
-    let got = [format!("Here it is: {replied}")];
-    for lines in [
-        vec![line("one", Some("m1"))],
-        vec![line("one", None), line("two", None)],
-    ] {
-        let chat = Conversation::new(&[]);
-        let omissions = lines.into_iter().map(|line| Omission { line, got: &got });
-        let omissions: Vec<_> = omissions.collect();
-        chat.runner
-            .left_out_together("imessage", SAM_CHAT, &omissions, Trust::Family)
-            .unwrap();
-        let store = chat.daemon.arc_store().unwrap();
-        let prompt = &store.list_scheduled_tasks().unwrap()[0].prompt;
-        assert!(prompt.contains(handed), "{prompt}");
-        let shown = "https://plans.example/s/[REDACTED:link-key]/week";
-        assert!(
-            prompt.contains(shown) && !prompt.contains(replied),
-            "{prompt}"
-        );
-    }
-}
-
-/// The same, for a turn that writes with `send_message` and then rests.
-#[test]
-fn a_handed_line_a_send_message_leaves_out_wakes_the_agent() {
-    let input = json!({
-        "sense": "imessage",
-        "conversation_id": SAM_CHAT,
-        "text": "There's a table at 8.",
-    });
-    let (got, woken) = after_a_handed_train_line(vec![
-        vec![
-            ModelEvent::Block(ouro_core::ContentBlock::tool_use(
-                "t2",
-                "send_message",
-                input,
-            )),
-            ModelEvent::Stop(StopReason::ToolUse),
-        ],
-        says("NO_REPLY"),
-    ]);
-    assert_eq!(got, ["There's a table at 8."]);
-    let [woken] = &woken[..] else {
-        panic!("one wake-up expected, got {woken:?}");
-    };
-    assert_eq!(woken.trust.as_deref(), Some("family"));
-    for part in [TRAIN, "There's a table at 8.", "`cli`", SAM_CHAT] {
-        assert!(woken.prompt.contains(part), "{part}: {woken:?}");
-    }
-}
-
-/// Said as written, however it is punctuated: nothing more goes out and nobody is woken.
-#[test]
-fn a_handed_line_the_reply_says_wakes_nobody() {
-    let reply = "There's a table at 8. **Your train is at 9, from platform 2!**";
-    let (got, woken) = after_a_handed_train_line(vec![says(reply)]);
-    assert_eq!(got, [reply]);
-    assert!(woken.is_empty(), "{woken:?}");
-}
-
-/// The turn reads the line and loses its model. If it wrote something else first, the line waits
-/// for the retry. If not, it has gone out as written, and the retry, whose saved steps still ask
-/// for it, is told to leave it out.
-#[test]
-fn a_retried_turn_knows_whether_a_line_is_still_its_to_say() {
-    let table = "There's a table at 8.";
-    let send = json!({"sense": "imessage", "conversation_id": SAM_CHAT, "text": table});
-    for (tool, input, wakes) in [("send_message", send, 1), ("book", json!({}), 0)] {
-        let model = ScriptedModel::new(Box::new(move |request, call| {
-            let retried = asked(request).contains("You were cut off");
-            let (id, name, input) = match call {
-                // A turn that wrote with `send_message` ends with `rest`.
-                _ if retried && tool == "send_message" => {
-                    ("t3", "rest", json!({"reason": "already answered"}))
-                }
-                _ if retried => return Ok(says("Anything else?")),
-                0 => ("t1", "lookup", json!({})),
-                1 => ("t2", tool, input.clone()),
-                _ => return Err(ModelError::Unreachable("no network".into())),
-            };
-            Ok(vec![
-                ModelEvent::Block(ouro_core::ContentBlock::tool_use(id, name, input)),
-                ModelEvent::Stop(StopReason::ToolUse),
-            ])
-        }));
-        let clock = Arc::new(ManualClock::new(NOW));
-        let w = SenseWorld::with(Arc::new(model), clock.clone());
-        w.sam_writes("k1", "find a table for tonight");
-        w.gate.wait_reached(1);
-        let handed = Handed {
-            from: "cli",
-            text: TRAIN,
-            in_reply_to: None,
-            key: "train",
-        };
-        let relayed = (w.host).relay("imessage", SAM_CHAT, &handed, Trust::Family);
-        assert_eq!(relayed, Ok(Relayed::Handed));
+fn a_reminder_for_a_busy_chat_is_done_once_it_is_in_that_chat() {
+    for (reply, got) in [(TRAIN, vec![TRAIN]), ("NO_REPLY", vec![])] {
+        let (w, _, model, scheduler) = busy_reminder(reply);
         w.gate.release();
         assert!(w.host.wait_idle(WAIT));
-        let store = w.daemon.arc_store().unwrap();
-        let woken = || store.list_scheduled_tasks().unwrap().len();
-        assert_eq!(woken(), 0, "{tool}");
-        let began = Instant::now();
-        while w.outbox.sent().len() + woken() < 2 {
-            assert!(began.elapsed() < WAIT, "{tool}: no retry");
-            clock.advance(60_000);
-            w.host.poll_outage_replays();
-            assert!(w.host.wait_idle(WAIT));
-        }
-        let retry = w.model.requests().pop().unwrap();
-        let read = serde_json::to_string(&retry).unwrap();
-        assert!(read.contains(TRAIN), "{tool}: {read}");
-        let ask = asked(&retry);
-        assert_eq!(ask.contains("Leave it out"), wakes == 0, "{tool}: {ask}");
-        let got: Vec<String> = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
-        let said = [vec![TRAIN, "Anything else?"], vec![table]];
-        assert_eq!(got, said[wakes], "{tool}");
+        assert!(scheduler.tick().tasks_ran.is_empty());
+        let read = w.model.requests().pop().unwrap();
+        assert!(serde_json::to_string(&read).unwrap().contains(TRAIN));
+        assert_eq!(model.requests().len(), 2);
+        let texts: Vec<_> = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
+        assert_eq!(texts, got);
     }
 }
 
-/// What the newest message of `request` says.
-fn asked(request: &ouro_core::ModelRequest) -> String {
-    request
-        .messages
-        .last()
-        .map(Message::text)
-        .unwrap_or_default()
-}
-
-/// "Yes" to something else isn't the "Yes" it was handed.
+/// An older version kept a reminder running until the chat's turn had said it. After an upgrade
+/// it ends without telling the chat again.
 #[test]
-fn a_one_word_line_is_not_called_said_for_turning_up_in_another_answer() {
-    let chat = Conversation::new(&[]);
-    let handed = Handed {
-        from: "imessage:chat-iris",
-        text: "Yes",
-        in_reply_to: None,
-        key: "yes",
-    };
-    let reply = "Yes, still looking for a table".to_string();
-    (chat.runner)
-        .left_out(
-            "imessage",
-            SAM_CHAT,
-            &handed,
-            Trust::Friend,
-            &[reply],
-            false,
+fn a_reminder_an_older_version_left_waiting_for_its_chat_ends_once() {
+    let (w, clock, model, scheduler) = busy_reminder(TRAIN);
+    let store = w.daemon.arc_store().unwrap();
+    let mut row = store
+        .get_record(ouro_arc::KIND_SCHEDULED_TASKS, "train")
+        .unwrap()
+        .unwrap();
+    row.body["status"] = json!("running");
+    row.body["next_run_ms"] = json!(NOW);
+    row.body["claim_token"] = json!("older");
+    row.body["claimed_at_ms"] = json!(NOW);
+    store
+        .cas_update(
+            ouro_arc::KIND_SCHEDULED_TASKS,
+            "train",
+            row.generation,
+            &row.body,
         )
         .unwrap();
-    let woken = (chat.daemon.arc_store().unwrap())
-        .list_scheduled_tasks()
-        .unwrap();
-    let [woken] = &woken[..] else {
-        panic!("one wake-up expected");
-    };
-    assert!(!woken.prompt.contains("most likely have it"), "{woken:?}");
-    assert!(woken.prompt.contains("something else"), "{woken:?}");
+    clock.advance(360_000);
+    drop(scheduler);
+    let scheduler =
+        BackgroundScheduler::new(w.daemon.clone(), model.clone(), SchedulerConfig::default());
+    let after = scheduler.tick();
+    assert!(after.errors.is_empty(), "{after:?}");
+    let task = store.get_scheduled_task("train").unwrap().unwrap().body;
+    assert_eq!(task.status, "completed");
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    assert_eq!(w.outbox.sent(), [(SAM_CHAT.to_owned(), TRAIN.to_owned())]);
+    // The lookup, the answer, and one turn of its own for the reminder. The second look at what
+    // they wrote comes before that turn, and glimpses it.
+    let requests = w.model.requests();
+    let turns = requests
+        .iter()
+        .filter(|r| !crate::quiet_looks::holds_look(r));
+    assert_eq!(turns.count(), 3);
+    assert_eq!(model.requests().len(), 2);
 }
 
 /// Someone the owner may know got no turn: the agent is woken to ask who they are, once however
@@ -2578,105 +1450,5 @@ fn the_agent_is_woken_once_to_ask_who_someone_is() {
         "admissionState `active`",
     ] {
         assert!(asked.prompt.contains(said), "{said}: {}", asked.prompt);
-    }
-}
-
-/// The turn that judges a left-out line is trusted as much as the session that wrote it, and only
-/// Family is shown what the person was told.
-#[test]
-fn a_left_out_line_comes_back_with_its_writers_trust() {
-    let table = "There's a table at 8.";
-    for (trust, shown, from) in [
-        (Trust::Family, true, "imessage:chat-iris#side/sub-1"),
-        (Trust::Friend, false, "imessage:chat-iris"),
-    ] {
-        let chat = Conversation::new(&[]);
-        let handed = Handed {
-            from,
-            text: TRAIN,
-            in_reply_to: None,
-            key: "train",
-        };
-        let told =
-            (chat.runner).left_out("imessage", SAM_CHAT, &handed, trust, &[table.into()], false);
-        assert_eq!(told, Ok(()));
-        // A restart between the wake-up and settling the line tells it again.
-        let again = (chat.runner).left_out("imessage", SAM_CHAT, &handed, trust, &[], false);
-        assert_eq!(again, Ok(()));
-        let woken = (chat.daemon.arc_store().unwrap()).list_scheduled_tasks();
-        let [woken] = &woken.unwrap()[..] else {
-            panic!("one wake-up expected");
-        };
-        assert_eq!(woken.trust.as_deref(), Some(trust.as_str()));
-        assert!(woken.id.starts_with("left-out-"), "{woken:?}");
-        let store = chat.daemon.arc_store().unwrap();
-        let source = store.record_source(ouro_arc::KIND_SCHEDULED_TASKS, &woken.id);
-        let from = ouro_arc::Place::Chat("imessage:chat-iris".into());
-        assert_eq!(source.unwrap().place, from);
-        assert!(woken.prompt.contains(TRAIN), "{woken:?}");
-        assert_eq!(woken.prompt.contains(table), shown, "{woken:?}");
-        // It is told that it can't check, and which way to lean.
-        let lean = "hearing it twice costs them less than never hearing it";
-        assert_eq!(woken.prompt.contains(lean), !shown, "{woken:?}");
-        // They got its words inside something longer. Without being shown that, a wake-up told
-        // only that it was left out would send it again.
-        let held = Handed {
-            key: "held",
-            ..handed
-        };
-        let reply = format!("Hi Sam, {}", TRAIN.to_lowercase());
-        let told = (chat.runner).left_out("imessage", SAM_CHAT, &held, trust, &[reply], false);
-        assert_eq!(told, Ok(()));
-        let woken = chat.daemon.arc_store().unwrap().list_scheduled_tasks();
-        let mut woken = woken.unwrap().into_iter();
-        let said = if shown {
-            "Hi Sam"
-        } else {
-            "most likely have it"
-        };
-        let woken = woken.find(|task| task.prompt.contains(said)).expect(said);
-        assert_eq!(woken.prompt.contains("Hi Sam"), shown, "{woken:?}");
-        assert!(!woken.prompt.contains("something else"), "{woken:?}");
-        // In a message that was lost, it may have arrived all the same.
-        // A Friend can't read it to check, so it is told that, and which way to lean.
-        let rules = match shown {
-            true => [
-                ("imessage", "Do not resend an unconfirmed iMessage"),
-                ("teams", "Read that chat before you send anything"),
-            ],
-            false => [
-                ("imessage", "isn't sent again: leave it alone"),
-                ("teams", "say they may already have it"),
-            ],
-        };
-        for (sense, rule) in rules {
-            let key = format!("lost on {sense}");
-            let lost = Handed {
-                key: &key,
-                ..handed
-            };
-            let told = (chat.runner).left_out(sense, SAM_CHAT, &lost, trust, &[], true);
-            assert_eq!(told, Ok(()));
-            let woken = chat.daemon.arc_store().unwrap().list_scheduled_tasks();
-            let mut woken = woken.unwrap().into_iter();
-            let woken = woken.find(|task| task.prompt.contains(rule)).expect(sense);
-            assert!(woken.prompt.contains("may not have arrived"), "{woken:?}");
-            let cannot = woken.prompt.contains("You can't read that chat");
-            assert_eq!(cannot, !shown, "{woken:?}");
-            assert!(woken.id.starts_with(IN_DOUBT), "{woken:?}");
-        }
-        // Left out by the next turn, it is in doubt all the same.
-        let from = format!("scheduled:{IN_DOUBT}1");
-        let again = Handed {
-            from: &from,
-            key: "again",
-            ..handed
-        };
-        let told = (chat.runner).left_out("imessage", SAM_CHAT, &again, trust, &[], false);
-        assert_eq!(told, Ok(()));
-        let woken = chat.daemon.arc_store().unwrap().list_scheduled_tasks();
-        let woken = woken.unwrap().into_iter();
-        let in_doubt = woken.filter(|task| task.id.starts_with(IN_DOUBT));
-        assert_eq!(in_doubt.count(), 3);
     }
 }

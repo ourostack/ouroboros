@@ -16,7 +16,8 @@ pub const SET_EFFORT: &str = "set_effort";
 
 /// How the note starts that a turn goes on behind when its call was approved after others spoke
 /// (#5194). It opens that turn again, with the steps it had already done still its own.
-const ANSWERED_LATER: &str = "[The conversation went on while a call you made waited for approval.";
+pub const ANSWERED_LATER: &str =
+    "[The conversation went on while a call you made waited for approval.";
 
 /// Whether a text of `message` starts with one of `prompts`.
 fn has_any(message: &Message, prompts: &[&str]) -> bool {
@@ -39,9 +40,14 @@ fn same_step(message: &Message) -> bool {
     has_any(message, &prompts)
 }
 
+/// Whether `message` opens a turn again behind what was said after its call was asked about.
+pub(crate) fn answered_later(message: &Message) -> bool {
+    has_any(message, &[ANSWERED_LATER])
+}
+
 /// Whether `message`, which opens a turn, goes on with what that turn did before.
 fn picks_up(message: &Message) -> bool {
-    same_step(message) || has_any(message, &[ANSWERED_LATER])
+    same_step(message) || answered_later(message)
 }
 
 /// Whether `message` holds a tool's results.

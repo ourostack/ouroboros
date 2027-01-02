@@ -51,16 +51,6 @@ impl LinkError {
         }
     }
 
-    /// Nothing was sent, and the same message may well go out on another try.
-    pub(crate) fn may_go_later(&self) -> bool {
-        !self.delivery_unconfirmed()
-            && match self {
-                Self::BeforeWrite => true,
-                Self::Rejected(r) => r.is_nothing_sent() || r.is_retryable(),
-                _ => false,
-            }
-    }
-
     pub(crate) fn imessage_refused(&self) -> bool {
         // `not_sent` on older senses describes just the last post, not the batch.
         matches!(self, Self::Rejected(r) if r.code != code::UNCONFIRMED
@@ -556,33 +546,6 @@ mod tests {
             let mut error = RpcError::new(code, "synthetic outcome");
             error.data = data;
             assert_eq!(LinkError::Rejected(error).delivery_unconfirmed(), uncertain);
-        }
-    }
-
-    #[test]
-    fn only_a_send_that_certainly_left_nothing_may_go_later() {
-        assert!(LinkError::BeforeWrite.may_go_later());
-        assert!(!LinkError::Timeout.may_go_later());
-        assert!(!LinkError::Disconnected.may_go_later());
-        for (code, data, later) in [
-            (code::RETRYABLE, None, false),
-            (code::TERMINAL, None, false),
-            (code::TERMINAL, Some(json!({"nothing_sent":true})), true),
-            (code::UNCONFIRMED, Some(json!({"nothing_sent":true})), false),
-            (
-                code::RETRYABLE,
-                Some(json!({"may_have_arrived":false})),
-                true,
-            ),
-            (
-                code::RETRYABLE,
-                Some(json!({"partial":true,"nothing_sent":true})),
-                false,
-            ),
-        ] {
-            let mut error = RpcError::new(code, "synthetic outcome");
-            error.data = data;
-            assert_eq!(LinkError::Rejected(error).may_go_later(), later, "{code}");
         }
     }
 

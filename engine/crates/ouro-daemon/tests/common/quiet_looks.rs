@@ -19,6 +19,11 @@ pub(crate) fn is_look(message: &Message) -> bool {
     })
 }
 
+/// Whether `request` is a second look's, also once something else joined it.
+pub(crate) fn holds_look(request: &ModelRequest) -> bool {
+    (request.messages.last()).is_some_and(|m| m.text().contains(ouro_core::waiting::LOOK_AGAIN))
+}
+
 impl ModelExecutor for QuietLooks {
     fn not_yet(&self) -> Option<NotYet> {
         self.0.not_yet()

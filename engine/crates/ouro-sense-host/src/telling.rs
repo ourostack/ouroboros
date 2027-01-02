@@ -11,7 +11,6 @@ use super::{
     PendingApproval, StreamState, answer_key, clip, conv_key, sql_text,
 };
 use crate::control::ControlIntent;
-use crate::link::lock;
 use crate::relay;
 use crate::runner::TurnReply;
 use ouro_arc::{InboundEvent, InboundOutcome};
@@ -126,19 +125,19 @@ impl Host {
         if ctx.attempt > 1 {
             return self.after_restart(ctx, ck, line);
         }
-        if !self.can_say(ck) {
+        if !self.can_say() {
             return self.send_line(ctx, ck, None, line);
         }
         ctx.telling = Some(line.to_string());
         self.run_message(ctx, ck, text, Some(&format!("[{fact}]")))
     }
 
-    /// Whether a turn in the chat `ck` could tell somebody now. A pause is taken up before the model
+    /// Whether a turn could tell somebody now. A pause is taken up before the model
     /// can be asked, and nobody waits for a sign-in or through an outage to hear that it holds.
-    fn can_say(&self, ck: &str) -> bool {
+    fn can_say(&self) -> bool {
         let met = self.inner.outage_at.load(Ordering::SeqCst);
         let down = met != 0 && self.now().saturating_sub(met) < OUTAGE_KNOWN_MS;
-        !down && !self.card_waits(ck) && self.inner.runner.is_ready()
+        !down && self.inner.runner.is_ready()
     }
 
     /// Keeps whether the model turn that ended with `reply` met an outage or was answered.
@@ -159,13 +158,6 @@ impl Host {
             | TurnReply::Failed { .. } => return,
         };
         self.inner.outage_at.store(met, Ordering::SeqCst);
-    }
-
-    /// Whether an approval waits in the chat `ck`. Any turn there would leave it unanswerable
-    /// (ourostack/ouroboros#4405), so while one does, the fixed line tells them.
-    fn card_waits(&self, ck: &str) -> bool {
-        let approvals = lock(&self.inner.approvals);
-        (approvals.get(ck)).is_some_and(|card| card.prompt.expires_at_ms > self.now())
     }
 
     /// Has the agent say why an answer to an approval, given in `text` or on the card itself, can't
@@ -192,7 +184,7 @@ impl Host {
         if ctx.attempt > 1 {
             return self.after_restart(ctx, ck, line);
         }
-        if !self.can_say(ck) {
+        if !self.can_say() {
             return self.send_line(ctx, ck, None, line);
         }
         let fact = ctx.job.params.content_blocks.iter().find_map(|b| match b {

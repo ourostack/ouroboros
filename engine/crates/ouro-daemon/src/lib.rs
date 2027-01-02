@@ -13,6 +13,7 @@ pub mod friend_context;
 pub mod friends_living;
 pub mod hands;
 pub mod heart;
+mod in_front;
 pub mod installation;
 pub mod interruptions;
 #[cfg(any(target_os = "linux", all(unix, test)))]
@@ -22,6 +23,7 @@ pub mod local_time;
 pub mod mcp_bridge;
 pub mod models;
 pub mod nerves;
+mod one_chat;
 pub mod process_files;
 pub mod proprioception;
 pub mod providers;
@@ -629,7 +631,8 @@ pub struct TurnReport {
     pub approval: Option<Value>,
     pub inbound_key: String,
     pub events: Vec<String>,
-    /// Messages this turn delivered with `send_message`, each confirmed by the tool's receipt.
+    /// Messages this turn sent with `send_message`, each confirmed by the tool's receipt. One
+    /// put in its chat for the turn there is among them, marked [`Delivered::handed`].
     pub delivered: Vec<Delivered>,
     /// Present only for a deliberate, recorded rest, including the legacy marker.
     pub rest: Option<RestDecision>,
@@ -637,6 +640,9 @@ pub struct TurnReport {
     /// it (also reported as `steer_undelivered`): send it as a message. Always 0 for a turn on a
     /// caller's token, such as the sense host's, which settles its own.
     pub undelivered_guidance: u32,
+    /// For a turn that went on after a decision, whether the call it was about ran. `None` too when
+    /// it was started and nothing shows whether it took effect.
+    pub call_ran: Option<bool>,
 }
 
 /// Whether the turn ended with words for whoever it answers.
@@ -650,6 +656,10 @@ fn replies(report: &TurnReport) -> bool {
 
 impl TurnReport {
     pub fn to_json(&self) -> Value {
+        let sent = |handed: bool| -> Vec<Value> {
+            let those = self.delivered.iter().filter(|d| d.handed == handed);
+            those.map(Delivered::to_json).collect()
+        };
         json!({
             "status": self.status,
             "text": self.text,
@@ -665,14 +675,17 @@ impl TurnReport {
             "approval": self.approval,
             "inbound_key": self.inbound_key,
             "events": self.events,
-            "delivered": self.delivered.iter().map(Delivered::to_json).collect::<Vec<_>>(),
+            "delivered": sent(false),
+            "handed": sent(true),
             "rest": self.rest,
             "undelivered_guidance": self.undelivered_guidance,
+            "call_ran": self.call_ran,
         })
     }
 }
 
-/// One message a turn delivered with `send_message`, read from the tool's successful receipt.
+/// One message a turn delivered with `send_message`, or put in its chat for the turn there to say,
+/// read from the tool's successful receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delivered {
     pub sense: String,
@@ -682,11 +695,14 @@ pub struct Delivered {
     pub text: String,
     /// When its sense delivered it, if the receipt says.
     pub at_ms: Option<u64>,
+    /// Whether it went to the chat's own turn, so nobody there has read these words.
+    pub handed: bool,
 }
 
 impl Delivered {
     fn from_receipt(input: &Value, receipt: &Value) -> Option<Self> {
-        if receipt["delivered"] != true {
+        let handed = receipt["handed"] == true;
+        if !handed && receipt["delivered"] != true {
             return None;
         }
         let field = |key: &str| {
@@ -709,6 +725,7 @@ impl Delivered {
                 .trim()
                 .to_string(),
             at_ms: receipt["delivered_at"].as_u64(),
+            handed,
         })
     }
 
@@ -720,17 +737,26 @@ impl Delivered {
         }
     }
 
-    /// Whether this delivery went to `sense`'s conversation `conversation_id`.
+    /// Whether these words were said in `sense`'s conversation `conversation_id`.
     pub fn is_to(&self, sense: &str, conversation_id: &str) -> bool {
-        self.sense == sense.trim() && self.conversation_id == conversation_id.trim()
+        !self.handed && self.went_to(sense, conversation_id)
+    }
+
+    /// The same, or whether they were handed to that conversation's own turn.
+    fn went_to(&self, sense: &str, conversation_id: &str) -> bool {
+        self.sense == sense.trim()
+            && ouro_core::chat_names::one_chat(&self.conversation_id, conversation_id.trim())
     }
 
     fn to_json(&self) -> Value {
-        json!({
+        let mut to = json!({
             "sense": self.sense,
             "conversation_id": self.conversation_id,
-            "message_id": self.message_id,
-        })
+        });
+        if !self.handed {
+            to["message_id"] = json!(self.message_id);
+        }
+        to
     }
 }
 
@@ -741,8 +767,35 @@ fn wrote_already(cfg: &mut TurnConfig, sent: &[Delivered]) {
     }
 }
 
-/// The deliveries in `turn` (the messages one turn added to history): every `send_message`
-/// call whose result is a receipt saying `"delivered": true`. A failed send returns an error
+/// What a turn is told of each call in its session that still waits for a person's approval, so it
+/// neither makes the call again nor takes it for dropped. `trust` is what everyone who reads the
+/// reply may hear: a guest, or a group with one in it, is told only of calls asked for with no more
+/// trust than that. `answered` is the approval the turn goes on from, if it does.
+fn still_waiting(
+    store: &ArcStore,
+    session: &str,
+    trust: Trust,
+    answered: Option<&str>,
+    now_ms: u64,
+) -> Result<Vec<String>> {
+    Ok(store
+        .list_approvals(Some(now_ms))?
+        .iter()
+        .filter(|cp| cp.session_id == session && cp.stage.is_pending())
+        .filter(|cp| answered != Some(cp.id.as_str()))
+        .filter(|cp| !trust.is_guest() || cp.asker_trust <= trust)
+        .map(|cp| {
+            format!(
+                "Waiting for approval: the `{}` call you made in this conversation. It runs if \
+                 it is approved, so don't make the same call again.",
+                cp.tool_call.name
+            )
+        })
+        .collect())
+}
+
+/// What `turn` (the messages one turn added to history) sent: every `send_message` call whose
+/// result is a receipt saying `"delivered": true` or `"handed": true`. A failed send returns an error
 /// result, so it never counts.
 fn deliveries(turn: &[Message]) -> Vec<Delivered> {
     send_results(turn)
@@ -1971,7 +2024,8 @@ pub(crate) struct LoadedHistory {
 ///   CAS to `authoritative = 1`, and fails closed without mutating SQLite or disk on divergence.
 /// - If SQLite has no row yet, falls back to reading the on-disk JSON file at generation `0`.
 ///
-/// A chat with a peer that changed its key goes on from what was said under the key before.
+/// A chat with a peer that changed its key goes on from what was said under the key before, and an
+/// iMessage chat with two names from what was said under both ([`one_chat`]).
 pub(crate) fn load_session_history_authoritative(
     arc: &ArcStore,
     session: &str,
@@ -2009,7 +2063,39 @@ fn session_history(
             }
         }
     }
-    Ok(loaded)
+    let Some(other) = one_chat::other_session(arc, session)? else {
+        return Ok(loaded);
+    };
+    let old = load(&other)?.messages;
+    // A turn that waits for an approval goes on in the session it asked in, and is joined after.
+    let approvals = arc.list_approvals(None).map_err(|e| e.to_string())?;
+    if old.is_empty() || approvals.iter().any(|cp| cp.session_id == other) {
+        return Ok(loaded);
+    }
+    let messages = one_chat::joined(old, loaded.messages.clone());
+    if matches!(access, HistoryAccess::Inspect(_)) {
+        loaded.messages = messages;
+        return Ok(loaded);
+    }
+    let text = serde_json::to_string(&messages).map_err(|e| e.to_string())?;
+    let saved =
+        arc.put_session_history_blob_cas_if_no_active_approval(session, &text, loaded.generation)?;
+    match saved {
+        ouro_arc::OutboundHistoryCommit::Committed { generation } => {
+            arc.set_flag(&one_chat::joined_flag(session), true, SystemClock.now_ms())
+                .map_err(|e| e.to_string())?;
+            let _ = write_session_history_raw(&session_history_path(bundle_root, session), &text);
+            Ok(LoadedHistory {
+                messages,
+                generation,
+            })
+        }
+        // The approval goes on from the history it was asked in, so that stays as it is.
+        ouro_arc::OutboundHistoryCommit::DeferredActiveApproval => Ok(loaded),
+        ouro_arc::OutboundHistoryCommit::StaleGeneration => {
+            session_history(arc, session, bundle_root, access)
+        }
+    }
 }
 
 /// The sessions the chat `session` ran in while its peer signed with earlier keys, newest first.
@@ -3232,6 +3318,7 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
         delivered: Vec::new(),
         rest: None,
         undelivered_guidance: 0,
+        call_ran: None,
     }
 }
 
@@ -6989,21 +7076,6 @@ impl Daemon {
             .map_or_else(|_| Vec::new(), |history| resume::delivered(&history, key))
     }
 
-    /// The chats, as sense and conversation, whose own running turn was given a message of turn
-    /// `key` on `session` to say, read from the saved history.
-    pub(crate) fn saved_turn_handed(&self, session: &str, key: &str) -> Vec<(String, String)> {
-        let history = self.load_history(session).unwrap_or_default();
-        let turn: Vec<Message> = resume::own(&history, key).cloned().collect();
-        let handed = send_results(&turn).filter(|(.., error)| !error);
-        handed
-            .filter_map(|(_, content, _)| {
-                let receipt: Value = serde_json::from_str(content).ok()?;
-                let to = |key: &str| receipt[key].as_str().map(str::to_string);
-                (receipt["handed"] == true).then(|| Some((to("sense")?, to("conversation_id")?)))?
-            })
-            .collect()
-    }
-
     /// The hooks a turn runs: `<bundle>/hooks.json`, then each plugin's hooks file. A broken
     /// `hooks.json` stops the turn; a plugin hooks file that does not load is skipped with a
     /// `plugin_hooks_skipped` warning.
@@ -7561,7 +7633,8 @@ impl Daemon {
             .friend_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            // What is noted about somebody no longer known stays out of what they may be told.
+            .filter(|s| !s.is_empty() && req.trust > Trust::Stranger);
         if let Some(friend_id) = friend {
             // What is owed to others is the agent's own.
             let own = arc_ref.filter(|_| !req.trust.is_guest());
@@ -8476,7 +8549,7 @@ impl Daemon {
         if settled_at_retirement {
             // Only guidance that arrived between the retirement snapshot and
             // mailbox closure can still need recording. Never queue a second wake.
-            if missed > 0 {
+            if missed > 0 && arc.turn_origin(key)?.is_some() {
                 arc.refuse_turn(key, reason, None, &[], &notes, now)?;
             }
             self.mark_snapshots_dirty();
@@ -9079,6 +9152,11 @@ impl Daemon {
         mailbox.beat();
         preparation.next(Phase::Board);
         let view = view.for_board(req);
+        if !private_notice {
+            for line in still_waiting(&shared.arc, &req.session, history_trust, None, now_ms)? {
+                push_line(&mut evidence, &line);
+            }
+        }
         // List the turn before it reads the board. One that waited for a command is listed already.
         let (cancel, mut listing) = match listed {
             Some(listed) => listed,
@@ -9117,6 +9195,8 @@ impl Daemon {
         ));
         // A clean turn runs on nothing stored and is saved after it.
         let kept = if req.clean_context {
+            // So it can't say whether what was said there changes an approved request.
+            cancel.miss_words();
             std::mem::take(&mut history)
         } else {
             Vec::new()
@@ -9210,7 +9290,13 @@ impl Daemon {
         let active_tools: Arc<dyn ToolExecutor> = Arc::new(hands::last_calls::LastCalls::new(
             active_tools,
             self.leaving.clone(),
+            {
+                let (host, token) = (self.sense_host(), cancel.clone());
+                move || host.as_ref().is_some_and(|h| h.was_handed_files(&token))
+            },
         ));
+        let host = self.sense_host();
+        let sends = resume::cut_off_sends(host.as_ref(), &cfg, &mut history, unsaved);
         if cut_off.is_some() {
             resume::restore_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
@@ -9280,6 +9366,22 @@ impl Daemon {
             report.undelivered_guidance = undelivered;
             return Ok(self.finish(&cfg, report));
         }
+        // Before the turn reads what others ask of its job.
+        if let Some(message) = &cfg.message {
+            cancel.answers(Arc::clone(message));
+        }
+        self.stands_still_when_told(&shared.arc, &req.session, &cancel);
+        let handed_off = InTurn::begin(
+            &shared.arc,
+            &self.redactor,
+            &req.session,
+            &cancel,
+            req.trust,
+            req.inbound_key.as_deref(),
+            heart::asks::goes_on(req.inbound_key.as_deref()),
+        );
+        handed_off.heeds_its_chat_again(&history, &cancel);
+        resume::settle_sends(sends, host.as_ref(), &opening, &cfg, &mut history);
         if !apart {
             push_line(&mut evidence, &started.injected_context.join("\n"));
         }
@@ -9626,21 +9728,6 @@ impl Daemon {
                     .saved(self.clock.now_ms());
             }
         };
-        // Before the turn reads what others ask of its job.
-        if let Some(message) = &cfg.message {
-            cancel.answers(Arc::clone(message));
-        }
-        self.stands_still_when_told(&shared.arc, &req.session, &cancel);
-        let handed_off = InTurn::begin(
-            &shared.arc,
-            &self.redactor,
-            &req.session,
-            &cancel,
-            req.trust,
-            req.inbound_key.as_deref(),
-            heart::asks::goes_on(req.inbound_key.as_deref()),
-        );
-        handed_off.heeds_its_chat(&cancel);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -9731,6 +9818,7 @@ impl Daemon {
             on_call_end: Some(&mut keep_result),
             news: Some(&mut news),
             taken_over: None,
+            unheard: None,
         };
         account_idle_notes(&cancel, &history[..mine]);
         // A clean retry drops old words from the prompt, not the receipt that
@@ -10165,6 +10253,7 @@ impl Daemon {
             turn: turn.cloned(),
             max_depth: 2,
             asked,
+            host: self.sense_host(),
             leaving: self.leaving.clone(),
         })
     }
@@ -10381,28 +10470,51 @@ impl Daemon {
                     .is_some_and(|id| heart::hand_off::of(&shared.arc, id).is_some()),
             ..req.clone()
         };
+        // The turn goes on under the board it started with; what came since is its news.
+        let mut brought = false;
+        if let Some(waiting) = &checkpoint {
+            let root = self.bundle().root();
+            let unsaved = |history: &[Message]| {
+                let (arc, cancel, chat) = (&shared.arc, mailbox.cancel_token(), &req.session);
+                let since =
+                    outbound_record::since_asked(root, arc, chat, req.trust, cancel, history)?;
+                brought = !since.is_empty();
+                Ok(since)
+            };
+            let now = self.clock.now_ms();
+            if let Err(e) = resume::bring_back(&mut history, waiting, req.trust, now, unsaved) {
+                return early_err(TurnError::HistoryPersist(e).into());
+            }
+        }
         let origin = checkpoint
             .as_ref()
-            .and_then(|cp| cp.assistant_message_id.as_deref())
-            .and_then(|id| {
-                history
-                    .iter()
-                    .rposition(|m| m.role == Role::Assistant && m.id.as_deref() == Some(id))
-            });
-        let opened = resume::opened(origin.map_or(&history[..], |i| &history[..=i]));
-        let asked = history.get(opened).and_then(resume::turn_key);
-        let (habit_origin, friend) =
-            match self.resumed_habit_origin(&shared.arc, &req.session, asked) {
-                Ok(origin) => origin,
-                Err(err) => return early_err(err.into()),
-            };
-        let original_key = history
+            .and_then(|cp| resume::asked_at(&history, cp));
+        let asked = origin.map_or(&history[..], |i| &history[..=i]);
+        let opened = resume::opened(asked);
+        let original_key = asked
             .get(opened)
             .and_then(resume::turn_key)
             .map(str::to_owned);
         // Once the approval is used up, only this keeps the failed messages the turn was shown
         // from being told again while it goes on.
         let _going_on = original_key.as_deref().map(|key| self.goes_on_with(key));
+        let asked_by = original_key.as_deref();
+        let asked_ms = checkpoint.as_ref().and_then(|cp| cp.created_at_ms);
+        let read_by_host = matches!(&mailbox, TurnMailbox::Caller(_));
+        let (habit_origin, friend) =
+            match self.resumed_habit_origin(&shared.arc, &req.session, asked_by) {
+                Ok(origin) => origin,
+                Err(err) => return early_err(err.into()),
+            };
+        // What the turn did before it last stopped, which later turns can stand between.
+        let earlier = match &original_key {
+            Some(key) => resume::own_steps(&history[..opened], key),
+            None => Vec::new(),
+        };
+        let all_of = |history: &[Message]| -> Vec<Message> {
+            let since = history.get(opened..).unwrap_or_default();
+            earlier.iter().chain(since).cloned().collect()
+        };
         // The approver's chat and the session's latest board can have different
         // readers. Only the saved opening can establish a group's original audience.
         let opening = history.get(opened);
@@ -10495,7 +10607,10 @@ impl Daemon {
             in_reply_to: None,
             ..to
         });
-        let brief = history.get(opened).map(spoken_text).unwrap_or_default();
+        // The turn may go on behind a note, so what it was asked is in its first message.
+        let brief = (all_of(&history).first())
+            .map(spoken_text)
+            .unwrap_or_default();
         let tools =
             self.letting_slow_looks_go(req, &cfg, shared, &hooks, (to.as_ref(), &brief), tools);
         let active_tools = self.turn_tools(
@@ -10503,7 +10618,7 @@ impl Daemon {
             &req.session,
             Arc::new(CompositeTools::new(vec![rest.clone(), rest.watch(tools)])),
         );
-        wrote_already(&mut cfg, &deliveries(&history[opened..]));
+        wrote_already(&mut cfg, &deliveries(&all_of(&history)));
         let log = self.log_sink();
         let stood_in = declined::StoodIn::new(model);
         let turn_sink = self.turn_sink();
@@ -10740,6 +10855,17 @@ impl Daemon {
         let offered_names: Vec<String> = (offered_tools(active_tools.as_ref(), cfg.trust).iter())
             .map(|tool| tool.name.clone())
             .collect();
+        let answered = Some(answer.checkpoint_id.as_str());
+        let mut others = match still_waiting(
+            &shared.arc,
+            &req.session,
+            history_trust,
+            answered,
+            self.clock.now_ms(),
+        ) {
+            Ok(others) => others,
+            Err(err) => return early_err(err),
+        };
         let mut news = |history: &[Message], step: &mut NewsStep| {
             if first_look {
                 return Ok(Vec::new());
@@ -10747,10 +10873,15 @@ impl Daemon {
             let mut news = waiting(history)?;
             let said = view.news(self.clock.now_ms());
             let jobs = handed_off.news(history);
-            let from_peer = !news.is_empty() || said.is_some() || !jobs.is_empty();
+            let from_peer = std::mem::take(&mut brought)
+                || !news.is_empty()
+                || said.is_some()
+                || !jobs.is_empty();
             news.extend(picks.as_ref().and_then(|applies| {
                 applies.after_step(&shared.picker, history, &offered_names, &cancel)
             }));
+            let others = std::mem::take(&mut others).into_iter();
+            news.extend(others.map(|line| format!("{} {line}", ouro_mind::now::NEWS_PREFIX)));
             news.extend(own_jobs.news(history));
             news.extend(said.map(|text| self.redactor.redact(&text)));
             news.extend(self.news_clock(step, from_peer));
@@ -10769,8 +10900,8 @@ impl Daemon {
         let wrote = Cell::new(0);
         if let Some((_, key)) = &answering {
             let steps = match &checkpoint {
-                Some(cp) => resume::with_cut_step(&history[opened..], cp),
-                None => history[opened..].to_vec(),
+                Some(cp) => resume::with_cut_step(&all_of(&history), cp),
+                None => all_of(&history),
             };
             self.tell_wrote(req, key, &deliveries(&steps), &wrote, true);
         }
@@ -10778,13 +10909,41 @@ impl Daemon {
             note_ran(history);
             if let Some((host, key)) = &answering {
                 host.turn_saved(key);
-                let turn = history.get(opened..).unwrap_or_default();
-                self.tell_wrote(req, key, &deliveries(turn), &wrote, false);
+                self.tell_wrote(req, key, &deliveries(&all_of(history)), &wrote, false);
             }
+        };
+        let mut shown = std::collections::HashSet::new();
+        let asked_over = history.clone();
+        let mut unheard = || {
+            let (arc, chat) = (&shared.arc, &req.session);
+            let root = (!cancel.pictures_refused()).then(|| self.bundle().root());
+            let (asked_ms, asked_by) = (asked_ms.unwrap_or_default(), asked_by.unwrap_or_default());
+            let since = in_front::said_since(arc, chat, asked_ms, asked_by);
+            let mut since = since.map_err(|e| e.to_string())?;
+            let clean = in_front::as_shown(|words| self.redactor.redact(words));
+            let sent = asked_over.get(looped.dropped()..).unwrap_or_default();
+            // What joined the turn before it asked was part of what it asked about, even when it
+            // was read again since.
+            let asked_in = in_front::of_turn(sent, asked_by);
+            since.retain_mut(|said| {
+                said.before = said.early;
+                let one = std::slice::from_ref(said);
+                !said.early || !in_front::holds_all(one, None, (&asked_in, None), &[], root, &clean)
+            });
+            // The rest of that is as new to this turn as what came after the request.
+            since.iter_mut().for_each(|said| said.before = false);
+            self.show_unanswered(&since, chat, read_by_host, &cancel, &mut shown);
+            let yes = answering.as_ref().map(|(_, key)| &**key);
+            let (.., queued) = cancel.preview_guidance();
+            if !in_front::holds_all(&since, yes, (sent, None), &queued, root, clean) {
+                cancel.miss_words();
+            }
+            heart::asks::show_said_since(self, arc, &answer.checkpoint_id, &cancel, &mut shown)
         };
         let observer = TurnObserver {
             on_step_complete: Some(&mut saved_step),
             news: Some(&mut news),
+            unheard: Some(&mut unheard),
             ..TurnObserver::default()
         };
         // Approval can execute a tool before the first model call observes cancellation.
@@ -10915,17 +11074,19 @@ impl Daemon {
             .filter(|_| matches!(outcome, TurnOutcome::Completed { .. }));
         self.drain_at_boundary(&req.session, finished);
         self.after_turn();
-        let delivered = delivered_by(
-            history.get(opened..).unwrap_or_default(),
-            &outcome,
-            deliveries,
-        );
+        let delivered = delivered_by(&all_of(&history), &outcome, deliveries);
         let mut report = self.render("resume", outcome, 0);
         looped.annotate(&mut report);
         report.delivered = delivered;
         report.rest = rest.decision(&hooks);
         report.undelivered_guidance = undelivered;
         report.said = said;
+        report.call_ran = disposition.and_then(|became| match became {
+            ApprovalDisposition::Executed => Some(true),
+            // A failure can also be a reply that was lost after the call took effect.
+            ApprovalDisposition::Failed | ApprovalDisposition::InterruptedUnknown => None,
+            _ => Some(false),
+        });
         DaemonResumeOutcome {
             disposition,
             checkpoint_retired,
@@ -11855,8 +12016,15 @@ mod approval_durability_tests {
         );
         drop(daemon);
         let daemon = open();
-        let refusing =
-            ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
+        // The note makes it ask whether the call still goes, and the turn after it is refused.
+        let asked = AtomicBool::new(false);
+        let refusing = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
+            if asked.swap(true, Ordering::SeqCst) {
+                return Err(ModelError::Refused("safety".into()));
+            }
+            let run = ModelEvent::TextDelta("RUN".into());
+            Ok(vec![run, ModelEvent::Stop(StopReason::EndTurn)])
+        }));
         let ended = daemon
             .decide_approval(&answer, None, LaneName::Outward, &refusing)
             .unwrap();
@@ -11872,7 +12040,7 @@ mod approval_durability_tests {
                 .is_none()
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(refusing.call_count(), 1);
+        assert_eq!(refusing.call_count(), 2);
         let store = daemon.arc_store().unwrap();
         assert_eq!(store.refused_steer_read(&idle).unwrap(), Some(true));
         assert_eq!(store.refused_steer_read(&earlier).unwrap(), None);

@@ -1,4 +1,5 @@
 use super::{FAMILY_PHONE, HOLD, SeeingModel, WAIT, World, sent_by};
+use crate::boot::is_still_asked;
 use ouro_arc::QueryOptions;
 use ouro_core::message::sendable_messages;
 use ouro_core::policy::ApprovalAnswer;
@@ -38,6 +39,26 @@ fn turn(world: &World, text: &str, trust: Trust, model: &ScriptedModel) -> TurnR
     request.inbound_key = Some(world.next_key("turn"));
     request.trust = trust;
     world.daemon.run_turn(&request, model).unwrap()
+}
+
+/// What a model says that lets an approved call still run.
+fn goes() -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::TextDelta("RUN".into()),
+        ModelEvent::Stop(StopReason::EndTurn),
+    ]
+}
+
+/// Lets an approved call still run. The model it holds answers all else.
+struct LetsItRun(ScriptedModel);
+
+impl ModelExecutor for LetsItRun {
+    fn complete(&self, req: &ModelRequest, on: &CancelToken) -> Result<ModelStream, ModelError> {
+        if is_still_asked(req) {
+            return Ok(Box::new(goes().into_iter().map(Ok)));
+        }
+        self.0.complete(req, on)
+    }
 }
 
 fn reply(tokens: u64) -> Vec<ModelEvent> {
@@ -177,7 +198,7 @@ fn check_refused_approval(case: Refusal) {
         actor_trust: Trust::Family,
     };
     clock.advance(60_000);
-    let refusing = ScriptedModel::new(Box::new(move |request, step| {
+    let refusing = LetsItRun(ScriptedModel::new(Box::new(move |request, step| {
         if overflow {
             match step {
                 0 => return Err(ModelError::ContextOverflow("too long".into())),
@@ -199,7 +220,7 @@ fn check_refused_approval(case: Refusal) {
             }
         }
         Err(ModelError::Refused("safety".into()))
-    }));
+    })));
     let store = world.daemon.arc_store().unwrap();
     let report = if matches!(case, Refusal::HostWindow | Refusal::LiveWindow) {
         let cancel = CancelToken::new();
@@ -296,17 +317,11 @@ fn check_refused_approval(case: Refusal) {
             .unwrap()
     };
     assert_eq!(report.status, "refused");
-    assert_eq!(refusing.call_count(), if overflow { 3 } else { 1 });
+    assert_eq!(refusing.0.call_count(), if overflow { 3 } else { 1 });
     assert!(store.turn_refused(&original.inbound_key).unwrap());
-    let calls = refusing.requests();
-    assert!(
-        calls[0]
-            .messages
-            .last()
-            .unwrap()
-            .text()
-            .contains(&sent_by("cli:w", LINE))
-    );
+    let calls = refusing.0.requests();
+    let told = |m: &&ouro_core::Message| m.text().contains(&sent_by("cli:w", LINE));
+    assert_eq!(calls[0].messages.iter().filter(told).count(), 1);
 
     if overflow {
         println!(
@@ -337,7 +352,8 @@ fn check_refused_approval(case: Refusal) {
                     .any(|m| m.text().contains("PRIVATE first attempt"))
             );
         }
-        assert_eq!(openings, if case == Refusal::Retry { 2 } else { 1 });
+        // The approved call goes on under an opening of its own, behind what was said since.
+        assert_eq!(openings, if case == Refusal::Retry { 3 } else { 2 });
     }
     check_refused_send(&world);
 }
@@ -707,6 +723,9 @@ fn interrupted_approval_recovery_keeps_the_delivered_send() {
                 ModelEvent::Stop(StopReason::ToolUse),
             ]);
         }
+        if is_still_asked(request) {
+            return Ok(goes());
+        }
         if request.messages.len() == 1 {
             return Err(ModelError::Refused("safety".into()));
         }
@@ -720,23 +739,21 @@ fn interrupted_approval_recovery_keeps_the_delivered_send() {
     assert!(host.wait_idle(WAIT));
     let store = world.daemon.arc_store().unwrap();
     assert_eq!(store.list_session_approvals(CHAT).unwrap().len(), 1);
+    let card = world.outbox.sent().last().unwrap().1.clone();
+    let (yes, _) = card.split_once(" to Approve").unwrap();
+    let yes = yes.rsplit(' ').next().unwrap();
     assert!(!send(&world.daemon));
     clock.advance(60_000);
-    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "1"));
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", yes));
     assert!(host.wait_idle(WAIT));
     assert_eq!(
         world.outbox.sent().last().unwrap().1,
         ouro_sense_host::runner::REFUSAL_REPLY
     );
     let calls = world.model.requests.lock().unwrap().clone();
-    assert!(
-        calls[1]
-            .messages
-            .last()
-            .unwrap()
-            .text()
-            .contains(&sent_by("cli:w", LINE))
-    );
+    assert!(is_still_asked(&calls[1]));
+    let told = |m: &&ouro_core::Message| m.text().contains(&sent_by("cli:w", LINE));
+    assert_eq!(calls[2].messages.iter().filter(told).count(), 1);
     assert_eq!(calls.last().unwrap().messages.len(), 1);
     assert!(store.list_session_approvals(CHAT).unwrap().is_empty());
     check_refused_send(&world);

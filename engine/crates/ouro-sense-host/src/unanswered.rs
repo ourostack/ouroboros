@@ -114,19 +114,15 @@ impl Host {
     /// reaction, an answer to a card, what another session handed over or group talk, and in a chat
     /// that a message sent unprompted reaches.
     pub(super) fn owes_a_word(&self, job: &Job, ck: &str) -> bool {
-        self.owes_a_word_at(job, &session_of(ck, &job.params))
-    }
-
-    pub(super) fn owes_a_word_at(&self, job: &Job, session_id: &str) -> bool {
         let p = &job.params;
         let typed = (lock(&self.inner.links).get(&job.sense_id))
             .is_some_and(|link| link.capabilities.typing);
         let answers_card = matches!(job.bound_approval, IngressApprovalContext::Open(_));
         typed
             && (job.said().is_some() || !job.files.is_empty())
-            && !(answers_card || job.is_handed() || owed::is_owed_replay(&job.key))
+            && !(answers_card || job.is_news() || owed::is_owed_replay(&job.key))
             && !(job.is_late_file() || job.is_control() || job.is_bare_reaction())
-            && self.reply_to(job, session_id).is_some()
+            && self.reply_to(job, &session_of(ck, p)).is_some()
             && (!identity::is_group(&p.transport, &p.transport_meta) || self.is_for_me(p))
     }
 
@@ -212,11 +208,14 @@ impl Host {
 
     /// The keys of what was sent to a chat and has no receipt.
     fn unconfirmed(&self, transport: &str, chat: &str) -> Vec<String> {
-        let sql = "SELECT json_group_array(j.idempotency_key) FROM side_effect_journal j
+        let sql = concat!(
+            "SELECT json_group_array(j.idempotency_key) FROM side_effect_journal j
                    JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
                    WHERE j.action = ?1 AND j.receipt IS NULL
                    AND json_extract(p.payload, '$.transport') = ?2
-                   AND json_extract(p.payload, '$.conversation_id') = ?3";
+                   AND json_extract(p.payload, '$.conversation_id') ",
+            ouro_arc::in_chat_sql!("?3")
+        );
         self.recall_payload(sql, &[method::OUTBOUND, transport, chat])
             .and_then(|keys| serde_json::from_value(keys).ok())
             .unwrap_or_default()
@@ -443,15 +442,20 @@ impl Host {
     /// A confirmed iMessage send may have used a short id. Only expand an unambiguous prefix
     /// in this chat, and only after checking for an exact match as the sense does.
     fn full_imessage_id(&self, chat: &str, short: &str) -> Option<String> {
-        let sql = "WITH messages AS (
+        let sql = concat!(
+            "WITH messages AS (
                        SELECT json_extract(payload, '$.params') AS p FROM inbound_journal
-                       WHERE transport = 'imessage' AND json_extract(payload, '$.params.conversation_id') = ?1
+                       WHERE transport = 'imessage' AND json_extract(payload, '$.params.conversation_id') ",
+            ouro_arc::in_chat_sql!("?1"),
+            "
                    ), sent AS (
                        SELECT j.receipt FROM side_effect_journal j
                        JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
                        WHERE j.action = ?3 AND j.receipt IS NOT NULL
                        AND json_extract(p.payload, '$.transport') = 'imessage'
-                       AND json_extract(p.payload, '$.conversation_id') = ?1
+                       AND json_extract(p.payload, '$.conversation_id') ",
+            ouro_arc::in_chat_sql!("?1"),
+            "
                    ), ids AS (
                        SELECT coalesce(json_extract(p, '$.transport_meta.message_id'),
                                        json_extract(p, '$.transport_meta.message_guid')) AS id FROM messages
@@ -461,7 +465,8 @@ impl Host {
                        UNION SELECT value FROM sent, json_each(sent.receipt, '$.other_message_ids')
                    )
                    SELECT json_quote(min(id)) FROM ids
-                   WHERE substr(id, 1, length(?2)) = ?2 COLLATE NOCASE HAVING count(*) = 1";
+                   WHERE substr(id, 1, length(?2)) = ?2 COLLATE NOCASE HAVING count(*) = 1"
+        );
         self.recall_payload(sql, &[chat, short, method::OUTBOUND])?
             .as_str()
             .map(String::from)
@@ -499,7 +504,8 @@ impl Host {
     /// What was sent to this place since `asked` was read: whether each arrived, or only may have.
     /// The empty message that closes a failed try's stream says nothing.
     fn sent_to(&self, place: &Place<'_>, asked: &Asked) -> Vec<bool> {
-        let sql = "SELECT json_group_array(json_object('arrived', j.receipt IS NOT NULL
+        let sql = concat!(
+            "SELECT json_group_array(json_object('arrived', j.receipt IS NOT NULL
                    AND coalesce(json_extract(j.receipt, '$.delivered_at'), 1) <> CAST(?5 AS INTEGER), 'key', j.idempotency_key, 'target', json_extract(p.payload, '$.in_reply_to'), 'topic', json_extract(p.payload, '$.thread_id'))) FROM side_effect_journal j
                    JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
                    WHERE j.action = ?1 AND j.attempted_at_ms >= CAST(?2 AS INTEGER)
@@ -508,7 +514,9 @@ impl Host {
                         OR json_array_length(p.payload, '$.attachments') > 0
                         OR json_extract(p.payload, '$.composed_ui') IS NOT NULL)
                    AND json_extract(p.payload, '$.transport') = ?3
-                   AND json_extract(p.payload, '$.conversation_id') = ?4";
+                   AND json_extract(p.payload, '$.conversation_id') ",
+            ouro_arc::in_chat_sql!("?4")
+        );
         let since = asked.since_ms.to_string();
         let unconfirmed = ouro_sense_sdk::DELIVERY_UNCONFIRMED.to_string();
         let bind = [

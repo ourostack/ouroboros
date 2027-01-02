@@ -4,8 +4,8 @@
 //! through the sense host outside any turn in the conversation they reach. Unless the send is
 //! written into that conversation's history, the next turn there has no idea the agent said
 //! anything, and a reply to the agent's own message arrives with no context. So a delivered send is
-//! appended to the recipient session, including its thread on separate-thread transports,
-//! the one the sense host runs its inbound turns in, as the agent's message
+//! appended to the `{transport}:{conversation_id}` session, the one the sense host runs that
+//! conversation's inbound turns in, as the agent's message
 //! `[you sent this to this chat via <how> from <session> at <time>] <text>`. The sender is left
 //! out when there is no sending session. A send with files names each one first,
 //! `[sent attachment: <name>]`; the record never holds a file's bytes.
@@ -64,7 +64,7 @@ pub enum SessionRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProactiveSend {
     pub message_id: String,
-    /// The recipient session, including its thread on separate-thread transports.
+    /// The session the conversation's turns run in, `{transport}:{conversation_id}`.
     pub session: Option<String>,
     /// True when the idempotency key had already been used: nothing was sent again.
     pub replayed: bool,
@@ -328,6 +328,15 @@ impl OutboundRecorder {
         }
     }
 
+    /// What `session` holds in `arc`, as it is saved now.
+    pub(crate) fn history(&self, arc: &ArcStore, session: &str) -> Result<Vec<Message>, String> {
+        Ok(load_session_history_authoritative(arc, session, &self.bundle_root)?.messages)
+    }
+
+    pub(crate) fn bundle_root(&self) -> &Path {
+        &self.bundle_root
+    }
+
     /// Delivers `text` through `host`, then records it in the conversation it went to. Only the
     /// delivery can fail: recording is best-effort and reported in [`ProactiveSend::record`].
     /// `current_session` is the session of the turn sending it, if any.
@@ -371,10 +380,10 @@ impl OutboundRecorder {
         let delivered = deliver(host)?;
         let replayed = delivered.replayed;
         let conversation = delivered_conversation(host, idempotency_key);
-        let session = conversation.as_ref().map(|(_, _, session)| session.clone());
+        let session = conversation.as_ref().map(|(t, c)| format!("{t}:{c}"));
         let mut steered = false;
         let record = match (&conversation, session.as_deref()) {
-            (Some((transport, conversation_id, _)), Some(target)) => {
+            (Some((transport, conversation_id)), Some(target)) => {
                 if replayed {
                     SessionRecord::AlreadyRecorded
                 } else if current_session == Some(target) {
@@ -509,22 +518,14 @@ impl OutboundRecorder {
     }
 }
 
-/// The delivered transport, conversation and recipient session, from the saved envelope.
-fn delivered_conversation(host: &Host, key: &str) -> Option<(String, String, String)> {
+/// The delivered conversation, `(transport, conversation_id)`, read from the payload the sense
+/// host journaled for `key`, so it always names the transport the host really sent on. Its turns
+/// run in the session `{transport}:{conversation_id}`.
+fn delivered_conversation(host: &Host, key: &str) -> Option<(String, String)> {
     let payload = host.store().side_effect_payload(key).ok().flatten()?;
     let transport = payload.get("transport")?.as_str()?;
     let conversation_id = payload.get("conversation_id")?.as_str()?;
-    let thread = match payload.get("thread_id") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(thread)) => Some(thread.as_str()),
-        _ => return None,
-    };
-    let session = ouro_sense_host::host::session_for_thread(
-        &format!("{transport}:{conversation_id}"),
-        transport,
-        thread,
-    );
-    Some((transport.to_string(), conversation_id.to_string(), session))
+    Some((transport.to_string(), conversation_id.to_string()))
 }
 
 /// True when a user message in `history` holds `guidance` as one of its text blocks: a running
@@ -958,39 +959,62 @@ pub(crate) fn waiting_guidance(
         let Some(root) = waiting.take() else {
             return Ok(Vec::new());
         };
-        let pending = load_pending(root, session)?;
-        let mut ready = Vec::new();
-        for (_, record) in pending {
-            match record
-                .settlement(arc, history, None)
-                .map_err(|e| e.to_string())?
-            {
-                // Either way the history already holds it.
-                Settlement::Recorded | Settlement::AwaitingDecision => continue,
-                Settlement::Missing | Settlement::Refused(_) => {}
-            }
-            let id = record.history_id();
-            // Left in the queue: the history keeps it once the turn is over.
-            if viewer.is_guest()
-                && note_trust(&id).is_some_and(|of| of.is_none_or(|trust| trust > viewer))
-            {
-                continue;
-            }
-            let id = (record.note || record.tracks_note_id).then_some(id);
-            if let Some(words) = record.guidance {
-                ready.push((id, words));
-            }
-        }
-        // Finish every fallible read before claiming anything. A live producer
-        // can win right up to this point, including while the journal is read.
-        Ok(ready
-            .into_iter()
-            .filter_map(|(id, words)| {
-                id.is_none_or(|id| cancel.claim_pending_note(&id))
-                    .then_some(words)
-            })
-            .collect())
+        let unread = unread(root, arc, session, viewer, cancel, history)?;
+        Ok(unread.into_iter().filter_map(|r| r.guidance).collect())
     }
+}
+
+/// The records waiting for `session` that `history` doesn't hold, as that history will keep them,
+/// for a turn that goes on from a call just answered.
+pub(crate) fn since_asked(
+    bundle_root: &Path,
+    arc: &ArcStore,
+    session: &str,
+    viewer: Trust,
+    cancel: &CancelToken,
+    history: &[Message],
+) -> Result<Vec<Message>, String> {
+    let unread = unread(bundle_root, arc, session, viewer, cancel, history)?;
+    Ok(unread.iter().map(PendingRecord::message).collect())
+}
+
+/// The records waiting for `session` that `viewer` may read and `history` doesn't hold, which
+/// nothing else gives to the turn of `cancel` from here on.
+fn unread(
+    bundle_root: &Path,
+    arc: &ArcStore,
+    session: &str,
+    viewer: Trust,
+    cancel: &CancelToken,
+    history: &[Message],
+) -> Result<Vec<PendingRecord>, String> {
+    let mut ready = Vec::new();
+    for (_, record) in load_pending(bundle_root, session)? {
+        match record
+            .settlement(arc, history, None)
+            .map_err(|e| e.to_string())?
+        {
+            // Either way the history already holds it.
+            Settlement::Recorded | Settlement::AwaitingDecision => continue,
+            Settlement::Missing | Settlement::Refused(_) => {}
+        }
+        // Left in the queue: the history keeps it once the turn is over.
+        if viewer.is_guest()
+            && note_trust(&record.history_id())
+                .is_some_and(|of| of.is_none_or(|trust| trust > viewer))
+        {
+            continue;
+        }
+        if record.guidance.is_some() {
+            ready.push(record);
+        }
+    }
+    // Finish every fallible read before claiming anything. A live producer
+    // can win right up to this point, including while the journal is read.
+    ready.retain(|record| {
+        !(record.note || record.tracks_note_id) || cancel.claim_pending_note(&record.history_id())
+    });
+    Ok(ready)
 }
 
 /// Appends every record waiting for `session` to its authoritative SQLite history, oldest first,

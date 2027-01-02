@@ -3,7 +3,7 @@ use ouro_core::exec::{CancelToken, Clock, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
-use ouro_sense_host::host::{Host, HostParts, Said};
+use ouro_sense_host::host::{Copies, Host, HostParts, Said, Say};
 use ouro_sense_host::identity::{BoundSender, GroupChat};
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::runner::{
@@ -12,7 +12,6 @@ use ouro_sense_host::runner::{
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,13 +32,11 @@ pub struct Recorder {
     /// Runs once, while the next message is being delivered.
     pub during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub outbound: Mutex<Vec<OutboundParams>>,
-    /// While set, nobody can say whether what is sent arrived.
-    pub unconfirmed: AtomicBool,
     pub refusal: Mutex<Option<RpcError>>,
     /// Refuses what a paused sense holds, while it is set.
     pub holding: Mutex<bool>,
-    pub next_refusal: Mutex<Option<RpcError>>,
-    pub display: Mutex<Option<Display>>,
+    /// Whether it can't tell that what it sent arrived.
+    pub unconfirmed: std::sync::atomic::AtomicBool,
     pub typing: Mutex<Vec<TypingState>>,
     pub paused: Mutex<Vec<bool>>,
     pub executed: Mutex<Vec<String>>,
@@ -65,30 +62,14 @@ impl SenseHandler for Recorder {
         if *self.holding.lock().unwrap() && p.waits_for_resume() {
             return Err(RpcError::paused("sense is paused"));
         }
-        self.outbound.lock().unwrap().push(p.clone());
-        let error = self
-            .next_refusal
-            .lock()
-            .unwrap()
-            .take()
-            .or_else(|| self.refusal.lock().unwrap().clone());
-        let refused = error.as_ref().is_some_and(|error| {
-            error
-                .data
-                .as_ref()
-                .and_then(|data| data["nothing_sent"].as_bool())
-                == Some(true)
-        });
-        if !refused && let Some(display) = self.display.lock().unwrap().as_mut() {
-            display.show(p);
-        }
-        if let Some(error) = error {
+        self.outbound.lock().unwrap().push(p);
+        if let Some(error) = self.refusal.lock().unwrap().clone() {
             return Err(error);
         }
         Ok(DeliveryReceipt {
             external_message_id: "ext-1".into(),
-            delivered_at: match self.unconfirmed.load(Ordering::SeqCst) {
-                true => DELIVERY_UNCONFIRMED,
+            delivered_at: match self.unconfirmed.load(std::sync::atomic::Ordering::SeqCst) {
+                true => ouro_sense_sdk::DELIVERY_UNCONFIRMED,
                 false => 1,
             },
             other_message_ids: vec![],
@@ -148,36 +129,6 @@ impl SenseHandler for Recorder {
     }
 }
 
-#[derive(Default)]
-pub struct Display {
-    pub messages: Vec<OutboundParams>,
-    streams: std::collections::HashMap<String, usize>,
-}
-
-impl Display {
-    fn show(&mut self, p: OutboundParams) {
-        match p.kind {
-            OutboundKind::StreamStart | OutboundKind::StreamUpdate | OutboundKind::StreamFinal => {
-                let final_frame = matches!(p.kind, OutboundKind::StreamFinal);
-                let id = p.stream_id.clone().expect("a stream has an id");
-                if let Some(index) = self.streams.get(&id) {
-                    if !p.text.is_empty() {
-                        self.messages[*index].text = p.text;
-                    }
-                } else if !p.text.is_empty() {
-                    self.streams.insert(id.clone(), self.messages.len());
-                    self.messages.push(p);
-                }
-                if final_frame {
-                    self.streams.remove(&id);
-                }
-            }
-            _ if !p.text.is_empty() || !p.attachments.is_empty() => self.messages.push(p),
-            _ => {}
-        }
-    }
-}
-
 impl Recorder {
     pub fn texts(&self) -> Vec<String> {
         self.outbound
@@ -189,7 +140,7 @@ impl Recorder {
     }
 }
 
-pub fn wait_for(what: &str, cond: impl Fn() -> bool) {
+pub fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
     let end = Instant::now() + T;
     while Instant::now() < end {
         if cond() {
@@ -277,6 +228,7 @@ pub fn paused_mid_write(rig: &Rig, at_ms: u64, work: impl FnOnce() + Send) {
 
 pub fn config(dir: &std::path::Path) -> HostConfig {
     let mut c = HostConfig::new("testagent", MediaPolicy::new(&dir.join("staging")));
+    c.numbers_in_order = true;
     c.senses = vec![
         SenseBinding::new(
             "chat",
@@ -442,10 +394,6 @@ pub fn inbound(transport: &str, conv: &str, sender: &str, key: &str, text: &str)
 type RunFn = dyn Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync;
 type ResumeFn = dyn Fn(&ApprovalDecision) -> TurnReply + Send + Sync;
 
-/// A handed message the agent was woken about, what the person got instead, and whether it may
-/// have arrived.
-pub type LeftOut = (String, Vec<String>, bool);
-
 /// Their address, saved name and record.
 pub type UnplacedSender = (String, Option<String>, Option<String>);
 
@@ -459,7 +407,6 @@ pub struct FnRunner {
     pub goes_on: std::sync::atomic::AtomicBool,
     /// What the host recorded as friction.
     pub friction: Mutex<Vec<FrictionNote>>,
-    pub left_out: Mutex<Vec<LeftOut>>,
     /// Who the host asked to have placed.
     pub unplaced: Mutex<Vec<UnplacedSender>>,
     /// The conversation and words of each answer the host said arrived.
@@ -493,7 +440,6 @@ impl FnRunner {
             resume: Box::new(|_| TurnReply::Silent),
             goes_on: false.into(),
             friction: Mutex::default(),
-            left_out: Mutex::default(),
             unplaced: Mutex::default(),
             arrived: Mutex::default(),
             arrived_read: Mutex::default(),
@@ -574,19 +520,6 @@ impl TurnRunner for FnRunner {
         let read = read.map(<[String]>::to_vec);
         self.arrived_read.lock().unwrap().push(read);
     }
-    fn left_out(
-        &self,
-        _: &str,
-        _: &str,
-        handed: &ouro_sense_host::relay::Handed<'_>,
-        _: Trust,
-        got: &[String],
-        unsure: bool,
-    ) -> Result<(), String> {
-        let told = (handed.text.to_string(), got.to_vec(), unsure);
-        self.left_out.lock().unwrap().push(told);
-        Ok(())
-    }
     fn unplaced(&self, who: &Unplaced<'_>) -> Result<(), String> {
         let own = |s: Option<&str>| s.map(str::to_string);
         let who = (who.address.into(), own(who.saved), own(who.record));
@@ -604,4 +537,25 @@ pub fn echo_runner() -> Arc<FnRunner> {
 
 pub fn text_caps() -> Capabilities {
     Capabilities::default()
+}
+
+/// Another copy of the agent that answers whatever this one is working on.
+pub struct AnswersFirst;
+
+impl Copies for AnswersFirst {
+    fn alone(&self) -> bool {
+        false
+    }
+    fn done(&self, _: &str) -> bool {
+        true
+    }
+    fn given(&self, _: &str) -> Say {
+        Say::Act
+    }
+    fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        Say::Act
+    }
+    fn nobody_on(&self, _: &str, _: u64) -> bool {
+        true
+    }
 }
