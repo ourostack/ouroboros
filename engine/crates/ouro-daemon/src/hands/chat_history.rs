@@ -101,6 +101,8 @@ impl ChatHistory {
         // A turn above a guest may have written why.
         let theirs = self.guest && !self.edits().contains_key(&item);
         let removed = match self.current(item) {
+            // The preview says so, where this turn has the note.
+            Some(why) if crate::declined::stands_for(Some(&why)) => String::new(),
             Some(_) if theirs => " [removed]".into(),
             Some(why) => format!(" [removed: {why}]"),
             None => String::new(),
@@ -111,6 +113,9 @@ impl ChatHistory {
     fn preview(&self, m: &Message) -> String {
         if m.removed.as_deref() == Some(crate::resume::REFUSED) {
             return "[refused turn]".into();
+        }
+        if crate::declined::stands_for(m.removed.as_deref()) {
+            return "[a note stands in for it]".into();
         }
         if m.removed.as_deref() == Some(NOT_FOR_GUESTS) {
             return format!("[{NOT_FOR_GUESTS}]");
@@ -190,6 +195,17 @@ impl ChatHistory {
                 "The model refused that turn, so it can't be put back in this chat. `peek_session` \
                  with `message` set to the message's `id` opens what was written."
                     .into(),
+            );
+        }
+        if remove
+            .or(restore)
+            .is_some_and(|i| crate::declined::stands_for(self.stored[i].removed.as_deref()))
+        {
+            return Err(
+                "A note stands in for that item, because a safety check declined a turn here with \
+                 it, so it can't be put back or removed in this chat. The note says how to read \
+                 it."
+                .into(),
             );
         }
         let why = input

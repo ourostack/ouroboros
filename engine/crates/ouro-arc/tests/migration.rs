@@ -779,3 +779,16 @@ fn debounced_exporter_waits_for_clock_and_flushes_on_shutdown() {
     assert_eq!(shutdown.removed, vec!["obligations/obl-deb.json"]);
     assert!(!exporter.is_dirty());
 }
+
+#[test]
+fn what_stands_in_for_declined_turns_is_not_in_the_snapshots() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.put_record("claims", "c-1", &json!({"v": 1})).unwrap();
+    s.put_record(KIND_DECLINED_PARTS, "d-1", &json!({"parts": []}))
+        .unwrap();
+    export_snapshots(&s, b.path()).unwrap();
+    let files = tree(&b.path().join("arc"));
+    assert!(files.keys().any(|path| path.contains("c-1")));
+    assert!(!files.keys().any(|path| path.contains("d-1")), "{files:?}");
+}

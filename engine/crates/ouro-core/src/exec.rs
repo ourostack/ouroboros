@@ -2566,7 +2566,7 @@ impl ModelFallback {
 }
 
 /// A model's id as people write it: `claude-opus-5-6` and `claude-opus-5.6` are Claude Opus 5.6.
-fn model_name(id: &str) -> String {
+pub fn model_name(id: &str) -> String {
     let mut name = String::new();
     let mut after_number = false;
     for part in id.rsplit('/').next().unwrap_or(id).split('-') {

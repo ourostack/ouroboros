@@ -8,6 +8,7 @@ pub mod composed_ui;
 pub mod control_api;
 mod conversations;
 pub mod credentials;
+mod declined;
 pub mod friend_context;
 pub mod friends_living;
 pub mod hands;
@@ -2366,17 +2367,12 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
     ) -> std::result::Result<ModelStream, ModelError> {
         // Keep completed effects in the audit history without exposing a refused span to
         // media materialization, a different executor, or a new turn in the same session.
-        let filtered = request
-            .messages
-            .iter()
-            .any(|m| m.removed.as_deref() == Some(resume::REFUSED))
-            .then(|| {
-                let mut sent = request.clone();
-                resume::note_refused(&mut sent.messages);
-                sent.messages
-                    .retain(|m| m.removed.as_deref() != Some(resume::REFUSED));
-                sent
-            });
+        let filtered = request.messages.iter().any(resume::left_out).then(|| {
+            let mut sent = request.clone();
+            resume::note_refused(&mut sent.messages);
+            sent.messages.retain(|m| !resume::left_out(m));
+            sent
+        });
         let request = filtered.as_ref().unwrap_or(request);
         let mut handles = request.messages.iter().flat_map(Message::media_handles);
         if handles.next().is_none() {
@@ -6685,6 +6681,35 @@ impl Daemon {
         }
     }
 
+    /// Once a turn has its answer and the chat is saved: what becomes of the turns that the usual
+    /// model declined. `asked` is what a stand-in answered, if it was one that did.
+    fn after_answer(
+        &self,
+        shared: &SharedState,
+        (session, key, viewer): (&str, &str, Trust),
+        history: Vec<Message>,
+        asked: Option<ModelRequest>,
+        model: Option<Arc<dyn ModelExecutor>>,
+    ) {
+        let declined = declined::Declined {
+            store: Arc::clone(&shared.arc),
+            sink: Arc::clone(&self.sink),
+            clock: Arc::clone(&self.clock),
+            redactor: self.redactor(),
+            cancel: self.stopping.child(),
+            session: session.into(),
+            key: key.into(),
+            ended_ms: self.clock.now_ms(),
+            viewer,
+            history,
+        };
+        match (asked, model) {
+            (None, _) => declined.settled(),
+            (Some(asked), Some(model)) => declined.start(model, asked),
+            (Some(_), None) => {}
+        }
+    }
+
     fn load_history_with_generation(&self, session: &str) -> Result<LoadedHistory> {
         let path = self.history_path(session);
         if self.state.get().is_some() || ouro_arc::bundle_db_path(self.bundle().root()).exists() {
@@ -6693,6 +6718,7 @@ impl Daemon {
                 load_session_history_authoritative(&shared.arc, session, self.bundle().root())
                     .map_err(|detail| DaemonError::History { path, detail })?;
             resume::hide_refused(&shared.arc, &mut loaded.messages)?;
+            declined::mark(&shared.arc, session, &mut loaded.messages)?;
             return Ok(loaded);
         }
         let messages =
@@ -8671,6 +8697,7 @@ impl Daemon {
         let waits = WaitsForSignIn::new(model, model_name, req.lane, self.sign_ins(), Some(waiter));
         let model: &dyn ModelExecutor = &waits;
         let child_model = self.child_waits(child_model, model_name, req.lane);
+        let summarizes = child_model.clone().filter(|_| !req.clean_context);
         self.drain_outbound_records(&req.session);
         let read_ms = self.clock.now_ms();
         let loaded = self.load_history_with_generation(&req.session)?;
@@ -8973,8 +9000,9 @@ impl Daemon {
             }
         }
         let log = self.log_sink();
+        let stood_in = declined::StoodIn::new(model);
         let model = SessionMediaExecutor::new(
-            model,
+            &stood_in,
             self.bundle().root(),
             log.as_ref(),
             self.clock.as_ref(),
@@ -9531,6 +9559,10 @@ impl Daemon {
         if show_failed && let TurnOutcome::AwaitingApproval(cp) = &outcome {
             shared.arc.hold_failed_turns(key, &cp.id)?;
         }
+        if matches!(outcome, TurnOutcome::Completed { .. }) && !req.clean_context {
+            let chat = (req.session.as_str(), key, history_trust);
+            self.after_answer(shared, chat, saved, stood_in.asked(), summarizes);
+        }
         self.view(req, &shared.arc, &req.session)
             .for_board(req)
             .saved(self.clock.now_ms());
@@ -10045,6 +10077,7 @@ impl Daemon {
         let waits = WaitsForSignIn::new(model, &model_name, req.lane, self.sign_ins(), None);
         let model: &dyn ModelExecutor = &waits;
         let child_model = self.child_waits(child_model, &model_name, req.lane);
+        let summarizes = child_model.clone();
         let shared = match self.ensure_state() {
             Ok(shared) => shared,
             Err(err) => return early_err(err),
@@ -10209,8 +10242,9 @@ impl Daemon {
         );
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
         let log = self.log_sink();
+        let stood_in = declined::StoodIn::new(model);
         let model = SessionMediaExecutor::new(
-            model,
+            &stood_in,
             self.bundle().root(),
             log.as_ref(),
             self.clock.as_ref(),
@@ -10586,6 +10620,12 @@ impl Daemon {
                 };
             }
         };
+        if matches!(outcome, TurnOutcome::Completed { .. })
+            && let Some(key) = original_key.as_deref()
+        {
+            let chat = (req.session.as_str(), key, history_trust);
+            self.after_answer(shared, chat, history.clone(), stood_in.asked(), summarizes);
+        }
         self.save_measure(&req.session, looped.measure());
         self.drain_outbound_records(&req.session);
         self.after_turn();

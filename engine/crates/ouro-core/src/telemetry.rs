@@ -125,6 +125,7 @@ impl PreparationPhase {
 }
 
 const MODEL_BLOCKED: &str = "model_blocked";
+const BLOCK_TRY: &str = "model_block_try";
 
 thread_local! {
     static TURN: RefCell<Option<Turn>> = const { RefCell::new(None) };
@@ -273,6 +274,55 @@ impl TelemetryEvent {
             text("lane").unwrap_or_default(),
             &tried,
             text("answered_by"),
+        ))
+    }
+
+    /// What came of one try to let the usual model go on after a blocked turn: for which `part` of
+    /// the chat ([`Self::BLOCK_PARTS`]), which try it was, the outcome
+    /// ([`Self::BLOCK_TRY_OUTCOMES`]), and how many messages that part has.
+    pub fn block_try(
+        ts_ms: u64,
+        part: &str,
+        number: usize,
+        outcome: &str,
+        messages: Option<usize>,
+    ) -> Self {
+        let event = Self::new("daemon", BLOCK_TRY, Level::Info, ts_ms)
+            .attr("part", part)
+            .attr("try", number)
+            .attr("outcome", outcome);
+        match messages {
+            Some(messages) => event.attr("messages", messages),
+            None => event,
+        }
+    }
+
+    pub const BLOCK_PARTS: [&str; 2] = ["turn", "stretch"];
+    pub const BLOCK_TRY_OUTCOMES: [&str; 6] = [
+        "summary",
+        "left_out",
+        "refused",
+        "failed",
+        "nothing_found",
+        "used_up",
+    ];
+
+    /// What is kept of a [`Self::block_try`]: known words and counts.
+    pub fn block_tried(&self) -> Option<Self> {
+        if self.name != BLOCK_TRY {
+            return None;
+        }
+        let known = |key, words: &[&'static str]| {
+            let word = self.attrs.get(key)?.as_str()?;
+            words.iter().copied().find(|&known| known == word)
+        };
+        let count = |key| Some(self.attrs.get(key)?.as_u64()? as usize);
+        Some(Self::block_try(
+            self.ts_ms,
+            known("part", &Self::BLOCK_PARTS)?,
+            count("try")?,
+            known("outcome", &Self::BLOCK_TRY_OUTCOMES)?,
+            count("messages"),
         ))
     }
 

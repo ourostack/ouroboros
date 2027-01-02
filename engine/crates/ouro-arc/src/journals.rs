@@ -909,6 +909,31 @@ impl ArcStore {
         })
     }
 
+    /// Which of `keys`, the turns in the chat `session`, a stand-in answered, as far as the kept
+    /// blocks can tell. A block says when its turn began but not its key, so one that more than one
+    /// turn began within isn't counted.
+    pub fn stood_in_keys(
+        &self,
+        session: &str,
+        keys: &[&str],
+    ) -> Result<std::collections::HashSet<String>> {
+        self.read_transaction(|tx| {
+            let mut query = tx.conn().prepare(
+                "SELECT min(t.inbound_key) FROM arc_records b JOIN turn_attempts t \
+                 ON t.inbound_key IN (SELECT value FROM json_each(?1)) \
+                 AND t.last_started_ms BETWEEN json_extract(b.body, '$.at_ms') \
+                 - json_extract(b.body, '$.turn_ms') AND json_extract(b.body, '$.at_ms') \
+                 WHERE b.kind = ?2 AND json_extract(b.body, '$.session_id') = ?3 \
+                 AND json_extract(b.body, '$.answered_by') IS NOT NULL \
+                 GROUP BY b.id HAVING count(*) = 1",
+            )?;
+            let keys = serde_json::to_string(keys)?;
+            let of = [keys.as_str(), crate::KIND_MODEL_BLOCKS, session];
+            let rows = query.query_map(of, |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// When a model last refused a turn on a message of this chat, here or on another of the
     /// agent's machines, if one ever did.
     pub fn last_refusal(&self, transport: &str, conversation_id: &str) -> Result<Option<u64>> {

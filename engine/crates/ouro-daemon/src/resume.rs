@@ -7,7 +7,7 @@
 //! its receipt when it left one, and otherwise the agent is told its outcome is unknown.
 
 use crate::recent_exchange::evidence_of;
-use crate::{Delivered, TurnRequest, deliveries, hands::tools};
+use crate::{Delivered, TurnRequest, declined, deliveries, hands::tools};
 use ouro_arc::ArcStore;
 use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
@@ -73,11 +73,12 @@ pub(crate) fn needs_projection(store: &ArcStore, ids: &[String]) -> ouro_arc::Re
 }
 
 pub(crate) fn needs_journal(message: &Message) -> bool {
-    turn_key(message).is_some()
-        || message
-            .id
-            .as_deref()
-            .is_some_and(|id| id.starts_with(NOTE_MARK))
+    turn_key(message).is_some() || is_note(message)
+}
+
+/// Whether `message` is a note left for the agent, which has a receipt of its own.
+pub(crate) fn is_note(message: &Message) -> bool {
+    (message.id.as_deref()).is_some_and(|id| id.starts_with(NOTE_MARK))
 }
 
 /// Checkpoints can predate the refusal. Project the journal's decision on every read,
@@ -103,10 +104,11 @@ pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_ar
     Ok(())
 }
 
-/// Puts a note where each refused turn began, so the agent knows that something was there, and
-/// leaves every message in its place. The note says only what these messages say. A guest's
-/// request has already lost what isn't a guest's ([`crate::recent_exchange::heard_by`]), and a
-/// turn that no longer says when it was gets no note.
+/// Puts a note where each refused turn began, so the agent knows that something was there, and the
+/// one that stands in for declined turns where those ended. Leaves every message in its place. The
+/// note of a refused turn says only what its messages say. A guest's request has already lost what
+/// isn't a guest's ([`crate::recent_exchange::heard_by`]), and a turn that no longer says when it
+/// was gets no note.
 pub(crate) fn note_refused(messages: &mut [Message]) {
     let refused = |m: &Message| m.removed.as_deref() == Some(REFUSED);
     let mut notes = Vec::new();
@@ -132,6 +134,18 @@ pub(crate) fn note_refused(messages: &mut [Message]) {
     for (at, note) in notes {
         messages[at] = Message::user_text(note);
     }
+    for message in messages {
+        if let Some(note) = declined::note_in(message).map(str::to_string) {
+            *message = Message::user_text(note);
+        }
+    }
+}
+
+/// Whether a model is sent a note in the place of `message`'s turn: it was refused, or the
+/// note of a declined one stands in for it.
+pub(crate) fn left_out(message: &Message) -> bool {
+    let removed = message.removed.as_deref();
+    removed == Some(REFUSED) || declined::stands_for(removed)
 }
 
 fn refused_note(evidence: &str, turn: &[Message]) -> String {
@@ -154,22 +168,27 @@ fn refused_note(evidence: &str, turn: &[Message]) -> String {
     if !alone {
         note += " It may still be waiting for an answer.";
     }
-    let ran = tools_run(turn);
-    if !ran.is_empty() {
-        note += &format!(
-            " It had called: {}. What finished still stands.",
-            ran.join(", ")
-        );
-        if ran.iter().any(|call| call.ends_with(UNKNOWN)) {
-            note += " Look whether an unknown one went through before you do it again.";
-        }
-    }
+    note += &what_stands(" It had called", turn);
     note + " Nothing is lost: `peek_session`, if this turn has it, lists this as `refused` in this \
             session, and with the same `session` and `message` set to its `id` opens what was \
             written.]"
 }
 
 const UNKNOWN: &str = "(not known to have finished)";
+
+/// What the tools that `messages` called did, after `says`, for a note that hides the messages.
+/// Empty when they called none.
+pub(crate) fn what_stands(says: &str, messages: &[Message]) -> String {
+    let ran = tools_run(messages);
+    if ran.is_empty() {
+        return String::new();
+    }
+    let mut stands = format!("{says}: {}. What finished still stands.", ran.join(", "));
+    if ran.iter().any(|call| call.ends_with(UNKNOWN)) {
+        stands += " Look whether an unknown one went through before you do it again.";
+    }
+    stands
+}
 
 /// The tools `turn` called, by name, and how each call ended. Arguments may be what was refused.
 fn tools_run(turn: &[Message]) -> Vec<String> {

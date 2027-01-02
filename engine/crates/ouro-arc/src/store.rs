@@ -38,6 +38,9 @@ pub const KIND_EVOLUTION_CASES: &str = "evolution_cases";
 pub const KIND_HABIT_RECEIPTS: &str = "habit_receipts";
 /// One for each turn a model provider blocked ([`ArcStore::record_daemon_events`]).
 pub const KIND_MODEL_BLOCKS: &str = "model_blocks";
+/// What stands in a chat for the turns that a model declined, one for each chat, until the usual
+/// model answers there. It quotes the chat, so it stays on this machine as the chat does.
+pub const KIND_DECLINED_PARTS: &str = "declined_parts";
 pub const KIND_CONTEXT_LOSS_SENTINEL: &str = "context_loss_sentinel";
 
 /// Kinds with their own table. Any other kind string lands in `arc_records`.
@@ -380,13 +383,13 @@ impl<'a> Tx<'a> {
             .collect()
     }
 
-    /// Path (relative to `arc/`) every generic record exports to.
+    /// Path (relative to `arc/`) every generic record exports to, without what stays on this machine.
     pub(crate) fn generic_records(&self) -> Result<Vec<(String, String, Value)>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT path, id, body FROM arc_records ORDER BY path")?;
+            .prepare("SELECT path, id, body FROM arc_records WHERE kind <> ?1 ORDER BY path")?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map([KIND_DECLINED_PARTS], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
