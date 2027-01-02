@@ -10,6 +10,7 @@ use ouro_core::family_review::ReviewTurn;
 use ouro_core::policy::{ApprovalCheckpoint, ApprovalDisposition};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 #[derive(Serialize, Deserialize)]
 pub struct FamilyRequest {
@@ -20,6 +21,10 @@ pub struct FamilyRequest {
     pub evidence: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_session: Option<TargetSession>,
+    /// The engine left it, because what was said in `session` could badly hurt somebody. Nobody
+    /// in that chat is shown it, not even that it is there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub danger: bool,
     pub at_ms: u64,
 }
 
@@ -48,6 +53,8 @@ pub struct FamilyReview {
     pub waiting: Option<String>,
     /// When `waiting` is a question the owner was asked.
     pub owner_asked_at_ms: Option<u64>,
+    /// What a danger waited for before the turn that is due or running now.
+    pub last_wait: Option<String>,
 }
 
 /// A question the owner was asked about a request and hasn't answered.
@@ -157,6 +164,15 @@ fn cancel_unstarted_review(tx: &Tx<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 
+// Every limit here: the author of #6567, 2027-01-02. A guess, not measured.
+/// How many turns a danger gets while none of them records anything.
+const DANGER_TURNS: u32 = 3;
+/// How long after a turn was started the next one may be.
+const DANGER_AGAIN_MS: u64 = 2 * 60 * 1000;
+/// How often a danger nobody has taken is looked at again. After that it stays on the Family board,
+/// so that one everybody forgot doesn't start turns for ever.
+const DANGER_LOOKS: u32 = 20;
+
 impl ArcStore {
     /// Whether scheduled task `id` is the review of a request left on this machine.
     pub fn reviews_family_request(&self, id: &str) -> bool {
@@ -258,17 +274,47 @@ impl ArcStore {
     /// so a crash or a retry can't give a request a second turn. A copy of this database on another
     /// machine starts none for what was left here. A turn that failed after its request was settled
     /// or given a reason to wait isn't tried again. Answers how many it saved.
+    ///
+    /// `make` is told whether it is about a danger. A danger's turn is started again when it ended
+    /// with nothing recorded, and at the time it said to look again.
     pub fn start_family_reviews(
         &self,
         now_ms: u64,
-        make: impl Fn(&str) -> ScheduledTask,
+        make: impl Fn(&str, bool) -> ScheduledTask,
     ) -> Result<usize> {
         const UNSTARTED: &str = "SELECT substr(key, length('family_request:') + 1),
-                 json_extract(body, '$.machine')
+                 json_extract(body, '$.machine'), json_extract(body, '$.request.danger') IS 1
              FROM runtime_blobs WHERE key GLOB 'family_request:*'
                  AND json_type(body, '$.decision') IS NULL AND json_type(body, '$.waiting') IS NULL
                  AND json_type(body, '$.review_started_at_ms') IS NULL
              ORDER BY json_extract(body, '$.request.at_ms'), key";
+        // A turn that ended with nothing recorded told nobody, as far as anybody knows. One that
+        // waits was told to somebody who hasn't answered. Another session's reason to wait cancels
+        // a turn that hasn't begun, and its time counts all the same.
+        const AGAIN: &str = "UPDATE runtime_blobs AS b
+             SET body = json_set(
+                     json_remove(body, '$.review_started_at_ms', '$.waiting', '$.waiting_machine',
+                         '$.again_at_ms', '$.review_over'),
+                     '$.last_wait', coalesce(json_extract(body, '$.waiting'),
+                         json_extract(body, '$.last_wait')),
+                     '$.review_turns', iif(json_type(body, '$.waiting') IS NULL,
+                         coalesce(json_extract(body, '$.review_turns'), 1) + 1, 1),
+                     '$.looks', coalesce(json_extract(body, '$.looks'), 0)
+                         + (json_type(body, '$.waiting') IS NOT NULL)),
+                 generation = generation + 1
+             WHERE key GLOB 'family_request:*' AND json_extract(body, '$.request.danger') = 1
+                 AND json_type(body, '$.decision') IS NULL
+                 AND json_extract(body, '$.machine') IS
+                     (SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = 'machine')
+                 AND EXISTS (SELECT 1 FROM scheduled_tasks t
+                     WHERE t.id = ?1 || substr(b.key, length('family_request:') + 1)
+                         AND json_extract(t.body, '$.status') NOT IN ('active', 'running')
+                         AND iif(json_type(b.body, '$.waiting') IS NULL,
+                             json_extract(t.body, '$.status') <> 'cancelled'
+                                 AND json_extract(b.body, '$.review_started_at_ms') <= ?2
+                                 AND coalesce(json_extract(b.body, '$.review_turns'), 1) < ?3,
+                             json_extract(b.body, '$.again_at_ms') <= ?4
+                                 AND coalesce(json_extract(b.body, '$.looks'), 0) < ?5))";
         const OVER: &str = "SELECT substr(b.key, length('family_request:') + 1)
              FROM scheduled_tasks t JOIN runtime_blobs b
                  ON b.key = 'family_request:' || substr(t.id, length(?1) + 1)
@@ -283,17 +329,29 @@ impl ArcStore {
         for id in over {
             self.transaction(|tx| cancel_unstarted_review(tx, &id))?;
         }
+        self.lock_conn().execute(
+            AGAIN,
+            params![
+                TASK_PREFIX,
+                now_ms.saturating_sub(DANGER_AGAIN_MS),
+                DANGER_TURNS,
+                now_ms,
+                DANGER_LOOKS
+            ],
+        )?;
         let elsewhere = self.elsewhere();
-        let unstarted = |tx: &Tx<'_>| -> Result<Vec<String>> {
+        let unstarted = |tx: &Tx<'_>| -> Result<Vec<(String, bool)>> {
             let mut stmt = tx.conn().prepare(UNSTARTED)?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            let rows = rows.collect::<rusqlite::Result<Vec<(String, Option<String>)>>>()?;
-            let here = rows.into_iter().filter(|(_, m)| !elsewhere(m.as_deref()));
-            Ok(here.map(|(id, _)| id).collect())
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let rows = rows.collect::<rusqlite::Result<Vec<(String, Option<String>, bool)>>>()?;
+            let here = rows
+                .into_iter()
+                .filter(|(_, m, _)| !elsewhere(m.as_deref()));
+            Ok(here.map(|(id, _, danger)| (id, danger)).collect())
         };
         let mut started = 0;
-        for id in self.read_transaction(unstarted)? {
-            let task = make(&id);
+        for (id, danger) in self.read_transaction(unstarted)? {
+            let task = make(&id, danger);
             started += self.transaction(|tx| {
                 let marked = tx.conn().execute(
                     "UPDATE runtime_blobs SET body = json_set(body, '$.review_started_at_ms', ?2),
@@ -305,7 +363,20 @@ impl ArcStore {
                     params![id, now_ms],
                 )?;
                 if marked == 1 {
-                    tx.put_local_task(&task, None)?;
+                    match tx.get_record(KIND_SCHEDULED_TASKS, &task.id)? {
+                        None => tx.put_local_task(&task, None)?,
+                        Some(mut ended) => {
+                            ended.body["status"] = json!("active");
+                            ended.body["enabled"] = json!(true);
+                            ended.body["next_run_ms"] = json!(now_ms);
+                            tx.cas_update(
+                                KIND_SCHEDULED_TASKS,
+                                &task.id,
+                                ended.generation,
+                                &ended.body,
+                            )?
+                        }
+                    };
                 }
                 Ok(marked)
             })?;
@@ -314,12 +385,14 @@ impl ArcStore {
     }
 
     /// Says in `session` why an undecided request stays pending. `false` when it is already
-    /// decided. `owner_asked_at_ms` is given when the reason is a question the owner was asked.
+    /// decided. `owner_asked_at_ms` is given when the reason is a question the owner was asked, and
+    /// `again_at_ms` for a danger, whose turn starts again then.
     pub fn hold_family_request(
         &self,
         id: &str,
         reason: &str,
         owner_asked_at_ms: Option<u64>,
+        again_at_ms: Option<u64>,
         session: &str,
     ) -> Result<bool> {
         let overtaken = reviewed_in(session) != Some(id);
@@ -328,10 +401,11 @@ impl ArcStore {
                 "UPDATE runtime_blobs SET body = json_set(body, '$.waiting', ?2,
                      '$.owner_asked_at_ms', ?4, '$.waiting_machine',
                      (SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = 'machine'),
+                     '$.again_at_ms', ?5,
                      '$.review_over', ?3 OR coalesce(json_extract(body, '$.review_over'), 0)),
                      generation = generation + 1
                  WHERE key = 'family_request:' || ?1 AND json_type(body, '$.decision') IS NULL",
-                params![id, reason, overtaken, owner_asked_at_ms],
+                params![id, reason, overtaken, owner_asked_at_ms, again_at_ms],
             )? == 1;
             if held {
                 end_review(tx, id)?;
@@ -369,6 +443,31 @@ impl ArcStore {
             asked.sort_by(|a, b| (a.asked_at_ms, &a.id).cmp(&(b.asked_at_ms, &b.id)));
             Ok(asked)
         })
+    }
+
+    /// The dangers found at `since_ms` or later, oldest first.
+    pub fn dangers_since(&self, since_ms: u64) -> Result<Vec<FamilyReview>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT body FROM runtime_blobs WHERE key GLOB 'family_request:*'
+                     AND json_extract(body, '$.request.danger') = 1
+                     AND json_extract(body, '$.request.at_ms') >= ?1
+                 ORDER BY json_extract(body, '$.request.at_ms'), key",
+            )?;
+            let bodies = stmt.query_map([since_ms], |r| r.get::<_, String>(0))?;
+            let mut found = Vec::new();
+            for body in bodies {
+                found.push(serde_json::from_str(&body?)?);
+            }
+            Ok(found)
+        })
+    }
+
+    /// Whether task `id` is the turn a danger started.
+    pub fn is_about_danger(&self, id: &str) -> bool {
+        let request = id.strip_prefix(TASK_PREFIX);
+        let found = request.and_then(|id| self.family_request(id).ok().flatten());
+        found.is_some_and(|found| found.request.danger)
     }
 
     pub fn family_request(&self, id: &str) -> Result<Option<FamilyReview>> {
@@ -423,13 +522,14 @@ mod tests {
             why: "It repeats".into(),
             evidence: "The log".into(),
             target_session: None,
+            danger: false,
             at_ms: 1,
         })
         .unwrap()
     }
 
     fn start(arc: &ArcStore) -> usize {
-        arc.start_family_reviews(2, |id| {
+        arc.start_family_reviews(2, |id, _| {
             let task = family_review_task(id);
             arc.wake_task(task, "Review".into(), "Review".into(), "family", 2)
         })
@@ -475,7 +575,7 @@ mod tests {
             let own = cp.session_id.as_str();
             let session = if by == "own" { own } else { by };
             let ended = match holds {
-                true => arc.hold_family_request(&id, "Robin has it", None, session),
+                true => arc.hold_family_request(&id, "Robin has it", None, None, session),
                 false => arc.decide_family_request(&id, &FamilyDecision::Done, session, 3),
             };
             assert!(ended.unwrap());
@@ -488,7 +588,8 @@ mod tests {
                 let how = arc.approval_disposition(&cp.id).unwrap();
                 assert_eq!(how, Some(ApprovalDisposition::Cancelled));
                 // The review saying the same afterwards doesn't bring its question back.
-                arc.hold_family_request(&id, "Mine", None, own).unwrap();
+                arc.hold_family_request(&id, "Mine", None, None, own)
+                    .unwrap();
                 assert!(arc.put(&question(&id)).is_err());
             }
         }
@@ -516,7 +617,7 @@ mod tests {
             }
             if stage == "held" {
                 first
-                    .hold_family_request(&id, "Robin has it", None, "cli")
+                    .hold_family_request(&id, "Robin has it", None, None, "cli")
                     .unwrap();
             }
             let second = copy(&first, &dir.path().join(format!("{stage}.db")));
@@ -530,7 +631,7 @@ mod tests {
                     .unwrap()
             );
             second
-                .hold_family_request(&id, "Asking there", None, "cli")
+                .hold_family_request(&id, "Asking there", None, None, "cli")
                 .unwrap();
             assert_ne!(turn(&second), ReviewTurn::Elsewhere, "its own reason shows");
             let done = second.decide_family_request(&id, &FamilyDecision::Done, "cli", 4);

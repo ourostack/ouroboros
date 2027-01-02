@@ -6394,6 +6394,42 @@ fn the_owners_yes_in_the_room_settles_it_once() {
 }
 
 #[test]
+fn a_danger_said_in_a_group_stays_hidden_from_its_owner_turn() {
+    let world = a_world_with_an_owner();
+    world.in_the_group(&[ROBIN_PHONE, FAMILY_PHONE]);
+    world.group_hears("trip", ROBIN_PHONE, "I'm bringing satay");
+    let arc = ouro_arc::ArcStore::open_bundle(&world.root).unwrap();
+    let id = arc
+        .leave_family_request(&ouro_arc::FamilyRequest {
+            session: "imessage:trip".into(),
+            trust: Trust::Friend,
+            step: "Stop it".into(),
+            why: "Somebody could be hurt".into(),
+            evidence: "Lee can't have peanuts".into(),
+            target_session: None,
+            danger: true,
+            at_ms: 1,
+        })
+        .unwrap();
+    world.group_hears("trip", FAMILY_PHONE, "sounds good");
+    let told = world.context_of("sounds good");
+    assert!(!told.contains("asked in this chat"), "{told}");
+    for (call, answer) in [
+        (json!({}), r#""pending":[]"#),
+        (json!({"id": id}), "No such request here"),
+        (
+            json!({"id": id, "status": "done"}),
+            "No such request here",
+        ),
+    ] {
+        let call = format!("/tool family_request {call}");
+        world.group_hears("trip", FAMILY_PHONE, &call);
+        let told = world.last_result("imessage:trip");
+        assert!(told.contains(answer), "{told}");
+    }
+}
+
+#[test]
 fn an_unanswered_ask_is_brought_up_once_more() {
     let world = a_world_with_an_owner();
     world.ari_says("Morning");

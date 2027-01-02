@@ -1401,6 +1401,8 @@ pub struct BackgroundScheduler {
     lanes: LaneExecutorRegistry,
     /// Whose day waits to be read back again ([`crate::heart::daily`]).
     daily: crate::heart::daily::Waiting,
+    /// Which messages were looked at for danger ([`crate::heart::dangers`]).
+    dangers: crate::heart::dangers::Watch,
     config: SchedulerConfig,
     events: Option<Arc<EventBus>>,
     reconciled: AtomicBool,
@@ -1450,6 +1452,7 @@ impl BackgroundScheduler {
             daemon,
             lanes,
             daily: Default::default(),
+            dangers: Default::default(),
             config,
             events: None,
             reconciled: AtomicBool::new(false),
@@ -1496,6 +1499,8 @@ impl BackgroundScheduler {
     /// copy: a habit paused, edited or removed in `habits/` is synced into the store. Then it runs
     /// the due scheduled tasks and habits, and takes the next step of reading the day back.
     pub fn tick(&self) -> TickReport {
+        // First, so that the turn it starts is due in this pass.
+        self.daemon.watch_for_danger(&self.lanes, &self.dangers);
         let mut report = self.tick_tasks(None);
         for (arc, due) in self.asks_due() {
             self.asks.work(&self.daemon, &arc, &self.lanes, &due);
@@ -1632,7 +1637,8 @@ impl BackgroundScheduler {
     }
 
     /// The due tasks that let a person's turn get ready first. A reminder that writes to someone
-    /// keeps to its time, unless that has passed. News of a job has no time to keep.
+    /// keeps to its time, unless that has passed. News of a job has no time to keep. Somebody in
+    /// danger waits for nobody.
     fn held_back(&self, arc: &ArcStore, tasks: &[ScheduledTask], now_ms: u64) -> Vec<String> {
         let keeps_time = |t: &ScheduledTask, due: u64| {
             reminder_target(t).is_some()
@@ -1642,6 +1648,7 @@ impl BackgroundScheduler {
         };
         let held = tasks.iter().filter(|t| {
             t.enabled
+                && !arc.is_about_danger(&t.id)
                 && t.status == "active"
                 && (t.next_run_ms).is_some_and(|due| due <= now_ms && !keeps_time(t, due))
         });
@@ -3470,6 +3477,14 @@ impl BackgroundScheduler {
                                 && !self.person_first()
                                 && self.held_back.swap(false, Ordering::SeqCst);
                             if !fired.is_empty() || again {
+                                wake_tasks();
+                            }
+                        }
+                    });
+                    // Somebody in danger can't wait for a slow pass either.
+                    threads.spawn(|| {
+                        while wait(interval.min(crate::heart::dangers::EVERY), &never) {
+                            if self.daemon.watch_for_danger(&self.lanes, &self.dangers) {
                                 wake_tasks();
                             }
                         }

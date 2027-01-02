@@ -13,6 +13,7 @@ mod copy_repos;
 mod costs;
 mod daemon_cache_and_context;
 mod daily_read;
+mod dangers;
 mod declined;
 mod events;
 mod experiments;

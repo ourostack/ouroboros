@@ -819,7 +819,7 @@ pub(crate) fn opened_by(message: &Message) -> Option<Trust> {
 /// Whether nobody below Family reads the chat of `history`, by how its newest turn opened, or
 /// `None` when that isn't known; and when that turn began. A turn the agent or this machine began
 /// says nothing of who reads the chat.
-pub(crate) fn family_alone(history: &[Message]) -> Option<(bool, Option<u64>)> {
+fn family_alone(history: &[Message]) -> Option<(bool, Option<u64>)> {
     let newest = history
         .iter()
         .rev()
@@ -831,6 +831,34 @@ pub(crate) fn family_alone(history: &[Message]) -> Option<(bool, Option<u64>)> {
         alone,
         turn_context_of(newest).and_then(|c| evidence_of(c).0),
     ))
+}
+
+/// Whether only Family reads `chat`, by its newest saved turn; `None` when that isn't known. A
+/// thread or side turn there that others read says so for the whole chat, unless the chat's own
+/// turn began after it.
+pub(crate) fn only_family_reads(store: &ArcStore, chat: &str) -> ouro_arc::Result<Option<bool>> {
+    if chat.starts_with("scheduled:") {
+        return Ok(None);
+    }
+    let saved_alone = |session: &str| -> ouro_arc::Result<Option<(bool, Option<u64>)>> {
+        let Some(saved) = store.session_history_blob(session)? else {
+            return Ok(None);
+        };
+        let history: Vec<Message> = serde_json::from_str(&saved)?;
+        Ok(family_alone(&history))
+    };
+    let own = saved_alone(chat)?;
+    let alone_since = own.and_then(|(alone, began)| began.filter(|_| alone));
+    let threads = format!("{chat}#");
+    for thread in store.sessions()? {
+        if thread.starts_with(&threads)
+            && let Some((false, began)) = saved_alone(&thread)?
+            && (began.is_none() || alone_since <= began)
+        {
+            return Ok(Some(false));
+        }
+    }
+    Ok(own.map(|(alone, _)| alone))
 }
 
 /// A continuation must start with the questions from before this turn's own sends.

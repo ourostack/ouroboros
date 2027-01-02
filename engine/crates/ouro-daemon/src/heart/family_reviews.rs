@@ -186,7 +186,8 @@ pub(crate) fn same_chat(arc: &ArcStore, one: &str, other: &str) -> bool {
         .is_some_and(|(one, other)| one.same_chat(&other))
 }
 
-/// Every undecided request left in the chat `session` is in, for the owner to settle there.
+/// Every undecided request left in the chat `session` is in, for the owner to settle there. A
+/// danger isn't one of them: nobody there may learn that it was noticed.
 pub(crate) fn left_in_chat(
     arc: &ArcStore,
     session: &str,
@@ -199,7 +200,7 @@ pub(crate) fn left_in_chat(
         let Some(review) = arc.family_request(&pending.id)? else {
             continue;
         };
-        if same_chat(arc, &review.request.session, session) {
+        if !review.request.danger && same_chat(arc, &review.request.session, session) {
             left.push((pending.id, review.request));
         }
     }
@@ -287,6 +288,11 @@ fn brought(arc: &ArcStore, key: &str) -> bool {
     })
 }
 
+/// The time `reason` gives for looking again at a danger nobody has taken yet.
+pub(crate) fn look_again_at(reason: &str) -> Option<u64> {
+    super::untold::waits_until(reason)
+}
+
 impl crate::Daemon {
     /// What the owner is asked about, for a turn that answers them. In their own chat that is each
     /// question they haven't answered, in one turn only. In a group it is what was asked there, as
@@ -355,11 +361,14 @@ impl crate::Daemon {
     /// Runs on every scheduler tick, so a request left while the engine was down, or by a build
     /// that started nothing, gets its turn too.
     pub(super) fn start_family_reviews(&self, arc: &ArcStore, now_ms: u64) -> ouro_arc::Result<()> {
-        let started = arc.start_family_reviews(now_ms, |id| {
+        let started = arc.start_family_reviews(now_ms, |id, danger| {
             arc.wake_task(
                 family_review_task(id),
                 "Review a request left for Family".into(),
-                prompt(id),
+                match danger {
+                    true => super::dangers::prompt(id),
+                    false => prompt(id),
+                },
                 Trust::Family.as_str(),
                 now_ms,
             )

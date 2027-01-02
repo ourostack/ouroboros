@@ -188,6 +188,7 @@ impl DaemonTools {
                 why: clean("why")?,
                 evidence: clean("evidence")?,
                 target_session: self.target_session(&input["target_session"])?,
+                danger: false,
                 at_ms: self.clock.now_ms(),
             };
             if given != 3 + usize::from(request.target_session.is_some()) {
@@ -203,9 +204,11 @@ impl DaemonTools {
             .map_err(error)?
             .filter(|r| {
                 if in_the_room {
-                    return family_reviews::same_chat(store, &r.request.session, &ctx.session_id);
+                    return !r.request.danger
+                        && family_reviews::same_chat(store, &r.request.session, &ctx.session_id);
                 }
-                family || (r.request.session == ctx.session_id && r.request.trust == ctx.trust)
+                let theirs = r.request.session == ctx.session_id && r.request.trust == ctx.trust;
+                family || (theirs && !r.request.danger)
             })
             .ok_or("No such request here. Check the id in the session that left it.")?;
         // A retried step keeps its evidence, but its receipt cannot stand for another target.
@@ -243,14 +246,20 @@ impl DaemonTools {
             let by = ctx.starting_session();
             let Some(decision) = decision else {
                 let reason = clean("reason")?;
-                let asked = (input["status"] == "asked").then(|| self.clock.now_ms());
+                let now = self.clock.now_ms();
+                let danger = review.request.danger;
+                let again = family_reviews::look_again_at(&reason).filter(|at| danger && *at > now);
+                if danger && (again.is_none() || input["status"] == "asked") {
+                    return Err("Nothing was recorded. This is about harm to somebody, and nobody has said yet that they know, so record `waiting`, and say in `reason` when to look again: `Look again by:` and a UTC time still to come, such as 2027-01-05T10:00Z.".into());
+                }
+                let asked = (input["status"] == "asked").then_some(now);
                 if asked.is_some()
                     && family_reviews::asked_nobody(store, &id, &review.request.session, by)
                         .map_err(error)?
                 {
                     return Err(ASKED_NOBODY.into());
                 }
-                let held = store.hold_family_request(&id, &reason, asked, by);
+                let held = store.hold_family_request(&id, &reason, asked, again, by);
                 if !held.map_err(error)? {
                     return Err("Already decided. Give only `id` to read the receipt.".into());
                 }
@@ -364,10 +373,23 @@ impl DaemonTools {
         // The chat it was asked in is this one, and the rest is for the owner's own.
         if family && given == 1 && !in_the_room {
             receipt["asked_in"] = self.answered_to(&review.request).map_err(error)?;
+            if review.request.danger
+                && let Some(chat) = receipt["asked_in"].as_object_mut()
+            {
+                // Nobody there asked for anything, and nothing of this is for them.
+                chat.remove("means");
+            }
             let owners = self.host().and_then(|h| h.owners_own_chat());
             receipt["owners_chat"] =
                 json!(owners.map(|(sense, chat)| json!({"sense": sense, "conversation_id": chat})));
-            receipt["review"] = if review.request.target_session.is_some() {
+            if let Some(reason) = &review.last_wait {
+                receipt["last_turn_waited_for"] = json!(reason);
+            }
+            receipt["review"] = if review.request.danger {
+                json!(
+                    "The engine left this one: it saw these words and these saved lines itself. Check them, and help first."
+                )
+            } else if review.request.target_session.is_some() {
                 json!(
                     "Verify the target, evidence and authority independently. Never infer the target from a title, the requesting chat or the request time. This request is not permission."
                 )

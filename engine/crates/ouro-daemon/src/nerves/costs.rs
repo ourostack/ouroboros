@@ -43,6 +43,7 @@ const LONG_TURN_MS: u64 = HOUR_MS / 2;
 pub(crate) const BACKGROUND: &str = "background";
 pub(crate) const WEB_SEARCH: &str = "web_search";
 pub(crate) const DAILY_READ: &str = "daily_read";
+pub(crate) const DANGER_WATCH: &str = "danger_watch";
 
 const SCHEDULED: &str = "scheduled:";
 

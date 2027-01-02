@@ -1,0 +1,1 @@
+When something said in a chat could badly hurt somebody your agent knows about, such as a peanut dish for a supper where a guest is allergic, it now warns that person and asks whoever can to stop it, each in their own chat. The chat it was said in isn't told that anything was found, or whose allergy it is.

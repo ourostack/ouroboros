@@ -24,7 +24,8 @@ use ouro_arc::{
 };
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
-    CancelToken, Message, ModelError, ModelExecutor, ModelRequest, StopReason, SystemBlock, Trust,
+    CancelToken, Effort, Message, ModelError, ModelExecutor, ModelRequest, StopReason, SystemBlock,
+    Trust,
 };
 use ouro_mind::bundle::LaneName;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
@@ -81,7 +82,7 @@ impl Waiting {
     }
 }
 
-enum Failed {
+pub(super) enum Failed {
     /// The request was longer than the model reads at once.
     TooLong,
     /// The answer was longer than the model writes at once.
@@ -126,9 +127,9 @@ impl From<ModelError> for Failed {
     }
 }
 
-type Answer<T> = std::result::Result<T, Failed>;
+pub(super) type Answer<T> = std::result::Result<T, Failed>;
 
-fn unread<T>(why: &str) -> Answer<T> {
+pub(super) fn unread<T>(why: &str) -> Answer<T> {
     Err(Failed::Answer(why.into()))
 }
 
@@ -210,20 +211,22 @@ struct Line {
     why: String,
 }
 
-/// The model the days are read with.
-struct Reader {
+/// A model asked one question, with no tools.
+pub(super) struct Reader {
     stopping: CancelToken,
     lane: LaneName,
     model: String,
+    effort: Option<Effort>,
     executor: Arc<dyn ModelExecutor>,
 }
 
 impl Reader {
     /// Asks once, with nothing but `system` and `input`, and reads the JSON it answers.
-    fn ask(&self, system: &str, input: &Value) -> Answer<Value> {
+    pub(super) fn ask(&self, system: &str, input: &Value) -> Answer<Value> {
         let messages = vec![Message::user_text(input.to_string())];
         let mut request = ModelRequest::new(self.lane.as_str(), &self.model, messages);
         request.system = vec![SystemBlock::plain(system)];
+        request.effort = self.effort;
         let said = self
             .executor
             .complete(&request, &self.stopping)
@@ -355,12 +358,12 @@ impl Reader {
     }
 }
 
-fn listed<'a>(answer: &'a Value, key: &str) -> Answer<&'a Vec<Value>> {
+pub(super) fn listed<'a>(answer: &'a Value, key: &str) -> Answer<&'a Vec<Value>> {
     let list = answer[key].as_array();
     list.ok_or_else(|| Failed::Answer(format!("the model's answer had no `{key}`")))
 }
 
-fn text(value: &Value, key: &str) -> Option<String> {
+pub(super) fn text(value: &Value, key: &str) -> Option<String> {
     let text = value[key].as_str()?.trim();
     (!text.is_empty()).then(|| text.to_string())
 }
@@ -458,6 +461,31 @@ impl Daemon {
         );
     }
 
+    /// The model that answers questions for `job`, or `None` while it can't be asked.
+    pub(super) fn reader(
+        &self,
+        lanes: &LaneExecutorRegistry,
+        job: &str,
+        effort: Option<Effort>,
+    ) -> Answer<Option<Reader>> {
+        let lane = scheduler_lane(self);
+        let executor = lanes.executor(lane);
+        if self.not_yet(lane, executor.as_ref()).is_some() {
+            return Ok(None);
+        }
+        let (model, pinned) = self.pin_lane(lane)?;
+        Ok(Some(Reader {
+            stopping: crate::costs::counted(
+                &self.stopping,
+                Some(&self.cost_ledger(&self.ensure_state()?.arc, job)),
+            ),
+            lane,
+            model,
+            effort,
+            executor: pinned.unwrap_or(executor),
+        }))
+    }
+
     fn next_step(&self, lanes: &LaneExecutorRegistry, waiting: &Waiting) -> Answer<()> {
         let now_ms = self.clock().now_ms();
         let arc = self.arc_store()?;
@@ -469,20 +497,8 @@ impl Daemon {
         if now_ms < until {
             return Ok(());
         }
-        let lane = scheduler_lane(self);
-        let executor = lanes.executor(lane);
-        if self.not_yet(lane, executor.as_ref()).is_some() {
+        let Some(reader) = self.reader(lanes, crate::costs::DAILY_READ, None)? else {
             return Ok(());
-        }
-        let (model, pinned) = self.pin_lane(lane)?;
-        let reader = Reader {
-            stopping: crate::costs::counted(
-                &self.stopping,
-                Some(&self.cost_ledger(&self.ensure_state()?.arc, crate::costs::DAILY_READ)),
-            ),
-            lane,
-            model,
-            executor: pinned.unwrap_or(executor),
         };
 
         let mut day = arc.timeline(&Span {
