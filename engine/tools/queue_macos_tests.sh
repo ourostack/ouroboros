@@ -17,6 +17,9 @@ if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
 fi
 cd engine
 export RUSTFLAGS="-C debuginfo=0" OURO_SIM_SEEDS=16
+# A Mac builds one change after another, so what the last build left saves the next about 30% of its compiling (2 January 2027,
+# #6323). engine/Cargo.toml turns this off for everybody else, to save disk.
+export CARGO_INCREMENTAL=1
 # Most of the daemon's tests wait for a clock or another process, so a Mac's 3 processors sat idle at the default of 3 at once.
 # 24 at once was no faster than 12 (28 Dec, #3074).
 export RUST_TEST_THREADS=12
