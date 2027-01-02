@@ -550,7 +550,7 @@ impl Decoder for ChatDecoder {
         self.report.response(
             response["id"].as_str(),
             response["model"].as_str(),
-            crate::responses::ResponsesDecoder::usage(&response["usage"]),
+            crate::responses::ResponsesDecoder::reported_usage(&response["usage"]),
         );
     }
 
@@ -563,8 +563,11 @@ impl Decoder for ChatDecoder {
         }
         let v = parse_json(&ev.data)?;
         self.usage = crate::responses::ResponsesDecoder::usage(&v["usage"]).or(self.usage);
-        self.report
-            .response(v["id"].as_str(), v["model"].as_str(), self.usage);
+        self.report.response(
+            v["id"].as_str(),
+            v["model"].as_str(),
+            crate::responses::ResponsesDecoder::reported_usage(&v["usage"]),
+        );
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             if let Some(error) = crate::wire::policy_error(err) {
                 return Err(error);

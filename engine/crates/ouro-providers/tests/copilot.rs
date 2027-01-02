@@ -707,7 +707,13 @@ fn interrupted_messages_keep_each_attempts_usage_when_the_reply_continues() {
             )
         })
         .collect();
-    assert_eq!(counts, [(Some("first"), 7, 1), (Some("second"), 11, 2)]);
+    assert_eq!(
+        counts,
+        [
+            (Some("first"), Some(7), Some(1)),
+            (Some("second"), Some(11), Some(2))
+        ]
+    );
 }
 
 #[test]
@@ -765,11 +771,12 @@ fn only_reported_token_counts_distinguish_zero_usage_from_unknown() {
             );
             let calls = attempts.0.lock().unwrap();
             assert_eq!(calls.len(), 1);
-            assert_eq!(
-                calls[0].usage,
-                measured.then(ouro_core::Usage::default),
-                "{model}: {fields}"
-            );
+            assert_eq!(calls[0].usage.is_some(), measured, "{model}: {fields}");
+            if let Some(usage) = calls[0].usage {
+                assert_eq!(usage.output_tokens, Some(0));
+                assert_eq!(usage.total_input_tokens.or(usage.input_tokens), Some(0));
+                assert_eq!(usage.cache_read_tokens, None);
+            }
         }
     }
 }
@@ -801,7 +808,11 @@ fn a_chat_error_preserves_the_reporting_model_and_usage() {
         assert_eq!(call.response_id.as_deref(), Some("partial"));
         assert_eq!(call.actual_model.as_deref(), Some("served"));
         let usage = call.usage.unwrap();
-        assert_eq!((usage.input_tokens, usage.output_tokens), (17, 3));
+        assert_eq!(
+            (usage.total_input_tokens, usage.output_tokens),
+            (Some(17), Some(3))
+        );
+        assert_eq!(usage.input_tokens, None);
     }
 }
 
@@ -833,7 +844,7 @@ fn a_plain_json_refusal_still_reports_the_answering_model_and_usage() {
             usage.cache_read_tokens,
             usage.output_tokens
         ),
-        (20, 80, 3)
+        (Some(20), Some(80), Some(3))
     );
 }
 
@@ -1525,7 +1536,7 @@ fn web_search_moves_to_the_next_model_when_one_is_retired() {
     );
     assert_eq!(calls[2].account.as_deref(), Some("second"));
     assert_eq!(calls[2].actual_model.as_deref(), Some("served"));
-    assert_eq!(calls[2].usage.unwrap().input_tokens, 100);
+    assert_eq!(calls[2].usage.unwrap().total_input_tokens, Some(100));
     assert_eq!(hits[0].url, "https://t.example/");
     let models: Vec<String> = t
         .requests()

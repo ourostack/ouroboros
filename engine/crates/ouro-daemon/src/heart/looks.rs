@@ -721,12 +721,15 @@ mod tests {
                 recording.report().response(
                     None,
                     Some("fictional-actual"),
-                    Some(Usage {
-                        input_tokens: 7,
-                        cache_read_tokens: 2,
-                        output_tokens: 1,
-                        ..Usage::default()
-                    }),
+                    Some(
+                        Usage {
+                            input_tokens: 7,
+                            cache_read_tokens: 2,
+                            output_tokens: 1,
+                            ..Usage::default()
+                        }
+                        .into(),
+                    ),
                 );
                 drop(recording);
                 Ok(vec![SearchHit {

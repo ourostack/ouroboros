@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 mod calls;
-pub use calls::{CallReport, ModelCall, ModelCallLog, Recording};
+pub use calls::{CallReport, ModelCall, ModelCallLog, Recording, ReportedUsage};
 
 /// The longest one foreground shell command may run. A turn may make no progress for that long and
 /// still be working, so `scheduler.detachedTurnIdleMinutes` starts above it.
@@ -3591,6 +3591,9 @@ pub struct ToolOutcome {
     pub is_error: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<ContentBlock>,
+    /// The executor recorded actual effects itself, including no-ops and partial failures.
+    #[serde(skip)]
+    pub activity_tracked: bool,
 }
 
 impl ToolOutcome {
@@ -3599,6 +3602,7 @@ impl ToolOutcome {
             content: content.into(),
             is_error: false,
             media: Vec::new(),
+            activity_tracked: false,
         }
     }
 
@@ -3607,6 +3611,7 @@ impl ToolOutcome {
             content: content.into(),
             is_error: false,
             media,
+            activity_tracked: false,
         }
     }
 
@@ -3615,7 +3620,13 @@ impl ToolOutcome {
             content: content.into(),
             is_error: true,
             media: Vec::new(),
+            activity_tracked: false,
         }
+    }
+
+    pub fn with_tracked_activity(mut self) -> Self {
+        self.activity_tracked = true;
+        self
     }
 }
 
