@@ -5425,11 +5425,18 @@ fn a_peers_board_shows_in_its_chat_and_its_cards_come_up_where_they_matter() {
     assert!(!peer_chat("hm").contains("yacht"));
 }
 
-/// What a turn in the peer's chat starts with, once the watch has asked the peer for its card.
+/// What a turn in the peer's chat starts with, once the watch has asked each peer for its card.
 fn peer_chat_after(d: &Daemon, card: Result<serde_json::Value, String>) -> String {
+    peer_chat_once_asked(d, &|_| card.clone())
+}
+
+fn peer_chat_once_asked(
+    d: &Daemon,
+    card: &dyn Fn(&ouro_daemon::senses::peers::Peer) -> Result<serde_json::Value, String>,
+) -> String {
     ouro_daemon::senses::peers::check(
         d,
-        &|_| card.clone(),
+        card,
         &|_, _| None,
         &|_| None,
         &|_| false,
@@ -5498,6 +5505,23 @@ fn a_peer_whose_card_says_nothing_of_billing_is_not_shown_as_free() {
     let plan = json!({"metadata": {"ouro": {"modelBilling": "plan"}}});
     assert!(!peer_chat_after(&d, Ok(plan)).contains(BILLING_UNKNOWN));
     assert!(peer_chat_after(&d, Ok(json!({}))).contains(BILLING_UNKNOWN));
+}
+
+#[test]
+fn a_peer_billed_by_use_is_not_hidden_by_another_of_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = watched_peer(&root);
+    let listed = json!([
+        {"name": "Biscuit", "did": PEER, "url": "http://biscuit.example.ts.net:9"},
+        {"name": "Biscuit", "did": "did:key:zOther", "url": "http://other.example.ts.net:9"},
+    ]);
+    write(&root, "state/senses/a2a/peers.json", &listed.to_string());
+    let seen = peer_chat_once_asked(&d, &|p| {
+        let billing = if p.did == PEER { "by-use" } else { "plan" };
+        Ok(json!({"metadata": {"ouro": {"modelBilling": billing}}}))
+    });
+    assert!(seen.contains(BY_USE), "{seen}");
 }
 
 /// Only the words of people both agents serve cross, and nothing else on the line they are on.
