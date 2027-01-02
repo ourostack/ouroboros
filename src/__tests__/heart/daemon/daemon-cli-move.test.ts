@@ -83,13 +83,8 @@ describe("ouro move: execution", () => {
     expect(result).toMatch(/^ouroboros already lives on this machine \(.+\)$/)
   })
 
-  it("fails with exit code 1 when the agent has no bundle", async () => {
-    const cliDeps = deps()
-
-    const result = await runOuroCli(["move", "ghost", "here"], cliDeps)
-
-    expect(result).toContain("cannot read")
-    expect(cliDeps.setExitCode).toHaveBeenCalledWith(1)
+  it("refuses an agent that has no bundle", async () => {
+    await expect(runOuroCli(["move", "ghost", "here"], deps())).rejects.toMatchObject({ code: "no-agent" })
   })
 })
 

@@ -50,6 +50,7 @@ let deps: OuroCliDeps
 function linkOwner(trustLevel: string, admissionState?: string) {
   const friends = path.join(root, "fixture.ouro", "friends")
   fs.mkdirSync(friends, { recursive: true })
+  fs.writeFileSync(path.join(root, "fixture.ouro", "agent.json"), "{}")
   fs.writeFileSync(path.join(friends, "owner.json"), JSON.stringify({
     id: "owner", name: "Fixture owner", trustLevel, admissionState,
     externalIds: [{ provider: "local", externalId: "fixture-owner", linkedAt: "2026-12-27" }],

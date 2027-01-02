@@ -130,7 +130,8 @@ describe("ouro connect voice on ouro-v2", () => {
     { flags: [], names: [], hint: "Run `ouro` to hatch one or `ouro clone <remote>` to add an existing agent." },
     { flags: ["--number", "+15550100"], names: ["ada"], hint: "Agents here: ada." },
   ])("names a missing agent instead of treating it as v1 with $flags", async ({ flags, names, hint }) => {
-    const here = mac([], undefined, { listDiscoveredAgents: () => names })
+    if (names.length === 0) fs.rmSync(path.join(dir, "AgentBundles"), { recursive: true })
+    const here = mac()
     await expect(runOuroCli(["connect", "voice", "--agent", "Nobody", ...flags], here.deps)).rejects.toMatchObject({
       code: "no-agent", message: `There is no agent named Nobody here. ${hint}`,
     })

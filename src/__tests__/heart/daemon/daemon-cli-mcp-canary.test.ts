@@ -290,6 +290,7 @@ describe("ouro mcp canary", () => {
   it.each(["canary", "doctor"])("mcp %s starts an ouro-v2 agent's server without v1's socket", async (word) => {
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-canary-v2-"))
     fs.mkdirSync(path.join(bundlesRoot, "slugger.ouro"))
+    fs.writeFileSync(path.join(bundlesRoot, "slugger.ouro", "agent.json"), "{}")
     fs.writeFileSync(path.join(bundlesRoot, "slugger.ouro", "bundle-meta.json"), JSON.stringify({ engine: "rust-v2" }))
     mockRunMcpStatusCanary.mockResolvedValueOnce({ ok: true, summary: "ok", details: [] })
     await runOuroCli(["mcp", word, "--agent", "slugger"], { ...deps(), bundlesRoot })

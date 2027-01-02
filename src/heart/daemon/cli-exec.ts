@@ -1268,6 +1268,33 @@ export async function runOnV2(agent: string, name: string, args: string[], witho
 const noSuchAgent = (named: string, here: string[]): Error =>
   Object.assign(new Error(`There is no agent named ${named} here. ${here.length ? `Agents here: ${here.join(", ")}.` : addAgentHint}`), { code: "no-agent" })
 
+function hasAgentConfig(agent: string, deps: OuroCliDeps): boolean {
+  return fs.existsSync(path.join(agentBundleRoot(agent, deps), "agent.json"))
+}
+
+/** Nothing to check against without a bundles root, which the real CLI always has. */
+function isUnknownAgent(agent: string, deps: OuroCliDeps): boolean {
+  return deps.bundlesRoot !== undefined && !hasAgentConfig(agent, deps)
+}
+
+/** `clone` names the agent it brings. The rest answer for a missing agent themselves: `vault item get` must deny before it says who exists, `logs prune` cleans up after an agent that is gone, and a hook never fails the coding tool that calls it. */
+const CHECKS_ITS_OWN_AGENT = new Set<OuroCliCommand["kind"]>(["clone", "daemon.up", "daemon.stop", "doctor", "daemon.logs.prune", "vault.item.get", "hook"])
+
+/** Refuses a name no agent here has, before a command answers for it as if it were empty or makes it a folder. */
+function refuseUnknownAgent(command: ResolvedOuroCliCommand, deps: OuroCliDeps): void {
+  if (CHECKS_ITS_OWN_AGENT.has(command.kind) || (command.kind === "migrate-to-desk" && command.root)) return
+  const named = command.kind === "message.send" ? command.to : "agent" in command ? command.agent : undefined
+  // SerpentGuide hatches agents from inside Ouro and has no bundle here; its commands say what it can't do.
+  if (!named || named === "SerpentGuide" || !isUnknownAgent(named, deps)) return
+  const bundlesRoot = deps.bundlesRoot!
+  const here = fs.existsSync(bundlesRoot) ? fs.readdirSync(bundlesRoot)
+    .filter((entry) => entry.endsWith(".ouro"))
+    .map((entry) => entry.slice(0, -".ouro".length))
+    .filter((agent) => hasAgentConfig(agent, deps))
+    .sort((left, right) => left.localeCompare(right)) : []
+  throw noSuchAgent(named, here)
+}
+
 type McpCommand = Extract<OuroCliCommand, { kind: "mcp.list" | "mcp.call" | "desk" }>
 
 /**
@@ -7180,9 +7207,6 @@ async function executeConnect(
   command: Extract<ResolvedOuroCliCommand, { kind: "connect" }>,
   deps: OuroCliDeps,
 ): Promise<string> {
-  if (command.target === "voice" && !fs.existsSync(path.join(agentBundleRoot(command.agent, deps), "agent.json"))) {
-    throw noSuchAgent(command.agent, await listCliAgents(deps))
-  }
   if (runsOnV2(command.agent, deps)) return (await import("./connect-v2")).connectOnV2(command, deps)
   const onlyV2 = command.apiKeyFile !== undefined ? "--api-key-file" : command.serverUrl !== undefined ? "--server-url" : command.appId !== undefined ? "--app-id" : command.tenant !== undefined ? "--tenant" : command.mayWrite !== undefined ? "--may-write" : command.accountSid !== undefined ? "--account-sid" : command.number !== undefined ? "--number" : command.voice !== undefined ? "--voice" : command.speechModel !== undefined ? "--speech-model" : command.realtimeModel !== undefined ? "--realtime-model" : command.target === "a2a" ? undefined : command.port !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
   if (onlyV2) {
@@ -8664,14 +8688,6 @@ async function a2aRelay(command: Extract<A2ACliCommand, { kind: "a2a.relay" }> &
 async function executeA2ACommand(command: A2ACliCommand & { agent: string }, deps: OuroCliDeps): Promise<string> {
   if (command.kind === "a2a.relay") return a2aRelay({ ...command, agent: command.agent }, deps)
   if (command.kind === "a2a.card") {
-    if (!fs.existsSync(path.join(agentBundleRoot(command.agent, deps), "agent.json"))) {
-      const bundlesRoot = deps.bundlesRoot ?? getAgentBundlesRoot()
-      const here = fs.existsSync(bundlesRoot) ? fs.readdirSync(bundlesRoot)
-        .filter((entry) => entry.endsWith(".ouro") && fs.existsSync(path.join(bundlesRoot, entry, "agent.json")))
-        .map((entry) => entry.slice(0, -5))
-        .sort((left, right) => left.localeCompare(right)) : []
-      throw noSuchAgent(command.agent, here)
-    }
     if (runsOnV2(command.agent, deps)) return a2aCardOnV2(command, deps)
     const { buildA2AAgentCard } = await import("../../a2a/card")
     const { defaultA2APort } = await import("../../a2a/config")
@@ -8959,13 +8975,15 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   let command: ResolvedOuroCliCommand = resolvedCommand.command
 
   if (command.kind === "v2.run" || command.kind === "v2.read" || command.kind === "v2.keep") return handToV2(command, deps)
+  refuseUnknownAgent(command, deps)
   refuseV1Only(command, deps)
 
   if ((command.kind === "mcp-serve" || command.kind === "acp-serve") && runsOnV2(command.agent, deps)) return serveFromV2(command, deps)
 
   if (command.kind === "hook") {
     // Settings from when the agent was on v1 still call this. ouro-v2 has no place for these notes but a model turn each.
-    if (runsOnV2(command.agent, deps)) {
+    // Settings also outlive the agent they name.
+    if (runsOnV2(command.agent, deps) || isUnknownAgent(command.agent, deps)) {
       const answer = JSON.stringify({ continue: true })
       deps.writeStdout(answer)
       return answer
@@ -11662,8 +11680,6 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   if (command.kind === "external.event.submit") {
     if (runsOnV2(command.agent, deps)) return submitEventOnV2(command, deps)
-    const onV2 = agentsOnV2OnlyMachine(deps.bundlesRoot ?? getAgentBundlesRoot())
-    if (onV2.length > 0 && !fs.existsSync(agentBundleRoot(command.agent, deps))) throw noSuchAgent(command.agent, onV2)
   }
   if (command.kind === "message.send") {
     const reply = await messageV2Agent(command, deps)

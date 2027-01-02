@@ -330,11 +330,10 @@ describe("ouro presence", () => {
   })
 
   it("reports failures with a non-zero exit", async () => {
-    expect(await runOuroCli(["presence", "status", "--agent", "missing"], deps)).toContain("cannot read missing's agent.json")
-    expect(deps.setExitCode).toHaveBeenCalledWith(1)
+    await expect(runOuroCli(["presence", "status", "--agent", "missing"], deps)).rejects.toMatchObject({ code: "no-agent" })
     bundle("o", {})
     expect(await runOuroCli(["presence", "handoff", "teams", "x", "--agent", "o"], deps)).toContain("o has no presence roster")
-    expect(await runOuroCli(["presence", "join", "--agent", "missing"], deps)).toContain("cannot read")
+    expect(deps.setExitCode).toHaveBeenCalledWith(1)
   })
 
   it("shows status while presence is off on this machine", async () => {
