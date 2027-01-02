@@ -5857,8 +5857,14 @@ impl Daemon {
             return Ok(());
         }
         let list = self.unanswered_list(&self.arc_store()?, turns)?;
-        self.wake_agent("", "Messages were left unanswered".into(), list)?;
-        Ok(())
+        let id = format!(
+            "{}{}-{}",
+            proprioception::seals::TOLD_UNANSWERED,
+            self.clock().now_ms(),
+            random_hex(&OsRng, 4)
+        );
+        let title = "Messages were left unanswered".into();
+        self.wake_agent_as(id, "", Trust::Family, title, list)
     }
 
     /// What wakes the agent for `turns`, each a failed message's key and why it failed.
@@ -8083,10 +8089,12 @@ impl Daemon {
         let told = req.trust == Trust::Family
             && req.transport.as_deref() != Some("subagent")
             && req.group.as_ref().is_none_or(|g| self.all_family(g));
-        if let Some(text) = arc_ref
-            .filter(|_| told)
-            .and_then(|arc| costs::jumps_untold(arc, &req.session, self.clock.now_ms()))
-        {
+        if let Some(text) = arc_ref.filter(|_| told).and_then(|arc| {
+            let shown = self
+                .view(req, arc, &self.canonical_session(&req.session))
+                .shown;
+            costs::jumps_untold(arc, &req.session, &shown, self.clock.now_ms())
+        }) {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
         if let Some(text) = arc_ref.and_then(|arc| self.asked_of_owner(req, arc, now_ms)) {
@@ -8097,7 +8105,10 @@ impl Daemon {
             let session = self.canonical_session(&req.session);
             // Without the records nobody can say what is kept, so the picture stays away.
             let pieces = arc_ref
-                .map(|arc| self.view(req, arc, &session).shown.picture(pieces))
+                .map(|arc| {
+                    let shown = self.view(req, arc, &session).shown;
+                    shown.picture(pieces, &shown.held_facts(arc, self.bundle().root()))
+                })
                 .unwrap_or_default();
             let pieces = room_left::redacted(pieces, |text| self.redactor.redact(text));
             can_wait.push(&mut evidence, pieces);
@@ -8214,14 +8225,17 @@ impl Daemon {
         } else {
             Audience::one(friend?)
         }?;
-        Some(Arc::new(Applies::new(
-            self.bundle().root().to_path_buf(),
-            audience,
-            &req.session,
-            Arc::clone(&self.redactor),
-            Arc::clone(&self.clock),
-            self.telemetry_sink(),
-        )))
+        Some(Arc::new(
+            Applies::new(
+                self.bundle().root().to_path_buf(),
+                audience,
+                &req.session,
+                Arc::clone(&self.redactor),
+                Arc::clone(&self.clock),
+                self.telemetry_sink(),
+            )
+            .asking(arc.clone(), self.view(req, arc, &req.session).shown),
+        ))
     }
 
     /// What the running turn `req` hears of its own cost.
@@ -9292,18 +9306,18 @@ impl Daemon {
 
     /// What was said in the chat of `req` on the agent's other copies, and whether any of it may
     /// be missing. `spent` is from [`Self::read_notes`].
-    /// With `whole`, when only Family reads the chat, also which cards changed there.
+    /// `whole` is when only Family reads the chat, and with `cards` it also says which changed there.
     fn quotes(
         &self,
         req: &TurnRequest,
         history: &[Message],
-        whole: bool,
+        (whole, cards): (bool, bool),
         spent: &mut NotesRead,
     ) -> Option<String> {
         let copies = self.copies()?;
         let mut missed = false;
         let words = copies.conversation(req, history, whole, &mut missed, spent);
-        let cards = whole.then(|| copies.cards_elsewhere(missed)).flatten();
+        let cards = cards.then(|| copies.cards_elsewhere(missed)).flatten();
         let words: Vec<_> = words.into_iter().chain(cards).collect();
         (!words.is_empty()).then(|| self.redactor.redact(&words.join("\n")))
     }
@@ -9658,12 +9672,10 @@ impl Daemon {
             };
             *preparation.notes_read() = read;
         }
-        let whole = self
-            .view(req, &shared.arc, &req.session)
-            .for_board(req)
-            .whole;
+        let view = self.view(req, &shared.arc, &req.session).for_board(req);
+        let shows = (view.whole, view.whole && view.shown.unplaced());
         let quotes = (!first_look)
-            .then(|| self.quotes(req, &history, whole, preparation.notes_read()))
+            .then(|| self.quotes(req, &history, shows, preparation.notes_read()))
             .flatten();
         let mut can_wait = CanWait::default();
         mailbox.beat();
@@ -10791,8 +10803,10 @@ impl Daemon {
         let base = self.live_tools(shared);
         let message = cfg_preview.message.as_deref();
         let base = hand_off::asked_by(origin.clone(), friend, message, &shared.arc, base);
-        let base = heart::scheduler::writing_for(origin, &shared.files, base);
         let bundle = self.bundle();
+        let writer = (cfg_preview.session_id.as_str(), self.clock.now_ms());
+        let kept = (&shared.arc, bundle.root());
+        let base = heart::scheduler::writing_for(origin, kept, writer, &shared.files, base);
         let lane = [LaneName::Outward, LaneName::Inner]
             .into_iter()
             .find(|lane| lane.as_str() == cfg_preview.lane)
@@ -11295,8 +11309,8 @@ impl Daemon {
             .map(|notes| self.notes_at_last(&asked, notes, mailbox.cancel_token()))
             .map(|read| read.unwrap_or_else(NotesRead::failed))
             .unwrap_or_default();
-        if !first_look && let Some(quotes) = self.quotes(&asked, &history, only_family, &mut untold)
-        {
+        let shows = (only_family, only_family && view.shown.unplaced());
+        if !first_look && let Some(quotes) = self.quotes(&asked, &history, shows, &mut untold) {
             looped.only_in_requests(opened, quotes);
         }
         let rng = OsRng;

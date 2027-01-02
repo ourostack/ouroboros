@@ -497,3 +497,21 @@ fn a_turn_that_goes_on_after_an_approval_is_told_of_its_own_cost() {
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].1.contains("cost jump: the job of this turn made"));
 }
+
+#[test]
+fn a_sealed_chat_counts_in_the_sums_and_is_not_named_elsewhere() {
+    let w = world();
+    let model = Metered::new("anthropic", "claude-opus-5-6", used(50_000, 0));
+    w.chat("imessage:kit", Trust::Family, "hello", &model);
+    let before = w.costs();
+    row(&before["today"], "job", "imessage:kit");
+    let file = w.daemon.bundle().root().join("agent.json");
+    let mut agent: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    agent["sealed"] = json!({"bakery": ["imessage:kit"]});
+    std::fs::write(file, agent.to_string()).unwrap();
+    let costs = w.costs();
+    assert!(!costs.to_string().contains("imessage:kit"), "{costs}");
+    assert!(costs["today"]["not_by_job"].is_string(), "{costs}");
+    let of = |costs: &Value| row(&costs["today"], "model", "claude-opus-5-6")["calls"].clone();
+    assert_eq!(of(&costs), of(&before));
+}

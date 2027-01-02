@@ -999,7 +999,8 @@ impl Desk {
     /// The cards `view`'s turn may see, when only Family reads its chat: every desk's, and those
     /// on the peers' boards.
     pub(crate) fn seen_by(view: &View<'_>, now_ms: u64, shelf: &Shelf) -> Option<Self> {
-        view.whole.then(|| {
+        // A card says nothing of the chat it came from.
+        (view.whole && view.shown.unplaced()).then(|| {
             let reading = shelf.begin();
             let mut people = people(&BundleFriends::new(view.bundle_root).records());
             people.sort();

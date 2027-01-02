@@ -61,7 +61,7 @@ pub use export::{
 };
 pub use family_requests::{
     FamilyDecision, FamilyRequest, FamilyReview, PendingFamilyRequest, TargetSession, Unanswered,
-    family_review_task,
+    family_review_task, reviewed_in,
 };
 pub use fts::{
     Candidates, DEFAULT_MEMORY_LIMIT, FoundAs, HitSource, KIND_DIARY, KIND_FRIENDS,
@@ -73,7 +73,7 @@ pub use fts::{
 };
 pub use habits::{
     HabitInput, HabitOrigin, HabitSyncReceipt, cuts_habit_header, is_operational_habit_file,
-    is_valid_habit_definition, sync_bundle_habits_dir, with_habit_origin,
+    is_valid_habit_definition, opens_habit_header, sync_bundle_habits_dir, with_habit_origin,
 };
 pub use import::{
     Diagnostic, IMPORTER_VERSION, ImportReceipt, RECEIPT_NAME, find_v1_locks, import_v1_arc,

@@ -15,6 +15,7 @@ pub mod now;
 pub mod origins;
 pub mod prompt;
 mod scheduler_settings;
+pub mod sealed;
 pub mod testing;
 
 pub use budget::{BudgetReport, ContextBudget, DEFAULT_CONTEXT_MARGIN, DEFAULT_CONTEXT_WINDOW};

@@ -13,7 +13,8 @@ use crate::heart::scheduler::{
     habit_cancelled, manual_habit_trust, resolve_task_trust, will_run_as_guest,
 };
 use crate::heart::{asks, monitors};
-use crate::proprioception::shown::{READ_BY, Shown};
+use crate::proprioception::seals;
+use crate::proprioception::shown::{NO_PLACE, READ_BY, Shown};
 use crate::proprioception::steering::Steering;
 use crate::senses::events::Coverage;
 use ouro_arc::{
@@ -382,6 +383,26 @@ impl ScheduleTools {
             .is_none_or(|chat| task.created_by_session.as_ref() == Some(&chat))
     }
 
+    /// What `ctx`'s turn may be shown.
+    fn shown_to(&self, ctx: &ToolContext) -> Shown {
+        let root = self.bundle_root.as_ref();
+        root.map_or_else(Shown::default, |root| {
+            let now_ms = self.clock.now_ms();
+            Shown::to_call(&self.store, root, self.steering.as_deref(), ctx, now_ms)
+        })
+    }
+
+    /// Whether `session` may have a task or watch report where `input` says, or why not.
+    fn may_report(&self, input: &Value, session: &str) -> Result<(), String> {
+        let to = text(input, "target_sense").zip(text(input, "target_conversation_id"));
+        match (to, &self.bundle_root) {
+            (Some((sense, chat)), Some(root)) => {
+                seals::may_send(&self.store, root, session, sense, chat)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// [`machines`] of this agent.
     fn machines(&self) -> (Vec<(String, String)>, Option<String>) {
         let bundle = self.bundle_root.as_deref();
@@ -394,6 +415,7 @@ impl ScheduleTools {
             .ok_or_else(|| "`title` (non-empty string) is required".to_string())?;
         let prompt = text(input, "prompt")
             .ok_or_else(|| "`prompt` (non-empty string) is required".to_string())?;
+        self.may_report(input, &ctx.session_id)?;
         if let Some(watch) = ouro_hands::MonitorRequest::parse_event(input)? {
             ctx.needs_own("on_event")?;
             return self.watch_events(watch, input, ctx);
@@ -655,12 +677,7 @@ impl ScheduleTools {
             .list_scheduled_tasks()
             .map_err(|e| e.to_string())?;
         all_tasks.retain(|task| self.is_shown(task, ctx));
-        let may = self
-            .bundle_root
-            .as_ref()
-            .map_or_else(Shown::default, |root| {
-                Shown::to_call(&self.store, root, self.steering.as_deref(), ctx, now_ms)
-            });
+        let may = self.shown_to(ctx);
         let mut held = std::collections::HashSet::new();
         all_tasks.retain(|task| {
             let shown = may.task(&self.store, task);
@@ -678,6 +695,8 @@ impl ScheduleTools {
         let mut scheduled_tasks = Vec::new();
         // A watch another machine made since is known only from its notes.
         let copies = self.copies.get().filter(|_| !ctx.trust.is_guest());
+        // Its note doesn't say which chat asked.
+        let copies = copies.filter(|_| may.unplaced());
         let mut unknown_here = copies.map_or_else(Vec::new, |c| c.watches_elsewhere());
         unknown_here.retain(|(id, ..)| !held.contains(id) && all_tasks.iter().all(|t| t.id != *id));
         // An older build there sends them whole.
@@ -751,6 +770,13 @@ impl ScheduleTools {
                 "active" | "running" | TASK_WATCHING | TASK_PAUSED | "unknown"
             );
             let own = alarms::made_here(&self.store, &task, ctx);
+            let named = json!({"created_by_session": task.created_by_session});
+            let unplaced = may.marks_record(
+                &self.store,
+                ouro_arc::KIND_SCHEDULED_TASKS,
+                &task.id,
+                &named,
+            );
             if !is_active && asked.is_none() {
                 // An agent finishes hundreds, and all of them whole don't fit in a prompt.
                 if include_completed {
@@ -777,6 +803,9 @@ impl ScheduleTools {
             if asked.is_none() {
                 let (machine, watch) = (machine.as_deref(), monitor.as_ref());
                 let mut brief = self.brief_task(&task, status, machine, watch);
+                if unplaced {
+                    brief["place"] = json!(NO_PLACE);
+                }
                 if let Some(how) = runs_as {
                     brief["runs_as"] = json!(how);
                 }
@@ -839,6 +868,9 @@ impl ScheduleTools {
                     monitor
                 }),
             });
+            if unplaced {
+                whole["place"] = json!(NO_PLACE);
+            }
             if !own {
                 for from_job in FROM_JOB {
                     whole[from_job] = ouro_core::redact::hide_link_keys_in(&whole[from_job]);
@@ -867,6 +899,9 @@ impl ScheduleTools {
             });
             if watch.cancelled {
                 task["job"] = json!(watch.unconfirmed());
+            }
+            if may.marks_unplaced() {
+                task["place"] = json!(NO_PLACE);
             }
             task
         };
@@ -1050,6 +1085,11 @@ impl ScheduleTools {
                 );
             }
         };
+        // What the watch brings is its own chat's, whoever changes it.
+        for session in [&ctx.session_id, &format!("scheduled:{id}")] {
+            self.may_report(input, session)?;
+        }
+        let may = self.shown_to(ctx);
         let _scanning = monitors::scanning();
         let elsewhere = |on: &str| format!("Watch `{id}` belongs to {on}. Run tune_watch there.");
         let Some(rec) = self
@@ -1058,6 +1098,7 @@ impl ScheduleTools {
             .map_err(|e| e.to_string())?
             .filter(|t| self.is_shown(&t.body, ctx))
             .filter(|t| hand_off::is_shown(&t.body, ctx.trust))
+            .filter(|t| may.task(&self.store, &t.body))
         else {
             if !ctx.trust.is_guest()
                 && let Some(copies) = self.copies.get()
@@ -1223,12 +1264,15 @@ impl ScheduleTools {
             text(input, "id").ok_or_else(|| "`id` (non-empty string) is required".to_string())?;
         // Read before the task: one that ends meanwhile isn't taken for another machine's.
         let monitor = monitors::of(&self.store, id);
+        let may = self.shown_to(ctx);
         let task = self
             .store
             .get_scheduled_task(id)
             .map_err(|e| e.to_string())?
             .filter(|task| self.is_shown(&task.body, ctx))
-            .filter(|task| hand_off::is_shown(&task.body, ctx.trust));
+            .filter(|task| hand_off::is_shown(&task.body, ctx.trust))
+            // Its answer quotes the lines no turn has had.
+            .filter(|task| may.task(&self.store, &task.body));
         // A call made for another machine goes no further.
         let copies = self.copies.get().filter(|_| !made_for_another);
         let Some(task) = task else {
@@ -1544,6 +1588,14 @@ impl ScheduleTools {
                 known.join(", ")
             )
         })?;
+        // The reason is asked about later, wherever this habit's runs write.
+        if pause
+            .iter()
+            .any(|(key, why)| *key == "pause_reason" && !why.is_empty())
+        {
+            let origin = ouro_arc::HabitOrigin::in_file(original);
+            seals::may_change_habit(&self.store, root, ctx.starting_session(), origin.as_ref())?;
+        }
         let requested_status = changes
             .iter()
             .find(|(key, _)| *key == "status")

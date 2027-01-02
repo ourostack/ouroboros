@@ -411,7 +411,7 @@ impl View<'_> {
                 bundle_root,
                 &senders,
                 &sent_sessions,
-                friend_id,
+                (friend_id, self.shown.any_sealed()),
                 now_ms,
             ),
             ..said
@@ -423,6 +423,7 @@ impl View<'_> {
                     board.family_requests = pending
                         .into_iter()
                         .filter(|r| own != Some(ouro_arc::family_review_task(&r.id).as_str()))
+                        .filter(|r| self.shown.session(arc, &r.session))
                         .map(|r| FamilyAsk {
                             ago_ms: now_ms.saturating_sub(r.at_ms),
                             id: r.id,
@@ -451,6 +452,11 @@ impl View<'_> {
             let cards;
             let open = match desk {
                 Some(desk) => &desk.open,
+                // A card says nothing of the chat it came from.
+                None if !self.shown.unplaced() => {
+                    cards = OpenCards::default();
+                    &cards
+                }
                 None => {
                     cards = OpenCards::read(bundle_root, |_, _, _| {}).0;
                     &cards
@@ -486,6 +492,10 @@ impl View<'_> {
                 problems.elsewhere += 1;
                 continue;
             }
+            // `check` reads it only where it may be shown.
+            if !self.shown.report(self.arc, &entry) {
+                continue;
+            }
             let list = match accepted_by(&entry) {
                 Some(owner) if owner == self.session => &mut problems.mine,
                 Some(_) => continue,
@@ -496,6 +506,14 @@ impl View<'_> {
                 }
                 None => &mut problems.unclaimed,
             };
+            // Nothing says where one of these is from.
+            if entry["first_session_id"].is_null() && !self.shown.unplaced() {
+                list.push(Named {
+                    id: id.into(),
+                    name: None,
+                });
+                continue;
+            }
             let title = entry["offer"]["title"]
                 .as_str()
                 .unwrap_or("Reported problem");
@@ -629,7 +647,8 @@ impl View<'_> {
         let paused = self.arc.flag(crate::PAUSE_CONTROL_FLAG)?;
         let mut there = self.copies.map(Copies::watching).unwrap_or_default();
         there.retain(|(on, w)| {
-            if w.paused {
+            // Its note doesn't say which chat set it.
+            if w.paused && self.shown.unplaced() {
                 board
                     .paused_watches
                     .push((w.id.clone(), place(on, &w.what)));
@@ -889,7 +908,7 @@ impl View<'_> {
                 board.sent.push(Sent {
                     chat: labels.session(&m.session),
                     by: labels.sender(&m.key, &m.session),
-                    since: labels.since(&m, now_ms),
+                    since: labels.since(&m, now_ms, &self.shown),
                     text: ouro_core::redact::hide_link_keys(&m.text),
                     ago_ms: now_ms.saturating_sub(m.at_ms),
                     earlier: 0,
@@ -978,13 +997,14 @@ pub(crate) fn sender_of(key: &str) -> Option<&str> {
 }
 
 /// Each person the board names (the sender a turn in flight answers, the other side of a 1:1
-/// chat sent to), in their own time, leaving out `friend_id` and people whose zone isn't known.
+/// chat sent to), in their own time, leaving out the reader and people whose zone isn't known. When
+/// any place is `sealed`, nothing says when they last wrote: it could have been there.
 fn people_times(
     arc: &ArcStore,
     bundle_root: &Path,
     working: &[(String, Option<String>)],
     sent_sessions: &[String],
-    friend_id: Option<&str>,
+    (friend_id, sealed): (Option<&str>, bool),
     now_ms: u64,
 ) -> Vec<String> {
     let friends = BundleFriends::new(bundle_root);
@@ -1016,7 +1036,7 @@ fn people_times(
             continue;
         };
         let mut line = format!("{}: {}", f.name, clock.line(&format!("{}'s", f.name)));
-        if let Ok(Some(at)) = local_time::last_wrote(arc, &f, None) {
+        if !sealed && let Ok(Some(at)) = local_time::last_wrote(arc, &f, None) {
             line.push_str(&format!(
                 "; last wrote {}",
                 local_time::ago(now_ms.saturating_sub(at))
@@ -1214,7 +1234,7 @@ impl<'a> Labels<'a> {
 
     /// What is known since `sent` was sent. A group shows only an answer to it: who else has seen
     /// it there isn't known.
-    fn since(&self, sent: &Moment, now_ms: u64) -> Option<Since> {
+    fn since(&self, sent: &Moment, now_ms: u64, may: &Shown) -> Option<Since> {
         let ago = |at: u64| now_ms.saturating_sub(at);
         let (transport, conv) = sent.session.split_once(':')?;
         // A thread is its own session, in the chat it is part of.
@@ -1237,6 +1257,14 @@ impl<'a> Labels<'a> {
             return None;
         }
         let first = local_time::first_since(self.arc, &person, sent.at_ms).ok()?;
+        // They may have written it in a chat whose words aren't shown here.
+        if let Some((_, payload)) = &first {
+            let shown = session_of(transport, payload)
+                .map_or_else(|| may.unplaced(), |chat| may.session(self.arc, &chat));
+            if !shown {
+                return None;
+            }
+        }
         let who = person.name;
         Some(match first {
             Some((at, payload)) => Since::Wrote {

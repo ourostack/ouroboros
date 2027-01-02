@@ -272,6 +272,12 @@ pub(super) fn pause_id(task: &str) -> &str {
     task.strip_suffix("-why").unwrap_or(task)
 }
 
+/// The habit whose pause `task` asks about, while it still has that pause.
+pub(crate) fn asked_about(arc: &ArcStore, task: &str) -> ouro_arc::Result<Option<String>> {
+    let id = pause_id(task);
+    Ok(current(arc)?.find_map(|(key, rec)| (key == id).then_some(rec.id)))
+}
+
 pub(super) fn awaiting_file(task: &ScheduledTask) -> bool {
     task.id.starts_with(PREFIX) && task.status == "active" && !task.enabled
 }
@@ -502,6 +508,39 @@ pub(super) fn check(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_question_about_a_sealed_chats_habit_goes_only_there() {
+        use crate::proprioception::seals::may_send;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("agent.json"),
+            r#"{"sealed": {"bakery": ["imessage:kit"]}}"#,
+        )
+        .unwrap();
+        let arc = ArcStore::open_bundle(root).unwrap();
+        let origin = json!({"kind": "requested", "by": "Kit", "chat": "imessage:kit", "at_ms": 1});
+        for (id, origin) in [("rye", origin), ("walk", json!({"kind": "self"}))] {
+            let fm = json!({"title": id, "cadence": "1d", "status": "paused",
+                "pause_reason": "short of rye", "pause_until": "2026-12-10T08:03:00Z",
+                "habit_origin": origin.to_string()});
+            let body = json!({"id": id, "frontmatter": fm, "body": "Look."});
+            arc.put_record(KIND_HABITS, id, &body).unwrap();
+        }
+        let now = time("2026-12-10T08:03:00Z").unwrap() + 1;
+        check(&arc, now, None, &mut Vec::new()).unwrap();
+        for (habit, goes_out) in [("rye", false), ("walk", true)] {
+            let rec = arc.get_record(KIND_HABITS, habit).unwrap().unwrap();
+            let question = Pause::read(&rec.body).unwrap().task_id(habit);
+            assert!(arc.get_scheduled_task(&question).unwrap().is_some());
+            let asks = format!("scheduled:{question}");
+            assert_eq!(may_send(&arc, root, &asks, "imessage", "kit"), Ok(()));
+            let out = may_send(&arc, root, &asks, "imessage", "pia");
+            assert_eq!(out.is_ok(), goes_out, "{habit}: {out:?}");
+        }
+    }
 
     #[test]
     fn a_forwarded_pause_keeps_its_original_deadline_and_only_its_own_answer() {

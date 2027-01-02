@@ -107,6 +107,7 @@ impl Homes {
         let store = ArcStore::open(&self.home("agent").join("ouro.db")).unwrap();
         MessagesTools {
             home: self.home("agent"),
+            bundle_root: self.home("agent"),
             store: Arc::new(store),
             wakes: Arc::new(true.into()),
             kvm: || None,
@@ -769,4 +770,26 @@ fn an_answer_kept_or_joined_is_not_given_once_the_other_login_shut_its_door() {
     // Let in again, it is read afresh.
     mode(0o755);
     assert!(answer().unwrap().contains("see you there"));
+}
+
+#[test]
+fn the_computers_copy_is_not_read_while_a_chat_in_it_is_sealed() {
+    let homes = Homes::new();
+    let file = homes.home("agent").join("agent.json");
+    for (sealed, refused) in [
+        ("teams:a", false),
+        ("iMessage:a", true),
+        ("imesage:a", true),
+    ] {
+        let agent = json!({"senses": {}, "sealed": {"bakery": [sealed]}});
+        std::fs::write(&file, agent.to_string()).unwrap();
+        let (call, ctx) = asking(json!({}));
+        let got = (homes.tools()).execute_cancellable(&call, &ctx, &CancelToken::new());
+        let said = got.content;
+        assert_eq!(
+            said.contains("sealed by your owner"),
+            refused,
+            "{sealed}: {said}"
+        );
+    }
 }

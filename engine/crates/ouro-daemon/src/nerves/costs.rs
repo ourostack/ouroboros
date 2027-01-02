@@ -2,6 +2,7 @@
 //! and a line for the agent when a job suddenly costs far more than it usually does. Nothing here
 //! stops or slows a call.
 
+use crate::proprioception::shown::Shown;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use ouro_arc::{
@@ -280,10 +281,19 @@ impl Jump<'_> {
 
 /// What `session` should hear of jobs whose cost jumped in the last day. It hears of each job
 /// once a day, and every session hears it, so a habit that runs all night doesn't keep it to itself.
-pub(crate) fn jumps_untold(arc: &ArcStore, session: &str, now_ms: u64) -> Option<String> {
+/// A job that `shown` holds back from it isn't named, nor counted as told.
+pub(crate) fn jumps_untold(
+    arc: &ArcStore,
+    session: &str,
+    shown: &Shown,
+    now_ms: u64,
+) -> Option<String> {
     let hours = hours_to_compare(arc, now_ms)?;
+    // A job without a colon is no session: `background` and the like.
+    let may_name = |job: &str| !job.contains(':') || shown.session(arc, job);
     let lines: Vec<String> = jumps(&hours, now_ms / HOUR_MS)
         .iter()
+        .filter(|jump| may_name(&jump.hour.job))
         .filter(|jump| is_news(arc, session, &jump.hour.job, now_ms))
         .map(Jump::line)
         .collect();
@@ -467,7 +477,13 @@ fn began(now_ms: u64, zone: &TimeZone) -> Option<[u64; 2]> {
 }
 
 /// What `costs` answers: today's and this month's calls by job, account and model.
-pub(crate) fn report(arc: &ArcStore, now_ms: u64, zone: &TimeZone) -> Result<Value, String> {
+/// A job that isn't `named` counts in the sums and has no row.
+pub(crate) fn report(
+    arc: &ArcStore,
+    now_ms: u64,
+    zone: &TimeZone,
+    named: &dyn Fn(&str) -> bool,
+) -> Result<Value, String> {
     let [day, month] = began(now_ms, zone).ok_or("can't tell when today began")?;
     let mut out = json!({
         "prices": format!(
@@ -483,7 +499,12 @@ pub(crate) fn report(arc: &ArcStore, now_ms: u64, zone: &TimeZone) -> Result<Val
         spent.iter().for_each(|one| add(&mut total, one));
         let mut period = as_json(&total);
         period["since"] = format_iso8601_utc(since).into();
-        period["by_job"] = by(&spent, "job", |s| &s.job).into();
+        let listed: Vec<_> = (spent.iter().filter(|s| named(&s.job)).cloned()).collect();
+        period["by_job"] = by(&listed, "job", |s| &s.job).into();
+        if listed.len() < spent.len() {
+            period["not_by_job"] =
+                "Chats kept from this one count in the sums and aren't named.".into();
+        }
         period["by_account"] = by(&spent, "account", |s| {
             s.account.as_deref().unwrap_or("unknown")
         })

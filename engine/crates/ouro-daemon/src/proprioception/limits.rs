@@ -16,7 +16,7 @@
 use super::now_board::{Labels, View};
 use super::peer_board::{boards, both, first, is_agent};
 use super::shown::plain;
-use ouro_arc::{Place, format_iso8601_utc, parse_iso8601_utc_ms, without_forgotten};
+use ouro_arc::{format_iso8601_utc, parse_iso8601_utc_ms, without_forgotten};
 use ouro_core::cut::cut;
 use ouro_core::redact::SecretRedactor;
 use ouro_mind::prompt::neutralize_turn_context_tags;
@@ -206,7 +206,7 @@ fn since(
         };
         let may_show = may_show
             .entry(written.chat.clone())
-            .or_insert_with_key(|chat| view.shown.place(&Place::Chat(chat.clone())));
+            .or_insert_with_key(|chat| view.shown.chat(view.arc, Some(&plain(chat))));
         if set
             .first()
             .is_some_and(|at| written.at_ms > at + SAME_MESSAGE_MS)
@@ -358,8 +358,9 @@ pub(crate) fn told(
             if silent { "" } else { AS_WHEN }
         )),
     };
-    let always = view.shown.always_said().map(str::to_string);
-    let told: Vec<String> = limits.into_iter().chain(always).collect();
+    let told: Vec<String> = (limits.into_iter())
+        .chain(view.shown.always_said())
+        .collect();
     (!told.is_empty()).then(|| told.join("\n"))
 }
 

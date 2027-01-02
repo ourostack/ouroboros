@@ -332,7 +332,16 @@ impl crate::Daemon {
         let messages: Vec<&str> = (std::iter::once(&turn).chain(&req.answers))
             .map(|key| ouro_arc::answers(key))
             .collect();
+        // A question asked before its chat was sealed stays there now.
+        let shown = self
+            .view(req, arc, &self.canonical_session(&req.session))
+            .shown;
+        let here = |id: &str| {
+            let left = arc.family_request(id).ok().flatten();
+            left.is_some_and(|left| shown.session(arc, &left.request.session))
+        };
         let asked: String = (arc.bring_up_unanswered(&messages).ok()?.iter())
+            .filter(|one| here(&one.id))
             .map(|one| {
                 let since = ago(now_ms.saturating_sub(one.asked_at_ms));
                 let one = json!({"id": one.id, "asked": one.question});

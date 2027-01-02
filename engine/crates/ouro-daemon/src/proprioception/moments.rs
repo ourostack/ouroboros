@@ -415,6 +415,7 @@ pub(crate) fn record(
         evidence: Some(path.clone()),
         suggested_fix: None,
         board: None,
+        sealed: false,
     });
     friction::record_private_once(root, &fp, report, now_ms, || {
         if root.join(other).try_exists().map_err(|e| e.to_string())? {

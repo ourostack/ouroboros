@@ -23,6 +23,7 @@ use crate::heart::monitors::watch_look;
 use crate::installation::NO_KVM;
 use crate::installation::give_access;
 use crate::local_time::ago;
+use crate::proprioception::seals;
 use ouro_arc::{ArcStore, parse_iso8601_utc_ms};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{Alive, CancelToken, Clock, Effect, ToolCall, ToolContext, ToolDescriptor};
@@ -727,6 +728,7 @@ fn how_long_ago(at: &str, now_ms: u64) -> String {
 #[derive(Clone)]
 pub struct MessagesTools {
     pub home: PathBuf,
+    pub bundle_root: PathBuf,
     pub store: Arc<ArcStore>,
     pub kvm: Kvm,
     pub clock: Arc<dyn Clock>,
@@ -1168,6 +1170,9 @@ impl ToolExecutor for MessagesTools {
         cancel: &CancelToken,
     ) -> ToolOutcome {
         if let Err(why) = check(&call.input, ctx.trust) {
+            return ToolOutcome::error(why);
+        }
+        if let Err(why) = seals::may_read_copy(&self.bundle_root, "imessage") {
             return ToolOutcome::error(why);
         }
         let far = for_another(call, ctx);
@@ -1832,6 +1837,7 @@ mod tests {
 
             let ear = Arc::new(Ear);
             MessagesTools {
+                bundle_root: home.clone(),
                 home,
                 store,
                 kvm,

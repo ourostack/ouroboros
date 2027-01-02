@@ -10,9 +10,12 @@
 //!
 //! The owner's own chat is shown all of it. So is one where everybody reading was there when it was
 //! said.
+//!
+//! Before all that, nothing from a place the owner sealed is shown outside it: see [`super::seals`].
 
 use super::limits::{Limit, is_over, stated};
 use super::now_board::sender_of;
+use super::seals::Seal;
 use super::steering::Steering;
 use crate::heart::copies::from_abroad;
 use crate::heart::hand_off::{job_in, of};
@@ -26,7 +29,7 @@ use ouro_mind::now::Piece;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use ouro_sense_host::identity::{GroupChat, Participant, group_chat};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 /// Said in every Family chat but the owner's own, whether or not anything is kept from it: a line that came only with a
@@ -34,6 +37,9 @@ use std::path::Path;
 const ALWAYS_SAID: &str = "here you aren't shown what somebody asked you to keep from a person who \
      reads this chat, nor whether anybody did. This line is in every Family chat except one \
      known to be only your owner's, so it says nothing of this one";
+
+/// Said of a hit that nobody can place, where it is shown at all.
+pub(crate) const NO_PLACE: &str = "not known, so it could be from a chat your owner sealed";
 
 /// The field of a call to another of the agent's machines that says who reads what it answers.
 /// Empty for the owner alone.
@@ -52,6 +58,8 @@ pub(crate) struct Shown {
     chats: BTreeSet<String>,
     /// What the limits that hold them back say.
     limits: BTreeSet<String>,
+    /// What the sealed places keep from here, on an agent that has any.
+    seal: Option<Seal>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -137,18 +145,31 @@ pub(super) fn plain(chat: &str) -> String {
 }
 
 /// The chat `session` works for: its own, or the one a job or a habit was asked for in.
-fn chat_behind(arc: &ArcStore, session: &str) -> Option<String> {
-    let session = from_abroad(session).unwrap_or(session);
-    let session = session.split("/sub-").next().unwrap_or(session);
-    let session = session.strip_suffix(BESIDE).unwrap_or(session);
-    match arc.source_for_session(session, None).ok()?.place {
+pub(super) fn chat_behind(arc: &ArcStore, session: &str) -> Option<String> {
+    match arc.source_for_session(turn_of(session), None).ok()?.place {
         Place::Chat(chat) => Some(plain(&chat)),
         Place::Unknown => None,
     }
 }
 
+/// The turn that `session` is part of, as the machine it runs on names it.
+pub(super) fn turn_of(session: &str) -> &str {
+    let session = from_abroad(session).unwrap_or(session);
+    let session = session.split("/sub-").next().unwrap_or(session);
+    session.strip_suffix(BESIDE).unwrap_or(session)
+}
+
+/// Whether the owner, and nobody else, reads `chat`.
+pub(super) fn only_the_owner_reads(arc: &ArcStore, root: &Path, chat: &str) -> bool {
+    let owner = ouro_sense_host::friends::owner_of(BundleFriends::new(root).records());
+    let readers = readers_of(arc, root, chat, i64::MAX.unsigned_abs());
+    owner
+        .zip(readers)
+        .is_some_and(|(owner, readers)| !readers.and_others && readers.who == [owner.id].into())
+}
+
 /// The chats the job `session` runs will write to, beside the one it was asked for in.
-fn writes_to(arc: &ArcStore, root: &Path, session: &str) -> Vec<String> {
+pub(super) fn writes_to(arc: &ArcStore, root: &Path, session: &str) -> Vec<String> {
     let Some(id) = job_in(session) else {
         return Vec::new();
     };
@@ -163,6 +184,79 @@ fn writes_to(arc: &ArcStore, root: &Path, session: &str) -> Vec<String> {
     chats
         .map(|(sense, chat)| plain(&format!("{}:{chat}", transport_in(root, &sense))))
         .collect()
+}
+
+/// The chats an impression or a limit was made from, as friends keeps them.
+fn rooms(root: &Path, kept: &Value) -> Vec<String> {
+    let rooms = kept["evidence"].as_array().into_iter().flatten();
+    let rooms = rooms.filter_map(|said| said["room"].as_str());
+    rooms
+        .map(|room| {
+            let (sense, chat) = room.split_once(':').unwrap_or((room, ""));
+            plain(&format!("{}:{chat}", transport_in(root, sense)))
+        })
+        .collect()
+}
+
+/// The sessions the `kind` record `id` says it is from.
+fn sessions_of(kind: &str, id: &str, body: &Value) -> Vec<String> {
+    let origin = &body["origin"];
+    let asked = origin["key"].as_str().map(|key| match &origin["channel"] {
+        Value::String(channel)
+            if !channel.is_empty() && !key.starts_with(&format!("{channel}:")) =>
+        {
+            format!("{channel}:{key}")
+        }
+        _ => key.to_owned(),
+    });
+    let named = ["session", "session_id", "created_by_session"]
+        .iter()
+        .filter_map(|field| body[field].as_str().map(str::to_owned));
+    // A habit's own record says which chat it was asked for in.
+    let habit = (kind == KIND_HABITS).then(|| format!("habit:{id}"));
+    asked.into_iter().chain(named).chain(habit).collect()
+}
+
+/// The lines of the diary and the notes from a chat that is `from`, and those of friends' profiles
+/// made from what is `said`, each trimmed. A line whose source can't be read is always one.
+fn lines_where(
+    arc: &ArcStore,
+    root: &Path,
+    from: &mut dyn FnMut(Option<String>) -> bool,
+    said: &dyn Fn(&Value) -> bool,
+) -> Result<HashSet<String>, String> {
+    let lines = arc
+        .line_places(root)
+        .map_err(|e| format!("couldn't read where your notes come from: {e}"))?;
+    let lines = lines.into_iter().filter(|(_, place)| match place {
+        Some(Place::Chat(chat)) => from(Some(plain(chat))),
+        Some(Place::Unknown) => from(None),
+        None => true,
+    });
+    let mut found: HashSet<String> = lines.map(|(line, _)| line).collect();
+    let dir = root.join("friends");
+    for friend in BundleFriends::new(root).records() {
+        // One that can't be read isn't in the friend's profile either.
+        let kept = ouro_arc::friend_impressions(&dir, &friend.id).unwrap_or_default();
+        let lines = kept.iter().filter(|kept| said(kept));
+        for line in lines.filter_map(ouro_arc::friend_world_line) {
+            found.extend(line.lines().map(|l| l.trim().to_owned()));
+        }
+    }
+    Ok(found)
+}
+
+/// How a picture that quotes `fact` begins it, also when it gives the first sentence alone.
+fn beginning(fact: &str) -> Option<&str> {
+    // 6 and 30 characters: this file's author, 2027-01-02, a guess: short enough to be there when
+    // friends cuts the fact, long enough not to be in every other line.
+    let line = fact.trim().lines().next()?.trim_end();
+    let end = line.char_indices().nth(30).map_or(line.len(), |(at, _)| at);
+    // unseen: it is only searched for
+    let line = &line[..end];
+    let sentence = line.match_indices(['.', '!', '?']).find(|(at, _)| *at >= 6);
+    let begins = sentence.map_or(line, |(at, _)| &line[..at]);
+    (!begins.is_empty()).then_some(begins)
 }
 
 impl Shown {
@@ -202,8 +296,15 @@ impl Shown {
         let owner = ouro_sense_host::friends::owner_of(friends.iter().cloned());
         let only_the_owner = !readers.and_others
             && owner.is_some_and(|owner| readers.who.iter().all(|id| *id == owner.id));
+        // Nobody is named in the owner's terminal.
+        let owners = match readers.nobody() {
+            true => session.starts_with("cli:"),
+            false => only_the_owner,
+        };
+        let goes_to = (here.as_deref(), writes_to.as_slice());
+        let sealed = Self::sealed(arc, root, session, goes_to, owners);
         if only_the_owner || readers.nobody() {
-            return Self::default();
+            return sealed;
         }
         let named = friends.iter().filter(|f| readers.who.contains(&f.id));
         let mut shown = Self {
@@ -211,7 +312,7 @@ impl Shown {
             strangers: readers.and_others
                 || (readers.who.iter()).any(|id| friends.iter().all(|f| f.id != *id)),
             readers,
-            ..Self::default()
+            ..sealed
         };
         for limit in stated(root) {
             // friends shows one before it starts, so it is held back by then.
@@ -244,6 +345,72 @@ impl Shown {
         shown
     }
 
+    /// What only the sealed places hold back, the limits that were set there among it.
+    fn sealed(
+        arc: &ArcStore,
+        root: &Path,
+        session: &str,
+        goes_to: (Option<&str>, &[String]),
+        owners: bool,
+    ) -> Self {
+        Self::behind(arc, root, Seal::read(arc, root, session, goes_to, owners))
+    }
+
+    /// What goes to other agents: whom the limits keep their words from is theirs to check.
+    pub(crate) fn to_peers(arc: &ArcStore, root: &Path) -> Self {
+        Self::behind(arc, root, Seal::for_peers(root))
+    }
+
+    fn behind(arc: &ArcStore, root: &Path, seal: Option<Seal>) -> Self {
+        let mut shown = Self {
+            seal,
+            ..Self::default()
+        };
+        if shown.seal.is_some() {
+            let kept = stated(root);
+            let kept = kept.filter(|limit| !shown.made_where_shown(arc, root, limit));
+            let said = kept.filter_map(|limit| Some(limit["text"].as_str()?.trim().to_owned()));
+            shown.limits = said.filter(|said| !said.is_empty()).collect();
+        }
+        shown
+    }
+
+    /// Whether one of the chats `kept`, an impression or a limit, was made from may be shown here.
+    fn made_where_shown(&self, arc: &ArcStore, root: &Path, kept: &Value) -> bool {
+        let rooms = rooms(root, kept);
+        if rooms.is_empty() {
+            return self.unplaced();
+        }
+        rooms.iter().any(|chat| self.chat(arc, Some(chat)))
+    }
+
+    /// Whether nothing at all is held back.
+    fn all(&self) -> bool {
+        self.chats.is_empty() && self.seal.is_none()
+    }
+
+    /// Whether what was said in `chat` may be shown here; `None` is a chat nobody can name.
+    pub(super) fn chat(&self, arc: &ArcStore, chat: Option<&str>) -> bool {
+        chat.is_none_or(|chat| !self.chats.contains(chat))
+            && self.seal.as_ref().is_none_or(|seal| seal.shows(arc, chat))
+    }
+
+    /// Whether any place is sealed.
+    pub(crate) fn any_sealed(&self) -> bool {
+        self.seal.is_some()
+    }
+
+    /// Whether what has no known chat, such as a card, may be shown here.
+    pub(crate) fn unplaced(&self) -> bool {
+        self.seal.as_ref().is_none_or(Seal::own)
+    }
+
+    /// Whether what has no known chat is shown here and has to say so, because it could be from a
+    /// sealed place.
+    pub(crate) fn marks_unplaced(&self) -> bool {
+        self.seal.as_ref().is_some_and(Seal::own)
+    }
+
     /// [`Self::to`] for what a tool call of `ctx` reads: a sub-agent's findings go to the turn that
     /// started it.
     pub(crate) fn to_call(
@@ -263,7 +430,8 @@ impl Shown {
         let unsaid = || from_abroad(turn).map(|_| vec!["somebody it didn't name".to_owned()]);
         if let Some(who) = read_by.or_else(unsaid) {
             if who.is_empty() {
-                return Self::default();
+                let (chat, also) = (chat_behind(arc, turn), writes_to(arc, root, turn));
+                return Self::sealed(arc, root, turn, (chat.as_deref(), &also), true);
             }
             let participants = who.into_iter().map(|handle| Participant {
                 handle,
@@ -297,19 +465,42 @@ impl Shown {
     }
 
     /// Whether what `session` said, was told or made may be shown here. One whose chat isn't known
-    /// may, as before places were kept.
+    /// may, as before places were kept, unless some place is sealed.
     pub(crate) fn session(&self, arc: &ArcStore, session: &str) -> bool {
-        self.chats.is_empty()
-            || chat_behind(arc, session).is_none_or(|chat| !self.chats.contains(&chat))
+        !self.keeps_chat_of(arc, session)
+            && (self.seal.as_ref()).is_none_or(|seal| seal.session(arc, session))
+    }
+
+    /// Whether a limit holds back the chat behind `session`.
+    fn keeps_chat_of(&self, arc: &ArcStore, session: &str) -> bool {
+        !self.chats.is_empty()
+            && chat_behind(arc, session).is_some_and(|chat| self.chats.contains(&chat))
     }
 
     /// Whether `task`, and what it asks, may be shown here.
     pub(crate) fn task(&self, arc: &ArcStore, task: &ScheduledTask) -> bool {
-        self.chats.is_empty()
-            || arc
-                .record_source(KIND_SCHEDULED_TASKS, &task.id)
-                .is_ok_and(|source| self.place(&source.place))
-                && (task.created_by_session.as_deref()).is_none_or(|by| self.session(arc, by))
+        let by = task.created_by_session.as_deref();
+        self.all()
+            || self.saved_from(arc, KIND_SCHEDULED_TASKS, &task.id, by.is_some())
+                && by.is_none_or(|by| self.session(arc, by))
+    }
+
+    /// Whether the place the `kind` record `id` was saved from may be shown here. When nothing was
+    /// kept of it, the session it `names` says.
+    fn saved_from(&self, arc: &ArcStore, kind: &str, id: &str, names: bool) -> bool {
+        let source = arc.record_source(kind, id);
+        source.is_ok_and(|source| match source.place {
+            Place::Chat(chat) => self.chat(arc, Some(&plain(&chat))),
+            Place::Unknown => names || self.unplaced(),
+        })
+    }
+
+    /// Whether the problem report `entry` may be shown here, by the sessions that made it.
+    pub(crate) fn report(&self, arc: &ArcStore, entry: &Value) -> bool {
+        let sealed = entry[crate::nerves::friction::SEALED_SESSIONS].as_array();
+        let by = [&entry["first_session_id"], &entry["last_session_id"]];
+        let by = by.into_iter().chain(sealed.into_iter().flatten());
+        (by.filter_map(Value::as_str)).all(|by| self.session(arc, by))
     }
 
     /// Whom this is for, as another of the agent's machines is told it ([`READ_BY`]). `None` when
@@ -321,30 +512,24 @@ impl Shown {
     /// Whether the `kind` record `id` may be shown here: where it was saved from is kept beside it
     /// or in its `body`.
     pub(crate) fn record(&self, arc: &ArcStore, kind: &str, id: &str, body: &Value) -> bool {
-        if self.chats.is_empty() {
+        if self.all() {
             return true;
         }
-        let origin = &body["origin"];
-        let asked = origin["key"].as_str().map(|key| match &origin["channel"] {
-            Value::String(channel)
-                if !channel.is_empty() && !key.starts_with(&format!("{channel}:")) =>
-            {
-                format!("{channel}:{key}")
-            }
-            _ => key.to_owned(),
-        });
-        let named = ["session", "session_id", "created_by_session"]
-            .iter()
-            .filter_map(|field| body[field].as_str().map(str::to_owned));
-        // A habit's own record says which chat it was asked for in.
-        let habit = (kind == KIND_HABITS).then(|| format!("habit:{id}"));
-        arc.record_source(kind, id)
-            .is_ok_and(|source| self.place(&source.place))
-            && asked
-                .into_iter()
-                .chain(named)
-                .chain(habit)
-                .all(|s| self.session(arc, &s))
+        let sessions = sessions_of(kind, id, body);
+        self.saved_from(arc, kind, id, !sessions.is_empty())
+            && sessions.iter().all(|s| self.session(arc, s))
+    }
+
+    /// Whether the `kind` record `id` is shown here and has to say that its chat isn't known.
+    pub(crate) fn marks_record(&self, arc: &ArcStore, kind: &str, id: &str, body: &Value) -> bool {
+        let unknown = || {
+            let source = arc.record_source(kind, id);
+            !source.is_ok_and(|source| matches!(source.place, Place::Chat(_)))
+        };
+        let sessions = || sessions_of(kind, id, body);
+        self.marks_unplaced()
+            && unknown()
+            && sessions().iter().all(|s| chat_behind(arc, s).is_none())
     }
 
     /// The lines of the diary, the notes and friends' profiles that aren't shown here, each
@@ -354,50 +539,58 @@ impl Shown {
         arc: &ArcStore,
         root: &Path,
     ) -> Result<HashSet<String>, String> {
-        if self.chats.is_empty() {
+        if self.all() {
             return Ok(HashSet::new());
         }
-        let mut held = arc
-            .lines_from(root, |place| !self.place(place))
-            .map_err(|e| format!("couldn't read where your notes come from: {e}"))?;
-        let dir = root.join("friends");
-        for friend in BundleFriends::new(root).records() {
-            // One that can't be read isn't in the friend's profile either.
-            let kept = ouro_arc::friend_impressions(&dir, &friend.id).unwrap_or_default();
-            held.extend(
-                kept.iter()
-                    .filter_map(|said| {
-                        let rooms = said["evidence"].as_array().into_iter().flatten();
-                        let mut rooms = rooms.filter_map(|e| e["room"].as_str()).peekable();
-                        rooms.peek()?;
-                        let is_held = rooms.all(|room| {
-                            let (sense, chat) = room.split_once(':').unwrap_or((room, ""));
-                            let chat = format!("{}:{chat}", transport_in(root, sense));
-                            self.chats.contains(&plain(&chat))
-                        });
-                        ouro_arc::friend_world_line(said).filter(|_| is_held)
-                    })
-                    .flat_map(|said| {
-                        said.lines()
-                            .map(|l| l.trim().to_owned())
-                            .collect::<Vec<_>>()
-                    }),
-            );
-        }
-        Ok(held)
+        let mut shown_from = BTreeMap::new();
+        let mut held = |chat: Option<String>| {
+            let shown = shown_from.entry(chat);
+            !*shown.or_insert_with_key(|chat| self.chat(arc, chat.as_deref()))
+        };
+        lines_where(arc, root, &mut held, &|said| {
+            !self.made_where_shown(arc, root, said)
+        })
     }
 
-    pub(crate) fn place(&self, place: &Place) -> bool {
-        match place {
-            Place::Chat(chat) => !self.chats.contains(&plain(chat)),
-            Place::Unknown => true,
+    /// Those of them that are shown here and have to say that their chat isn't known.
+    pub(crate) fn marked_lines(
+        &self,
+        arc: &ArcStore,
+        root: &Path,
+    ) -> Result<HashSet<String>, String> {
+        if !self.marks_unplaced() {
+            return Ok(HashSet::new());
         }
+        lines_where(arc, root, &mut |chat| chat.is_none(), &|said| {
+            rooms(root, said).is_empty()
+        })
+    }
+
+    /// What friends has of anybody from chats that aren't shown here.
+    pub(crate) fn held_facts(&self, arc: &ArcStore, root: &Path) -> Vec<String> {
+        if self.all() {
+            return Vec::new();
+        }
+        let dir = root.join("friends");
+        let friends = BundleFriends::new(root).records().into_iter();
+        let kept =
+            friends.flat_map(|f| ouro_arc::friend_impressions(&dir, &f.id).unwrap_or_default());
+        let held = kept.filter(|said| !self.made_where_shown(arc, root, said));
+        held.filter_map(|said| said["text"].as_str().map(str::to_owned))
+            .collect()
     }
 
     /// Whether `m` may be shown here: both the chat it went to and the one that sent it must be.
     pub(crate) fn moment(&self, arc: &ArcStore, m: &Moment) -> bool {
+        // What came to this very chat isn't from elsewhere, whoever sent it.
+        let came_here = || {
+            let seal = self.seal.as_ref();
+            seal.is_some_and(|s| chat_behind(arc, &m.session).is_some_and(|c| s.is_here(&c)))
+        };
         self.session(arc, &m.session)
-            && sender_of(&m.key).is_none_or(|from| self.session(arc, from))
+            && sender_of(&m.key).is_none_or(|from| {
+                self.session(arc, from) || !self.keeps_chat_of(arc, from) && came_here()
+            })
     }
 
     pub(crate) fn limit(&self, limit: &Limit) -> bool {
@@ -415,8 +608,9 @@ impl Shown {
 
     /// friends' picture without what it says of a limit held back here. friends shows a person's
     /// limits wherever they are, each on a line of its own, with the words as they were said: those
-    /// can be several lines.
-    pub(crate) fn picture(&self, mut pieces: Vec<Piece>) -> Vec<Piece> {
+    /// can be several lines. Nor what it says of `held`, the facts from chats held back here.
+    pub(crate) fn picture(&self, mut pieces: Vec<Piece>, held: &[String]) -> Vec<Piece> {
+        let held: Vec<&str> = held.iter().filter_map(|fact| beginning(fact)).collect();
         for piece in &mut pieces {
             for said in &self.limits {
                 let quoted = format!("\"{said}\"");
@@ -434,13 +628,22 @@ impl Shown {
                     from = start;
                 }
             }
+            if held.iter().any(|fact| piece.text.contains(fact)) {
+                let lines = piece.text.split_inclusive('\n');
+                let shown = lines.filter(|line| held.iter().all(|fact| !line.contains(fact)));
+                piece.text = shown.collect();
+            }
         }
         pieces
     }
 
-    /// What a turn that others than the owner read is told of all this.
-    pub(crate) fn always_said(&self) -> Option<&'static str> {
-        (!self.readers.nobody()).then_some(ALWAYS_SAID)
+    /// What a turn is told of all this: one that others than the owner read, and every turn of an
+    /// agent that has a sealed place.
+    pub(crate) fn always_said(&self) -> Option<String> {
+        let kept = (!self.readers.nobody()).then(|| ALWAYS_SAID.to_owned());
+        let sealed = self.seal.as_ref().map(Seal::always_said);
+        let said: Vec<String> = sealed.into_iter().chain(kept).collect();
+        (!said.is_empty()).then(|| said.join(". "))
     }
 }
 
@@ -467,7 +670,7 @@ mod tests {
              a surprise\" (Mum said, Jan 2).";
         let whole = format!("Room: 1:1.\n{limit}\nPace: 2 messages; Kit wrote \"no calls\".");
         let pieces = vec![whole.into(), format!("\n{limit}").into()];
-        let left: String = (shown.picture(pieces).into_iter())
+        let left: String = (shown.picture(pieces, &[]).into_iter())
             .map(|p| p.text)
             .collect();
         assert_eq!(
@@ -529,7 +732,7 @@ mod tests {
         (
             "lib.rs",
             "&said.unwrap_or_default()",
-            "rulings: Applies has its own audience",
+            "asks: Shown, and Applies has its own audience",
         ),
         (
             "lib.rs",
@@ -539,12 +742,12 @@ mod tests {
         (
             "lib.rs",
             "&cards.related.unwrap_or_default()",
-            "not yet: a card has no chat on record",
+            "asks: Shown::unplaced; a card has no chat on record",
         ),
         (
             "lib.rs",
             "&cards.changed.unwrap_or_default()",
-            "not yet: a card has no chat on record",
+            "asks: Shown::unplaced; a card has no chat on record",
         ),
         (
             "lib.rs",
@@ -568,7 +771,7 @@ mod tests {
         (
             "heart/scheduler.rs",
             "&self.redactor.redact(&text)",
-            "costs by session name",
+            "asks: costs::jumps_untold",
         ),
         (
             "heart/scheduler.rs",
@@ -583,7 +786,7 @@ mod tests {
         (
             "heart/scheduler.rs",
             "&said.unwrap_or_default()",
-            "rulings: Applies has its own audience",
+            "asks: Shown, and Applies has its own audience",
         ),
         (
             "heart/scheduler.rs",
@@ -603,7 +806,7 @@ mod tests {
         (
             "lib.rs",
             "&self.redactor.redact(&text)",
-            "costs, by session name",
+            "asks: costs::jumps_untold",
         ),
         (
             "lib.rs",
@@ -618,7 +821,7 @@ mod tests {
         (
             "lib.rs",
             "&self.redactor.redact(&text)",
-            "asks the owner was asked about: all in their own chat, in a group only its own",
+            "asks: Shown::session, and in a group only its own",
         ),
         ("lib.rs", "separator", "no words"),
         (
