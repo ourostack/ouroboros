@@ -1,0 +1,1 @@
+A check on something an agent made for you is no longer replaced each time the work's next step changes. That could put the check off for as long as the work kept moving, or bring back one you had stopped.
