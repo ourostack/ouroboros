@@ -230,6 +230,28 @@ class Take(unittest.TestCase):
         self.queue = GitHub(queue_run(self.commits[3], "cancelled"))
         self.assertEqual(self.take(), 2)
 
+    def test_a_windows_only_manual_run_doesnt_take_a_lost_release(self):
+        self.jobs[3] = LEFT_TO_THE_QUEUE
+        self.queue = GitHub(queue_run(self.commits[3], "cancelled"))
+        self.start(self.commits[3], "success")
+        self.jobs[self.started[0]["id"]] = [job(r.MAC, conclusion="skipped"), job(r.RELEASE, conclusion="skipped")]
+        self.assertEqual(self.take(), (3, "again"))
+        self.assertEqual(self.again(3), 1)
+        self.assertEqual(self.again(3), 0)
+
+    def test_recovery_retries_a_lost_fetch_or_unreadable_answer_before_starting(self):
+        real = r.fetch_main
+        for error in [subprocess.CalledProcessError(1, ["git", "fetch"]), ValueError("not json")]:
+            self.started.clear()
+            def fetching():
+                if fetching.first:
+                    fetching.first = False
+                    raise error
+                return real()
+            fetching.first = True
+            with mock.patch.object(r, "fetch_main", fetching):
+                self.assertEqual(self.again(3), 1)
+
     def test_a_lost_or_an_empty_answer_doesnt_start_a_second_one(self):
         self.assertEqual(self.again(3, lost_answers=1), 1)
         self.empty = 2
