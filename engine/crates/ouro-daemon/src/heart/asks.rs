@@ -891,7 +891,12 @@ fn stop_refused(
     if let Err(why) = save_refusal(daemon, arc, checkpoint_id) {
         // When this fails too, only this process knows.
         if let Err(error) = arc.incr_counter(&format!("{UNSAVED}{checkpoint_id}"), 1) {
-            emit(daemon, "refused_mark_not_kept", checkpoint_id, &error.to_string());
+            emit(
+                daemon,
+                "refused_mark_not_kept",
+                checkpoint_id,
+                &error.to_string(),
+            );
         }
         return Err(Again::Refused(why));
     }
@@ -915,17 +920,23 @@ fn recovered_refusal(
     }
     if key.is_none()
         && let Some(ask) = host.asked(checkpoint_id)?
-        && let Some(made) = arc.side_effect_payload(&format!("{STEP}{checkpoint_id}"))
+        && let Some(made) = arc
+            .side_effect_payload(&format!("{STEP}{checkpoint_id}"))
             .map_err(|e| e.to_string())?
     {
-        let history = daemon.load_history(&ask.session).map_err(|e| e.to_string())?;
-        key = made["step"].as_str()
+        let history = daemon
+            .load_history(&ask.session)
+            .map_err(|e| e.to_string())?;
+        key = made["step"]
+            .as_str()
             .and_then(|step| opening_of(&history, step))
             .and_then(|at| resume::turn_key(&history[at]))
             .map(str::to_owned);
     }
     let mut report = crate::report(key.as_deref().unwrap_or(checkpoint_id), "refused", "");
-    report.refusal_code = arc.retired_refusal(checkpoint_id).map_err(|e| e.to_string())?;
+    report.refusal_code = arc
+        .retired_refusal(checkpoint_id)
+        .map_err(|e| e.to_string())?;
     Ok(report)
 }
 
