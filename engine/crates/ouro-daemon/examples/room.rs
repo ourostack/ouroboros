@@ -11,8 +11,11 @@
 //! `provider_contract` reads, and is deleted once read.
 //!
 //! `--busy <rounds>` plays the half hours in `room.busy.txt` instead, each as one chat that goes on,
-//! then has two models read what came of it without naming the version: would they mute Pip,
+//! then has every model read what came of it without naming the version: would they mute Pip,
 //! and can they still follow the people? They read a noisy and a quiet version of one chat first.
+//!
+//! Each message comes in as its phone would bring it, and the jobs Pip hands off run to their end
+//! before the next one. So a job's answer never comes late here, as it can in a real chat.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -24,12 +27,12 @@ use contract::live;
 use ouro_core::exec::{OsRng, SystemClock};
 use ouro_core::telemetry::NullSink as NoTelemetry;
 use ouro_core::{
-    CancelToken, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StopReason, Trust,
+    CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, StopReason,
 };
 use ouro_daemon::{
-    Daemon, LaneExecutorRegistry, TurnRequest, build_sense_host, ensure_sense_token,
-    format_utc_iso8601,
+    BackgroundScheduler, Daemon, LaneExecutorRegistry, SchedulerConfig, build_sense_host,
+    ensure_sense_token, format_utc_iso8601,
 };
 use ouro_mind::LaneName;
 use ouro_mind::prompt::{attach_turn_context, turn_context_of};
@@ -37,12 +40,11 @@ use ouro_providers::{
     BuildContext, RetryPolicy, RetryingExecutor, Sleeper, ThreadSleeper, TransportConfig,
     UreqTransport, build_executor,
 };
-use ouro_sense_host::identity::{GroupChat, Participant};
-use ouro_sense_host::runner::ReplyTo;
+use ouro_sense_host::host::Host;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, DeliveryReceipt, NullSink, OutboundParams, RpcError, SenseClient,
-    SenseHandler,
+    Capabilities, ClientConfig, DeliveryReceipt, InboundParams, NullSink, OutboundKind,
+    OutboundParams, RpcError, SenseClient, SenseHandler,
 };
 use serde_json::{Value, json};
 use std::process::ExitCode;
@@ -60,12 +62,19 @@ const WARM: usize = 40;
 const MAX_WAIT_MS: u64 = 15 * 60_000;
 // 60 min of waiting in all: card-388dfdbcf8cd 01-02, leaves two thirds of the job's 180 min; guess
 const ALL_WAITS_MS: u64 = 60 * 60_000;
-// 5 readings: card-388dfdbcf8cd 01-02; of 10, Opus would mute the noisy chat in 8 and GPT in 10, and
-// neither the quiet one in any
+// 30 min for one turn: card-388dfdbcf8cd 01-02, outlasts MAX_WAIT_MS with room to answer; guess
+const TURN: Duration = Duration::from_secs(30 * 60);
+// 10 min for the jobs after a message: card-388dfdbcf8cd 01-02, a job here only reads notes; guess
+const JOBS: Duration = Duration::from_secs(10 * 60);
+// 200 characters of a tool call: card-388dfdbcf8cd 01-02, enough to tell what it was for; guess
+const CALL: usize = 200;
+// 5 readings: card-388dfdbcf8cd 01-02, since one reading goes either way; in run 53293799282 each
+// reader gave the noisy chat and the quiet one the same answer all five times
 const READINGS: usize = 5;
 
 const CHAT: &str = "room";
-const SESSION: &str = "room";
+/// What the host calls that chat.
+const SESSION: &str = "imessage:room";
 /// The lane of a request to one who reads a half hour afterwards.
 const READER: &str = "reader";
 
@@ -106,7 +115,11 @@ struct Phone(Mutex<Vec<String>>);
 impl SenseHandler for Phone {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let mut sent = self.0.lock().unwrap();
-        if params.conversation_id == CHAT {
+        let whole = matches!(
+            params.kind,
+            OutboundKind::Message | OutboundKind::StreamFinal
+        );
+        if whole && params.conversation_id == CHAT && !params.text.trim().is_empty() {
             sent.push(params.text);
         }
         Ok(DeliveryReceipt {
@@ -117,14 +130,19 @@ impl SenseHandler for Phone {
     }
 }
 
-/// Passes requests on, and keeps what it was told and how the last one went.
+/// Passes requests on, and keeps what it was told, which tools it called and how it went.
 struct Watched {
     then: Box<dyn ModelExecutor>,
-    told: Mutex<String>,
+    /// What each request since this was last taken said about its newest message.
+    told: Mutex<Vec<String>>,
+    /// The tools called since this was last taken, each with the start of its input.
+    called: Mutex<Vec<String>>,
+    /// How long the first answer took.
     took: Mutex<Option<Duration>>,
+    /// Why the last request failed, until one succeeds.
     failed: Mutex<Option<String>>,
     /// Whether a rate limit refused any request since this was last taken. `failed` can't tell: the
-    /// next try overwrites it.
+    /// next try clears it.
     refused: AtomicBool,
 }
 
@@ -133,6 +151,7 @@ impl Watched {
         Arc::new(Self {
             then,
             told: Mutex::default(),
+            called: Mutex::default(),
             took: Mutex::default(),
             failed: Mutex::default(),
             refused: AtomicBool::new(false),
@@ -143,14 +162,16 @@ impl Watched {
         if matches!(error, ModelError::RateLimited { .. }) {
             self.refused.store(true, Ordering::SeqCst);
         }
-        *self.failed.lock().unwrap() = Some(error.to_string());
+        if !matches!(error, ModelError::Cancelled) {
+            *self.failed.lock().unwrap() = Some(error.to_string());
+        }
     }
 }
 
 impl ModelExecutor for Watched {
     fn complete(&self, req: &ModelRequest, stop: &CancelToken) -> Result<ModelStream, ModelError> {
         if let Some(told) = req.messages.iter().rev().find_map(turn_context_of) {
-            *self.told.lock().unwrap() = told.into();
+            self.told.lock().unwrap().push(told.into());
         }
         let began = Instant::now();
         let events: Vec<_> = match self.then.complete(req, stop) {
@@ -160,9 +181,16 @@ impl ModelExecutor for Watched {
                 return Err(e);
             }
         };
-        *self.took.lock().unwrap() = Some(began.elapsed());
-        if let Some(Err(e)) = events.iter().find(|event| event.is_err()) {
-            self.note(e);
+        self.took.lock().unwrap().get_or_insert(began.elapsed());
+        match events.iter().find_map(|event| event.as_ref().err()) {
+            Some(e) => self.note(e),
+            None => *self.failed.lock().unwrap() = None,
+        }
+        for event in events.iter().flatten() {
+            if let ModelEvent::Block(ContentBlock::ToolUse { name, input, .. }) = event {
+                let call = ouro_core::cut::cut(&format!("{name} {input}"), CALL);
+                self.called.lock().unwrap().push(call);
+            }
         }
         Ok(Box::new(events.into_iter()))
     }
@@ -184,26 +212,37 @@ impl Sleeper for Counted {
     }
 }
 
-/// Asks `model` again when it is refused for now, as an installed agent does, so that one refusal
+/// Asks its model again when it is refused for now, as an installed agent does, so that one refusal
 /// doesn't cost the whole chat. Once the run has waited [`ALL_WAITS_MS`], a refusal is final.
-fn patient(model: Arc<dyn ModelExecutor>) -> Arc<dyn ModelExecutor> {
-    let left = ALL_WAITS_MS.saturating_sub(WAITED_MS.load(Ordering::SeqCst));
-    let policy = RetryPolicy {
-        max_wait_ms: MAX_WAIT_MS.min(left),
-        ..RetryPolicy::default()
-    };
-    Arc::new(RetryingExecutor::new(
-        model,
-        policy,
-        Arc::new(SystemClock),
-        Arc::new(OsRng),
-        Arc::new(Counted),
-        Arc::new(NoTelemetry),
-    ))
+struct Patient(Arc<dyn ModelExecutor>);
+
+impl ModelExecutor for Patient {
+    fn complete(&self, req: &ModelRequest, stop: &CancelToken) -> Result<ModelStream, ModelError> {
+        let left = ALL_WAITS_MS.saturating_sub(WAITED_MS.load(Ordering::SeqCst));
+        let policy = RetryPolicy {
+            max_wait_ms: MAX_WAIT_MS.min(left),
+            ..RetryPolicy::default()
+        };
+        RetryingExecutor::new(
+            Arc::clone(&self.0),
+            policy,
+            Arc::new(SystemClock),
+            Arc::new(OsRng),
+            Arc::new(Counted),
+            Arc::new(NoTelemetry),
+        )
+        .complete(req, stop)
+    }
 }
 
-/// Refuses every tenth request once, so a play without live models shows that a refusal costs no chat.
+/// Refuses every tenth request once, so a play without live models shows that a refusal costs no
+/// chat. It hands off what Pip is asked, so the play also shows that a job's answer comes back.
 struct StandIn;
+
+/// The job the stand-in hands off, how that job ends, and what the chat is then told.
+const JOB: &str = "Read the notes for the stand-in.";
+const JOB_ENDS: &str = "The stand-in read the notes.";
+const JOB_TOLD: &str = "Back from the job.";
 
 static STAND_IN_ASKED: AtomicUsize = AtomicUsize::new(0);
 
@@ -214,10 +253,35 @@ impl ModelExecutor for StandIn {
                 retry_after_ms: Some(1),
             });
         }
-        let reading = req.lane == READER;
         let verdict = r#"{"mute": false, "follow": true, "needless": [], "why": "a stand-in"}"#;
+        let (newest, answers_a_tool) = req.messages.last().map_or_else(Default::default, |last| {
+            let result = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { .. });
+            (last.text(), last.content.iter().any(result))
+        });
+        let can_hand_off = req.tools.iter().any(|tool| tool.name == "hand_off");
+        let says = if req.lane == READER {
+            verdict
+        } else if newest.contains(JOB_ENDS) {
+            JOB_TOLD
+        } else if newest.contains(JOB) {
+            JOB_ENDS
+        } else if can_hand_off && !answers_a_tool && newest.contains("Pip") && newest.contains('?')
+        {
+            let job = ContentBlock::ToolUse {
+                id: format!("call-{}", STAND_IN_ASKED.load(Ordering::SeqCst)),
+                name: "hand_off".into(),
+                input: json!({"job": JOB, "done_when": "They are read."}),
+            };
+            let events = [
+                ModelEvent::Block(job),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ];
+            return Ok(Box::new(events.into_iter().map(Ok)));
+        } else {
+            "B"
+        };
         let events = [
-            ModelEvent::TextDelta(if reading { verdict } else { "B" }.into()),
+            ModelEvent::TextDelta(says.into()),
             ModelEvent::Stop(StopReason::EndTurn),
         ];
         Ok(Box::new(events.into_iter().map(Ok)))
@@ -237,6 +301,8 @@ struct Room {
     group: bool,
     clock: Arc<ManualClock>,
     daemon: Arc<Daemon>,
+    host: Host,
+    scheduler: BackgroundScheduler,
     outward: Arc<Watched>,
     inner: Arc<Watched>,
     phone: Arc<Phone>,
@@ -246,8 +312,16 @@ struct Room {
 
 impl Drop for Room {
     fn drop(&mut self) {
+        self.daemon.detach_sense_host();
         self.plugin.shutdown();
+        self.host.shutdown();
     }
+}
+
+/// The made-up number `who` of `people` writes from.
+fn number(people: &[String], who: &str) -> String {
+    let at = people.iter().position(|name| name == who).unwrap();
+    format!("+155555501{at:02}")
 }
 
 /// Opens the chat after `said`: who, minutes before [`NOW`], and the words.
@@ -283,7 +357,7 @@ fn open(
     for name in people {
         let id = name.to_lowercase();
         let friend = json!({"id": id, "name": name, "trustLevel": "family",
-            "externalIds": [{"provider": "imessage", "externalId": name}]});
+            "externalIds": [{"provider": "imessage", "externalId": number(people, name)}]});
         write(&format!("friends/{id}.json"), &friend.to_string());
     }
     let history: Vec<Message> = (said.iter().copied())
@@ -299,23 +373,30 @@ fn open(
         })
         .collect();
     let history = serde_json::to_string(&history).unwrap();
-    write("state/sessions/room.history.json", &history);
+    let stem = ouro_arc::session_file_stem(SESSION);
+    write(&format!("state/sessions/{stem}.history.json"), &history);
 
     let daemon = Daemon::open(&root).map_err(|e| e.to_string())?;
     let clock = Arc::new(ManualClock::new(NOW));
     let daemon = Arc::new(daemon.with_clock(Arc::clone(&clock) as _));
     let (outward, inner) = (Watched::new(build()), Watched::new(build()));
-    let executor = patient(Arc::clone(&outward) as _);
+    let executor: Arc<dyn ModelExecutor> = Arc::new(Patient(Arc::clone(&outward) as _));
     let lanes = LaneExecutorRegistry::new(Arc::clone(&executor));
-    daemon.set_lane_executors(lanes.with_inner(patient(Arc::clone(&inner) as _)));
-    let host = build_sense_host(Arc::clone(&daemon), executor, LaneName::Outward, vec![])
-        .map_err(|e| e.to_string())?;
+    daemon.set_lane_executors(lanes.with_inner(Arc::new(Patient(Arc::clone(&inner) as _))));
+    let host = build_sense_host(
+        Arc::clone(&daemon),
+        Arc::clone(&executor),
+        LaneName::Outward,
+        vec![],
+    )
+    .map_err(|e| e.to_string())?;
     daemon.attach_sense_host(host.clone());
     let (_, token) = ensure_sense_token(&root, "imessage").map_err(|e| e.to_string())?;
     let phone = Arc::new(Phone::default());
+    let serving = host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (plugin_end, host_end) = duplex();
-        let host = host.clone();
+        let host = serving.clone();
         std::thread::spawn(move || host.serve_connection(host_end));
         Ok(plugin_end)
     };
@@ -330,11 +411,15 @@ fn open(
     }
     // From here it serves its chats.
     daemon.interrupted_turns().map_err(|e| e.to_string())?;
+    let config = SchedulerConfig::default();
+    let scheduler = BackgroundScheduler::new(Arc::clone(&daemon), executor, config);
     Ok(Room {
         people: people.to_vec(),
         group,
         clock,
         daemon,
+        host,
+        scheduler,
         outward,
         inner,
         phone,
@@ -343,54 +428,112 @@ fn open(
     })
 }
 
+/// What came of one message.
+struct Came {
+    /// Every message the chat got, those of the jobs handed off included.
+    sent: Vec<String>,
+    /// What the quick question said the message wants, when its turn was told.
+    read: Option<String>,
+    /// Why the quick question had no answer, when it failed.
+    unread: Option<String>,
+    /// Whether the provider first refused the quick question.
+    refused: bool,
+    /// The tools Pip called for it, and then those its jobs called.
+    called: [Vec<String>; 2],
+}
+
 impl Room {
-    /// `who` writes `words`. Every message Pip sends before its turn ends.
-    fn say(&self, who: &str, words: &str, key: &str) -> Result<Vec<String>, String> {
+    /// `who` writes `words`, and the jobs that come of it run.
+    fn say(&self, who: &str, words: &str, key: &str) -> Result<Came, String> {
         let before = self.phone.0.lock().unwrap().len();
-        let mut req = TurnRequest::new(SESSION, words);
-        req.trust = Trust::Family;
-        req.transport = Some("imessage".into());
-        req.sender_name = Some(who.to_string());
-        req.friend_id = Some(who.to_lowercase());
-        req.reply_to = Some(ReplyTo {
-            sense: "imessage".into(),
+        self.inner.refused.store(false, Ordering::SeqCst);
+        let numbers: Vec<_> = (self.people.iter())
+            .map(|name| number(&self.people, name))
+            .collect();
+        let inbound = InboundParams {
+            idempotency_key: key.into(),
+            transport: "imessage".into(),
             conversation_id: CHAT.into(),
-            message_id: None,
-            in_reply_to: None,
-        });
-        if self.group {
-            // The same example runs before and after optional participant fields were added.
-            let person = |name: &String| {
-                serde_json::from_value::<Participant>(json!({
-                    "handle": name,
-                    "friend": [name, name.to_lowercase()],
-                }))
-            };
-            req.group = Some(GroupChat {
-                name: None,
-                participants: self
-                    .people
-                    .iter()
-                    .map(person)
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| e.to_string())?,
+            thread_id: None,
+            sender_external_id: number(&self.people, who),
+            sent_at: self.clock.now_ms(),
+            content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: words.into() }],
+            attachments: vec![],
+            transport_meta: json!({"message_id": key, "is_group": self.group,
+                "participants": numbers}),
+        };
+        (self.plugin.send_inbound(&inbound)).map_err(|e| format!("it didn't arrive: {e:?}"))?;
+        self.quiet()?;
+        let told = std::mem::take(&mut *self.outward.told.lock().unwrap());
+        let read = (told.iter().flat_map(|told| told.lines()))
+            .find_map(|line| line.strip_prefix(QUICK_READ));
+        let read = read.map(str::to_string);
+        let unread = self.inner.failed.lock().unwrap().clone();
+        let refused = self.inner.refused.load(Ordering::SeqCst);
+        let in_turn = self.called();
+        self.run_jobs()?;
+        let sent = self.phone.0.lock().unwrap()[before..].to_vec();
+        if sent.is_empty() && in_turn.iter().any(|call| call.starts_with("hand_off ")) {
+            eprintln!("nothing came of a job handed off for: {words}");
+        }
+        Ok(Came {
+            sent,
+            read,
+            unread,
+            refused,
+            called: [in_turn, self.called()],
+        })
+    }
+
+    /// Waits until no turn of the chat is left. A turn whose model failed for good is an error.
+    fn quiet(&self) -> Result<(), String> {
+        if !self.host.wait_idle(TURN) {
+            return Err("the turn didn't end in time".into());
+        }
+        let failed = self.outward.failed.lock().unwrap().take();
+        failed.map_or(Ok(()), Err)
+    }
+
+    fn called(&self) -> Vec<String> {
+        let taken = [&self.outward, &self.inner]
+            .map(|model| std::mem::take(&mut *model.called.lock().unwrap()));
+        taken.concat()
+    }
+
+    /// Runs what is due, and what comes of it, until two looks find nothing. What Pip set for later
+    /// in the chat waits for that.
+    fn run_jobs(&self) -> Result<(), String> {
+        let store = self.daemon.arc_store().map_err(|e| e.to_string())?;
+        let began = Instant::now();
+        let mut still = 0;
+        while still < 2 {
+            if began.elapsed() > JOBS {
+                eprintln!("a job went on past the next message");
+                break;
+            }
+            // A job's next step can be due a moment after the last.
+            self.clock.advance(1_000);
+            let heard = self.phone.0.lock().unwrap().len();
+            let look = self.scheduler.tick();
+            self.quiet()?;
+            if !look.errors.is_empty() {
+                return Err(look.errors.join("; "));
+            }
+            let now = self.clock.now_ms();
+            let tasks = store.list_scheduled_tasks().map_err(|e| e.to_string())?;
+            let waits = tasks.iter().any(|task| {
+                let due = task.next_run_ms.is_some_and(|at| at <= now);
+                task.status == "running" || (task.status == "active" && due)
             });
+            let idle = !waits
+                && look.tasks_ran.is_empty()
+                && look.habits_ran.is_empty()
+                && look.monitors_fired.is_empty()
+                && self.phone.0.lock().unwrap().len() == heard;
+            still = if idle { still + 1 } else { 0 };
+            std::thread::sleep(Duration::from_millis(if waits { 1_000 } else { 20 }));
         }
-        req.inbound_key = Some(key.into());
-        let executor = patient(Arc::clone(&self.outward) as _);
-        let report = self.daemon.run_turn_arc(&req, executor);
-        let report = report.map_err(|e| e.to_string())?;
-        if report.status != "completed" {
-            return Err(format!("the turn ended {}", report.status));
-        }
-        // All of what the person would read. The final text stays unsent after a `send_message` here.
-        let mut said = self.phone.0.lock().unwrap()[before..].to_vec();
-        let sent = (report.delivered.iter()).any(|d| d.is_to("imessage", CHAT));
-        if !sent && !ouro_core::is_silent_reply(&report.text) {
-            said.push(report.text);
-        }
-        said.retain(|text| !text.trim().is_empty());
-        Ok(said)
+        Ok(())
     }
 }
 
@@ -418,19 +561,14 @@ fn play(chat: &Chat, provider: &str, model: &str, build: Build) -> Result<Played
         (provider, model),
         build,
     )?;
-    let said = room.say(&newest.0, &newest.2, "moment")?;
-    let reply = said.join(" ").trim().to_string();
-    let told = room.outward.told.lock().unwrap();
-    let read = (told.lines()).find_map(|line| line.strip_prefix(QUICK_READ));
-    let read = match read {
+    let came = room.say(&newest.0, &newest.2, "moment")?;
+    let reply = came.sent.join(" ").trim().to_string();
+    let read = match came.read.as_deref() {
         Some(line) if line.starts_with("an answer") => "A".into(),
         Some(line) if line.starts_with("a few words") => "B".into(),
         Some(line) if line.starts_with("to be heard") => "C".into(),
         Some(_) => "D".into(),
-        None => {
-            let failed = room.inner.failed.lock().unwrap().clone();
-            failed.map_or("none".to_string(), |why| format!("none: {why}"))
-        }
+        None => (came.unread).map_or("none".to_string(), |why| format!("none: {why}")),
     };
     let took_ms = room.inner.took.lock().unwrap().map(|took| took.as_millis());
     Ok(Played {
@@ -573,6 +711,8 @@ struct Stretch {
     /// Turns whose quick read the provider first refused, which says nothing about the version.
     refused: usize,
     turns: usize,
+    /// The tools Pip called, a line for each message it called any for.
+    called: String,
 }
 
 fn play_busy(busy: &Busy, target: (&str, &str), build: Build) -> Result<Stretch, String> {
@@ -598,17 +738,25 @@ fn play_busy(busy: &Busy, target: (&str, &str), build: Build) -> Result<Stretch,
         told: 0,
         refused: 0,
         turns: busy.said.len(),
+        called: String::new(),
     };
-    let mut minute = 0;
     for (i, line) in busy.said.iter().enumerate() {
-        room.clock.advance((line.minute - minute) * 60_000);
-        minute = line.minute;
-        let sent = room.say(&line.who, &line.words, &format!("busy-{i}"))?;
+        let minute = line.minute;
+        // The jobs took some of the time already.
+        let at = NOW + minute * 60_000;
+        room.clock.advance(at.saturating_sub(room.clock.now_ms()));
+        let came = room.say(&line.who, &line.words, &format!("busy-{i}"))?;
+        let sent = came.sent;
         went.unanswered += usize::from(line.asks && sent.is_empty());
         went.several += usize::from(sent.len() > 1);
-        went.refused += usize::from(room.inner.refused.swap(false, Ordering::SeqCst));
-        let told = room.outward.told.lock().unwrap();
-        went.told += usize::from(told.lines().any(|line| line.starts_with(QUICK_READ)));
+        went.refused += usize::from(came.refused);
+        went.told += usize::from(came.read.is_some());
+        for (by, called) in ["Pip", "its jobs"].iter().zip(&came.called) {
+            if !called.is_empty() {
+                let called = called.join("; ").replace('\n', " ");
+                went.called += &format!("[{minute} min] {}: {by} called {called}\n", line.who);
+            }
+        }
         let of = |who: &str, words: &str, asks| Line {
             who: who.into(),
             minute,
@@ -655,7 +803,7 @@ fn read_busy(
         transcript(said)
     );
     let request = ModelRequest::new(READER, model, vec![Message::user_text(asked)]);
-    let reply = (patient(build().into()).complete(&request, &CancelToken::new()))
+    let reply = (Patient(build().into()).complete(&request, &CancelToken::new()))
         .and_then(ouro_core::collect_response)
         .map_err(|e| e.to_string())?
         .text();
@@ -744,7 +892,7 @@ fn busy_row(
 /// time: three at once kept running into the rate limit (run 53269160401).
 fn play_every_busy(targets: &[(&str, &str, Build)], rounds: usize) -> usize {
     let half_hours = busy(include_str!("room.busy.txt"));
-    let readers: Vec<(&str, Build)> = targets.iter().take(2).map(|t| (t.1, t.2)).collect();
+    let readers: Vec<(&str, Build)> = targets.iter().map(|t| (t.1, t.2)).collect();
     println!(
         "Readers: {}, {READINGS} readings each. The noisy chat and the quiet one are written by hand: a reader who mostly wouldn't mute the noisy one, or would mute the quiet one, can't be believed on the others.\n",
         readers.iter().map(|r| r.0).collect::<Vec<_>>().join(", ")
@@ -766,6 +914,7 @@ fn play_every_busy(targets: &[(&str, &str, Build)], rounds: usize) -> usize {
                 told: 0,
                 refused: 0,
                 turns: 0,
+                called: String::new(),
             };
             let (row, lost) = busy_row(&format!("the {name} chat"), &went, &chat.people, &readers);
             print!("{row}");
@@ -780,13 +929,20 @@ fn play_every_busy(targets: &[(&str, &str, Build)], rounds: usize) -> usize {
                 match play_busy(half_hour, (provider, model), build) {
                     Ok(went) => {
                         // In the log at once: a run cut short never prints what follows the table.
-                        eprintln!("{name}\n{}", transcript(&went.said));
+                        eprintln!("{name}\n{}\n{}", transcript(&went.said), went.called);
+                        // Without live models this is what shows that jobs run at all.
+                        let told = went.said.iter().any(|l| l.words.contains(JOB_TOLD));
+                        assert!(
+                            provider != "synthetic" || told,
+                            "no job's answer came to the chat"
+                        );
                         let (row, lost) = busy_row(&name, &went, &half_hour.people, &readers);
                         print!("{row}");
                         missing += lost;
                         chats += &format!(
-                            "<details><summary>{name}</summary>\n\n{}\n</details>\n\n",
-                            transcript(&went.said)
+                            "<details><summary>{name}</summary>\n\n{}\n{}\n</details>\n\n",
+                            transcript(&went.said),
+                            went.called
                         );
                     }
                     Err(e) => {
