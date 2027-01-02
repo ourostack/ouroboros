@@ -474,7 +474,7 @@ fn resources_and_prompts_round_trip_with_app_views() {
 }
 
 #[test]
-fn ouro_status_keeps_a_partial_observation_instead_of_reading_a_projection() {
+fn ouro_status_keeps_one_observation_instead_of_reading_a_separate_projection() {
     use ouro_mcp::{OuroBackend, TurnDriver};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -482,6 +482,20 @@ fn ouro_status_keeps_a_partial_observation_instead_of_reading_a_projection() {
         status: Value,
         status_calls: Arc<AtomicUsize>,
         view_calls: Arc<AtomicUsize>,
+    }
+
+    #[test]
+    fn invalid_composed_status_is_not_a_successful_observation() {
+        for reply in [
+            Err("synthetic connection failure".to_string()),
+            Ok(json!({})),
+            Ok(json!({"structuredContent": {"ouro": {"data": {}}}})),
+        ] {
+            let (status, view) = ouro_mcp::status_from_composed(reply);
+            assert_eq!(status["ready"], false);
+            assert!(status["error"].is_string(), "{status}");
+            assert!(view.is_none());
+        }
     }
     impl TurnDriver for D {
         fn status(&self) -> Value {
@@ -508,7 +522,6 @@ fn ouro_status_keeps_a_partial_observation_instead_of_reading_a_projection() {
         json!({"status": "running", "ready": true}),
         json!({"status": "running", "ready": false, "error": "known connection fault"}),
     ] {
-        let partial = status["status"] == "partial";
         let status_calls = Arc::new(AtomicUsize::new(0));
         let view_calls = Arc::new(AtomicUsize::new(0));
         let backend = OuroBackend::new(D {
@@ -531,16 +544,12 @@ fn ouro_status_keeps_a_partial_observation_instead_of_reading_a_projection() {
             status
         );
         assert_eq!(status_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(view_calls.load(Ordering::SeqCst), usize::from(!partial));
+        assert_eq!(view_calls.load(Ordering::SeqCst), 0);
         let mut structured = answer.structured_content.unwrap();
         let view = structured.as_object_mut().unwrap().remove("ouro").unwrap();
         assert_eq!(structured, status);
-        if partial {
-            assert_eq!(view["data"], status);
-            assert_eq!(view["tree"]["component"], "Card");
-        } else {
-            assert_eq!(view, json!({"data": {"prebuilt": true}}));
-        }
+        assert_eq!(view["data"], status);
+        assert_eq!(view["tree"]["component"], "Card");
     }
 }
 

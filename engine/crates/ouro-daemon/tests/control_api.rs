@@ -367,11 +367,99 @@ fn assert_ready_or_read_deadline(status: &Value) {
 }
 
 #[test]
+fn composed_status_does_not_migrate_an_uninitialized_daemon_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    store
+        .put_record(ouro_arc::KIND_OBLIGATIONS, "synthetic", &json!({}))
+        .unwrap();
+    drop(store);
+    let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+    writer
+        .execute_batch("DROP INDEX model_calls_at; BEGIN IMMEDIATE;")
+        .unwrap();
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let mut server = ControlServer::start(
+        daemon,
+        Arc::new(SyntheticModel),
+        None,
+        ControlConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            write_descriptor: false,
+            ..ControlConfig::default()
+        },
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let reply = server.client().composed_ui("status").unwrap();
+    // Origin: implementer, 2027-01-02: reuse the WAL fixture's five-budget HTTP scheduling allowance.
+    assert!(
+        start.elapsed() < ouro_arc::DAEMON_STATUS_READ_LIMIT * 5,
+        "{reply}"
+    );
+    let data = &reply["structuredContent"]["ouro"]["data"];
+    assert_eq!(
+        data["state"]["records"][ouro_arc::KIND_OBLIGATIONS],
+        1,
+        "{reply}"
+    );
+    assert!(data["state"]["read_error"].is_null(), "{reply}");
+    let indexes: u64 = writer
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='model_calls_at'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexes, 0, "observing the store cannot migrate it");
+    writer.execute_batch("ROLLBACK").unwrap();
+    server.shutdown();
+}
+
+fn read_with_pinned_wal(
+    writer: &rusqlite::Connection,
+    read: impl FnOnce() -> Value + Send,
+) -> Value {
+    let start = std::time::Instant::now();
+    // Origin: implementer, 2027-01-02: five existing read budgets allow HTTP scheduling, not a runtime relaxation.
+    let patience = ouro_arc::DAEMON_STATUS_READ_LIMIT * 5;
+    let value = std::thread::scope(|scope| {
+        let request = scope.spawn(read);
+        loop {
+            writer
+                .execute(
+                    "UPDATE synthetic_slow_status SET generation=generation+1",
+                    [],
+                )
+                .unwrap();
+            let busy: i64 = writer
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .unwrap();
+            if busy == 1 {
+                break;
+            }
+            assert!(start.elapsed() < patience, "status never pinned WAL");
+            // Origin: implementer, 2027-01-02: reuse the CLI WAL fixture's 10 ms observation interval.
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        request.join().unwrap()
+    });
+    assert!(start.elapsed() < patience, "{value}");
+    let busy: i64 = writer
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy, 0, "the completed call released its reader");
+    value
+}
+
+#[test]
 fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() {
     for (kind, projection_only) in [
         (ouro_arc::KIND_CARES, false),
         (ouro_arc::KIND_OBLIGATIONS, false),
         (ouro_arc::KIND_OBLIGATIONS, true),
+        ("runtime_blobs", true),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = synthetic_bundle(dir.path());
@@ -381,6 +469,12 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
         store
             .put_record(ouro_arc::KIND_OBLIGATIONS, "synthetic-extra", &json!({}))
             .unwrap();
+        if kind == "runtime_blobs" {
+            store
+                .put_session_history_blob_cas("synthetic-history", "[]", 0)
+                .unwrap()
+                .unwrap();
+        }
         store
             .put_record(ouro_arc::KIND_CARES, "synthetic", &json!({}))
             .unwrap();
@@ -415,7 +509,7 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
         };
         writer.execute_batch(&sql).unwrap();
         let mut server = ControlServer::start(
-            daemon,
+            Arc::clone(&daemon),
             Arc::new(SyntheticModel),
             None,
             ControlConfig {
@@ -427,38 +521,14 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
         .unwrap();
         let client = server.client();
         let start = std::time::Instant::now();
-        // Origin: implementer, 2027-01-02: five existing read budgets allow HTTP scheduling, not a runtime relaxation.
-        let patience = ouro_arc::DAEMON_STATUS_READ_LIMIT * 5;
-        let view = std::thread::scope(|scope| {
-            let request = scope.spawn(|| client.composed_ui("status"));
-            loop {
-                writer
-                    .execute(
-                        "UPDATE synthetic_slow_status SET generation=generation+1",
-                        [],
-                    )
-                    .unwrap();
-                let busy: i64 = writer
-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
-                    .unwrap();
-                if busy == 1 {
-                    break;
-                }
-                assert!(
-                    start.elapsed() < patience,
-                    "control: composed status never pinned WAL"
-                );
-                // Origin: implementer, 2027-01-02: reuse the CLI WAL fixture's 10 ms observation interval.
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            request.join().unwrap().unwrap()
-        });
-        assert!(start.elapsed() < patience, "{view}");
+        let view = read_with_pinned_wal(&writer, || client.composed_ui("status").unwrap());
         let ouro = &view["structuredContent"]["ouro"];
         let status = &ouro["data"];
         assert_eq!(status["status"], "partial", "{view}");
         assert_ready_or_read_deadline(status);
-        let part = if projection_only {
+        let part = if kind == "runtime_blobs" {
+            "composed_ui.conversations".to_string()
+        } else if projection_only {
             "composed_ui.obligations".to_string()
         } else {
             format!("records.{kind}")
@@ -483,7 +553,11 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
             );
         }
         if projection_only {
-            assert_eq!(status["state"]["records"][kind], 2, "{view}");
+            assert_eq!(
+                status["state"]["records"][ouro_arc::KIND_OBLIGATIONS],
+                2,
+                "{view}"
+            );
             assert_eq!(
                 status["state"]["records"][ouro_arc::KIND_CARES],
                 1,
@@ -503,6 +577,39 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
             "composed status released its reader while the server stayed alive"
         );
         assert_eq!(client.health().unwrap()["ok"], true);
+        if projection_only {
+            let mcp = build_mcp_server(DaemonMcpDriver::new(
+                Arc::clone(&daemon),
+                Arc::new(SyntheticModel),
+                LaneName::Outward,
+                Trust::Own,
+            ));
+            let conn = ouro_mcp::Connection::new();
+            mcp.handle(&conn, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"synthetic-status","version":"1"}
+            }}));
+            let reply = read_with_pinned_wal(&writer, || {
+                mcp.handle(&conn, json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ouro_status","arguments":{}}
+            })).unwrap()
+            });
+            let mut raw = reply["result"]["structuredContent"].clone();
+            let composed = raw.as_object_mut().unwrap().remove("ouro").unwrap();
+            let text: Value =
+                serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(raw["status"], "partial", "{reply}");
+            assert_eq!(raw, text, "{reply}");
+            assert_eq!(raw, composed["data"], "{reply}");
+            assert!(
+                raw["state"]["unread"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(part)),
+                "{reply}"
+            );
+            assert_eq!(client.health().unwrap()["ok"], true);
+        }
         eprintln!(
             "synthetic composed status: kind={kind}; projection_only={projection_only}; elapsed={:?}; WAL1->0; partial tree/raw agreement; server still answering",
             start.elapsed()

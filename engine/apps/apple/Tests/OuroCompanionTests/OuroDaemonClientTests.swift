@@ -328,11 +328,16 @@ final class OuroDaemonClientTests: XCTestCase {
 
         await MainActor.run {
             XCTAssertEqual(state.status?.status, "partial")
+            XCTAssertNil(state.status?.state?.dbPresent)
             XCTAssertEqual(state.obligationsCount, 1)
             XCTAssertNil(state.habitsCount)
             XCTAssertNil(state.episodesCount)
             XCTAssertNil(state.continuityTotalCount)
         }
+        let current = await MainActor.run { state.status?.state }
+        let runtime = try XCTUnwrap(current)
+        let encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(runtime)) as? [String: Any])
+        XCTAssertNil(encoded["db_present"])
     }
 
     func testPartialRecordCountsKeepMeasuredValuesBesideUnknownValues() async throws {

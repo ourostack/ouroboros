@@ -189,13 +189,31 @@ pub(super) fn report_with(
         && status["state"]["read_error"].is_string()
     {
         let _budget = ouro_arc::ReadBudget::enter(ouro_arc::STATUS_READ_LIMIT, || false);
-        if let Ok(here) = daemon.status() {
-            crate::fill_unread(status, &here);
-        }
+        crate::fill_unread_locally(status, daemon);
     }
     let restarting = crate::auto_update::restarting_now(home);
     checking("its bundle, senses and stuck work", &Value::Null);
     let mut data = bundle_report(daemon, status.as_ref(), restarting.as_ref());
+    if let Some(why) = status
+        .as_ref()
+        .and_then(|status| status["state"]["retry_error"].as_str())
+    {
+        data["status_read_error"] = json!(why);
+        data["ok"] = json!(false);
+        crate::doctor_fix::add_findings(
+            &mut data,
+            &[Diagnostic::new(
+                Severity::Error,
+                "status_read_failed",
+                format!("this process could not read the missing status: {why}"),
+                RepairActor::AgentRunnable,
+                format!(
+                    "run `ouro-v2 status --bundle {}` to inspect the database error, repair it, then run doctor again",
+                    path_word(daemon.bundle().root())
+                ),
+            )],
+        );
+    }
     if let Some((pid, _)) = database {
         data["database"] = json!({"pid": pid, "locked": true});
     }

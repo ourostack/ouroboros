@@ -2094,6 +2094,8 @@ pub(crate) struct LoadedHistory {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum HistoryLoadError {
+    #[error("{0}")]
+    Stopped(ArcError),
     #[error("history store is busy: {0}")]
     Busy(ArcError),
     #[error("{0}")]
@@ -2102,7 +2104,9 @@ pub(crate) enum HistoryLoadError {
 
 impl From<ArcError> for HistoryLoadError {
     fn from(error: ArcError) -> Self {
-        if error.is_busy() {
+        if matches!(error, ArcError::ReadStopped { .. }) {
+            Self::Stopped(error)
+        } else if error.is_busy() {
             Self::Busy(error)
         } else {
             Self::Other(error.to_string())
@@ -2124,6 +2128,7 @@ impl From<HistoryLoadError> for String {
 
 fn history_load_error(path: PathBuf, error: HistoryLoadError) -> DaemonError {
     match error {
+        HistoryLoadError::Stopped(error) => DaemonError::Arc(error),
         HistoryLoadError::Busy(error) => DaemonError::HistoryBusy {
             path,
             detail: error.to_string(),
@@ -4574,18 +4579,8 @@ impl Daemon {
         if let Some(s) = self.state.get() {
             return Ok(Some((*s.arc).clone()));
         }
-        let _init = self
-            .state_init
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(s) = self.state.get() {
-            return Ok(Some((*s.arc).clone()));
-        }
         let db = bundle_db_path(self.bundle().root());
-        if !db.exists() {
-            return Ok(None);
-        }
-        Ok(Some(ArcStore::open_bundle(self.bundle().root())?))
+        Ok(ArcStore::open_for_status(&db)?)
     }
 
     pub fn is_paused(&self) -> bool {

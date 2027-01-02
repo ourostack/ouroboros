@@ -197,7 +197,7 @@ public struct OuroLanes: Codable, Equatable, Sendable {
 }
 
 public struct OuroRuntimeState: Codable, Equatable, Sendable {
-    public let dbPresent: Bool
+    public let dbPresent: Bool?
     /// Nil when Ouro couldn't read its records.
     public let records: [String: Int?]?
 
@@ -206,14 +206,14 @@ public struct OuroRuntimeState: Codable, Equatable, Sendable {
         case records
     }
 
-    public init(dbPresent: Bool = false, records: [String: Int?]? = [:]) {
+    public init(dbPresent: Bool? = nil, records: [String: Int?]? = [:]) {
         self.dbPresent = dbPresent
         self.records = records
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        dbPresent = try container.decodeIfPresent(Bool.self, forKey: .dbPresent) ?? false
+        dbPresent = try container.decodeIfPresent(Bool.self, forKey: .dbPresent)
         records = try container.decodeIfPresent([String: Int?].self, forKey: .records)
     }
 

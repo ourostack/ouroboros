@@ -7,3 +7,5 @@ The MCP status door returns an exhausted observation with its measured and unkno
 When a later count times out, earlier record counts stay visible beside the unread kinds. The native companions decode both together. The direct composed status page shares the same one-second budget and shows the partial observation without reopening its database or offering a pause change based on an unread value.
 
 An exhausted later projection also keeps its already measured status. A local retry reports genuine database faults alongside the live partial answer, and runtime diagnostics retain earlier measured counts and findings when a subsequent query fails.
+
+MCP uses that one observation for its text, raw fields and view. Viewing a store before runtime initialization does not migrate it, and session-history interruption keeps its typed reason. Doctor names genuine local-retry failures too, and the Apple companion keeps unread database presence unknown.
