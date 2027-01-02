@@ -1995,7 +1995,8 @@ impl DaemonTools {
                     ),
                 };
                 let note = format!(
-                    "not sent yet: {earlier}. To send them again anyway, make the same call again."
+                    "{}: {earlier}. To send them again anyway, make the same call again.",
+                    ouro_core::waiting::NOT_SENT_YET,
                 );
                 told.insert(call, vec![message_id]);
                 return Err(note);

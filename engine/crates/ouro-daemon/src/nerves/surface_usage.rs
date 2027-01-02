@@ -549,6 +549,7 @@ impl TelemetrySink for LedgerSink {
                     | "first_word_due"
                     | "first_word_from_word_step"
                     | "first_word_from_turn"
+                    | "first_word_that_it_is_stuck"
                     | "first_word_none"
             ) | ("providers", "silent_chat_discarded_usage")
         ) || event.component == "engine"

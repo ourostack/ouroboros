@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, Scope};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 type Event = Result<ModelEvent, ModelError>;
 
@@ -85,6 +85,28 @@ pub(crate) struct Running {
     credit: Option<Arc<Credit>>,
 }
 
+/// How long the turn listens to a request that says nothing, each while that matters.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Until {
+    /// When a word is due beside it, or too late if it is one itself.
+    pub(crate) word: Option<Instant>,
+    /// How long its provider may send nothing until somebody is to hear that the model is stuck,
+    /// also once it was asked a second time.
+    pub(crate) stuck: Option<Duration>,
+}
+
+impl Until {
+    pub(crate) fn ever(self) -> bool {
+        self.word.is_some() || self.stuck.is_some()
+    }
+
+    fn next(self, request: &CancelToken) -> Option<Instant> {
+        let word = self.word.filter(|_| request.is_silent());
+        let stuck = (self.stuck).and_then(|after| Some(request.quiet_since()? + after));
+        word.into_iter().chain(stuck).min()
+    }
+}
+
 /// What it still says. Dropped, it ends.
 struct Rest {
     cancel: CancelToken,
@@ -108,7 +130,7 @@ impl Running {
         model: &'scope dyn ModelExecutor,
         request: &ModelRequest,
         cancel: CancelToken,
-        until: Instant,
+        until: Until,
         text_goes_out: bool,
     ) -> Heard {
         let (out, events) = channel();
@@ -195,7 +217,7 @@ impl Running {
             promised: false,
             credit,
         };
-        running.hear(Some(until))
+        running.hear(until)
     }
 
     pub(crate) fn became(&self) -> Arc<Became> {
@@ -229,14 +251,17 @@ impl Running {
     }
 
     /// Its answer once that begins, or silence when there is none by `until`.
-    pub(crate) fn hear(mut self, until: Option<Instant>) -> Heard {
+    pub(crate) fn hear(mut self, until: Until) -> Heard {
         loop {
             // A call that has begun to be written isn't silence.
-            let event = match until.filter(|_| self.rest.cancel.is_silent()) {
+            let event = match until.next(&self.rest.cancel) {
                 Some(at) => {
                     let left = at.saturating_duration_since(Instant::now());
                     match self.rest.events.recv_timeout(left) {
-                        Err(RecvTimeoutError::Timeout) if self.rest.cancel.is_silent() => {
+                        Err(RecvTimeoutError::Timeout)
+                            if (until.next(&self.rest.cancel))
+                                .is_some_and(|next| next <= Instant::now()) =>
+                        {
                             return Heard::Silence(self);
                         }
                         Err(RecvTimeoutError::Timeout) => continue,
@@ -286,6 +311,22 @@ impl Drop for Rest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A model that thinks for long without a word still sends something now and then.
+    #[test]
+    fn who_is_told_that_it_is_stuck_hears_so_only_once_its_provider_is_quiet_that_long() {
+        let request = CancelToken::new().first_request();
+        let until = Until {
+            word: None,
+            stuck: Some(Duration::from_secs(30)),
+        };
+        let first = until.next(&request).unwrap();
+        while Instant::now() + Duration::from_secs(30) <= first {}
+        request.heard();
+        assert!(until.next(&request).unwrap() > first);
+        assert!(request.begin());
+        assert_eq!(until.next(&request), None);
+    }
 
     /// Some providers refuse in the reason an answer stopped.
     #[test]

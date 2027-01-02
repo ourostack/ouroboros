@@ -1208,6 +1208,7 @@ fn a_running_turn_keeps_its_thinking_when_the_harness_adds_text() {
                 word_within: None,
                 word_late: None,
                 lets_go_after: None,
+                stuck_after: None,
             });
         }
         let mut news = |_: &[Message], _: &mut NewsStep| match added {
@@ -2812,6 +2813,7 @@ fn words_beside_a_rest_that_waited_for_an_approval_are_handed_back() {
             word_within: None,
             word_late: None,
             lets_go_after: None,
+            stuck_after: None,
         });
         let mut history = Vec::new();
         let mut on_delta = |_: &str| {};
