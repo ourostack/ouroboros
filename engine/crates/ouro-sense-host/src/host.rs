@@ -74,7 +74,7 @@ pub use copies::{Copies, Refusal, Say};
 // A message only one machine got, finished by another.
 #[path = "handover.rs"]
 mod handover;
-pub use handover::{ROUTE_META, SoFar, Unfinished};
+pub use handover::{HandedOver, ROUTE_META, SoFar, Unfinished};
 
 #[path = "asks.rs"]
 mod asks;

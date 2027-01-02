@@ -91,6 +91,8 @@ struct Model {
     says: Arc<Mutex<Option<String>>>,
     /// How the next answer on any copy goes; it takes it.
     breaks_off: Arc<Mutex<Option<BreaksOff>>>,
+    /// See [`Errand`].
+    errand: Arc<Mutex<Option<Errand>>>,
     /// Its provider refuses this copy's sign-in.
     refused: AtomicBool,
     /// Each request fails in a way that no wait or other provider mends.
@@ -98,6 +100,66 @@ struct Model {
     unready: AtomicBool,
     /// It refuses the next turn for what was written to it.
     refuses_words: AtomicBool,
+}
+
+/// What a person asks of the agent in "question one": to tell each of these guests something, one
+/// after another. Each copy has words of its own for it.
+#[derive(Clone)]
+struct Errand {
+    guests: Vec<String>,
+    heard: Arc<sends::Heard>,
+    /// The machine that stands still while this is set, once so many have heard.
+    stop: Option<(&'static str, usize, Arc<AtomicBool>)>,
+}
+
+impl Errand {
+    fn stops(&self, machine: &str) -> Option<Arc<AtomicBool>> {
+        let (on, after, stands) = self.stop.as_ref()?;
+        let now = *on == machine && self.heard.all().len() == *after && stands.load(SeqCst);
+        now.then(|| Arc::clone(stands))
+    }
+
+    /// The next guest to tell, as an agent that reads what it is shown would choose, and the id of
+    /// the call.
+    fn next(&self, messages: &[ouro_core::Message]) -> Option<(&str, String)> {
+        use ouro_core::ContentBlock::{Text, ToolResult};
+        let from = messages.iter().rposition(|m| {
+            // A reminder of what still waits quotes it too.
+            let opens = m.id.as_deref().is_some_and(|id| id.starts_with("turn:"));
+            opens && says(m, "question one")
+        })?;
+        let blocks = || messages[from..].iter().flat_map(|m| &m.content);
+        for guest in &self.guests {
+            let listed = format!("imessage {guest}: sent");
+            if blocks().any(|b| matches!(b, Text { text, .. } if text.contains(&listed))) {
+                continue;
+            }
+            let call = format!("tell-{guest}-");
+            let results: Vec<_> = blocks()
+                .filter_map(|b| match b {
+                    ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                        ..
+                    } if tool_use_id.starts_with(&call) => Some((*is_error, content.clone())),
+                    _ => None,
+                })
+                .collect();
+            match results.last() {
+                None => {}
+                Some((true, why)) if why.contains("End this turn") => return None,
+                Some((true, why))
+                    if results.len() == 1
+                        && why.contains("same call again")
+                        && !why.contains("already sent")
+                        && !why.contains("already wrote") => {}
+                Some(_) => continue,
+            }
+            return Some((guest, format!("{call}{}", results.len())));
+        }
+        None
+    }
 }
 
 /// Counts its calls on every copy.
@@ -189,6 +251,13 @@ impl ModelExecutor for Model {
         }
         let hang = stuck.map(|(_, hangs, _)| hangs);
         let hang = hang.or_else(|| self.hang.lock().unwrap().take());
+        let errand = self
+            .errand
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|_| key.is_some());
+        let hang = hang.or_else(|| errand.as_ref()?.stops(self.machine));
         if let (Some(key), Some(hang)) = (key, &hang) {
             let hung = (key.to_string(), Arc::clone(hang), cancel.clone());
             self.hung.lock().unwrap().push(hung);
@@ -200,6 +269,16 @@ impl ModelExecutor for Model {
         // next one.
         if hang.is_some() && cancel.is_cancelled() {
             return Err(ModelError::Cancelled);
+        }
+        if let Some((guest, id)) = errand.as_ref().and_then(|e| e.next(&request.messages)) {
+            let text = format!("The shuttle leaves at four ({})", self.machine);
+            let input = json!({"sense": "imessage", "conversation_id": guest, "text": text});
+            let call = ouro_core::ContentBlock::tool_use(&id, "send_message", input);
+            let events = [
+                ModelEvent::Block(call),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ];
+            return Ok(Box::new(events.into_iter().map(Ok)));
         }
         let last = request.messages.last();
         let looks_up = (self.looks_up)
@@ -276,6 +355,7 @@ struct Phone {
     sent: Arc<Mutex<Vec<String>>>,
     chat: Chat,
     clock: Arc<ManualClock>,
+    heard: Arc<sends::Heard>,
     /// Its messages arrive, but its word that they did is lost.
     unconfirmed: bool,
 }
@@ -291,6 +371,7 @@ impl SenseHandler for Phone {
         });
         let landed = (self.clock.now_ms(), p.text.clone());
         self.chat.lock().unwrap().push(landed);
+        self.heard.note(&p.conversation_id);
         let said = files.chain(std::iter::once(p.text));
         self.sent.lock().unwrap().extend(said);
         if self.unconfirmed {
@@ -332,6 +413,8 @@ struct World {
     clock: Arc<ManualClock>,
     overlap: Option<Overlap>,
     chat: Chat,
+    /// Who was sent something by iMessage, whichever machine sent it.
+    heard: Arc<sends::Heard>,
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// The tool call the next model call on any copy makes; it takes it.
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
@@ -344,6 +427,7 @@ struct World {
     says: Arc<Mutex<Option<String>>>,
     /// See [`Model::breaks_off`].
     breaks_off: Arc<Mutex<Option<BreaksOff>>>,
+    errand: Arc<Mutex<Option<Errand>>>,
     /// The machine that has room for one turn at a time.
     one_turn: Option<&'static str>,
     /// Gives each copy [`mock_mcp_server`]'s tools, and calls to it this limit.
@@ -383,6 +467,7 @@ impl World {
             clock: Arc::new(ManualClock::new(T0)),
             overlap: None,
             chat: Arc::default(),
+            heard: Arc::default(),
             hang: Arc::default(),
             tool: Arc::default(),
             looks_up: None,
@@ -390,6 +475,7 @@ impl World {
             looked_up: Arc::default(),
             says: Arc::default(),
             breaks_off: Arc::default(),
+            errand: Arc::default(),
             one_turn: None,
             mcp_limit: None,
             pays: false,
@@ -546,6 +632,7 @@ impl World {
             rereads: self.rereads,
             says: Arc::clone(&self.says),
             breaks_off: Arc::clone(&self.breaks_off),
+            errand: Arc::clone(&self.errand),
             refused: AtomicBool::new(false),
             fails: AtomicBool::new(false),
             unready: AtomicBool::new(false),
@@ -632,6 +719,7 @@ impl World {
             Arc::new(Phone {
                 sent: Arc::clone(sent),
                 chat: Arc::clone(&self.chat),
+                heard: Arc::clone(&self.heard),
                 clock: self.clock.clone(),
                 unconfirmed: false,
             }),
@@ -1322,6 +1410,16 @@ mod sends {
     /// Who heard from the agent, in the order they did.
     #[derive(Default)]
     pub(super) struct Heard(Mutex<Vec<String>>);
+
+    impl Heard {
+        pub(super) fn note(&self, to: &str) {
+            self.0.lock().unwrap().push(to.into());
+        }
+
+        pub(super) fn all(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
 
     impl SenseHandler for Heard {
         fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
@@ -6415,6 +6513,7 @@ fn copy_readiness_requires_a_way_to_answer_on_each_machine() {
     let handler = Arc::new(Phone {
         sent: Arc::clone(&b.sent),
         chat: Arc::clone(&w.chat),
+        heard: Arc::clone(&w.heard),
         clock: w.clock.clone(),
         unconfirmed: false,
     });
@@ -10315,6 +10414,7 @@ impl World {
         let phone = Phone {
             sent: Arc::clone(&sent),
             chat: Arc::default(),
+            heard: Arc::default(),
             clock: self.clock.clone(),
             unconfirmed,
         };
@@ -16439,4 +16539,122 @@ fn a_channel_can_leave_a_known_gone_machine_but_not_a_new_owner() {
         claim(&place, "telegram", now, &["mini"]).unwrap(),
         ChannelClaim::Theirs(_)
     ));
+}
+
+/// A person asks for something to be told to twelve others, and the machine at it goes quiet.
+/// Nobody writes again (#5053).
+mod errands {
+    use super::*;
+
+    struct Asked {
+        w: World,
+        a: Copy,
+        b: Copy,
+        reach: Reach,
+        /// Set while the first copy stands still, with five told.
+        still: Arc<AtomicBool>,
+    }
+
+    /// The first copy stands still once it has told five of the twelve.
+    fn stands_still_after_five() -> Asked {
+        let w = World::new();
+        for machine in ["mini", "studio"] {
+            let asker = w.root(machine).join("friends/asker.json");
+            let friend = std::fs::read_to_string(&asker).unwrap();
+            std::fs::write(&asker, friend.replace("acquaintance", "family")).unwrap();
+        }
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let reach = w.reach(&[&a, &b]);
+        w.pass(3 * MINUTE, &[&a, &b]);
+        let still = Arc::new(AtomicBool::new(true));
+        *w.errand.lock().unwrap() = Some(Errand {
+            guests: (1..=12).map(|n| format!("guest-{n:02}")).collect(),
+            heard: w.heard.clone(),
+            stop: Some((a.machine, 5, still.clone())),
+        });
+        reach.teams_to(&a, &reach.teams_message("one"), w.clock.now_ms());
+        stands(&a, &still);
+        assert_eq!(w.heard.all().len(), 5);
+        w.clock.advance(1);
+        a.copies.beat();
+        b.copies.beat();
+        Asked {
+            w,
+            a,
+            b,
+            reach,
+            still,
+        }
+    }
+
+    /// Waits until `copy` stands still where `still` holds it.
+    #[track_caller]
+    fn stands(copy: &Copy, still: &Arc<AtomicBool>) {
+        crate::patience::until("it stood still", || {
+            let hung = copy.model.hung.lock().unwrap();
+            hung.iter().any(|(_, by, _)| Arc::ptr_eq(by, still))
+        });
+    }
+
+    impl Asked {
+        /// The other copy takes it over, and stands still in turn once eight have heard.
+        fn taken_over_until_eight(&self) -> Arc<AtomicBool> {
+            let halfway = Arc::new(AtomicBool::new(true));
+            let stop = Some((self.b.machine, 8, halfway.clone()));
+            self.w.errand.lock().unwrap().as_mut().unwrap().stop = stop;
+            self.w.pass_for_chats_while_busy(4 * MINUTE, &[&self.b]);
+            stands(&self.b, &halfway);
+            assert_eq!(self.w.heard.all().len(), 8);
+            halfway
+        }
+
+        #[track_caller]
+        fn each_heard_once(&self) {
+            let mut told = self.w.heard.all();
+            told.sort();
+            let all: Vec<_> = (1..=12).map(|n| format!("guest-{n:02}")).collect();
+            assert_eq!(told, all);
+            assert_eq!(by(&self.reach.teams()), ["studio"]);
+        }
+    }
+
+    #[test]
+    fn the_other_copy_tells_the_rest_when_the_first_dies() {
+        let asked = stands_still_after_five();
+        asked.w.pass_for_chats(5 * MINUTE, &[&asked.b]);
+        asked.each_heard_once();
+        asked.w.pass_for_chats(20 * MINUTE, &[&asked.b]);
+        asked.each_heard_once();
+        asked.still.store(false, SeqCst);
+    }
+
+    #[test]
+    fn a_copy_that_wakes_halfway_tells_nobody_that_the_other_told() {
+        let asked = stands_still_after_five();
+        let halfway = asked.taken_over_until_eight();
+        let (a, b) = (&asked.a, &asked.b);
+        asked.still.store(false, SeqCst);
+        asked.w.pass_for_chats_while_busy(2 * MINUTE, &[a, b]);
+        assert_eq!(asked.w.heard.all().len(), 8, "{:?}", asked.w.heard.all());
+        halfway.store(false, SeqCst);
+        asked.w.pass_for_chats(5 * MINUTE, &[a, b]);
+        asked.each_heard_once();
+    }
+
+    #[test]
+    fn a_copy_that_wakes_goes_on_when_the_one_that_took_over_dies() {
+        let asked = stands_still_after_five();
+        let halfway = asked.taken_over_until_eight();
+        asked.still.store(false, SeqCst);
+        asked
+            .w
+            .pass_for_chats_while_busy(MINUTE, &[&asked.a, &asked.b]);
+        assert_eq!(asked.w.heard.all().len(), 8);
+        asked.w.pass_for_chats(6 * MINUTE, &[&asked.a]);
+        let mut told = asked.w.heard.all();
+        told.sort();
+        let all: Vec<_> = (1..=12).map(|n| format!("guest-{n:02}")).collect();
+        assert_eq!(told, all);
+        halfway.store(false, SeqCst);
+    }
 }

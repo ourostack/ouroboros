@@ -376,6 +376,7 @@ fn somebody_who_writes_more_is_answered_from_a_read_of_their_own() {
     let phone = Phone {
         sent: Arc::default(),
         chat: Arc::default(),
+        heard: Arc::default(),
         clock: w.clock.clone(),
         unconfirmed: false,
     };
