@@ -20,6 +20,7 @@ fn run(tools: &dyn ToolExecutor, trust: Trust, name: &str, input: Value) -> Tool
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         },
     )
 }

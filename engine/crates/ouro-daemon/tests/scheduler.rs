@@ -3801,11 +3801,33 @@ mod steps_nobody_is_on {
 
         /// A task about the card, due in a day.
         fn schedule(&self, id: &str) {
-            let prompt = "Go on with trips/boat".into();
+            self.schedule_as(id, "Go on with trips/boat");
+        }
+
+        fn schedule_as(&self, id: &str, prompt: &str) {
+            let prompt = prompt.into();
             let due = self.clock.now_ms() + DAY;
             let mut task = (self.store).wake_task(id.into(), id.into(), prompt, "family", due);
             task.next_run_ms = Some(due);
             self.store.create_local_task(&task, None).unwrap();
+        }
+
+        fn end(&self, id: &str, how: &str) {
+            let task = self.store.get_scheduled_task(id).unwrap().unwrap();
+            if how == "missing" {
+                let tasks = "scheduled_tasks";
+                self.store
+                    .delete_record(tasks, id, task.generation)
+                    .unwrap();
+                return;
+            }
+            let mut ended = task.body;
+            match how {
+                "completed" => ended.status = how.into(),
+                _ => ended.enabled = false,
+            }
+            let tasks = self.store.scheduled_tasks();
+            tasks.update(id, task.generation, &ended).unwrap();
         }
 
         /// A card last changed at 11:58.
@@ -4071,6 +4093,222 @@ mod steps_nobody_is_on {
         assert_eq!(desk.turns_in(DAY - HOUR), 0);
         // That turn, and once it's over nobody has the step.
         assert_eq!(desk.turns_in(2 * HOUR), 2);
+    }
+
+    /// What a card for an ask of its own says below its steps.
+    fn ask(kept_by: &str, also: &str, next: &str) -> String {
+        format!(
+            "\n## The ask\n\n> Get us a boat.\n\n- Who: Nora\n- Kept by: {kept_by}\n\n\
+             The parts, in the words they were written down in:\n\n\
+             - `book-it`: Book it{also}. Tried by task-old-1\n\n\
+             **Next step:** {next}\n- 2026-12-09: task-old-5 looked\n\nEarlier, task-old-2 looked.\n\n\
+             ## Log\n\ntask-old-3 has it. Next step: task-old-4\n"
+        )
+    }
+
+    /// The task's own words name another card, or none (#6793).
+    #[test]
+    fn a_part_whose_card_names_the_task_that_has_it_starts_nothing_until_that_ends() {
+        let row = |evidence: &str| format!("| book-it | — | — | in progress | {evidence} |\n");
+        let table = "## Steps\n\n| Step | Depends on | Repo | State | Evidence |\n\
+                     |---|---|---|---|---|\n";
+        let cards = [
+            format!("{table}{}", row("task-9-a looks tomorrow")),
+            format!("{table}{}{}", row(""), ask("task-9-a", "", "Wait.")),
+            format!("{table}{}{}", row(""), ask("me", "", "task-9-a looks.")),
+            ask("me", "", "Waits: task-9-a looks."),
+            ask("task-9-a", "", "Wait."),
+            "## Next step\n\nWaits: task-9-a looks.\n".into(),
+            "## Progress log\n\n- Looked.\n\n**Next step:**\n- task-9-a looks.\n".into(),
+        ];
+        let ends = ["completed", "disabled", "missing"].into_iter().cycle();
+        for (card, end) in cards.iter().zip(ends) {
+            let desk = Desk::new();
+            let head = "---\nstatus: processing\nupdated: '2026-12-10T11:58:00Z'\n---\n";
+            let file = "desk/trips/boat/task.md";
+            write_file(&desk.root, file, &format!("{head}{card}"));
+            desk.schedule_as("task-9-a", "Look at the harbour's page");
+            assert_eq!(desk.turns_in(80 * MINUTE), 0, "{card}");
+            desk.end("task-9-a", end);
+            assert_eq!(desk.turns_in(10 * MINUTE), 1, "{end}: {card}");
+        }
+    }
+
+    #[test]
+    fn a_task_the_card_names_anywhere_else_does_not_have_the_part() {
+        let log = "## Log\n\n- 2026-12-09: **Next step:** task-9-a looks.\n";
+        for below in [
+            "## Next step\n\n## Log\ntask-9-a looked".to_string(),
+            format!("## Next step\n\nBook it.\n\n{log}"),
+            log.to_string(),
+            format!("{log}\n**Next step:** Book it.\n"),
+        ] {
+            let desk = Desk::new();
+            let rows = format!("| book-it | — | — | in progress | |\n\n{below}");
+            desk.card_as("boat", "processing", &rows);
+            desk.schedule_as("task-9-a", "Look at the page");
+            assert_eq!(desk.turns_in(65 * MINUTE), 1, "{below}");
+        }
+        let pay = "| pay-it | — | — | in progress | |\n";
+        for (id, kept_by, rows) in [
+            ("task-old-1", "me", ""),
+            ("task-old-2", "me", ""),
+            ("task-old-3", "me", ""),
+            ("task-old-4", "me", ""),
+            ("task-old-5", "me", ""),
+            // A longer id, and a word that is no name of a task.
+            ("task-old", "me", ""),
+            ("harbour", "me", ""),
+            // With two parts open, it isn't clear which one these are about.
+            ("task-next-5", "me", pay),
+            ("task-9-a", "task-9-a", pay),
+        ] {
+            let desk = Desk::new();
+            let card = ask(kept_by, "", "task-next-5 asks the harbour.");
+            let row = "| book-it | — | — | in progress | (was: task-old-1 has it) |\n";
+            desk.card_as("boat", "processing", &format!("{row}{rows}{card}"));
+            desk.schedule_as(id, "Look at the page");
+            assert!(desk.turns_in(65 * MINUTE) > 0, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_part_followed_on_another_card_starts_nothing_while_something_has_it_there() {
+        const LINK: &str = "trips/ferry#get-a-boat";
+        let row = |evidence: &str, below: &str| {
+            format!("| book-it | — | — | in progress | {evidence} |\n{below}")
+        };
+        let rows = [
+            row("", &ask("me", &format!(" (also `{LINK}`)"), "Wait.")),
+            row(&format!("Same as `{LINK}`."), ""),
+            row("", &ask("me", "", &format!("It is done as {LINK}."))),
+        ];
+        let there = "| get-a-boat | — | — | in progress | Look again by: 2026-12-20 |\n\
+                     | get-a-boat-house | — | — | in progress | Look again by: 2026-12-20 |\n\
+                     | paint-it | — | — | in progress | Look again by: 2026-12-20 |";
+        let has = "Part of trips/ferry, step get-a-boat";
+        for (words, turns) in [
+            ("Go on with trips/ferry#get-a-boat.", 0),
+            ("It is `trips/ferry` (row `get-a-boat`).", 0),
+            (r#"{"card":"trips/ferry","step":"get-a-boat"}"#, 0),
+            ("For a/b#12. Card: trips/ferry. Step: get-a-boat.", 0),
+            (
+                "See src/main.rs#L10. Step `get-a-boat` on `trips/ferry`.",
+                0,
+            ),
+            ("Part of trips/ferry, step get-a-boat-house", 1),
+            ("Part of trips/ferry", 1),
+            ("Part of trips/canoe, step get-a-boat", 1),
+            // At another step of that card, whose words mention this one.
+            (
+                "Do trips/ferry, step paint-it. Somebody else has get-a-boat.",
+                1,
+            ),
+            (
+                r#"{"card":"trips/ferry","step":"paint-it","asked":"- `get-a-boat`: Get one."}"#,
+                1,
+            ),
+            (
+                "Paint the hull. Somebody else has trips/ferry#get-a-boat.\nPart of: paint-it",
+                1,
+            ),
+            (
+                "Do trips/ferry#get-a-boat… [cut]\nDo trips/ferry#get-a-boat-house.",
+                1,
+            ),
+            // Another card, whose ask links this step.
+            ("Go on with trips/boat (also trips/ferry#get-a-boat)", 0),
+            ("Go on with trips/dock (also trips/ferry#get-a-boat)", 1),
+        ] {
+            let desk = Desk::new();
+            desk.card_as("boat", "processing", &rows[1]);
+            desk.card_as("ferry", "processing", there);
+            desk.card_as("dock", "drafting", "");
+            desk.schedule_as("task-9-a", words);
+            assert_eq!(desk.turns_in(65 * MINUTE), turns, "{words}");
+        }
+        for (row, end) in rows.iter().zip(["completed", "disabled", "missing"]) {
+            let desk = Desk::new();
+            desk.card_as("boat", "processing", row);
+            desk.card_as("ferry", "processing", there);
+            desk.schedule_as("task-9-a", has);
+            assert_eq!(desk.turns_in(80 * MINUTE), 0, "{row}");
+            desk.end("task-9-a", end);
+            assert_eq!(desk.turns_in(10 * MINUTE), 1, "{end}: {row}");
+        }
+        // The turn for a step that is left says which, after the ask with its links.
+        for (step, turns) in [("get-a-boat", 0), ("paint-it", 1)] {
+            let desk = Desk::new();
+            desk.card_as("boat", "processing", &rows[1]);
+            desk.card_as("ferry", "processing", there);
+            let about = json!({"asked": format!("(also `{LINK}`)"), "card": "trips/ferry",
+                "question": "Which?", "step": step});
+            desk.schedule_as("left-0a1b-0", &format!("Go on: {about}\n\nRead it."));
+            assert_eq!(desk.turns_in(65 * MINUTE), turns, "{step}");
+        }
+        // It is over there, so what still names it does something else.
+        for (status, state) in [("processing", "delivered"), ("cancelled", "in progress")] {
+            let desk = Desk::new();
+            desk.card_as("boat", "processing", &rows[1]);
+            let there = format!("| get-a-boat | — | — | {state} | |");
+            desk.card_as("ferry", status, &there);
+            desk.schedule_as("task-9-a", has);
+            assert_eq!(desk.turns_in(65 * MINUTE), 1, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_part_that_a_watch_has_starts_nothing_until_it_runs_out() {
+        let desk = Desk::new();
+        desk.card("in progress", "watch-9-a waits for the harbour");
+        let (id, now) = ("watch-9-a", desk.clock.now_ms());
+        let words = "Look at the harbour's page".to_string();
+        let mut task = (desk.store).wake_task(id.into(), id.into(), words, "family", now);
+        task.status = ouro_arc::TASK_WATCHING.into();
+        task.next_run_ms = None;
+        desk.store.create_scheduled_task(&task).unwrap();
+        let watch = json!({"job_id": "", "command": "", "cwd": "", "wake_on": "event",
+            "pattern": "harbour", "expires_at_ms": now + 90 * MINUTE, "max_wakes": 1,
+            "debounce_ms": 0, "wakes": 0, "offset": 0, "matched": []});
+        serde_json::from_value::<ouro_arc::JobMonitor>(watch.clone()).unwrap();
+        let kind = ouro_arc::KIND_JOB_MONITORS;
+        desk.store.put_record(kind, id, &watch).unwrap();
+        assert_eq!(desk.turns_in(85 * MINUTE), 0);
+        desk.turns_in(15 * MINUTE);
+        // The watch has a turn of its own to say that it ran out.
+        let prompts = desk.model.prompts();
+        let left = prompts
+            .iter()
+            .filter(|p| p.contains("A step on a desk card"));
+        assert_eq!(left.count(), 1, "{prompts:?}");
+    }
+
+    /// It ended there, or that machine is gone, and nothing ends it here.
+    #[test]
+    fn what_only_another_machine_can_end_has_no_part_here() {
+        let job = "handoff-9-a";
+        for (id, here_after) in [
+            (job, false),
+            ("first-look-handoff-9-a-1", false),
+            ("task-9-b", false),
+            // Any machine can run this one.
+            ("task-9-c", true),
+        ] {
+            let desk = Desk::new();
+            desk.card("in progress", &format!("{id} has it"));
+            desk.store.set_machine("mini").unwrap();
+            let hand_off = json!({"asker": "local:x", "own": ["task-9-b"]});
+            let kind = ouro_arc::KIND_HAND_OFFS;
+            desk.store.put_record(kind, job, &hand_off).unwrap();
+            desk.schedule_as(id, "Look at the harbour's page");
+            assert_eq!(desk.turns_in(65 * MINUTE), 0, "{id}");
+            let tasks = desk.store.scheduled_tasks();
+            let mut task = tasks.get::<ScheduledTask>(id).unwrap().unwrap();
+            task.body.machine_id = Some("studio".into());
+            tasks.update(id, task.generation, &task.body).unwrap();
+            let turns = usize::from(!here_after);
+            assert_eq!(desk.turns_in(10 * MINUTE), turns, "{id}");
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ fn ctx(trust: Trust) -> ToolContext {
         approved: false,
         subagent_depth: 0,
         action_key: None,
+        room_bytes: None,
     }
 }
 
@@ -215,6 +216,107 @@ fn read_file_cuts_long_lines_and_pages_at_the_output_limit() {
     assert!(
         next.starts_with(&format!("{:>6}\t{:04} ", last + 1, last + 1)),
         "{next}"
+    );
+}
+
+/// A read in a chat with `room` bytes left.
+fn read_with_room(fs: &FsTools, room: usize, input: Value) -> String {
+    let out = fs.execute(
+        &ToolCall {
+            id: "c".into(),
+            name: "read_file".into(),
+            input,
+        },
+        &ToolContext {
+            room_bytes: Some(room),
+            ..ctx(Trust::Family)
+        },
+    );
+    assert!(!out.is_error, "{}", out.content);
+    out.content
+}
+
+/// 3,000 lines of 100 bytes, about 320 KB as `read_file` numbers them.
+fn long_report() -> tempfile::TempDir {
+    let text: String = (1..=3_000)
+        .map(|i| format!("{i:04} {}\n", "x".repeat(94)))
+        .collect();
+    workspace(&[("report.txt", &text)])
+}
+
+#[test]
+fn a_range_that_was_asked_for_comes_back_whole_when_it_fits() {
+    let dir = long_report();
+    let fs = FsTools::new(dir.path());
+    for (range, footer) in [
+        (json!({"end_line": -1}), "\n[lines 1-3000 of 3000]"),
+        (json!({"limit": 3_000}), "\n[lines 1-3000 of 3000]"),
+        (
+            json!({"start_line": 501, "end_line": 2_500}),
+            "\n[lines 501-2500 of 3000; continue with start_line 2501]",
+        ),
+    ] {
+        let mut input = range.clone();
+        input["path"] = json!("report.txt");
+        let out = read_with_room(&fs, 400_000, input);
+        assert!(
+            out.ends_with(footer),
+            "{range}: {}",
+            &out[out.len() - 200..]
+        );
+    }
+    // A read that names no end still gets the small page.
+    for range in [
+        json!({}),
+        json!({"start_line": 2}),
+        json!({"end_line": 0}),
+        json!({"limit": 0}),
+    ] {
+        let mut input = range.clone();
+        input["path"] = json!("report.txt");
+        let out = read_with_room(&fs, 400_000, input);
+        assert!(out.len() < 66_000, "{range}: {} bytes", out.len());
+        assert!(!out.contains("room"), "{range}");
+    }
+}
+
+#[test]
+fn a_range_too_big_for_the_room_left_says_how_much_fits() {
+    let dir = long_report();
+    let fs = FsTools::new(dir.path());
+    let whole = json!({"path": "report.txt", "end_line": -1});
+    let out = read_with_room(&fs, 200 * 1024, whole.clone());
+    assert!(out.len() < 66_000, "{} bytes", out.len());
+    let footer = out.lines().last().unwrap();
+    let fits: usize = footer
+        .split_once(
+            "lines 1-3000 don't fit this chat, which has room for about 200 KiB, up to end_line ",
+        )
+        .and_then(|(_, rest)| rest.split_once(';'))
+        .unwrap_or_else(|| panic!("{footer}"))
+        .0
+        .parse()
+        .unwrap();
+    // What it says fits does come back whole, and one line more doesn't.
+    let input = |end: usize| json!({"path": "report.txt", "end_line": end});
+    let fitting = read_with_room(&fs, 200 * 1024, input(fits));
+    assert!(fitting.contains(&format!("\n[lines 1-{fits} of 3000; continue")));
+    assert!(read_with_room(&fs, 200 * 1024, input(fits + 1)).contains("don't fit"));
+
+    // The page's footer speaks of the page alone, whatever the lines past it hold.
+    let mut text = std::fs::read(dir.path().join("report.txt")).unwrap();
+    text[150_000] = 0xff;
+    std::fs::write(dir.path().join("report.txt"), text).unwrap();
+    let page = read_with_room(&fs, 200 * 1024, whole.clone());
+    assert!(!page.contains("UTF-8"), "{}", page.lines().last().unwrap());
+
+    // With less room than the usual page, the page still comes.
+    let out = read_with_room(&fs, 10 * 1024, whole);
+    assert!(out.len() > 60_000, "{} bytes", out.len());
+    assert!(
+        out.contains("has room for about 10 KiB; continue with start_line"),
+        "{}",
+        out.lines().last().unwrap()
     );
 }
 

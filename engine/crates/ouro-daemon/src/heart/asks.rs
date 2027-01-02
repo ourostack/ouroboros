@@ -3,8 +3,9 @@
 
 use super::hand_off;
 use super::scheduler::{Lost, scheduler_lane, tell_lost, tells_of_lost};
+use crate::hands::outbound_record::Sent;
 use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnReport, TurnRequest, resume};
-use ouro_arc::{ArcError, ArcStore, ScheduledTask, TurnStatus};
+use ouro_arc::{ArcError, ArcStore, ScheduledTask, TurnStatus, without_number};
 use ouro_core::policy::{
     ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStage,
     ApprovalStore,
@@ -12,7 +13,7 @@ use ouro_core::policy::{
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{TurnError, is_execution_owner_live_default};
 use ouro_core::{Message, SteerNotes};
-use ouro_sense_host::host::{Host, answer_in, ask_send_key, asked_by, asked_in, is_out};
+use ouro_sense_host::host::{Host, answer_in, arrived, ask_send_key, asked_by, asked_in};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -625,16 +626,21 @@ fn step(
                 return Err("the arguments of its call can't be read".into());
             }
             let to = daemon.outbound_recorder("a job of yours that waits for a yes");
-            // Each waits until the one before it is out, so the number comes after all the rest.
+            // Each waits until the one before it is known to have arrived, so nobody has the
+            // number before all it answers for.
             for (key, text) in ask.messages() {
-                let last = key == ask_send_key(&cp.id);
-                if !last && is_out(arc, &key)? {
-                    continue;
-                }
-                if let Err(why) = to.send(&host, &sense, &chat, text, &key, None)
-                    && (last || !is_out(arc, &key)?)
-                {
-                    return Err(why.into());
+                let sent = to.send_through(&host, &key, None, |host| {
+                    let (message_id, replayed) =
+                        host.send_proactive_with_receipt(&sense, &chat, None, text, &[], &key)?;
+                    Ok(Sent {
+                        message_id,
+                        replayed,
+                        said: without_number(text).into(),
+                    })
+                });
+                sent?;
+                if key != ask_send_key(&cp.id) && !arrived(arc, &key)? {
+                    return Err("a part of it isn't known to have arrived".into());
                 }
             }
             return Ok(());
@@ -794,7 +800,7 @@ fn go_on(
         let report = recovered_refusal(daemon, arc, host, checkpoint_id)?;
         return refused_notice(daemon, arc, host, checkpoint_id, &report);
     }
-    let what = format!("request {} ({})", ask.number, ask.summary);
+    let what = format!("the request ({})", ask.summary);
     let job = handed_off_job(arc, &ask, original.as_deref()).unwrap_or_default();
     let answer = host.ask_answer(checkpoint_id)?;
     let message = match answer {
@@ -1156,7 +1162,7 @@ fn give_up(
             true => ", though what they approved may already have run",
             false => "",
         };
-        let what = format!("request {} ({})", ask.number, ask.summary);
+        let what = format!("a request ({})", ask.summary);
         // The chat that handed it off gives the news of it, with what is done and what is left.
         if hand_off::gave_up(
             arc,

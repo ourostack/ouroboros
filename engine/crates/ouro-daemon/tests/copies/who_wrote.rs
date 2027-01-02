@@ -46,13 +46,12 @@ fn serve_friends() {
     serve_stdio(&server, std::io::stdin(), std::io::stdout()).unwrap();
 }
 
-/// How `copy` got its last answer ready. The second look after it finds the notes just read, so its
-/// row says nothing of them.
-fn answer_ready(copy: &Copy) -> BTreeMap<String, Value> {
-    let rows = copy.daemon.telemetry().into_iter();
-    let mut rows = rows.filter(|e| e.name == "turn_preparation");
-    let read = rows.rfind(|e| e.attrs.contains_key("notes_read"));
-    read.expect("an answer that read the notes").attrs
+/// How `copy` got the answer ready that it began after its first `rows` rows. The second look after
+/// an answer has a row of its own.
+fn answer_ready(copy: &Copy, rows: usize) -> BTreeMap<String, Value> {
+    let mut since = copy.daemon.telemetry().into_iter().skip(rows);
+    let row = since.find(|e| e.name == "turn_preparation");
+    row.expect("an answer").attrs
 }
 
 fn personal() -> Value {
@@ -113,7 +112,7 @@ impl Met {
     /// What the next turn is told, when `meanwhile` happens once friends has given its picture and
     /// the notes are still being read.
     fn told(&self, meanwhile: impl FnOnce()) -> String {
-        let before_it = self.pictures();
+        let (before_it, rows) = (self.pictures(), self.b.daemon.telemetry().len());
         let hold = Hold::new(&self.w, "notes");
         before(&self.w, "studio", FETCH, &hold.first());
         let asked = std::thread::scope(|s| {
@@ -125,7 +124,7 @@ impl Met {
             hold.release();
             turn.join().unwrap()
         });
-        let row = answer_ready(&self.b);
+        let row = answer_ready(&self.b, rows);
         assert_eq!(
             row["notes_read"]["ended"], "read",
             "asked only after the notes: {row:?}"
@@ -184,7 +183,8 @@ fn without_the_notes_the_turn_is_told_who_wrote_and_the_other_way_around() {
     assert!(!asked.contains("the picture is"), "{asked}");
     std::fs::remove_file(met.w.root("studio").join("friends-fails")).unwrap();
     met.w.lose_remote();
+    let rows = met.b.daemon.telemetry().len();
     let asked = next_in_chat(&met.w, &met.b, &met.there, "and now?", personal());
-    assert_eq!(answer_ready(&met.b)["notes_read"]["ended"], "failed");
+    assert_eq!(answer_ready(&met.b, rows)["notes_read"]["ended"], "failed");
     assert!(asked.contains("the picture is old"), "{asked}");
 }

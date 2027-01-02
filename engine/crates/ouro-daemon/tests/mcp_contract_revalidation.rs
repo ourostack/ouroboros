@@ -953,6 +953,7 @@ fn call_with(
             approved,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         },
         cancel,
     )
@@ -2107,6 +2108,7 @@ fn a_call_waiting_for_its_servers_list_ends_with_its_turn_or_its_time_and_never_
                     approved: false,
                     subagent_depth: 0,
                     action_key: None,
+                    room_bytes: None,
                 },
                 &cancel,
             )

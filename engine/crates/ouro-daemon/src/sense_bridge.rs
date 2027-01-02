@@ -907,6 +907,63 @@ impl TurnRunner for DaemonTurnRunner {
             .observe_wrote(&turn, &said, to.message_id.as_deref(), read);
     }
 
+    fn reply_not_sent(&self, key: &str) -> Result<(), String> {
+        let _visibility = crate::heart::backup_model::VISIBLE_MUTATION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = key.strip_suffix(":whole").unwrap_or(key);
+        let arc = self.daemon.arc_store().map_err(|e| e.to_string())?;
+        let turn = key
+            .strip_prefix("out:")
+            .and_then(|key| key.rsplit_once(':'))
+            .map(|(turn, _)| turn);
+        if let Some(turn) = turn
+            && arc
+                .flag(&format!("backup-visible:{turn}"))
+                .map_err(|e| e.to_string())?
+        {
+            return Ok(());
+        }
+        arc.set_flag(
+            &format!("backup-lost:{key}"),
+            true,
+            self.daemon.clock.now_ms(),
+        )
+        .map_err(|e| e.to_string())?;
+        crate::heart::backup_model::Notice::not_sent(self.daemon.bundle().root(), key)
+    }
+
+    fn reply_visible(&self, turn: &str, bytes: usize) -> Result<(), String> {
+        let arc = self.daemon.arc_store().map_err(|e| e.to_string())?;
+        let _visibility = crate::heart::backup_model::VISIBLE_MUTATION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prefix = format!("backup-prefix:{turn}:");
+        let before = arc
+            .flags_with(&prefix)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|key| {
+                key[prefix.len()..]
+                    .parse::<usize>()
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .max()
+            .unwrap_or_default();
+        if bytes <= before {
+            return Ok(());
+        }
+        arc.set_flag(
+            &format!("backup-visible:{turn}"),
+            true,
+            self.daemon.clock.now_ms(),
+        )
+        .map_err(|e| e.to_string())?;
+        crate::heart::backup_model::Notice::visible(self.daemon.bundle().root(), turn)
+    }
+
     fn peer_delivered(
         &self,
         host: &Host,

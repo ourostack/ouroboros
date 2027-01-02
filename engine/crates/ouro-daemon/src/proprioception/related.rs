@@ -693,7 +693,7 @@ fn introduces(said: &str) -> bool {
 /// The next step that starts `lines`, whether a list or table under it was left out, and how many
 /// lines it took. Such a list is often what was done so far, unless the step introduces it or is
 /// the list: then its open items are the step, and ticked ones count as left out.
-fn step<'a>(lines: &[&'a str]) -> (Vec<&'a str>, bool, usize) {
+pub(crate) fn step<'a>(lines: &[&'a str]) -> (Vec<&'a str>, bool, usize) {
     let mut said: Vec<&str> = Vec::new();
     let (mut list, mut ticked, mut more) = (false, false, false);
     for (at, line) in lines.iter().enumerate() {
