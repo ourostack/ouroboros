@@ -1421,6 +1421,7 @@ fn read_from(path: &std::path::Path, offset: u64) -> std::io::Result<Vec<u8>> {
     let mut file = ouro_sandbox::open_plain(path)?;
     file.seek(SeekFrom::Start(offset))?;
     let mut buf = Vec::new();
+    // told: observations report unread output as unknown; scans continue at their saved offset
     file.take(MAX_READ_BYTES).read_to_end(&mut buf)?;
     Ok(buf)
 }
