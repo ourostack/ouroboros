@@ -75,6 +75,14 @@ pub struct Named {
     pub name: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PausedWatch {
+    pub id: String,
+    pub group: String,
+    pub reason: String,
+    pub since: String,
+}
+
 impl Named {
     /// Its name, or its id where that is all there is.
     pub fn label(&self) -> &str {
@@ -383,6 +391,7 @@ pub struct NowBoard {
     pub remote_unknown: bool,
     /// These explain a deliberate gap in coverage, even without an open card.
     pub paused_watches: Vec<(String, String)>,
+    pub watch_pauses: Vec<PausedWatch>,
     pub waiting: Vec<Waiting>,
     /// The people the board mentions, in their own time: `Sam: Sun 20 Dec 6:30am, morning, ...`.
     pub people: Vec<String>,
@@ -565,10 +574,27 @@ impl NowBoard {
             return;
         }
         if !self.paused_watches.is_empty() {
-            out.push(format!(
-                "- paused watches: {}. `list_scheduled_tasks {{}}` lists them.",
-                self.paused_watches.len()
-            ));
+            let mut grouped = std::collections::BTreeMap::new();
+            let mut known = BTreeSet::new();
+            for pause in &self.watch_pauses {
+                if known.insert(&pause.id) {
+                    *grouped
+                        .entry((&pause.group, &pause.since, &pause.reason))
+                        .or_insert(0) += 1;
+                }
+            }
+            for ((_, since, reason), count) in grouped {
+                out.push(format!("- paused watches: {count} since {}, {:?}. `list_scheduled_tasks {{}}` lists them.",
+                    clean(since), clean(reason)));
+            }
+            let legacy = self
+                .paused_watches
+                .iter()
+                .filter(|(id, _)| !known.contains(id))
+                .count();
+            if legacy > 0 {
+                out.push(format!("- paused watches: {legacy}, no reason saved. `list_scheduled_tasks {{}}` lists them."));
+            }
         }
         if self.idle > 0 && self.remote_unknown {
             out.push(
