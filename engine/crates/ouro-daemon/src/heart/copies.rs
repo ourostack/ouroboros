@@ -2644,6 +2644,12 @@ impl Copies {
         up.flat_map(on).collect()
     }
 
+    pub(crate) fn watch_pause(&self, id: &str) -> Option<Value> {
+        self.watching()
+            .into_iter()
+            .find_map(|(_, watch)| (watch.id == id && watch.paused).then_some(watch.pause))
+    }
+
     /// The repositories of the desks that Desk's work starter serves where the other copies run.
     /// It goes on while the daemon there stops or restarts, so only one not heard of for long is
     /// left out, unless `ever`.

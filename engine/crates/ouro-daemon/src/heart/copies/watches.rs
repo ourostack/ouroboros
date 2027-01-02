@@ -19,6 +19,8 @@ pub(super) struct CommandWatch {
     pub task: ScheduledTask,
     monitor: JobMonitor,
     source: Option<Value>,
+    #[serde(default)]
+    pause_group: Option<crate::heart::watch_pause::Stop>,
 }
 
 impl CommandWatch {
@@ -125,10 +127,12 @@ impl Copies {
             let Some(task) = self.store.get_scheduled_task(&rec.id)? else {
                 continue;
             };
+            let pause_group = crate::heart::watch_pause::of(&self.store, &monitor)?;
             let mut watch = CommandWatch {
                 task: task.body,
                 monitor,
                 source: None,
+                pause_group,
             };
             let changed = watch.monitor.copy_epoch > 0
                 || watch.monitor.control_epoch > 0
@@ -225,6 +229,7 @@ impl Copies {
                 self.store.get_record(KIND_JOB_MONITORS, &id)?,
             ) {
                 let monitor = serde_json::from_value(rec.body).map_err(ouro_arc::ArcError::from)?;
+                let pause_group = crate::heart::watch_pause::of(&self.store, &monitor)?;
                 theirs.insert(
                     id,
                     (
@@ -232,6 +237,7 @@ impl Copies {
                             task: task.body,
                             monitor,
                             source: None,
+                            pause_group,
                         },
                         false,
                     ),
@@ -265,6 +271,7 @@ impl Copies {
                         monitor: monitor.clone(),
                         task: task.body.clone(),
                         source: None,
+                        pause_group: None,
                     });
             let mine = task.as_ref().and_then(|t| t.body.machine_id.as_deref())
                 == Some(self.place.machine.as_str());
@@ -284,6 +291,12 @@ impl Copies {
             }
             if let Some(control) = controls.get(&id) {
                 apply_control(&mut watch, control);
+                if let Some(group) = &control.pause_group {
+                    crate::heart::watch_pause::learn(&self.store, group)?;
+                }
+            }
+            if let Some(group) = &watch.pause_group {
+                crate::heart::watch_pause::learn(&self.store, group)?;
             }
             if let Some(set) = settings.get(&id) {
                 apply_settings(&mut watch, set);
