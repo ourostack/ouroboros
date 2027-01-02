@@ -3860,6 +3860,7 @@ impl HabitRunner for LiveHabitRunner {
             &self.clock,
             Arc::clone(&self.sink) as _,
             &session,
+            None,
         ));
         looped.state().notice = unseen;
         let to_save = |history: &[Message]| {
@@ -3974,7 +3975,7 @@ impl HabitRunner for LiveHabitRunner {
                 applies.after_step(&self.picker, history, &offered_names, &cancel)
             }));
             news.extend(own_jobs.news(history));
-            news.extend(cost.news());
+            news.extend(cost.news(history));
             news.extend(jobs);
             Ok(news)
         };

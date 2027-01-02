@@ -4145,7 +4145,7 @@ impl Daemon {
         // Before any sense connects and asks what may be sent again.
         arc.restore_given_up()?;
         self.mcp_tools.set_store(&arc);
-        let _ = (self.background).set(self.cost_ledger(&arc, costs::BACKGROUND));
+        let _ = (self.background).set(self.cost_ledger(&arc, costs::BACKGROUND, None));
         self.sink
             .attach(surface_usage::UsageLedger::new(Arc::clone(&arc)));
         if let Err(error) = arc.observe_runtime_version(
@@ -5298,9 +5298,14 @@ impl Daemon {
         }
     }
 
-    /// Saves the model calls of `session` and what they cost.
-    fn cost_ledger(&self, arc: &Arc<ArcStore>, session: &str) -> Arc<dyn ModelCallLog> {
-        costs::ledger(arc, &self.clock, self.sink.clone(), session)
+    /// Saves the model calls of `session`, in its turn `turn` if they are one's, and what they cost.
+    fn cost_ledger(
+        &self,
+        arc: &Arc<ArcStore>,
+        session: &str,
+        turn: Option<&str>,
+    ) -> Arc<dyn ModelCallLog> {
+        costs::ledger(arc, &self.clock, self.sink.clone(), session, turn)
     }
 
     /// For a Family turn: a later release of a lane's model that the agent hasn't been told
@@ -7260,7 +7265,7 @@ impl Daemon {
             redactor: self.redactor(),
             cancel: costs::counted(
                 &self.stopping.child(),
-                Some(&self.cost_ledger(&shared.arc, session)),
+                Some(&self.cost_ledger(&shared.arc, session, Some(key))),
             ),
             session: session.into(),
             key: key.into(),
@@ -10180,7 +10185,7 @@ impl Daemon {
         // A retry adds a new opening, and the steps of its earlier attempts are still its own: a
         // refusal covers every attempt of this key.
         looped.keep_from = keep_from - trim.messages_dropped;
-        looped.ledger = Some(self.cost_ledger(&shared.arc, &req.session));
+        looped.ledger = Some(self.cost_ledger(&shared.arc, &req.session, Some(key)));
         looped.earlier_measure = self.saved_measure(&req.session);
         if let Some(quotes) = quotes {
             looped.only_in_requests(turn_start, quotes);
@@ -10311,11 +10316,11 @@ impl Daemon {
             req.trust,
             &cancel,
         );
-        let mut cost = self.own_cost(req, &shared.arc);
+        let mut cost = self.own_cost(req, &shared.arc).keyed(key);
         let mut opening = true;
         let mut news = |history: &[Message], step: &mut NewsStep| {
             if first_look {
-                return Ok(cost.news().into_iter().collect());
+                return Ok(cost.news(history).into_iter().collect());
             }
             if apart {
                 return Ok(Vec::new());
@@ -10334,7 +10339,7 @@ impl Daemon {
             news.extend(jobs);
             news.extend(related.into_iter().flatten());
             news.extend(own_jobs.news(history));
-            news.extend(cost.news());
+            news.extend(cost.news(history));
             news.extend(picks.as_ref().and_then(|applies| {
                 applies.after_step(&shared.picker, history, &offered_names, &cancel)
             }));
@@ -11272,7 +11277,7 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
-        looped.ledger = Some(self.cost_ledger(&shared.arc, &req.session));
+        looped.ledger = Some(self.cost_ledger(&shared.arc, &req.session, original_key.as_deref()));
         looped.earlier_measure = self.saved_measure(&req.session);
         looped.keep_from = original_key
             .as_deref()
@@ -11484,7 +11489,7 @@ impl Daemon {
         };
         let mut news = |history: &[Message], step: &mut NewsStep| {
             if first_look {
-                return Ok(cost.news().into_iter().collect());
+                return Ok(cost.news(history).into_iter().collect());
             }
             let mut news = waiting(history)?;
             let said = view.news(self.clock.now_ms());
@@ -11499,7 +11504,7 @@ impl Daemon {
             let others = std::mem::take(&mut others).into_iter();
             news.extend(others.map(|line| format!("{} {line}", ouro_mind::now::NEWS_PREFIX)));
             news.extend(own_jobs.news(history));
-            news.extend(cost.news());
+            news.extend(cost.news(history));
             news.extend(said.map(|text| self.redactor.redact(&text)));
             news.extend(self.news_clock(step, from_peer));
             news.extend(

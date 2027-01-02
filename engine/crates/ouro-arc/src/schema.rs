@@ -338,6 +338,11 @@ CREATE TABLE IF NOT EXISTS model_calls (
 );
 CREATE INDEX IF NOT EXISTS model_calls_at ON model_calls (started_ms);";
 
+/// Made once `turn`, which came later, is there.
+const MODEL_CALLS_OF_TURN: &str = "
+CREATE INDEX IF NOT EXISTS model_calls_of_turn ON model_calls (turn, started_ms)
+WHERE turn IS NOT NULL;";
+
 /// Whether the database has what came without a new schema version.
 fn has_unversioned(conn: &Connection) -> Result<bool> {
     let found: usize = conn.query_row(
@@ -346,10 +351,10 @@ fn has_unversioned(conn: &Connection) -> Result<bool> {
          AND EXISTS (SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'start_unix_us') \
          AND 4 = (SELECT count(*) FROM pragma_table_info('daemon_events') \
                   WHERE name IN ('preparation', 'session_id', 'turn_ms', 'request')) \
-         AND 8 = (SELECT count(*) FROM sqlite_master \
+         AND 9 = (SELECT count(*) FROM sqlite_master \
                   WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_activity', 'inbound_received', \
                                                  'inbound_peer_board', 'inbound_written', 'side_effect_at', 'daemon_event_slot', \
-                                                 'model_calls_at'))",
+                                                 'model_calls_at', 'model_calls_of_turn'))",
         [],
         |r| r.get(0),
     )?;
@@ -517,6 +522,10 @@ fn migrate_locked(
     }
     step(OpenPhase::ModelCalls);
     tx.execute_batch(MODEL_CALLS)?;
+    let version = SCHEMA_VERSION as usize;
+    ensure_column(&tx, &mut step, version, "model_calls", "turn", "TEXT")?;
+    step(OpenPhase::ModelCalls);
+    tx.execute_batch(MODEL_CALLS_OF_TURN)?;
     step(OpenPhase::Commit(SCHEMA_VERSION));
     tx.commit()?;
     Ok(())

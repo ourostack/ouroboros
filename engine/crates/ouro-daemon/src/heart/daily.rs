@@ -478,7 +478,7 @@ impl Daemon {
         let reader = Reader {
             stopping: crate::costs::counted(
                 &self.stopping,
-                Some(&self.cost_ledger(&self.ensure_state()?.arc, crate::costs::DAILY_READ)),
+                Some(&self.cost_ledger(&self.ensure_state()?.arc, crate::costs::DAILY_READ, None)),
             ),
             lane,
             model,

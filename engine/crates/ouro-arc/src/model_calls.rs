@@ -20,6 +20,8 @@ pub struct ModelCallRow {
     pub ended_ms: Option<u64>,
     pub job: String,
     pub session: String,
+    /// The key of the turn that made it, the same in each of its attempts. For a sub-agent, its id.
+    pub turn: Option<String>,
     pub account: Option<String>,
     pub model: String,
     pub response_id: Option<String>,
@@ -78,8 +80,8 @@ impl ArcStore {
                 .prepare_cached(
                     "INSERT OR REPLACE INTO model_calls (id, started_ms, ended_ms, job, session, \
                      account, model, response_id, input_tokens, cached_tokens, \
-                     cache_write_tokens, output_tokens, usd) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                     cache_write_tokens, output_tokens, usd, turn) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 )?
                 .execute(params![
                     call.id,
@@ -94,7 +96,8 @@ impl ArcStore {
                     count(|t| t.cached)?,
                     count(|t| t.cache_write)?,
                     count(|t| t.output)?,
-                    call.usd
+                    call.usd,
+                    call.turn
                 ])?;
             // told: the `costs` tool and `arc_query` say how far back calls go.
             tx.conn()
@@ -109,26 +112,49 @@ impl ArcStore {
 
     /// What calls since `since_ms` add up to, for each job, account and model.
     pub fn spent_since(&self, since_ms: u64) -> Result<Vec<Spent>> {
-        self.spent(since_ms, None)
+        self.spent(since_ms, None, None)
     }
 
-    /// [`Self::spent_since`] for the calls of `session` and its sub-agents alone.
-    pub fn spent_by_session_since(&self, session: &str, since_ms: u64) -> Result<Vec<Spent>> {
-        self.spent(since_ms, Some(session))
+    /// [`Self::spent_since`] for the calls of `session` and its sub-agents alone, and without those
+    /// that another turn of `session` than `turn` made.
+    pub fn spent_by_session_since(
+        &self,
+        session: &str,
+        turn: Option<&str>,
+        since_ms: u64,
+    ) -> Result<Vec<Spent>> {
+        self.spent(since_ms, Some(session), turn)
     }
 
-    fn spent(&self, since_ms: u64, session: Option<&str>) -> Result<Vec<Spent>> {
+    /// When turn `turn` made its first model call, in whichever attempt.
+    pub fn first_model_call(&self, turn: &str) -> Result<Option<u64>> {
+        self.read_transaction(|tx| {
+            let mut first = tx
+                .conn()
+                .prepare_cached("SELECT min(started_ms) FROM model_calls WHERE turn = ?1")?;
+            Ok(first.query_row([turn], |r| r.get(0))?)
+        })
+    }
+
+    fn spent(
+        &self,
+        since_ms: u64,
+        session: Option<&str>,
+        turn: Option<&str>,
+    ) -> Result<Vec<Spent>> {
         self.read_transaction(|tx| {
             let mut rows = tx.conn().prepare_cached(
                 "SELECT job, account, model, count(*), count(output_tokens), \
                  coalesce(sum(input_tokens), 0), coalesce(sum(cached_tokens), 0), \
                  coalesce(sum(cache_write_tokens), 0), coalesce(sum(output_tokens), 0), \
                  count(usd), total(usd) \
-                 FROM model_calls WHERE started_ms >= ?1 AND (?2 IS NULL OR session = ?2 \
+                 FROM model_calls WHERE started_ms >= ?1 AND (?2 IS NULL \
+                 OR (session = ?2 AND (?3 IS NULL OR turn IS NULL OR turn = ?3)) \
                  OR substr(session, 1, length(?2) + 5) = ?2 || '/sub-') \
                  GROUP BY job, account, model",
             )?;
-            let rows = rows.query_map(params![to_i64(since_ms, "since_ms")?, session], |r| {
+            let of = params![to_i64(since_ms, "since_ms")?, session, turn];
+            let rows = rows.query_map(of, |r| {
                 Ok(Spent {
                     job: r.get(0)?,
                     account: r.get(1)?,

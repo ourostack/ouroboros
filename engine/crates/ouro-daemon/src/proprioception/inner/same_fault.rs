@@ -183,7 +183,7 @@ fn judged(
 ) -> crate::Result<Option<usize>> {
     let (name, pinned) = daemon.pin_turn(LaneName::Inner, model.as_ref())?;
     let model = pinned.unwrap_or_else(|| Arc::clone(model));
-    let ledger = daemon.cost_ledger(&daemon.ensure_state()?.arc, "habit:heartbeat");
+    let ledger = daemon.cost_ledger(&daemon.ensure_state()?.arc, "habit:heartbeat", None);
     let cancel = crate::costs::counted(&daemon.stopping, Some(&ledger));
     let answer = model
         .complete(&request(&name, report, known, &daemon.redactor), &cancel)
