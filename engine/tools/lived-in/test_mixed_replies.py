@@ -241,6 +241,12 @@ class MixedMomentTests(unittest.TestCase):
                          "misplaced")
         self.assertEqual(outcome(messages, events + [["top", "Unrelated"]], []), "extra")
 
+    def test_common_names_in_the_cat_answer_is_not_the_recording(self):
+        _, messages = cases()["burst_two_threads"]
+        events = [["a", "The newest toast recording hasn't been transcribed."],
+                  ["c", "Pebble is a good cat name. Common names are easy to call."]]
+        self.assertEqual(outcome(messages, events, []), "ok")
+
     def test_the_line_a_slow_turn_says_first_is_told_from_an_answer(self):
         def streamed(*parts):
             return "".join(f"data: {json.dumps({'choices': [{'delta': {'content': p}}]})}\n\n"

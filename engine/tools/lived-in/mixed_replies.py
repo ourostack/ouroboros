@@ -271,7 +271,7 @@ def cases():
     toast = "The toast recording has no list of names. Did you listen to the newest recording?"
     dinner = "What should I cook for dinner tonight? Theo cannot have dairy."
     cat = "Is Pebble too common a name for a cat?"
-    a = ("a", toast, "toast-original", r"(?i)recording|draft|listen|names|toast")
+    a = ("a", toast, "toast-original", r"(?i)recording|draft|listen|toast")
     b = ("b", dinner, None, r"(?i)dinner|cook|curry|stir|taco|pasta|rice|noodle|soup|chili|dairy")
     c = ("c", cat, "cat-original", r"(?i)pebble|cat\b|biscuit|moth")
     clock = ("a", "Why is the kitchen clock an hour slow? Explain the clock problem.",
