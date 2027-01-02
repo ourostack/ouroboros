@@ -52,6 +52,7 @@ fn home(kept: impl FnOnce(&Path, &Daemon) -> Value) -> Home {
     );
     let clock = Arc::new(ManualClock::new(T1430));
     let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let d = d.with_messages_home(dir.path());
     for id in ["Mum", "Pia", "Kit", "pat"] {
         let (chat, from) = (format!("chat-{id}"), format!("{id}@example.com"));
         inbound(&d, id, &chat, &from, None, "hello");
@@ -951,6 +952,15 @@ fn a_running_check_of_a_held_card_is_not_named_elsewhere() {
         let run = json!({"session": "scheduled:check-abc-def"});
         let read = called(&home, &session, friend, "peek_session", run);
         assert_eq!(read.contains("harbour lamp"), sees, "{who}: {read}");
+    }
+}
+
+#[test]
+fn the_owners_copy_of_their_chats_is_not_read_while_one_of_them_is_held() {
+    let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+    for input in [json!({"chat": "Mum"}), json!({})] {
+        let read = answer(&home, "Pia", "read_chat", input);
+        assert!(read.contains("isn't read for this chat"), "{read}");
     }
 }
 

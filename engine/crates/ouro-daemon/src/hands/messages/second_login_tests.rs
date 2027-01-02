@@ -113,6 +113,7 @@ impl Homes {
             kvm: || None,
             clock: Arc::new(Now),
             copies: CopiesSlot::default(),
+            steering: None,
             ear: Arc::new(Deaf),
         }
     }

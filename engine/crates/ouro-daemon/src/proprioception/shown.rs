@@ -390,6 +390,12 @@ impl Shown {
         self.chats.is_empty() && self.seal.is_none()
     }
 
+    /// Whether a limit holds back a chat of `transport`.
+    pub(crate) fn holds_in(&self, transport: &str) -> bool {
+        let of_it = |chat: &String| chat.split_once(':').is_some_and(|(on, _)| on == transport);
+        self.chats.iter().any(of_it)
+    }
+
     /// Whether what was said in `chat` may be shown here; `None` is a chat nobody can name.
     fn chat(&self, arc: &ArcStore, chat: Option<&str>) -> bool {
         chat.is_none_or(|chat| !self.chats.contains(chat))

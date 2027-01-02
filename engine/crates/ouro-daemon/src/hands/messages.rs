@@ -24,6 +24,9 @@ use crate::installation::NO_KVM;
 use crate::installation::give_access;
 use crate::local_time::ago;
 use crate::proprioception::seals;
+use crate::proprioception::shown::Shown;
+use crate::proprioception::steering::Steering;
+use crate::sense_bridge::transport_in;
 use ouro_arc::{ArcStore, parse_iso8601_utc_ms};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{Alive, CancelToken, Clock, Effect, ToolCall, ToolContext, ToolDescriptor};
@@ -731,6 +734,8 @@ pub struct MessagesTools {
     pub kvm: Kvm,
     pub clock: Arc<dyn Clock>,
     pub copies: CopiesSlot,
+    /// Who reads the turns that run now.
+    pub steering: Option<Arc<Steering>>,
     /// Hears the voice notes Messages has no words for.
     pub ear: Arc<dyn Transcriber>,
     /// Whether this process runs the scheduler, which wakes a session whose read has finished.
@@ -1174,6 +1179,17 @@ impl ToolExecutor for MessagesTools {
             return ToolOutcome::error(why);
         }
         let far = for_another(call, ctx);
+        // The Mac whose agent asks has settled this.
+        if !far {
+            let (arc, steering) = (&*self.store, self.steering.as_deref());
+            let now_ms = self.clock.now_ms();
+            let shown = Shown::to_call(arc, &self.bundle_root, steering, ctx, now_ms);
+            if shown.holds_in(&transport_in(&self.bundle_root, "imessage")) {
+                return ToolOutcome::error(
+                    "Your person's own copy of their chats isn't read for this chat: some of what is in iMessage isn't for everybody who reads here, and the copy doesn't say which. What you may use here of what was said to you is in `look_up`.",
+                );
+            }
+        }
         if far && call.input[MAY_GIVE] == true {
             return self.may_still_give(text(&call.input, ASK).unwrap_or_default());
         }
@@ -1841,6 +1857,7 @@ mod tests {
                 kvm,
                 clock,
                 copies,
+                steering: None,
                 ear,
                 wakes: Arc::new(true.into()),
             }
