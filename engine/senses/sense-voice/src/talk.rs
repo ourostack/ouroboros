@@ -88,6 +88,8 @@ const ALL_RIGHT: &str = "All right. If they then answer only part of what you as
 const SAY_AGAIN: &str = "They haven't heard all of your first words. Say them again.";
 /// Starts the id of a reply the model made by itself.
 const OWN: &str = "talk:";
+/// Why the model says nothing, when they'll be a while: nobody asks after them as soon.
+const THEY_LOOK: &str = "they're looking something up, or asked me to wait";
 /// Names a response asked for here, in the error that refuses it.
 const ASKED: &str = "talk-response";
 
@@ -149,7 +151,7 @@ fn tools(rang_us: bool) -> Value {
         tool("ask", ask, json!({"question": {"type": "string"}})),
         tool(
             "hang_up",
-            "End the call. Say thank you and goodbye out loud first: without that, it just goes dead on them.",
+            "End the call. First say thank you and goodbye out loud, and only that, not that you're wrapping up: without a goodbye, it just goes dead on them.",
             json!({}),
         ),
         tool(
@@ -160,7 +162,7 @@ fn tools(rang_us: bool) -> Value {
         tool(
             "stay_quiet",
             "Say nothing for now: they asked you to wait, are looking something up or haven't finished, or there is nothing to say.",
-            json!({}),
+            json!({"why": {"type": "string", "enum": [THEY_LOOK, "the rest of their answer is coming", "nothing to say"]}}),
         ),
     ];
     tools.retain(|tool| !rang_us || tool["name"] != "press_keys");
@@ -824,6 +826,9 @@ impl Talk {
                     owed.held = true;
                 }
                 if unsaid.is_empty() {
+                    if args["why"] == THEY_LOOK {
+                        self.nudges = self.nudges.max(1);
+                    }
                     if !std::mem::replace(&mut self.unhurried, true) {
                         self.tell.push_back(self.listening());
                     }
@@ -2022,6 +2027,34 @@ mod tests {
         talk.restored(start + 53 * SECOND);
         talk.they_start("well", 0, start + 54 * SECOND);
         assert_eq!(gone(&all(&mut talk, start + 54 * SECOND)).len(), 0);
+    }
+
+    #[test]
+    fn somebody_looking_something_up_is_asked_after_later() {
+        let asked_after = |why: &str| {
+            let (mut talk, start) = talking();
+            let why = json!({ "why": why }).to_string();
+            calls(&mut talk, "stay_quiet", &why, start);
+            talk.model(&json!({"type": "response.done"}), start);
+            let _ = told(&mut talk, start);
+            [7, 29, 31].map(|seconds| told(&mut talk, start + seconds * SECOND).1)
+        };
+        assert_eq!(asked_after(THEY_LOOK), [false, false, true]);
+        assert!(asked_after("the rest of their answer is coming")[0]);
+        // What they say next starts it over: an answer to half of it isn't left that long.
+        let (mut talk, start) = talking();
+        calls(
+            &mut talk,
+            "stay_quiet",
+            &json!({"why": THEY_LOOK}).to_string(),
+            start,
+        );
+        talk.model(&json!({"type": "response.done"}), start);
+        talk.they_start("king", 0, start + 9 * SECOND);
+        talk.they_stop(start + 10 * SECOND);
+        let _ = told(&mut talk, start + 10 * SECOND);
+        keeps_quiet(&mut talk, start + 11 * SECOND);
+        assert!(told(&mut talk, start + 18 * SECOND).1);
     }
 
     #[test]
