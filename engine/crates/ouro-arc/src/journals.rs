@@ -611,6 +611,8 @@ fn require_side_effect(tx: &Tx<'_>, key: &str) -> Result<SideEffectRecord> {
     })
 }
 
+const INTERRUPTED_PEER: &str =
+    "A try to send this ended without a clear answer. It may have arrived.";
 const INTERRUPTED_IMESSAGE: &str = "The send was interrupted. It may already have arrived.";
 
 /// A later lookup can discover accepted parts, but an absent reservation must not
@@ -2713,6 +2715,7 @@ impl ArcStore {
                 rec.status,
                 SideEffectStatus::Unknown | SideEffectStatus::Cleared
             );
+            let mut uncertain = true;
             let event = if let Some(proof) = tx.get_record(PEER_WAITS, &rec.digest)? {
                 let wait: PeerWait = serde_json::from_value(proof.body)?;
                 if wait.key != *key
@@ -2727,7 +2730,8 @@ impl ArcStore {
                 if interrupted {
                     "side_effect.peer_wait_interrupted"
                 } else {
-                    if !wait.may_have_arrived {
+                    uncertain = wait.may_have_arrived;
+                    if !uncertain {
                         set_flag(tx, &format!("refused:{key}"), true, now)?;
                     }
                     "side_effect.peer_expired"
@@ -2739,6 +2743,10 @@ impl ArcStore {
             };
             if !interrupted {
                 set_side_effect(tx, key, SideEffectStatus::Unknown, None, now)?;
+                if uncertain {
+                    // Lists it in its chat, where a receipt the sense kept is looked up.
+                    note_send_check(tx, key, INTERRUPTED_PEER, false)?;
+                }
             }
             let kind = crate::KIND_SCHEDULED_TASKS;
             match tx.get_record(kind, &notice.id)? {
