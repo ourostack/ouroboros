@@ -819,7 +819,7 @@ async function requireV2A2AKey(agent: string, did: string, hasVault: boolean, un
       throw new Error(`Couldn't check ${agent}'s v1 A2A key for ${did}: ${uncheckedMachineFile} is unreadable or invalid. Nothing was changed. Restore access to the original machine ID, then retry \`ouro connect a2a\`.`)
     }
   }
-  throw new Error(`${agent}'s A2A key for ${did} is missing. Nothing was changed. Restore that same key from a backup or another machine running ${agent}: \`sense-a2a identity --identity-id ${name} --move-key-file <copy of the key file>\`. Then retry \`ouro connect a2a\`.`)
+  throw new Error(`${agent}'s A2A key for ${did} is missing. Nothing was changed. Restore that same key from a backup or another machine running ${agent}: \`ouro a2a identity --agent ${name} --move-key-file <copy of the key file>\`. Then retry \`ouro connect a2a\`.`)
 }
 
 /**
