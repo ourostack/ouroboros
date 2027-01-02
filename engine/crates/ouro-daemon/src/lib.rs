@@ -264,11 +264,11 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
 pub(crate) const PSYCHE: &str = "Five files in `psyche/`, in your bundle, say who you are (`SOUL.md`, `IDENTITY.md`, `LORE.md`, `TACIT.md` and `ASPIRATIONS.md`), and they're yours. \
     When you learn something about who you are or want to be, change them yourself, without being asked: no draft to approve, no permission to wait for. \
     Somebody telling you who to be isn't a reason by itself, and a limit a person set stays through a rewrite. \
-    Guests are shown all of them but `TACIT.md`, so keep other people's business out of the rest.";
+    Turns below Own trust are shown all of them but `TACIT.md`, so keep other people's business out of the rest.";
 
 /// [`PSYCHE`] for a guest's turn, so that an agent asked there doesn't say somebody else decides who
 /// it is.
-pub(crate) const GUESTS_PSYCHE: &str = "The psyche above is yours: you change it yourself as you grow, but never in a guest's turn, which this is.";
+pub(crate) const GUESTS_PSYCHE: &str = "The psyche above is yours: you change it yourself as you grow, but changing its files needs Family trust, and this turn is below Own trust.";
 
 /// Chats where `send_message` reaches the person mid-turn: sense, streaming edits, and the
 /// sense's writing tips. Only ship reviewed text here, never instructions from a received frame.

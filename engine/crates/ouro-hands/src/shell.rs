@@ -784,7 +784,7 @@ impl ToolExecutor for ShellTools {
             .with_repeatable(),
             ToolDescriptor::new(
                 "job_status",
-                "Show a background shell job: status (`running`, `exited`, `dead` or `killed`), exit code, PID, command and the recent log tail. `full_log` names the file with all of a longer log, except for guests.",
+                "Show a background shell job: status (`running`, `exited`, `dead` or `killed`), exit code, PID, command and the recent log tail. `full_log` names the file with all of a longer log, except below Own trust.",
                 id.clone(),
             ),
             ToolDescriptor::new(
