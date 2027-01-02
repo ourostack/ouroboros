@@ -1134,8 +1134,9 @@ fn written_sql() -> String {
                      json_extract(payload, '$.params.transport_meta.tenantId')),
             transport || ':' || json_extract(payload, '$.params.conversation_id'),
             CAST(coalesce(json_extract(payload, '$.params.transport_meta.message_id'),
-                          json_extract(payload, '$.params.transport_meta.message_guid')) AS TEXT)
-         FROM inbound_journal INDEXED BY inbound_written
+                          json_extract(payload, '$.params.transport_meta.message_guid'),
+                          json_extract(payload, '$.params.transport_meta.call_id')) AS TEXT)
+         FROM inbound_journal
          WHERE received_at_ms > ?1 AND at_ms > ?1 AND {WRITTEN}
            AND transport NOT IN ('mcp', 'cli') AND idempotency_key NOT LIKE 'owed:%'
            AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.value = 1
@@ -2027,9 +2028,10 @@ impl ArcStore {
 
     /// Each message with words in it that somebody sent the agent after `since_ms`, newest first,
     /// without the words ([`Self::words_of`] has them). One they edited is there once, as edited:
-    /// an edit is journaled again with the first wording's time. Left out is what a coding session
-    /// sent over MCP or the CLI, what the agent's own sessions handed to a chat, a file that came
-    /// after its message, and what a model refused.
+    /// an edit is journaled again with the first wording's time. So is a phone call, by what was
+    /// last said on it. Left out is what a coding session sent over MCP or the CLI, what the
+    /// agent's own sessions handed to a chat, a file that came after its message, and what a model
+    /// refused.
     pub fn written_since(&self, since_ms: u64) -> Result<Vec<Written>> {
         let since = crate::util::to_i64(since_ms, "since_ms")?;
         self.read_transaction(|tx| {
@@ -2198,7 +2200,11 @@ mod tests {
             }
             let payload = json!({"sense_id": "imessage", "params": params});
             let event = crate::InboundEvent {
-                transport: "imessage",
+                transport: if params["transport_meta"]["call_id"].is_null() {
+                    "imessage"
+                } else {
+                    "voice_pstn"
+                },
                 idempotency_key: key,
                 payload: &payload,
             };
@@ -2217,6 +2223,13 @@ mod tests {
         heard("late", 301, 603, "what the photo says", late);
         let late = json!({"transport_meta": {"message_id": "limit", "late_transcript": true}});
         heard("transcript", 302, 604, "what the voice note says", late);
+        // A call counts once, and not for the phone line's note that the agent rang them.
+        let call = |id: u64, direction: Option<&str>| json!({"transport_meta": {"call_id": id, "direction": direction}});
+        let rang = "[call connected]";
+        heard("they-rang", 610, 610, rang, call(1, Some("inbound")));
+        heard("on-the-phone", 615, 615, "it's me", call(1, None));
+        let rang = "[call connected: you called mum]";
+        heard("you-rang", 620, 620, rang, call(2, Some("outbound")));
         // A sender's clock can run ahead, or say nothing.
         heard("ahead", 9_000, 700, "soon?", json!({}));
         heard("timeless", 0, 701, "hm", json!({}));
@@ -2225,7 +2238,12 @@ mod tests {
         let written: Vec<_> = written.iter().map(|w| (w.key.as_str(), w.at_ms)).collect();
         assert_eq!(
             written,
-            [("timeless", 701), ("ahead", 700), ("next-edit", 200)]
+            [
+                ("timeless", 701),
+                ("ahead", 700),
+                ("on-the-phone", 615),
+                ("next-edit", 200)
+            ]
         );
         let words = store.words_of("next-edit").unwrap();
         assert_eq!(words.as_deref(), Some("call me!"));

@@ -163,16 +163,16 @@ pub(super) fn own(
     limits
 }
 
-/// What each of `setters` (by record, with their name and when their first limit was set) has
+/// What each of `setters` (by record, with their name and when their limits were set) has
 /// written since, in any chat that may be shown here. Somebody silent has no line. This chat's
 /// messages count, but its history has their words. Only this machine's messages are known.
 fn since(
     view: &View<'_>,
     friends: Vec<FriendRecord>,
-    setters: &BTreeMap<String, (String, u64)>,
+    setters: &BTreeMap<String, (String, BTreeSet<u64>)>,
     clean: impl Fn(&str) -> String,
 ) -> String {
-    let Some(from) = setters.values().map(|(_, at)| *at).min() else {
+    let Some(from) = setters.values().filter_map(|(_, set)| set.first()).min() else {
         return String::new();
     };
     let dids = BundleFriends::new(view.bundle_root);
@@ -180,7 +180,7 @@ fn since(
     let labels = Labels::new(view.arc, view.bundle_root);
     let (mut who, mut may_show) = (BTreeMap::new(), BTreeMap::new());
     let mut theirs: BTreeMap<String, Vec<_>> = BTreeMap::new();
-    for written in view.arc.written_since(from).unwrap_or_default() {
+    for written in view.arc.written_since(*from).unwrap_or_default() {
         let sender = (
             written.transport.clone(),
             written.sender.clone(),
@@ -188,29 +188,50 @@ fn since(
         );
         let friend = who.entry(sender).or_insert_with_key(|(on, id, tenant)| {
             let now = friends.lookup_in_tenant(on, id, tenant.as_deref());
+            // As `identity::caller_files` finds a caller.
+            let calls: &[_] = match on.as_str() {
+                "voice_pstn" => &["voice", "imessage"],
+                _ => &[],
+            };
+            let now = now.or_else(|| calls.iter().find_map(|on| friends.lookup(on, id)));
             Some(
                 now.or_else(|| friends.lookup(on, &dids.current_did(id)?))?
                     .id,
             )
         });
-        let Some((id, (_, at))) = friend.as_ref().and_then(|id| setters.get_key_value(id)) else {
+        let Some((id, (_, set))) = friend.as_ref().and_then(|id| setters.get_key_value(id)) else {
             continue;
         };
         let may_show = may_show
             .entry(written.chat.clone())
             .or_insert_with_key(|chat| view.shown.place(&Place::Chat(chat.clone())));
-        if written.at_ms > at + SAME_MESSAGE_MS && *may_show {
+        if set
+            .first()
+            .is_some_and(|at| written.at_ms > at + SAME_MESSAGE_MS)
+            && *may_show
+        {
             theirs.entry(id.clone()).or_default().push(written);
         }
     }
     let here = plain(view.session);
     let mut lines = String::new();
-    for (id, (name, at)) in setters {
-        let Some(written) = theirs.get(id) else {
+    for (id, (name, set)) in setters {
+        let (Some(written), Some(first), Some(last)) = (theirs.get(id), set.first(), set.last())
+        else {
             continue;
         };
-        let days: BTreeSet<_> = written.iter().map(|w| w.at_ms / 86_400_000).collect();
         let count = |n: usize, what| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        let after = |at: u64| {
+            let after = written.iter().filter(|w| w.at_ms > at + SAME_MESSAGE_MS);
+            let days: BTreeSet<_> = after.clone().map(|w| w.at_ms / 86_400_000).collect();
+            (after.count(), count(days.len(), "day"))
+        };
+        let (n, days) = after(*first);
+        // Somebody can write daily after an old limit, and be silent since a new one.
+        let newest = (last > first).then(|| match after(*last) {
+            (0, _) => format!(", and none since {}", format_iso8601_utc(*last)),
+            (n, days) => format!(", and {n} on {days} since {}", format_iso8601_utc(*last)),
+        });
         // told: the count says how many there are beside the latest
         let latest: String = (written.iter().filter(|w| plain(&w.chat) != here))
             .take(LATEST)
@@ -226,11 +247,11 @@ fn since(
             })
             .collect();
         lines.push_str(&format!(
-            "\n- {} has sent you {} on {} since {}.{}{latest}",
+            "\n- {} has sent you {} on {days} since {}{}.{}{latest}",
             clean(name),
-            count(written.len(), "message"),
-            count(days.len(), "day"),
-            format_iso8601_utc(*at),
+            count(n, "message"),
+            format_iso8601_utc(*first),
+            newest.unwrap_or_default(),
             if latest.is_empty() {
                 ""
             } else {
@@ -288,15 +309,14 @@ pub(crate) fn told(
     limits.retain(|(limit, _)| view.shown.limit(limit));
     let mut seen = BTreeSet::new();
     let mut lines = String::new();
-    let mut setters: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    let mut setters: BTreeMap<String, (String, BTreeSet<u64>)> = BTreeMap::new();
     for (limit, from) in limits {
         let set_at = ms(limit.set_at.as_deref());
         if let (Some(by), Some(at)) = (&limit.set_by, set_at) {
             let name = limit.said_by.as_ref().unwrap_or(&limit.about);
-            let first = setters
-                .entry(by.clone())
-                .or_insert_with(|| (name.clone(), at));
-            first.1 = first.1.min(at);
+            let setter = setters.entry(by.clone());
+            let (_, set) = setter.or_insert_with(|| (name.clone(), BTreeSet::new()));
+            set.insert(at);
         }
         let (about, words) = (clean(&limit.about), clean(&limit.text));
         // As friends words one in its picture.
@@ -401,5 +421,17 @@ mod tests {
         assert!(seen.contains(since) && !seen.contains("no calls"), "{seen}");
         let seen = told("").unwrap();
         assert!(seen.contains(since) && seen.contains("no calls"), "{seen}");
+
+        // She has been silent since a newer limit, whatever she wrote after the old one.
+        write(
+            "friends/_impressions/new.json",
+            json!([{"id": "i-2", "about": {"person": "mum"}, "kind": "limit", "basis": "stated",
+                "text": "don't write me till I'm home", "saidBy": "mum",
+                "saidAt": "2026-12-20T15:30:00Z"}]),
+        );
+        let since = "- Mum has sent you 1 message on 1 day since 2026-12-20T14:30:00Z, \
+             and none since 2026-12-20T15:30:00Z. The latest:";
+        let seen = told("").unwrap();
+        assert!(seen.contains(since), "{seen}");
     }
 }
