@@ -510,8 +510,9 @@ impl MemoryTools {
                     .to_string(),
             );
         }
-        // A model would have had nothing to choose if all that matched is here.
-        if let Some(why) = unread.filter(|_| more) {
+        // A model would have had nothing to choose if all that matched is here. When nothing is, what
+        // it was to read matched the message alone.
+        if let Some(why) = unread.filter(|_| more || hits.is_empty()) {
             lesser.push(format!(
                 "by matching words alone, since the model that reads the closest memories and \
                  picks what matters didn't answer ({}); what was written in other words may be \
@@ -599,11 +600,9 @@ impl MemoryTools {
             None => last(&said, MESSAGE),
         });
         // The message often names what the search doesn't, and a note nobody finds can't be picked.
-        let mut words = also.to_vec();
-        words.extend(message.clone());
         let mut found = self
             .store
-            .recall_candidates(query, &words, options, keep)
+            .recall_candidates(query, also, message.as_deref(), options, keep)
             .map_err(|e| e.to_string())?;
         public.join(&mut found);
         Ok(reader.pick(
