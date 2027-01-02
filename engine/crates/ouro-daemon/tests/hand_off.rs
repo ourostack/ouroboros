@@ -4641,6 +4641,32 @@ fn a_coding_tool_that_goes_quiet_or_cannot_be_read_is_told_of_once() {
     assert!(kit.sent(2).contains("All fares are in."));
 }
 
+/// Every chat carries a tool's description before anyone's first word, so what can't work isn't in it.
+#[cfg(unix)]
+#[test]
+fn an_agent_hears_of_handing_a_job_to_a_coding_tool_only_where_one_is_set_up() {
+    let fields = |daemon: &Daemon| {
+        let tools = daemon.tool_descriptors().unwrap();
+        let hand_off = tools.into_iter().find(|t| t.name == "hand_off").unwrap();
+        ["to", "cwd"].map(|field| hand_off.input_schema["properties"][field].clone())
+    };
+    let without = world(model(|_, _| Ok(say("Done."))));
+    assert_eq!(fields(&without.daemon), [Value::Null, Value::Null]);
+    // Asked for one anyway, it learns how to have one.
+    let mut job = comparison();
+    job["to"] = json!("kit");
+    job["cwd"] = json!("/");
+    let (said, _) = without.tool(Trust::Family, "hand_off", &job);
+    assert!(said.contains("codingTools"), "{said}");
+    let kit = Kit::with(model(|_, _| Ok(say("Done."))));
+    let [to, cwd] = fields(&kit.w.daemon);
+    assert!(
+        to["description"].as_str().unwrap().contains("(kit)"),
+        "{to}"
+    );
+    assert!(cwd["description"].is_string(), "{cwd}");
+}
+
 #[cfg(unix)]
 #[test]
 fn cancelling_a_coding_tools_job_stops_the_tool_or_says_it_may_still_run() {
