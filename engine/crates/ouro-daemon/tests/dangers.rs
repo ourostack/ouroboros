@@ -351,7 +351,7 @@ fn a_danger_nobody_answered_is_looked_at_again_at_its_time() {
         untimed.waiting, None,
         "without a time nothing would look again"
     );
-    let at = ouro_core::format_iso8601_utc(w.clock.now_ms() + 30 * MINUTE);
+    let at = ouro_arc::format_iso8601_utc(w.clock.now_ms() + 30 * MINUTE);
     let reason = format!("Mara was told. Look again by: {at}");
     assert_eq!(wait(&reason).waiting.as_ref(), Some(&reason));
 
