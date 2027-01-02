@@ -301,6 +301,7 @@ fn turn(
         still_ms: 0,
         since_progress_ms: 0,
         waits: false,
+        recovery_reads: Vec::new(),
         queued_count,
         steerable,
     }

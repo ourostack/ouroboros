@@ -907,6 +907,7 @@ struct Turn {
     /// The messages, its own among them, that its recovery is shown only the start of. Nothing it
     /// says is taken for an answer to them.
     cut: Vec<String>,
+    recovery_reads: Vec<String>,
     notes: ouro_core::SteerNotes,
     /// The keys of the waiting messages it was told of ([`Conv::overhear`]).
     overheard: HashSet<String>,
@@ -1058,6 +1059,7 @@ impl Turn {
             written_through: 0,
             spoken_through: 0,
             cut: Vec::new(),
+            recovery_reads: Vec::new(),
             goes_on: false,
             carries_on: false,
             talked_over: false,
@@ -1414,6 +1416,7 @@ impl Conv {
             ..Unseen::default()
         };
         self.turn.closed = true;
+        self.turn.recovery_reads.clear();
         let Some(mailbox) = self.turn.mailbox.take() else {
             return unseen;
         };
@@ -1519,6 +1522,9 @@ impl Conv {
             still_ms: token.map_or(taken, |token| token.still().as_millis() as u64),
             since_progress_ms: token.map_or(taken, |token| token.since_beat().as_millis() as u64),
             waits: token.is_some_and(CancelToken::waits),
+            recovery_reads: token
+                .filter(|token| !token.is_cancelled())
+                .map_or_else(Vec::new, |_| t.recovery_reads.clone()),
             queued_count: self.queue.len(),
             steerable: token.is_some_and(|token| !token.is_cancelled()),
         }
@@ -6380,6 +6386,13 @@ impl Host {
             if !answers.iter().any(|k| k == key) {
                 answers.push(key.into());
             }
+            self.on_conv(ck, |conv| {
+                conv.turn.recovery_reads = if ctx.recovering {
+                    answers.clone()
+                } else {
+                    Vec::new()
+                };
+            });
         }
         let patience = (ctx.telling.is_some())
             .then(|| Duration::from_millis(self.inner.config.tell_within_ms.max(1)));
