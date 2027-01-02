@@ -10,8 +10,8 @@ use ouro_core::policy::{ApprovalAnswer, ApprovalStore};
 use ouro_core::telemetry::MemorySink;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, Effort, ManualClock, Message, ModelError, ModelEvent,
-    ModelExecutor, ModelRequest, ModelStream, Role, StopReason, ToolCall, ToolContext,
-    ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    ModelExecutor, ModelFallback, ModelRequest, ModelStream, Role, StopReason, ToolCall,
+    ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, TriedModel, Trust,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, DaemonTurnRunner, SchedulerConfig,
@@ -2225,6 +2225,84 @@ fn friends_hears_the_rest_of_a_turn_an_approval_lets_go_on() {
             answer
         ]
     );
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// Its usual model blocks the chat and another stands in: it asks for a signature, then an outage
+/// takes both, then whoever is asked answers.
+#[derive(Default)]
+struct StandsIn(Mutex<Vec<Option<String>>>);
+
+impl ModelExecutor for StandsIn {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        // Without tools it is asked to sum the chat up once the turn is over.
+        let nth = if req.tools.is_empty() {
+            usize::MAX
+        } else {
+            let mut asked = self.0.lock().unwrap();
+            asked.push(req.fallback.as_ref().map(|to| to.to.clone()));
+            asked.len()
+        };
+        let tried = TriedModel {
+            model: "synthetic-1".into(),
+            outcome: "cyber".into(),
+            said: None,
+        };
+        let events = match nth {
+            1 => {
+                return Err(ModelError::RefusedForNow {
+                    category: "cyber".into(),
+                    fallback: Box::new(ModelFallback {
+                        from: "synthetic-1".into(),
+                        to: "older".into(),
+                        tried: vec![tried],
+                        ..ModelFallback::default()
+                    }),
+                });
+            }
+            2 => vec![
+                ModelEvent::Block(ContentBlock::tool_use("call_0", "sign", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
+            3 | 4 => return Err(ModelError::Unavailable("down".into())),
+            _ => vec![
+                ModelEvent::TextDelta(REPLY.into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ],
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// The model that blocked the chat would read what it blocked again (#6575).
+#[test]
+fn a_stand_in_keeps_a_turn_that_an_outage_ends_after_an_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Arc::new(StandsIn::default());
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, outbox, clock) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+    say(&sense, "m1", "note it", NOON);
+    until("no card", &root, || outbox.0.lock().unwrap().len() == 1);
+    assert!(host.wait_idle(PATIENCE));
+    say(&sense, "m2", "approve", NOON);
+    until("never went on", &root, || {
+        model.0.lock().unwrap().len() >= 4
+    });
+    // Time passes only between tries: a turn that is running would be given up as dead.
+    until("never tried again", &root, || {
+        assert!(host.wait_idle(PATIENCE));
+        clock.advance(MIN);
+        host.poll_outage_replays();
+        model.0.lock().unwrap().len() >= 5
+    });
+    assert!(host.wait_idle(PATIENCE));
+    let older = || Some("older".to_string());
+    // Out of reach, it gives way to the agent's own model, and the next try asks it again.
+    let asked = [None, older(), older(), None, older()];
+    assert_eq!(*model.0.lock().unwrap(), asked);
+    assert_eq!(outbox.0.lock().unwrap().len(), 2, "the card and one answer");
     sense.shutdown();
     host.shutdown();
 }

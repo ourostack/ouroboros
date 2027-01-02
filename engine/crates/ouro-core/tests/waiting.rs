@@ -102,6 +102,7 @@ fn ari(streams: bool) -> Waiting {
         streams,
         wrote: false,
         word_within: None,
+        word_late: None,
     }
 }
 
@@ -1737,14 +1738,14 @@ fn a_word_that_is_the_warning_goes_out_once_and_the_rest_of_the_news_follows() {
 #[test]
 fn a_word_beside_news_is_asked_to_leave_the_news_unless_it_is_a_warning() {
     let (waiting, wait) = (ari(false), Wait::since(0));
-    let plain = waiting.ask(6_000, &wait, false, true);
+    let plain = waiting.ask(6_000, &wait, false, true, &[]);
     assert!(plain.contains("the whole answer if nothing is left") && plain.contains("call rest"));
-    let beside = waiting.ask(6_000, &wait, true, false);
+    let beside = waiting.ask(6_000, &wait, true, false, &[]);
     assert!(beside.contains(ASKED) && beside.contains("handed you stays out of it"));
     assert!(beside.contains("could be hurt by reading it a few seconds later"));
     assert!(beside.contains("asked for no answer") && beside.contains("call rest"));
     assert!(!beside.contains("whole answer") && !beside.contains("MORE:"));
-    let goes_on = waiting.ask(6_000, &wait, true, true);
+    let goes_on = waiting.ask(6_000, &wait, true, true, &[]);
     assert!(goes_on.contains("handed you stays out of it") && goes_on.contains("MORE:"));
 }
 
@@ -1752,7 +1753,7 @@ fn a_word_beside_news_is_asked_to_leave_the_news_unless_it_is_a_warning() {
 #[test]
 fn a_word_is_asked_to_settle_nothing() {
     for (news, goes_on) in [(false, true), (true, false), (true, true)] {
-        let ask = ari(false).ask(6_000, &Wait::since(0), news, goes_on);
+        let ask = ari(false).ask(6_000, &Wait::since(0), news, goes_on, &[]);
         assert!(ask.contains("has no yes or no in it, no leaning"), "{ask}");
         assert!(ask.contains("beyond looking"), "{ask}");
         assert!(ask.contains("could be hurt by reading it a few seconds later"));
@@ -2058,6 +2059,73 @@ fn a_stand_ins_word_and_its_promised_answer_each_say_who_wrote_them() {
     }
 }
 
+/// They wrote twice, so they are owed two words, and the second is written knowing the first.
+#[test]
+fn a_second_word_is_asked_for_with_what_the_first_one_said() {
+    let first = "MORE: Looking at the kiln's log.";
+    let mut waiting = ari(true);
+    waiting.word_within = Some(Duration::ZERO);
+    let steps = vec![
+        (1_000, says(first)),
+        (3_000, calls("", &[shell("s1")])),
+        (4_000, says("MORE: Seen the second one too.")),
+        (5_000, calls("It is off.", &[("r", "rest", json!({}))])),
+    ];
+    let (.., asked) = run_asked(false, Some(waiting), true, steps, &[2_000]);
+    assert!(asked[0].contains(ASKED) && !asked[0].contains("you already sent"));
+    assert!(asked[2].contains(ASKED), "{}", asked[2]);
+    assert!(
+        asked[2].contains("you already sent them “Looking at the kiln's log.”"),
+        "{}",
+        asked[2]
+    );
+}
+
+/// One 89 s late took the place of an answer that was near (#6575).
+#[test]
+fn a_word_that_comes_too_late_is_dropped_and_the_answer_comes_next() {
+    let late = |streams| Waiting {
+        word_late: Some(Duration::ZERO),
+        ..ari(streams)
+    };
+    for (streams, end) in chats() {
+        // Beside a request that goes on.
+        let answer = OnceAsked(1, Box::new(SaysSlowly(SOON, says("At 4."))));
+        let ran = speak(late(streams), SOON, vec![Silence], vec![answer]);
+        assert_eq!(ran.history.last().unwrap().text(), "At 4.");
+        assert!(ran.calls.is_empty());
+        // On its own, where nothing else would end it.
+        let mut steps = vec![Says(tells(streams))];
+        steps.extend(end);
+        let ran = speak(late(streams), Duration::ZERO, vec![Silence], steps);
+        assert_eq!(reached(&ran), ["The code is 4711."]);
+        assert_eq!(ran.told, ["due", "from_turn"]);
+    }
+}
+
+/// Nothing else would end it: this word stays when the request beside it begins, or ends (#6575).
+#[test]
+fn a_word_that_stays_silent_gives_way_to_an_answer_that_is_there() {
+    for streams in [false, true] {
+        let waiting = Waiting {
+            // Long enough for the step beside it to answer on a busy machine.
+            word_late: Some(Duration::from_secs(3)),
+            ..ari(streams)
+        };
+        let turn = CancelToken::new();
+        let stuck = turn.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(30)); // meant to run out
+            stuck.cancel();
+        });
+        let work = OnceAsked(1, Box::new(Says(calls("", &[shell("s1")]))));
+        let steps = vec![work, OnceAsked(2, Box::new(Says(says("At 4."))))];
+        let ran = speak_on(turn, waiting, SOON, vec![Silence, Silence], steps);
+        assert_eq!(ran.history.last().unwrap().text(), "At 4.");
+        assert_eq!(ran.answered, [STEP, STEP]);
+    }
+}
+
 #[test]
 fn an_answer_is_still_taken_when_its_word_fails() {
     for streams in [false, true] {
@@ -2110,6 +2178,31 @@ fn what_they_write_after_the_word_is_answered_after_the_promised_answer() {
     assert!(format!("{:?}", ran.history).contains("and this"));
     assert_eq!(ran.answered, [WORD, STEP, STEP]);
     assert_eq!(reached(&ran)[1..], ["At 4.", "on it"]);
+}
+
+/// Its first text can arrive just as the turn gives it up, and nobody would hear it.
+#[test]
+fn a_word_given_up_as_it_begins_leaves_the_first_request_free_to_be_asked_twice() {
+    for begins_before in [true, false] {
+        let turn = CancelToken::new();
+        let first = turn.first_request();
+        let late = turn.word_beside(&first);
+        assert!(late.stay());
+        if begins_before {
+            assert!(late.begin());
+        }
+        late.give_up();
+        assert!(!late.begin() && late.is_cancelled() && !turn.is_cancelled());
+        // Another word may still come first.
+        let next = turn.word_beside(&first);
+        assert!(next.begin() && !first.may_ask_twice());
+        // What it writes is no answer of the first request's, which would end a late one after it.
+        next.answered();
+        next.give_up();
+        let last = turn.word_beside(&first);
+        assert!(last.stay() && !last.is_cancelled());
+        assert!(first.may_ask_twice());
+    }
 }
 
 /// Only one of them gets to speak first, and there are never three.

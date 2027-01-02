@@ -217,7 +217,10 @@ impl Running {
 
     /// The turn goes on with its answer.
     fn taken(&self) {
-        self.rest.cancel.take();
+        // A word is taken once it is all there: until then the request beside it may not end it.
+        if !self.rest.cancel.is_word() {
+            self.rest.cancel.take();
+        }
         if let Some(credit) = &self.credit {
             credit.picked();
         }
@@ -227,11 +230,11 @@ impl Running {
     pub(crate) fn hear(mut self, until: Option<Instant>) -> Heard {
         loop {
             // A call that has begun to be written isn't silence.
-            let event = match until.filter(|_| self.rest.cancel.leaves_room()) {
+            let event = match until.filter(|_| self.rest.cancel.is_silent()) {
                 Some(at) => {
                     let left = at.saturating_duration_since(Instant::now());
                     match self.rest.events.recv_timeout(left) {
-                        Err(RecvTimeoutError::Timeout) if self.rest.cancel.leaves_room() => {
+                        Err(RecvTimeoutError::Timeout) if self.rest.cancel.is_silent() => {
                             return Heard::Silence(self);
                         }
                         Err(RecvTimeoutError::Timeout) => continue,
@@ -270,7 +273,10 @@ impl Iterator for Rest {
 
 impl Drop for Rest {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        // The turn ends a word itself, once it has taken it.
+        if !self.cancel.is_word() {
+            self.cancel.cancel();
+        }
         self.became.note(self.let_go);
     }
 }
