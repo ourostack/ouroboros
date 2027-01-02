@@ -157,9 +157,9 @@ impl Running {
         !self.cancel.is_cancelled()
             && !(self.changes && locked(&self.slot).out.is_some())
             && self.chat == *chat
-            && self.to == *to
-            && self.other_threads.is_empty()
-            && other_threads.is_empty()
+            // A second address can justify another read, never a repeat of a running change.
+            && (self.changes
+                || (self.to == *to && self.other_threads.is_empty() && other_threads.is_empty()))
             && self.trust == trust
             && self.call.0 == call.name
             && self.call.1 == call.input
@@ -966,6 +966,7 @@ mod tests {
                 asked: "Friday's tide?".into(),
                 other_threads: vec![r#"[reply_to: {"in_reply_to":"west"}] Sunday's tide?"#.into()],
                 finished: true,
+                changes: false,
                 tool: "tide".into(),
                 input: json!({"day": day}),
                 began_ms: 1,
