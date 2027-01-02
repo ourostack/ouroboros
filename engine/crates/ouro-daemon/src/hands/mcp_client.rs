@@ -3661,6 +3661,7 @@ impl McpClientTools {
             content: text,
             is_error: result.is_error,
             media: result.images(),
+            activity_tracked: false,
         }
     }
 }
