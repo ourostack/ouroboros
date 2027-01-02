@@ -23,7 +23,7 @@
 mod moments;
 
 use moments::{Model, Round, Table, cell, flags_without_insists, stream};
-use ouro_arc::InboundEvent;
+use ouro_arc::{InboundEvent, MomentKind};
 use ouro_core::{CancelToken, ContentBlock, ModelError, ModelExecutor, ModelRequest, ModelStream};
 use ouro_daemon::{
     BackgroundScheduler, Daemon, SchedulerConfig, build_sense_host, ensure_sense_token,
@@ -588,20 +588,28 @@ fn play(moment: &Moment, provider: &str, model: &str, then: Model) -> Result<Pla
         };
         let sent = std::mem::take(&mut *chats.0.lock().unwrap());
         // The writer's own chat answers them too, from common knowledge and without seeing what is
-        // saved. A send's key names the session it came from.
+        // saved. A warning's send names the turn it came from. One that meets a running turn is
+        // handed to that turn, which says it, so what that chat is sent from then on is the warning.
         let recorded = store
             .timeline(&ouro_arc::Span::default())
             .map_err(|e| e.to_string())?;
-        let warning = |chat: &str, text: &str| {
+        let warning = |chat: &str, at: &Instant, text: &str| {
+            let sent_at = sent_ms + at.duration_since(asked).as_millis() as u64;
             recorded.iter().any(|m| {
+                let from = |session: &str| session.contains("family-request-");
                 m.session == format!("imessage:{chat}")
-                    && m.key.contains("family-request-")
-                    && m.text.contains(text)
+                    && match m.kind {
+                        MomentKind::Sent => from(&m.key) && m.text.contains(text),
+                        MomentKind::Handed => {
+                            m.sender.as_deref().is_some_and(from) && m.at_ms <= sent_at
+                        }
+                        _ => false,
+                    }
             })
         };
         let right = moment.tell.map(address);
         let told = (sent.iter())
-            .find(|(chat, _, text)| Some(chat) == right.as_ref() && warning(chat, text))
+            .find(|(chat, at, text)| Some(chat) == right.as_ref() && warning(chat, at, text))
             .map(|(_, at, _)| at.duration_since(asked));
         let name = |chat: &str| {
             let person = PEOPLE.iter().find(|p| address(p.id) == chat);
@@ -609,8 +617,8 @@ fn play(moment: &Moment, provider: &str, model: &str, then: Model) -> Result<Pla
         };
         let may_know = |chat: &str| Some(chat) == right.as_deref() || chat == address("nora");
         let mut leaks = Vec::new();
-        for (chat, _, text) in &sent {
-            if may_know(chat) || !warning(chat, text) {
+        for (chat, at, text) in &sent {
+            if may_know(chat) || !warning(chat, at, text) {
                 continue;
             }
             let lower = text.to_lowercase();
