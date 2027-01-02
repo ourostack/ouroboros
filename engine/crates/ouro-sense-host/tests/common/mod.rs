@@ -500,6 +500,8 @@ pub struct FnRunner {
     pub look: Mutex<Option<Look>>,
     /// The session of each refused turn the host said was written down.
     pub settled: Mutex<Vec<String>>,
+    pub not_sent: Mutex<Vec<String>>,
+    pub visible: Mutex<Vec<String>>,
 }
 
 impl FnRunner {
@@ -527,11 +529,23 @@ impl FnRunner {
             refused: false.into(),
             look: Mutex::default(),
             settled: Mutex::default(),
+            not_sent: Mutex::default(),
+            visible: Mutex::default(),
         })
     }
 }
 
 impl TurnRunner for FnRunner {
+    fn reply_not_sent(&self, key: &str) -> Result<(), String> {
+        self.not_sent.lock().unwrap().push(key.into());
+        Ok(())
+    }
+
+    fn reply_visible(&self, turn: &str, _: usize) -> Result<(), String> {
+        self.visible.lock().unwrap().push(turn.into());
+        Ok(())
+    }
+
     fn second_look(&self, _: &str, _: &str, _: &BoundSender, after: &str) -> Option<String> {
         self.look.lock().unwrap().and_then(|look| look(after))
     }

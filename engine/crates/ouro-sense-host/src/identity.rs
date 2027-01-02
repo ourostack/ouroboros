@@ -227,7 +227,7 @@ pub(crate) fn native_group_kinds(transport: &str) -> Option<(&'static str, [&'st
 }
 
 /// Whether `transport_meta` says the chat is a group.
-pub(crate) fn is_group(transport: &str, meta: &serde_json::Value) -> bool {
+pub fn is_group(transport: &str, meta: &serde_json::Value) -> bool {
     meta["is_group"].as_bool().unwrap_or_else(|| {
         native_group_kinds(transport)
             .is_some_and(|(key, kinds)| meta[key].as_str().is_some_and(|k| kinds.contains(&k)))

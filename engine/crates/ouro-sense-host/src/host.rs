@@ -7010,6 +7010,13 @@ impl Host {
                     if !receipt.external_message_id.trim().is_empty()
                         && receipt.delivered_at != ouro_sense_sdk::DELIVERY_UNCONFIRMED
                     {
+                        if let Err(error) = self
+                            .inner
+                            .runner
+                            .reply_visible(&ctx.job.key, stream.buffer.len())
+                        {
+                            self.alert("backup_model_delivery_unsaved", &ctx.job.key, &error);
+                        }
                         self.heard(ctx.job);
                     }
                 }
@@ -7277,6 +7284,14 @@ impl Host {
                 false
             }
             TurnReply::RefusalUnconfirmed => {
+                if let Err(error) = self
+                    .inner
+                    .runner
+                    .reply_not_sent(&answer_key(&ctx.job.key, 1))
+                {
+                    self.alert("backup_model_delivery_unsaved", &ctx.job.key, &error);
+                    return false;
+                }
                 self.alert(
                     "refusal_retirement_unconfirmed",
                     &ctx.job.key,
@@ -7290,6 +7305,15 @@ impl Host {
                 reason,
                 already_sent,
             } => {
+                if !already_sent
+                    && let Err(error) = self
+                        .inner
+                        .runner
+                        .reply_not_sent(&answer_key(&ctx.job.key, 1))
+                {
+                    self.alert("backup_model_delivery_unsaved", &ctx.job.key, &error);
+                    return false;
+                }
                 let store = &self.inner.store;
                 let key = ctx.origin.key.clone();
                 let now = self.now();
@@ -7434,6 +7458,16 @@ impl Host {
                 self.deliver(ctx, kind, stream_id, &t, type_in)
             }
             TurnReply::Silent | TurnReply::Rested | TurnReply::Sent => {
+                if !sent
+                    && !matches!(reply, TurnReply::Sent)
+                    && let Err(error) = self
+                        .inner
+                        .runner
+                        .reply_not_sent(&answer_key(&ctx.job.key, 1))
+                {
+                    self.alert("backup_model_delivery_unsaved", &ctx.job.key, &error);
+                    return false;
+                }
                 if let (Some(id), Some(started)) = (stream_id, stream) {
                     match self.wait_stream_answer(ctx.job, &started.buffer) {
                         Ok(Some(key)) => match self.answer_status(&key) {
@@ -10594,6 +10628,12 @@ impl Host {
                         };
                     }
                     if let Some(attempt) = recovering_message {
+                        if whole_reply_refused(&params.transport, e)
+                            && let Err(error) = self.inner.runner.reply_not_sent(key)
+                        {
+                            self.alert("backup_model_delivery_unsaved", key, &error);
+                            return false;
+                        }
                         return self.park_imessage(key, attempt, &detail, partial);
                     }
                     let unknown = RpcError::new(code::UNCONFIRMED, e.message.clone());
@@ -10779,6 +10819,32 @@ impl Host {
         {
             return;
         }
+        if !params.text.trim().is_empty()
+            && receipt["external_message_id"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty())
+            && receipt["delivered_at"] != ouro_sense_sdk::DELIVERY_UNCONFIRMED
+        {
+            let turn = answered_by(&params.idempotency_key)
+                .map(|(turn, _)| turn)
+                .or_else(|| {
+                    params
+                        .idempotency_key
+                        .strip_prefix("notice:")
+                        .and_then(|key| key.rsplit_once(':'))
+                        .and_then(|(key, _)| key.rsplit_once(':'))
+                        .map(|(turn, _)| turn)
+                });
+            if let Some(turn) = turn
+                && let Err(error) = self.inner.runner.reply_visible(turn, params.text.len())
+            {
+                self.alert(
+                    "backup_model_delivery_unsaved",
+                    &params.idempotency_key,
+                    &error,
+                );
+            }
+        }
         let Some((turn, answered)) = answered_by(&params.idempotency_key) else {
             return;
         };
@@ -10835,7 +10901,9 @@ impl Host {
         let key = params.idempotency_key.as_str();
         let says_something = !params.text.trim().is_empty() || params.composed_ui.is_some();
         let partial = refusal.data.as_ref().is_some_and(|d| d["partial"] == true);
-        let would_repeat = partial || refusal.code == code::UNCONFIRMED;
+        let part_only = params.transport == "imessage"
+            && refusal.data.as_ref().is_some_and(|d| d["not_sent"] == true);
+        let would_repeat = partial || part_only || refusal.code == code::UNCONFIRMED;
         if refusal.is_whole_peer_busy() {
             // Doctor reads it: the peer turned this away, so our own sense needs no fixing.
             let _ = (self.inner.store).set_flag(&format!("peer-busy:{key}"), true, self.now());
@@ -10865,6 +10933,12 @@ impl Host {
                 ..params.clone()
             };
             return self.deliver_params(link, &whole, None, is_word_to_owner(key));
+        }
+        if whole_reply_refused(&params.transport, refusal)
+            && let Err(error) = self.inner.runner.reply_not_sent(key)
+        {
+            self.alert("backup_model_delivery_unsaved", key, &error);
+            return false;
         }
         if says_something || !params.attachments.is_empty() {
             let sure = refusal.code != code::UNCONFIRMED;
@@ -12750,6 +12824,16 @@ impl Host {
                 }
                 // The sense gives this verdict once, then forgets the parts that failed.
                 Err(error) if imessage && error.refused_whole() => {
+                    if let LinkError::Rejected(ref refusal) = error
+                        && whole_reply_refused(&params.transport, refusal)
+                    {
+                        self.inner.runner.reply_not_sent(key).map_err(|detail| {
+                            ouro_arc::ArcError::Invalid {
+                                what: "backup delivery accounting",
+                                detail,
+                            }
+                        })?;
+                    }
                     if key.starts_with("out:") {
                         let why = failure_detail(&self.inner.config.redactor, &error.to_string());
                         store.never_went(key, None, &why, self.now())?;
@@ -14439,6 +14523,15 @@ const SENSE_GONE: &str = "sense disconnected";
 /// The idempotency key of a turn's `n`th answer message.
 fn answer_key(turn_key: &str, n: u32) -> String {
     format!("out:{turn_key}:{n}")
+}
+
+fn whole_reply_refused(transport: &str, error: &RpcError) -> bool {
+    error.code != code::UNCONFIRMED
+        && error.data.as_ref().is_some_and(|data| {
+            data["nothing_sent"] == true
+                && data["partial"] != true
+                && (transport != "imessage" || data["not_sent"] != true)
+        })
 }
 
 /// The idempotency key of the `n`th notice a turn's `attempt` sent.

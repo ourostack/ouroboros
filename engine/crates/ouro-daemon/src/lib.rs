@@ -8419,15 +8419,27 @@ impl Daemon {
         cfg.hedge_silent_model = ASKED_TWICE_IN.contains(&turn_sense(req));
         cfg.steps_are_messages = steps_are_messages(turn_sense(req));
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
-        cfg.on_backup = Some(ouro_core::BackupTeller(Arc::new(
-            heart::backup_model::Notice::new(
-                self.bundle().root(),
-                req.trust == Trust::Family && req.friend_id.is_some() && req.group.is_none(),
-                self.clock.clone(),
-                self.sink.clone(),
-                self.credentials.clone(),
-            ),
-        )));
+        let arc = match self.arc_store() {
+            Ok(arc) => Some(Arc::new(arc)),
+            Err(error) => {
+                self.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "backup_model_told_unsaved",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("error", error.to_string()),
+                );
+                None
+            }
+        };
+        let reporting = arc
+            .as_ref()
+            .and_then(|arc| heart::hand_off::family_report_to(arc, &req.session, req.trust));
+        let job = req.session.starts_with("scheduled:") || req.session.starts_with("habit:");
+        let family = req.trust == Trust::Family && req.friend_id.is_some() && req.group.is_none();
+        let family = if job { reporting.is_some() } else { family };
         if req.reply_to.is_some() {
             cfg.waiting =
                 waiting(req, self.asked_at(req)).map(|chat| ouro_core::waiting::Waiting {
@@ -8442,6 +8454,24 @@ impl Daemon {
                 }));
             }
         }
+        let pending = req.reply_to.is_some();
+        let reply = req
+            .inbound_key
+            .as_ref()
+            .filter(|_| pending)
+            .map(|key| format!("out:{key}:1"));
+        cfg.on_backup = Some(ouro_core::BackupTeller(Arc::new(
+            heart::backup_model::Notice::new(
+                self.bundle().root(),
+                family,
+                self.clock.clone(),
+                self.sink.clone(),
+                self.credentials.clone(),
+            )
+            .text_delivery(!job, reply)
+            .reporting_to(reporting)
+            .with_store(arc),
+        )));
         cfg.rest_enabled = true;
         cfg.expects_result = req.expects_result;
         cfg.chat = req.reply_to.as_ref().map(|to| json!({
