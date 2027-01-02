@@ -195,9 +195,9 @@ fn judged(
     Ok(number.filter(|i| *i < known.len()))
 }
 
-/// Whether an issue's claim says that it is open.
+/// Whether an issue's claim says that it is open, also when who has it couldn't be read.
 pub(super) fn is_open(claim: &Value) -> bool {
-    matches!(claim["claim"].as_str(), Some("claimed" | "unclaimed"))
+    matches!(claim["claim"].as_str(), Some("claimed" | "unclaimed")) || claim["open"] == true
 }
 
 /// Whether it says that the issue can't have a repair any more.
@@ -249,8 +249,26 @@ pub(super) fn join(
     );
     joined.map(|fault| {
         json!({"issue": fault.issue, "claimed_by": claim["claimed_by"],
+            "owner_unread": claim["claim"] == "unknown",
             "fingerprint": report["fingerprint"]})
     })
+}
+
+/// Asks again about the issue a diagnosis named that couldn't be read then, the one asked about
+/// longest ago, so that new reports can be compared with its fault.
+pub(super) fn read_again(
+    daemon: &Daemon,
+    arc: &ArcStore,
+    claim_of: &dyn Fn(&str) -> Value,
+) -> ouro_arc::Result<()> {
+    let receipts = arc.list(KIND_HABIT_RECEIPTS)?;
+    let unread = receipts.iter().map(|receipt| &receipt.body["fault"]);
+    let unread = unread.filter(|fault| fault["unread"] == true && fault["closed"] != true);
+    let longest_ago = unread.min_by_key(|fault| asked_ms(fault));
+    if let Some(issue) = longest_ago.and_then(|fault| fault["issue"].as_str()) {
+        asked(daemon, arc, issue, &claim_of(issue));
+    }
+    Ok(())
 }
 
 /// Keeps that GitHub was asked about `issue`. Once it is over, later reports aren't compared with
@@ -279,9 +297,17 @@ pub(super) fn asked(daemon: &Daemon, arc: &ArcStore, issue: &str, claim: &Value)
 /// What to say of a report that joined a fault.
 pub(super) fn told(fault: &Value) -> Option<String> {
     let issue = fault["issue"].as_str()?;
+    if fault["closed"] == true {
+        return Some(format!(
+            "one more case of {issue}, which has closed since. If it is reported again, it gets a diagnosis of its own"
+        ));
+    }
     Some(match fault["claimed_by"].as_str() {
         Some(owner) => format!(
             "one more case of {issue}, which {owner} had claimed when it was last reported, so no new diagnosis was started. If the report describes something else, have it looked at"
+        ),
+        None if fault["owner_unread"] == true => format!(
+            "one more case of {issue}, so no new diagnosis was started. Who has that issue couldn't be read yet; a later heartbeat looks again"
         ),
         None => format!(
             "one more case of {issue}, so no new diagnosis was started, but nobody had claimed that issue when it was last reported: see that somebody repairs it"
@@ -685,10 +711,98 @@ mod tests {
         assert_eq!(w.beat(), 1, "not known to be open");
         assert!(w.model.requests().iter().all(|request| !judges(request)));
         w.claim(json!({"claim": "unclaimed"}));
-        w.report(SLOW, 1);
-        assert_eq!(w.beat(), 0);
         w.report("saves hang", 2);
-        assert_eq!(w.beat(), 0, "now it is");
+        assert_eq!(w.beat(), 0, "looked at again before the next is judged");
+    }
+
+    #[test]
+    fn an_open_issue_has_the_fault_though_who_has_it_cannot_be_read() {
+        let w = world();
+        let refused = json!({"claim": "unknown", "open": true});
+        w.claim(refused.clone());
+        w.judge(Some("1"));
+        w.hand_off(
+            "handoff-1",
+            "family",
+            "Ref save-fixer-1. Make saves answer.",
+        );
+        w.report(SLOW, 2);
+        assert_eq!(w.beat(), 1);
+        let other = w.report("task_update hung", 2);
+        assert_eq!(w.beat(), 0);
+        let told = w.diagnosis(&other);
+        assert!(told.contains("couldn't be read"), "{told}");
+        assert!(w.arc.steers().unwrap().is_empty());
+        let claimed = json!({"claim": "claimed", "claimed_by": "save-fixer-1"});
+        w.claim(claimed.clone());
+        assert_eq!(w.beat(), 0);
+        assert_eq!(
+            w.arc.steers().unwrap().len(),
+            1,
+            "its owner hears once known"
+        );
+        assert!(w.diagnosis(&other).contains("save-fixer-1 had claimed"));
+        w.claim(refused);
+        w.report("task_update hung", 1);
+        assert_eq!(w.beat(), 0);
+        assert!(w.diagnosis(&other).contains("save-fixer-1 had claimed"));
+        w.claim(claimed);
+        w.report("task_update hung", 1);
+        assert_eq!(w.beat(), 0);
+        assert_eq!(w.arc.steers().unwrap().len(), 1, "and isn't told again");
+    }
+
+    #[test]
+    fn an_issue_that_closes_before_its_owner_was_read_starts_nothing_by_itself() {
+        let w = world();
+        w.claim(json!({"claim": "unknown", "open": true}));
+        w.judge(Some("1"));
+        w.report(SLOW, 2);
+        w.beat();
+        let other = w.report("task_update hung", 2);
+        assert_eq!(w.beat(), 0);
+        w.claim(json!({"claim": "closed"}));
+        assert_eq!(w.beat(), 0, "nobody has met it since");
+        let told = w.diagnosis(&other);
+        assert!(told.contains("has closed since"), "{told}");
+        w.claim(json!({"claim": "unclaimed"}));
+        w.report("task_update hung", 1);
+        assert_eq!(w.beat(), 0);
+        let told = w.diagnosis(&other);
+        assert!(told.contains("nobody had claimed"), "reopened: {told}");
+        w.claim(json!({"claim": "closed"}));
+        w.report("task_update hung", 1);
+        assert_eq!(w.beat(), 1);
+    }
+
+    #[test]
+    fn who_took_the_issue_while_it_could_not_be_read_hears_once() {
+        for first in [
+            json!({"claim": "unclaimed"}),
+            json!({"claim": "claimed", "claimed_by": "save-fixer-1"}),
+        ] {
+            let w = world();
+            w.claim(first);
+            w.judge(Some("1"));
+            w.hand_off(
+                "handoff-2",
+                "family",
+                "Ref save-fixer-2. Make saves answer.",
+            );
+            w.report(SLOW, 2);
+            w.beat();
+            w.report("task_update hung", 2);
+            assert_eq!(w.beat(), 0);
+            w.claim(json!({"claim": "unknown", "open": true}));
+            w.report("task_update hung", 1);
+            assert_eq!(w.beat(), 0);
+            assert!(w.arc.steers().unwrap().is_empty());
+            w.claim(json!({"claim": "claimed", "claimed_by": "save-fixer-2"}));
+            for _ in 0..2 {
+                assert_eq!(w.beat(), 0);
+                assert_eq!(w.arc.steers().unwrap().len(), 1);
+            }
+        }
     }
 
     #[test]

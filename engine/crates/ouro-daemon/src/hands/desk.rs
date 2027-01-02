@@ -557,6 +557,7 @@ mod tests {
                     const tip = readFileSync("tip", "utf8")
                     return tip.startsWith("gh:") ? {code:1, stdout:"", stderr:tip} : {code:0, stdout:JSON.stringify({object:{sha:tip}})}
                 }
+                if (route.includes("/comments") && readFileSync("comments", "utf8") === "refused") return {code:1, stdout:"", stderr:"refused"}
                 if (route.includes("/commits?")) return {code:0, stdout:JSON.stringify([JSON.parse(readFileSync("commits"))])}
                 if (route.includes("/pulls?")) return {code:0, stdout:JSON.stringify([[{
                     body:"Relates to #17", head:{repo:{full_name:"test/harness"},ref:"my-branch"}
@@ -634,6 +635,11 @@ mod tests {
             "created_at":claim["created_at"]});
         fs::write(desk.join("comments"), json!([indented]).to_string()).unwrap();
         assert_eq!(check()["issue"]["claim"], "unclaimed");
+        fs::write(desk.join("comments"), "refused").unwrap();
+        let unsure = check();
+        assert_eq!(unsure["issue"]["claim"], "unknown");
+        assert_eq!(unsure["issue"]["open"], true, "the issue itself was read");
+        fs::write(desk.join("comments"), json!([indented]).to_string()).unwrap();
         fs::write(desk.join("status"), "closed").unwrap();
         assert_eq!(check()["issue"]["claim"], "closed");
         fs::write(desk.join("status"), "gone").unwrap();
