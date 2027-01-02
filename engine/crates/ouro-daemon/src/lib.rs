@@ -325,7 +325,11 @@ const HANDS_OFF_IN: [&str; 3] = ["imessage", "teams", "telegram"];
 const ASKED_TWICE_IN: [&str; 5] = ["imessage", "teams", "telegram", "mail", "a2a"];
 
 /// Told in the chats that hand work off.
-const HANDS_OFF: &str = "You're the one who talks here, and whatever they write next waits while you're busy. So here you look things up, write things down, answer and hand off. The tools that do the work (shell, files, sub-agents) are in a job's session, also when you used them here before. As soon as you know what they want done, start it with hand_off, tell them you're on it and end the turn: you're woken with the result. When they add or change something, tell the job with hand_off's `id` and `say`; cancel_scheduled_task stops it.";
+const HANDS_OFF: &str = "You're the one who talks here, and whatever they write next waits while you're busy. So here you look things up, write things down, answer and hand off. The tools that do the work (shell, files, sub-agents) are in a job's session, also when you used them here before. As soon as you know what they want done, start it with hand_off and tell them you're on it, then end the turn: you're woken with the result. When they add or change something, tell the job with hand_off's `id` and `say`; cancel_scheduled_task stops it.";
+
+/// Told after [`HANDS_OFF`] in a chat that doesn't stream: no call runs until the reply is whole, so
+/// an answer waits for every note and hand-off written before it or behind it (#6584).
+const ANSWER_FIRST: &str = "Nothing you write here reaches them until your whole reply is written, with every call in it. So once you know the answer to what they asked, send it by itself with send_message before you write a note, a card or a hand-off, and say in it what you'll do about the rest. Make those calls in your next reply. If one fails, tell them.";
 
 /// Told after [`HANDS_OFF`] in a Family turn, whose job can write the psyche. [`HANDS_OFF`] speaks
 /// only of what the person wants done, so agents said they couldn't change it there and left it.
@@ -7316,6 +7320,9 @@ impl Daemon {
         }
         if hands_off(req) {
             lines.push(HANDS_OFF.into());
+            if waiting(req, 0).is_some_and(|w| !w.streams) {
+                lines.push(ANSWER_FIRST.into());
+            }
             if req.trust == Trust::Family {
                 lines.push(HANDS_OFF_ITS_OWN.into());
             }

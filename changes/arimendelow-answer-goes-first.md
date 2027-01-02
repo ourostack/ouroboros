@@ -1,0 +1,1 @@
+In iMessage, an agent on `ouro-v2` sends its answer before it writes its notes, cards and hand-offs, so people no longer wait for those. With a real model and 20 made-up questions, half of the answers had arrived after 6.9 s instead of 12.0 s, and the slowest took 8.9 s instead of 19.8 s. If a hand-off or note it had promised then fails, the agent is asked to tell them.
