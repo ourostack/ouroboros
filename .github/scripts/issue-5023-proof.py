@@ -196,6 +196,13 @@ def capture(name):
     check(result.returncode == 0, f"captured real disposable Mac surface: {name}")
 
 
+def report_reason(stdout, stderr):
+    detail = (stdout + stderr)[-1500:]
+    for directory in (root, temp, home):
+        detail = detail.replace(str(directory), "<disposable-runner>")
+    print("CLI reason: " + detail, flush=True)
+
+
 def identity(quiet=False):
     started = time.monotonic()
     if quiet and trace.exists():
@@ -214,10 +221,7 @@ def identity(quiet=False):
     found = re.search(r"did:key:\w+", result.stdout)
     print(f"identity exit={result.returncode} elapsed={elapsed:.2f}s", flush=True)
     if result.returncode:
-        detail = (result.stdout + result.stderr)[-1500:]
-        for directory in (root, temp, home):
-            detail = detail.replace(str(directory), "<disposable-runner>")
-        print("CLI reason: " + detail, flush=True)
+        report_reason(result.stdout, result.stderr)
     if quiet:
         check(peak == 0, "no authentication dialog sampled throughout locked-copy command")
         calls = trace.read_text().splitlines() if trace.exists() else []
@@ -316,6 +320,7 @@ try:
     capture("no-copy-before-cancel")
     cancel_owned()
     stdout, stderr = finish(process)
+    report_reason(stdout, stderr)
     check(process.returncode != 0, "Cancel ends command without success")
     check("User canceled the operation" in stdout + stderr, "Cancel preserves macOS diagnostic")
     check("Blocked by the person at this Mac" in stdout + stderr, "Cancel explains actor and repair")
