@@ -236,7 +236,7 @@ async function statusOf(agent: V2Agent, deps: OuroCliDeps, json: boolean): Promi
     const reported = running || /: daemon is (starting|stopping|not_answering)$/.test(headline!) || headline!.includes(" (daemon ")
     if (agent.verifyStartup && !reported) return null
     if (skipped && !reported) return skipped
-    const first = reported ? headline! : `${agent.name}: stopped. Start it: ${startIt(agent)}`
+    const first = reported || partial !== null ? headline! : `${agent.name}: stopped. Start it: ${startIt(agent)}`
     return told({ text: sayOuro([first, ...details].join("\n"), agent.name), json: {}, expected: true })
   } catch (error) {
     return failed((error as Error).message, true)

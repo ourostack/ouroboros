@@ -248,6 +248,23 @@ describe("ouro status", () => {
     expect(machine.deps.setExitCode).toHaveBeenCalledWith(1)
   })
 
+  it("keeps a stopped agent's partial headline consistent with its JSON", async () => {
+    v2Agent("ada", "stopped")
+    const headline = "agent ada: partly read\n  partial status: deadline expired; not read: records\n"
+    for (const args of [[], ["--agent", "ada"]]) {
+      const text = cli({ "status ada": { exitCode: 1, stdout: "", stderr: headline } })
+      const said = await runOuroCli(["status", ...args], text.deps)
+      expect(said).toContain(headline.trimEnd())
+      expect(said).not.toContain("ada: stopped. Start it:")
+      expect(text.deps.setExitCode).toHaveBeenCalledWith(1)
+    }
+    const card = { state: "uncertain", data: { status: "partial", ready: false, daemon_running: false, running_jobs: null } }
+    const json = cli({ "status ada": { exitCode: 1, stdout: JSON.stringify(card), stderr: "" } })
+    expect(JSON.parse(await runOuroCli(["status", "--agent", "ada", "--json"], json.deps)))
+      .toMatchObject({ status: "partial", ready: false, running: false, running_jobs: null })
+    expect(json.deps.setExitCode).toHaveBeenCalledWith(1)
+  })
+
   it("still says an agent couldn't be checked when ouro-v2 gave an error", async () => {
     v2Agent("ada", "live")
     const failed = JSON.stringify({ state: "failed", data: { status: "partial" } })
