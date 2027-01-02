@@ -1223,7 +1223,7 @@ fn a_family_request_needs_a_private_review_and_the_first_decision_stands() {
     let extra = json!({"id":id, "status":"done", "reason":"Sent it"});
     let (text, failed) = w.call("cli", Trust::Family, "family_request", extra);
     assert!(
-        failed && text.contains("only `id` and `status` for `done`"),
+        failed && text.contains("`done` takes `owner_said`"),
         "{text}"
     );
     let (text, failed) = w.call("cli", Trust::Family, "family_request", done);

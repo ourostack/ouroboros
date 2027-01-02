@@ -5102,7 +5102,8 @@ impl World {
         let blocks = saved.iter().rev().filter_map(|m| m["content"].as_array());
         let mut blocks = blocks.flatten();
         let shown = blocks.find(|b| b["type"] == "tool_result").unwrap();
-        serde_json::from_str(shown["content"].as_str().unwrap()).unwrap()
+        let said = shown["content"].as_str().unwrap();
+        serde_json::from_str(said).unwrap_or_else(|e| panic!("{e}: {said}"))
     }
 
     fn request_as_family_reads_it(&self, id: &str) -> Value {
@@ -6140,10 +6141,8 @@ fn the_owners_yes_in_the_room_settles_it_once() {
         "the owner's own question stays out: {told}"
     );
 
-    let settle = format!(
-        "/tool family_request {}",
-        json!({"id": id, "status": "done"})
-    );
+    let yes = json!({"id": id, "status": "done", "owner_said": "sure, tell them"});
+    let settle = format!("/tool family_request {yes}");
     let result = |session: &str| world.history(session).last().unwrap().1.clone();
     // A yes said elsewhere is for that chat, and nobody but the owner says one.
     world.group_hears("other", FAMILY_PHONE, &settle);
@@ -6194,3 +6193,4 @@ fn an_unanswered_ask_is_brought_up_once_more() {
     let told = world.context_of("And tomorrow?");
     assert!(!told.contains("nothing says they answered"), "{told}");
 }
+mod kept_yeses;
