@@ -1669,6 +1669,89 @@ mod tests {
     }
 
     #[test]
+    fn a_fault_reported_again_in_other_words_is_found_and_counted_once() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("agent.json"), "{}").unwrap();
+        let arc = Arc::new(ArcStore::open_bundle(root.path()).unwrap());
+        arc.set_machine("here").unwrap();
+        let steering = Arc::new(Steering::new(Default::default(), Default::default()));
+        let tools = DaemonTools::new(root.path().into(), Arc::new(ManualClock::new(1_000)))
+            .with_store(arc.clone())
+            .with_steering(Some(steering.clone()));
+        let board = |session: &str, whole| {
+            let view = View {
+                arc: &arc,
+                bundle_root: root.path(),
+                steering: &steering,
+                session,
+                friend_id: None,
+                whole,
+                shown: Default::default(),
+                copies: None,
+                hours: 3,
+                no_calls: None,
+            };
+            view.board(1_000, None).render().unwrap_or_default()
+        };
+        let call = |session: &str, input: serde_json::Value| {
+            let outcome = tools.execute(
+                &ToolCall {
+                    id: "test".into(),
+                    name: "report_friction".into(),
+                    input,
+                },
+                &ToolContext {
+                    bundle_id: "test".into(),
+                    session_id: session.into(),
+                    trust: Trust::Family,
+                    approved: false,
+                    subagent_depth: 0,
+                    action_key: None,
+                    room_bytes: None,
+                },
+            );
+            serde_json::from_str(&outcome.content).unwrap_or(json!({"error": outcome.content}))
+        };
+        let report = |component: &str, symptom: &str| json!({"component":component, "severity":"low", "symptom":symptom});
+        board("cli:one", true);
+        board("cli:two", true);
+        board("cli:mixed", false);
+
+        let first = call("cli:one", report("desk", "Saving a card never answers"));
+        assert!(first["already_open"].is_null(), "{first}");
+        call("cli:one", report("shepherd", "It lists no sessions"));
+        let second = call(
+            "cli:two",
+            report("mcp:desk", "task_update hangs for minutes"),
+        );
+        let open = &second["already_open"];
+        assert_eq!(open["reports"].as_array().unwrap().len(), 1, "{second}");
+        assert_eq!(open["reports"][0]["fingerprint"], first["fingerprint"]);
+        assert_eq!(open["reports"][0]["symptom"], "Saving a card never answers");
+        assert!(board("cli:one", true).contains("3 problem reports ("));
+
+        // A chat others read is shown none of it.
+        let mixed = call("cli:mixed", report("desk", "Desk is slow today"));
+        assert!(mixed["already_open"].is_null(), "{mixed}");
+
+        let mut same = open["if_yours_is_one"].clone();
+        same["same_as"] = first["fingerprint"].clone();
+        assert!(call("cli:mixed", same.clone())["error"].is_string());
+        let joined = call("cli:two", same);
+        assert_eq!(joined["joined"], true, "{joined}");
+        assert_eq!(joined["offer"], first["offer"]);
+        assert_eq!(joined["occurrences"], 2);
+        let again = call(
+            "cli:one",
+            report("mcp:desk", "task_update hangs for minutes"),
+        );
+        assert_eq!(again["fingerprint"], first["fingerprint"], "{again}");
+        assert_eq!(again["occurrences"], 3);
+        assert!(again["already_open"].is_null());
+        assert!(board("cli:one", true).contains("2 problem reports ("));
+    }
+
+    #[test]
     fn a_scheduled_turn_in_flight_starts_at_its_own_title() {
         let cut = "… [cut; the rest may include a restriction]";
         for (message, shown) in [
