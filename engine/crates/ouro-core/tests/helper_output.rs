@@ -202,6 +202,7 @@ fn runtime_adds_no_eof_dependent_helper_waits() {
         // These send voice tool replies, not process output (audited 2027-01-02).
         ("senses/sense-voice/src/talk.rs:tool:output", 10),
         ("senses/sense-voice/src/talk.rs:stays:output", 1),
+        ("senses/sense-voice/src/talk.rs:keys_sent:output", 2),
         // Windows backends cannot inherit unrelated processes' handles on macOS.
         ("crates/ouro-core/src/turn.rs:is_os_pid_alive:output", 1),
         (
