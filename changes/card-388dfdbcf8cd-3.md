@@ -1,0 +1,1 @@
+- For whoever changes how an agent behaves in a group: the trial that plays a busy half hour of group chat now runs the jobs an agent hands off and brings their answers back to the chat, where an agent that handed a job off could never answer before. It also lists the tools the agent called.
