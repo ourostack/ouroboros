@@ -6572,7 +6572,7 @@ fn drive_on<'scope>(
                 (Some(first), _) => first.hear(until),
                 (None, Some(until)) => {
                     let own = deps.cancel.first_request();
-                    let heard = Running::ask(requests, deps.model, &request, own, until);
+                    let heard = Running::ask(requests, deps.model, &request, own, until, !wrote);
                     if let Heard::Silence(first) = &heard {
                         first_word.beside.push(first.became());
                     }
@@ -7356,8 +7356,8 @@ struct FirstWord {
     /// up the time, and what the model says next is then likely the answer.
     had_request: bool,
     /// Whether a step was asked for when it was already overdue. The word is then written to its
-    /// end, unless that step is asked a second time. Otherwise quick steps would leave them without
-    /// one for as long as the work goes on.
+    /// end, unless that step is asked a second time or its answer is ready first. Otherwise quick
+    /// steps would leave them without one for as long as the work goes on.
     late: bool,
     /// Whether the last request was let go because it became due.
     let_go: bool,

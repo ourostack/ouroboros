@@ -1655,6 +1655,48 @@ fn an_answer_that_is_ready_goes_out_without_a_late_word() {
     }
 }
 
+/// A reply that won't reach them is no reason to drop the line that would.
+#[test]
+fn a_late_word_goes_out_beside_a_reply_that_reaches_nobody() {
+    let label = "[Answered by other/model, because a safety check stopped our/model.]";
+    let mut with_call = calls("Let me see.", &[shell("s3")]);
+    *with_call.last_mut().unwrap() = ModelEvent::Stop(StopReason::EndTurn);
+    let work = |id, words| OnceAsked(words, Box::new(Says(calls("", &[shell(id)]))));
+    for (sent_before, reply) in [
+        (false, says("NO_REPLY")),
+        (false, says(label)),
+        (false, with_call),
+        // It sent them something before they wrote again, so without the line its text would be
+        // handed back to it.
+        (true, says("It leaves at 4.")),
+    ] {
+        let what = format!("{reply:?}");
+        let mut steps = vec![
+            work("s1", 1),
+            work("s2", 2),
+            OnceAsked(3, Box::new(Says(reply))),
+        ];
+        let answer = if sent_before {
+            steps.insert(0, SaysAsTheyWrite(tells(false)));
+            "It leaves at 4."
+        } else {
+            steps.extend([Says(tells(false)), Says(rest())]);
+            "The code is 4711."
+        };
+        let line = SaysSlowly(SLOW, words_with_more(false).remove(0));
+        let more = usize::from(sent_before);
+        let fails = Fails(ModelError::Unavailable("busy".into()));
+        let words = vec![
+            Silence,
+            OnceStepsBegan(2 + more, Box::new(fails)),
+            OnceStepsBegan(3 + more, Box::new(line)),
+        ];
+        let ran = speak(ari(false), SOON, words, steps);
+        let both = ["Checking the timetable.", answer];
+        assert!(reached(&ran).ends_with(&both.map(String::from)), "{what}");
+    }
+}
+
 /// The step began, but that isn't why these words didn't come.
 #[test]
 fn a_late_word_that_fails_is_asked_for_twice_at_most() {
@@ -1874,7 +1916,7 @@ fn the_word_and_the_request_beside_it_give_way_to_each_other() {
     let first = turn.first_request();
     let word = turn.word_beside(&first);
     assert!(word.stay() && first.may_ask_twice() && word.is_cancelled() && !word.begin());
-    // Nor the whole answer, unless it began before that.
+    // The whole answer does cut it off, unless the word has begun.
     let first = turn.first_request();
     let word = turn.word_beside(&first);
     assert!(word.stay() && first.begin() && !word.is_cancelled());
