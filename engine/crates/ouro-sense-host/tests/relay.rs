@@ -1581,9 +1581,8 @@ fn a_handed_a2a_reminder_fallback_records_the_receipt_not_delivery() {
         msg.transport_meta = json!({"peer":true});
         assert!(client.send_inbound(&msg).unwrap().accepted);
         hold.wait_arrived();
-        let run = "scheduled:reminder:1";
         let item = Handed {
-            from: run,
+            from: "scheduled:reminder on another machine",
             ..handed(LINK, "reminder-send")
         };
         assert_eq!(
@@ -1594,7 +1593,10 @@ fn a_handed_a2a_reminder_fallback_records_the_receipt_not_delivery() {
         assert!(rig.host.wait_idle(T));
         assert_eq!(rec.texts(), vec![LINK]);
         assert_eq!(
-            rig.store.reminder_handoffs(run).unwrap().outcome,
+            rig.store
+                .reminder_handoffs("forwarded:reminder-send")
+                .unwrap()
+                .outcome,
             Some(expected)
         );
         client.shutdown();
