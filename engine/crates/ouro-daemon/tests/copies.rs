@@ -5752,6 +5752,365 @@ fn a_cancelled_source_keeps_its_owner_after_takeover() {
 }
 
 #[test]
+fn a_watch_stop_travels_without_ending_another_copys_stop_or_independent_pauses() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&first, &second]);
+    let now = w.clock.now_ms();
+    first.daemon.set_paused(true).unwrap();
+    second.daemon.set_paused(true).unwrap();
+    let ids = ["questions", "builds", "finished", "independent", "older"];
+    for id in ids {
+        keep_watch(&first, id, now, ouro_arc::TASK_WATCHING, json!({}));
+    }
+    // These holds existed before the stop's batch and must not be adopted by it.
+    first.daemon.set_paused(false).unwrap();
+    tool_on(
+        &first,
+        "tune_watch",
+        json!({"id":"independent","status":"paused",
+        "pause_reason":"Waiting for a separate approval","pause_until":"permanent"}),
+    )
+    .unwrap();
+    tool_on(
+        &first,
+        "tune_watch",
+        json!({"id":"older","status":"paused"}),
+    )
+    .unwrap();
+    first.daemon.set_paused(true).unwrap();
+    let result = tool_on(
+        &first,
+        "tune_watch",
+        json!({"ids":ids,"status":"paused",
+        "pause_reason":"The person said stop","pause_until":"permanent"}),
+    )
+    .unwrap();
+    assert_eq!(result["changed_ids"], json!(&ids[..3]));
+    for _ in 0..3 {
+        w.clock.advance(30 * SECOND);
+        first.copies.beat();
+        second.copies.beat();
+    }
+    let list = tool_on(&second, "list_scheduled_tasks", json!({})).unwrap();
+    let tasks = list["scheduled_tasks"].as_array().unwrap();
+    for id in &ids[..3] {
+        let task = tasks.iter().find(|t| t["id"] == *id).unwrap();
+        assert_eq!(task["status"], "paused");
+        assert_eq!(task["pause"]["pause_reason"], "The person said stop");
+        assert_eq!(task["pause"]["group"], result["pause_group"]);
+    }
+    let independent = tasks.iter().find(|t| t["id"] == "independent").unwrap();
+    assert_eq!(
+        independent["pause"]["pause_reason"],
+        "Waiting for a separate approval"
+    );
+    assert!(first.daemon.is_paused() && second.daemon.is_paused());
+    first.daemon.set_paused(false).unwrap();
+    first.scheduler.tick();
+    first.scheduler.tick();
+    assert!(second.daemon.is_paused());
+    assert_eq!(first.asked("Review the watches paused for"), 1);
+    assert_eq!(second.asked("Review the watches paused for"), 0);
+    for id in ids {
+        assert_eq!(
+            first
+                .store
+                .get_scheduled_task(id)
+                .unwrap()
+                .unwrap()
+                .body
+                .status,
+            "paused"
+        );
+    }
+    second.daemon.set_paused(false).unwrap();
+    w.pass(MINUTE, &[&first, &second]);
+    assert_eq!(
+        first.asked("Review the watches paused for")
+            + second.asked("Review the watches paused for"),
+        1
+    );
+    assert!(first.store.list_jobs(None).unwrap().is_empty());
+    assert!(second.store.list_jobs(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_deadline_review_follows_a_watch_taken_over_before_its_pause_was_published() {
+    let (w, first, second) = watch_before_loss(true);
+    let until = ouro_arc::format_iso8601_utc(w.clock.now_ms() + 30 * MINUTE);
+    tool_on(
+        &first,
+        "tune_watch",
+        json!({"id":"orphan-watch","status":"paused",
+        "pause_reason":"Wait for a fictional answer","pause_until":until}),
+    )
+    .unwrap();
+    w.clock.advance(4 * MINUTE);
+    second.copies.beat();
+    w.clock.advance(2 * MINUTE);
+    second.copies.beat();
+    second.scheduler.tick();
+    w.clock.advance(30 * SECOND);
+    second.copies.beat();
+    first.copies.beat();
+    w.pass(2 * MINUTE, &[&first, &second]);
+    assert_eq!(
+        second
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .unwrap()
+            .body
+            .machine_id
+            .as_deref(),
+        Some("studio")
+    );
+    assert_eq!(
+        second
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "paused"
+    );
+    w.clock.advance(30 * MINUTE);
+    w.pass(5 * MINUTE, &[&second]);
+    assert_eq!(second.asked("Review the watches paused for"), 1);
+    assert_eq!(first.asked("Review the watches paused for"), 0);
+    first.copies.beat();
+    second.copies.beat();
+    w.pass(MINUTE, &[&first, &second]);
+    assert_eq!(
+        first.asked("Review the watches paused for")
+            + second.asked("Review the watches paused for"),
+        1
+    );
+    assert_eq!(
+        second
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "paused"
+    );
+}
+
+#[test]
+fn copies_reaching_the_stop_deadline_before_handoff_settles_review_it_only_once() {
+    let (w, first, second) = watch_before_loss(true);
+    let until = ouro_arc::format_iso8601_utc(w.clock.now_ms() + 30 * MINUTE);
+    tool_on(
+        &first,
+        "tune_watch",
+        json!({
+            "id":"orphan-watch", "status":"paused",
+            "pause_reason":"Wait for a fictional answer", "pause_until":until,
+        }),
+    )
+    .unwrap();
+    w.clock.advance(4 * MINUTE);
+    second.copies.beat();
+    w.clock.advance(2 * MINUTE);
+    second.copies.beat();
+    second.scheduler.tick();
+    w.clock.advance(30 * MINUTE);
+    first.scheduler.tick();
+    second.scheduler.tick();
+    w.pass(5 * MINUTE, &[&first, &second]);
+    assert_eq!(
+        first.asked("Review the watches paused for")
+            + second.asked("Review the watches paused for"),
+        1,
+        "first: {:?}; second: {:?}",
+        first.store.list_scheduled_tasks().unwrap(),
+        second.store.list_scheduled_tasks().unwrap()
+    );
+    for copy in [&first, &second] {
+        assert_eq!(
+            copy.store
+                .get_scheduled_task("orphan-watch")
+                .unwrap()
+                .unwrap()
+                .body
+                .status,
+            "paused"
+        );
+    }
+    w.pass(MINUTE, &[&first, &second]);
+    assert_eq!(
+        first.asked("Review the watches paused for")
+            + second.asked("Review the watches paused for"),
+        1
+    );
+}
+
+#[test]
+fn a_command_handoff_does_not_leave_a_stopped_question_listener_out_of_the_review() {
+    struct Answers {
+        id: String,
+        review: Mutex<String>,
+        chose: AtomicBool,
+        answered: AtomicBool,
+    }
+    impl ModelExecutor for Answers {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            let text = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == ouro_core::Role::User)
+                .map(|m| m.text())
+                .unwrap_or_default();
+            if text.contains("Review the watches paused for") && !self.chose.swap(true, SeqCst) {
+                *self.review.lock().unwrap() = text;
+                return Ok(Box::new(
+                    [
+                        Ok(ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                            "listen-again",
+                            "tune_watch",
+                            json!({"ids":[self.id],"status":"watching"}),
+                        ))),
+                        Ok(ModelEvent::Stop(StopReason::ToolUse)),
+                    ]
+                    .into_iter(),
+                ));
+            }
+            if text.contains("question Can the fictional boat leave?") {
+                assert!(
+                    !self.answered.swap(true, SeqCst),
+                    "the question reached the model twice"
+                );
+                return Ok(Box::new(
+                    [
+                        Ok(ModelEvent::TextDelta(
+                            "Yes, the fictional boat can leave.".into(),
+                        )),
+                        Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                    ]
+                    .into_iter(),
+                ));
+            }
+            SyntheticModel.complete(request, cancel)
+        }
+    }
+    let (w, mut first, second) = watch_before_loss(true);
+    let set = tool_on(
+        &first,
+        "schedule_task",
+        json!({
+            "title":"Questions from people", "prompt":"Answer the pending fictional question",
+            "on_event":"^question ", "max_wakes":3,
+        }),
+    )
+    .unwrap();
+    let id = set["watch_id"].as_str().unwrap().to_string();
+    let model = Arc::new(Answers {
+        id: id.clone(),
+        review: Mutex::new(String::new()),
+        chose: AtomicBool::new(false),
+        answered: AtomicBool::new(false),
+    });
+    first.scheduler = Arc::new(BackgroundScheduler::new(
+        first.daemon.clone(),
+        model.clone(),
+        SchedulerConfig::default(),
+    ));
+    first.daemon.set_paused(true).unwrap();
+    tool_on(
+        &first,
+        "tune_watch",
+        json!({
+            "ids":[id,"orphan-watch"], "status":"paused",
+            "pause_reason":"The person said stop", "pause_until":"permanent",
+        }),
+    )
+    .unwrap();
+    ouro_daemon::senses::events::append(
+        first.daemon.bundle().root(),
+        &["question Can the fictional boat leave?".into()],
+    )
+    .unwrap();
+    w.clock.advance(4 * MINUTE);
+    second.copies.beat();
+    w.clock.advance(2 * MINUTE);
+    second.copies.beat();
+    second.scheduler.tick();
+    w.clock.advance(30 * SECOND);
+    first.copies.beat();
+    w.pass(2 * MINUTE, &[&first, &second]);
+    assert_eq!(
+        second
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .unwrap()
+            .body
+            .machine_id
+            .as_deref(),
+        Some("studio")
+    );
+    assert!(
+        second
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, &id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!model.chose.load(SeqCst) && !model.answered.load(SeqCst));
+    first.daemon.set_paused(false).unwrap();
+    w.pass(5 * MINUTE, &[&first, &second]);
+    let review = model.review.lock().unwrap().clone();
+    assert!(
+        review.contains(&id) && review.contains("orphan-watch"),
+        "{review}"
+    );
+    assert!(review.find(&id) < review.find("orphan-watch"), "{review}");
+    assert!(model.answered.load(SeqCst));
+    assert_eq!(second.asked("Review the watches paused for"), 0);
+    assert_eq!(
+        first
+            .store
+            .get_scheduled_task(&id)
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "watching"
+    );
+    assert_eq!(
+        second
+            .store
+            .get_scheduled_task("orphan-watch")
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "paused"
+    );
+    w.pass(MINUTE, &[&first, &second]);
+    let history = first
+        .store
+        .session_history_blob(&format!("scheduled:{id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        history
+            .matches("Yes, the fictional boat can leave.")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn a_pause_not_yet_published_survives_takeover_and_return_until_explicit_resume() {
     let (w, first, second) = watch_before_loss(true);
     let rec = first

@@ -4627,6 +4627,7 @@ impl Daemon {
     pub fn set_paused(&self, paused: bool) -> Result<bool> {
         let arc = self.arc_store()?;
         arc.set_flag(PAUSE_CONTROL_FLAG, paused, self.clock.now_ms())?;
+        heart::watch_pause::go_ahead(&arc)?;
         Ok(paused)
     }
 
@@ -6226,6 +6227,7 @@ impl Daemon {
                 if self.is_paused() != paused {
                     return Err(superseded(action));
                 }
+                heart::watch_pause::go_ahead(&self.arc_store()?)?;
                 if let Some(h) = sense_host.cloned().or_else(|| self.sense_host()) {
                     h.notify_pause(paused);
                 }
