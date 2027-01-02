@@ -238,7 +238,7 @@ impl Pip {
             "lasts":"always","until_ms":null,"at_ms":self.clock.now_ms(),"readers":["kit"],
             "applies":{"person":["kit"],"job":[],"tool":[],"words":[]}});
         let path = self.root().join(format!("state/lessons/{id}.json"));
-        write(&path, &body.to_string()).unwrap();
+        write(self.root(), &path, &body.to_string()).unwrap();
     }
 
     fn drawer(&self, input: Value, trust: Trust) -> Result<String, String> {
@@ -685,6 +685,73 @@ fn a_stale_review_does_not_overwrite_a_permanent_restoration() {
 }
 
 #[test]
+fn a_fresh_review_cannot_republish_a_secret_after_its_copies_are_hidden() {
+    #[derive(Debug)]
+    struct Vault(Mutex<Option<String>>);
+    impl ouro_sense_host::chat_secrets::ChatSecretVault for Vault {
+        fn save(&self, _: &str, value: &str, _: &CancelToken) -> Result<(), String> {
+            *self.0.lock().unwrap() = Some(value.to_owned());
+            Ok(())
+        }
+
+        fn read(&self, _: &str, _: &CancelToken) -> Result<Option<String>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+
+    let secret = "fictional rose lantern";
+    let text = format!("The guest's phrase is {secret}.");
+    let pip = Pip::new(&[&text]);
+    let lesson = in_tacit(pip.root()).pop().unwrap();
+    let mut review = Record::of(&lesson, State::Kept, "a local convention", NOON);
+    review.protected = Some(false);
+    let store = pip.daemon.arc_store().unwrap();
+    ouro_sense_host::chat_secrets::keep(
+        &store,
+        &SecretRedactor::new(),
+        Some(&Vault(Mutex::new(None))),
+        secret,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert!(!pip.page().contains(secret));
+
+    assert!(apply_review(pip.root(), &lesson, &review, None).unwrap());
+    let path = From::Tacit
+        .records(pip.root())
+        .join(format!("{}.json", lesson.id));
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains(secret), "{saved}");
+    assert!(saved.contains("[REDACTED:chat-secrets/"), "{saved}");
+
+    bring_back(
+        pip.root(),
+        From::Tacit,
+        &lesson.id,
+        &mut review,
+        "returned",
+        NOON,
+    )
+    .unwrap();
+    note_down(pip.root(), "nora", &lesson.text, NOON).unwrap();
+    tell(
+        pip.root(),
+        NOON,
+        From::Tacit,
+        &lesson.id,
+        &lesson.text,
+        "returned:",
+    )
+    .unwrap();
+    assert!(!pip.page().contains(secret));
+    assert!(!pip.diary().contains(secret));
+    let note =
+        std::fs::read_to_string(pip.root().join("desk/_record/notes/friend-nora.md")).unwrap();
+    assert!(!note.contains(secret), "{note}");
+    assert!(!std::fs::read_to_string(path).unwrap().contains(secret));
+}
+
+#[test]
 fn diary_announcements_are_finished_after_a_write_failure() {
     for never_right in [false, true] {
         let pip = Pip::new(&LESSONS[..1]);
@@ -862,7 +929,7 @@ fn an_expired_correction_still_restores_a_lesson_missed_within_the_window() {
     let path = pip.root().join("state/lessons/aa11.json");
     let mut remark: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     remark["until_ms"] = json!(NOON + 90 * DAY_MS);
-    write(&path, &remark.to_string()).unwrap();
+    write(pip.root(), &path, &remark.to_string()).unwrap();
     pip.clock.advance(2 * DAY_MS);
     assert_eq!(pip.daemon.hear_of_mistakes().unwrap().back, 1);
     assert!(pip.page().contains(LESSONS[0]));
@@ -902,7 +969,7 @@ fn a_previously_counted_diary_line_is_not_counted_again() {
     let old_id = format!("diary 2026-12-27 {}", id_of(line));
     let mut news: News = read(&News::path(pip.root())).unwrap();
     news.seen.insert(old_id.clone());
-    save(&News::path(pip.root()), &news).unwrap();
+    save(pip.root(), &News::path(pip.root()), &news).unwrap();
     let id = id_of(&format!("- {}", LESSONS[4]));
     let mut record = records(pip.root(), From::Tacit).remove(&id).unwrap();
     record.came_back.push(NOON);

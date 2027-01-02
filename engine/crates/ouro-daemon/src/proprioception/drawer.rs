@@ -333,25 +333,32 @@ fn with(page: &str, heading: &str, text: &str) -> String {
 }
 
 /// Writes all of `text` to `path` or nothing.
-fn write(path: &Path, text: &str) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or(path);
-    std::fs::create_dir_all(dir)?;
-    let mut new = tempfile::NamedTempFile::new_in(dir)?;
-    new.write_all(text.as_bytes())?;
-    if let Ok(old) = std::fs::metadata(path) {
-        new.as_file().set_permissions(old.permissions())?;
-    }
-    new.as_file().sync_all()?;
-    new.persist(path)?;
-    Ok(())
+fn write(root: &Path, path: &Path, text: &str) -> std::io::Result<()> {
+    ouro_arc::with_hidden_history(&root.join("state"), text, |hidden| {
+        let dir = path.parent().unwrap_or(path);
+        std::fs::create_dir_all(dir)?;
+        let mut new = tempfile::NamedTempFile::new_in(dir)?;
+        new.write_all(hidden.as_bytes())?;
+        if let Ok(old) = std::fs::metadata(path) {
+            new.as_file().set_permissions(old.permissions())?;
+        }
+        new.as_file().sync_all()?;
+        new.persist(path)?;
+        Ok(())
+    })
+    .map_err(std::io::Error::other)?
 }
 
 fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-fn save(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
-    write(path, &format!("{}\n", serde_json::to_string_pretty(value)?))
+fn save(root: &Path, path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    write(
+        root,
+        path,
+        &format!("{}\n", serde_json::to_string_pretty(value)?),
+    )
 }
 
 fn records(root: &Path, from: From) -> BTreeMap<String, Record> {
@@ -367,7 +374,7 @@ fn records(root: &Path, from: From) -> BTreeMap<String, Record> {
 }
 
 fn put(root: &Path, from: From, id: &str, record: &Record) -> Result<(), String> {
-    save(&from.records(root).join(format!("{id}.json")), record)
+    save(root, &from.records(root).join(format!("{id}.json")), record)
         .map_err(|e| format!("Could not write down what became of a lesson: {e}"))
 }
 
@@ -381,7 +388,7 @@ fn tacit(root: &Path) -> Result<String, String> {
 /// Changes `psyche/TACIT.md` as it is this moment.
 fn edit(root: &Path, change: impl FnOnce(&str) -> Option<String>) -> Result<(), String> {
     match change(&tacit(root)?) {
-        Some(page) => write(&lessons::file(root), &page)
+        Some(page) => write(root, &lessons::file(root), &page)
             .map_err(|e| format!("Could not change psyche/TACIT.md: {e}")),
         None => Ok(()),
     }
@@ -490,11 +497,15 @@ fn tell(
     let already =
         std::fs::read_to_string(path).is_ok_and(|page| page.lines().any(|entry| entry == line));
     if !already {
-        DeskRecord::new(root)
-            .append(DeskKind::Diary, &day, &line)
-            .map_err(|e| {
-                format!("The lesson changed, but its diary entry could not be written: {e}")
-            })?;
+        ouro_arc::with_hidden_history(&root.join("state"), &line, |hidden| {
+            DeskRecord::new(root).append(DeskKind::Diary, &day, hidden)
+        })
+        .map_err(|e| {
+            format!("The lesson changed, but its diary entry could not be protected: {e}")
+        })?
+        .map_err(|e| {
+            format!("The lesson changed, but its diary entry could not be written: {e}")
+        })?;
     }
     let _one = lock();
     if let Some(mut record) = records(root, from).remove(id)
@@ -552,7 +563,7 @@ fn take_away_locked(root: &Path, lesson: &Lesson, record: &Record) -> Result<boo
             .records(root)
             .join(format!("{}.json", lesson.id));
         let _ = match before {
-            Some(before) => save(&path, &before),
+            Some(before) => save(root, &path, &before),
             None => std::fs::remove_file(path),
         };
     }
@@ -945,7 +956,7 @@ impl Daemon {
                 tried_ms: 0,
                 through_ms: now_ms,
             };
-            save(&path, &first).map_err(|e| format!("Could not save what was read: {e}"))?;
+            save(&root, &path, &first).map_err(|e| format!("Could not save what was read: {e}"))?;
             return Ok(Heard::default());
         };
         let mut all = written(&root, now_ms)?;
@@ -969,7 +980,7 @@ impl Daemon {
         news.seen.extend(records(&root, From::Tacit).into_keys());
         news.seen.retain(|id| now.contains_key(id));
         news.through_ms = now_ms;
-        save(&path, &news).map_err(|e| format!("Could not save what was read: {e}"))?;
+        save(&root, &path, &news).map_err(|e| format!("Could not save what was read: {e}"))?;
         Ok(heard)
     }
 }
@@ -1012,7 +1023,10 @@ fn note_down(root: &Path, friend: &str, text: &str, now_ms: u64) -> Result<(), S
         Err(e) => return Err(format!("Could not read the person's note: {e}")),
     }
     let line = format!("- {}, from TACIT.md: {text}", day_from_ms(now_ms));
-    let added = desk.append(DeskKind::Notes, &name, &line);
+    let added = ouro_arc::with_hidden_history(&root.join("state"), &line, |hidden| {
+        desk.append(DeskKind::Notes, &name, hidden)
+    })
+    .map_err(|e| format!("Could not protect the person's note: {e}"))?;
     added.map(|_| ()).map_err(|e| e.to_string())
 }
 
@@ -1279,7 +1293,7 @@ fn forget_ruling(root: &Path, record: &Record) -> Result<(), String> {
         normalized.replace_range(entry, "");
     }
     let note = normalized.replace('\n', end);
-    write(&path, &note).map_err(|e| format!("Could not remove the moved ruling: {e}"))
+    write(root, &path, &note).map_err(|e| format!("Could not remove the moved ruling: {e}"))
 }
 
 pub(crate) fn descriptor() -> ToolDescriptor {
@@ -1465,7 +1479,9 @@ fn look(daemon: &Daemon) {
         Ok(None) => {}
         Ok(Some(_)) => {
             news.tried_ms = now_ms;
-            let _ = save(&path, &news);
+            if let Err(why) = save(daemon.bundle().root(), &path, &news) {
+                failed(&format!("Could not save when a lesson was tried: {why}"));
+            }
         }
         Err(why) => failed(&why),
     }
