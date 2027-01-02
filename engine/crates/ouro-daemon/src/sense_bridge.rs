@@ -953,6 +953,30 @@ impl TurnRunner for DaemonTurnRunner {
         handed: &Handed<'_>,
     ) -> Result<(), String> {
         let recorder = self.daemon.outbound_recorder("send_message");
+        if sense == "a2a" {
+            let delivery = host.send_peer_message(
+                conversation_id,
+                handed.in_reply_to,
+                handed.text,
+                handed.key,
+                Some(ouro_sense_host::host::PeerSender {
+                    session: handed.from,
+                    turn: None,
+                }),
+            )?;
+            return match recorder.record_peer(
+                host,
+                delivery,
+                handed.text,
+                handed.key,
+                Some(handed.from),
+            )? {
+                crate::hands::outbound_record::Delivery::Sent(_) => Ok(()),
+                crate::hands::outbound_record::Delivery::Retrying(_) => {
+                    Err("the message is waiting for its busy peer; don't resend it".into())
+                }
+            };
+        }
         let sent = recorder.send_through(host, handed.key, Some(handed.from), |host| {
             let (message_id, replayed) = host.send_proactive_with_receipt(
                 sense,

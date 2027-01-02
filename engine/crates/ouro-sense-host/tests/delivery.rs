@@ -200,6 +200,220 @@ fn heard(text: &str) -> String {
 }
 
 #[test]
+fn a_handed_busy_peer_line_waits_until_delivery_or_one_terminal_notice() {
+    use ouro_core::{Clock, ManualClock, Trust};
+    use ouro_sense_host::relay::{Handed, Relayed};
+    for (accept, restart) in [(true, false), (false, false), (true, true)] {
+        let gate = Arc::new(Gate::default());
+        let held = gate.clone();
+        let (started, running) = std::sync::mpsc::channel();
+        let runner = FnRunner::new(move |_, _| {
+            started.send(()).unwrap();
+            held.pass();
+            TurnReply::Silent
+        });
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let rig = rig_on(clock.clone(), runner.clone(), manual_peers);
+        let ready = Arc::new(AtomicBool::new(false));
+        let takes = ready.clone();
+        let peer = Scripted::new(move |_, _| {
+            if takes.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(peer_busy())
+            }
+        });
+        let client = connect_as(&rig, "a2a", peer.clone());
+        client
+            .send_inbound(&from_peer("ask", "a question"))
+            .unwrap();
+        running.recv_timeout(T).unwrap();
+        let line = Handed {
+            from: "scheduled:synthetic-reminder on another machine",
+            text: "The van comes at noon.",
+            in_reply_to: None,
+            key: "handed-send",
+        };
+        assert_eq!(
+            rig.host
+                .relay("a2a", "did:key:butler", &line, Trust::Family),
+            Ok(Relayed::Handed)
+        );
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+        let waiting = rig.store.peer_waits().unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].from_session.as_deref(), Some(line.from));
+        assert!(runner.left_out.lock().unwrap().is_empty());
+        assert_eq!(
+            rig.store
+                .reminder_handoffs("forwarded:handed-send")
+                .unwrap()
+                .outcome,
+            Some(ouro_arc::ReminderRelay::Waiting)
+        );
+        let rig = if restart {
+            rig.store
+                .complete_turn(&rig.host.handed_key("a2a", line.key))
+                .unwrap();
+            assert_eq!(
+                rig.store
+                    .reminder_handoffs("forwarded:handed-send")
+                    .unwrap()
+                    .outcome,
+                Some(ouro_arc::ReminderRelay::Waiting),
+                "a completed relay cannot settle its still-pending send"
+            );
+            client.shutdown();
+            rig.host.shutdown();
+            let Rig { dir, .. } = rig;
+            rig_in(dir, runner.clone(), manual_peers, friends(), clock.clone())
+        } else {
+            rig
+        };
+        let restarted = restart.then(|| connect_as(&rig, "a2a", peer.clone()));
+        ready.store(accept, Ordering::SeqCst);
+        clock.advance(if accept {
+            10_000
+        } else {
+            waiting[0].until_ms - clock.now_ms()
+        });
+        rig.host.sweep_stuck_outbound();
+        rig.host.poll_outage_replays();
+        assert!(rig.host.wait_idle(T));
+        let row = rig.store.get_side_effect(line.key).unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            if accept {
+                SideEffectStatus::Receipt
+            } else {
+                SideEffectStatus::Unknown
+            }
+        );
+        assert_eq!(
+            rig.store
+                .reminder_handoffs("forwarded:handed-send")
+                .unwrap()
+                .outcome,
+            Some(if accept {
+                ouro_arc::ReminderRelay::Delivered
+            } else {
+                ouro_arc::ReminderRelay::Unconfirmed
+            })
+        );
+        assert!(runner.left_out.lock().unwrap().is_empty());
+        let tasks = rig.store.list_scheduled_tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        if accept {
+            assert!(!tasks[0].enabled);
+            assert_eq!(peer.kinds().len(), 2);
+        } else {
+            assert!(
+                tasks[0].prompt.contains("was not delivered"),
+                "{:?}",
+                tasks[0]
+            );
+            assert!(!tasks[0].prompt.contains("may have arrived"));
+            assert_eq!(peer.kinds().len(), 1);
+        }
+        assert!(
+            peer.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|p| p.idempotency_key == line.key)
+        );
+        if let Some(client) = restarted {
+            client.shutdown();
+        } else {
+            client.shutdown();
+        }
+        rig.host.shutdown();
+    }
+}
+
+#[test]
+fn a_handed_line_the_reading_turn_sent_gets_only_its_peer_failure_notice() {
+    use ouro_core::{Clock, ManualClock, Trust};
+    use ouro_sense_host::relay::{Handed, Relayed};
+    let gate = Arc::new(Gate::default());
+    let held = gate.clone();
+    let finish = Arc::new(Gate::default());
+    let finishing = finish.clone();
+    let (started, running) = std::sync::mpsc::channel();
+    let (read, reading) = std::sync::mpsc::channel();
+    let runner = FnRunner::new(move |req, _| {
+        started.send(req.cancel.clone()).unwrap();
+        held.pass();
+        assert!(!req.cancel.has_steering());
+        let lines = req.cancel.take_steering();
+        read.send(lines).unwrap();
+        finishing.pass();
+        TurnReply::Silent
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner.clone(), manual_peers);
+    let peer = Scripted::new(|_, _| Err(peer_busy()));
+    let client = connect_as(&rig, "a2a", peer.clone());
+    client
+        .send_inbound(&from_peer("ask", "a question"))
+        .unwrap();
+    running.recv_timeout(T).unwrap();
+    let line = Handed {
+        from: "cli:dispatch",
+        text: "The van comes at noon.",
+        in_reply_to: None,
+        key: "handed-send",
+    };
+    assert_eq!(
+        rig.host
+            .relay("a2a", "did:key:butler", &line, Trust::Family),
+        Ok(Relayed::Handed)
+    );
+    gate.release();
+    assert!(
+        reading
+            .recv_timeout(T)
+            .unwrap()
+            .iter()
+            .any(|s| s.contains(line.text))
+    );
+    for (key, text) in [
+        ("own-send", line.text),
+        ("other-send", "The bus comes at one."),
+    ] {
+        rig.host
+            .send_peer_message(
+                "did:key:butler",
+                None,
+                text,
+                key,
+                Some(PeerSender {
+                    session: "a2a:did:key:butler",
+                    turn: Some("a2a:a2a:ask"),
+                }),
+            )
+            .unwrap();
+    }
+    clock.advance(rig.store.peer_waits().unwrap()[0].until_ms - clock.now_ms());
+    rig.host.sweep_stuck_outbound();
+    finish.release();
+    assert!(rig.host.wait_idle(T));
+    rig.host.poll_outage_replays();
+    assert!(rig.host.wait_idle(T));
+    let left_out = runner.left_out.lock().unwrap().clone();
+    assert!(left_out.is_empty(), "{left_out:?}");
+    assert!(runner.friction.lock().unwrap().is_empty());
+    assert!(rig.store.get_side_effect(line.key).unwrap().is_none());
+    let tasks = rig.store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 2, "distinct sends each keep their own notice");
+    assert!(tasks.iter().all(|t| t.prompt.contains("was not delivered")));
+    assert_eq!(peer.kinds().len(), 2);
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
 fn a_reused_peer_answer_binds_the_turn_before_its_different_final_reply() {
     use ouro_core::{ManualClock, Trust};
     use ouro_sense_host::relay::{Handed, Relayed};
