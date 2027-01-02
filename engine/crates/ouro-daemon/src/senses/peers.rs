@@ -50,6 +50,7 @@
 //! The peer watch is on whenever the bundle has an A2A peers file; there is nothing to set.
 
 use crate::Daemon;
+use crate::heart::copies::PeerAnswer;
 use crate::nerves::plugin_health;
 use crate::senses::doctor_owners::{self, Owner, Red};
 use crate::senses::events::{TAILNET, append, remember, remembered};
@@ -61,7 +62,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
@@ -85,6 +88,9 @@ const A2A: &str = "a2a-peers";
 /// because of the other.
 const BILLING: &str = "a2a-billing";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Chosen for #5248 on 2026-12-30 as a tentative bound above a normal probe, only before the
+/// agent is told of a peer whose daemon isn't known to be down. It reduces transient false alarms without delaying every check.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often each peer's doctor is read. Slugger and Ouroboros chose 30 minutes for the scripts
 /// this replaces (2026-12-22): soon enough to help, rare enough not to load the peer.
 pub const READ_EVERY: Duration = Duration::from_secs(30 * 60);
@@ -134,6 +140,8 @@ const SENSE_ALONE: &str = "its a2a sense answers there, and its daemon does not"
 const PROGRAM_GONE: &str = "its a2a sense answers there, its daemon does not, and the `ouro-v2` program is gone from that machine";
 /// When this machine's `ouro-v2 doctor --all --tell` last told the agent about each peer, by name.
 const TOLD: &str = "doctor-told";
+/// The model providers' hosts this machine has connected to.
+const REACHED: &str = "peer-watch-reached";
 const LOCAL_TAILSCALE: &str = "peer-watch-local-tailscale";
 
 /// A local status read, kept separate from peer probes so tests need no network or installed VPN.
@@ -423,6 +431,9 @@ pub struct Seen {
     /// The missed check at which that work was last seen running.
     #[serde(default)]
     pub worked: u32,
+    /// When it missed its first check since it last answered.
+    #[serde(default)]
+    pub missed_ms: Option<u64>,
     /// What was last read of its own doctor.
     #[serde(default)]
     pub doctor: Doctor,
@@ -1609,6 +1620,7 @@ pub fn observe(
         (seen.dark, seen.link_broken, seen.daemon_down) = (false, false, false);
         (seen.sense_told, seen.program_told, seen.program_back) = (false, false, 0);
         seen.recovery_due = false;
+        seen.missed_ms = None;
         return told.then(|| line("back")).flatten();
     }
     seen.misses = seen.misses.saturating_add(1);
@@ -1922,6 +1934,35 @@ pub fn check(
     local: LocalTailscale<'_>,
     fleet: &Path,
 ) -> std::io::Result<Vec<String>> {
+    check_confirming(
+        daemon,
+        probe,
+        probe,
+        &|| false,
+        runs,
+        commands,
+        kvm,
+        doctor,
+        local,
+        fleet,
+    )
+}
+
+/// [`check`], asking a peer that nothing came back from once more with `confirm` before the agent is told, and
+/// telling nobody while this machine is `offline` ([`provider_offline`]).
+#[allow(clippy::too_many_arguments)]
+fn check_confirming(
+    daemon: &Daemon,
+    probe: &dyn Fn(&Peer) -> Result<Value, String>,
+    confirm: &dyn Fn(&Peer) -> Result<Value, String>,
+    offline: &dyn Fn() -> bool,
+    runs: &dyn Fn(&str, &str) -> Option<bool>,
+    commands: &dyn Fn(&str) -> Option<String>,
+    kvm: &dyn Fn(&str) -> bool,
+    doctor: ReadDoctor<'_>,
+    local: LocalTailscale<'_>,
+    fleet: &Path,
+) -> std::io::Result<Vec<String>> {
     let lock = daemon.session_lock("sense:a2a-peer-watch");
     let _guard = lock
         .lock()
@@ -1939,6 +1980,8 @@ pub fn check(
     billing.retain(|did, _| watched.iter().any(|p| p.did == *did));
     let mut affected = Vec::new();
     let mut replaced_wakes = Vec::new();
+    let mut answers = Vec::new();
+    let (is_offline, mut held) = (OnceCell::new(), Vec::new());
     let (mut outage, local_usable) = match read_local_outage(root) {
         Ok(outage) => (outage, true),
         Err(error) => {
@@ -1986,7 +2029,8 @@ pub fn check(
     // Finish each peer before probing the next: a slow peer must not delay a doctor's wake.
     let checked = (|| -> std::io::Result<()> {
         for peer in &watched {
-            let result = probe(peer);
+            let mut result = probe(peer);
+            let mut answer_at = daemon.clock().now_ms();
             let hidden = tailnet_card(peer)
                 && result.is_err()
                 && !result
@@ -2012,7 +2056,94 @@ pub fn check(
                 };
                 continue;
             }
+            let why = result.as_ref().err();
+            seen.program_gone = why.is_some_and(|why| why.starts_with(PROGRAM_GONE));
+            seen.sense_alone = seen.program_gone || why.is_some_and(|why| why == SENSE_ALONE);
+            let on = |host: &str| match tailnet.get(host) {
+                Some(false) => Some(String::new()),
+                _ => commands(host),
+            };
+            // Only a machine its own card named: the one in its `url` can be this one, as a proxy.
+            // A record from before the agent was kept has only the name in the peers file, a guess, so
+            // only a daemon that runs by that name counts.
+            let there = seen.machine.clone().zip(seen.agent.clone());
+            let guess = seen.machine.clone().zip(plain(&peer.name));
+            let daemon_runs = || match &there {
+                Some((host, agent)) => runs(host, agent),
+                None => guess
+                    .as_ref()
+                    .and_then(|(host, name)| runs(host, name).filter(|up| *up)),
+            };
+            if result.is_err() {
+                seen.missed_ms.get_or_insert(answer_at);
+            }
+            let since = seen.missed_ms.unwrap_or(answer_at);
+            let ssh = OnceCell::new();
+            // Its card answered another machine since it went quiet here: it is up, and the way to it
+            // from here is what's broken.
+            let up = |sense_alone: bool| {
+                ssh.get_or_init(daemon_runs).or_else(|| {
+                    let copies = daemon.copies().filter(|_| !sense_alone)?;
+                    (copies.peer_answered_elsewhere(&peer.did, since)).then_some(true)
+                })
+            };
+            let previous = seen.clone();
+            let sense_alone = seen.sense_alone;
+            let mut line = observe(seen, peer, result.is_ok(), &|| up(sense_alone), &on);
+            if line.is_some()
+                && !seen.daemon_down
+                && let Err(why) = &result
+            {
+                // The model a wake would run on is out of reach too, so it could do nothing about it.
+                if ssh.get() == Some(&None)
+                    && !sense_alone
+                    && (no_connection(why)
+                        || url::Url::parse(&peer.card_url).is_ok_and(|url| match url.host() {
+                            Some(url::Host::Domain(host)) => host == "localhost",
+                            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                            None => false,
+                        }))
+                    && *is_offline.get_or_init(offline)
+                {
+                    *seen = previous;
+                    held.push(peer.name.clone());
+                    continue;
+                }
+                // Another machine got through to it before this one lost it. What it finds next tells
+                // a broken link from a dark peer, and is a check away.
+                if seen.dark
+                    && !sense_alone
+                    && ssh.get() == Some(&None)
+                    && daemon
+                        .copies()
+                        .is_some_and(|copies| copies.peer_answer_due(&peer.did))
+                {
+                    *seen = previous;
+                    continue;
+                }
+                // The network may have come back since, as well as this machine have been slow.
+                if no_connection(why) {
+                    result = confirm(peer);
+                    answer_at = daemon.clock().now_ms();
+                    let program_gone = result
+                        .as_ref()
+                        .is_err_and(|why| why.starts_with(PROGRAM_GONE));
+                    let sense_alone =
+                        program_gone || result.as_ref().is_err_and(|why| why == SENSE_ALONE);
+                    if result.is_ok() || sense_alone {
+                        *seen = previous;
+                        seen.program_gone = program_gone;
+                        seen.sense_alone = sense_alone;
+                        line = observe(seen, peer, result.is_ok(), &|| up(sense_alone), &on);
+                    }
+                }
+            }
             if let Ok(card) = &result {
+                answers.push(PeerAnswer {
+                    did: peer.did.clone(),
+                    at_ms: answer_at,
+                });
                 let machine = card["metadata"]["ouro"]["machine"].as_str();
                 seen.machine = machine.and_then(machine_name);
                 let agent = card["name"].as_str().filter(|n| plain(n).is_some());
@@ -2120,25 +2251,7 @@ pub fn check(
                     }
                 }
             }
-            let why = result.as_ref().err();
-            seen.program_gone = why.is_some_and(|why| why.starts_with(PROGRAM_GONE));
-            seen.sense_alone = seen.program_gone || why.is_some_and(|why| why == SENSE_ALONE);
-            let on = |host: &str| match tailnet.get(host) {
-                Some(false) => Some(String::new()),
-                _ => commands(host),
-            };
-            // Only a machine its own card named: the one in its `url` can be this one, as a proxy.
-            // A record from before the agent was kept has only the name in the peers file, a guess, so
-            // only a daemon that runs by that name counts.
-            let there = seen.machine.clone().zip(seen.agent.clone());
-            let guess = seen.machine.clone().zip(plain(&peer.name));
-            let daemon_runs = || match &there {
-                Some((host, agent)) => runs(host, agent),
-                None => guess
-                    .as_ref()
-                    .and_then(|(host, name)| runs(host, name).filter(|up| *up)),
-            };
-            let Some(line) = observe(seen, peer, result.is_ok(), &daemon_runs, &on) else {
+            let Some(line) = line else {
                 continue;
             };
             if let Some(id) = seen.wake.take() {
@@ -2160,7 +2273,16 @@ pub fn check(
         local_outage(daemon, &mut outage, state, &affected, &watched)?;
     }
     checked?;
+    if !held.is_empty() {
+        daemon.telemetry_sink().emit(
+            TelemetryEvent::new("senses", "a2a_peers_held_offline", Level::Warn, now_ms)
+                .attr("peers", held.join(", ")),
+        );
+    }
     append(root, &lines)?;
+    if let Some(copies) = daemon.copies() {
+        copies.set_peer_answers(answers);
+    }
     if known != before {
         save_watch(root, A2A, &known)?;
     }
@@ -2379,7 +2501,11 @@ fn wake(
 /// Fetches a peer's agent card. A card that names another agent's DID is not this peer's answer,
 /// and neither is one whose sense says its daemon is gone.
 pub fn probe_card(peer: &Peer) -> Result<Value, String> {
-    let answer = ureq::get(&peer.card_url).timeout(PROBE_TIMEOUT).call();
+    probe_card_with_timeout(peer, PROBE_TIMEOUT)
+}
+
+fn probe_card_with_timeout(peer: &Peer, timeout: Duration) -> Result<Value, String> {
+    let answer = ureq::get(&peer.card_url).timeout(timeout).call();
     let text = answer.map_err(|e| e.to_string())?.into_string();
     let card: Value = serde_json::from_str(&text.map_err(|e| e.to_string())?)
         .map_err(|e| format!("its agent card is not JSON: {e}"))?;
@@ -2411,6 +2537,96 @@ fn sense_alone(ouro: &Value) -> String {
     }
 }
 
+fn timed_out(why: &str) -> bool {
+    let why = why.to_ascii_lowercase();
+    why.contains("timeout") || why.contains("timed out")
+}
+
+/// Whether nothing at all came back from the other side, which this machine's own network can be
+/// the cause of.
+fn no_connection(why: &str) -> bool {
+    let lower = why.to_ascii_lowercase();
+    timed_out(why)
+        || [
+            "dns failed",
+            "unreachable",
+            "network is down",
+            "no route to host",
+            "host is down",
+            "can't assign requested address",
+        ]
+        .iter()
+        .any(|said| lower.contains(said))
+}
+
+/// The hosts of the model providers that a wake can run on: its lane's, and those it falls back
+/// to. Empty when one of them isn't known here, since a wake may still reach that one.
+fn provider_hosts(daemon: &Daemon) -> Vec<(&'static str, u16)> {
+    let lane = crate::heart::scheduler::scheduler_lane(daemon);
+    let agent = &daemon.bundle().agent;
+    let fallbacks = crate::providers::parse_lane_fallbacks(agent, lane);
+    let first = agent.lane(lane).provider.as_deref();
+    let all = first
+        .into_iter()
+        .chain(fallbacks.iter().map(|to| to.provider.as_str()));
+    let host = |provider: &str| {
+        let host = match provider {
+            "anthropic" => "api.anthropic.com",
+            "openai" | "openai-compat" | "openai-codex" => "api.openai.com",
+            "minimax" => "api.minimax.io",
+            // Copilot can discover or override its endpoint; the default host isn't evidence of
+            // whether the selected model is reachable.
+            _ => return None,
+        };
+        Some((host, 443))
+    };
+    all.map(host).collect::<Option<_>>().unwrap_or_default()
+}
+
+/// Whether `host` takes a connection within `limit`, shared between its addresses.
+fn connects(host: &str, port: u16, limit: Duration) -> bool {
+    let addresses: Vec<_> = match (host, port).to_socket_addrs() {
+        Ok(found) => found.collect(),
+        Err(_) => return false,
+    };
+    let share = limit / u32::try_from(addresses.len().max(1)).unwrap_or(u32::MAX);
+    addresses
+        .iter()
+        .any(|at| TcpStream::connect_timeout(at, share).is_ok())
+}
+
+/// Whether this machine can connect to none of `hosts`, each of which it could before. One it
+/// never reached, as behind a proxy, says nothing about its network.
+fn provider_offline(daemon: &Daemon, hosts: &[(&str, u16)], limit: Duration) -> bool {
+    let reached: BTreeSet<String> = remembered(daemon.bundle().root(), REACHED);
+    !hosts.is_empty()
+        && hosts.iter().all(|(host, _)| reached.contains(*host))
+        && !hosts
+            .iter()
+            .any(|(host, port)| connects(host, *port, limit))
+}
+
+/// Notes which of `hosts` this machine connects to, so that failing to later means something.
+fn learn_reached(daemon: &Daemon, hosts: &[(&str, u16)], limit: Duration) {
+    let root = daemon.bundle().root();
+    let mut reached: BTreeSet<String> = remembered(root, REACHED);
+    let known = reached.len();
+    for (host, port) in hosts {
+        if !reached.contains(*host) && connects(host, *port, limit) {
+            reached.insert((*host).to_string());
+        }
+    }
+    if reached.len() > known
+        && let Err(error) = remember(root, REACHED, &reached)
+    {
+        let now_ms = daemon.clock().now_ms();
+        daemon.telemetry_sink().emit(
+            TelemetryEvent::new("senses", "a2a_peer_watch_failed", Level::Warn, now_ms)
+                .attr("error", error.to_string()),
+        );
+    }
+}
+
 /// Checks the peers every [`CHECK_EVERY`], and the agent's own doctor ([`watch_own`]), each on a
 /// thread of its own until `stop` is set.
 pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
@@ -2434,9 +2650,13 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
         .spawn(move || {
             let fleet = doctor_owners::fleet_path(&ouro_mind::user_home_dir().unwrap_or_default());
             while !crate::senses::events::wait_stopped(&stop, CHECK_EVERY) {
-                if let Err(error) = check(
+                let hosts = provider_hosts(&daemon);
+                learn_reached(&daemon, &hosts, PROBE_TIMEOUT);
+                if let Err(error) = check_confirming(
                     &daemon,
                     &probe_card,
+                    &|peer| probe_card_with_timeout(peer, CONFIRM_TIMEOUT),
+                    &|| provider_offline(&daemon, &hosts, CONFIRM_TIMEOUT),
                     &daemon_there,
                     &commands_on,
                     &kvm_here,
@@ -2507,6 +2727,313 @@ pub fn report(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn watcher(root: &Path) -> Daemon {
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            json!({
+                "name":"watcher",
+                "outward":{"provider":"synthetic","model":"synthetic"},
+                "inner":{"provider":"synthetic","model":"synthetic"},
+                "senses":{"a2a":{"enabled":true}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let peers = root.join("state/senses/a2a");
+        std::fs::create_dir_all(&peers).unwrap();
+        std::fs::write(
+            peers.join("peers.json"),
+            json!([{"name":"Fern","did":"did:key:fern","url":"http://fern.example.invalid:9"}])
+                .to_string(),
+        )
+        .unwrap();
+        Daemon::open(root).unwrap()
+    }
+
+    /// One check of a peer whose card gives `answer`.
+    fn look(
+        daemon: &Daemon,
+        answer: Result<Value, String>,
+        confirm: &dyn Fn(&Peer) -> Result<Value, String>,
+        offline: &dyn Fn() -> bool,
+        runs: Option<bool>,
+    ) -> Vec<String> {
+        check_confirming(
+            daemon,
+            &|_| answer.clone(),
+            confirm,
+            offline,
+            &|_, _| runs,
+            &|_| Some(String::new()),
+            &|_| false,
+            &|_, _| Err("unavailable".into()),
+            &|| Err("unavailable".into()),
+            Path::new("synthetic-no-fleet"),
+        )
+        .unwrap()
+    }
+
+    fn fern() -> Result<Value, String> {
+        Ok(json!({"name":"fern","metadata":{"ouro":{"machine":"fern"}}}))
+    }
+
+    #[test]
+    fn a_timeout_is_tried_once_more_before_the_agent_is_told_unless_the_daemon_is_down() {
+        for (error, runs, confirmed, expected_confirmations) in [
+            ("Connect error: connection timed out", None, true, 1),
+            ("Connect error: connection timed out", None, false, 1),
+            ("timed out reading response", None, true, 1),
+            ("timed out reading response", Some(true), true, 1),
+            ("timed out reading response", Some(true), false, 1),
+            ("timed out reading response", Some(false), true, 0),
+            ("Dns Failed: resolve dns name", None, true, 1),
+            (
+                "Connect error: Network is down (os error 50)",
+                None,
+                true,
+                1,
+            ),
+            ("connection refused", None, true, 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let daemon = watcher(dir.path());
+            let confirmations = std::cell::Cell::new(0);
+            let confirm = |_: &Peer| {
+                confirmations.set(confirmations.get() + 1);
+                if confirmed {
+                    Ok(json!({}))
+                } else {
+                    Err("still unavailable".into())
+                }
+            };
+            look(&daemon, fern(), &confirm, &|| false, runs);
+            for _ in 0..DARK_AFTER {
+                look(&daemon, Err(error.into()), &confirm, &|| false, runs);
+            }
+            assert_eq!(
+                confirmations.get(),
+                expected_confirmations,
+                "{error} {runs:?}"
+            );
+            let wakes = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+            assert_eq!(
+                wakes.len(),
+                usize::from(!confirmed || expected_confirmations == 0)
+            );
+        }
+    }
+
+    #[test]
+    fn a_machine_that_is_offline_wakes_nobody_about_a_peer_until_it_can_connect_again() {
+        let timeout = "Connect error: connection timed out";
+        for (error, runs, held) in [
+            (timeout, None, true),
+            ("Dns Failed: resolve dns name", None, true),
+            (
+                "Connect error: Network is unreachable (os error 51)",
+                None,
+                true,
+            ),
+            // Something came back, so this machine's network works.
+            (timeout, Some(true), false),
+            (timeout, Some(false), false),
+            (
+                "Connect error: Connection refused (os error 61)",
+                None,
+                false,
+            ),
+            (
+                "http://fern.example.invalid:9: status code 502",
+                None,
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let daemon = watcher(dir.path());
+            let still = |_: &Peer| Err(timeout.to_string());
+            look(&daemon, fern(), &still, &|| true, runs);
+            let miss = |offline: bool| look(&daemon, Err(error.into()), &still, &|| offline, runs);
+            let lines: Vec<_> = (0..4 * DARK_AFTER).flat_map(|_| miss(true)).collect();
+            assert_eq!(lines.len(), usize::from(!held), "{error} {runs:?}");
+            // A peer that really is down is told of at the first check once the network is back.
+            assert_eq!(miss(false).len(), usize::from(held), "{error} {runs:?}");
+            let wakes = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+            assert_eq!(wakes.len(), 1, "{error} {runs:?}");
+        }
+    }
+
+    #[test]
+    fn a_retry_that_only_the_sense_answers_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = watcher(dir.path());
+        let alone = |_: &Peer| Err(SENSE_ALONE.to_string());
+        look(&daemon, fern(), &alone, &|| false, None);
+        for _ in 0..DARK_AFTER {
+            let timeout = Err("connection timed out".into());
+            look(&daemon, timeout, &alone, &|| false, None);
+        }
+        let known: BTreeMap<String, Seen> = remembered(dir.path(), A2A);
+        assert_eq!(known["Fern"].fault(), Fault::Sense);
+        let wakes = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert!(wakes[0].prompt.contains(SENSE_ALONE), "{}", wakes[0].prompt);
+    }
+
+    #[test]
+    fn an_offline_observer_does_not_blame_a_peer_behind_its_local_proxy() {
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            for error in ["connection refused", "status code 502"] {
+                let dir = tempfile::tempdir().unwrap();
+                let daemon = watcher(dir.path());
+                std::fs::write(
+                    dir.path().join("state/senses/a2a/peers.json"),
+                    json!([{"name":"Fern", "did":"did:key:fern", "url":format!("http://{host}:9")}])
+                        .to_string(),
+                )
+                .unwrap();
+                let fail = |_: &Peer| Err(error.to_string());
+                look(&daemon, fern(), &fail, &|| true, None);
+                for _ in 0..DARK_AFTER {
+                    assert!(look(&daemon, Err(error.into()), &fail, &|| true, None).is_empty());
+                }
+                assert!(
+                    daemon
+                        .arc_store()
+                        .unwrap()
+                        .list_scheduled_tasks()
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(
+                    look(&daemon, Err(error.into()), &fail, &|| false, None).len(),
+                    1
+                );
+                assert_eq!(
+                    daemon
+                        .arc_store()
+                        .unwrap()
+                        .list_scheduled_tasks()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_answering_local_proxy_reports_explicit_daemon_loss_even_when_offline() {
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            for error in [SENSE_ALONE, PROGRAM_GONE] {
+                let dir = tempfile::tempdir().unwrap();
+                let daemon = watcher(dir.path());
+                std::fs::write(
+                    dir.path().join("state/senses/a2a/peers.json"),
+                    json!([{"name":"Fern", "did":"did:key:fern", "url":format!("http://{host}:9")}])
+                        .to_string(),
+                )
+                .unwrap();
+                let fail = |_: &Peer| Err(error.to_string());
+                let lines: Vec<_> = (0..DARK_AFTER)
+                    .flat_map(|_| look(&daemon, Err(error.into()), &fail, &|| true, None))
+                    .collect();
+                assert_eq!(lines.len(), 1);
+                let wakes = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+                assert_eq!(wakes.len(), 1);
+                assert!(wakes[0].prompt.contains(error), "{}", wakes[0].prompt);
+            }
+        }
+    }
+
+    #[test]
+    fn a_machine_is_offline_when_no_provider_it_reached_before_connects() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = watcher(dir.path());
+        let listen = || std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port();
+        let (first, second) = (listen(), listen());
+        let hosts = [("127.0.0.1", port(&first)), ("localhost", port(&second))];
+        let offline = |hosts: &[(&str, u16)]| provider_offline(&daemon, hosts, PROBE_TIMEOUT);
+        learn_reached(&daemon, &hosts[..1], PROBE_TIMEOUT);
+        assert!(!offline(&hosts[..1]) && !offline(&[]));
+        drop(first);
+        assert!(offline(&hosts[..1]));
+        // The other one was never reached.
+        assert!(!offline(&hosts));
+        learn_reached(&daemon, &hosts, PROBE_TIMEOUT);
+        assert!(!offline(&hosts));
+        drop(second);
+        assert!(offline(&hosts));
+    }
+
+    #[test]
+    fn an_unknown_copilot_endpoint_does_not_hide_a_genuine_peer_outage() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(watcher(dir.path()));
+        let lane = json!({"provider":"github-copilot", "model":"synthetic"});
+        std::fs::write(
+            dir.path().join("agent.json"),
+            json!({"name":"watcher", "outward":lane, "inner":lane,
+                "senses":{"a2a":{"enabled":true}}})
+            .to_string(),
+        )
+        .unwrap();
+        let daemon = Daemon::open(dir.path()).unwrap();
+        remember(
+            dir.path(),
+            REACHED,
+            &BTreeSet::from(["api.githubcopilot.com".to_string()]),
+        )
+        .unwrap();
+        let hosts = provider_hosts(&daemon);
+        assert!(
+            hosts.is_empty(),
+            "the selected endpoint is not known to the watch"
+        );
+        let offline = || provider_offline(&daemon, &hosts, PROBE_TIMEOUT);
+        let fail = |_: &Peer| Err("connection timed out".to_string());
+        let lines: Vec<_> = (0..DARK_AFTER)
+            .flat_map(|_| look(&daemon, fail(&peers(dir.path())[0]), &fail, &offline, None))
+            .collect();
+        assert_eq!(lines, ["a2a Fern dark fern"]);
+        assert_eq!(
+            daemon
+                .arc_store()
+                .unwrap()
+                .list_scheduled_tasks()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_wake_can_run_on_its_lane_s_provider_or_one_it_falls_back_to() {
+        for (fallback, hosts) in [
+            (json!([]), vec!["api.anthropic.com"]),
+            (
+                json!([{"provider":"minimax", "model":"m"}]),
+                vec!["api.anthropic.com", "api.minimax.io"],
+            ),
+            (json!([{"provider":"synthetic", "model":"m"}]), vec![]),
+            (json!([{"provider":"github-copilot", "model":"m"}]), vec![]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            drop(watcher(dir.path()));
+            let lane = json!({"provider":"anthropic", "model":"m"});
+            let agent = json!({
+                "name":"watcher", "outward":lane, "inner":lane,
+                "providerFallback":{"enabled":true, "inner":fallback}
+            });
+            std::fs::write(dir.path().join("agent.json"), agent.to_string()).unwrap();
+            let found = provider_hosts(&Daemon::open(dir.path()).unwrap());
+            let found: Vec<_> = found.into_iter().map(|(host, _)| host).collect();
+            assert_eq!(found, hosts);
+        }
+    }
 
     #[test]
     fn old_peer_loader_lines_and_aggregated_checks_become_individual_notices() {

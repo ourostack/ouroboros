@@ -3059,6 +3059,83 @@ fn concurrent_habit_status_changes_converge_on_both_copies() {
 }
 
 #[test]
+fn a_peer_that_answers_another_machine_is_never_called_dark() {
+    use ouro_daemon::senses::peers::{DARK_AFTER, Peer, check};
+
+    let w = World::new();
+    for machine in ["mini", "studio"] {
+        let dir = w.root(machine).join("state/senses/a2a");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("peers.json"),
+            json!([{"name":"Fern", "did":"did:key:synthetic-fern", "url":"http://fern.example.invalid:9"}]).to_string(),
+        )
+        .unwrap();
+    }
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    a.copies.beat();
+    b.copies.beat();
+    a.copies.beat();
+    let look = |copy: &Copy, probe: &dyn Fn(&Peer) -> Result<Value, String>| {
+        check(
+            &copy.daemon,
+            probe,
+            &|_, _| None,
+            &|_| Some(String::new()),
+            &|_| false,
+            &|_, _| Err("unavailable".into()),
+            &|| Ok(json!({"BackendState":"Running"})),
+            Path::new("synthetic-no-fleet"),
+        )
+        .unwrap()
+    };
+    let missed = || look(&a, &|_| Err("connection timed out".into()));
+    let answers_elsewhere = || {
+        w.clock.advance(1);
+        look(&b, &|_| Ok(json!({})));
+        w.clock.advance(1);
+        b.copies.beat();
+        a.copies.beat();
+    };
+    let wakes = || {
+        let tasks = a.store.list_scheduled_tasks().unwrap();
+        tasks
+            .iter()
+            .filter(|task| task.title.contains("Fern") && task.status == "active")
+            .count()
+    };
+    // The other machine's next answer is still on its way at the check that would call it dark.
+    answers_elsewhere();
+    w.clock.advance(1);
+    let mut lines: Vec<_> = (0..DARK_AFTER).flat_map(|_| missed()).collect();
+    // Only the way there from here is broken, which is told once while that goes on.
+    for _ in 0..3 * DARK_AFTER {
+        answers_elsewhere();
+        lines.extend(missed());
+    }
+    assert_eq!(lines, ["a2a Fern link-broken fern"]);
+    assert_eq!(wakes(), 1);
+    // The other machine hasn't reached it for a while either.
+    w.clock.advance(4 * MINUTE);
+    let lines: Vec<_> = (0..DARK_AFTER).flat_map(|_| missed()).collect();
+    assert_eq!(lines, ["a2a Fern dark fern"]);
+    assert_eq!(wakes(), 1);
+    assert_eq!(look(&a, &|_| Ok(json!({}))), ["a2a Fern back fern"]);
+    assert_eq!(wakes(), 0);
+    // An answer from before it went quiet here only puts it off until the other machine misses it.
+    answers_elsewhere();
+    w.clock.advance(1);
+    for _ in 0..2 * DARK_AFTER {
+        assert!(missed().is_empty());
+    }
+    look(&b, &|_| Err("connection timed out".into()));
+    w.clock.advance(1);
+    b.copies.beat();
+    a.copies.beat();
+    assert_eq!(missed(), ["a2a Fern dark fern"]);
+}
+
+#[test]
 fn copies_started_together_run_each_habit_and_task_once() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));

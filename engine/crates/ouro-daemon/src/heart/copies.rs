@@ -93,6 +93,13 @@ const BEAT: u64 = 30_000;
 /// Two beats: #3380 2026-12-24, how long another copy can trust an absence; the return
 /// window is derived from that same rule.
 const FRESH_ABSENCE: u64 = 2 * BEAT;
+/// Two peer-watch intervals, chosen for #5248 on 2026-12-30 as a tentative window allowing a
+/// note to arrive without letting an old answer hide an outage for long.
+const FRESH_PEER_ANSWER: u64 = 2 * peers::CHECK_EVERY.as_millis() as u64;
+/// How long the last such answer can put off calling a peer dark while the next is on its way: a
+/// check there, its note's beat and this copy's own, with a check to spare. Worked out from those
+/// intervals for #5248 on 2026-12-30, not measured.
+const LAST_PEER_ANSWER: u64 = 4 * peers::CHECK_EVERY.as_millis() as u64;
 /// How often a copy on its own looks for company.
 const LONE_LOOK: u64 = MINUTE;
 /// How often a copy on its own publishes, so a new one finds it.
@@ -320,6 +327,14 @@ struct Note {
     /// Its turns under way and what it said lately, for the other machines' now boards.
     #[serde(default)]
     lately: Lately,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    peer_answers: Vec<PeerAnswer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PeerAnswer {
+    pub did: String,
+    pub at_ms: u64,
 }
 
 /// A sign-in's end the agent was told of ([`peers::Ending`]).
@@ -915,6 +930,7 @@ enum Asks {
 #[derive(Default)]
 struct State {
     peers: BTreeMap<String, Peer>,
+    peer_answers: Vec<PeerAnswer>,
     /// When the other notes were last read.
     read_ms: u64,
     /// When this copy's own note last reached the remote.
@@ -1948,6 +1964,7 @@ impl Copies {
             before,
             older,
             lost,
+            peer_answers: lock(&self.state).peer_answers.clone(),
         })
     }
 
@@ -2627,6 +2644,40 @@ impl Copies {
             .collect();
         there.sort_by(|a, b| a.name.cmp(&b.name));
         there
+    }
+
+    pub(crate) fn set_peer_answers(&self, answers: Vec<PeerAnswer>) {
+        lock(&self.state).peer_answers = answers;
+    }
+
+    /// Whether the peer `did` answered a copy on another machine lately, and after `since_ms`.
+    pub(crate) fn peer_answered_elsewhere(&self, did: &str, since_ms: u64) -> bool {
+        self.answer_elsewhere(did, FRESH_PEER_ANSWER)
+            .is_some_and(|at| at > since_ms)
+    }
+
+    /// Whether word of the peer `did` is on its way: a copy on another machine had an answer from
+    /// it, and hasn't said since that it stopped answering there too.
+    pub(crate) fn peer_answer_due(&self, did: &str) -> bool {
+        self.answer_elsewhere(did, LAST_PEER_ANSWER).is_some()
+    }
+
+    /// When the peer `did` last answered a copy on another machine, if less than `within` ago.
+    fn answer_elsewhere(&self, did: &str, within: u64) -> Option<u64> {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        let there = state.peers.values().filter(|peer| {
+            peer.alive(now)
+                && !self.place.host.is_empty()
+                && !peer.note.host.is_empty()
+                && peer.note.host != self.place.host
+        });
+        there
+            .flat_map(|peer| &peer.note.peer_answers)
+            .filter(|answer| answer.did == did)
+            .map(|answer| answer.at_ms)
+            .filter(|at| *at <= now && now - at < within)
+            .max()
     }
 
     /// What the watches the other copies keep are for, each with its machine's name.
@@ -3940,6 +3991,76 @@ pub fn health(copies: &Value) -> Health {
         problem,
         ..Health::default()
     }
+}
+
+#[test]
+fn peer_answers_require_a_fresh_direct_observation_from_another_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_797_777_000_000;
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let copies = Copies::new(
+        Place {
+            bundle: dir.path().into(),
+            remote: String::new(),
+            machine: "here".into(),
+            name: "here".into(),
+            host: "host-here".into(),
+            vault: None,
+        },
+        store,
+        Arc::new(ouro_core::ManualClock::new(now)),
+        Box::new(Here::default),
+        Arc::new(ouro_core::telemetry::NullSink),
+    );
+    let answer = PeerAnswer {
+        did: "did:key:fern".into(),
+        at_ms: now,
+    };
+    let mut note = Note {
+        machine: "there".into(),
+        host: "host-there".into(),
+        at_ms: now,
+        peer_answers: vec![answer.clone()],
+        ..Note::default()
+    };
+    let hear = |note: Note| {
+        lock(&copies.state)
+            .peers
+            .insert("there".into(), Peer::new(note, now, None));
+    };
+    let answered = || copies.peer_answered_elsewhere(&answer.did, now - 2 * FRESH_PEER_ANSWER);
+    hear(note.clone());
+    assert!(answered());
+    assert!(!copies.peer_answered_elsewhere("did:key:other", now - 1));
+    assert!(!copies.peer_answered_elsewhere(&answer.did, now));
+    note.host = "host-here".into();
+    hear(note.clone());
+    assert!(!answered());
+    note.host.clear();
+    hear(note.clone());
+    assert!(!answered());
+    note.host = "host-there".into();
+    note.stopped = true;
+    hear(note.clone());
+    assert!(!answered());
+    note.stopped = false;
+    note.peer_answers[0].at_ms = now + 1;
+    hear(note.clone());
+    assert!(!answered());
+    note.peer_answers[0].at_ms = now - FRESH_PEER_ANSWER;
+    hear(note.clone());
+    assert!(!answered() && copies.peer_answer_due(&answer.did));
+    note.peer_answers[0].at_ms = now - LAST_PEER_ANSWER;
+    hear(note.clone());
+    assert!(!copies.peer_answer_due(&answer.did));
+    note.peer_answers.clear();
+    hear(note);
+    assert!(!answered());
+    let old: Note = serde_json::from_value(json!({
+        "machine":"old", "name":"old", "at_ms":now
+    }))
+    .unwrap();
+    assert!(old.peer_answers.is_empty());
 }
 
 #[test]
