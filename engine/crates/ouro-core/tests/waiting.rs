@@ -2,6 +2,7 @@
 //! long they have waited and when it last wrote to them. Nothing is held or refused: every call
 //! runs as the model asked.
 
+use crate::patience::PATIENCE;
 use ouro_core::exec::*;
 use ouro_core::hooks::Hooks;
 use ouro_core::message::*;
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Each scripted step moves the clock to its time (ms since the turn started) before replying. One
 /// with nothing in it is refused, for another model to answer, and one that only stops is a
@@ -736,8 +737,9 @@ impl Thinker {
                 return Ok(Box::new(std::iter::from_fn(|| panic!("while it is read"))));
             }
             Silence => {
-                think_until(&|| false)?;
-                unreachable!()
+                let asked_at = Instant::now();
+                think_until(&|| asked_at.elapsed() >= PATIENCE)?;
+                panic!("nothing cut this silence short: the word may have been asked for before it")
             }
             OnceAsked(words, then) => {
                 think_until(&|| self.words_asked.load(Ordering::SeqCst) >= words)?;
@@ -1680,7 +1682,8 @@ fn news_is_still_held_up_after_a_word_to_who_waits() {
         ];
         steps.extend(end);
         let words = vec![Says(says("Checking the timetable."))];
-        let ran = speak_on(turn, ari(streams), SOON, words, steps);
+        // The word has to come in the silence, so the steps before it mustn't use up its time.
+        let ran = speak_on(turn, ari(streams), UNHURRIED, words, steps);
         assert_eq!(
             reached(&ran),
             ["Checking the timetable.", "The code is 4711."]
