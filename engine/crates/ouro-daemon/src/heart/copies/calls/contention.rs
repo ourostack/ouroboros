@@ -86,6 +86,7 @@ impl Remote {
             input: json!({"sense":"teams","conversation_id":"synthetic","text":"synthetic"}),
             digest: None,
             key: format!("key-{n}"),
+            requester: None,
             reminder: None,
             wake: None,
             at_ms: 20,

@@ -395,6 +395,11 @@ fn sent_message_status_uses_the_tool_receipt_and_distinguishes_running_completed
     let mut other_chat = ctx.clone();
     other_chat.session_id = "cli:another-chat".into();
     assert!(read(&other_chat).is_error);
+    // The control servers' background habits are not status reads.
+    sender_host
+        .store()
+        .set_flag("paused", true, sender_daemon.clock().now_ms())
+        .unwrap();
     let api = ControlServer::start(
         sender_daemon,
         sender_model.clone(),

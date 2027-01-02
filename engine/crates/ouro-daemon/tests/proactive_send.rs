@@ -1306,10 +1306,12 @@ fn a_lasting_receipt_failure_never_resends_and_restart_saves_the_original_eviden
         "{doctor}"
     );
     assert_eq!(world.outbox.sent().len(), 1);
-    assert!(
+    assert_eq!(
         host.send_proactive("a2a", PEER, "Synthetic delivery.", key)
-            .is_err()
+            .unwrap(),
+        "imsg-1"
     );
+    assert_eq!(world.outbox.sent().len(), 1);
     world.plugin.take().unwrap().shutdown();
     host.shutdown();
     // A new host on the same store restores receipts before it accepts a sense.
