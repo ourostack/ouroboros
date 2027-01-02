@@ -1233,6 +1233,157 @@ fn a_running_agent_gives_a_partial_status_instead_of_reading_on() {
 }
 
 #[test]
+fn mcp_status_replies_with_unknowns_and_releases_wal_while_still_serving() {
+    use std::io::{BufRead, BufReader, Write};
+
+    struct Mcp {
+        child: std::process::Child,
+        reader: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for Mcp {
+        fn drop(&mut self) {
+            let state = self.child.try_wait();
+            let stop = if matches!(state, Ok(Some(_))) {
+                Ok(())
+            } else {
+                self.child.kill()
+            };
+            let exit = self.child.wait();
+            let reader = self.reader.take().map(|r| r.join());
+            if state.is_err() || stop.is_err() || exit.is_err() || matches!(reader, Some(Err(_))) {
+                let why = format!(
+                    "synthetic MCP cleanup: state={state:?}, stop={stop:?}, exit={exit:?}, reader={reader:?}"
+                );
+                if std::thread::panicking() {
+                    eprintln!("{why}");
+                } else {
+                    panic!("{why}");
+                }
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let writer = slow_status_store(&root);
+    let mut mcp = Mcp {
+        child: Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args([
+                "mcp-serve",
+                "--bundle",
+                root.to_str().unwrap(),
+                "--synthetic",
+            ])
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env("OURO_AGENT_HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("XDG_DATA_HOME", dir.path())
+            .env("XDG_CACHE_HOME", dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+        reader: None,
+    };
+    let mut stdin = mcp.child.stdin.take().unwrap();
+    let stdout = mcp.child.stdout.take().unwrap();
+    let (sent, replies) = std::sync::mpsc::channel();
+    mcp.reader = Some(std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if sent.send(line).is_err() {
+                break;
+            }
+        }
+    }));
+    let receive = |id: u64| {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let line = replies
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("synthetic MCP reply before the existing test deadline")
+                .unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            if reply["id"] == id {
+                break reply;
+            }
+        }
+    };
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "synthetic-status", "version": "1"}}})
+    )
+    .unwrap();
+    receive(1);
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .unwrap();
+    let start = Instant::now();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "ouro_status", "arguments": {}}})
+    )
+    .unwrap();
+    loop {
+        writer
+            .execute("UPDATE synthetic_cares SET generation=generation+1", [])
+            .unwrap();
+        if checkpoint(&writer) == 1 {
+            break;
+        }
+        assert!(mcp.child.try_wait().unwrap().is_none());
+        assert!(start.elapsed() < PATIENCE, "control: MCP never pinned WAL");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let reply = receive(2);
+    let status = &reply["result"]["structuredContent"];
+    assert_eq!(status["status"], "partial", "{reply}");
+    assert_eq!(status["ready"], false, "{reply}");
+    assert!(status["state"]["records"].is_null(), "{reply}");
+    assert!(
+        status["state"]["unread"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("records")),
+        "{reply}"
+    );
+    assert!(
+        status["state"]["read_error"]
+            .as_str()
+            .unwrap()
+            .contains("deadline expired"),
+        "{reply}"
+    );
+    let text: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let mut reported = status.clone();
+    let view = reported.as_object_mut().unwrap().remove("ouro").unwrap();
+    assert_eq!(text, reported);
+    assert_eq!(view["data"], reported);
+    assert!(mcp.child.try_wait().unwrap().is_none());
+    assert_eq!(
+        checkpoint(&writer),
+        0,
+        "reply released the WAL while MCP stayed alive"
+    );
+    eprintln!(
+        "synthetic MCP status: elapsed={:?}; pinned checkpoint=1; partial/unread reply; live-process checkpoint=0",
+        start.elapsed()
+    );
+    drop(stdin);
+    assert!(mcp.child.wait().unwrap().success());
+}
+
+#[test]
 fn status_query_deadline_is_visible_in_text_and_json() {
     use std::time::{Duration, Instant};
     let dir = tempfile::tempdir().unwrap();

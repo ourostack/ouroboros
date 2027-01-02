@@ -194,11 +194,15 @@ impl<D: TurnDriver> ServerBackend for OuroBackend<D> {
 
     fn call_tool(&self, name: &str, args: Value, _ctx: &super::CallContext) -> ToolCallResult {
         match name {
-            "ouro_status" => json_result_with_view(
-                self.driver.status(),
-                self.driver.composed_ui("status"),
-                "Ouroboros status",
-            ),
+            "ouro_status" => {
+                let status = self.driver.status();
+                let view = if status["status"] == "partial" {
+                    None
+                } else {
+                    self.driver.composed_ui("status")
+                };
+                json_result_with_view(status, view, "Ouroboros status")
+            }
             "ouro_search" => match required_str(&args, "query") {
                 Ok(q) => json_result(self.driver.search(q)),
                 Err(e) => e,

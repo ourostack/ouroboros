@@ -474,6 +474,77 @@ fn resources_and_prompts_round_trip_with_app_views() {
 }
 
 #[test]
+fn ouro_status_keeps_a_partial_observation_instead_of_reading_a_projection() {
+    use ouro_mcp::{OuroBackend, TurnDriver};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct D {
+        status: Value,
+        status_calls: Arc<AtomicUsize>,
+        view_calls: Arc<AtomicUsize>,
+    }
+    impl TurnDriver for D {
+        fn status(&self) -> Value {
+            self.status_calls.fetch_add(1, Ordering::SeqCst);
+            self.status.clone()
+        }
+        fn composed_ui(&self, view: &str) -> Option<Value> {
+            assert_eq!(view, "status");
+            self.view_calls.fetch_add(1, Ordering::SeqCst);
+            Some(json!({"data": {"prebuilt": true}}))
+        }
+        fn search(&self, _: &str) -> Value {
+            unreachable!()
+        }
+        fn delegate(&self, _: &str) -> Value {
+            unreachable!()
+        }
+    }
+
+    for status in [
+        json!({"status": "partial", "ready": false, "paused": null,
+            "measured": 3, "state": {"records": null, "unread": ["records", "paused"],
+                "read_error": "status read deadline expired"}}),
+        json!({"status": "running", "ready": true}),
+        json!({"status": "running", "ready": false, "error": "known connection fault"}),
+    ] {
+        let partial = status["status"] == "partial";
+        let status_calls = Arc::new(AtomicUsize::new(0));
+        let view_calls = Arc::new(AtomicUsize::new(0));
+        let backend = OuroBackend::new(D {
+            status: status.clone(),
+            status_calls: status_calls.clone(),
+            view_calls: view_calls.clone(),
+        });
+        let srv = ouro_mcp::McpServer::new(Arc::new(backend));
+        let (transport, peer) = ChannelTransport::pair();
+        serve_in_memory(&srv, peer);
+        let client = Client::connect(
+            Box::new(transport),
+            Arc::new(DefaultHandler),
+            ClientOptions::default(),
+        )
+        .unwrap();
+        let answer = client.call_tool("ouro_status", json!({})).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&answer.text()).unwrap(),
+            status
+        );
+        assert_eq!(status_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(view_calls.load(Ordering::SeqCst), usize::from(!partial));
+        let mut structured = answer.structured_content.unwrap();
+        let view = structured.as_object_mut().unwrap().remove("ouro").unwrap();
+        assert_eq!(structured, status);
+        if partial {
+            assert_eq!(view["data"], status);
+            assert_eq!(view["tree"]["component"], "Card");
+        } else {
+            assert_eq!(view, json!({"data": {"prebuilt": true}}));
+        }
+    }
+}
+
+#[test]
 fn a_keyed_call_tells_the_server_its_key() {
     let (client, seen, tx, _init) = manual_server(vec![], Arc::new(DefaultHandler));
     let calling = std::thread::spawn(move || {
