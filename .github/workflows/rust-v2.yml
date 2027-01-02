@@ -274,13 +274,16 @@ jobs:
           done
           decide "true" "the engine tests ahead took too long"
 
-      # `others` looks for this step, so that such a build doesn't wait until every job that started at once has had its machine.
+      # `others` looks for these two steps, to know which jobs count. With nothing to test it waits for none of them to get a machine.
+      - name: The jobs that started at once count
+        if: steps.detect.outputs.at_once == 'true'
+        run: echo "They test this build."
       - name: Nothing to test
         if: (steps.wait.outputs.engine || steps.detect.outputs.engine) == 'false'
         run: echo "No test has to run for this build."
 
   rust:
-    name: &rust-name rust (${{ matrix.os }}${{ matrix.os != 'macos-latest' && format(', slice {0}', matrix.slice) || '' }})
+    name: rust (${{ matrix.os }}${{ matrix.os != 'macos-latest' && format(', slice {0}', matrix.slice) || '' }})
     needs: changes
     if: needs.changes.outputs.engine == 'true' && needs.changes.outputs.at_once != 'true'
     runs-on: &rust-runs-on ${{ github.event_name == 'merge_group' && matrix.os == 'ubuntu-latest' && 'ubuntu-26.04' || matrix.os }}
@@ -356,8 +359,11 @@ jobs:
           changed="$RUNNER_TEMP/changed-paths.txt"
           engine=true
           if [ -n "$BASE" ] && git fetch --refmap= --no-tags --depth=1 origin "$BASE" &&
-            git -c core.quotePath=false diff --no-renames --name-only "$BASE" HEAD > "$changed" && ! grep -Eq "$WATCH_PATTERN" "$changed"; then
-            engine=false
+            git -c core.quotePath=false diff --no-renames --name-only "$BASE" HEAD > "$changed"; then
+            # 1 is "no such path". 2 is a grep that couldn't tell.
+            found=0
+            grep -Eq "$WATCH_PATTERN" "$changed" || found=$?
+            [ "$found" -ne 1 ] || engine=false
           fi
           echo "engine=$engine" | tee -a "$GITHUB_OUTPUT"
 
@@ -530,7 +536,7 @@ jobs:
           key: ${{ steps.cargo.outputs.cache-primary-key }}
 
   rust-at-once:
-    name: *rust-name
+    name: rust (${{ matrix.os }}${{ matrix.os != 'macos-latest' && format(', slice {0}', matrix.slice) || '' }}, at once)
     if: github.event_name == 'merge_group'
     runs-on: *rust-runs-on
     timeout-minutes: *rust-timeout-minutes
@@ -566,7 +572,7 @@ jobs:
         run: python3 -u tools/test_v2_install.py -v
 
   install-at-once:
-    name: local install, at once
+    name: local install (at once)
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -704,7 +710,7 @@ jobs:
         run: python3 engine/tools/audit_lock.py --base "$BASE" --base "$QUEUE_BASE"
 
   audit-at-once:
-    name: rustsec advisories, at once
+    name: rustsec advisories (at once)
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-26.04
     timeout-minutes: 3
@@ -794,13 +800,18 @@ jobs:
         env:
           LOOK_SECONDS: 15
         run: |
-          # When `changes` found nothing to test, no other job counts.
-          # Otherwise every other one does, so the first failure is said at once. `rust-v2 failed` is skipped only when all of them passed.
+          # `changes` says which jobs count: none, the ones that started at once, or the others. Until then a failure may not matter.
+          # After that the first failure of one that counts is said at once. `rust-v2 failed` is skipped only when all of them passed.
           # GitHub also lists checks that were posted from elsewhere, such as a Mac's. Only a job of this build has /job/ in its link.
           while :; do
+            # shellcheck disable=SC2016 # $changes and $said are jq's.
             result="$(timeout 30 gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq '
               [.jobs[] | select((.html_url | contains("/job/")) and .name != "rust-v2 on Linux and Windows")]
-              | if any(.name == "rust-v2 changes" and .conclusion == "success" and any(.steps[]?; .name == "Nothing to test" and .conclusion == "success")) then "success"
+              | (map(select(.name == "rust-v2 changes" and .conclusion)) | first) as $changes
+              | [$changes.steps[]? | select(.conclusion == "success") | .name] as $said
+              | if $said | index("The jobs that started at once count") then . else map(select(.name | test("at once\\)$") | not)) end
+              | if $changes == null then empty
+                elif $said | index("Nothing to test") then "success"
                 elif any(.conclusion | IN(null, "success", "skipped") | not) then "failure"
                 elif any(.name == "rust-v2 failed" and .conclusion == "skipped") then "success"
                 else empty end')" || result=""
