@@ -6767,7 +6767,8 @@ fn drive_on<'scope>(
     let mut gave_up: u32 = 0;
     // How often the turn tried to tell them that the model is stuck. Of an earlier attempt's try
     // nobody may know whether it arrived.
-    let mut stuck_tries = match told_stuck(history, &turn_keys(history, dctx.turn_start, cfg)) {
+    let own_keys = turn_keys(history, dctx.turn_start, cfg);
+    let mut stuck_tries = match told_stuck(history, |key| own_keys.iter().any(|own| own == key)) {
         true => STUCK_TRIES,
         false => 0,
     };
@@ -8262,10 +8263,10 @@ mod first_word_tests {
                 history.push(opens(text, key));
                 let keys = turn_keys(&history, history.len() - 1, &cfg);
                 assert_eq!(keys, [key]);
-                assert_eq!(told_stuck(&history, &keys), key == "one");
+                assert_eq!(told_stuck(&history, |k| k == keys[0]), key == "one");
             }
             // After a yes to an approval, it goes on under the key of that.
-            assert!(told_stuck(&history, &["yes".into(), "one".into()]));
+            assert!(told_stuck(&history, |key| ["yes", "one"].contains(&key)));
         }
     }
 
@@ -8594,16 +8595,16 @@ fn turn_keys(history: &[Message], turn_start: usize, cfg: &TurnConfig) -> Vec<St
     own.map(str::to_string).into_iter().chain(others).collect()
 }
 
-/// Whether any attempt of the turn that ran under these `keys` has told them in `history` that the
-/// model is stuck, sent or shown. That holds after a restart, and for one that started afresh and
+/// Whether any attempt of the turn whose keys are `ours` has told them in `history` that the model is
+/// stuck, sent or shown. That holds after a restart, and for one that started afresh and
 /// isn't shown what it did before.
-pub fn told_stuck(history: &[Message], keys: &[String]) -> bool {
+pub fn told_stuck(history: &[Message], ours: impl Fn(&str) -> bool) -> bool {
     let stuck = crate::waiting::STUCK;
     let mut own = false;
     history.iter().any(|step| {
         let opens = step.id.as_deref();
         if let Some(key) = opens.and_then(|id| id.strip_prefix(crate::effort::TURN_MARK)) {
-            own = keys.iter().any(|known| known == key);
+            own = ours(key);
         }
         own && step.role == Role::Assistant
             && !step.proactive_outbound
