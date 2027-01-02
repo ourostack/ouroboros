@@ -474,14 +474,14 @@ impl Daemon {
         if self.not_yet(lane, executor.as_ref()).is_some() {
             return Ok(());
         }
-        let (model, pinned) = self.pin_lane(lane)?;
+        let (on, pinned) = self.pin_lane(lane)?;
         let reader = Reader {
             stopping: crate::costs::counted(
                 &self.stopping,
                 Some(&self.cost_ledger(&self.ensure_state()?.arc, crate::costs::DAILY_READ)),
             ),
             lane,
-            model,
+            model: on.model,
             executor: pinned.unwrap_or(executor),
         };
 

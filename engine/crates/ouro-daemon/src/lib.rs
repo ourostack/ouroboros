@@ -4253,6 +4253,7 @@ impl Daemon {
             sink: Arc::clone(&self.sink),
             logs: Arc::clone(&self.logs_providers),
             policy: self.policy.clone(),
+            credentials: Arc::clone(&self.credentials),
             session_locks: Arc::clone(&self.session_locks),
             lanes: Arc::clone(&self.lanes),
             base_tools: Arc::downgrade(&base_tools),
@@ -6755,7 +6756,7 @@ impl Daemon {
         let mut lanes = [LaneName::Outward, LaneName::Inner].into_iter();
         let lane = lanes.find(|lane| lane.as_str() == steps.lane);
         req.lane = lane.ok_or_else(|| DaemonError::LaneIncomplete(steps.lane.clone()))?;
-        let (model_name, pinned) = self.pin_lane(req.lane)?;
+        let (on, pinned) = self.pin_lane(req.lane)?;
         let model = match pinned {
             Some(model) => model,
             None => {
@@ -6765,9 +6766,9 @@ impl Daemon {
                 lanes.executor(req.lane)
             }
         };
-        let model = self.child_waits(Some(model), &model_name, req.lane);
+        let model = self.child_waits(Some(model), &on.model, req.lane);
         let hooks = Arc::new(self.hooks()?);
-        let base = self.lane_turn_config(&req, &model_name);
+        let base = self.lane_turn_config(&req, &on.model);
         let (asked, cancel) = (steps.asked.clone(), left.cancel.clone());
         req.friend_id.clone_from(&asked.friend);
         // Steps it saved hold their own clock. One with none, and those it starts, were last given a
@@ -6801,7 +6802,7 @@ impl Daemon {
         model: Arc<dyn ModelExecutor>,
         read_only: Option<&[&str]>,
     ) -> Result<Value> {
-        let (model_name, pinned) = self.pin_turn(lane, model.as_ref())?;
+        let (on, pinned) = self.pin_turn(lane, model.as_ref())?;
         let model = pinned.unwrap_or(model);
         let shared = self.ensure_state()?;
         let hooks = Arc::new(self.hooks()?);
@@ -6811,8 +6812,9 @@ impl Daemon {
         req.transport = Some("subagent".into());
         // A sub-agent works on its parent's task; the parent's turn carries the board.
         let turn_clock = self.turn_clock(&req, self.clock.now_ms());
-        let evidence = self.turn_evidence_at(&req, turn_clock.shown_ms, &mut Default::default());
-        let turn = self.lane_turn_config(&req, &model_name);
+        let evidence =
+            self.turn_evidence_at(&req, &on, turn_clock.shown_ms, &mut Default::default());
+        let turn = self.lane_turn_config(&req, &on.model);
         let cfg = self.subagent_turn_config(&req, &turn, &evidence);
         let allowed_tools: Vec<String> = shared
             .base_tools
@@ -7735,6 +7737,13 @@ impl SignIns {
     }
 }
 
+/// What a turn keeps running on until it ends, whatever becomes of its lane meanwhile.
+#[derive(Clone)]
+pub(crate) struct OnModel {
+    pub(crate) provider: String,
+    pub(crate) model: String,
+}
+
 impl Daemon {
     /// The lanes a turn starts on now.
     pub(crate) fn live_lanes(&self) -> Arc<providers::LiveLanes> {
@@ -7749,23 +7758,29 @@ impl Daemon {
     /// The model a turn on `lane` runs and, when a lane edit replaced the lane's provider since
     /// the daemon started, the executor it runs on instead of the one its caller handed it. Both
     /// come from one reading, and the turn keeps them until it ends.
-    fn pin_lane(&self, lane: LaneName) -> Result<(String, Option<Arc<dyn ModelExecutor>>)> {
+    fn pin_lane(&self, lane: LaneName) -> Result<(OnModel, Option<Arc<dyn ModelExecutor>>)> {
         let live = self.live_lanes();
         let l = live.agent.lane(lane);
         match (&l.provider, &l.model) {
-            (Some(_), Some(model)) => Ok((model.clone(), live.executor(lane))),
+            (Some(provider), Some(model)) => {
+                let on = OnModel {
+                    provider: provider.clone(),
+                    model: model.clone(),
+                };
+                Ok((on, live.executor(lane)))
+            }
             _ => Err(DaemonError::LaneIncomplete(lane.as_str().into())),
         }
     }
 
     /// The inner lane's model and what it runs on, for a quick question beside a chat's turn.
     pub(crate) fn quick_model(&self) -> Option<(String, Arc<dyn ModelExecutor>)> {
-        let (name, live) = self.pin_lane(LaneName::Inner).ok()?;
+        let (on, live) = self.pin_lane(LaneName::Inner).ok()?;
         let model = live.or_else(|| {
             let lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
             lanes.as_ref().map(|lanes| lanes.executor(LaneName::Inner))
         })?;
-        Some((name, model))
+        Some((on.model, model))
     }
 
     /// [`Self::pin_lane`] for a turn handed `model`, which goes on seeing to the turn's calls.
@@ -7773,9 +7788,9 @@ impl Daemon {
         &self,
         lane: LaneName,
         model: &dyn ModelExecutor,
-    ) -> Result<(String, Option<Arc<dyn ModelExecutor>>)> {
-        let (name, pinned) = self.pin_lane(lane)?;
-        Ok((name, pinned.map(|now| model.hand_over(now))))
+    ) -> Result<(OnModel, Option<Arc<dyn ModelExecutor>>)> {
+        let (on, pinned) = self.pin_lane(lane)?;
+        Ok((on, pinned.map(|now| model.hand_over(now))))
     }
 
     /// What a turn that waits for a sign-in looks at. `None` for a command, which waits for nothing.
@@ -7875,18 +7890,14 @@ impl Daemon {
         (measured, by, self.budget(cfg).with_fixed(scaled(fixed)))
     }
 
-    fn volatile_context(&self, req: &TurnRequest, now_ms: u64) -> String {
+    fn volatile_context(&self, req: &TurnRequest, on: &OnModel, now_ms: u64) -> String {
         let sense = turn_sense(req);
         let mut lines = self.clock_lines(req.friend_id.as_deref(), now_ms, Some(req));
         lines.push(format!("sense: {sense}"));
         if let Some(line) = req.habit_evidence(&self.redactor) {
             lines.push(line);
         }
-        let agent = &self.bundle().agent;
-        let provider = agent.lane(req.lane).provider.as_deref();
-        if provider.is_some_and(|provider| self.credentials.billed_by_use(provider)) {
-            lines.push(format!("Your model {}", providers::BILLED_BY_USE));
-        }
+        lines.extend(self.credentials.who_pays(&on.provider));
         if let Some((_, _, tips)) = MID_TURN_CHATS.iter().find(|(id, ..)| *id == sense)
             && !tips.is_empty()
         {
@@ -8030,10 +8041,11 @@ impl Daemon {
     fn turn_evidence_at(
         &self,
         req: &TurnRequest,
+        on: &OnModel,
         now_ms: u64,
         spent: &mut EvidenceParts,
     ) -> String {
-        self.turn_evidence(req, now_ms, None, spent, &mut CanWait::default())
+        self.turn_evidence(req, on, now_ms, None, spent, &mut CanWait::default())
     }
 
     /// [`Self::turn_evidence_at`], with what of it can wait in `can_wait`. `who` was begun for it
@@ -8041,12 +8053,13 @@ impl Daemon {
     fn turn_evidence(
         &self,
         req: &TurnRequest,
+        on: &OnModel,
         now_ms: u64,
         who: Option<who_wrote::Ahead>,
         spent: &mut EvidenceParts,
         can_wait: &mut CanWait,
     ) -> String {
-        let mut evidence = self.volatile_context(req, now_ms);
+        let mut evidence = self.volatile_context(req, on, now_ms);
         let message = req.reply_to.as_ref().and_then(|to| to.message_id.as_ref());
         if message.is_some() && !req.trust.is_guest() {
             push_line(&mut evidence, REMARK);
@@ -8611,6 +8624,7 @@ impl Daemon {
     fn first_look_config(
         &self,
         req: &TurnRequest,
+        on: &OnModel,
         turn: &TurnConfig,
         now_ms: u64,
     ) -> Option<TurnConfig> {
@@ -8627,7 +8641,7 @@ impl Daemon {
             let mut bare = TurnRequest::new(&req.session, "");
             (bare.trust, bare.lane) = (req.trust, req.lane);
             bare.friend_id.clone_from(&req.friend_id);
-            let evidence = self.volatile_context(&bare, now_ms);
+            let evidence = self.volatile_context(&bare, on, now_ms);
             let mut cfg = self.subagent_turn_config(&bare, turn, &evidence);
             cfg.remind = None;
             cfg
@@ -8719,7 +8733,7 @@ impl Daemon {
             self.admit_foreground(&req.session, Some(&cancel))?;
         }
         preparation.next(Phase::State);
-        let (model_name, pinned) = self.pin_turn(req.lane, model)?;
+        let (on, pinned) = self.pin_turn(req.lane, model)?;
         let model: &dyn ModelExecutor = pinned.as_deref().unwrap_or(model);
         let child_model = pinned.clone().or(child_model);
         let shared = self.ensure_state()?;
@@ -8747,7 +8761,7 @@ impl Daemon {
         let result = alone(|| {
             self.attempt(
                 req,
-                &model_name,
+                &on,
                 shared,
                 model,
                 child_model,
@@ -8785,7 +8799,7 @@ impl Daemon {
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
         preparation.next(Phase::State);
-        let (model_name, pinned) = self.pin_turn(req.lane, model)?;
+        let (on, pinned) = self.pin_turn(req.lane, model)?;
         let model: &dyn ModelExecutor = pinned.as_deref().unwrap_or(model);
         let child_model = pinned.clone().or(child_model);
         let shared = self.ensure_state()?;
@@ -8794,7 +8808,7 @@ impl Daemon {
         }
         self.run_journaled(
             req,
-            &model_name,
+            &on,
             shared,
             model,
             child_model,
@@ -8811,7 +8825,7 @@ impl Daemon {
     fn run_journaled(
         &self,
         req: &TurnRequest,
-        model_name: &str,
+        on: &OnModel,
         shared: &Arc<SharedState>,
         model: &dyn ModelExecutor,
         child_model: Option<Arc<dyn ModelExecutor>>,
@@ -8853,10 +8867,7 @@ impl Daemon {
             return Ok(report(&key, "in_progress", ""));
         }
         // The lane may have been edited while it waited.
-        let (model_name, pinned) = match self.pin_turn(req.lane, model) {
-            Ok((name, pinned)) => (name, pinned),
-            Err(_) => (model_name.to_string(), None),
-        };
+        let (on, pinned) = (self.pin_turn(req.lane, model)).unwrap_or_else(|_| (on.clone(), None));
         // Only its own model knows that it was stopped.
         let pinned = pinned.filter(|_| !model.stopped());
         let model = pinned.as_deref().unwrap_or(model);
@@ -8950,7 +8961,7 @@ impl Daemon {
         let ran = alone(|| {
             self.attempt(
                 req,
-                &model_name,
+                &on,
                 shared,
                 model,
                 child_model,
@@ -9246,7 +9257,7 @@ impl Daemon {
         let mut canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
         preparation.next(Phase::State);
-        let (model_name, pinned) = self.pin_turn(req.lane, model.as_ref())?;
+        let (on, pinned) = self.pin_turn(req.lane, model.as_ref())?;
         let model = pinned.unwrap_or(model);
         let shared = self.ensure_state()?;
         preparation.next(Phase::SessionAdmission);
@@ -9267,7 +9278,7 @@ impl Daemon {
         let m_ref = Arc::clone(&model);
         self.run_journaled(
             req,
-            &model_name,
+            &on,
             shared,
             m_ref.as_ref(),
             Some(model),
@@ -9477,7 +9488,7 @@ impl Daemon {
     fn attempt(
         &self,
         req: &TurnRequest,
-        model_name: &str,
+        on: &OnModel,
         shared: &Arc<SharedState>,
         model: &dyn ModelExecutor,
         child_model: Option<Arc<dyn ModelExecutor>>,
@@ -9501,9 +9512,9 @@ impl Daemon {
         };
         // Read beside the rest, and begun only now, so they are newer than what the person wrote.
         let mut notes = self.read_notes(req);
-        let waits = WaitsForSignIn::new(model, model_name, req.lane, self.sign_ins(), Some(waiter));
+        let waits = WaitsForSignIn::new(model, &on.model, req.lane, self.sign_ins(), Some(waiter));
         let model: &dyn ModelExecutor = &waits;
-        let child_model = self.child_waits(child_model, model_name, req.lane);
+        let child_model = self.child_waits(child_model, &on.model, req.lane);
         let summarizes = child_model.clone().filter(|_| !req.clean_context);
         self.drain_outbound_records(&req.session);
         let read_ms = self.clock.now_ms();
@@ -9685,10 +9696,11 @@ impl Daemon {
         preparation.next(Phase::Evidence);
         let shown_ms = self.clock.now_ms();
         let mut evidence = if apart {
-            self.volatile_context(req, shown_ms)
+            self.volatile_context(req, on, shown_ms)
         } else {
             self.turn_evidence(
                 req,
+                on,
                 shown_ms,
                 who,
                 preparation.evidence_parts(),
@@ -9774,7 +9786,7 @@ impl Daemon {
         preparation.next(Phase::HooksLoad);
         let hooks = Arc::new(self.hooks()?);
         let child_model = child_model.filter(|_| !hands_off(req) && !first_look);
-        let mut cfg = self.conversation_turn_config(req, model_name);
+        let mut cfg = self.conversation_turn_config(req, &on.model);
         let applies = (!apart && req.transport.as_deref() != Some("subagent"))
             .then(|| self.applies(req, view.whole, req.friend_id.as_deref(), &shared.arc))
             .flatten();
@@ -9855,7 +9867,7 @@ impl Daemon {
                             (
                                 self.subagent_turn_config(req, &cfg, &evidence),
                                 self.turn_clock(req, shown_ms),
-                                self.first_look_config(req, &cfg, shown_ms),
+                                self.first_look_config(req, on, &cfg, shown_ms),
                             ),
                             child_model,
                             (&cancel, cfg.on_backup.clone()),
@@ -11045,15 +11057,15 @@ impl Daemon {
         if model.stopped() {
             return early_err(TurnError::Model(ModelError::Cancelled).into());
         }
-        let (model_name, pinned) = match self.pin_turn(req.lane, model) {
+        let (on, pinned) = match self.pin_turn(req.lane, model) {
             Ok(pin) => pin,
             Err(err) => return early_err(err),
         };
         let model: &dyn ModelExecutor = pinned.as_deref().unwrap_or(model);
         let child_model = pinned.clone().or(child_model);
-        let waits = WaitsForSignIn::new(model, &model_name, req.lane, self.sign_ins(), None);
+        let waits = WaitsForSignIn::new(model, &on.model, req.lane, self.sign_ins(), None);
         let model: &dyn ModelExecutor = &waits;
-        let child_model = self.child_waits(child_model, &model_name, req.lane);
+        let child_model = self.child_waits(child_model, &on.model, req.lane);
         let summarizes = child_model.clone();
         let shared = match self.ensure_state() {
             Ok(shared) => shared,
@@ -11169,9 +11181,9 @@ impl Daemon {
         // The turn goes on under the board it started with; what came since is its news.
         let evidence_ms = self.clock.now_ms();
         let mut evidence = if first_look || history_trust < req.trust {
-            self.volatile_context(req, evidence_ms)
+            self.volatile_context(req, &on, evidence_ms)
         } else {
-            self.turn_evidence_at(req, evidence_ms, &mut Default::default())
+            self.turn_evidence_at(req, &on, evidence_ms, &mut Default::default())
         };
         let rest = Arc::new(rest::Rest::new(
             self,
@@ -11184,7 +11196,7 @@ impl Daemon {
             &mut CanWait::default(),
         ));
         // The resumed turn goes on under the evidence its own user message already carries.
-        let mut cfg = self.conversation_turn_config(req, &model_name);
+        let mut cfg = self.conversation_turn_config(req, &on.model);
         // Who else is in a group is known only when the approval came from it.
         let applies = (!first_look && (!group || req.group.is_some()))
             .then(|| self.applies(req, view.whole, friend.as_deref(), &shared.arc))
@@ -11218,7 +11230,7 @@ impl Daemon {
             (
                 self.subagent_turn_config(req, &cfg, &evidence),
                 self.turn_clock(req, evidence_ms),
-                self.first_look_config(req, &cfg, evidence_ms),
+                self.first_look_config(req, &on, &cfg, evidence_ms),
             ),
             child_model.filter(|_| !in_chat && !first_look),
             (mailbox.cancel_token(), cfg.on_backup.clone()),
@@ -13107,7 +13119,8 @@ mod approval_durability_tests {
             message_id: Some("m1".into()),
             in_reply_to: None,
         });
-        let mut evidence = daemon.turn_evidence_at(&req, 0, &mut Default::default());
+        let (on, _) = daemon.pin_lane(req.lane).unwrap();
+        let mut evidence = daemon.turn_evidence_at(&req, &on, 0, &mut Default::default());
         assert!(evidence.contains(REMARK));
         push_line(&mut evidence, "Kit likes tea.");
         let parent = daemon.conversation_turn_config(&req, "m");
@@ -14546,7 +14559,8 @@ mod shared_orientation_tests {
         let told = |lane| {
             let mut turn = TurnRequest::new("s", "hi");
             turn.lane = lane;
-            let evidence = daemon.volatile_context(&turn, 0);
+            let (on, _) = daemon.pin_lane(lane).unwrap();
+            let evidence = daemon.volatile_context(&turn, &on, 0);
             evidence.contains("Your model is billed by use: whoever's API key it runs on")
         };
         for (key, billed) in [("sk-api-made-up", true), ("sk-cp-made-up", false)] {
