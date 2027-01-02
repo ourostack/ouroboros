@@ -2243,7 +2243,7 @@ mod tests {
         assert_eq!(settled(&runs, &green)["cleared"], 1);
         assert_eq!(runs.sent.borrow().len(), 1);
         assert!(
-            runs.sent.borrow()[0].contains("cleared"),
+            runs.sent.borrow()[0].contains("green now"),
             "{:?}",
             runs.sent.borrow()
         );
