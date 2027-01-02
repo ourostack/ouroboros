@@ -63,7 +63,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 // The host's own store of approvals and the decisions turns made on them.
@@ -1575,6 +1575,13 @@ pub struct HostParts {
     pub telemetry: Arc<dyn TelemetrySink>,
 }
 
+#[derive(Default)]
+struct ChatCleanup {
+    running: bool,
+    /// Something came in since the last look.
+    asked: bool,
+}
+
 struct Inner {
     config: HostConfig,
     auth: Authenticator,
@@ -1600,6 +1607,7 @@ struct Inner {
     direct_answers: Mutex<Vec<DirectAnswer>>,
     active_keys: Mutex<HashSet<String>>,
     chat_custody: Mutex<()>,
+    chat_cleanup: Arc<(Mutex<ChatCleanup>, Condvar)>,
     /// How many threads read the files of follow-ups, and the messages waiting for one.
     readers: Mutex<(usize, VecDeque<(String, Job)>)>,
     queued: AtomicUsize,
@@ -2112,6 +2120,7 @@ impl Host {
                 direct_answers: Mutex::new(Vec::new()),
                 active_keys: Mutex::new(HashSet::new()),
                 chat_custody: Mutex::new(()),
+                chat_cleanup: Arc::default(),
                 readers: Mutex::default(),
                 queued: AtomicUsize::new(0),
                 copies: OnceLock::new(),
@@ -2141,53 +2150,87 @@ impl Host {
                 outage_at: AtomicU64::new(0),
             }),
         };
-        host.restore_chat_secrets();
+        if !host
+            .inner
+            .store
+            .chat_secret_items()
+            .is_ok_and(|items| items.is_empty())
+        {
+            host.restore_chat_secrets();
+        }
         host.retry_saved_receipts();
         host.restore_decisions();
         host.restore_peer_sends();
         host
     }
 
-    /// Apart from startup, which a slow vault must not hold up, and again until the vault answers.
-    fn restore_chat_secrets(&self) {
-        if self
-            .inner
-            .store
-            .chat_secret_items()
-            .is_ok_and(|items| items.is_empty())
+    /// Loads the secrets saved from chats and hides their stored copies, apart from startup and
+    /// from taking messages, which neither a slow vault nor a big store may hold up. One thread,
+    /// which goes on until it is done and starts at once when there is a new one.
+    pub fn restore_chat_secrets(&self) {
+        let cleanup = self.inner.chat_cleanup.clone();
         {
-            return;
+            let mut state = lock(&cleanup.0);
+            state.asked = true;
+            cleanup.1.notify_all();
+            if std::mem::replace(&mut state.running, true) {
+                return;
+            }
         }
         let host = Arc::downgrade(&self.inner);
-        let again = self.inner.config.chat_vault_retry;
+        let first = self.inner.config.chat_vault_retry;
+        // The #6108 worker, 2027-01-02: a starting guess; a copy that can't be hidden for days
+        // isn't worth reading every backup for more often.
+        let longest = std::time::Duration::from_secs(24 * 60 * 60);
+        let ended = self.inner.chat_cleanup.clone();
         let started = std::thread::Builder::new()
             .name("ouro-chat-secrets".into())
             .spawn(move || {
-                let mut told = false;
+                let (mut told, mut again) = (None, first);
                 while let Some(inner) = host.upgrade() {
                     let host = Host { inner };
+                    lock(&cleanup.0).asked = false;
                     let done = crate::chat_secrets::restore(
                         &host.inner.store,
                         &host.inner.config.redactor,
                         host.inner.config.chat_vault.as_deref(),
                         &CancelToken::new(),
                     );
-                    let Err(why) = done else { return };
-                    if !std::mem::replace(&mut told, true) {
+                    if let Err(why) = &done
+                        && told.as_ref() != Some(why)
+                    {
                         host.alert(
                             "chat_secret_restore_incomplete",
                             "chat-secrets",
                             &why.to_string(),
                         );
-                    }
-                    if !matches!(why, crate::chat_secrets::Unrestored::Vault(_)) {
-                        return;
+                        told = Some(why.clone());
                     }
                     drop(host);
-                    std::thread::sleep(again);
+                    let finished =
+                        matches!(done, Ok(()) | Err(crate::chat_secrets::Unrestored::Gone(_)));
+                    let mut state = lock(&cleanup.0);
+                    if state.asked {
+                        again = first;
+                        continue;
+                    }
+                    if finished {
+                        state.running = false;
+                        return;
+                    }
+                    let (state, _) = cleanup
+                        .1
+                        .wait_timeout_while(state, again, |state| !state.asked)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    again = if state.asked {
+                        first
+                    } else {
+                        (again * 2).min(longest)
+                    };
                 }
             });
         if let Err(e) = started {
+            lock(&ended.0).running = false;
             self.alert(
                 "chat_secret_restore_incomplete",
                 "chat-secrets",
@@ -5008,16 +5051,25 @@ impl Host {
         {
             return Ok(None);
         }
+        let mut saved_one = false;
         for secret in secrets {
-            let result = crate::chat_secrets::keep(
+            let saved = crate::chat_secrets::save(
                 &self.inner.store,
                 &self.inner.config.redactor,
                 self.inner.config.chat_vault.as_deref(),
                 &secret,
                 &CancelToken::new(),
             );
-            let note = match result {
-                Ok(note) => note,
+            let note = match saved {
+                Ok(item) => {
+                    saved_one = true;
+                    format!(
+                        "Saved in the vault as `{item}`, and hidden in what I store of this chat \
+                         from now on. I'm hiding any older stored copies now; if one can't be \
+                         hidden, an alert says so. The original remains usable in this turn; use \
+                         the vault item in later turns. Their own chat app still shows it."
+                    )
+                }
                 Err(note) => note,
             };
             if !p
@@ -5068,8 +5120,11 @@ impl Host {
                 },
                 self.now(),
             )
-            .map_err(|e| e.to_string())?;
-        let InboundOutcome::Fresh { seq } = outcome else {
+            .map_err(|e| e.to_string());
+        if saved_one {
+            self.restore_chat_secrets();
+        }
+        let InboundOutcome::Fresh { seq } = outcome? else {
             return Ok(None);
         };
         if let Some(from) = from.filter(|_| !unknown)

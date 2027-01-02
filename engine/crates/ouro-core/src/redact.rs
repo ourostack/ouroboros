@@ -101,7 +101,8 @@ impl SecretRedactor {
         }
     }
 
-    /// Known-shaped values only. Ordinary long identifiers are not credentials.
+    /// Values whose shape alone says they are keys, to be hidden for good. What only stands where a
+    /// key may stand ("bearer authentication", `?key=1`) has to look like one as well.
     pub fn shaped_secrets(&self, input: &str) -> Vec<String> {
         let mut found = Vec::new();
         for pattern in &self.patterns {
@@ -115,6 +116,13 @@ impl SecretRedactor {
                     whole.start()
                 };
                 let value = &input[start..whole.end()];
+                // 20: the shortest key the patterns above take without a prefix of its own.
+                let keylike = value.len() >= 20
+                    && value.contains(|c: char| c.is_ascii_digit())
+                    && value.contains(|c: char| c.is_ascii_alphabetic());
+                if matches!(pattern.class, "bearer" | "url-token") && !keylike {
+                    continue;
+                }
                 if !found.iter().any(|v| v == value) {
                     found.push(value.to_string());
                 }

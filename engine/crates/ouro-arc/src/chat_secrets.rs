@@ -6,7 +6,8 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, Weak};
 
@@ -15,9 +16,14 @@ pub(crate) struct ChatSecrets {
     values: RwLock<Vec<(String, String)>>,
 }
 
-/// Set in a database once its old pages are rewritten. An earlier build freed pages without
-/// wiping them; every connection here wipes what it frees, so one VACUUM per file is enough.
+/// Set in a database once VACUUM has rewritten it. An earlier build freed pages without wiping
+/// them; every connection here wipes what it frees, so once per file is enough.
 const PAGES_CLEAN: &str = "chat-secrets-pages-clean";
+/// Set once the full-text index is rewritten, for the same reason.
+const INDEX_CLEAN: &str = "chat-secrets-index-clean";
+
+/// One cleanup at a time; nothing else ever waits for it.
+static CLEANING: Mutex<()> = Mutex::new(());
 
 static STORES: LazyLock<Mutex<BTreeMap<PathBuf, Weak<ChatSecrets>>>> =
     LazyLock::new(Mutex::default);
@@ -40,14 +46,16 @@ pub(crate) fn shared(path: &Path) -> Arc<ChatSecrets> {
 fn may_hold(input: &str, values: &[(String, String)]) -> bool {
     let escaped = input.contains('\\');
     let unicode = escaped && input.contains("\\u");
-    values.iter().any(|(secret, _)| {
-        input.contains(secret.as_str())
-            || unicode
-            || escaped
-                && secret
-                    .chars()
-                    .any(|c| matches!(c, '"' | '\\' | '/') || c.is_control())
-    })
+    values
+        .iter()
+        .any(|(secret, _)| input.contains(secret.as_str()) || unicode || escaped && escapes(secret))
+}
+
+/// Whether JSON may write `secret` in another way than it is, apart from `\u`.
+fn escapes(secret: &str) -> bool {
+    secret
+        .chars()
+        .any(|c| matches!(c, '"' | '\\' | '/') || c.is_control())
 }
 
 fn hide(input: &str, values: &[(String, String)]) -> Result<String> {
@@ -373,26 +381,45 @@ fn dirty(name: &str, columns: &[String]) -> (String, String) {
     )
 }
 
+const FTS_COLUMNS: [&str; 3] = ["title", "body", "doc_id"];
+
 fn stored(conn: &Connection) -> Result<Vec<(String, Vec<String>)>> {
     let mut found = tables(conn)?;
     if has_fts(conn)? {
-        let columns = ["title", "body", "doc_id"].map(str::to_owned).to_vec();
-        found.push(("memory_fts".into(), columns));
+        found.push(("memory_fts".into(), FTS_COLUMNS.map(str::to_owned).to_vec()));
     }
     Ok(found)
 }
 
-fn scrub(conn: &Connection) -> Result<()> {
-    let rewrite_index = !pages_clean(conn)?;
+/// Looks before it takes the write lock, and holds that only to change the rows it found.
+fn scrub(conn: &mut Connection) -> Result<()> {
+    if has_fts(conn)? && !marked(conn, INDEX_CLEAN)? {
+        let (changes, _) = dirty("memory_fts", &FTS_COLUMNS.map(str::to_owned));
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(&format!("UPDATE memory_fts SET {changes}"), [])?;
+        mark(&tx, INDEX_CLEAN)?;
+        tx.commit()?;
+    }
     for (name, columns) in stored(conn)? {
-        let (changes, mut wanted) = dirty(&name, &columns);
-        if name == "memory_fts" && rewrite_index {
-            wanted = "1".into();
+        let (changes, wanted) = dirty(&name, &columns);
+        let table = quoted(&name);
+        let rows = conn
+            .prepare(&format!("SELECT rowid FROM {table} WHERE {wanted}"))?
+            .query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if rows.is_empty() {
+            continue;
         }
-        conn.execute(
-            &format!("UPDATE {} SET {changes} WHERE {wanted}", quoted(&name)),
-            [],
-        )?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut hide = tx.prepare(&format!(
+                "UPDATE {table} SET {changes} WHERE rowid=?1 AND {wanted}"
+            ))?;
+            for row in rows {
+                hide.execute([row])?;
+            }
+        }
+        tx.commit()?;
     }
     Ok(())
 }
@@ -423,13 +450,141 @@ fn has_blobs(conn: &Connection) -> Result<bool> {
     )?)
 }
 
-fn pages_clean(conn: &Connection) -> Result<bool> {
+fn marked(conn: &Connection, key: &str) -> Result<bool> {
     Ok(has_blobs(conn)?
         && conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM runtime_blobs WHERE key=?1)",
-            [PAGES_CLEAN],
+            [key],
             |row| row.get(0),
         )?)
+}
+
+fn mark(conn: &Connection, key: &str) -> Result<()> {
+    if has_blobs(conn)? {
+        conn.execute(
+            "INSERT OR IGNORE INTO runtime_blobs(key,body) VALUES(?1,'{}')",
+            [key],
+        )?;
+    }
+    Ok(())
+}
+
+/// A value as a file can hold it: as it is, and escaped in JSON once or twice, or by a writer that
+/// also escapes `/` or what isn't ASCII.
+fn spellings(secret: &str) -> Vec<String> {
+    let escaped = |text: &str| {
+        let quoted = Value::String(text.to_owned()).to_string();
+        quoted[1..quoted.len() - 1].to_owned()
+    };
+    let ascii = |text: &str| {
+        let mut out = String::new();
+        for c in text.chars() {
+            if c.is_ascii() {
+                out.push(c);
+            } else {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+        out
+    };
+    let once = escaped(secret);
+    let mut all = vec![
+        secret.to_owned(),
+        escaped(&once),
+        ascii(&once),
+        once.replace('/', "\\/"),
+        once,
+    ];
+    all.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    all.dedup();
+    all
+}
+
+fn utf16(secret: &str, unit: fn(u16) -> [u8; 2]) -> Vec<u8> {
+    secret.encode_utf16().flat_map(unit).collect()
+}
+
+/// The live database, opened to read its bytes and never closed. Closing any handle to it drops
+/// the locks SQLite holds on it for this process; see [`crate::store::not_live_db`].
+fn live_file(path: &Path) -> Result<&'static std::fs::File> {
+    static OPEN: Mutex<BTreeMap<(u64, u64), &'static std::fs::File>> = Mutex::new(BTreeMap::new());
+    let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = std::fs::metadata(path).map_err(|e| io_err(path, e))?;
+    if let Some(file) = open.get(&(now.dev(), now.ino())) {
+        return Ok(file);
+    }
+    let file: &'static _ = Box::leak(Box::new(
+        std::fs::File::open(path).map_err(|e| io_err(path, e))?,
+    ));
+    let opened = file.metadata().map_err(|e| io_err(path, e))?;
+    open.insert((opened.dev(), opened.ino()), file);
+    Ok(file)
+}
+
+/// Whether the bytes of a database file hold any value, in a live row or a page no longer used.
+fn bytes_hold(path: &Path, file: &std::fs::File, values: &[(String, String)]) -> Result<bool> {
+    let mut looked_for = Vec::new();
+    for (secret, _) in values {
+        for text in spellings(secret) {
+            let bytes = text.into_bytes();
+            // A page can end inside a value, and then one half of it is whole.
+            // 8: halves of 4 bytes still seldom match by chance, which costs one rewrite.
+            if bytes.len() >= 8 {
+                let (first, second) = bytes.split_at(bytes.len() / 2);
+                looked_for.extend([first.to_vec(), second.to_vec()]);
+            } else {
+                looked_for.push(bytes);
+            }
+        }
+    }
+    file_has(path, file, &looked_for)
+}
+
+/// Whether reading a whole file could find a value; most, a speech model say, are only streamed.
+/// Looks for the same as [`may_hold`], and for UTF-16.
+fn file_may_hold(path: &Path, values: &[(String, String)]) -> Result<bool> {
+    let file = &std::fs::File::open(path).map_err(|e| io_err(path, e))?;
+    let mut start = [0; 2];
+    file.read_at(&mut start, 0).map_err(|e| io_err(path, e))?;
+    if start == [255, 254] || start == [254, 255] {
+        return Ok(true);
+    }
+    let mut looked_for = vec![b"\\u".to_vec()];
+    for (secret, _) in values {
+        looked_for.extend([
+            secret.clone().into_bytes(),
+            utf16(secret, u16::to_le_bytes),
+            utf16(secret, u16::to_be_bytes),
+        ]);
+        if escapes(secret) {
+            looked_for.push(b"\\".to_vec());
+        }
+    }
+    file_has(path, file, &looked_for)
+}
+
+fn file_has(path: &Path, file: &std::fs::File, looked_for: &[Vec<u8>]) -> Result<bool> {
+    let longest = looked_for.iter().map(Vec::len).max().unwrap_or(0);
+    let finders: Vec<_> = looked_for.iter().map(memchr::memmem::Finder::new).collect();
+    let mut buffer = vec![0; longest + (1 << 20)];
+    let (mut kept, mut at) = (0, 0);
+    loop {
+        let read = file
+            .read_at(&mut buffer[kept..], at)
+            .map_err(|e| io_err(path, e))?;
+        if read == 0 {
+            return Ok(false);
+        }
+        at += read as u64;
+        let held = kept + read;
+        if finders.iter().any(|f| f.find(&buffer[..held]).is_some()) {
+            return Ok(true);
+        }
+        kept = held.min(longest.saturating_sub(1));
+        buffer.copy_within(held - kept..held, 0);
+    }
 }
 
 fn has_fts(conn: &Connection) -> Result<bool> {
@@ -450,29 +605,105 @@ fn secure_index(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn erase_free_pages(conn: &Connection) -> Result<()> {
-    let checkpoint = || -> Result<()> {
-        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-        if busy != 0 {
-            return Err(ArcError::Invalid {
-                what: "chat secret cleanup",
-                detail: "a reader still holds old database pages; retry saving the secret".into(),
-            });
-        }
-        Ok(())
-    };
-    checkpoint()?;
-    if pages_clean(conn)? {
+fn checkpoint(conn: &Connection) -> Result<()> {
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy != 0 {
+        return Err(ArcError::Invalid {
+            what: "chat secret cleanup",
+            detail: "a reader still holds old database pages; it is tried again later".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Rewrites the file only when its bytes still hold a value after the rows are clean.
+fn erase_free_pages(
+    conn: &Connection,
+    path: &Path,
+    file: &std::fs::File,
+    values: &[(String, String)],
+) -> Result<()> {
+    checkpoint(conn)?;
+    if marked(conn, PAGES_CLEAN)? || !bytes_hold(path, file, values)? {
         return Ok(());
     }
-    conn.execute_batch("VACUUM")?;
-    if has_blobs(conn)? {
-        conn.execute(
-            "INSERT OR IGNORE INTO runtime_blobs(key,body) VALUES(?1,'{}')",
-            [PAGES_CLEAN],
-        )?;
+    // No row holds a value any more, so pages may leave memory before the end.
+    conn.execute_batch("PRAGMA cache_spill=ON")?;
+    let rewritten = conn.execute_batch("VACUUM");
+    conn.execute_batch("PRAGMA cache_spill=OFF")?;
+    rewritten?;
+    mark(conn, PAGES_CLEAN)?;
+    checkpoint(conn)
+}
+
+/// Blanks values in a log without changing its length or replacing the file, since a running job
+/// may still be writing to it. Leaves what it isn't sure of.
+fn blank_in_place(path: &Path, values: &[(String, String)]) -> Result<()> {
+    let failed = |e| io_err(path, e);
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(failed)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(failed)?;
+    // Blanking inside a marker would break a vault reference.
+    let markers: Vec<_> = values
+        .iter()
+        .map(|(_, marker)| marker.as_str())
+        .chain(["[REDACTED]"])
+        .flat_map(|m| memchr::memmem::find_iter(&bytes, m).map(move |at| (at, at + m.len())))
+        .collect();
+    let mut changed = false;
+    for (secret, _) in values {
+        for text in spellings(secret) {
+            for at in memchr::memmem::find_iter(&bytes, &text) {
+                let end = at + text.len();
+                // The characters beside it; each takes four bytes at most.
+                let before = String::from_utf8_lossy(&bytes[at.saturating_sub(4)..at]);
+                let after = String::from_utf8_lossy(&bytes[end..bytes.len().min(end + 4)]);
+                // In JSON the `n` of `\n` is a line's end, and a `\` belongs to what follows it.
+                let joined = match bytes[..at] {
+                    [.., b'\\', b'n' | b'r' | b't'] => false,
+                    [.., b'\\'] => true,
+                    _ => {
+                        before.ends_with(char::is_alphanumeric)
+                            && text.starts_with(char::is_alphanumeric)
+                    }
+                } || after.starts_with(char::is_alphanumeric)
+                    && text.ends_with(char::is_alphanumeric);
+                if joined || markers.iter().any(|(a, b)| at < *b && end > *a) {
+                    continue;
+                }
+                let filler = if text.len() >= "[REDACTED]".len() {
+                    format!("{:*<1$}", "[REDACTED]", text.len())
+                } else {
+                    "*".repeat(text.len())
+                };
+                // Emptied or rotated since it was read: the next look finds what is there then.
+                let mut there = vec![0; text.len()];
+                let start = std::io::SeekFrom::Start(at as u64);
+                let same = file
+                    .seek(start)
+                    .and_then(|_| file.read_exact(&mut there))
+                    .is_ok();
+                if same && there == text.as_bytes() {
+                    file.seek(start)
+                        .and_then(|_| file.write_all(filler.as_bytes()))
+                        .map_err(failed)?;
+                    changed = true;
+                }
+            }
+        }
     }
-    checkpoint()
+    if changed {
+        file.sync_all().map_err(failed)?;
+    }
+    Ok(())
+}
+
+fn item_of(marker: &str) -> Option<&str> {
+    marker.strip_prefix("[REDACTED:")?.strip_suffix(']')
 }
 
 impl ArcStore {
@@ -497,14 +728,12 @@ impl ArcStore {
         Ok(())
     }
 
-    /// Call only after the vault has confirmed `value`. The reference contains no secret.
-    /// Failure never removes the vault copy, and the write filter remains installed for retry.
-    pub fn keep_chat_secret(&self, item: &str, value: &str) -> Result<()> {
-        let _backups = crate::backup::lock_backups();
-        let mut conn = self.lock_conn();
+    /// Call only after the vault has confirmed `value`. From here on new text is stored without it;
+    /// [`Self::recheck_chat_secrets`] hides what is stored already. The reference holds no secret.
+    pub fn refer_to_chat_secret(&self, item: &str, value: &str) -> Result<()> {
         self.register_chat_secret(item, value)?;
         // `cleaned` is added only once every copy is gone, so a restart knows to finish the rest.
-        conn.execute(
+        self.lock_conn().execute(
             "INSERT INTO runtime_blobs(key,body) VALUES(?1,?2) \
              ON CONFLICT(key) DO UPDATE SET body=excluded.body,generation=generation+1",
             params![
@@ -512,60 +741,110 @@ impl ArcStore {
                 json!({"item":item}).to_string()
             ],
         )?;
-        self.clean(&mut conn)
+        Ok(())
     }
 
-    /// After values are loaded again: hides what was stored while they weren't, and finishes a
-    /// cleanup that stopped part way. Reads first, on its own connection, so a large clean
-    /// store keeps working meanwhile.
-    pub fn recheck_chat_secrets(&self) -> Result<()> {
-        let reader = Connection::open(self.path())?;
-        reader.busy_timeout(crate::store::SQLITE_BUSY_TIMEOUT)?;
-        install(&reader, &self.chat_secrets)?;
-        let mut unfinished = false;
-        for item in self.loaded_items() {
-            unfinished |= reader.query_row(
+    /// Both steps. Failure never removes the vault copy, and new text stays hidden.
+    pub fn keep_chat_secret(&self, item: &str, value: &str) -> Result<()> {
+        self.refer_to_chat_secret(item, value)?;
+        self.clean()
+    }
+
+    /// The reference under which `value` is already loaded.
+    pub fn chat_secret_item(&self, value: &str) -> Option<String> {
+        let values = self
+            .chat_secrets
+            .values
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (_, marker) = values.iter().find(|(known, _)| known == value)?;
+        item_of(marker).map(str::to_owned)
+    }
+
+    /// Whether a loaded secret's stored copies aren't all hidden yet.
+    pub fn chat_cleanup_unfinished(&self) -> Result<bool> {
+        let conn = self.lock_conn();
+        for item in self.loaded_chat_items() {
+            if conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM runtime_blobs WHERE key=?1 \
                  AND json_extract(body,'$.cleaned') IS NULL)",
                 [format!("chat-secret:{item}")],
-                |row| row.get::<_, bool>(0),
-            )?;
+                |row| row.get(0),
+            )? {
+                return Ok(true);
+            }
         }
-        let wanted = unfinished || holds_any(&reader)?;
-        drop(reader);
-        if !wanted {
-            return Ok(());
-        }
-        let _backups = crate::backup::lock_backups();
-        self.clean(&mut self.lock_conn())
+        Ok(false)
     }
 
-    fn loaded_items(&self) -> Vec<String> {
+    /// Hides what was stored before a value was loaded, and finishes a cleanup that stopped part
+    /// way. Nothing waits for it: it reads on its own connection and locks only to change a row
+    /// or swap a file.
+    pub fn recheck_chat_secrets(&self) -> Result<()> {
+        if self.chat_cleanup_unfinished()? || holds_any(&self.cleaner()?)? {
+            self.clean()
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn loaded_chat_items(&self) -> Vec<String> {
         self.chat_secrets
             .values
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter_map(|(_, marker)| marker.strip_prefix("[REDACTED:")?.strip_suffix(']'))
-            .map(str::to_owned)
+            .filter_map(|(_, marker)| item_of(marker).map(str::to_owned))
             .collect()
     }
 
-    fn clean(&self, conn: &mut Connection) -> Result<()> {
-        secure_index(conn)?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        scrub(&tx)?;
-        tx.commit()?;
-        erase_free_pages(conn)?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        self.scrub_chat_files()?;
-        for item in self.loaded_items() {
-            tx.execute(
+    fn cleaner(&self) -> Result<Connection> {
+        let conn = Connection::open(self.path())?;
+        conn.busy_timeout(crate::store::SQLITE_BUSY_TIMEOUT)?;
+        install(&conn, &self.chat_secrets)?;
+        Ok(conn)
+    }
+
+    fn clean(&self) -> Result<()> {
+        let _one = CLEANING.lock().unwrap_or_else(PoisonError::into_inner);
+        // One that comes in from here on isn't marked below, so it gets a cleanup of its own.
+        let items = self.loaded_chat_items();
+        let values = self
+            .chat_secrets
+            .values
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut conn = self.cleaner()?;
+        // Done before or not, it isn't again until this has got through everything.
+        for item in &items {
+            conn.execute(
+                "UPDATE runtime_blobs SET body=json_remove(body,'$.cleaned') \
+                 WHERE key=?1 AND json_extract(body,'$.cleaned') IS NOT NULL",
+                [format!("chat-secret:{item}")],
+            )?;
+        }
+        secure_index(&conn)?;
+        scrub(&mut conn)?;
+        // A backup that began before this has an old copy. It is in the folder once this is free.
+        drop(crate::backup::lock_backups());
+        {
+            // Only a rewrite keeps the store this long, and callers then wait instead of failing.
+            let file = live_file(self.path())?;
+            let rewrites = !marked(&conn, PAGES_CLEAN)? && {
+                checkpoint(&conn)?;
+                bytes_hold(self.path(), file, &values)?
+            };
+            let _store = rewrites.then(|| self.lock_conn());
+            erase_free_pages(&conn, self.path(), file, &values)?;
+        }
+        self.scrub_chat_files(&mut conn)?;
+        for item in items {
+            conn.execute(
                 "UPDATE runtime_blobs SET body=json_set(body,'$.cleaned',1) WHERE key=?1",
                 [format!("chat-secret:{item}")],
             )?;
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -610,200 +889,253 @@ impl ArcStore {
             .collect::<std::result::Result<_, _>>()?)
     }
 
-    fn scrub_chat_files(&self) -> Result<()> {
+    fn scrub_chat_files(&self, conn: &mut Connection) -> Result<()> {
         let state = self.path().parent().ok_or_else(|| ArcError::Invalid {
             what: "chat secret cleanup",
             detail: "the database has no state directory".into(),
         })?;
-        self.scrub_chat_directory(state, None)?;
+        // One file that can't be cleaned doesn't keep the others from it.
+        let mut first = self.scrub_chat_directory(conn, state, None);
         if let Some(bundle) = state.parent() {
-            for relative in ["arc", "desk", "friends", "_impressions"] {
+            for relative in ["arc", "desk", "friends", "_impressions", "psyche", "habits"] {
                 let copies = bundle.join(relative);
                 match std::fs::symlink_metadata(&copies) {
-                    Ok(m) if m.is_dir() => self.scrub_chat_directory(&copies, None)?,
+                    Ok(m) if m.is_dir() => {
+                        first = first.and(self.scrub_chat_directory(conn, &copies, None));
+                    }
                     Ok(_) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(io_err(&copies, e)),
                 }
             }
-            self.scrub_chat_directory(bundle, Some("cares.md"))?;
+            first = first.and(self.scrub_chat_directory(conn, bundle, Some("cares.md")));
         }
-        Ok(())
+        first
     }
 
-    fn scrub_chat_directory(&self, dir: &Path, only: Option<&str>) -> Result<()> {
-        let mut wal = self.path().as_os_str().to_owned();
-        wal.push("-wal");
-        let mut shm = self.path().as_os_str().to_owned();
-        shm.push("-shm");
-        for entry in std::fs::read_dir(dir).map_err(|e| io_err(dir, e))? {
+    fn scrub_chat_directory(
+        &self,
+        conn: &mut Connection,
+        dir: &Path,
+        only: Option<&str>,
+    ) -> Result<()> {
+        let beside = |end: &str| {
+            let mut name = self.path().as_os_str().to_owned();
+            name.push(end);
+            PathBuf::from(name)
+        };
+        let live = [self.path().to_path_buf(), beside("-wal"), beside("-shm")];
+        let mut first = Ok(());
+        // The agent goes on working, so a folder or file can be gone by the time it is read.
+        let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+        let entries = match std::fs::read_dir(dir) {
+            Err(e) if gone(&e) => return Ok(()),
+            entries => entries.map_err(|e| io_err(dir, e))?,
+        };
+        for entry in entries {
             let entry = entry.map_err(|e| io_err(dir, e))?;
-            if only.is_some_and(|name| entry.file_name() != name) {
-                continue;
-            }
             let path = entry.path();
-            if path == self.path()
-                || path.as_os_str() == wal.as_os_str()
-                || path.as_os_str() == shm.as_os_str()
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Git's own files are compressed, so nothing could be found in them.
+            if only.is_some_and(|only| name != only)
+                || live.contains(&path)
+                || name.ends_with(".git")
             {
                 continue;
             }
-            if entry.file_name() == ".git" {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if self.hide_chat_text(&name)? != name {
-                return Err(ArcError::Invalid {
+            let kind = match entry.file_type() {
+                Err(e) if gone(&e) => continue,
+                kind => kind.map_err(|e| io_err(&path, e))?,
+            };
+            let named = if self.hide_chat_text(&name)? == name {
+                Ok(())
+            } else {
+                Err(ArcError::Invalid {
                     what: "chat secret cleanup",
                     detail: "a stored filename contains the secret; the vault copy is safe, but rename the file before retrying cleanup".into(),
+                })
+            };
+            let cleaned = if kind.is_dir() {
+                self.scrub_chat_directory(conn, &path, None)
+            } else if !kind.is_file() || crate::store::not_live_db(&path).is_err() {
+                Ok(())
+            } else if path.extension().is_some_and(|e| e == "db")
+                && path.parent() == Some(self.backups_dir().as_path())
+            {
+                self.scrub_chat_backup(&path)
+            } else {
+                self.scrub_chat_file(conn, &path)
+            };
+            let cleaned = if path.symlink_metadata().is_err_and(|e| gone(&e)) {
+                Ok(())
+            } else {
+                cleaned
+            };
+            first = first.and(named).and(cleaned);
+        }
+        first
+    }
+
+    fn scrub_chat_backup(&self, path: &Path) -> Result<()> {
+        let values = self
+            .chat_secrets
+            .values
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        // Closed after the connection, whose locks that drops.
+        let file = std::fs::File::open(path).map_err(|e| io_err(path, e))?;
+        // Never made again when it has been pruned meanwhile.
+        let existing = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+        let _backups = crate::backup::lock_backups();
+        let mut conn = Connection::open_with_flags(path, existing)?;
+        install(&conn, &self.chat_secrets)?;
+        secure_index(&conn)?;
+        scrub(&mut conn)?;
+        erase_free_pages(&conn, path, &file, &values)
+    }
+
+    /// Reads without a lock. Only a file that changes is read again and swapped under the write
+    /// lock that [`with_hidden_history`] takes too, so neither puts the other's text back.
+    fn scrub_chat_file(&self, conn: &mut Connection, path: &Path) -> Result<()> {
+        let values = self
+            .chat_secrets
+            .values
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if !file_may_hold(path, &values)? {
+            return Ok(());
+        }
+        if path.extension().is_some_and(|e| e == "log") {
+            blank_in_place(path, &values)?;
+            let bytes = std::fs::read(path).map_err(|e| io_err(path, e))?;
+            return match hidden_file(bytes, &values)? {
+                None => Ok(()),
+                Some(_) => Err(ArcError::Invalid {
+                    what: "chat secret cleanup",
+                    detail: "a log still holds a copy that can't be blanked in place".into(),
+                }),
+            };
+        }
+        let bytes = std::fs::read(path).map_err(|e| io_err(path, e))?;
+        if hidden_file(bytes, &values)?.is_none() {
+            return Ok(());
+        }
+        let dir = path.parent().unwrap_or(path);
+        let fence = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let bytes = std::fs::read(path).map_err(|e| io_err(path, e))?;
+        if let Some(hidden) = hidden_file(bytes.clone(), &values)? {
+            let mut new = tempfile::NamedTempFile::new_in(dir).map_err(|e| io_err(dir, e))?;
+            new.write_all(&hidden).map_err(|e| io_err(path, e))?;
+            std::fs::metadata(path)
+                .and_then(|old| new.as_file().set_permissions(old.permissions()))
+                .map_err(|e| io_err(path, e))?;
+            new.as_file().sync_all().map_err(|e| io_err(path, e))?;
+            // An editor doesn't take the lock.
+            if std::fs::read(path).map_err(|e| io_err(path, e))? != bytes {
+                return Err(ArcError::Invalid {
+                    what: "chat secret cleanup",
+                    detail: "a file changed while it was being cleaned; it is tried again later"
+                        .into(),
                 });
             }
-            let kind = entry.file_type().map_err(|e| io_err(&path, e))?;
-            if kind.is_dir() {
-                self.scrub_chat_directory(&path, None)?;
-            } else if kind.is_file() && path != self.path() {
-                let extension = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or_default();
-                if extension == "db" && path.parent() == Some(self.backups_dir().as_path()) {
-                    let mut conn = Connection::open(&path)?;
-                    install(&conn, &self.chat_secrets)?;
-                    secure_index(&conn)?;
-                    let tx = conn.transaction()?;
-                    scrub(&tx)?;
-                    tx.commit()?;
-                    erase_free_pages(&conn)?;
-                } else {
-                    let values = self
-                        .chat_secrets
-                        .values
-                        .read()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    let bytes = std::fs::read(&path).map_err(|e| io_err(&path, e))?;
-                    let utf16 = bytes.starts_with(&[255, 254]) || bytes.starts_with(&[254, 255]);
-                    let little = bytes.starts_with(&[255, 254]);
-                    if !utf16
-                        && values.iter().any(|(secret, _)| {
-                            [true, false].iter().any(|little| {
-                                let encoded: Vec<u8> = secret
-                                    .encode_utf16()
-                                    .flat_map(|unit| {
-                                        if *little {
-                                            unit.to_le_bytes()
-                                        } else {
-                                            unit.to_be_bytes()
-                                        }
-                                    })
-                                    .collect();
-                                bytes.windows(encoded.len()).any(|part| part == encoded)
-                            })
-                        })
-                    {
-                        return Err(ArcError::Invalid {
-                            what: "chat secret cleanup",
-                            detail: "an encoded stored copy has no text encoding marker; the vault copy is safe but this file still needs cleanup".into(),
-                        });
-                    }
-                    if !utf16
-                        && bytes
-                            .iter()
-                            .any(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n' | b'\r'))
-                    {
-                        if values.iter().any(|(secret, _)| {
-                            bytes
-                                .windows(secret.len())
-                                .any(|part| part == secret.as_bytes())
-                        }) {
-                            return Err(ArcError::Invalid {
-                                what: "chat secret cleanup",
-                                detail: "a binary stored copy contains the secret; the vault copy is safe but the binary still needs cleanup".into(),
-                            });
-                        }
-                        continue;
-                    }
-                    let text = if utf16 {
-                        if bytes.len() % 2 != 0 {
-                            return Err(ArcError::Invalid {
-                                what: "chat secret cleanup",
-                                detail: "an owned UTF-16 file is malformed; cleanup is incomplete"
-                                    .into(),
-                            });
-                        }
-                        let units: Vec<_> = bytes[2..]
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|p| {
-                                if little {
-                                    u16::from_le_bytes([p[0], p[1]])
-                                } else {
-                                    u16::from_be_bytes([p[0], p[1]])
-                                }
-                            })
-                            .collect();
-                        String::from_utf16(&units).map_err(|_| ArcError::Invalid {
-                            what: "chat secret cleanup",
-                            detail: "an owned UTF-16 file is malformed; cleanup is incomplete"
-                                .into(),
-                        })?
-                    } else {
-                        match String::from_utf8(bytes) {
-                            Ok(text) => text,
-                            Err(error) => {
-                                if values.iter().any(|(secret, _)| {
-                                    error
-                                        .as_bytes()
-                                        .windows(secret.len())
-                                        .any(|part| part == secret.as_bytes())
-                                }) {
-                                    return Err(ArcError::Invalid {
-                                    what: "chat secret cleanup",
-                                    detail: "a binary stored copy contains the secret; the vault copy is safe but the binary still needs cleanup".into(),
-                                });
-                                }
-                                continue;
-                            }
-                        }
-                    };
-                    // A file BOM is encoding, unless a confirmed value begins here.
-                    let hidden = if !utf16
-                        && let Some(content) = text.strip_prefix('\u{feff}')
-                        && !values.iter().any(|(secret, _)| text.starts_with(secret))
-                    {
-                        format!("\u{feff}{}", hide(content, &values)?)
-                    } else {
-                        hide(&text, &values)?
-                    };
-                    if hidden != text {
-                        let mut tmp =
-                            tempfile::NamedTempFile::new_in(dir).map_err(|e| io_err(dir, e))?;
-                        let encoded = if utf16 {
-                            let mut bytes = if little {
-                                vec![255, 254]
-                            } else {
-                                vec![254, 255]
-                            };
-                            for unit in hidden.encode_utf16() {
-                                bytes.extend(if little {
-                                    unit.to_le_bytes()
-                                } else {
-                                    unit.to_be_bytes()
-                                });
-                            }
-                            bytes
-                        } else {
-                            hidden.into_bytes()
-                        };
-                        tmp.write_all(&encoded).map_err(|e| io_err(&path, e))?;
-                        tmp.as_file().sync_all().map_err(|e| io_err(&path, e))?;
-                        tmp.persist(&path).map_err(|e| io_err(&path, e.error))?;
-                    }
-                }
-            }
+            new.persist(path).map_err(|e| io_err(path, e.error))?;
         }
+        fence.commit()?;
         Ok(())
     }
+}
+
+/// What a file becomes with every value hidden, or `None` when it has none.
+fn hidden_file(bytes: Vec<u8>, values: &[(String, String)]) -> Result<Option<Vec<u8>>> {
+    let unclean = |detail: &str| ArcError::Invalid {
+        what: "chat secret cleanup",
+        detail: detail.into(),
+    };
+    const BINARY: &str = "a binary stored copy contains the secret; the vault copy is safe but the binary still needs cleanup";
+    const MALFORMED: &str = "an owned UTF-16 file is malformed; cleanup is incomplete";
+    let has = |bytes: &[u8], part: &[u8]| memchr::memmem::find(bytes, part).is_some();
+    let little = bytes.starts_with(&[255, 254]);
+    let wide = little || bytes.starts_with(&[254, 255]);
+    if !wide
+        && values.iter().any(|(secret, _)| {
+            has(&bytes, &utf16(secret, u16::to_le_bytes))
+                || has(&bytes, &utf16(secret, u16::to_be_bytes))
+        })
+    {
+        return Err(unclean(
+            "an encoded stored copy has no text encoding marker; the vault copy is safe but this file still needs cleanup",
+        ));
+    }
+    let binary = |bytes: &[u8]| {
+        if values
+            .iter()
+            .any(|(secret, _)| has(bytes, secret.as_bytes()))
+        {
+            return Err(unclean(BINARY));
+        }
+        Ok(None)
+    };
+    if !wide
+        && bytes
+            .iter()
+            .any(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n' | b'\r'))
+    {
+        return binary(&bytes);
+    }
+    let text = if wide {
+        if !bytes.len().is_multiple_of(2) {
+            return Err(unclean(MALFORMED));
+        }
+        let units: Vec<_> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| {
+                if little {
+                    u16::from_le_bytes(*p)
+                } else {
+                    u16::from_be_bytes(*p)
+                }
+            })
+            .collect();
+        String::from_utf16(&units).map_err(|_| unclean(MALFORMED))?
+    } else {
+        match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => return binary(error.as_bytes()),
+        }
+    };
+    // A file BOM is encoding, unless a confirmed value begins here.
+    let hidden = if !wide
+        && let Some(content) = text.strip_prefix('\u{feff}')
+        && !values.iter().any(|(secret, _)| text.starts_with(secret))
+    {
+        format!("\u{feff}{}", hide(content, values)?)
+    } else {
+        hide(&text, values)?
+    };
+    if hidden != text {
+        return Ok(Some(if wide {
+            let mut bytes = if little {
+                vec![255, 254]
+            } else {
+                vec![254, 255]
+            };
+            for unit in hidden.encode_utf16() {
+                bytes.extend(if little {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                });
+            }
+            bytes
+        } else {
+            hidden.into_bytes()
+        }));
+    }
+    Ok(None)
 }
 
 /// The history mirror and its temporary file hold the read fence until publication, so capture
@@ -813,7 +1145,6 @@ pub fn with_hidden_history<T>(
     text: &str,
     write: impl FnOnce(&str) -> T,
 ) -> Result<T> {
-    let _backups = crate::backup::lock_backups();
     let secrets = shared(&state.join("ouro.db"));
     if !state.join("ouro.db").is_file() {
         let values = secrets
@@ -1048,5 +1379,58 @@ mod tests {
                 .to_string()
                 .contains("filename")
         );
+    }
+
+    #[test]
+    fn a_running_job_keeps_writing_to_its_log_after_the_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let secret = format!("fixture\"{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+        let job = dir.path().join("state").join("jobs").join("1");
+        std::fs::create_dir_all(&job).unwrap();
+        let log = job.join("out.log");
+        let mut running = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        writeln!(running, "{}", json!({"text":format!("a\n{secret}")})).unwrap();
+        writeln!(running, "plain \u{201c}{secret}\u{201d}").unwrap();
+        store
+            .keep_chat_secret("chat-secrets/synthetic", &secret)
+            .unwrap();
+        writeln!(running, "still here").unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(!text.contains(&secret[8..]), "the log kept the original");
+        assert!(text.contains("plain \u{201c}[REDACTED]") && text.ends_with("still here\n"));
+    }
+
+    #[test]
+    fn the_store_takes_writes_while_files_are_being_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let secret = format!("fixture-{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+        store
+            .put_record("notes", "early", &json!({"text":secret}))
+            .unwrap();
+        // A backup under way holds the cleanup up.
+        let backup = crate::backup::lock_backups();
+        std::thread::scope(|scope| {
+            let clean = scope.spawn(|| store.keep_chat_secret("chat-secrets/synthetic", &secret));
+            while store.loaded_chat_items().is_empty() {
+                std::thread::yield_now();
+            }
+            store
+                .put_record("notes", "late", &json!({"text":secret}))
+                .unwrap();
+            assert!(store.chat_cleanup_unfinished().unwrap());
+            drop(backup);
+            clean.join().unwrap().unwrap();
+        });
+        assert!(!store.chat_cleanup_unfinished().unwrap());
+        for id in ["early", "late"] {
+            let note = store.get_record("notes", id).unwrap().unwrap();
+            assert_eq!(note.body["text"], "[REDACTED:chat-secrets/synthetic]");
+        }
     }
 }

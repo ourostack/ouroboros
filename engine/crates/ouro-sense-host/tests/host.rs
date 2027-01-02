@@ -50,6 +50,13 @@ impl ouro_sense_host::chat_secrets::ChatSecretVault for ChatVault {
     }
 }
 
+/// The message is taken before its older copies are hidden.
+fn older_copies_hidden(store: &ouro_arc::ArcStore) {
+    wait_for("the older copies hidden", || {
+        !store.chat_cleanup_unfinished().unwrap()
+    });
+}
+
 fn nowhere(dir: &Path, secret: &str) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -95,6 +102,7 @@ fn a_pasted_key_is_nowhere_in_the_store_a_minute_later() {
     assert_eq!(vault.saved.lock().unwrap().len(), 1);
     assert!(vault.saved.lock().unwrap().values().any(|v| v == &secret));
     clock.advance(60_000);
+    older_copies_hidden(&rig.store);
     let backup = rig.store.online_backup_at(1, 61_000).unwrap();
     let bytes = std::fs::read(&backup.backup.path).unwrap();
     client.shutdown();
@@ -104,6 +112,7 @@ fn a_pasted_key_is_nowhere_in_the_store_a_minute_later() {
             .any(|part| part == secret.as_bytes()),
         "a confirmed vaulted key remains readable in an agent-managed backup"
     );
+    older_copies_hidden(&rig.store);
     nowhere(&rig.dir.path().join("state"), &secret);
 }
 
@@ -211,6 +220,8 @@ fn a_restart_while_the_vault_is_down_still_takes_messages_and_hides_them_once_it
     );
     config.chat_vault = Some(vault.clone());
     config.chat_vault_retry = Duration::from_millis(20);
+    let blocked = dir.path().join("state").join("copy.bin");
+    std::fs::write(&blocked, format!("\0{secret}")).unwrap();
     let host = ouro_sense_host::host::Host::new(ouro_sense_host::host::HostParts {
         config,
         store: store.clone(),
@@ -227,6 +238,12 @@ fn a_restart_while_the_vault_is_down_still_takes_messages_and_hides_them_once_it
     vault.unavailable.store(false, Ordering::SeqCst);
     wait_for("the value hidden after the vault answered", || {
         text() != secret.as_str()
+    });
+    let brief = dir.path().join("state").join("brief.md");
+    std::fs::write(&brief, &secret).unwrap();
+    std::fs::remove_file(&blocked).unwrap();
+    wait_for("the cleanup tried again after it failed", || {
+        std::fs::read_to_string(&brief).unwrap() != secret
     });
     drop(host);
 }
@@ -283,7 +300,7 @@ fn ordinary_identifiers_are_not_saved_or_hidden_and_a_stranger_cannot_fill_the_v
     let rig = rig_with(echo_runner(), |c| c.chat_vault = Some(fake));
     let order = ouro_core::random_hex(&ouro_core::OsRng, 24);
     let ordinary = format!(
-        "Order {order}; commit {}",
+        "Order {order}; bearer authentication on https://example.com/?key=1; commit {}",
         ouro_core::random_hex(&ouro_core::OsRng, 20)
     );
     let (client, rec) = connected(&rig, text_caps());
@@ -331,6 +348,7 @@ fn quote_and_image_text_metadata_are_captured_before_the_quote_is_cut() {
     wait_for("custody reply", || rec.texts() == ["saved"]);
     assert!(rig.host.wait_idle(T));
     assert!(vault.saved.lock().unwrap().values().any(|v| v == &secret));
+    older_copies_hidden(&rig.store);
     nowhere(&rig.dir.path().join("state"), &secret);
     client.shutdown();
 }
@@ -665,6 +683,7 @@ fn chat_custody_hides_quotes_before_cutting_actual_requests_into_history() {
                     .contains(prefix),
                 "the cropped original quote remained in reopened history"
             );
+            older_copies_hidden(&rig.store);
             nowhere(&rig.dir.path().join("state"), prefix);
             client.shutdown();
         }
@@ -769,6 +788,7 @@ fn chat_custody_preserves_live_quote_use_and_reply_routing() {
         });
         assert!(rig.host.wait_idle(T));
         if shaped {
+            older_copies_hidden(&rig.store);
             nowhere(&rig.dir.path().join("state"), &secret);
         }
         client.shutdown();

@@ -100,10 +100,26 @@ pub(super) fn run(
         Some(host) => host.chat_secret_vault(),
         None => vault(bundle),
     };
+    // The host tries again until every copy is hidden.
+    let unfinished = || {
+        if let Some(host) = host {
+            host.restore_chat_secrets();
+        }
+    };
     let field = |name: &str| input[name].as_str().filter(|text| !text.is_empty());
     match (field("secret"), field("item")) {
         (Some(secret), None) => {
-            ouro_sense_host::chat_secrets::keep(store, redactor, vault.as_deref(), secret, cancel)
+            let kept = ouro_sense_host::chat_secrets::keep(
+                store,
+                redactor,
+                vault.as_deref(),
+                secret,
+                cancel,
+            );
+            if store.chat_cleanup_unfinished().unwrap_or(true) {
+                unfinished();
+            }
+            kept
         }
         (None, Some(item)) if item.starts_with("chat-secrets/") => {
             let vault = vault
@@ -137,6 +153,9 @@ pub(super) fn run(
                     ),
                 ),
             };
+            if !hidden {
+                unfinished();
+            }
             Ok(json!({"item":item,"secret":secret,"hidden":hidden,"note":note}).to_string())
         }
         _ => Err("pass either exactly `secret`, or one `chat-secrets/` reference in `item`".into()),
