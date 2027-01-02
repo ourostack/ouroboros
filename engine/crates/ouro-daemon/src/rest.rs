@@ -1,4 +1,4 @@
-//! A per-turn tool: only the host can supply a tapback's chat, or the call to hang up.
+//! A per-turn tool: only the host can supply rest's chat or the call to hang up.
 
 use crate::proprioception::room_left::CanWait;
 use crate::{
@@ -275,6 +275,9 @@ impl Rest {
         error: bool,
         live: Option<(&ToolContext, &str)>,
     ) {
+        if !ouro_core::waiting::sends_message(input) || tools::tapback(input).is_err() {
+            return;
+        }
         let (Some(chat), Ok(to)) = (&self.reply, tools::destination(input)) else {
             return;
         };
@@ -612,13 +615,11 @@ impl ToolExecutor for Rest {
             why => format!("rested: {why}"),
         };
         let mut receipt = json!({"session":ctx.session_id, "reason":reason});
-        let react = &call.input["react"];
-        if !react.is_null() && react.as_str().is_none_or(|name| !name.trim().is_empty()) {
-            let Some(name) = react.as_str().map(str::trim).filter(|s| s.len() <= 64) else {
-                return ToolOutcome::error(
-                    "Use a short reaction name such as heart, or omit react.",
-                );
-            };
+        let react = match tools::reaction_name(&call.input["react"]) {
+            Ok(name) => name,
+            Err(why) => return ToolOutcome::error(why),
+        };
+        if let Some(name) = react {
             receipt["react"] = json!(self.redactor.redact(name));
             match self.react(name, &call.input["react_to"], ctx.trust) {
                 Ok(id) => {

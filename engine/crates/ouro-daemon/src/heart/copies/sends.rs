@@ -13,7 +13,7 @@
 use super::calls::is_abroad;
 use super::{Copies, MINUTE, NOTE_WINDOW, NoReceipt, Note, lock, same_chat, same_session};
 use crate::hands::outbound_record::{is_unconfirmed, sent_text};
-use crate::hands::tools::{in_chat, sent_whole, text_only};
+use crate::hands::tools::{Tapback, in_chat, sent_whole, text_only};
 use crate::proprioception::{now_board::sender_of, receipts::RAN_MARK};
 use ouro_arc::{SideEffectRecord, SideEffectStatus, TurnStatus};
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -75,15 +75,30 @@ fn digest(said: &str) -> String {
 /// How a send went, as the journal has it.
 fn went(row: &SideEffectRecord) -> &'static str {
     match row.status {
-        // The other machine gave it to a turn to say, which is no proof it was said.
-        SideEffectStatus::Receipt if row.receipt.as_ref().is_some_and(only_handed) => UNKNOWN,
-        SideEffectStatus::Receipt if row.receipt.as_ref().is_some_and(is_unconfirmed) => {
-            UNCONFIRMED
-        }
         SideEffectStatus::Attempted => TRYING,
-        SideEffectStatus::Receipt => SENT,
+        SideEffectStatus::Receipt => row.receipt.as_ref().map_or(UNKNOWN, |receipt| {
+            receipt_state(receipt, &row.idempotency_key)
+        }),
         SideEffectStatus::Cleared => NOT_SENT,
         SideEffectStatus::Unknown => UNKNOWN,
+    }
+}
+
+fn receipt_state(receipt: &Value, key: &str) -> &'static str {
+    if receipt.is_null() || only_handed(receipt) {
+        UNKNOWN
+    } else if key.ends_with(Tapback::KEY_SUFFIX) && receipt["text_refused"] == true {
+        NOT_SENT
+    } else if key.ends_with(Tapback::KEY_SUFFIX) && receipt["queued"] == true {
+        TRYING
+    } else if key.ends_with(Tapback::KEY_SUFFIX)
+        && (receipt["text_error"].is_string() || receipt["delivered"] == false)
+    {
+        UNKNOWN
+    } else if is_unconfirmed(receipt) {
+        UNCONFIRMED
+    } else {
+        SENT
     }
 }
 
@@ -194,14 +209,7 @@ impl Copies {
             Err(_) => Value::Null,
         };
         if let Some(send) = lock(&self.state).sending.get_mut(key) {
-            send.state = if receipt.is_null() || only_handed(&receipt) {
-                UNKNOWN
-            } else if receipt["confirmed"] == false {
-                UNCONFIRMED
-            } else {
-                SENT
-            }
-            .into();
+            send.state = receipt_state(&receipt, key).into();
             send.left_files(&receipt["message_id"]);
         }
         self.kick();
@@ -423,6 +431,18 @@ impl Copies {
         to: &str,
         said: &str,
     ) -> Option<SentElsewhere> {
+        self.sent_elsewhere_skipping(session, guest, sense, to, said, None)
+    }
+
+    pub(crate) fn sent_elsewhere_skipping(
+        &self,
+        session: &str,
+        guest: bool,
+        sense: &str,
+        to: &str,
+        said: &str,
+        pending: Option<&str>,
+    ) -> Option<SentElsewhere> {
         let now = self.clock.now_ms();
         let said = digest(said);
         let state = lock(&self.state);
@@ -432,6 +452,8 @@ impl Copies {
             let there: Vec<&Sent> = (peer.note.sends.iter().flatten())
                 .filter(|s| {
                     s.sense == sense
+                        && !(pending == Some(s.key.as_str())
+                            && matches!(s.state.as_str(), PLANNED | TRYING))
                         && same_chat(&s.to) == same_chat(to)
                         && now.saturating_sub(s.at_ms) < NOTE_WINDOW
                         && (s.open() && self.settled(&state, &peer.note.machine, s).is_none()

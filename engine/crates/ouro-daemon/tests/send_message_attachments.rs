@@ -1,6 +1,6 @@
-//! `send_message` sends files. A Family turn attaches local files its shell may read; the sense
-//! gets the host's staged copy; the receipt lists each file; and the conversation's history
-//! names them without holding them.
+//! `send_message` sends tapbacks and files. A tapback is not a text delivery. A Family turn
+//! attaches local files its shell may read; the sense gets the host's staged copy; the receipt
+//! lists each file; and the conversation's history names them without holding them.
 
 use ouro_core::{ModelExecutor, Trust};
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest, build_sense_host, ensure_sense_token};
@@ -8,8 +8,8 @@ use ouro_mind::LaneName;
 use ouro_sense_host::host::Host;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, DeliveryReceipt, NullSink, OutboundParams, RpcError, SenseClient,
-    SenseHandler,
+    Capabilities, ClientConfig, DeliveryReceipt, NullSink, OutboundParams, ReactionParams,
+    RpcError, SenseClient, SenseHandler,
 };
 use sense_a2a::{A2AConfig, A2AIdentity, A2ASense, MemorySeenLedger, PeerEndpoint};
 use serde_json::{Value, json};
@@ -33,7 +33,10 @@ fn write(root: &Path, rel: &str, bytes: &[u8]) -> PathBuf {
 #[derive(Default)]
 struct Phone {
     sent: Mutex<Vec<OutboundParams>>,
+    reactions: Mutex<Vec<ReactionParams>>,
     lose_receipt: AtomicBool,
+    refuse_text: AtomicBool,
+    lose_reaction: AtomicBool,
 }
 
 impl SenseHandler for Phone {
@@ -41,6 +44,9 @@ impl SenseHandler for Phone {
         let mut sent = self.sent.lock().unwrap();
         let parts = params.attachments.len() + usize::from(!params.text.trim().is_empty());
         sent.push(params);
+        if self.refuse_text.load(Ordering::SeqCst) {
+            return Err(RpcError::new(ouro_sense_sdk::code::TERMINAL, "refused").nothing_sent());
+        }
         if self.lose_receipt.load(Ordering::SeqCst) {
             return Err(RpcError::new(
                 ouro_sense_sdk::code::INTERNAL_ERROR,
@@ -55,9 +61,24 @@ impl SenseHandler for Phone {
                 .collect(),
         })
     }
+
+    fn reaction(&self, params: ReactionParams) -> Result<DeliveryReceipt, RpcError> {
+        self.reactions.lock().unwrap().push(params);
+        if self.lose_reaction.load(Ordering::SeqCst) {
+            return Err(RpcError::new(
+                ouro_sense_sdk::code::INTERNAL_ERROR,
+                "no receipt",
+            ));
+        }
+        Ok(DeliveryReceipt {
+            external_message_id: "tapback".into(),
+            delivered_at: 1_000,
+            other_message_ids: vec![],
+        })
+    }
 }
 
-fn connect(host: &Host, token: &str, phone: Arc<Phone>) -> SenseClient {
+fn connect(host: &Host, token: &str, phone: Arc<Phone>, reactions: bool) -> SenseClient {
     let host = host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (plugin_end, host_end) = duplex();
@@ -67,6 +88,7 @@ fn connect(host: &Host, token: &str, phone: Arc<Phone>) -> SenseClient {
     };
     let caps = Capabilities {
         media_upload: true,
+        reactions,
         ..Capabilities::default()
     };
     let plugin = SenseClient::start(
@@ -122,6 +144,19 @@ impl World {
         model: Arc<dyn ModelExecutor>,
         peer: Option<&str>,
     ) -> World {
+        Self::build_with_peer(clock, model, peer, true)
+    }
+
+    fn build(clock: Arc<dyn ouro_core::Clock>, reactions: bool) -> World {
+        Self::build_with_peer(clock, Arc::new(SyntheticModel), None, reactions)
+    }
+
+    fn build_with_peer(
+        clock: Arc<dyn ouro_core::Clock>,
+        model: Arc<dyn ModelExecutor>,
+        peer: Option<&str>,
+        reactions: bool,
+    ) -> World {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("companion.ouro");
         let mut agent = json!({
@@ -146,7 +181,7 @@ impl World {
         daemon.attach_sense_host(host.clone());
         let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
         let phone = Arc::new(Phone::default());
-        let plugin = connect(&host, &token, Arc::clone(&phone));
+        let plugin = connect(&host, &token, Arc::clone(&phone), reactions);
         World {
             _dir: dir,
             root,
@@ -274,6 +309,40 @@ impl Drop for World {
     }
 }
 
+#[test]
+fn a_local_reaction_only_refusal_is_recalled_after_reconnecting_with_support() {
+    use ouro_core::{ToolCall, ToolExecutor};
+    let mut w = World::build(Arc::new(ouro_core::SystemClock), false);
+    let host = w.daemon.sense_host().unwrap();
+    let tools = ouro_daemon::DaemonTools::new(w.root.clone(), w.daemon.clock())
+        .with_sense_host(Arc::new(Mutex::new(Some(host.clone()))))
+        .with_store(Arc::new(w.daemon.arc_store().unwrap()));
+    let mut ctx = ouro_mind::testing::tool_context();
+    ctx.action_key = Some("same-refusal".into());
+    let call = ToolCall {
+        id: "react".into(),
+        name: "send_message".into(),
+        input: json!({"sense":"imessage","conversation_id":CHAT,"react":"heart","react_to":"photo"}),
+    };
+    let first = tools.execute(&call, &ctx);
+    assert!(
+        first.is_error && first.content.contains("does not support reactions"),
+        "{}",
+        first.content
+    );
+    w.plugin.take().unwrap().shutdown();
+    let (_, token) = ensure_sense_token(&w.root, "imessage").unwrap();
+    w.plugin = Some(connect(&host, &token, w.phone.clone(), true));
+    let again = tools.execute(&call, &ctx);
+    assert!(
+        again.is_error && again.content.contains("does not support reactions"),
+        "{}",
+        again.content
+    );
+    assert!(w.phone.reactions.lock().unwrap().is_empty());
+    assert!(w.phone.sent.lock().unwrap().is_empty());
+}
+
 fn tool_results(v: &Value, out: &mut Vec<Outcome>) {
     match v {
         Value::Object(m) => {
@@ -327,8 +396,16 @@ fn a2a_send_message_puts_the_picture_in_the_peers_turn_or_reports_text_only() {
         let call = json!({
             "sense": "a2a", "conversation_id": b.did, "text": "Look at this pixel.",
             "attachments": [{"path": path}],
+            "react": "heart", "react_to": "photo",
         });
         let receipt = alice.send("owner", call).receipt();
+        assert_eq!(receipt["reacted"], false);
+        assert!(
+            receipt["reaction_error"]
+                .as_str()
+                .unwrap()
+                .contains("does not support reactions")
+        );
         assert!(bob.daemon.sense_host().unwrap().wait_idle(WAIT));
         let calls = receiver.requests();
         let blocks = &calls[0].messages.last().unwrap().content;
@@ -366,6 +443,461 @@ fn a2a_send_message_puts_the_picture_in_the_peers_turn_or_reports_text_only() {
         sender.stop();
         listener.stop();
     }
+}
+
+#[test]
+fn one_turn_answers_one_chat_and_reacts_twice_in_another() {
+    use ouro_core::{ContentBlock, ModelEvent, StopReason};
+    use ouro_mind::testing::ScriptedModel;
+    let w = World::new();
+    let req = ask("question", "Where is dinner?");
+    let model = ScriptedModel::new(Box::new(|_, step| {
+        if step == 0 {
+            let text = ModelEvent::Block(ContentBlock::tool_use(
+                "answer",
+                "send_message",
+                json!({"sense":"imessage","conversation_id":CHAT,"text":"At the club.","in_reply_to":"question"}),
+            ));
+            let reaction = |id: &str, name: &str| {
+                ModelEvent::Block(ContentBlock::tool_use(
+                    id,
+                    "send_message",
+                    json!({"sense":"imessage","conversation_id":"other-chat","react":name,"react_to":id}),
+                ))
+            };
+            return Ok(vec![
+                text,
+                reaction("photo", "heart"),
+                reaction("map", "thumbs_up"),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]);
+        }
+        Ok(vec![
+            ModelEvent::TextDelta("NO_REPLY".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+    }));
+    let report = w.daemon.run_turn(&req, &model).unwrap();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (&*sent[0].conversation_id, &*sent[0].text),
+        (CHAT, "At the club.")
+    );
+    assert_eq!(sent[0].in_reply_to.as_deref(), Some("question"));
+    let taps = w.phone.reactions.lock().unwrap();
+    let got: Vec<_> = taps
+        .iter()
+        .map(|tap| (&*tap.conversation_id, &*tap.target_external_id, &*tap.name))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("other-chat", "photo", "heart"),
+            ("other-chat", "map", "thumbs_up")
+        ]
+    );
+    assert_ne!(taps[0].idempotency_key, taps[1].idempotency_key);
+    assert_eq!(model.call_count(), 2);
+    println!(
+        "two chats: {got:?}; one text: {}; result: {}",
+        sent[0].text, report.text
+    );
+}
+
+#[test]
+fn two_tapbacks_in_one_turn_leave_the_answer_for_the_person() {
+    use ouro_core::{ContentBlock, ModelEvent, StopReason};
+    use ouro_mind::{prompt::turn_context_of, testing::ScriptedModel};
+    let w = World::new();
+    let req = ask("photo", "Where is dinner?");
+    let model = ScriptedModel::new(Box::new(|request, step| {
+        if step == 0 {
+            let tool = request
+                .tools
+                .iter()
+                .find(|tool| tool.name == "send_message")
+                .unwrap();
+            let fields = &tool.input_schema["properties"];
+            assert!(fields["react"].is_object() && fields["react_to"].is_object());
+            let context = request
+                .messages
+                .iter()
+                .rev()
+                .find_map(turn_context_of)
+                .unwrap();
+            let id = context
+                .lines()
+                .find_map(|l| l.strip_prefix("message_id: "))
+                .unwrap();
+            let heart = |target: &str| {
+                ModelEvent::Block(ContentBlock::tool_use(
+                    target,
+                    "send_message",
+                    json!({
+                        "sense":"imessage", "conversation_id":CHAT, "react":"heart", "react_to":target
+                    }),
+                ))
+            };
+            return Ok(vec![
+                heart(id),
+                heart("map"),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]);
+        }
+        Ok(vec![
+            ModelEvent::TextDelta("At the club.".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+    }));
+    let report = w.daemon.run_turn(&req, &model).unwrap();
+    let taps = w.phone.reactions.lock().unwrap();
+    let targets: Vec<_> = taps
+        .iter()
+        .map(|r| (&*r.conversation_id, &*r.target_external_id, &*r.name))
+        .collect();
+    println!(
+        "Tapbacks received: {targets:?}; final answer: {}",
+        report.text
+    );
+    assert_eq!(targets, [(CHAT, "photo", "heart"), (CHAT, "map", "heart")]);
+    assert_ne!(taps[0].idempotency_key, taps[1].idempotency_key);
+    assert!(w.sent().is_empty() && report.delivered.is_empty());
+    assert_eq!(model.call_count(), 2);
+    assert_eq!(report.text, "At the club.");
+}
+
+#[test]
+fn a_tapback_is_not_an_answer_or_an_unconfirmed_text() {
+    let w = World::new();
+    let tap =
+        json!({"sense":"imessage", "conversation_id":CHAT, "react":"heart", "react_to":"time"});
+    let refused =
+        json!({"sense":"imessage","conversation_id":CHAT,"text":"At seven.","react":"heart"});
+    let result = rest_after(&w, "time", "When is dinner?", vec![tap, refused]);
+    assert!(
+        result.contains("still owed") && result.contains("When is dinner?"),
+        "{result}"
+    );
+    assert_eq!(w.phone.reactions.lock().unwrap().len(), 1);
+    assert!(w.sent().is_empty());
+}
+
+#[test]
+fn retrying_a_tapback_never_toggles_it_or_repeats_the_text() {
+    use ouro_core::{ManualClock, ToolCall, ToolExecutor};
+    let w = World::new();
+    let tools = ouro_daemon::DaemonTools::new(w.root.clone(), Arc::new(ManualClock::new(1_000)))
+        .with_sense_host(Arc::new(Mutex::new(w.daemon.sense_host())));
+    let mut ctx = ouro_mind::testing::tool_context();
+    ctx.trust = Trust::Friend;
+    let send = |input: &Value| {
+        let call = ToolCall {
+            id: "same-id".into(),
+            name: "send_message".into(),
+            input: input.clone(),
+        };
+        let out = tools.execute(&call, &ctx);
+        println!("send_message: {}", out.content);
+        Outcome {
+            text: out.content,
+            error: out.is_error,
+        }
+    };
+    let mut tap = json!({"sense":"imessage", "conversation_id":format!("imessage:{CHAT}"),
+                         "react":"heart", "react_to":"photo", "text":"At seven.", "in_reply_to":"time"});
+    let first = send(&tap).receipt();
+    assert_eq!(first["reacted"], true);
+    assert_eq!(first["delivered"], true);
+    let again = send(&tap).receipt();
+    assert_eq!(again["reacted"], true);
+    assert_eq!(again["message_id"], first["message_id"]);
+    assert_eq!(again["replayed"], true);
+    tap["text"] = json!(" ");
+    tap["react_to"] = json!("map");
+    let only = send(&tap).receipt();
+    assert_eq!(only["reacted"], true);
+    assert_eq!(only["react_to"], "map");
+    assert_eq!(only["react"], "heart");
+    assert!(only.get("delivered").is_none() && only.get("message_id").is_none());
+    assert_eq!(send(&tap).receipt()["reacted"], true);
+    w.phone.lose_reaction.store(true, Ordering::SeqCst);
+    tap["react"] = json!("laugh");
+    for _ in 0..2 {
+        assert!(send(&tap).refusal().contains("unconfirmed"));
+    }
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].in_reply_to.as_deref(), Some("time"));
+    assert_eq!(sent[0].text, "At seven.");
+    let records = w.records(CHAT);
+    assert_eq!(records.len(), 1);
+    assert!(records[0].ends_with("] At seven."), "{records:?}");
+    let taps = w.phone.reactions.lock().unwrap();
+    let landed: Vec<_> = taps
+        .iter()
+        .map(|r| (&*r.target_external_id, &*r.name))
+        .collect();
+    println!(
+        "After retries: {} text, tapback attempts: {landed:?}",
+        sent.len()
+    );
+    assert_eq!(
+        landed,
+        [("photo", "heart"), ("map", "heart"), ("map", "laugh")]
+    );
+}
+
+#[test]
+fn interrupted_tapbacks_recover_only_the_confirmed_parts_without_resending() {
+    use ouro_core::{ContentBlock, Message, ModelEvent, StopReason, ToolCall, ToolExecutor};
+    use ouro_mind::testing::ScriptedModel;
+    let ends = [
+        "on",
+        "lost",
+        "refused",
+        "text_lost",
+        "text_refused",
+        "missing_text",
+    ];
+    for (with_text, end) in ends.iter().flat_map(|end| [(false, *end), (true, *end)]) {
+        let (lost, refused) = (end == "lost", end == "refused");
+        let text_lost = end == "text_lost";
+        let text_refused = end == "text_refused";
+        let missing_text = end == "missing_text";
+        let text_failed = text_lost || text_refused || missing_text;
+        if text_failed && !with_text {
+            continue;
+        }
+        let mut w = World::build(Arc::new(ouro_core::SystemClock), !refused);
+        w.phone.lose_reaction.store(lost, Ordering::SeqCst);
+        w.phone.lose_receipt.store(text_lost, Ordering::SeqCst);
+        w.phone.refuse_text.store(text_refused, Ordering::SeqCst);
+        let mut req = TurnRequest::new("trip", "Acknowledge the photo.");
+        req.inbound_key = Some("arrival".into());
+        req.trust = Trust::Family;
+        let mut input =
+            json!({"sense":"imessage","conversation_id":CHAT,"react_to":"photo","react":"heart"});
+        if with_text {
+            input["text"] = json!("See you there.");
+        }
+        if text_lost {
+            let photo = write(&w.root, "desk/photo.png", PNG);
+            input["attachments"] = json!([{"path":photo}]);
+        }
+        // The step made it to disk. The host ran the call but its result never reached the step.
+        let saved = json!([
+            Message::user_text(&req.message).with_id("turn:arrival"),
+            Message::assistant(vec![ContentBlock::tool_use(
+                "call_0",
+                "send_message",
+                input.clone()
+            )])
+            .with_id("step_1"),
+        ]);
+        let store = w.daemon.arc_store().unwrap();
+        store
+            .put_session_history_blob_cas_if_no_active_approval(&req.session, &saved.to_string(), 0)
+            .unwrap();
+        let tools = ouro_daemon::DaemonTools::new(w.root.clone(), w.daemon.clock())
+            .with_sense_host(Arc::new(Mutex::new(w.daemon.sense_host())))
+            .with_store(Arc::new(store));
+        let mut ctx = ouro_mind::testing::tool_context();
+        ctx.session_id = req.session.clone();
+        ctx.action_key = Some("original-action".into());
+        let call = ToolCall {
+            id: "call_0".into(),
+            name: "send_message".into(),
+            input,
+        };
+        let out = tools.execute(&call, &ctx);
+        assert_eq!(
+            out.is_error,
+            text_lost || text_refused || end == "lost" && !with_text || refused && !with_text,
+            "{}",
+            out.content
+        );
+        if missing_text {
+            let key = w.phone.sent.lock().unwrap()[0].idempotency_key.clone();
+            let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root)).unwrap();
+            db.execute(
+                "DELETE FROM side_effect_journal WHERE idempotency_key = ?1",
+                [key],
+            )
+            .unwrap();
+        }
+        if end == "on" && with_text {
+            w.plugin.take().unwrap().shutdown();
+            let host = w.daemon.sense_host().unwrap();
+            let until = std::time::Instant::now() + WAIT;
+            while host.is_connected("imessage") {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the sense never disconnected"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let retry = tools.execute(&call, &ctx);
+            assert!(!retry.is_error, "{}", retry.content);
+            let receipt: Value = serde_json::from_str(&retry.content).unwrap();
+            assert_eq!(receipt["delivered"], true, "{receipt}");
+            assert_eq!(receipt["reacted"], true, "{receipt}");
+        }
+        if text_failed {
+            let receipt: Value = serde_json::from_str(&out.content).unwrap();
+            assert_eq!(receipt["reacted"], true, "{receipt}");
+            if !missing_text {
+                assert!(receipt["text_error"].is_string(), "{receipt}");
+            }
+            let retry = tools.execute(&call, &ctx);
+            assert!(retry.is_error, "{}", retry.content);
+            assert_eq!(
+                serde_json::from_str::<Value>(&retry.content).unwrap()["reacted"],
+                true
+            );
+        }
+        // Days later, a lost one is still unknown.
+        let model = ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::TextDelta("Noted.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        let report = w.daemon.run_turn(&req, &model).unwrap();
+        let seen = model.requests();
+        let (result, error) = seen[0]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .find_map(|b| match b {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                    ..
+                } if tool_use_id == "call_0" => Some((content, *is_error)),
+                _ => None,
+            })
+            .expect("missing resumed result");
+        println!("Resumed (text={with_text}, {end}): {result}");
+        assert_eq!(error, text_failed || (lost || refused) && !with_text);
+        if lost && !with_text {
+            assert!(result.contains("unconfirmed") && result.contains("check"));
+        } else {
+            let receipt: Value = serde_json::from_str(result).unwrap();
+            assert_eq!(receipt["reacted"], end == "on" || text_failed);
+            assert_eq!(receipt["react_to"], "photo");
+            assert_eq!(receipt["react"], "heart");
+            assert_eq!(receipt["replayed"], true);
+            assert_eq!(receipt["delivered"] == true, with_text && !text_failed);
+            if text_failed {
+                assert!(
+                    receipt["text_error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Check the chat"),
+                    "{receipt}"
+                );
+            }
+            if text_refused {
+                assert!(
+                    receipt["text_error"].as_str().unwrap().contains("refused"),
+                    "{receipt}"
+                );
+            }
+            let why = receipt["reaction_error"].as_str().unwrap_or("none");
+            let said = match end {
+                "lost" => "unconfirmed",
+                "refused" => "does not support reactions",
+                _ => "none",
+            };
+            assert!(why.contains(said), "{why}");
+        }
+        assert_eq!(
+            report.delivered.len(),
+            usize::from(with_text && !text_failed)
+        );
+        assert_eq!(w.sent().len(), usize::from(with_text));
+        assert_eq!(
+            w.phone.reactions.lock().unwrap().len(),
+            usize::from(!refused)
+        );
+    }
+}
+
+#[test]
+fn a_text_repeat_warning_does_not_stop_its_independent_reaction() {
+    let w = World::new();
+    assert_eq!(
+        w.send(
+            "before",
+            json!({"sense":"imessage","conversation_id":CHAT,"text":"At seven."})
+        )
+        .receipt()["delivered"],
+        true
+    );
+    let out = w.send("after", json!({"sense":"imessage","conversation_id":CHAT,"text":"At seven.","react":"heart","react_to":"photo"}));
+    let receipt: Value = serde_json::from_str(out.refusal()).unwrap();
+    assert_eq!(receipt["reacted"], true, "{receipt}");
+    assert_eq!(receipt["delivered"], false, "{receipt}");
+    assert!(
+        receipt["text_error"]
+            .as_str()
+            .unwrap()
+            .contains("not sent yet"),
+        "{receipt}"
+    );
+    assert_eq!(w.sent().len(), 1);
+    assert_eq!(w.phone.reactions.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn an_unsettled_text_repeat_does_not_stop_its_independent_reaction() {
+    let w = World::new();
+    w.phone.lose_receipt.store(true, Ordering::SeqCst);
+    assert!(
+        w.send(
+            "before",
+            json!({"sense":"imessage","conversation_id":CHAT,"text":"At seven."})
+        )
+        .error
+    );
+    let out = w.send("after", json!({"sense":"imessage","conversation_id":CHAT,"text":"At seven.","react":"heart","react_to":"photo"}));
+    let receipt: Value = serde_json::from_str(out.refusal()).unwrap();
+    assert_eq!(receipt["reacted"], true, "{receipt}");
+    assert_eq!(receipt["delivered"], false, "{receipt}");
+    assert!(receipt["text_error"].is_string(), "{receipt}");
+    assert_eq!(w.sent().len(), 1);
+    assert_eq!(w.phone.reactions.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_tapback_needs_friend_trust_and_a_named_message_before_anything_goes_out() {
+    let w = World::new();
+    let mut call = json!({"sense":"imessage","conversation_id":CHAT,"react":"heart","react_to":42});
+    assert!(w.call("guest", Trust::Acquaintance, call.clone()).error);
+    call["text"] = json!("Not yet.");
+    for (name, target) in [
+        (json!("heart"), json!(" ")),
+        (Value::Null, json!("photo")),
+        (json!("heart"), json!({})),
+        (json!("x".repeat(65)), json!("photo")),
+    ] {
+        call["react"] = name;
+        call["react_to"] = target;
+        assert!(w.send("desk", call.clone()).refusal().contains("react"));
+    }
+    assert!(w.sent().is_empty() && w.phone.reactions.lock().unwrap().is_empty());
+    call["react"] = json!(" ");
+    call["react_to"] = json!("");
+    assert_eq!(w.send("desk", call.clone()).receipt()["delivered"], true);
+    call["text"] = Value::Null;
+    call["react"] = json!(" heart ");
+    call["react_to"] = json!(42);
+    let tap = w.call("friend", Trust::Friend, call).receipt();
+    assert_eq!(tap["react_to"], "42");
+    assert_eq!(w.phone.reactions.lock().unwrap()[0].name, "heart");
+    assert_eq!(w.sent().len(), 1);
 }
 
 #[test]
@@ -485,7 +1017,7 @@ fn bad_calls_say_what_to_change() {
     let cases = [
         (
             json!({"sense": "imessage", "conversation_id": CHAT}),
-            "`text` (non-empty string) is required unless `attachments` names a file".to_string(),
+            "Give `text`, `attachments`, or `react` with `react_to`.".to_string(),
         ),
         (
             json!({"sense": "imessage", "conversation_id": CHAT, "text": 7}),

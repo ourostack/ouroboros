@@ -287,6 +287,14 @@ pub struct OutboundRecorder {
     store_error: Option<String>,
 }
 
+pub(crate) fn queued_receipt(until_ms: u64) -> Value {
+    let until = ouro_arc::format_iso8601_utc(until_ms);
+    json!({
+        "delivered": false, "queued": true, "retry_until": until,
+        "detail": format!("They're busy. I'll retry until {until} and tell you if it fails. Don't resend. In this chat, it replaces your final text."),
+    })
+}
+
 impl OutboundRecorder {
     /// `session_locks` must be the ones the daemon's turns hold, and `via` names how the sends
     /// go out in the recorded text (`send_message`, `the Control API`).
@@ -332,13 +340,7 @@ impl OutboundRecorder {
         current_session: Option<&str>,
     ) -> Result<Delivery, String> {
         match delivery {
-            PeerDelivery::Retrying { until_ms } => {
-                let until = ouro_arc::format_iso8601_utc(until_ms);
-                Ok(Delivery::Retrying(json!({
-                    "delivered": false, "queued": true, "retry_until": until,
-                    "detail": format!("They're busy. I'll retry until {until} and tell you if it fails. Don't resend. In this chat, it replaces your final text."),
-                })))
-            }
+            PeerDelivery::Retrying { until_ms } => Ok(Delivery::Retrying(queued_receipt(until_ms))),
             PeerDelivery::Delivered {
                 message_id,
                 replayed,

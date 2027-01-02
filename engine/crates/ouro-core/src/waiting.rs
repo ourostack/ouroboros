@@ -221,6 +221,14 @@ impl Wait {
     }
 }
 
+/// A tapback alone neither answers a question nor replaces the turn's final words.
+pub fn sends_message(input: &serde_json::Value) -> bool {
+    input["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+        || input["attachments"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+}
+
 impl Waiting {
     /// What the model is asked in the one step that writes the word they are owed. It goes with
     /// that request only. A turn that has read `news` from another session keeps it for the step
@@ -353,6 +361,7 @@ impl Waiting {
     pub fn reaches_them(&self, call: &ToolCall) -> bool {
         let arg = |key: &str| call.input[key].as_str().map(str::trim);
         call.name == "send_message"
+            && sends_message(&call.input)
             && arg("sense") == Some(self.sense.as_str())
             && arg("conversation_id").is_some_and(|id| {
                 // `send_message` also takes the session id, `<sense>:<conversation>`.

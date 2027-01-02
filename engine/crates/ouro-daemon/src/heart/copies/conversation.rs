@@ -302,6 +302,10 @@ fn tool_sends(
 ) -> ouro_arc::Result<Option<Vec<String>>> {
     let mut texts = Vec::new();
     for call in crate::send_calls(turn) {
+        let reacting = matches!(tools::tapback(call.input), Ok(Some(_)));
+        if reacting && !ouro_core::waiting::sends_message(call.input) {
+            continue;
+        }
         if let Some(sent) = call.delivered() {
             if here(&sent.sense, &sent.conversation_id) {
                 if unconfirmed(call.result) {
@@ -323,17 +327,29 @@ fn tool_sends(
         };
         // Only an iMessage call sent from here has its journal key saved. Of any other, such as
         // one another machine was asked to make, nothing here proves that it never went.
-        let Some(send) = bound else {
+        if bound.is_none() && !reacting {
             return Ok(None);
-        };
+        }
         if let Some(receipt) =
             tools::sent_receipt(store, session, key, call.step, call.id, call.input)?
         {
+            if reacting {
+                let outcome: Value = serde_json::from_str(&receipt)?;
+                if outcome["delivered"] != true {
+                    if outcome["text_refused"] == true {
+                        continue;
+                    }
+                    return Ok(None);
+                }
+            }
             if unconfirmed(&receipt) {
                 return Ok(None);
             }
             texts.push(crate::said_with(call.input, &receipt));
-        } else if !store.flag(&format!("refused:{send}"))? {
+        } else if match bound {
+            Some(send) => !store.flag(&format!("refused:{send}"))?,
+            None => true,
+        } {
             // A cleared send says no more than that, and one with no row may have been refused
             // because the same words had already gone here.
             return Ok(None);

@@ -61,7 +61,7 @@ mod sends;
 
 mod calls;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
-pub(crate) use calls::{FOR_ANOTHER, abroad, from_abroad, is_abroad};
+pub(crate) use calls::{FOR_ANOTHER, Takeover, abroad, dispatch_id, from_abroad, is_abroad};
 pub(crate) mod cancels;
 mod cards;
 mod channels;
@@ -505,6 +505,7 @@ impl Here {
             For::ListScheduledTasks.tool().into(),
             For::TuneHabit.tool().into(),
             For::SentMessageStatus.tool().into(),
+            For::TapbackReceipt.tool().into(),
         ];
         if host.is_some_and(crate::hands::tools::finds_people) {
             answers.push(For::Whereabouts.tool().into());
