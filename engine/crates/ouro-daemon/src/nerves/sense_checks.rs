@@ -266,7 +266,7 @@ impl SenseVerdict {
                 None => "unproven",
             }
         });
-        let mut shown = json!({
+        json!({
             "sense": self.sense,
             "ok": (!self.unknown).then_some(self.ok()),
             "says": self.says,
@@ -287,8 +287,7 @@ impl SenseVerdict {
             // An earlier fault has not cleared when nothing could be asked about it.
             "unread": self.unknown || self.pause_unread || self.problem.as_ref().is_some_and(|p| p.code == codes::DAEMON_NOT_ANSWERING),
             "activity_error": a.unread,
-        });
-        shown
+        })
     }
 
     /// The red verdict as a doctor finding.
