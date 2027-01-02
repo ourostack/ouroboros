@@ -7989,17 +7989,22 @@ impl Daemon {
         let told = req.trust == Trust::Family
             && req.transport.as_deref() != Some("subagent")
             && req.group.as_ref().is_none_or(|g| self.all_family(g));
-        if let Some(text) = arc_ref
-            .filter(|_| told)
-            .and_then(|arc| costs::jumps_untold(arc, &req.session, self.clock.now_ms()))
-        {
+        if let Some(text) = arc_ref.filter(|_| told).and_then(|arc| {
+            let shown = self
+                .view(req, arc, &self.canonical_session(&req.session))
+                .shown;
+            costs::jumps_untold(arc, &req.session, &shown, self.clock.now_ms())
+        }) {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
         if let Some(pieces) = self.social_picture(req, &who) {
             let session = self.canonical_session(&req.session);
             // Without the records nobody can say what is kept, so the picture stays away.
             let pieces = arc_ref
-                .map(|arc| self.view(req, arc, &session).shown.picture(pieces))
+                .map(|arc| {
+                    let shown = self.view(req, arc, &session).shown;
+                    shown.picture(pieces, &shown.held_facts(arc, self.bundle().root()))
+                })
                 .unwrap_or_default();
             let pieces = room_left::redacted(pieces, |text| self.redactor.redact(text));
             can_wait.push(&mut evidence, pieces);
@@ -8116,14 +8121,17 @@ impl Daemon {
         } else {
             Audience::one(friend?)
         }?;
-        Some(Arc::new(Applies::new(
-            self.bundle().root().to_path_buf(),
-            audience,
-            &req.session,
-            Arc::clone(&self.redactor),
-            Arc::clone(&self.clock),
-            self.telemetry_sink(),
-        )))
+        Some(Arc::new(
+            Applies::new(
+                self.bundle().root().to_path_buf(),
+                audience,
+                &req.session,
+                Arc::clone(&self.redactor),
+                Arc::clone(&self.clock),
+                self.telemetry_sink(),
+            )
+            .asking(arc.clone(), self.view(req, arc, &req.session).shown),
+        ))
     }
 
     /// What the running turn `req` hears of its own cost.

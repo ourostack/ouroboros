@@ -7,6 +7,7 @@
 //! asked only when there is something to pick from.
 
 use crate::hands::memory_reader::MemoryReader;
+use crate::proprioception::shown::Shown;
 use crate::{format_utc_iso8601, spoken_text};
 use ouro_arc::{ArcStore, HabitOrigin, KIND_HABITS};
 use ouro_core::cut::{MARK, cut};
@@ -87,6 +88,9 @@ struct Kept {
     lasts: String,
     until_ms: Option<u64>,
     applies: Scope,
+    /// The session it was said in.
+    #[serde(default)]
+    place: String,
     /// From the file's name.
     #[serde(skip)]
     id: String,
@@ -232,6 +236,8 @@ pub(crate) struct Applies {
     sink: Arc<dyn TelemetrySink>,
     /// Those the model has been asked about after a step. Once a turn is enough.
     asked: Mutex<BTreeSet<String>>,
+    /// What decides whether words from another chat may be shown in this one.
+    shown: Option<(ArcStore, Shown)>,
 }
 
 impl std::fmt::Debug for Applies {
@@ -259,7 +265,14 @@ impl Applies {
             clock,
             sink,
             asked: Mutex::default(),
+            shown: None,
         }
+    }
+
+    /// Leaves out what `shown` doesn't show here.
+    pub(crate) fn asking(mut self, arc: ArcStore, shown: Shown) -> Self {
+        self.shown = Some((arc, shown));
+        self
     }
 
     /// What still holds and may be shown here, oldest first. A file that can't be read is left out:
@@ -280,7 +293,11 @@ impl Applies {
                 let kept: Kept = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
                 // `once` was about that one occasion, which is over.
                 let holds = kept.lasts != "once" && kept.until_ms.is_none_or(|end| now_ms < end);
-                (holds && self.audience.may_be_shown(&kept)).then_some(Kept { id, ..kept })
+                let shown = self.shown.as_ref();
+                (holds
+                    && self.audience.may_be_shown(&kept)
+                    && shown.is_none_or(|(arc, shown)| shown.session(arc, &kept.place)))
+                .then_some(Kept { id, ..kept })
             })
             .collect();
         kept.sort_by(|a, b| (a.at_ms, &a.id).cmp(&(b.at_ms, &b.id)));

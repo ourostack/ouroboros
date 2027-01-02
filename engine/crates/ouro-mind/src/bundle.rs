@@ -5,6 +5,7 @@ use crate::fsutil::{join_rel, list_files_recursive, read_dir_names, read_text};
 use crate::migration::{EXTRACTED_VERTICALS, agent_json_diagnostics};
 use crate::origins::unowned_limit_diagnostics;
 use crate::scheduler_settings::{SchedulerSettings, parse_scheduler};
+use crate::sealed::Sealed;
 use ouro_core::Trust;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -254,6 +255,19 @@ fn parse_auto_update(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> b
     }
 }
 
+fn sealed_diagnostic(obj: &Map<String, Value>) -> Option<Diagnostic> {
+    let sealed = Sealed::of(obj.get("sealed").unwrap_or(&Value::Null));
+    (sealed == Sealed::Unreadable).then(|| {
+        Diagnostic::new(
+            Severity::Warning,
+            codes::SEALED_INVALID,
+            "`sealed` in agent.json can't be read, so every chat is sealed by itself: what is said in one is shown in no other",
+            RepairActor::AgentRunnable,
+            "Write `sealed` as names with lists of chats, such as {\"acme\": [\"tenant:<id>\", \"teams:<chat>\"]}, or remove it to seal nothing.",
+        )
+    })
+}
+
 fn parse_front_tools(obj: &Map<String, Value>, diags: &mut Vec<Diagnostic>) -> Option<Vec<String>> {
     let value = obj.get("frontTools")?;
     let names = value
@@ -488,6 +502,7 @@ const READ_KEYS: &[&str] = &[
     "plugins",
     "neverStandIn",
     "autoUpdate",
+    "sealed",
     "presence",
     "scheduler",
     "sync",
@@ -984,6 +999,7 @@ impl Bundle {
             scheduler: parse_scheduler(&obj, &mut diagnostics),
             auto_update: parse_auto_update(&obj, &mut diagnostics),
         };
+        diagnostics.extend(sealed_diagnostic(&obj));
         diagnostics.extend(agent_json_diagnostics(&obj, &name, &root));
         diagnostics.extend(unread_key_diagnostics(&obj));
         diagnostics.extend(unowned_limit_diagnostics(&obj));

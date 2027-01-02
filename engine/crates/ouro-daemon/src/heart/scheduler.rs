@@ -3745,11 +3745,6 @@ impl HabitRunner for LiveHabitRunner {
         if let Some(line) = req.habit_evidence(&self.redactor) {
             crate::push_line(&mut evidence, &line);
         }
-        if trust == Trust::Family
-            && let Some(text) = crate::costs::jumps_untold(&self.store, &session, now_ms)
-        {
-            crate::push_line(&mut evidence, &self.redactor.redact(&text));
-        }
         let view = crate::proprioception::now_board::View {
             arc: &self.store,
             copies: self.copies.get().map(Arc::as_ref),
@@ -3769,6 +3764,12 @@ impl HabitRunner for LiveHabitRunner {
             hours: bundle.agent.context.now_board_hours,
             no_calls: crate::proprioception::now_board::no_calls(&self.sense_host),
         };
+        if trust == Trust::Family
+            && let Some(text) =
+                crate::costs::jumps_untold(&self.store, &session, &view.shown, now_ms)
+        {
+            crate::push_line(&mut evidence, &self.redactor.redact(&text));
+        }
         let limits = crate::proprioception::limits::told(&view, "", now_ms, &self.redactor);
         crate::push_line(&mut evidence, &limits.unwrap_or_default());
         for text in crate::proprioception::inner::shared_now(
@@ -3784,14 +3785,17 @@ impl HabitRunner for LiveHabitRunner {
             .then(|| Audience::of_habit(&self.store, bundle.root(), view.whole, habit_id, origin))
             .flatten();
         let applies = audience.map(|audience| {
-            Arc::new(Applies::new(
-                bundle.root().to_path_buf(),
-                audience,
-                &session,
-                Arc::clone(&self.redactor),
-                Arc::clone(&self.clock),
-                Arc::clone(&self.sink) as _,
-            ))
+            Arc::new(
+                Applies::new(
+                    bundle.root().to_path_buf(),
+                    audience,
+                    &session,
+                    Arc::clone(&self.redactor),
+                    Arc::clone(&self.clock),
+                    Arc::clone(&self.sink) as _,
+                )
+                .asking(self.store.as_ref().clone(), view.shown.clone()),
+            )
         });
         cfg.remind = applies.clone().map(|a| a as Arc<dyn Remind>);
         let offered_names: Vec<String> = (crate::offered_tools(tools.as_ref(), trust).iter())

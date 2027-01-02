@@ -2,6 +2,7 @@
 //! and a line for the agent when a job suddenly costs far more than it usually does. Nothing here
 //! stops or slows a call.
 
+use crate::proprioception::shown::Shown;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use ouro_arc::{
@@ -280,10 +281,19 @@ impl Jump<'_> {
 
 /// What `session` should hear of jobs whose cost jumped in the last day. It hears of each job
 /// once a day, and every session hears it, so a habit that runs all night doesn't keep it to itself.
-pub(crate) fn jumps_untold(arc: &ArcStore, session: &str, now_ms: u64) -> Option<String> {
+/// A job that `shown` holds back from it isn't named, nor counted as told.
+pub(crate) fn jumps_untold(
+    arc: &ArcStore,
+    session: &str,
+    shown: &Shown,
+    now_ms: u64,
+) -> Option<String> {
     let hours = hours_to_compare(arc, now_ms)?;
+    // A job without a colon is no session: `background` and the like.
+    let may_name = |job: &str| !job.contains(':') || shown.session(arc, job);
     let lines: Vec<String> = jumps(&hours, now_ms / HOUR_MS)
         .iter()
+        .filter(|jump| may_name(&jump.hour.job))
         .filter(|jump| is_news(arc, session, &jump.hour.job, now_ms))
         .map(Jump::line)
         .collect();

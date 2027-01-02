@@ -533,3 +533,18 @@ fn auto_update_is_on_unless_agent_json_turns_it_off() {
     assert!(codes_of(&b).contains(&codes::AUTO_UPDATE_INVALID));
     assert!(!b.has_errors());
 }
+
+#[test]
+fn a_seal_that_cannot_be_read_is_a_warning_and_a_good_one_is_not() {
+    for (sealed, warned) in [
+        (json!({"acme": ["tenant:ab-1"]}), false),
+        (json!({"acme": "teams:a"}), true),
+    ] {
+        let mut config = agent_json();
+        config["sealed"] = sealed;
+        let (_d, b) = bundle_with(config);
+        assert_eq!(codes_of(&b).contains(&codes::SEALED_INVALID), warned);
+        assert!(!codes_of(&b).contains(&codes::AGENT_JSON_KEY_UNREAD));
+        assert!(!b.has_errors());
+    }
+}

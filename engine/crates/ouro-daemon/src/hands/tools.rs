@@ -2710,8 +2710,11 @@ impl DaemonTools {
     fn arc_query(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         ctx.needs_own("arc_query")?;
         // A query can reach every chat, and its rows don't say which they are from.
-        if self.shown_to(ctx).always_said().is_some() {
-            return Err("`arc_query` reads every chat at once, so it's only for turns that nobody but your owner reads. Fix: use `look_up` or `peek_session` here.".into());
+        if let Some(kept) = self.shown_to(ctx).always_said() {
+            return Err(format!(
+                "`arc_query` reads every chat at once, and {kept}. Fix: use `look_up` or \
+                 `peek_session`, which leave those out."
+            ));
         }
         let sql = input
             .get("sql")

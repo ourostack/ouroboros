@@ -199,7 +199,8 @@ pub(crate) fn told(
              has said otherwise since:{lines}"
         )
     });
-    let always = view.shown.always_said().map(str::to_string);
-    let told: Vec<String> = limits.into_iter().chain(always).collect();
+    let told: Vec<String> = (limits.into_iter())
+        .chain(view.shown.always_said())
+        .collect();
     (!told.is_empty()).then(|| told.join("\n"))
 }
