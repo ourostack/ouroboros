@@ -2185,18 +2185,19 @@ pub fn looked_at(p: &InboundParams) -> impl Iterator<Item = &str> {
         .chain(also.into_iter().flatten().filter_map(Value::as_str))
 }
 
-/// Each turn's opening and the messages it read with it, in the order they were reviewed.
+/// History may supply an earlier request after its correction. Keep each message once,
+/// in the order the chat received it, not the order the review found it.
 pub fn reviewed_keys(store: &ArcStore, p: &InboundParams) -> ouro_arc::Result<Vec<String>> {
-    let mut keys = Vec::new();
+    let mut keys = BTreeMap::new();
     for turn in looked_at(p) {
         if Decisions(store).decided(turn)?.is_none() {
-            keys.push(turn.to_owned());
+            keys.insert(store.inbound_sequence(turn)?, turn.to_owned());
         }
-        keys.extend(store.joined_to(turn)?);
+        for joined in store.joined_to(turn)? {
+            keys.insert(store.inbound_sequence(&joined)?, joined);
+        }
     }
-    let mut seen = HashSet::new();
-    keys.retain(|key| seen.insert(key.clone()));
-    Ok(keys)
+    Ok(keys.into_values().collect())
 }
 
 fn inbound_key(sense_id: &str, p: &InboundParams) -> String {
