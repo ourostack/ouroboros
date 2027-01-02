@@ -62,7 +62,10 @@ const PAUSE_MS: u64 = 500;
 /// The same after we started at once, until they've heard us out. With both sides back after the same
 /// pause they start at once again: a real call did so seven times running. Chosen by the agent on
 /// 2027-01-01; a guess: they were back within 1.4 s, which takes half a second to reach us.
-const PAUSE_AFTER_CROSSING_MS: u64 = 1_500;
+/// Also after the model kept quiet for them, until it speaks: whoever looks something up answers in
+/// pieces. Chosen by the agent on 2027-01-02; a guess: on a real call the next piece came after 3.5 s,
+/// and at half a second we were talking by then.
+const LONG_PAUSE_MS: u64 = 1_500;
 
 /// How long the words of a call that ended are kept, for an agent that hasn't taken them. Chosen by
 /// the agent on issue 5606 on 2026-12-31; fairly sure: it is waiting for them as the call ends.
@@ -376,8 +379,8 @@ pub(crate) struct Talk {
     nudges: usize,
     /// They have heard us out and not spoken since.
     their_turn: Option<Instant>,
-    /// We started at once, and they haven't heard us out since: see [`PAUSE_AFTER_CROSSING_MS`].
-    crossed: bool,
+    /// We started at once or the model kept quiet, and they haven't heard us out since: see [`LONG_PAUSE_MS`].
+    unhurried: bool,
     leaving: Option<Leaving>,
     /// The agent is saying its own last words and hanging up. The model says nothing till then.
     last_words: bool,
@@ -428,7 +431,7 @@ impl Talk {
             they_last_spoke: now,
             nudges: 0,
             their_turn: None,
-            crossed: false,
+            unhurried: false,
             leaving: None,
             last_words: false,
             wordless: false,
@@ -458,7 +461,7 @@ impl Talk {
             "instructions": self.brief,
             "tools": tools(self.caller.is_some()),
             "tool_choice": "auto",
-            "audio": {"input": {"turn_detection": turn_detection(self.talks, self.crossed)}},
+            "audio": {"input": {"turn_detection": turn_detection(self.talks, self.unhurried)}},
         })
     }
 
@@ -516,7 +519,7 @@ impl Talk {
     fn listening(&self) -> Value {
         json!({"type": "session.update", "session": {
             "type": "realtime",
-            "audio": {"input": {"turn_detection": turn_detection(self.talks, self.crossed)}},
+            "audio": {"input": {"turn_detection": turn_detection(self.talks, self.unhurried)}},
         }})
     }
 
@@ -587,8 +590,8 @@ impl Talk {
         self.their_turn = None;
         let sent: usize = self.playing.iter().map(|sound| sound.bytes).sum();
         let at_once = sent.saturating_sub(unplayed) < AT_ONCE_MS * BYTES_PER_MS;
-        if self.talks && unplayed > 0 && sent > 0 && at_once != self.crossed {
-            self.crossed = at_once;
+        if self.talks && unplayed > 0 && sent > 0 && at_once != self.unhurried {
+            self.unhurried = at_once;
             self.tell.push_back(self.listening());
         }
         let mut unheard = unplayed;
@@ -821,6 +824,9 @@ impl Talk {
                     owed.held = true;
                 }
                 if unsaid.is_empty() {
+                    if !std::mem::replace(&mut self.unhurried, true) {
+                        self.tell.push_back(self.listening());
+                    }
                     return self.output(call, if rang_us { "All right." } else { ALL_RIGHT });
                 }
                 let what = what_of(unsaid.iter().map(|owed| &**owed));
@@ -1164,7 +1170,7 @@ impl Talk {
         self.quiet_since = now;
         if whole {
             self.their_turn = Some(now);
-            if std::mem::take(&mut self.crossed) {
+            if std::mem::take(&mut self.unhurried) {
                 self.tell.push_back(self.listening());
             }
         }
@@ -1519,9 +1525,9 @@ pub(crate) fn is_own(id: &str) -> bool {
 }
 
 /// How the model hears that they've stopped, and whether it then answers and stops for them.
-fn turn_detection(answers: bool, crossed: bool) -> Value {
-    let pause = match crossed {
-        true => PAUSE_AFTER_CROSSING_MS,
+fn turn_detection(answers: bool, unhurried: bool) -> Value {
+    let pause = match unhurried {
+        true => LONG_PAUSE_MS,
         false => PAUSE_MS,
     };
     json!({
@@ -2189,7 +2195,7 @@ mod tests {
 
     /// Both stop, and both come back after the same pause, unless one of them leaves the other room.
     #[test]
-    fn after_both_started_at_once_they_get_longer_to_go_on() {
+    fn they_get_longer_to_go_on_after_both_started_at_once_or_it_kept_quiet() {
         let pause = |talk: &mut Talk, now| {
             let set = all(talk, now).into_iter().rev().find_map(|act| match act {
                 Act::Tell(frame) if frame["type"] == "session.update" => Some(frame),
@@ -2198,26 +2204,37 @@ mod tests {
             set["session"]["audio"]["input"]["turn_detection"]["silence_duration_ms"].as_u64()
         };
         let (mut talk, now) = rang();
-        for (id, sets) in [("r1", Some(PAUSE_AFTER_CROSSING_MS)), ("r2", None)] {
+        for (id, sets) in [("r1", Some(LONG_PAUSE_MS)), ("r2", None)] {
             replies_unheard(&mut talk, id, now);
             talk.they_start("sure", 700, now);
             assert_eq!(pause(&mut talk, now), sets, "{id}");
             talk.they_stop(now);
         }
         // Lost with its session, it is set again.
-        assert!(anew(&mut talk, now).contains(&PAUSE_AFTER_CROSSING_MS.to_string()));
+        assert!(anew(&mut talk, now).contains(&LONG_PAUSE_MS.to_string()));
         replies_unheard(&mut talk, "r3", now);
         talk.heard(&own_id("r3"), true, now);
         assert_eq!(pause(&mut talk, now), Some(PAUSE_MS));
         // Somebody who heard it for a while and then cut in didn't start at once.
         replies_unheard(&mut talk, "r5", now);
         talk.they_start("sure", 700, now);
-        assert_eq!(pause(&mut talk, now), Some(PAUSE_AFTER_CROSSING_MS));
+        assert_eq!(pause(&mut talk, now), Some(LONG_PAUSE_MS));
         talk.they_stop(now);
         let long = json!({"type": "response.output_audio.delta", "response_id": "r4",
             "item_id": "r4", "bytes": 2 * AT_ONCE_MS * BYTES_PER_MS});
         talk.model(&long, now);
         talk.they_start("but", AT_ONCE_MS * BYTES_PER_MS, now);
+        assert_eq!(pause(&mut talk, now), Some(PAUSE_MS));
+        talk.they_stop(now);
+        // While they look something up it keeps quiet, and they answer in pieces until it speaks.
+        for sets in [Some(LONG_PAUSE_MS), None] {
+            calls(&mut talk, "stay_quiet", "{}", now);
+            assert_eq!(pause(&mut talk, now), sets);
+            talk.they_start("a king is 129", 0, now);
+            talk.they_stop(now);
+        }
+        replies_unheard(&mut talk, "r6", now);
+        talk.heard(&own_id("r6"), true, now);
         assert_eq!(pause(&mut talk, now), Some(PAUSE_MS));
     }
 
