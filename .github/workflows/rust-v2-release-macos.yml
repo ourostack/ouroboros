@@ -55,7 +55,6 @@ jobs:
       # longest took 26 minutes on 2 January 2027, from 44 landings (#6473).
       - run: echo "LAST_START=$(($(date +%s) + (355 - 26) * 60))" >> "$GITHUB_ENV"
 
-    steps:
       - name: Checkout with every tag, without old file contents
         uses: actions/checkout@v6
         with:

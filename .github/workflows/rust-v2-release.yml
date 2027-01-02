@@ -359,7 +359,7 @@ jobs:
           # for the build, and about 1 for this one. So nothing was released for two hours.
           - { runner: ubuntu-26.04, target: x86_64-unknown-linux-gnu }
           - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          # Each program is optimized as a whole at the end, and on one Windows machine the senses held up ouro-v2, which takes the
+          # On one Windows machine the senses held up ouro-v2, which takes the
           # longest. No dependency is built differently in a half: #6172.
           - { runner: windows-latest, target: x86_64-pc-windows-msvc, ext: .exe, half: ouro-v2 }
           - { runner: windows-latest, target: x86_64-pc-windows-msvc, ext: .exe, half: senses }
