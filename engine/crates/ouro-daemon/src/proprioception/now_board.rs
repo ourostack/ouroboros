@@ -632,7 +632,7 @@ impl View<'_> {
         let paused = self.arc.flag(crate::PAUSE_CONTROL_FLAG)?;
         let mut there = self.copies.map(Copies::watching).unwrap_or_default();
         there.retain(|(on, w)| {
-            if w.paused {
+            if w.paused && self.shown.pause(self.arc, &w.pause) {
                 if let (Some(group), Some(reason), Some(since)) = (
                     w.pause["group"].as_str(),
                     w.pause["pause_reason"].as_str(),
@@ -665,10 +665,16 @@ impl View<'_> {
             }
             self.is_live(t, watch, paused, now_ms) && !besides(t)
         });
+        let mut held = BTreeSet::new();
         for (id, _) in &board.paused_watches {
             if let Some(watch) = watches.get(id)
                 && let Some(stop) = crate::heart::watch_pause::of(self.arc, watch)?
             {
+                // Its reason is what was said in the chat of the stop, not of the watch.
+                if !self.shown.session(self.arc, &stop.session) {
+                    held.insert(id.clone());
+                    continue;
+                }
                 board.watch_pauses.push(ouro_mind::now::PausedWatch {
                     id: id.clone(),
                     group: stop.id,
@@ -678,6 +684,7 @@ impl View<'_> {
                 });
             }
         }
+        board.paused_watches.retain(|(id, _)| !held.contains(id));
         if open.ids.is_empty() {
             return Ok(BTreeSet::new());
         }

@@ -303,6 +303,11 @@ impl Shown {
             || chat_behind(arc, session).is_none_or(|chat| !self.chats.contains(&chat))
     }
 
+    /// Whether a watch's `pause` may be shown here: its reason was said in the chat of the stop.
+    pub(crate) fn pause(&self, arc: &ArcStore, pause: &Value) -> bool {
+        (pause["paused_by_session"].as_str()).is_none_or(|by| self.session(arc, by))
+    }
+
     /// Whether `task`, and what it asks, may be shown here.
     pub(crate) fn task(&self, arc: &ArcStore, task: &ScheduledTask) -> bool {
         self.chats.is_empty()

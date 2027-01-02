@@ -655,12 +655,7 @@ impl ScheduleTools {
             .list_scheduled_tasks()
             .map_err(|e| e.to_string())?;
         all_tasks.retain(|task| self.is_shown(task, ctx));
-        let may = self
-            .bundle_root
-            .as_ref()
-            .map_or_else(Shown::default, |root| {
-                Shown::to_call(&self.store, root, self.steering.as_deref(), ctx, now_ms)
-            });
+        let may = self.shown_to(ctx, now_ms);
         let mut held = std::collections::HashSet::new();
         all_tasks.retain(|task| {
             let shown = may.task(&self.store, task);
@@ -694,7 +689,8 @@ impl ScheduleTools {
                 .map(|m| watch_pause::describe(&self.store, m))
                 .transpose()
                 .map_err(|e| e.to_string())?
-                .or_else(|| copies.and_then(|c| c.watch_pause(&task.id)));
+                .or_else(|| copies.and_then(|c| c.watch_pause(&task.id)))
+                .filter(|pause| may.pause(&self.store, pause));
             // A watch's record here says how it is only when this machine keeps it.
             let kept_by = monitor
                 .as_ref()
@@ -880,7 +876,8 @@ impl ScheduleTools {
             if watch.cancelled {
                 task["job"] = json!(watch.unconfirmed());
             }
-            if let Some(pause) = copies.and_then(|c| c.watch_pause(id)) {
+            let pause = copies.and_then(|c| c.watch_pause(id));
+            if let Some(pause) = pause.filter(|pause| may.pause(&self.store, pause)) {
                 task["pause"] = pause;
             }
             task
@@ -1045,6 +1042,14 @@ impl ScheduleTools {
             payload["hidden"] = json!(note);
         }
         Ok(self.scrub(&payload))
+    }
+
+    fn shown_to(&self, ctx: &ToolContext, now_ms: u64) -> Shown {
+        self.bundle_root
+            .as_ref()
+            .map_or_else(Shown::default, |root| {
+                Shown::to_call(&self.store, root, self.steering.as_deref(), ctx, now_ms)
+            })
     }
 
     fn tune_watch(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -1342,8 +1347,11 @@ impl ScheduleTools {
             "note": note,
         });
         if !preview {
-            reply["pause"] =
-                watch_pause::describe(&self.store, &watch).map_err(|e| e.to_string())?;
+            let pause = watch_pause::describe(&self.store, &watch).map_err(|e| e.to_string())?;
+            let may = self.shown_to(ctx, self.clock.now_ms());
+            if may.pause(&self.store, &pause) {
+                reply["pause"] = pause;
+            }
         }
         if tuned {
             reply["max_wakes"] = json!(watch.max_wakes);

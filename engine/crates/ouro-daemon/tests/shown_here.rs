@@ -586,6 +586,34 @@ fn another_machine_that_does_not_say_who_reads_is_answered_as_for_a_stranger() {
     }
 }
 
+/// A watch may be anyone's to see while what was said in stopping it isn't.
+#[test]
+fn why_a_watch_was_paused_is_kept_with_the_chat_that_stopped_it() {
+    let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+    job_for(&home, "builds", None);
+    let watch = json!({"job_id": "", "command": "", "cwd": "", "wake_on": "exit",
+        "expires_at_ms": T1430 + 86_400_000, "max_wakes": 1});
+    let arc = home.d.arc_store().unwrap();
+    arc.put_record("job_monitors", "builds", &watch).unwrap();
+    let why = "Mum said stop until the sixtieth is over";
+    let stop = json!({"id": "builds", "status": "paused", "pause_reason": why,
+        "pause_until": "go_ahead"});
+    let made = answer(&home, "Mum", "tune_watch", stop);
+    assert!(made.contains(why), "{made}");
+
+    for (who, sees) in [("Kit", true), ("Pia", false)] {
+        let board = home.chat(who);
+        assert_eq!(board.contains(why), sees, "{who}: {board}");
+        let listed = answer(&home, who, "list_scheduled_tasks", json!({}));
+        assert!(listed.contains("builds"), "{who}: {listed}");
+        assert_eq!(listed.contains(why), sees, "{who}: {listed}");
+        let again = json!({"id": "builds", "status": "paused"});
+        let again = answer(&home, who, "tune_watch", again);
+        assert!(again.contains("paused"), "{who}: {again}");
+        assert_eq!(again.contains(why), sees, "{who}: {again}");
+    }
+}
+
 #[test]
 fn a_friends_profile_leaves_out_what_was_learned_in_a_held_chat() {
     let home = home(|root, _| {
