@@ -433,6 +433,7 @@ mod tests {
                     symptom: symptom.into(),
                     fingerprint: None,
                     evidence: None,
+                    sealed: false,
                     suggested_fix: None,
                     board: Some(friction::BoardOffer {
                         machine: "here".into(),
