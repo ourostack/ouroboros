@@ -6363,7 +6363,7 @@ fn drive_on<'scope>(
     // The request that had said nothing when a first word became due. It goes on meanwhile.
     let mut kept: Option<Running> = None;
     // Whether they were told of an answer whose request was let go for what there is to read first.
-    let mut owed = false;
+    let mut still_owed = false;
     // Since when what it has to say is held up like that, and how many times it was asked.
     let mut held_up: Option<(u64, u32)> = None;
     // A resumed reply is streamed again from its start.
@@ -6869,7 +6869,7 @@ fn drive_on<'scope>(
         }
         // It didn't know of the word, so its silence doesn't say that nothing is to come. One asked
         // anew after the word is asked once more too: they still wait for what it promised.
-        if (promised || std::mem::take(&mut owed))
+        if (promised || std::mem::take(&mut still_owed))
             && !says_or_does(&response)
             && !matches!(response.stop, StopReason::MaxTokens | StopReason::WroteCall)
         {
@@ -7329,7 +7329,7 @@ fn drive_on<'scope>(
         {
             // It was asked before there was this to read.
             first.let_go("first_request_let_go_more_to_read");
-            owed = true;
+            still_owed = true;
         }
         match ran {
             Step::Rested(results) => {
