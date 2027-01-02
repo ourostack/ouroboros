@@ -89,9 +89,8 @@ impl Left {
         let name = &self.name;
         let mut brief = format!(
             "[Your copy on {name} got this and went quiet before it was known to be answered. \
-             Answer it here, whole. Messages that copy sent other people from here may be listed \
-             with this turn. Nothing else it did is: check before you repeat anything that can't \
-             be undone.]"
+             Answer it here, whole. Only messages it sent other people may be listed: check before \
+             you repeat what can't be undone.]"
         );
         for (text, arrived) in &self.so_far.wrote {
             let wrote = crate::runner::Wrote {
