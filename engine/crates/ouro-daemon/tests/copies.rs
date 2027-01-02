@@ -6252,16 +6252,24 @@ fn doctor_hears_of_the_copies_and_a_clean_stop() {
     // Real beats this time, for the last note.
     let (beat_a, beat_b) = (a.copies.start(), b.copies.start());
     let until = std::time::Instant::now() + crate::patience::PATIENCE;
-    while a.copies.alone() || w.report("mini").as_array().is_none_or(Vec::is_empty) {
-        assert!(std::time::Instant::now() < until);
+    loop {
+        // One that stops before its first note is out has no last one to send.
+        b.copies.beat();
         a.copies.beat();
+        let said = w.report("mini");
+        let mut copies = said.as_array().into_iter().flatten();
+        if copies.any(|c| c["name"] == "studio") {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "{said}");
     }
     drop(beat_b);
     a.copies.beat();
     drop(beat_a);
     let said = w.report("mini");
     let studio = said.as_array().unwrap().iter();
-    let studio = studio.clone().find(|c| c["name"] == "studio").unwrap();
+    let studio = studio.clone().find(|c| c["name"] == "studio");
+    let studio = studio.unwrap_or_else(|| panic!("no studio in {said}"));
     assert_eq!(
         (&studio["stopped"], &studio["alive"]),
         (&json!(true), &json!(false))

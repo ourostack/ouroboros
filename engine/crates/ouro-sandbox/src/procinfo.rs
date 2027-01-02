@@ -477,9 +477,10 @@ fn linux_file_id(file: &std::path::Path) -> Option<String> {
     ))
 }
 
-// /proc/locks uses the superblock device, but stat on Btrfs names a subvolume. When they
-// disagree, read lock records only for descriptors that stat as this very file. Never open
-// the database or its sidecars.
+// What the process's own descriptors of this very file say of its locks. The kernel lists one
+// file's locks in one piece, so unlike /proc/locks this can't skip one. It also settles which
+// device is meant: /proc/locks uses the superblock's, but stat on Btrfs names a subvolume. Never
+// open the database or its sidecars.
 #[cfg(target_os = "linux")]
 fn descriptor_lock(target: &str, pid: u32, byte: i64) -> Option<bool> {
     let root = std::path::PathBuf::from(format!("/proc/{pid}"));
@@ -488,7 +489,13 @@ fn descriptor_lock(target: &str, pid: u32, byte: i64) -> Option<bool> {
         let entry = entry.ok()?;
         let path = entry.path();
         let Some(id) = linux_file_id(&path) else {
-            absent = None;
+            // Closed since it was listed, so it holds nothing: a busy process does this all the
+            // time, and that must not hide a lock that is really gone.
+            let closed = std::fs::symlink_metadata(&path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if !closed {
+                absent = None;
+            }
             continue;
         };
         if id != target {
@@ -525,28 +532,19 @@ fn linux_holds_lock(
     pid: u32,
     byte: i64,
     mut identity: impl FnMut() -> Option<(u64, String)>,
-    mut read: impl FnMut() -> std::io::Result<String>,
+    read: impl FnOnce() -> std::io::Result<String>,
     confirm: impl FnOnce(&str) -> Option<bool>,
 ) -> Option<bool> {
     let (start, file) = identity()?;
-    let mut ambiguous = false;
-    let mut scan = || {
-        let locks = read().ok()?;
-        for place in locks
-            .lines()
-            .filter_map(|l| lock_place(l, &file, pid, byte))
-        {
-            if place == file {
-                return Some(true);
-            }
-            ambiguous = true;
-        }
-        Some(false)
-    };
-    // /proc/locks resumes by position between reads. If an earlier entry disappears, the
-    // next read can skip our lock. Confirm a miss from the beginning, for the same process
-    // and file; a reused pid or replaced -shm tells us nothing about the original lock.
-    let held = scan()? || scan()? || (ambiguous && confirm(&file)?);
+    let listed = read()
+        .ok()?
+        .lines()
+        .any(|l| lock_place(l, &file, pid, byte) == Some(&file));
+    // /proc/locks resumes by position between reads, so each lock that others let go of meanwhile
+    // can hide ours, in one listing after another on a busy machine. Only the process's own
+    // descriptors show that it is gone. A reused pid or replaced -shm tells us nothing about the
+    // original lock.
+    let held = listed || confirm(&file)?;
     (identity()? == (start, file)).then_some(held)
 }
 
@@ -1167,54 +1165,48 @@ mod tests {
     const HELD: &str = "1: POSIX ADVISORY READ 7625 08:01:131 128 128\n";
     const OTHER: &str = "1: POSIX ADVISORY READ 7660 08:01:131 128 128\n";
 
-    fn probe(scans: &[&str]) -> Option<bool> {
-        probe_with_descriptor(scans, None)
-    }
-
-    fn probe_with_descriptor(scans: &[&str], info: Option<&str>) -> Option<bool> {
-        let mut scans = scans.iter();
+    /// What is found with `listing` in /proc/locks and `info` on the process's own descriptor.
+    fn probe(listing: Option<&str>, info: Option<&str>) -> Option<bool> {
         linux_holds_lock(
             7625,
             128,
             || Some((42, SHM.to_owned())),
-            || match scans.next() {
-                Some(text) => Ok(text.to_string()),
-                None => Err(std::io::ErrorKind::PermissionDenied.into()),
+            || {
+                let unread = || std::io::ErrorKind::PermissionDenied.into();
+                listing.map(str::to_owned).ok_or_else(unread)
             },
             |target| descriptor_holds_byte(info?, target, 7625, 128),
         )
     }
 
     #[test]
-    fn a_missed_lock_in_one_listing_does_not_tell_doctor_to_restart() {
-        assert_eq!(probe(&[OTHER, HELD]), Some(true));
-        assert_eq!(probe(&[HELD]), Some(true));
-        assert_eq!(probe(&[OTHER, OTHER]), Some(false));
-        assert_eq!(probe(&["", ""]), Some(false));
+    fn a_lock_that_proc_locks_skips_does_not_tell_doctor_to_restart() {
+        let held = format!("ino:\t131\nlock:\t{HELD}");
+        assert_eq!(probe(Some(HELD), None), Some(true));
+        for listing in [OTHER, ""] {
+            assert_eq!(probe(Some(listing), Some(&held)), Some(true));
+            assert_eq!(probe(Some(listing), Some("ino:\t131\n")), Some(false));
+            assert_eq!(probe(Some(listing), None), None);
+        }
     }
 
     #[test]
     fn a_failed_lock_read_is_not_evidence_of_loss() {
-        assert_eq!(probe(&[]), None);
-        assert_eq!(probe(&[OTHER]), None);
+        assert_eq!(probe(None, Some("ino:\t131\n")), None);
     }
 
     #[test]
     fn a_different_lock_device_needs_confirmation_from_the_open_file() {
         let superblock = "1: POSIX ADVISORY READ 7625 00:2c:131 128 128\n";
-        let scans = [superblock, superblock];
-        assert_eq!(probe(&scans), None);
+        let probe = |info| probe(Some(superblock), info);
+        assert_eq!(probe(None), None);
         let held = format!("ino:\t131\nlock:\t{superblock}");
-        assert_eq!(probe_with_descriptor(&scans, Some(&held)), Some(true));
+        assert_eq!(probe(Some(&held)), Some(true));
         let older = format!("pos:\t0\nlock:\t{superblock}");
-        assert_eq!(probe_with_descriptor(&scans, Some(&older)), Some(true));
-        assert_eq!(
-            probe_with_descriptor(&scans, Some("ino:\t131\n")),
-            Some(false)
-        );
-        assert_eq!(probe_with_descriptor(&scans, Some("ino:\t132\n")), None);
-        assert_eq!(probe_with_descriptor(&scans, Some("")), None);
-        assert_eq!(probe(&[superblock, HELD]), Some(true));
+        assert_eq!(probe(Some(&older)), Some(true));
+        assert_eq!(probe(Some("ino:\t131\n")), Some(false));
+        assert_eq!(probe(Some("ino:\t132\n")), None);
+        assert_eq!(probe(Some("")), None);
     }
 
     #[test]

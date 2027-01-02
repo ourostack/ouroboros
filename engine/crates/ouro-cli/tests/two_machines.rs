@@ -946,7 +946,9 @@ fn doctor_without_git_says_it_cannot_read_the_copies_notes() {
     };
     let copies = |data: &Value| {
         let mut lines = data["lines"].as_array().unwrap().iter();
-        lines.find(|l| l["area"] == "copies").unwrap().clone()
+        let line = lines.find(|l| l["area"] == "copies");
+        line.unwrap_or_else(|| panic!("no `copies` line in {data}"))
+            .clone()
     };
     wait_for("both copies are alive", Duration::from_secs(60), || {
         let data = doctor(&[], None);

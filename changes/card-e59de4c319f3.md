@@ -1,0 +1,1 @@
+On a busy Linux machine, `ouro-v2 doctor` no longer says by mistake that the daemon has lost its lock on the database and has to be restarted. That report also left out everything else doctor checks, such as the agent's copies on other machines.
