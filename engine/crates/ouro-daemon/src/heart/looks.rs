@@ -955,6 +955,78 @@ mod tests {
     }
 
     #[test]
+    fn a_second_thread_cannot_take_the_result_of_a_change_already_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        let gate = Arc::new(Mutex::new(()));
+        let held = locked(&gate);
+        let in_thread = |thread: &str| {
+            let chat = Chat {
+                session: "teams:room".into(),
+                host: None,
+                trust: Trust::Friend,
+                to: json!({"sense":"teams","conversation_id":"room","in_reply_to":thread}),
+                asked: "Change it.".into(),
+                place: None,
+                one_waits: true,
+                lets_go_after: Some(Duration::ZERO),
+            };
+            Looks::new(
+                Arc::new(Held(Arc::clone(&gate))),
+                chat,
+                arc.clone(),
+                Arc::new(SecretRedactor::new()),
+                Arc::new(Hooks::empty()),
+                Arc::new(ouro_core::SystemClock),
+                (PATIENCE, Duration::ZERO),
+            )
+        };
+        let (east, west) = (in_thread("east"), in_thread("west"));
+        let call = ToolCall {
+            id: "one".into(),
+            name: "tide".into(),
+            input: json!({}),
+        };
+        let ctx = ToolContext {
+            bundle_id: "b".into(),
+            session_id: "teams:room".into(),
+            trust: Trust::Friend,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        };
+        let turn = CancelToken::new();
+        let first = east
+            .join_or_start(&call, &ctx, &turn, true, vec![])
+            .unwrap();
+        let out = east.wait(&first, Some(Instant::now()), &turn);
+        assert!(out.content.starts_with("Still running."));
+        let other = CancelToken::new();
+        let joined = west
+            .join_or_start(&call, &ctx, &other, true, vec![])
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &joined));
+        drop(held);
+        until("the change saved for its owner", || {
+            all(&arc).unwrap().iter().any(|l| l.body.found.is_some())
+        });
+        let out = west.wait(&joined, Some(Instant::now()), &other);
+        assert!(!out.content.contains("High at nine."), "{}", out.content);
+        settle(
+            &arc,
+            "teams:room",
+            Some(&east.after.chat.to),
+            Trust::Friend,
+            &[],
+        );
+        let mut result = Scan::default();
+        scan(&arc, |_| false, east.after.clock.now_ms(), &mut result).unwrap();
+        assert_eq!(result.fired.len(), 1);
+        let wake = arc.get_scheduled_task(&result.fired[0]).unwrap().unwrap();
+        assert!(wake.body.prompt.contains("east") && !wake.body.prompt.contains("west"));
+    }
+
+    #[test]
     fn results_with_several_possible_threads_need_separate_receipts() {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
