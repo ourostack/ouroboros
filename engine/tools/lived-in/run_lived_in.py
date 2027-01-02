@@ -6431,7 +6431,10 @@ def scenario_aj(ctx: Context) -> ScenarioResult:
     first, first_answer = "Is the bakery open today?", "Yes, until six."
     ask, answer = "Can you order two loaves for Saturday?", "Two loaves are ordered for Saturday."
     key = imessage_turn_key("li-aj-2")
+    # A silent request gets one for a first word beside it. Both wait, and either may go on first.
+    word = "Asking them now."
     with World("AJ", ctx) as w:
+        w.model.add_rule("word", when_asked_for_a_word, Reply(text=word))
         w.model.add_rule("loaves", when_user_ends_with(ask), Reply(text=answer))
         w.model.add_rule("bakery", when_user_ends_with(first), Reply(text=first_answer))
         code, said = w.sign_in(OLD_SIGN_IN)
@@ -6462,7 +6465,7 @@ def scenario_aj(ctx: Context) -> ScenarioResult:
         # The owner signs in again, and touches nothing else.
         code, said = w.sign_in(NEW_SIGN_IN)
         since = time.monotonic()
-        answered = w.wait_reply("li-aj-2", answer, SIGNED_IN_AGAIN_SECONDS)
+        answered = wait_until(lambda: w.bb.agent_bubbles_with(answer), SIGNED_IN_AGAIN_SECONDS)
         took = round(time.monotonic() - since, 1)
         w.wait_chat_settled(key)
         time.sleep(GRACE_SECONDS)
@@ -6486,7 +6489,8 @@ def scenario_aj(ctx: Context) -> ScenarioResult:
         r.check("answered_once_signed_in", code == 0 and answered and w.daemon.pid == daemon
                 and w.daemon.poll() is None,
                 f"`auth` exited {code}; the same daemon answered: {answered}, after {took}s")
-        r.check("answered_exactly_once", sees == [first_answer, answer] and asked == 1
+        r.check("answered_exactly_once", asked and sees in (
+                [first_answer, answer], [first_answer, word, answer])
                 and turn == {"status": "completed", "attempts": 1},
                 f"the friend saw {sees!r}; {asked} model run(s) with the new sign-in; the turn is "
                 f"{turn}")
