@@ -1379,7 +1379,7 @@ impl SelfHealingScorecard {
 
     /// No counter is past its threshold and every sense is answering.
     pub fn healthy(&self) -> bool {
-        self.breaches.is_empty()
+        self.breaches.is_empty() && !self.senses.iter().any(SenseVerdict::unread)
     }
 
     /// How late iMessages came in, when any did: `ouro-v2 status` prints it.
@@ -1393,6 +1393,9 @@ impl SelfHealingScorecard {
     pub fn summary(&self) -> String {
         if self.healthy() {
             return "ok".into();
+        }
+        if self.breaches.is_empty() {
+            return "sense checks partly read".into();
         }
         self.breaches
             .iter()
@@ -1475,7 +1478,7 @@ impl SelfHealingScorecard {
         let mut senses = Map::new();
         for v in &self.senses {
             let mut entry = json!({"ok": v.ok(), "code": v.problem.as_ref().map(|p| p.code)});
-            if let Some(why) = &v.activity.unread {
+            if let Some(why) = v.activity.read_error() {
                 entry["ok"] = json!((!v.ok()).then_some(false));
                 entry["activity_error"] = json!(why);
             }
@@ -3132,6 +3135,11 @@ mod tests {
         unread["senses"]["paused"] = Value::Null;
         let card = self_healing_scorecard(&daemon, Some(&unread)).to_json();
         assert!(card["senses"]["mail"]["ok"].is_null(), "{card}");
+        assert_eq!(card["healthy"], false, "{card}");
+        assert_eq!(
+            self_healing_scorecard(&daemon, Some(&unread)).summary(),
+            "sense checks partly read"
+        );
     }
 
     #[test]
