@@ -7,17 +7,19 @@
 //! machine's, which is theirs; anyone else's is shown as not known rather than guessed.
 
 use crate::friend_context::FriendRoster;
+use crate::proprioception::shown::{Shown, plain};
 use jiff::Timestamp;
 use jiff::fmt::temporal::Pieces;
 use jiff::tz::TimeZone;
 use ouro_arc::ArcStore;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::turn::NewsStep;
-use ouro_core::{Clock, TurnClock};
+use ouro_core::{Clock, Trust, TurnClock};
 use ouro_mind::prompt::neutralize_turn_context_tags;
-use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord, StaticFriends};
 use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// A person's rhythm as the friends layer records it. Empty when there is no file yet.
@@ -345,7 +347,7 @@ impl crate::Daemon {
             &self.redactor,
             opening.and_then(|_| self.state.get().map(|s| s.arc.as_ref())),
             friend_id,
-            opening.and_then(|req| req.inbound_key.as_deref()),
+            opening,
             now_ms,
         )
     }
@@ -375,11 +377,11 @@ fn clock_lines(
     redactor: &SecretRedactor,
     arc: Option<&ArcStore>,
     friend_id: Option<&str>,
-    inbound_key: Option<&str>,
+    opening: Option<&crate::TurnRequest>,
     now_ms: u64,
 ) -> Vec<String> {
     let friend_id = friend_id.map(str::trim).filter(|s| !s.is_empty());
-    let sender = sender_lines(arc, bundle_root, friend_id, inbound_key, now_ms);
+    let sender = sender_lines(arc, bundle_root, friend_id, opening, now_ms);
     std::iter::once(format!("time_utc: {}", crate::format_utc_iso8601(now_ms)))
         .chain(
             sender
@@ -417,13 +419,13 @@ pub(crate) fn news_clock(
 }
 
 /// The turn context's lines about the sender's time: their local time and part of day,
-/// and how long since they last wrote. A turn with no sender (a habit, the
-/// owner's terminal) is told the owner's time.
+/// how long since they last wrote, and how many messages they were sent since. A turn with no
+/// sender (a habit, the owner's terminal) is told the owner's time, and what has piled up for them.
 fn sender_lines(
     arc: Option<&ArcStore>,
     bundle_root: &Path,
     friend_id: Option<&str>,
-    inbound_key: Option<&str>,
+    opening: Option<&crate::TurnRequest>,
     now_ms: u64,
 ) -> Vec<String> {
     let friends = BundleFriends::new(bundle_root);
@@ -451,15 +453,84 @@ fn sender_lines(
             )
         }
     }];
-    if let (Some(arc), Some(p)) = (arc, &sender)
-        && let Ok(Some(at)) = last_wrote(arc, p, inbound_key)
+    // Others read a group, so it isn't told how much somebody there was sent alone.
+    let alone = opening.is_some_and(|req| req.group.is_none());
+    // A job or habit may be about to write to the owner. Somebody unknown has no friend id either.
+    let own_work = alone
+        && friend_id.is_none()
+        && opening.is_some_and(|req| req.trust == Trust::Family && req.sender_name.is_none());
+    let about = sender.as_ref().or(owner.as_ref().filter(|_| own_work));
+    let before = opening.and_then(|req| req.inbound_key.as_deref());
+    if let (Some(arc), Some(p)) = (arc, about)
+        && let Ok(Some(at)) = last_wrote(arc, p, before)
     {
-        lines.push(format!(
-            "previous_message: {name} last wrote {}",
-            ago(now_ms.saturating_sub(at))
-        ));
+        let sent = opening.filter(|_| alone).map_or(0, |req| {
+            let shown = Shown::to(arc, bundle_root, &req.session, friend_id, None, now_ms);
+            sent_since(arc, &friends, p, &shown, at).unwrap_or(0)
+        });
+        if sender.is_some() || sent > 1 {
+            let sent = (sent > 0).then(|| format!("; {sent} sent since"));
+            lines.push(format!(
+                "previous_message: {name} last wrote {}{}",
+                ago(now_ms.saturating_sub(at)),
+                sent.unwrap_or_default()
+            ));
+        }
     }
     lines
+}
+
+/// How many messages `person` was sent after `at_ms`, by any session, in chats with them alone,
+/// as far as `shown` lets the reader know of them. Sends from the agent's other machines count when
+/// they went through this one, as they do in a chat that lives here.
+pub(crate) fn sent_since(
+    arc: &ArcStore,
+    friends: &BundleFriends,
+    person: &FriendRecord,
+    shown: &Shown,
+    at_ms: u64,
+) -> ouro_arc::Result<usize> {
+    let sent = arc.sent_after(at_ms)?;
+    // Every lookup in the bundle reads all its records again.
+    let friends = StaticFriends(friends.records());
+    let mut theirs = HashMap::new();
+    let mut count = 0;
+    for (session, key) in &sent {
+        let theirs = match theirs.get(session.as_str()) {
+            Some(theirs) => *theirs,
+            None => {
+                let with = alone_with(arc, &friends, session)?;
+                let is_them = with.is_some_and(|f| f.id == person.id);
+                theirs.insert(session.as_str(), is_them);
+                is_them
+            }
+        };
+        count += usize::from(theirs && shown.sent(arc, session, key));
+    }
+    Ok(count)
+}
+
+/// Whose chat `session` is, when it is with one person who is written to there.
+fn alone_with(
+    arc: &ArcStore,
+    friends: &StaticFriends,
+    session: &str,
+) -> ouro_arc::Result<Option<FriendRecord>> {
+    let Some((transport, conv)) = session.split_once(':') else {
+        return Ok(None);
+    };
+    // What is said in a call is heard as it is said, and an agent speaks for people over MCP.
+    if transport.starts_with("voice") || transport == "mcp" {
+        return Ok(None);
+    }
+    Ok(match arc.chat_identity(transport, conv)? {
+        (None, Some(ext), tenant) => friends.lookup_in_tenant(transport, &ext, tenant.as_deref()),
+        // They may never have written there. Then the chat is named after them.
+        (None, None, _) => plain(session)
+            .split_once(':')
+            .and_then(|(transport, address)| friends.lookup(transport, address)),
+        _ => None,
+    })
 }
 
 /// When `person` last wrote, in any chat, before `before_key`.
@@ -468,7 +539,13 @@ pub(crate) fn last_wrote(
     person: &FriendRecord,
     before_key: Option<&str>,
 ) -> ouro_arc::Result<Option<u64>> {
-    newest_from(arc, person, before_key, |_, sent, _| Some(sent))
+    let last = Cell::new(None);
+    // One sent before can arrive after, so the newest to arrive isn't always the last they sent.
+    newest_from(arc, person, before_key, |arrived, sent, _| {
+        last.set(last.get().max(Some(sent)));
+        (Some(arrived) <= last.get()).then_some(())
+    })?;
+    Ok(last.get())
 }
 
 /// The first message `person` sent after `after_ms`, in any chat, as journaled.
