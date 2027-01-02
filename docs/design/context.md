@@ -29,16 +29,17 @@ What matters past the window, the agent writes down as it goes: desk cards, frie
 A safety check reads the whole chat every time, so a turn it declined once gets the next ones declined too. When another model has answered such a turn, that model writes an honest summary of it in the background, and the summary stands in the turn's place in later requests (`engine/crates/ouro-daemon/src/declined.rs`). A chat that is merely long is never summarized.
 
 1. The next turn asks the usual model as always, with the summary in the declined turn's place. Nothing waits for the summary: until it is written, the turn stays as it was.
-2. When the usual model declines a turn that carried the summary, that summary has failed. The next one is written from the original messages with less detail: first a full one, then a few sentences, then a line or two. Each names its subject plainly, and the shorter ones say that they leave detail out. A summary that couldn't be written counts as failed too.
-3. After 3 failed summaries (`TRIES`) the turn is left out, and a note says so.
+2. When the usual model declines a turn that carried the summary, that summary has failed. The next one is written from the original messages with less detail: first a full one, then a few sentences, then a line or two. Each names its subject plainly, and the shorter ones say that they leave detail out. A summary that no model would write counts as failed too.
+3. After 3 failed tries (`TRIES`) the turn is left out, and a note says so.
 4. When the usual model still declines after that, the model that answered picks the smallest old stretch that likely sets the check off, and that stretch goes the same way. There is only one. The newest 8 turns can't be picked, nor can a turn that hasn't ended or one that is already summarized or partly left out.
 5. Then it stops: the other model goes on answering. A turn declined later still gets its own 3.
 
 Once the usual model answers a turn, what it was shown stays as it is and the counting is over. A later refusal starts again at the first try.
 
 - The note in a turn's place says whether it is a summary or the turn was left out, why, when, which model did it, for how many messages, what the tools called there did, and how to read the originals. The history keeps every message with its words.
-- Turns that were declined earlier and are still in the chat get the same, where the `model_blocks` records can tell which they are, but only those since the usual model last answered. Declined turns from before that answer stay as they are, because it came through with them in the chat.
+- Turns that were declined earlier and are still in the chat get the same, where the saved chat tells that another model wrote their last step (`stand_in`). For turns saved before steps told that, the `model_blocks` records are matched by time, when only one turn fits. Only turns since the usual model last answered count. Declined turns from before that answer stay as they are, because it came through with them in the chat.
 - The model is asked for a summary in a request of its own that has only the messages to summarize. Only the pick of the older stretch sees the whole chat.
+- If the model that answered won't write the summary or pick the stretch, can't be reached or gives nothing usable, the next one in the turn's own list gets the same question, in the turn's order and each once ([who is in the list](../architecture/rust-v2-architecture.md)). A try fails only when none of them gives one, and the note names the model that wrote it.
 - A turn with less trust than the originals needed gets what it got before, without the note.
 - What is counted is one record per chat in the store (`declined_parts`), which stays out of what Git syncs. Each try is a `model_block_try` event, and the turn's `model_blocks` record lists them in `tries`: the `part` (`turn` or `stretch`), which `try`, the `outcome` (`summary`, `left_out`, `refused`, `failed`, `nothing_found` or `used_up`) and how many `messages`.
 

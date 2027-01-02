@@ -1093,24 +1093,29 @@ impl ArcStore {
 
     /// Which of `keys`, the turns in the chat `session`, a stand-in answered, as far as the kept
     /// blocks can tell. A block says when its turn began but not its key, so one that more than one
-    /// turn began within isn't counted.
+    /// turn fits isn't counted. Requests beside a turn are blocked on the inner lane.
     pub fn stood_in_keys(
         &self,
         session: &str,
         keys: &[&str],
     ) -> Result<std::collections::HashSet<String>> {
+        // A turn is started before the engine takes it up, which is what a block counts from.
+        // 2000 ms: Claude 01-02, ouroboros#6706. Real ones started 325, 425 and 705 ms before;
+        // about three times the longest is judgment.
+        const TAKEN_UP_WITHIN_MS: i64 = 2_000;
         self.read_transaction(|tx| {
             let mut query = tx.conn().prepare(
                 "SELECT min(t.inbound_key) FROM arc_records b JOIN turn_attempts t \
                  ON t.inbound_key IN (SELECT value FROM json_each(?1)) \
                  AND t.last_started_ms BETWEEN json_extract(b.body, '$.at_ms') \
-                 - json_extract(b.body, '$.turn_ms') AND json_extract(b.body, '$.at_ms') \
+                 - json_extract(b.body, '$.turn_ms') - ?4 AND json_extract(b.body, '$.at_ms') \
                  WHERE b.kind = ?2 AND json_extract(b.body, '$.session_id') = ?3 \
                  AND json_extract(b.body, '$.answered_by') IS NOT NULL \
+                 AND json_extract(b.body, '$.lane') = 'outward' \
                  GROUP BY b.id HAVING count(*) = 1",
             )?;
             let keys = serde_json::to_string(keys)?;
-            let of = [keys.as_str(), crate::KIND_MODEL_BLOCKS, session];
+            let of = params![keys, crate::KIND_MODEL_BLOCKS, session, TAKEN_UP_WITHIN_MS];
             let rows = query.query_map(of, |r| r.get(0))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })

@@ -1,0 +1,1 @@
+When a safety check declined a message and the model that answered it won't write the summary that lets the usual model return, the next model in the list is now asked. Messages declined earlier in the chat get their summaries too; they were missed before. The note left when no summary worked now says that tries failed, where it used to say that summaries did.
