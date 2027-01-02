@@ -188,7 +188,7 @@ impl Lately {
 
 impl Lately {
     /// Leaves out what comes from a chat that `may` not be shown.
-    fn keep(&mut self, may: impl Fn(&str) -> bool) {
+    pub(crate) fn keep(&mut self, may: impl Fn(&str) -> bool) {
         self.running.retain(|r| may(&r.chat.id));
         self.chats
             .retain(|c| may(&c.chat.id) && c.newest.iter().all(|said| may(&said.by.id)));

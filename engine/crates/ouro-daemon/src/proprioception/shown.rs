@@ -13,15 +13,17 @@
 
 use super::limits::{Limit, is_over, stated};
 use super::now_board::sender_of;
+use super::steering::Steering;
 use crate::heart::hand_off::{job_in, of};
 use crate::sense_bridge::transport_in;
 use ouro_arc::{ArcStore, KIND_SCHEDULED_TASKS, Moment, Place, parse_iso8601_utc_ms};
+use ouro_core::exec::ToolContext;
 use ouro_core::waiting::BESIDE;
 use ouro_mind::now::Piece;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use ouro_sense_host::identity::{GroupChat, group_chat};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 /// Said in every Family chat but the owner's own, whether or not anything is kept from it: a line that came only with a
@@ -232,6 +234,22 @@ impl Shown {
         shown
     }
 
+    /// [`Self::to`] for what a tool call of `ctx` reads: a sub-agent's findings go to the turn that
+    /// started it.
+    pub(crate) fn to_call(
+        arc: &ArcStore,
+        root: &Path,
+        steering: Option<&Steering>,
+        ctx: &ToolContext,
+        now_ms: u64,
+    ) -> Self {
+        let turn = (0..ctx.subagent_depth).fold(ctx.session_id.as_str(), |turn, _| {
+            turn.rsplit_once('/').map_or(turn, |(parent, _)| parent)
+        });
+        let (friend, group) = steering.map(|s| s.readers(turn)).unwrap_or_default();
+        Self::to(arc, root, turn, friend.as_deref(), group.as_ref(), now_ms)
+    }
+
     /// Whether `limit` keeps something from a reader. One that only says how to treat somebody
     /// ("don't text her") is `secret: false`. friends takes one that doesn't say for a secret, and
     /// one somebody set about themselves for none.
@@ -265,6 +283,72 @@ impl Shown {
                 Ok(source) => self.place(&source.place),
                 Err(_) => false,
             }
+    }
+
+    /// Whether the `kind` record `id` may be shown here: where it was saved from is kept beside it
+    /// or in its `body`.
+    pub(crate) fn record(&self, arc: &ArcStore, kind: &str, id: &str, body: &Value) -> bool {
+        if self.chats.is_empty() {
+            return true;
+        }
+        let origin = &body["origin"];
+        let asked = origin["key"].as_str().map(|key| match &origin["channel"] {
+            Value::String(channel)
+                if !channel.is_empty() && !key.starts_with(&format!("{channel}:")) =>
+            {
+                format!("{channel}:{key}")
+            }
+            _ => key.to_owned(),
+        });
+        let named = ["session", "session_id", "created_by_session"]
+            .iter()
+            .filter_map(|field| body[field].as_str().map(str::to_owned));
+        arc.record_source(kind, id)
+            .is_ok_and(|source| self.place(&source.place))
+            && asked
+                .into_iter()
+                .chain(named)
+                .all(|s| self.session(arc, &s))
+    }
+
+    /// The lines of the diary, the notes and friends' profiles that aren't shown here, each
+    /// trimmed.
+    pub(crate) fn held_lines(
+        &self,
+        arc: &ArcStore,
+        root: &Path,
+    ) -> Result<HashSet<String>, String> {
+        if self.chats.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut held = arc
+            .lines_from(root, |place| !self.place(place))
+            .map_err(|e| format!("couldn't read where your notes come from: {e}"))?;
+        let dir = root.join("friends");
+        for friend in BundleFriends::new(root).records() {
+            // One that can't be read isn't in the friend's profile either.
+            let kept = ouro_arc::friend_impressions(&dir, &friend.id).unwrap_or_default();
+            held.extend(
+                kept.iter()
+                    .filter_map(|said| {
+                        let rooms = said["evidence"].as_array().into_iter().flatten();
+                        let mut rooms = rooms.filter_map(|e| e["room"].as_str()).peekable();
+                        rooms.peek()?;
+                        let is_held = rooms.all(|room| {
+                            let (sense, chat) = room.split_once(':').unwrap_or((room, ""));
+                            let chat = format!("{}:{chat}", transport_in(root, sense));
+                            self.chats.contains(&plain(&chat))
+                        });
+                        ouro_arc::friend_world_line(said).filter(|_| is_held)
+                    })
+                    .flat_map(|said| {
+                        said.lines()
+                            .map(|l| l.trim().to_owned())
+                            .collect::<Vec<_>>()
+                    }),
+            );
+        }
+        Ok(held)
     }
 
     pub(crate) fn place(&self, place: &Place) -> bool {
