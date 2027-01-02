@@ -70,6 +70,13 @@ impl State {
         notes.any(|n| n.unfinished.iter().any(|u| u.key == key))
     }
 
+    /// Whether another copy may be at work on the message `key` too: one told of it as open, or this
+    /// one was given up for a while and is only just back.
+    fn may_be_shared(&self, key: &str, now: u64) -> bool {
+        let back = self.back.since_ms != 0 && now.saturating_sub(self.back.since_ms) < SILENT;
+        self.is_left(key) || back && self.back.told.contains_key(key)
+    }
+
     /// Whether a copy answered the message `key`, which another told of as open. One that still tells
     /// of it doesn't know that its own answer arrived.
     pub(super) fn left_is_answered(&self, key: &str) -> bool {
@@ -125,6 +132,11 @@ impl State {
 }
 
 impl Copies {
+    /// See [`State::may_be_shared`].
+    pub(crate) fn may_be_shared(&self, key: &str) -> bool {
+        lock(&self.state).may_be_shared(key, self.clock.now_ms())
+    }
+
     /// Tells of the messages open in `host`, and has it finish what others left.
     pub fn finish_through(&self, host: impl Fn() -> Option<Host> + Send + Sync + 'static) {
         let _ = self.host.set(Box::new(host));

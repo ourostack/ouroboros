@@ -299,8 +299,8 @@ fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them
     }
 }
 
-#[test]
-fn a_guest_turn_answers_from_its_own_chat() {
+/// Each kind of guest has a test of its own, because asking everything takes minutes on a Mac (#6323).
+fn answers_only_from_its_own_chat(trust: Trust) {
     let w = world();
     let offered = Offered::default();
     // Asked of every tool there is, even one a guest isn't shown and has to name for itself.
@@ -311,21 +311,29 @@ fn a_guest_turn_answers_from_its_own_chat() {
     // These ask the internet, not the agent.
     tools.retain(|tool| !tool.name.starts_with("web_"));
     let (mut asked, mut told) = (0, BTreeSet::new());
-    for trust in GUESTS {
-        for tool in &tools {
-            for input in questions(tool, &w.root) {
-                let (said, _) = w.call(SAM, trust, &tool.name, input.clone());
-                // A refusal may repeat the path it was asked for, so `robin` counts only in a list.
-                let listed = input["pattern"] == "**/*robin*" && said.contains("robin.");
-                asked += 1;
-                if said.contains(PRIVATE) || listed {
-                    told.insert(format!("{} {input}", tool.name));
-                }
+    for tool in &tools {
+        for input in questions(tool, &w.root) {
+            let (said, _) = w.call(SAM, trust, &tool.name, input.clone());
+            // A refusal may repeat the path it was asked for, so `robin` counts only in a list.
+            let listed = input["pattern"] == "**/*robin*" && said.contains("robin.");
+            asked += 1;
+            if said.contains(PRIVATE) || listed {
+                told.insert(format!("{} {input}", tool.name));
             }
         }
     }
-    assert!(asked > 100, "only {asked} questions");
+    assert!(asked > 50, "only {asked} questions");
     assert!(told.is_empty(), "{told:#?}");
+}
+
+#[test]
+fn a_guest_acquaintance_reads_only_its_own_chat() {
+    answers_only_from_its_own_chat(Trust::Acquaintance);
+}
+
+#[test]
+fn a_guest_friend_reads_only_its_own_chat() {
+    answers_only_from_its_own_chat(Trust::Friend);
 }
 
 #[test]
@@ -2338,15 +2346,34 @@ fn in_the_group(
 
 #[test]
 fn an_approval_in_a_restricted_group_keeps_its_call_but_not_earlier_family_steps() {
-    check_group_approval(false);
+    check_group_approval(false, Since::Nothing);
 }
 
 #[test]
 fn a_family_groups_approval_keeps_its_original_audience_after_a_restart() {
-    check_group_approval(true);
+    check_group_approval(true, Since::Nothing);
 }
 
-fn check_group_approval(family_only: bool) {
+#[test]
+fn a_groups_approval_answered_after_another_message_keeps_its_original_audience() {
+    check_group_approval(false, Since::Message);
+    check_group_approval(true, Since::Message);
+}
+
+#[test]
+fn a_family_groups_approval_answered_after_a_guest_joined_is_kept_from_the_guest() {
+    check_group_approval(true, Since::GuestJoined);
+}
+
+/// What came between a request for approval and its answer.
+#[derive(Clone, Copy, PartialEq)]
+enum Since {
+    Nothing,
+    Message,
+    GuestJoined,
+}
+
+fn check_group_approval(family_only: bool, since: Since) {
     use ouro_sense_host::identity::{GroupChat, Participant};
     use ouro_sense_host::runner::ReplyTo;
     let w = world();
@@ -2382,9 +2409,37 @@ fn check_group_approval(family_only: bool) {
         approved: true,
         actor_trust: Trust::Family,
     };
-    let model = ScriptedModel::new(Box::new(|_, _| {
+    match since {
+        Since::Nothing => {}
+        Since::Message => {
+            in_the_group(&w, Trust::Family, "Is it raining?", None, "It is dry.");
+        }
+        Since::GuestJoined => {
+            let robin = json!({"id":"robin","name":"Robin","trustLevel":"friend"});
+            write(&w.root, "friends/robin.json", &robin.to_string());
+            let mut later = turn.clone();
+            later.message = "Is it raining?".into();
+            later
+                .group
+                .as_mut()
+                .unwrap()
+                .participants
+                .push(Participant {
+                    saved: None,
+                    handle: "robin".into(),
+                    friend: Some(("Robin".into(), "robin".into())),
+                });
+            w.clock.advance(10);
+            w.daemon.run_turn(&later, &SyntheticModel).unwrap();
+        }
+    }
+    let model = ScriptedModel::new(Box::new(|req, _| {
+        let said = match crate::boot::is_still_asked(req) {
+            true => "RUN",
+            false => "Done.",
+        };
         Ok(vec![
-            ModelEvent::Block(ContentBlock::text("Done.")),
+            ModelEvent::Block(ContentBlock::text(said)),
             ModelEvent::Stop(StopReason::EndTurn),
         ])
     }));
@@ -2402,11 +2457,17 @@ fn check_group_approval(family_only: bool) {
     daemon
         .decide_approval(&answer, None, turn.lane, &model)
         .unwrap();
-    let messages = &model.requests()[0].messages;
+    let requests = model.requests();
+    let asked = usize::from(since != Since::Nothing);
+    assert_eq!(requests.len(), 1 + asked);
+    let messages = &requests[asked].messages;
     let sent = serde_json::to_string(messages).unwrap();
     assert!(messages.iter().all(|m| m.group_all_family.is_none()));
     assert!(sent.contains("It is in."), "{sent}");
-    assert_eq!(sent.contains(PRIVATE), family_only, "{sent}");
+    let private = family_only && since != Since::GuestJoined;
+    assert_eq!(sent.contains(PRIVATE), private, "{sent}");
+    let later = since != Since::Nothing;
+    assert_eq!(sent.contains("Is it raining?"), later, "{sent}");
     for field in [
         "reply_to:",
         "message_id: thread-17",
