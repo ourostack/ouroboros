@@ -2879,9 +2879,7 @@ impl Host {
         (!first.is_empty()).then(|| {
             format!(
                 "{} and {} share this number{whose}. Any of them may pick up and hear the first \
-                 words, so find out who it is before you say anything private. If any of it is \
-                 private, a voicemail says only who you are, who it's for and to ring back, not what \
-                 it's about.",
+                 words, so find out who it is before you say anything private.",
                 first.join(", "),
                 last.name
             )

@@ -2435,13 +2435,16 @@ impl DaemonTools {
             return Ok(receipt.to_string());
         }
         // The voice knows nothing of who else may pick up unless it's told.
-        let told = match shared {
+        let told = match &shared {
             Some(shared) => format!("{purpose}\n{shared}"),
             None => purpose.to_string(),
         };
         let mut args = json!({"to": to, "purpose": told.trim(), "opening": opening, "key": key});
         if follows {
             args["follow"] = json!(true);
+        }
+        if shared.is_some() {
+            args["shared"] = json!(true);
         }
         let request = host
             .request_action(VOICE_SENSE, ActionName::VoicePlaceCall, args)

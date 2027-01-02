@@ -829,19 +829,25 @@ impl VoiceHandler {
 
     /// Dials `to`, or reuses the call request `key` already placed (or one to `to` still
     /// ringing), and waits for it to be answered or to fail. Dialing counts against the wait.
+    /// With `follow` the voice may hold it by itself; `shared` is whether several people have `to`.
     fn place_call(
         &self,
         to: &str,
         purpose: Option<String>,
         opening: Option<String>,
         key: Option<String>,
-        follow: bool,
+        (follow, shared): (bool, bool),
         expires: u64,
     ) -> Result<Value, RpcError> {
         let deadline = Instant::now() + OUTCOME_WAIT;
         let base = &self.public_base_url;
         let words = opening.clone();
         let (why, asked_as) = (purpose.clone(), key.clone());
+        // For a turn that leads the call. The voice has its own, and leaks when it's told this too.
+        let purpose = purpose.map(|why| match shared {
+            true => format!("{why} A voicemail says only who you are, who it's for and to ring back, not what it's about."),
+            false => why,
+        });
         let mut route_wait = Duration::ZERO;
         let dial = || {
             // Only here: asked again about a call already placed, it answers for that one.
@@ -881,7 +887,8 @@ impl VoiceHandler {
             )?;
             // Before they can pick up, which is what looks for it.
             if let Some(words) = words.filter(|_| follow && self.control.talks()) {
-                let talk = Talk::new(self.agent(), to, &words, why, asked_as, Instant::now());
+                let (agent, now) = (self.agent(), Instant::now());
+                let talk = Talk::new(agent, to, &words, why, shared, asked_as, now);
                 self.model_holds(&placed.call_sid, talk);
             }
             Ok(placed)
@@ -1640,7 +1647,11 @@ impl VoiceHandler {
                 opening,
                 key,
                 follow,
-            } => self.place_call(&to, purpose, opening, key, follow, req.deadline),
+                shared,
+            } => {
+                let how = (follow, shared);
+                self.place_call(&to, purpose, opening, key, how, req.deadline)
+            }
             VoiceControlCommand::VoiceFollow { call, answer } => self.follow(&call, answer),
             VoiceControlCommand::ResponseCancel {
                 call_id,
@@ -2123,7 +2134,7 @@ mod tests {
         ));
         handler.register_call("CA1", "voice_pstn", "+15550142", Some("MZ1"));
         let now = Instant::now();
-        let mut talk = Talk::new("desk", "+15550142", "Hi!", None, None, now);
+        let mut talk = Talk::new("desk", "+15550142", "Hi!", None, false, None, now);
         talk.opened(true, now);
         let hang_up = json!({"type": "response.function_call_arguments.done",
             "name": "hang_up", "call_id": "call", "arguments": "{}"});
