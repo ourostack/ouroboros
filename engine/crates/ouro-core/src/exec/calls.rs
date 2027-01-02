@@ -24,6 +24,7 @@ impl ReportedUsage {
             cache_read_tokens: self.cache_read_tokens?,
             cache_write_tokens: self.cache_write_tokens?,
             output_tokens: self.output_tokens?,
+            ..Usage::default()
         })
     }
 
@@ -42,6 +43,7 @@ impl ReportedUsage {
             cache_read_tokens: cached,
             cache_write_tokens: written,
             output_tokens: self.output_tokens.unwrap_or(0),
+            ..Usage::default()
         }
     }
 }
