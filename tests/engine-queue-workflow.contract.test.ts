@@ -454,3 +454,35 @@ describe("a pull request's required check `rust-v2`", () => {
     expect(text).toContain("\n    name: rust-v2\n    needs: tests\n    if: always() && needs.tests.outputs.passed != 'true'\n")
   })
 })
+
+describe("a release that wasn't built before it landed", () => {
+  const jobs = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2-release.yml"), "utf8").split("\njobs:\n")[1]
+  const job = (name: string): string => jobs.split(new RegExp(`^ {2}${name}:\\n`, "m"))[1].split(/^ {2}[a-z]/m)[0]
+  const starts = (name: string, event: string, build: string, carried?: string): boolean => {
+    const condition = job(name).match(/^ {4}if: \$\{\{ (.*) \}\}$/m)![1].replace(/needs\.([\w-]+)/g, 'needs["$1"]')
+    return runInNewContext(condition, {
+      cancelled: () => false, github: { event_name: event }, inputs: {},
+      needs: { "resolve-version": { outputs: { build } }, carried: { outputs: { carried } } },
+    })
+  }
+
+  it("is left to a newer one only after a push, and is built whenever that isn't known", () => {
+    for (const name of ["build-binaries", "build-container"]) {
+      expect(job(name)).toContain("needs: [resolve-version, carried]")
+      expect(starts(name, "push", "true", "true")).toBe(false)
+      expect(starts(name, "push", "true", "false")).toBe(true)
+      // The look failed, or there was none: in the merge queue and by hand every build still runs.
+      for (const event of ["push", "merge_group", "workflow_dispatch"]) expect(starts(name, event, "true", undefined)).toBe(true)
+      expect(starts(name, "push", "false", undefined)).toBe(false)
+      expect(starts(name, "pull_request", "true", undefined)).toBe(false)
+    }
+    expect(starts("carried", "push", "true")).toBe(true)
+    for (const event of ["merge_group", "workflow_dispatch", "pull_request"]) expect(starts("carried", event, "true")).toBe(false)
+    expect(job("carried")).toContain("continue-on-error: true")
+  })
+
+  it("keeps its place in the line for a Mac, whatever a newer one does", () => {
+    expect(job("build-macos")).toContain("needs: ahead\n")
+    expect(job("build-macos")).not.toMatch(/carried|concurrency/)
+  })
+})
