@@ -27,7 +27,8 @@ const RECEIVED_AT: u64 = 10_000;
 pub(super) struct Unavailable(pub(super) AtomicUsize);
 
 impl ModelExecutor for Unavailable {
-    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        eprintln!("unexpected sender model request: {:?}", req.messages);
         self.0.fetch_add(1, Ordering::SeqCst);
         Err(ModelError::Unavailable("synthetic outage".into()))
     }
