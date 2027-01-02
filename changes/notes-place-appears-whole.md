@@ -1,0 +1,1 @@
+`ouro connect` and `ouro doctor` no longer say that the notes of an agent's other machines can't be read when they run right after the agent's first `ouro up`. They could look while git was still making the place the notes are kept in.
