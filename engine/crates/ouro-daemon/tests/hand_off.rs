@@ -3984,17 +3984,24 @@ fn what_the_daemon_began_by_itself_has_for_a_busy_chat_is_said_there_once() {
         );
         w.run_on();
         w.teams().nora_sends("msg-8", "Is it raining?");
-        written.recv_timeout(Duration::from_secs(30)).unwrap();
+        crate::patience::until("the question's answer is held", || {
+            written.try_recv().is_ok()
+        });
         w.runs_by_itself(id, None);
-        for _ in 0..3 {
+        crate::patience::until("the autonomous update is handed to the busy chat", || {
             w.clock.advance(MINUTE);
             w.scheduler.tick();
-        }
+            w.status(id) == "completed"
+        });
         go.send(()).unwrap();
-        w.run_on();
+        crate::patience::until("the busy chat says the fare update", || {
+            w.run_on();
+            w.texts().iter().any(|text| text.contains("fare is due"))
+        });
         let texts = w.texts();
         let fares = texts.iter().filter(|t| t.contains("fare is due")).count();
-        assert_eq!(fares, 1, "{id}: {texts:?}");
+        let prompts: Vec<_> = w.model.requests().iter().map(newest_prompt).collect();
+        assert_eq!(fares, 1, "{id}: {texts:?}\n{prompts:#?}");
         assert!(!texts.iter().any(|t| t == "Pay the fare."), "{id}");
         assert!(texts.iter().any(|t| t.contains("it's dry")), "{id}");
     }
