@@ -1335,12 +1335,14 @@ function privateReturnAckLeakError(answer: string | undefined, heldTokens: Reado
 function claimsPrivateReturnQueued(answer: string | undefined): boolean {
   if (!answer) return false
   const normalized = answer.toLowerCase().replace(/\u2019/g, "'")
-  const negation = /\b(?:can't|cannot|won't|not|never|haven't|hasn't|isn't|wasn't|don't|didn't|wouldn't|shouldn't|neither|nor|no private (?:work|pass))\b/
-  return normalized.split(/[;.!?]|\b(?:but|although)\b|,\s*(?=(?:i|it|the|private|inner)\b)|\band\s+(?=(?:i|it|the|private|inner)\b)/).some((clause) =>
-    !negation.test(clause)
-    && /\b(queued|queue|will return|return when|when .*complete|when .*completes|private pass|private runtime completes|inner dialog completes|later)\b/.test(clause)
-    && /\b(private|inner|return|queued|later)\b/.test(clause),
-  )
+  const negation = /\b(?:can't|cannot|won't|not|never|nothing|no|haven't|hasn't|isn't|wasn't|don't|didn't|wouldn't|shouldn't|neither|nor)\b/
+  return normalized.split(/[;.!?]|\b(?:but|although|though)\b|,\s*(?=(?:i|it|the|private|inner)\b)|\band\s+(?=(?:i|it|the|private|inner)\b)/).some((clause) => {
+    const promise = /\b(?:queued|queue|will return|return when|when .*complete|when .*completes)\b/.exec(clause)
+    const beforePromise = promise ? clause.slice(0, promise.index) : clause
+    return !negation.test(beforePromise)
+      && /\b(queued|queue|will return|return when|when .*complete|when .*completes|private pass|private runtime completes|inner dialog completes|later)\b/.test(clause)
+      && /\b(private|inner|return|queued|later)\b/.test(clause)
+  })
 }
 
 /** For a step without `ponder`: answer now, but allow for a later step to reopen it. */

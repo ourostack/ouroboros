@@ -857,6 +857,9 @@ describe("ponder packets in runAgent", () => {
     "I queued the private pass although I can't promise when.",
     "It is queued privately, but I can't promise when.",
     "I cannot promise a date and I queued the private pass.",
+    "I queued the private pass and can't promise when it will finish.",
+    "I queued the private pass, not sure when it will finish.",
+    "The private pass is queued, though I can't promise a date.",
   ])("rejects a queued claim even alongside an unrelated qualification: %s", async (answer) => {
     mockCreate.mockReturnValueOnce(makeStream(settleChunks(answer)))
     mockCreate.mockReturnValueOnce(makeStream(settleChunks("I have not started the work.")))
@@ -881,6 +884,9 @@ describe("ponder packets in runAgent", () => {
     "I never queued the private pass.",
     "I am not running a private pass.",
     "I cannot think privately, reflect on it, or return later.",
+    "Nothing was queued.",
+    "No work has been queued.",
+    "There is no queued private pass.",
   ])("delivers an honest refusal without treating it as a queued claim: %s", async (answer) => {
     mockCreate.mockReturnValueOnce(makeStream(settleChunks(answer)))
     mockCreate.mockReturnValueOnce(makeStream(settleChunks("unexpected retry")))
