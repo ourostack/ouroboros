@@ -3877,7 +3877,7 @@ impl Host {
                 continue;
             }
             if let Some(to) = self.address(&opening.sense_id, &p, session)
-                && let Some(words) = describe_heard(&p)
+                && let Some(words) = self.describe_heard(&p)
             {
                 lines.push(format!("[reply_to: {}]\n{words}", to.arguments()));
             }
