@@ -172,8 +172,12 @@ pub struct Sent {
 /// What is known about a sent message since. Only an answer to it shows that they saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Since {
-    /// They have sent no message since.
-    Nothing { who: String },
+    /// They have sent no message since. `piled` is how many they were sent since their last one,
+    /// this one included, and how long ago that was.
+    Nothing {
+        who: String,
+        piled: Option<(usize, u64)>,
+    },
     /// The first message they have sent since, which may be about something else.
     Wrote {
         who: String,
@@ -779,10 +783,16 @@ impl NowBoard {
 
     fn since(since: &Since) -> String {
         match since {
-            Since::Nothing { who } => format!(
-                "no message from {} since, so not known to be seen",
-                clean(who)
-            ),
+            Since::Nothing { who, piled } => {
+                let who = clean(who);
+                let piled = piled.filter(|(sent, _)| *sent > 1).map(|(sent, at)| {
+                    format!("; {sent} sent since {who} last wrote, {} ago", ago(at))
+                });
+                format!(
+                    "no message from {who} since, so not known to be seen{}",
+                    piled.unwrap_or_default()
+                )
+            }
             Since::Wrote {
                 who,
                 words,
@@ -1653,7 +1663,10 @@ mod tests {
                 chat,
                 text: "The hall is booked for Friday at six, and Sam brings the keys.".into(),
                 ago_ms: 40 * 60_000,
-                since: (!over).then(|| Since::Nothing { who: "Pat".into() }),
+                since: (!over).then(|| Since::Nothing {
+                    who: "Pat".into(),
+                    piled: None,
+                }),
                 earlier,
                 over,
             }

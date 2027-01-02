@@ -4,7 +4,7 @@
 use crate::one_being::{
     Recording, bundle, delivered, impressions, inbound, limit, turn_context, write,
 };
-use ouro_core::{ManualClock, Trust};
+use ouro_core::{CancelToken, ManualClock, Trust};
 use ouro_daemon::{Daemon, TurnRequest};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -134,6 +134,28 @@ fn what_somebody_asked_to_keep_is_not_shown_where_that_person_reads() {
     // Kit isn't whom it is kept from.
     let seen = home.chat("Kit");
     assert!(seen.contains(LIMIT), "{seen}");
+}
+
+/// Nor does how much somebody was sent give away a text that came of it.
+#[test]
+fn the_count_of_what_somebody_was_sent_leaves_out_what_is_kept_from_them() {
+    for (kept, sent) in [(json!([]), 2), (json!([mums("imessage:chat-Mum")]), 1)] {
+        let home = home(|_, _| kept);
+        for from in ["imessage:chat-Mum", "habit:round"] {
+            let key = format!("tool:send_message:{from}:toolu_2:abcd");
+            delivered(&home.d, &key, "chat-Pia", "are you free on Friday?");
+        }
+        let model = Recording(Mutex::new(Vec::new()));
+        let mut req = TurnRequest::new("imessage:chat-Pia", "anything new?");
+        req.trust = Trust::Family;
+        req.friend_id = Some("friend-Pia".into());
+        home.d
+            .run_turn_unjournaled(&req, &model, CancelToken::new())
+            .unwrap();
+        let seen = turn_context(&model.0.into_inner().unwrap()[0]);
+        let line = format!("previous_message: Pia last wrote just now; {sent} sent since\n");
+        assert!(seen.contains(&line), "{seen}");
+    }
 }
 
 #[test]

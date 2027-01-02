@@ -674,6 +674,135 @@ fn a_sent_message_says_what_is_known_since() {
     assert_eq!(line("G1"), "; Sam reacted \"heart\" to it <1m ago");
 }
 
+/// What piled up is counted from the person's last message, not from where the board begins.
+#[test]
+fn every_session_sees_how_much_somebody_was_sent_since_they_last_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    // The owner has an account on this machine.
+    write(
+        &root,
+        "friends/friend-owner.json",
+        &json!({"id": "friend-owner", "name": "Pat", "trustLevel": "family", "kind": "human",
+            "externalIds": [{"provider": "imessage", "externalId": OWNER},
+                {"provider": "local", "externalId": "pat"}]})
+        .to_string(),
+    );
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let look = |session: &str, set: &dyn Fn(&mut TurnRequest)| {
+        let model = Recording(Mutex::new(Vec::new()));
+        let mut req = TurnRequest::new(session, "a job finished");
+        set(&mut req);
+        // Journaled, its own request would count as the person writing.
+        d.run_turn_unjournaled(&req, &model, CancelToken::new())
+            .unwrap();
+        turn_context(&model.0.lock().unwrap()[0])
+    };
+    let sam = |req: &mut TurnRequest| req.friend_id = Some("friend-sam".into());
+    let family = |req: &mut TurnRequest| req.trust = Trust::Family;
+
+    inbound(&d, "S0", "chat-sam", SAM, None, "off for the day!");
+    inbound(&d, "G0", GROUP, SAM, Some("Book club"), "hi all");
+    inbound(&d, "P0", OWNER_CHAT, OWNER, None, "me too!");
+    clock.advance(MIN);
+    for (at, from) in ["imessage:chat-sam", "scheduled:a", "scheduled:b"]
+        .iter()
+        .enumerate()
+    {
+        for chat in ["chat-sam", OWNER_CHAT] {
+            delivered(
+                &d,
+                &format!("tool:send_message:{from}:{chat}{at}:0"),
+                chat,
+                "news",
+            );
+        }
+        // The group's and somebody else's texts aren't Sam's.
+        delivered(
+            &d,
+            &format!("tool:send_message:{from}:group{at}:0"),
+            GROUP,
+            "chat",
+        );
+        clock.advance(5 * 60 * MIN);
+    }
+
+    // All three are outside the board's three hours by now.
+    let seen = look("imessage:chat-sam", &sam);
+    assert!(
+        seen.contains("previous_message: Sam last wrote 15h ago; 3 sent since\n"),
+        "{seen}"
+    );
+    // A job with no sender is told of the owner's pile, and nobody unknown is.
+    let seen = look("scheduled:c", &family);
+    assert!(
+        seen.contains("previous_message: Pat last wrote 15h ago; 3 sent since\n"),
+        "{seen}"
+    );
+    let seen = look("imessage:stranger", &|_| ());
+    assert!(!seen.contains("previous_message"), "{seen}");
+    // Others read a group.
+    let seen = look(&format!("imessage:{GROUP}"), &|req| {
+        sam(req);
+        req.group = Some(Default::default());
+    });
+    assert!(
+        seen.contains("previous_message: Sam last wrote 15h ago\n"),
+        "{seen}"
+    );
+
+    delivered(
+        &d,
+        "tool:send_message:scheduled:c:last:0",
+        "chat-sam",
+        "more news",
+    );
+    let board = look("mcp:worker", &family);
+    assert!(
+        board.contains(
+            "\"more news\"; no message from Sam since, so not known to be seen; 4 sent since Sam last wrote, 15h ago\n"
+        ),
+        "{board}"
+    );
+
+    // One they sent before, and that came in only now, doesn't add what came before their last.
+    d.arc_store()
+        .unwrap()
+        .record_inbound(
+            &InboundEvent {
+                transport: "imessage",
+                idempotency_key: "late",
+                payload: &json!({"params": {"conversation_id": "chat-sam", "transport_meta": {},
+                    "sender_external_id": SAM, "sent_at": T1430 - 60 * MIN,
+                    "content_blocks": [{"kind": "text", "text": "packing"}]}}),
+            },
+            clock.now_ms(),
+        )
+        .unwrap();
+    // A chat they never wrote in is theirs too.
+    delivered(
+        &d,
+        "tool:send_message:scheduled:c:new:0",
+        &format!("any;-;{SAM}"),
+        "news",
+    );
+    let seen = look("imessage:chat-sam", &sam);
+    assert!(
+        seen.contains("previous_message: Sam last wrote 15h ago; 5 sent since\n"),
+        "{seen}"
+    );
+
+    // It starts again when they write, wherever they do.
+    inbound(&d, "G1", GROUP, SAM, Some("Book club"), "back!");
+    clock.advance(MIN);
+    let seen = look("imessage:chat-sam", &sam);
+    assert!(
+        seen.contains("previous_message: Sam last wrote 1m ago\n"),
+        "{seen}"
+    );
+}
+
 #[test]
 fn a_chat_turn_leaves_its_own_chat_off_the_board() {
     let dir = tempfile::tempdir().unwrap();

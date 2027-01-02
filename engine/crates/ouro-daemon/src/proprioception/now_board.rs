@@ -891,7 +891,7 @@ impl View<'_> {
                 board.sent.push(Sent {
                     chat: labels.session(&m.session),
                     by: labels.sender(&m.key, &m.session),
-                    since: labels.since(&m, now_ms),
+                    since: labels.since(&m, &self.shown, now_ms),
                     text: ouro_core::redact::hide_link_keys(&m.text),
                     ago_ms: now_ms.saturating_sub(m.at_ms),
                     earlier: 0,
@@ -1216,7 +1216,7 @@ impl<'a> Labels<'a> {
 
     /// What is known since `sent` was sent. A group shows only an answer to it: who else has seen
     /// it there isn't known.
-    fn since(&self, sent: &Moment, now_ms: u64) -> Option<Since> {
+    fn since(&self, sent: &Moment, shown: &Shown, now_ms: u64) -> Option<Since> {
         let ago = |at: u64| now_ms.saturating_sub(at);
         let (transport, conv) = sent.session.split_once(':')?;
         // A thread is its own session, in the chat it is part of.
@@ -1239,7 +1239,7 @@ impl<'a> Labels<'a> {
             return None;
         }
         let first = local_time::first_since(self.arc, &person, sent.at_ms).ok()?;
-        let who = person.name;
+        let who = person.name.clone();
         Some(match first {
             Some((at, payload)) => Since::Wrote {
                 who,
@@ -1255,7 +1255,15 @@ impl<'a> Labels<'a> {
                 },
                 ago_ms: ago(at),
             },
-            None => Since::Nothing { who },
+            None => {
+                let wrote = local_time::last_wrote(self.arc, &person, None).unwrap_or(None);
+                let sent =
+                    |at| local_time::sent_since(self.arc, &self.friends, &person, shown, at).ok();
+                Since::Nothing {
+                    who,
+                    piled: wrote.and_then(|at| Some((sent(at)?, ago(at)))),
+                }
+            }
         })
     }
 

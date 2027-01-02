@@ -116,7 +116,7 @@ fn readers_of(arc: &ArcStore, root: &Path, chat: &str, at_ms: u64) -> Option<Rea
 
 /// `chat` without a thread, and as every machine writes it: Messages has one chat as
 /// `iMessage;-;+1555…` here and `any;-;+1555…` there.
-fn plain(chat: &str) -> String {
+pub(crate) fn plain(chat: &str) -> String {
     let chat = chat.split_once('#').map_or(chat, |(chat, _)| chat);
     let Some((transport, conversation)) = chat.split_once(':') else {
         return chat.to_owned();
@@ -276,8 +276,12 @@ impl Shown {
 
     /// Whether `m` may be shown here: both the chat it went to and the one that sent it must be.
     pub(crate) fn moment(&self, arc: &ArcStore, m: &Moment) -> bool {
-        self.session(arc, &m.session)
-            && sender_of(&m.key).is_none_or(|from| self.session(arc, from))
+        self.sent(arc, &m.session, &m.key)
+    }
+
+    /// [`Self::moment`] for a send known by its chat and journal key.
+    pub(crate) fn sent(&self, arc: &ArcStore, session: &str, key: &str) -> bool {
+        self.session(arc, session) && sender_of(key).is_none_or(|from| self.session(arc, from))
     }
 
     pub(crate) fn limit(&self, limit: &Limit) -> bool {

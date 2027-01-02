@@ -1,0 +1,1 @@
+Before the agent writes to someone, it now sees how many messages they were sent since they last wrote, and how long ago that was, such as "17 sent since Sam last wrote, 14h ago". It counts every session's messages to that person's own chats, also those from before the last few hours. Nothing is held back.
