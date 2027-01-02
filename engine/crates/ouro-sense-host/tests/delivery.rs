@@ -1737,6 +1737,37 @@ fn busy_peer_refusal_can_be_spent_once_and_a_crash_in_flight_does_not_rearm_it()
         assert!(told.contains(text), "{told}");
     }
     client.shutdown();
+
+    // The sense saved the delivery before the crash. Looking in the chat finds it.
+    struct Delivered;
+    impl SenseHandler for Delivered {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            panic!("sent again")
+        }
+        fn outbound_receipt(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            Ok(DeliveryReceipt {
+                external_message_id: "direct:same-key".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+    }
+    let chat = "a2a:did:key:butler";
+    let listed = rig.store.checked_sends(chat).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].kind, ouro_arc::MomentKind::Unconfirmed);
+    let client = connect_as(&rig, "a2a", Arc::new(Delivered));
+    let checked = rig.host.check_sends(chat).unwrap();
+    assert_eq!(checked[0].kind, ouro_arc::MomentKind::Sent);
+    assert_eq!(
+        rig.store
+            .get_side_effect("same-key")
+            .unwrap()
+            .unwrap()
+            .status,
+        SideEffectStatus::Receipt
+    );
+    client.shutdown();
     rig.host.shutdown();
 }
 
