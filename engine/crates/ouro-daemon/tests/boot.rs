@@ -1150,14 +1150,16 @@ fn words_refused_before_the_request_hold_nothing_back() {
 /// call go.
 struct AsksAgain {
     steps: AtomicUsize,
-    takes_pictures: bool,
+    refuses_pictures: Option<fn(String) -> ModelError>,
 }
 
 impl ModelExecutor for AsksAgain {
     fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         let mut blocks = req.messages.iter().flat_map(|m| &m.content);
-        if !self.takes_pictures && blocks.any(|b| matches!(b, ContentBlock::Media { .. })) {
-            return Err(ModelError::InvalidRequest("no pictures".into()));
+        if let Some(refuses) = self.refuses_pictures
+            && blocks.any(|b| matches!(b, ContentBlock::Media { .. }))
+        {
+            return Err(refuses("no pictures".into()));
         }
         if is_still_asked(req) {
             return says("RUN", StopReason::EndTurn);
@@ -1181,7 +1183,7 @@ fn a_yes_to_a_later_request_of_the_same_turn_counts_only_what_was_refused_since_
     says_to(&d, "terms", "only if it is under 4", &Cannot(true));
     let model = AsksAgain {
         steps: AtomicUsize::new(0),
-        takes_pictures: true,
+        refuses_pictures: None,
     };
     let asked = d.resume(&req, &yes, &model).unwrap().approval.unwrap();
     assert_eq!(ran.load(Ordering::SeqCst), 0);
@@ -1193,20 +1195,30 @@ fn a_yes_to_a_later_request_of_the_same_turn_counts_only_what_was_refused_since_
 /// asked was part of what it asked about, and the next request comes after the file.
 #[test]
 fn a_file_sent_since_holds_one_yes_unless_all_of_it_is_in_front() {
-    for (kind, joined, takes_pictures, runs) in [
-        ("application/pdf", false, true, false),
-        ("application/pdf", true, true, true),
-        ("image/png", false, true, true),
-        ("image/png", false, false, false),
+    let unreadable: fn(String) -> ModelError = ModelError::InvalidRequest;
+    let too_big: fn(String) -> ModelError = ModelError::ContextOverflow;
+    for (kind, joined, refuses, runs) in [
+        ("application/pdf", false, None, false),
+        ("application/pdf", true, None, true),
+        ("image/png", false, None, true),
+        ("image/png", false, Some(unreadable), false),
+        ("image/png", false, Some(too_big), false),
     ] {
-        let case = format!("{kind} {joined} {takes_pictures}");
-        a_yes_after_a_file(kind, joined, takes_pictures, runs, &case);
+        let why = refuses.map(|refuses| refuses(String::new()));
+        let case = format!("{kind} {joined} {why:?}");
+        a_yes_after_a_file(kind, joined, refuses, runs, &case);
     }
 }
 
 /// `joined` is whether the turn that asked had read it, before it was given back for a turn of its
 /// own.
-fn a_yes_after_a_file(kind: &str, joined: bool, takes_pictures: bool, runs: bool, case: &str) {
+fn a_yes_after_a_file(
+    kind: &str,
+    joined: bool,
+    refuses_pictures: Option<fn(String) -> ModelError>,
+    runs: bool,
+    case: &str,
+) {
     const AT: u64 = 1_800_000_000_000;
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(dir.path(), &agent(json!({})));
@@ -1263,7 +1275,7 @@ fn a_yes_after_a_file(kind: &str, joined: bool, takes_pictures: bool, runs: bool
     clock.advance(1_000);
     let model = AsksAgain {
         steps: AtomicUsize::new(0),
-        takes_pictures,
+        refuses_pictures,
     };
     let next = d.resume(&req, &answer_to(&asked, true), &model).unwrap();
     let first = usize::from(runs);

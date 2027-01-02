@@ -1702,6 +1702,9 @@ pub fn resume_turn_durable_with_liveness(
                 Ok(prepared) => prepared,
                 Err(err) => return ResumeReport::failed(None, false, err),
             };
+            if !checkpoint.refused_picture_ids.is_empty() {
+                deps.cancel.refuse_pictures();
+            }
             // Before the claim, so an outage or a restart leaves it waiting, to be asked again.
             let unheard = observer.unheard.take();
             let about = (&checkpoint, answer);
@@ -6982,7 +6985,6 @@ fn drive_on<'scope>(
         };
 
         if !dctx.refused_picture_ids.is_empty() {
-            deps.cancel.refuse_pictures();
             request.omit_pictures(|handle| {
                 (dctx.refused_picture_ids.contains(&picture_id(handle))).then_some(PICTURE_REFUSED)
             });

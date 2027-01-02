@@ -2715,6 +2715,7 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
                         .attr("image_bytes", sent)
                         .attr("error", error.to_string()),
                     );
+                    cancel.refuse_pictures();
                     limit = sent / 2;
                     let fewer = self.fit(&mut request.messages, limit);
                     sent = if fewer < sent {
