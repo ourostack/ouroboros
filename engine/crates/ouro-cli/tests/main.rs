@@ -32,6 +32,8 @@ mod no_roster;
 mod process_files;
 mod relative_bundle;
 mod run_turn_waits;
+#[cfg(unix)]
+mod setup_cli;
 mod slow_daemon;
 mod stop_ends_commands;
 mod time_turns;

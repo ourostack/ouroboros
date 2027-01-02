@@ -13,12 +13,22 @@ fn main() {
         }
         return;
     }
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    // First, since it has to work even where nothing else here would.
+    if let Some(answer) = ouro_cli::hook_answer(&args) {
+        use std::io::Write;
+        // Nobody reading it is no reason to fail.
+        let _ = writeln!(std::io::stdout(), "{answer}");
+        return;
+    }
     ouro_core::panics::end_process_on_panic();
     if let Err(error) = ouro_cli::track_installation() {
         eprintln!("{error}");
         std::process::exit(1);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
     // launchd starts this, not a person, so no command list has it.
     #[cfg(unix)]
     if let Some(("messages-door", rest)) = args.split_first().map(|(a, rest)| (a.as_str(), rest)) {

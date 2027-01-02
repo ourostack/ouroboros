@@ -60,6 +60,7 @@ mod schema_compatibility;
 mod sense_connect;
 mod serve;
 mod serve_v1;
+mod setup_cli;
 mod start_fix;
 mod startup;
 mod sync;
@@ -69,6 +70,7 @@ mod undo;
 pub mod updater;
 #[cfg(unix)]
 pub use messages_door::messages_door;
+pub use setup_cli::hook_answer;
 
 use ax::{
     Audience, AxEffect, AxErrorShape, AxRef, NextStep, OutcomeBuilder, OutcomeHuman, OutcomeState,
@@ -1332,6 +1334,56 @@ const COMMANDS: &[Command] = &[
             "agent_not_well",
         ],
         example: "ouro-v2 mcp doctor --agent me",
+    },
+    Command {
+        name: "setup",
+        aliases: &[],
+        summary: "Connect Claude Code or Codex to the agent: add the agent's MCP server to that tool's settings with the tool's own command, and leave everything already there as it is",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag {
+                required: true,
+                ..Flag::enum_opt("tool", setup_cli::TOOLS, "The coding tool to connect")
+            },
+        ],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "runs_on_v1",
+            "tool_missing",
+            "no_home",
+            "settings_unreadable",
+            "name_taken",
+            "other_settings",
+            "tool_refused",
+            "not_registered",
+            "mcp_bridge_failed",
+            "agent_not_answering",
+        ],
+        example: "ouro-v2 setup --tool claude-code --agent me",
+    },
+    Command {
+        name: "hook",
+        aliases: &[],
+        summary: "Answer a coding tool's hook from settings written while the agent was on v1, and do nothing else. It takes any words after it and always succeeds; no new settings need it",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: true,
+        args: &[Arg {
+            name: "event",
+            description: "What the coding tool's settings call the event, such as stop",
+            required: false,
+            rest: true,
+            listed_by: None,
+        }],
+        flags: &[AGENT],
+        refusals: &[],
+        example: "ouro-v2 hook stop --agent me",
     },
     Command {
         name: "friction add",
@@ -6137,6 +6189,10 @@ fn execute(
         }
         Err(Err(usage)) => return Err(usage),
     };
+    // It writes to the coding tool's settings, and asks the agent only through its MCP server.
+    if p.command == "setup" {
+        return Ok(setup_cli::run(p, &bundle_dir));
+    }
     // Before the bundle is opened: a frozen daemon may hold its database.
     if p.command == "mind" {
         return Ok(minder::command(&bundle_dir, flag(p, "wait")));
@@ -8500,6 +8556,15 @@ pub fn run_printing(
     stdout: Stdout,
     print: impl FnOnce(&Output),
 ) -> Output {
+    if let Some(answer) = hook_answer(args) {
+        let out = Output {
+            stdout: format!("{answer}\n"),
+            stderr: String::new(),
+            exit: EXIT_DONE,
+        };
+        print(&out);
+        return out;
+    }
     ouro_core::build::set_commit(env!("OURO_BUILD_COMMIT"));
     ouro_daemon::installation::record(concat!(
         "\x1eouro-v2-build:",
