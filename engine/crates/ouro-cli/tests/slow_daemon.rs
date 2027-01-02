@@ -231,6 +231,7 @@ fn ask_partial_with(
                 }
                 Err(error) => panic!("synthetic partial-status listener: {error}"),
             };
+            asked.set_nonblocking(false).unwrap();
             asked
                 .set_read_timeout(Some(Duration::from_secs(1)))
                 .unwrap();

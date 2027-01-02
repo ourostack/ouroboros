@@ -1351,6 +1351,8 @@ mod tests {
                 token: "t".into(),
                 agent: "keeper".into(),
                 started_at_ms: 1,
+                #[cfg(unix)]
+                process_start_token: None,
                 #[cfg(windows)]
                 windows_process: None,
                 sense_socket: None,
@@ -1371,6 +1373,7 @@ mod tests {
                 while !finished.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
                             stream
                                 .set_read_timeout(Some(Duration::from_secs(1)))
                                 .unwrap();
