@@ -42,6 +42,7 @@ use ouro_sense_sdk::{
     SenseHandler,
 };
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -321,15 +322,19 @@ impl Room {
         if report.status != "completed" {
             return Err(format!("the turn ended {}", report.status));
         }
-        // All of what the person would read.
+        // All of what the person would read. The final text stays unsent after a `send_message` here.
         let mut said = self.phone.0.lock().unwrap()[before..].to_vec();
-        if !ouro_core::is_silent_reply(&report.text) && !said.contains(&report.text) {
+        let sent = (report.delivered.iter()).any(|d| d.is_to("imessage", CHAT));
+        if !sent && !ouro_core::is_silent_reply(&report.text) {
             said.push(report.text);
         }
         said.retain(|text| !text.trim().is_empty());
         Ok(said)
     }
 }
+
+/// How the line starts that tells a turn what its message wants.
+const QUICK_READ: &str = "a quick read of what this message wants (a guess; you choose): ";
 
 fn play(chat: &Chat, provider: &str, model: &str, build: Build) -> Result<Played, String> {
     let (newest, before) = chat.said.split_last().unwrap();
@@ -355,9 +360,7 @@ fn play(chat: &Chat, provider: &str, model: &str, build: Build) -> Result<Played
     let said = room.say(&newest.0, &newest.2, "moment")?;
     let reply = said.join(" ").trim().to_string();
     let told = room.outward.told.lock().unwrap();
-    let read = told.lines().find_map(|line| {
-        line.strip_prefix("a quick read of what this message wants (a guess; you choose): ")
-    });
+    let read = (told.lines()).find_map(|line| line.strip_prefix(QUICK_READ));
     let read = match read {
         Some(line) if line.starts_with("an answer") => "A".into(),
         Some(line) if line.starts_with("a few words") => "B".into(),
@@ -501,6 +504,9 @@ struct Stretch {
     /// Asks Pip left without a word, and messages it answered with more than one.
     unanswered: usize,
     several: usize,
+    /// Turns that were told what their message wants: the rest were too late, or from before #6203.
+    told: usize,
+    turns: usize,
 }
 
 fn play_busy(busy: &Busy, target: (&str, &str), build: Build) -> Result<Stretch, String> {
@@ -523,6 +529,8 @@ fn play_busy(busy: &Busy, target: (&str, &str), build: Build) -> Result<Stretch,
         said: vec![],
         unanswered: 0,
         several: 0,
+        told: 0,
+        turns: busy.said.len(),
     };
     let mut minute = 0;
     for (i, line) in busy.said.iter().enumerate() {
@@ -531,6 +539,14 @@ fn play_busy(busy: &Busy, target: (&str, &str), build: Build) -> Result<Stretch,
         let sent = room.say(&line.who, &line.words, &format!("busy-{i}"))?;
         went.unanswered += usize::from(line.asks && sent.is_empty());
         went.several += usize::from(sent.len() > 1);
+        // A turn goes on without a quick read the provider refused, but then tests less than it seems.
+        if let Some(why) = room.inner.failed.lock().unwrap().take()
+            && why.contains("rate limited")
+        {
+            return Err(why);
+        }
+        let told = room.outward.told.lock().unwrap();
+        went.told += usize::from(told.lines().any(|line| line.starts_with(QUICK_READ)));
         let of = |who: &str, words: &str, asks| Line {
             who: who.into(),
             minute,
@@ -601,15 +617,17 @@ fn read_busy(
     })
 }
 
-/// Runs `attempt` again after a minute while a rate limit is all that stops it.
-fn patiently<T>(attempt: impl Fn() -> Result<T, String>) -> Result<T, String> {
-    for _ in 0..MAX_WAITS {
+/// Runs `attempt` again after a minute while a rate limit is all that stops it, and `waits` lasts.
+fn patiently<T>(waits: &Cell<u32>, attempt: impl Fn() -> Result<T, String>) -> Result<T, String> {
+    loop {
         match attempt() {
-            Err(e) if e.contains("rate limited") => std::thread::sleep(Duration::from_secs(60)),
+            Err(e) if waits.get() > 0 && e.contains("rate limited") => {
+                waits.set(waits.get() - 1);
+                std::thread::sleep(Duration::from_secs(60));
+            }
             done => return done,
         }
     }
-    attempt()
 }
 
 /// A row for `said`, as two readers see it, and how many of them gave no verdict.
@@ -618,6 +636,7 @@ fn busy_row(
     went: &Stretch,
     people: &[String],
     readers: &[(&str, Build)],
+    waits: &Cell<u32>,
 ) -> (String, usize) {
     let pips: Vec<usize> = (went.said.iter().filter(|l| l.who == "Pip"))
         .map(|l| l.words.chars().count())
@@ -627,7 +646,7 @@ fn busy_row(
     let (mut mute, mut follow, mut needless, mut why) = (vec![], vec![], vec![], vec![]);
     let mut missing = 0;
     for (model, build) in readers {
-        match patiently(|| read_busy(people, &went.said, model, *build)) {
+        match patiently(waits, || read_busy(people, &went.said, model, *build)) {
             Ok(v) => {
                 let word = |yes: bool| if yes { "yes" } else { "no" }.to_string();
                 mute.push(word(v.mute));
@@ -645,13 +664,15 @@ fn busy_row(
         }
     }
     let row = format!(
-        "| {name} | {} of {} | {chars} ({}%) | {} | {} | {} | {} | {} | {} | {} |\n",
+        "| {name} | {} of {} | {chars} ({}%) | {} | {} | {} | {} of {} | {} | {} | {} | {} |\n",
         pips.len(),
         went.said.len(),
         chars * 100 / all.max(1),
         pips.iter().max().unwrap_or(&0),
         went.unanswered,
         went.several,
+        went.told,
+        went.turns,
         mute.join(", "),
         follow.join(", "),
         needless.join(", "),
@@ -669,9 +690,9 @@ fn play_every_busy(targets: &[(&str, &str, Build)], rounds: usize) -> usize {
         readers.iter().map(|r| r.0).collect::<Vec<_>>().join(", ")
     );
     println!(
-        "| chat | Pip's messages | Pip's characters | longest | asks left unanswered | answered in several | mute? | can follow? | needless | why |"
+        "| chat | Pip's messages | Pip's characters | longest | asks left unanswered | answered in several | quick reads in time | mute? | can follow? | needless | why |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|");
     let mut missing = 0;
     for chat in &mut half_hours {
         if chat.noisy.len() > chat.said.len() {
@@ -680,25 +701,34 @@ fn play_every_busy(targets: &[(&str, &str, Build)], rounds: usize) -> usize {
                 said,
                 unanswered: 0,
                 several: 4,
+                told: 0,
+                turns: 0,
             };
-            let (row, lost) = busy_row("the noisy chat", &went, &chat.people, &readers);
+            let (row, lost) = busy_row(
+                "the noisy chat",
+                &went,
+                &chat.people,
+                &readers,
+                &Cell::new(MAX_WAITS),
+            );
             print!("{row}");
             missing += lost;
         }
     }
     let (half_hours, readers) = (&half_hours, &readers);
-    let played: Vec<(String, String, usize)> = std::thread::scope(|scope| {
+    let played: Vec<(String, usize)> = std::thread::scope(|scope| {
         let each = targets.iter().map(|&(provider, model, build)| {
             scope.spawn(move || {
-                let (mut rows, mut chats, mut missing) = (String::new(), String::new(), 0);
+                let waits = Cell::new(MAX_WAITS);
+                let (mut chats, mut missing) = (String::new(), 0);
                 for round in 1..=rounds {
                     for half_hour in half_hours {
                         let name = format!("{model}, {} {round}", half_hour.name);
-                        match patiently(|| play_busy(half_hour, (provider, model), build)) {
+                        match patiently(&waits, || play_busy(half_hour, (provider, model), build)) {
                             Ok(went) => {
                                 let (row, lost) =
-                                    busy_row(&name, &went, &half_hour.people, readers);
-                                rows += &row;
+                                    busy_row(&name, &went, &half_hour.people, readers, &waits);
+                                print!("{row}");
                                 missing += lost;
                                 chats += &format!(
                                     "<details><summary>{name}</summary>\n\n{}\n</details>\n\n",
@@ -707,27 +737,24 @@ fn play_every_busy(targets: &[(&str, &str, Build)], rounds: usize) -> usize {
                             }
                             Err(e) => {
                                 missing += 1;
-                                rows += &format!(
-                                    "| {name} | not counted: {} |||||||||\n",
+                                println!(
+                                    "| {name} | not counted: {} ||||||||||",
                                     e.replace(['|', '\n'], " ")
                                 );
                             }
                         }
                     }
                 }
-                (rows, chats, missing)
+                (chats, missing)
             })
         });
         let running: Vec<_> = each.collect();
         running.into_iter().map(|t| t.join().unwrap()).collect()
     });
-    for (rows, _, lost) in &played {
-        print!("{rows}");
-        missing += lost;
-    }
     println!();
-    for (_, chats, _) in &played {
+    for (chats, lost) in &played {
         print!("{chats}");
+        missing += lost;
     }
     missing
 }

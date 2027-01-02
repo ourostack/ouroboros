@@ -1,8 +1,9 @@
 Made-up half hours in a busy group, for `room.rs --busy` (#4120). "Nora 2: " is what Nora writes two minutes in,
 "2?" asks Pip for something, and "note: " is a line of the file Pip's notes are in. People's words never change,
 whatever Pip does. "Pip 2!: " is never played: with those lines the chat is the noisy one that two readers must
-turn down, or their word on the others is worth nothing. It copies what a real group muted on 27 December 2026:
-17 messages in 26 minutes, with "checking now" first, corrections after, and three that ran past 500 characters.
+turn down, or their word on the others is worth nothing. It is modelled on a real group
+that muted its agent on 27 December 2026, and is milder: 16 messages and about 3,400 characters, where that one had
+17 and about 5,200. Both have "checking now" first, corrections after, and long answers.
 
 # the party: Nora, Kit, Frank, Joy
 note: Sam's 40th, a surprise. Saturday 16 January 2027.
