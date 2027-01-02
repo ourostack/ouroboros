@@ -2617,7 +2617,7 @@ fn check_retired_refusal(answered_thread: bool) {
     });
     assert!(second.host.wait_idle(T));
     assert_eq!(after.resumes(), 0);
-    assert_eq!(*after.refusals.lock().unwrap(), ["chat-dm:c1"]);
+    assert_eq!(*after.refusals.lock().unwrap(), [session]);
     assert!(
         after.model.inner.asked.lock().unwrap().is_empty(),
         "retired refusal reached the model again"
