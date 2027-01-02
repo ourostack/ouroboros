@@ -169,9 +169,23 @@ impl CanWait {
     }
 }
 
-/// Where what the last turn of `session` left out is kept, for `peek_session`.
-pub(crate) fn path(bundle_root: &Path, session: &str) -> PathBuf {
-    let name = format!("{}.txt", crate::sanitize(session));
+/// Keeps `text` at `path`, whole or not at all: an older turn's lines never pass for this one's.
+pub(crate) fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    use ouro_core::private_files;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ if text.is_empty() => return Ok(()),
+        _ => private_files::create_dir(path.parent().unwrap_or(path))?,
+    }
+    private_files::write(path, text).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
+/// Where what a turn left out is kept: under its session while it is the session's last, for
+/// `peek_session`, and under its checkpoint while it waits for a yes.
+pub(crate) fn path(bundle_root: &Path, id: &str) -> PathBuf {
+    let name = format!("{}.txt", crate::sanitize(id));
     bundle_root.join("state").join("left-out").join(name)
 }
 

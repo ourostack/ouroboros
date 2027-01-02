@@ -4520,6 +4520,100 @@ fn what_can_wait_takes_only_the_room_that_the_rest_of_a_turn_leaves() {
     }
 }
 
+/// A tool that waits for a yes.
+struct Asks;
+
+impl ouro_core::ToolExecutor for Asks {
+    fn descriptors(&self) -> Vec<ouro_core::ToolDescriptor> {
+        let schema = json!({"type": "object"});
+        let asks = ouro_core::ToolDescriptor::new("paint", "Paint the hull", schema);
+        vec![asks.with_effect(ouro_core::Effect::Consequential, true)]
+    }
+
+    fn execute(
+        &self,
+        _: &ouro_core::ToolCall,
+        _: &ouro_core::ToolContext,
+    ) -> ouro_core::ToolOutcome {
+        ouro_core::ToolOutcome::ok("Painted.")
+    }
+}
+
+#[test]
+fn a_turn_that_goes_on_after_a_yes_reads_its_own_lines_that_were_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let card = |id: &str| {
+        let task = "---\ntitle: Wait\nstatus: processing\n---\n\n**Next step:** Wait.\n";
+        write(&root, &format!("desk/{id}/task.md"), task);
+    };
+    card("idle/boat");
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::new(ManualClock::new(T1430)))
+        .with_extra_tools(Arc::new(Asks));
+    asked(&d, "cli:dock", Trust::Family, "hi");
+    let no_room = || {
+        let saved = root.join("state/opening.json");
+        let text = std::fs::read_to_string(&saved).unwrap();
+        let mut opening: serde_json::Value = serde_json::from_str(&text).unwrap();
+        opening["scale"] = json!(50.0);
+        std::fs::write(&saved, opening.to_string()).unwrap();
+    };
+    let seen: Mutex<Vec<ModelRequest>> = Mutex::default();
+    let model = ouro_mind::testing::ScriptedModel::new(Box::new(|req, step| {
+        seen.lock().unwrap().push(req.clone());
+        let tool = ["paint", "peek_session", ""][step.min(2)];
+        let (said, stop) = match tool {
+            "" => (ModelEvent::TextDelta("Done.".into()), StopReason::EndTurn),
+            _ => (
+                ModelEvent::Block(ContentBlock::tool_use(tool, tool, json!({}))),
+                StopReason::ToolUse,
+            ),
+        };
+        Ok(vec![said, ModelEvent::Stop(stop)])
+    }));
+    let mut req = TurnRequest::new("cli:dock", "Paint the hull.");
+    req.trust = Trust::Family;
+    no_room();
+    assert_eq!(
+        d.run_turn(&req, &model).unwrap().status,
+        "awaiting_approval"
+    );
+    let opened = turn_context(&seen.lock().unwrap()[0]);
+    assert!(
+        opened.contains("`peek_session {}` gives them first"),
+        "{opened}"
+    );
+
+    // Another turn of the same chat runs before the yes, and leaves out what is so by then.
+    card("idle/shed");
+    no_room();
+    asked(&d, "cli:dock", Trust::Family, "How far are you?");
+    let approvals = d.approvals_snapshot().unwrap();
+    let approval = &approvals["approvals"][0];
+    let yes = ouro_core::policy::ApprovalAnswer {
+        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+        digest: approval["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    d.decide_approval(&yes, None, ouro_mind::LaneName::Outward, &model)
+        .unwrap();
+    let peeked = tool_result(seen.lock().unwrap().last().unwrap());
+    let left_out = peeked["left_out_of_this_turn"].as_str().unwrap();
+    assert!(left_out.contains("1 idle cards ("), "{left_out}");
+
+    // Where they can't be kept, no call is promised for them.
+    let kept = root.join("state/left-out");
+    std::fs::remove_dir_all(&kept).unwrap();
+    std::fs::write(&kept, "").unwrap();
+    no_room();
+    let opened = turn_context(&asked(&d, "cli:dock", Trust::Family, "And now?")[0]);
+    assert!(opened.contains("- not shown, for room: "), "{opened}");
+    assert!(!opened.contains("gives them first"), "{opened}");
+}
+
 /// Where every chat is long, no count says yet what the model takes for a token. Such an agent
 /// opened at 22,172 on 2027-01-02.
 #[test]
