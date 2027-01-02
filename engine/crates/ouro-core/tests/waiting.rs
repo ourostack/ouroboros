@@ -642,10 +642,12 @@ enum Answer {
     OnceAsked(usize, Box<Answer>),
     /// Thinks until every word asked for has begun, and one at least.
     OnceWordBegan(Box<Answer>),
+    /// A word that thinks until that many other requests have begun, unless it was asked for alone.
+    OnceStepsBegan(usize, Box<Answer>),
 }
 use Answer::{
-    Fails, IsStopped, OnceAsked, OnceWordBegan, Says, SaysAsTheyWrite, SaysSlowly, Silence,
-    TakenAsTheyWrite,
+    Fails, IsStopped, OnceAsked, OnceStepsBegan, OnceWordBegan, Says, SaysAsTheyWrite, SaysSlowly,
+    Silence, TakenAsTheyWrite,
 };
 
 /// A model on real time, which answers the request for a first word apart from the turn's others.
@@ -657,6 +659,8 @@ struct Thinker {
     turn: CancelToken,
     words_asked: AtomicUsize,
     words_begun: Arc<AtomicUsize>,
+    /// How many requests of the turn's others have, which is once the turn's side knows.
+    steps_begun: Arc<AtomicUsize>,
     /// Whether a word is asked for only after a request that had said nothing.
     word_follows: bool,
     /// What each request but those for a word was sent.
@@ -707,13 +711,22 @@ impl Thinker {
                 think_until(&|| self.words_asked.load(Ordering::SeqCst) >= words)?;
                 return self.answer(*then, asked, req, token);
             }
+            OnceStepsBegan(enough, then) => {
+                let begun = || self.steps_begun.load(Ordering::SeqCst) >= enough;
+                think_until(&|| begun() || !req.beside_another)?;
+                return self.answer(*then, asked, req, token);
+            }
             OnceWordBegan(then) => {
                 think_until(&|| begun(self.words_asked.load(Ordering::SeqCst).max(1)))?;
                 return self.answer(*then, asked, req, token);
             }
         };
         self.answered.lock().unwrap().push((asked, req.effort));
-        let (token, begun) = (token.clone(), Arc::clone(&self.words_begun));
+        let begun = match asked {
+            true => &self.words_begun,
+            false => &self.steps_begun,
+        };
+        let (token, begun) = (token.clone(), Arc::clone(begun));
         Ok(Box::new(events.into_iter().enumerate().map(
             move |(i, event)| {
                 // The turn has its first event by now, so nothing may cut the rest off.
@@ -724,7 +737,7 @@ impl Thinker {
                     }
                     token.steer_said("and this", Vec::new(), 1);
                 }
-                if asked && i == 1 {
+                if i == 1 {
                     begun.fetch_add(1, Ordering::SeqCst);
                 }
                 Ok(event)
@@ -877,6 +890,7 @@ fn speak_on(
         turn: cancel.clone(),
         words_asked: AtomicUsize::default(),
         words_begun: Arc::default(),
+        steps_begun: Arc::default(),
         word_follows: !within.is_zero(),
         stepped: Mutex::default(),
     };
@@ -1532,6 +1546,42 @@ fn the_answer_a_word_leaves_open_comes_from_the_request_that_was_already_running
     }
 }
 
+/// A call that begins while a word is written is work, so they still wait for a word. The next
+/// request is out before that is asked for, and doesn't cut it off again.
+#[test]
+fn a_word_that_gave_way_to_work_is_written_beside_the_next_request() {
+    for streams in [false, true] {
+        let more = Says(words_with_more(streams).remove(0));
+        let words = vec![Silence, OnceStepsBegan(2, Box::new(more))];
+        let work = |id, words| OnceAsked(words, Box::new(Says(calls("", &[shell(id)]))));
+        let steps = vec![work("s1", 1), work("s2", 2), Says(rest())];
+        let ran = speak(ari(streams), SOON, words, steps);
+        let all: &[&str] = match streams {
+            true => &["shell", "shell"],
+            false => &["shell", "send_message", "shell"],
+        };
+        assert_eq!(names(&ran), all);
+        assert_eq!(reached(&ran)[0], "Checking the timetable.");
+        assert_eq!(ran.answered, [STEP, STEP, WORD, STEP]);
+    }
+}
+
+/// The step began, but that isn't why these words didn't come.
+#[test]
+fn a_late_word_that_fails_is_asked_for_twice_at_most() {
+    let fails = || Box::new(Fails(ModelError::Unavailable("busy".into())));
+    let words = vec![
+        Silence,
+        OnceStepsBegan(2, fails()),
+        OnceStepsBegan(3, fails()),
+    ];
+    let work = |id, words| OnceAsked(words, Box::new(Says(calls("", &[shell(id)]))));
+    let steps = vec![work("s1", 1), work("s2", 2), work("s3", 3), Says(rest())];
+    let ran = speak(ari(false), SOON, words, steps);
+    assert_eq!(names(&ran), ["shell", "shell", "shell"]);
+    assert_eq!(ran.answered, [STEP; 4]);
+}
+
 #[test]
 fn work_it_began_while_the_word_was_written_goes_on() {
     for streams in [false, true] {
@@ -1727,6 +1777,16 @@ fn the_word_and_the_request_beside_it_give_way_to_each_other() {
     assert!(word.begin() && !first.may_ask_twice());
     word.take();
     assert!(first.may_ask_twice());
+
+    // A late word outlasts the first answer, but not a second try at a request that hangs.
+    let first = turn.first_request();
+    let word = turn.word_beside(&first);
+    assert!(word.stay() && first.begin() && !word.is_cancelled() && word.begin());
+    let first = turn.first_request();
+    let word = turn.word_beside(&first);
+    assert!(word.stay() && first.may_ask_twice() && word.is_cancelled() && !word.begin());
+    let first = turn.first_request();
+    assert!(first.begin() && !turn.word_beside(&first).stay());
 
     turn.cancel();
     assert!(first.is_cancelled() && !first.is_dropped());

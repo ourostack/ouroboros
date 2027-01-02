@@ -830,6 +830,8 @@ const WORD_BEGAN: u8 = 2;
 /// The first request was asked a second time, which takes the word's place.
 const ASKED_TWICE: u8 = 4;
 const FIRST_ENDED: u8 = 8;
+/// The word goes on even once the first request begins.
+const WORD_STAYS: u8 = 16;
 
 impl Beside {
     fn stands(&self) -> u8 {
@@ -845,10 +847,18 @@ impl Beside {
         was.is_ok() || self.stands() & mark != 0
     }
 
+    /// The marks that end a word which hasn't begun, as things stand `now`.
+    fn ends_a_word(now: u8) -> u8 {
+        match now & WORD_STAYS {
+            0 => FIRST_BEGAN | ASKED_TWICE,
+            _ => ASKED_TWICE,
+        }
+    }
+
     /// Whether this is a word that the first request left no room for before it began.
     fn let_go(&self) -> bool {
         let now = self.stands();
-        self.is_word && now & WORD_BEGAN == 0 && now & (FIRST_BEGAN | ASKED_TWICE) != 0
+        self.is_word && now & WORD_BEGAN == 0 && now & Self::ends_a_word(now) != 0
     }
 }
 
@@ -1220,8 +1230,15 @@ impl CancelToken {
     /// This request begins to answer, with words or a call. False for a word that was let go.
     pub fn begin(&self) -> bool {
         self.beside().is_none_or(|beside| match beside.is_word {
-            true => beside.mark(WORD_BEGAN, FIRST_BEGAN | ASKED_TWICE),
+            true => beside.mark(WORD_BEGAN, Beside::ends_a_word(beside.stands())),
             false => beside.mark(FIRST_BEGAN, 0),
+        })
+    }
+
+    /// Keeps this word from being let go because the first request begins. False if it already was.
+    pub fn stay(&self) -> bool {
+        self.beside().is_some_and(|beside| {
+            beside.is_word && beside.mark(WORD_STAYS, FIRST_BEGAN | ASKED_TWICE)
         })
     }
 
@@ -1256,7 +1273,7 @@ impl CancelToken {
         {
             // Another word may be asked for, should this one come to nothing.
             if let Some(beside) = request.beside.as_ref().filter(|beside| beside.is_word) {
-                beside.both.fetch_and(!WORD_BEGAN, Ordering::SeqCst);
+                (beside.both).fetch_and(!(WORD_BEGAN | WORD_STAYS), Ordering::SeqCst);
             }
             let tried = request.tried.lock();
             let tried = std::mem::take(&mut *tried.unwrap_or_else(PoisonError::into_inner));
