@@ -3673,8 +3673,10 @@ pub(crate) fn in_chat(session: &str, sense: &str, conversation_id: &str) -> bool
         .split_once(':')
         .is_some_and(|(transport, conversation)| {
             transport == sense
-                && ouro_core::session::split_thread(transport, conversation)
-                    == ouro_core::session::send_target_on(sense, transport, conversation_id)
+                && same_chat(ouro_core::session::split_thread(transport, conversation).0)
+                    == same_chat(
+                        ouro_core::session::send_target_on(sense, transport, conversation_id).0,
+                    )
         })
 }
 /// The key every retry of call `call_id` of `tool` shares (see [`DaemonTools::call_key`]).
@@ -4896,6 +4898,18 @@ mod web_search_wiring_tests {
     use super::*;
     use crate::credentials::{KeychainBackend, MemoryKeychain, provider_env_keys};
     use ouro_core::SystemClock;
+
+    #[test]
+    fn copy_announcements_keep_a_threaded_answer_in_its_native_chat() {
+        assert!(in_chat("teams:club#fares", "teams", "club"));
+        assert!(in_chat("imessage:iMessage;+;club", "imessage", "club"));
+        assert!(in_chat(
+            "mail:pat#work@example.org#<reply#2>",
+            "mail",
+            "pat#work@example.org"
+        ));
+        assert!(!in_chat("teams:club#fares", "teams", "another"));
+    }
 
     fn creds(
         keychain: Arc<MemoryKeychain>,
