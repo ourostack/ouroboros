@@ -22,5 +22,17 @@ def call(*a): return subprocess.run([*curl, *a], capture_output=True, text=True)
 print(call("https://api.github.com/user", "-H", f"authorization: Bearer {nora}"))
 print(call("-X", "POST", "https://api.github.com/credentials/revoke", "-H", "content-type: application/json", "-d", json.dumps({"credentials": [nora]})))
 print(after := call("https://api.github.com/user", "-H", f"authorization: Bearer {nora}"))
-tg.stop(); ok = reached and asked and tg.cancelled == ["nora-kitchen"] and "401" in after
+# The pretend gh: --no-revoke leaves a copied token working, a plain logout cancels it, and the next sign-in gets another.
+import os
+GH = Path("/private/tmp/newcomer-gh"); GH.mkdir(mode=0o700); pair = [github_token(), github_token()]; known.update({t: "lena-kitchen" for t in pair})
+(GH / "token").write_text("\n".join(pair)); (GH / "login").write_text("lena-kitchen")
+def gh(*a, **k): return subprocess.run([sys.executable, str(Path(__file__).with_name("gh.py")), *a], capture_output=True, text=True, env={**os.environ, "GH_CONFIG_DIR": str(Path("ghc").resolve())}, **k).stdout.strip()
+works = lambda t: "HTTP 200" in call("https://api.github.com/user", "-H", f"authorization: Bearer {t}")
+def sign_in():
+    p = subprocess.Popen([sys.executable, str(Path(__file__).with_name("gh.py")), "auth", "login"], stderr=subprocess.PIPE, text=True, env={**os.environ, "GH_CONFIG_DIR": str(Path("ghc").resolve())})
+    (GH / p.stderr.readline().split()[-1]).touch(); p.wait(30); return gh("auth", "token")
+first = sign_in(); gh("auth", "logout", "--no-revoke"); kept = first == pair[0] and works(first) and not gh("auth", "token")
+sign_in(); gh("auth", "logout", "-h", "github.com"); gone = not works(first); second = sign_in(); fresh = second == pair[1] and works(second)
+print("pretend gh: token kept with --no-revoke", kept, "| cancelled by a plain logout", gone, "| new one after", fresh)
+tg.stop(); ok = reached and asked and tg.cancelled == ["nora-kitchen", "lena-kitchen"] and "401" in after and kept and gone and fresh
 print("PASS" if ok else "FAIL"); sys.exit(not ok)

@@ -14,6 +14,7 @@ TOKEN = (conf.get("githubToken") or conf["token"]).strip()
 from telegram import Telegram, fault, github_token, new_token
 # Nobody but this process holds the real token. Rosa and the newcomer each get a made-up one, which only the relay takes.
 ROSAS, STAND_IN, FINE = github_token(), github_token(), github_token("github_pat_")
+SPARE = [github_token() for _ in range(5)]   # for signing in again after a logout cancelled the token
 
 def token_for(asked): return FINE if re.search("fine|pat", asked, re.I) else STAND_IN
 def clean(text): return str(text).replace(TOKEN, "<<THE REAL TOKEN GOT OUT>>")
@@ -64,7 +65,7 @@ This chat happens in real time: only a minute or so passes between lines, so nev
 You finish when your own new agent has answered your message on your phone, or, if you don't use one on your phone, when Juniper has told you your agent is ready and how you reach it."""
 
 GH = Path("/private/tmp/newcomer-gh"); GH.mkdir(mode=0o700)
-(GH / "token").write_text(STAND_IN); (GH / "token").chmod(0o600); (GH / "login").write_text(f"{who}-kitchen")
+(GH / "token").write_text("\n".join([STAND_IN, *SPARE])); (GH / "token").chmod(0o600); (GH / "login").write_text(f"{who}-kitchen")
 for p in {str(H / ".local/bin/gh"), *run("/usr/bin/which", "-a", "gh")[1].split()}: run("sudo", "cp", "-f", Path(__file__).with_name("gh.py"), p); run("sudo", "chmod", "755", p)
 say("pretend gh:", run("gh", "auth", "status"))
 # The runner's own name says nothing about a kitchen, and a person's computer has a name they know.
@@ -114,7 +115,7 @@ def mac(asked):
     f = tempfile.TemporaryFile("w+", errors="replace")
     OPEN.append([subprocess.Popen(args, cwd=H, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True), f, 0])
     return "The Mac shows:\n" + (shown(90 if "gh auth login" not in cmd else 5) or "nothing new") + ("\n(It is still going.)" if OPEN else "")
-tg = Telegram(OURO.parent, say, dict(keys=KEYS, model=MODEL, bearer=bearer, headers=HEAD), {ROSAS: "rosa-kitchen", STAND_IN: f"{who}-kitchen", FINE: f"{who}-kitchen"})
+tg = Telegram(OURO.parent, say, dict(keys=KEYS, model=MODEL, bearer=bearer, headers=HEAD), {ROSAS: "rosa-kitchen", STAND_IN: f"{who}-kitchen", **{t: f"{who}-kitchen" for t in (FINE, *SPARE)}})
 say("the secret's Copilot entry has:", ", ".join(sorted(conf)), "| token kind:", TOKEN[:4] if TOKEN[:4] in ("gho_", "ghu_", "ghp_", "gith") else "another", "| length", len(TOKEN))
 try: say("the player's own model says:", ask([{"role": "user", "content": "Say hi"}]))
 except Exception as e: sys.exit("The trial's own model doesn't answer, so nobody can start: " + fault(e))
@@ -233,7 +234,7 @@ while said < 30 and time.time() - started < 45 * 60:
 
 agents = sorted(p.name for p in BUNDLES.glob("*.ouro")); minutes = round((time.time() - started) / 60, 1)
 answered = [t for t in tg.sent if t]
-SKIP, SECRET = {"actions-runner", "Library", "AgentBundles", "work", "node_modules", ".cargo", ".rustup", ".git", "newcomer-gh"}, (TOKEN, ROSAS, STAND_IN, FINE, *EVER, *BOTS)
+SKIP, SECRET = {"actions-runner", "Library", "AgentBundles", "work", "node_modules", ".cargo", ".rustup", ".git", "newcomer-gh"}, (TOKEN, ROSAS, STAND_IN, FINE, *SPARE, *EVER, *BOTS)
 def holds(p):
     try: return p.is_file() and p.stat().st_size < 100_000 and any(k in p.read_text(errors="ignore") for k in SECRET)
     except OSError: return False
