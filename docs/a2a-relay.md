@@ -83,7 +83,7 @@ The [relay's 64 KiB sender list](https://github.com/ourostack/friends-relay/blob
 - **Remove a peer:** take it out of the peers file and restart the sense. The relay then turns its messages away.
 - **Leave the relay:** run `ouro a2a relay leave --agent <agent>` and restart the sense. Peers' messages then fail at the relay instead of waiting for nobody. It refuses while messages wait there: let the running agent collect them first.
 - **Another relay:** leave the old one, then join the new one. The peers must move too.
-- **New key:** `sense-a2a identity --agent-name <agent> --change-key ~/AgentBundles/<agent>.ouro` also takes the old key off the relay. Join again with a new invite before the restart. The peers are told of the new key ([more](#when-a-v2-agent-changes-its-key)).
+- **New key:** `ouro a2a identity --agent <agent> --change-key` also takes the old key off the relay. Join again with a new invite before the restart. The peers are told of the new key ([more](#when-a-v2-agent-changes-its-key)).
 
 If you run a relay, set `RELAY_DIRECTORY_CREDENTIAL`, so strangers can't look up which agents are on it.
 
@@ -103,7 +103,7 @@ Afterwards the old DID still works as an address: a task, a watch or a message a
 
 On a new machine the agent has its bundle, but not its key. When its vault opens there, the old key comes back from it and nothing changes for its peers. When the vault doesn't open because its unlock is gone too, a [buddy](auth-and-providers.md) that keeps the unlock can only seal it to a key the agent has:
 
-1. `sense-a2a identity --agent-name <agent> --replace-lost-key <bundle>` gives the agent a new key and publishes the new DID. The bundle keeps the old DID as `lostDid`. A key file that came along but was encrypted to the old machine is moved aside. It refuses while this machine has a key that opens.
+1. `ouro a2a identity --agent <agent> --replace-lost-key` gives the agent a new key and publishes the new DID. The bundle keeps the old DID as `lostDid`. A key file that came along but was encrypted to the old machine is moved aside. It refuses while this machine has a key that opens.
 2. The buddy runs `ouro vault escrow --agent <buddy>`, then the agent runs `ouro vault unlock --agent <agent> --from-escrow <buddy>`.
 3. The agent's A2A sense tries the vault each minute. Once it opens, the old key from the vault signs the handoff, and peers follow as above. Peers on a relay are told once the relay answers, and the agent joins that relay again with a new invite.
 

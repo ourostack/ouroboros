@@ -2926,7 +2926,7 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
                     "`{name}` is running but signed out, so its tools can't reach the account"
                 ),
                 fix: Some(format!(
-                    "sign it in again with the token or login `mcpServers.{name}` in agent.json uses, from the agent's vault or the Mac it moved from, then run ouro-v2 restart"
+                    "sign it in again with the token or login `mcpServers.{name}` in agent.json uses, from the agent's vault or the Mac it moved from, then run `ouro-v2 restart`"
                 )),
                 actor: Some("agent-runnable".into()),
                 problem,

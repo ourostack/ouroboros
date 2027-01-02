@@ -15,8 +15,8 @@ use sense_a2a::handoff::{KeyHandoff, keep_own_handoff, own_handoffs, tell_throug
 use sense_a2a::keystore::{
     A2AKeyStore, DEFAULT_IDENTITY_ID, DEFAULT_KEYCHAIN_SERVICE, KeyMove, KeyStoreError,
     OpenedIdentity, OsKeychainKeyStore, canonical_store, choose_store, copy_key_file,
-    keep_off_keychain, move_key_file, open_identity, reject_plaintext_key_path,
-    v1_client_identity_file,
+    keep_off_keychain, key_file_did, move_key_file, open_identity, reject_plaintext_key_path,
+    v1_client_identity_file, waiting_did,
 };
 use sense_a2a::seen::FileSeenLedger;
 use sense_a2a::vault_key::{KeyVault, open_or_restore};
@@ -43,7 +43,7 @@ const USAGE: &str = "usage:
   sense-a2a leave-relay --bundle <path> [same key options]
   sense-a2a identity [--agent-name <name>] [--identity-id <id>] [--keychain-service <svc>] \\
     [--plaintext-key-dir <dir>] [--move-key-file <path> | --keep-off-keychain <expected-did>] \\
-    [--change-key <bundle>] [--copy-key-to <path>] [--json]
+    [--change-key <bundle>] [--copy-key-to <path>] [--expect-did <did>] [--json]
 
   join-relay    register the agent in this bundle with a relay and name the relay in its peers
                 file, so it and its peers on that relay can talk with no direct route. Reads the
@@ -74,7 +74,10 @@ const USAGE: &str = "usage:
                 follow by themselves; restart the agent afterwards
   --copy-key-to <path>
                 write the key to a new plaintext file only this OS user can read, to put in a
-                vault or bring to another machine; delete the file once it is there";
+                vault or bring to another machine; delete the file once it is there
+  --expect-did <did>
+                with --move-key-file or --copy-key-to, refuse a key that makes another DID;
+                give it again for each DID that is right";
 
 struct StderrSink;
 
@@ -292,6 +295,7 @@ struct IdentityArgs {
     move_key_file: Option<PathBuf>,
     keep_off_keychain: Option<String>,
     copy_key_to: Option<PathBuf>,
+    expect_did: Vec<String>,
     change_key: Option<PathBuf>,
     replace_lost_key: Option<PathBuf>,
     json: bool,
@@ -314,6 +318,7 @@ fn parse_identity(mut it: impl Iterator<Item = String>) -> Result<IdentityArgs, 
             }
             "--copy-key-to" => a.copy_key_to = Some(val("--copy-key-to")?.into()),
             "--keep-off-keychain" => a.keep_off_keychain = Some(val("--keep-off-keychain")?),
+            "--expect-did" => a.expect_did.push(val("--expect-did")?),
             "--json" => a.json = true,
             "--key-file" | "--plaintext-key-file" | "--client-identity-file" => {
                 a.plaintext_key_file = Some(val(&flag)?.into());
@@ -366,6 +371,13 @@ fn run_identity(args: Vec<String>) -> Result<(), String> {
             replace_lost_key(store.as_ref(), &id, bundle)?
         );
     }
+    check_key(
+        store.as_ref(),
+        &id,
+        a.move_key_file.as_deref(),
+        a.copy_key_to.is_some(),
+        &a.expect_did,
+    )?;
     let report = identity_report(
         store.as_ref(),
         &id,
@@ -571,7 +583,8 @@ fn change_key(home: &Path, id: &str, bundle: &Path) -> Result<String, String> {
         .map_err(|e| e.to_string())?
         .ok_or_else(|| {
             format!(
-                "the key for `{id}` is not kept off the keychain, so it was not changed. Move it first with: sense-a2a identity --identity-id {id} --keep-off-keychain <its DID>"
+                "the key for `{id}` is not kept off the keychain, so it was not changed. Move it first with: ouro a2a identity --agent {} --identity-id {id} --keep-off-keychain",
+                agent_in(bundle)
             )
         })?;
     let state = bundle.join("state");
@@ -660,6 +673,16 @@ fn replace_lost_key(store: &dyn A2AKeyStore, id: &str, bundle: &Path) -> Result<
             bundle.display()
         )
     })?;
+    // A wrong `id` has no key either, which says nothing about the agent's own.
+    let own = agent_in(bundle);
+    if id != own
+        && let Ok(Some(seed)) = store.load_seed(&own)
+        && A2AIdentity::from_seed(seed).did == published
+    {
+        return Err(format!(
+            "the key is not lost: this machine has {published}, under the name `{own}`. Nothing was changed"
+        ));
+    }
     // An address lost before this one is the one peers know, unless it led them on to this one.
     let lost = match lost_own_did(&state) {
         Some(first) if !has_handoff(bundle, &first, &published)? => first,
@@ -795,6 +818,37 @@ fn tell_after_loss(
     }
     publish_own_dids(&state, &new.did, None).map_err(|e| e.to_string())?;
     Ok(lines)
+}
+
+/// Refuses to copy a key that isn't there, and to move or copy one that makes another DID than
+/// `expected`. Has to run before [`identity_report`], which makes a key when there is none.
+fn check_key(
+    store: &dyn A2AKeyStore,
+    id: &str,
+    move_from: Option<&Path>,
+    copies: bool,
+    expected: &[String],
+) -> Result<(), String> {
+    let check = |given: Option<String>| match given {
+        Some(given) if !expected.is_empty() && !expected.contains(&given) => Err(format!(
+            "that key is for {given}, and this agent is known as {}. Nothing was changed",
+            expected.join(" or ")
+        )),
+        _ => Ok(()),
+    };
+    if let Some(path) = move_from {
+        return check(key_file_did(path).map_err(|e| e.to_string())?);
+    }
+    if !copies {
+        return Ok(());
+    }
+    // Loading takes a waiting key file in and empties it, so that one is checked first.
+    check(waiting_did(store, id).map_err(|e| e.to_string())?)?;
+    let seed = store.load_seed(id).map_err(|e| e.to_string())?;
+    let seed = seed.ok_or_else(|| {
+        format!("there is no key for `{id}` here, so nothing was copied and no key was made")
+    })?;
+    check(Some(A2AIdentity::from_seed(seed).did))
 }
 
 /// What `sense-a2a identity` prints: the identity's DID and where its key is kept, after moving
@@ -1150,6 +1204,8 @@ mod tests {
             parse_identity(args(&["--bogus"])).err().as_deref(),
             Some("unknown argument --bogus")
         );
+        let expecting = parse_identity(args(&["--expect-did", "did:key:z1"])).unwrap();
+        assert_eq!(expecting.expect_did, ["did:key:z1"]);
         let named = parse_identity(args(&["--client-identity-file", "/k.json"])).unwrap();
         assert_eq!(named.plaintext_key_file, Some(PathBuf::from("/k.json")));
     }
@@ -1231,6 +1287,39 @@ mod tests {
         );
         let here = std::env::current_dir().unwrap();
         assert_eq!(agent_in(Path::new(".")), agent_in(&here));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_that_is_missing_or_another_agents_is_refused_before_anything_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryKeyStore::new();
+        let err = check_key(&store, "ada", None, true, &[]).unwrap_err();
+        assert!(err.contains("nothing was copied"), "{err}");
+        assert!(store.load_seed("ada").unwrap().is_none());
+
+        let other = MemoryKeyStore::new();
+        other.store_seed("bo", &[7; 32]).unwrap();
+        let file = dir.path().join("bo.json");
+        let bo = copy_key_file(&other, "bo", &file).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let ada = ["did:key:zAda".to_owned()];
+        let err = check_key(&store, "ada", Some(&file), false, &ada).unwrap_err();
+        assert!(err.contains(&bo) && err.contains("did:key:zAda"), "{err}");
+        assert!(store.load_seed("ada").unwrap().is_none());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+
+        let both = [ada[0].clone(), bo.clone()];
+        check_key(&store, "ada", Some(&file), false, &both).unwrap();
+        check_key(&store, "ada", Some(&file), false, &[]).unwrap();
+        check_key(&other, "bo", None, true, &both).unwrap();
+        check_key(&other, "bo", None, true, &ada).unwrap_err();
+        check_key(&store, "ada", None, false, &ada).unwrap();
+
+        // A file waiting in the store's own folder is left there too.
+        let keys = sense_a2a::keystore::FileKeyStore::new(dir.path(), "test");
+        check_key(&keys, "bo", None, true, &ada).unwrap_err();
+        assert_eq!(std::fs::read(&file).unwrap(), before);
     }
 
     #[cfg(unix)]

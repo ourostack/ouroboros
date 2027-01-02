@@ -1,0 +1,3 @@
+- `ouro a2a identity` changes, moves, copies or replaces the A2A key of an agent on v2. Before, `--change-key` only printed `sense-a2a` commands to run yourself, and errors about a missing key named them too.
+- Copying an agent's A2A key no longer makes a new one when there is none, and a key file that belongs to another agent is refused before anything is stored.
+- Advice from `ouro rollback`, `ouro undo-later`, `ouro connect-messages`, `ouro memory search` and `ouro vault escrow` now names `ouro` commands.

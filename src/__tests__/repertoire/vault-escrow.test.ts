@@ -400,6 +400,9 @@ describe("v2SeedSource", () => {
     expect(() => missing.read()).toThrow("sense-a2a couldn't run (spawnSync sense-a2a ENOENT)")
     const failing = v2SeedSource("slugger", { privateDir, run: () => ({ status: 1, stdout: "", stderr: "{\"telemetry\":1}\nsense-a2a: the login keychain is locked\n" }) })
     expect(() => failing.read()).toThrow("sense-a2a failed (sense-a2a: the login keychain is locked)")
+    const stderr = (text: string) => v2SeedSource("slugger", { privateDir, run: () => ({ status: 1, stdout: "", stderr: text }) })
+    expect(() => stderr("sense-a2a: there is no key\n{\"telemetry\":1}\n").read()).toThrow("sense-a2a failed (sense-a2a: there is no key)")
+    expect(() => stderr("Killed\n").read()).toThrow("sense-a2a failed (Killed)")
     const seedless = v2SeedSource("slugger", { privateDir, run: (_command, args) => {
       fs.writeFileSync(args[4]!, JSON.stringify({ version: 1 }))
       return { status: 0, stdout: "", stderr: "" }
