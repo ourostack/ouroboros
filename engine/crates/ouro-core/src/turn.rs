@@ -98,6 +98,10 @@ pub const INTERRUPTED_TOOL_RESULT_PREFIX: &str = "interrupted:";
 const INTERRUPTED_TOOL_RESULT: &str = "interrupted: the process crashed while this approved tool \
     call was executing; its outcome is unknown — verify state before retrying";
 
+/// The same for a call after that one in its step: it may have run before the crash too.
+const INTERRUPTED_LATER_RESULT: &str = "interrupted: the process crashed during this step, and \
+    this call may already have run; its outcome is unknown — verify state before retrying";
+
 /// Starts the result of a tool call that never ran.
 pub const SKIPPED_TOOL_RESULT_PREFIX: &str = "skipped:";
 /// Result text recorded when a tool call was skipped because the turn was cancelled before start.
@@ -2366,12 +2370,11 @@ pub fn resume_turn_durable_with_liveness(
                         "this did not run: they said no, or what was said after you asked stopped it",
                     )
                 });
-                skipped(
-                    &calls,
-                    checkpoint.call_index + 1,
-                    &mut results,
-                    "interrupted by a crash during the previous call",
-                );
+                let later = calls.iter().skip(checkpoint.call_index + 1);
+                results.extend(later.map(|call| match cut_off_call(&call.input) {
+                    Some(why) => ContentBlock::not_run(&call.id, why),
+                    None => ContentBlock::tool_result(&call.id, INTERRUPTED_LATER_RESULT, true),
+                }));
                 let interrupted = approved;
                 disposition = if approved {
                     ApprovalDisposition::InterruptedUnknown

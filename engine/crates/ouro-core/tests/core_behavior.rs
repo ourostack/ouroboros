@@ -2767,6 +2767,65 @@ fn resume_turn_executing_crash_reports_interrupted_unknown_and_retains_checkpoin
     );
 }
 
+/// A crash may come after the later calls of the step ran and before that was saved, so none of them
+/// may be told as never run, except one whose input was cut off.
+#[test]
+fn a_crash_during_an_approved_call_leaves_the_later_calls_of_its_step_unknown() {
+    for approved in [true, false] {
+        let rig = Rig::new(vec![
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use(
+                    "t1",
+                    "send_money",
+                    json!({"amount": 1}),
+                )),
+                ModelEvent::Block(ContentBlock::tool_use("t2", "write_note", json!({}))),
+                ModelEvent::Block(ContentBlock::tool_use("t3", "write_note", json!("{\"a"))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
+            say("checking"),
+        ]);
+        let mut history = Vec::new();
+        let TurnOutcome::AwaitingApproval(mut cp) =
+            run_turn(&rig.deps(), &cfg(), &mut history, Message::user_text("pay")).unwrap()
+        else {
+            panic!("expected awaiting approval");
+        };
+        cp.stage = ApprovalStage::executing_unowned(approved);
+        rig.approvals.put(&cp).unwrap();
+        let answer = ApprovalAnswer {
+            checkpoint_id: cp.id.clone(),
+            digest: cp.digest.clone(),
+            approved,
+            actor_trust: Trust::Family,
+        };
+        resume_turn(&rig.deps(), &cfg(), &mut history, &answer).unwrap();
+        let told: Vec<_> = (history.iter().flat_map(|m| &m.content))
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    not_run,
+                    ..
+                } => Some((
+                    tool_use_id.as_str(),
+                    content.starts_with("interrupted:"),
+                    *not_run,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("t1", approved, !approved),
+                ("t2", true, false),
+                ("t3", false, true)
+            ]
+        );
+    }
+}
+
 #[test]
 fn executing_owner_liveness_blocks_live_remote_pid_and_recovers_dead_pid_or_expired_lease() {
     assert!(is_os_pid_alive(std::process::id()));
