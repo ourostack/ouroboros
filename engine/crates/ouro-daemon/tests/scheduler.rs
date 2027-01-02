@@ -12,6 +12,7 @@ use ouro_daemon::{
 use ouro_mind::LaneName;
 use ouro_mind::prompt::turn_context_of;
 use ouro_sense_host::host::Host;
+use ouro_sense_host::relay::{HELD_BACK, HELD_END, MOVED_ON};
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
 use ouro_sense_sdk::{
@@ -602,6 +603,58 @@ fn due_task(id: &str, at: u64, one_shot: bool) -> ScheduledTask {
         cut_off_sessions: Default::default(),
         run_in: None,
     }
+}
+
+#[test]
+fn a_copied_database_leaves_a_returned_message_with_its_holding_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let root = make_bundle(dir.path(), "holding", json!({}));
+    let holding = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let original = holding.arc_store().unwrap();
+    original.set_machine("holding").unwrap();
+    let id = format!("{MOVED_ON}ab12");
+    let mut task = due_task(&id, 1_000, true);
+    task.machine_id = Some("holding".into());
+    task.run_in = Some("cli".into());
+    original.create_scheduled_task(&task).unwrap();
+    original
+        .record_held(
+            "ab12",
+            HELD_BACK,
+            &json!({"sense": "imessage", "conversation_id": "chat-sam",
+                "from": "cli", "text": "Which train?"}),
+            1_000,
+        )
+        .unwrap();
+
+    let root = make_bundle(dir.path(), "copy", json!({}));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let copied = daemon.arc_store().unwrap();
+    copied.set_machine("copy").unwrap();
+    let task = original.get_scheduled_task(&id).unwrap().unwrap();
+    copied.create_scheduled_task(&task.body).unwrap();
+    let back = original.held("ab12", HELD_BACK).unwrap().unwrap();
+    copied.record_held("ab12", HELD_BACK, &back, 1_000).unwrap();
+    let before = copied.get_scheduled_task(&id).unwrap().unwrap();
+    copied
+        .create_scheduled_task(&due_task("local", 1_000, true))
+        .unwrap();
+    let scheduler = BackgroundScheduler::new(
+        daemon,
+        Arc::new(RecordingModel::new()),
+        SchedulerConfig::default(),
+    );
+
+    let report = scheduler.tick();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.tasks_ran, ["local"]);
+    let after = copied.get_scheduled_task(&id).unwrap().unwrap();
+    assert_eq!(after.generation, before.generation, "never claimed");
+    assert_eq!(after.body.status, "active");
+    assert!(after.body.enabled && after.body.claim_token.is_none());
+    assert_eq!(copied.held("ab12", HELD_BACK).unwrap(), Some(back));
+    assert!(copied.held("ab12", HELD_END).unwrap().is_none());
 }
 
 #[test]

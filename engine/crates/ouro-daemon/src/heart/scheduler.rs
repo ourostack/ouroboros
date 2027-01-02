@@ -1900,6 +1900,14 @@ impl BackgroundScheduler {
                 return;
             }
         };
+        let elsewhere = arc.elsewhere();
+        let foreign_return = |task: &ScheduledTask| {
+            task.id.starts_with(MOVED_ON) && elsewhere(task.machine_id.as_deref())
+        };
+        let tasks: Vec<_> = tasks
+            .into_iter()
+            .filter(|task| !foreign_return(task))
+            .collect();
         let mut due = 0;
         for task in &tasks {
             self.went_on();
@@ -1925,7 +1933,6 @@ impl BackgroundScheduler {
 
         // A copied database also has another machine's watches, its handed-off jobs and what those
         // go on by.
-        let elsewhere = arc.elsewhere();
         let other_tasks: Vec<_> = tasks
             .iter()
             .filter(|t| elsewhere(t.machine_id.as_deref()))
@@ -1965,14 +1972,15 @@ impl BackgroundScheduler {
             let mut skipped_task_ids = seen_task_ids.clone();
             let held = self.held_back(arc, &tasks, now_ms);
             skipped_task_ids.extend(kept_elsewhere.iter().cloned());
-            // Don't reserve a peer's turn or claim a question that arrived after we
-            // checked chat priority and credentials. The next pass will consider it.
-            let unchecked = |task: &ScheduledTask| {
-                task.id.starts_with(habit_pause::PREFIX) && !tasks.contains(task)
+            // A returned message stays with its delivery evidence, even in a copied database.
+            // Questions arriving after the readiness check wait for the next pass.
+            let not_here = |task: &ScheduledTask| {
+                foreign_return(task)
+                    || task.id.starts_with(habit_pause::PREFIX) && !tasks.contains(task)
             };
             let left = copies.map_or(Ok(Vec::new()), |c| {
                 c.take_in_tasks()?;
-                c.tasks_to_leave_where(|task| held.contains(&task.id) || unchecked(task))
+                c.tasks_to_leave_where(|task| held.contains(&task.id) || not_here(task))
             });
             skipped_task_ids.extend(held);
             match left {
@@ -1989,7 +1997,7 @@ impl BackgroundScheduler {
             let eligible = |task: &ScheduledTask| {
                 task.next_run_ms.is_some_and(|due| due <= now_ms)
                     && !skipped_task_ids.contains(&task.id)
-                    && !unchecked(task)
+                    && !not_here(task)
             };
             let mut claimed =
                 match arc.claim_due_scheduled_task_where(claimed_at_ms, &claim_token, eligible) {
