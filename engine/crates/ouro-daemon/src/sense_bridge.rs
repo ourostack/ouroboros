@@ -770,7 +770,9 @@ impl TurnRunner for DaemonTurnRunner {
         let words = crate::recent_exchange::their_words(&history, after);
         let who = sender.display_name.as_deref().map(str::trim);
         let who = who.filter(|w| !w.is_empty()).unwrap_or("the person here");
-        (!words.is_empty()).then(|| ouro_core::waiting::look_again(who, &words))
+        let unreported = crate::recent_exchange::unreported(&history, after);
+        (!words.is_empty())
+            .then(|| ouro_core::waiting::look_again(who, &words, unreported.as_deref()))
     }
 
     fn did_beside(&self, session: &str, key: &str) -> Option<Vec<String>> {

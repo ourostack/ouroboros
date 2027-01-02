@@ -338,3 +338,86 @@ fn a_first_word_whose_rest_is_refused_is_followed_by_word_that_it_ended() {
     assert!(facts.contains("- \"Checking the timetable.\"\n"), "{facts}");
     assert!(!facts.contains("when is my train?"), "{facts}");
 }
+
+const OFFER: &str = "report it with report_friction";
+
+/// Makes each of `calls` in turn, then answers.
+fn calls_then_says(
+    calls: Vec<(&'static str, serde_json::Value)>,
+) -> impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static {
+    move |request| {
+        let blocks = request.messages.iter().flat_map(|m| &m.content);
+        let made = blocks.filter(|b| matches!(b, ContentBlock::ToolUse { .. }));
+        match calls.get(made.count()) {
+            Some((name, input)) => Ok(call(&format!("c-{name}"), name, input.clone())),
+            None => Ok(say("I couldn't read it.")),
+        }
+    }
+}
+
+fn read_missing() -> (&'static str, serde_json::Value) {
+    (
+        "read_file",
+        json!({"path": "the-list-that-is-not-there.md"}),
+    )
+}
+
+/// A call that works: the agent's own saved name.
+fn works() -> (&'static str, serde_json::Value) {
+    ("read_file", json!({"path": "agent.json"}))
+}
+
+#[test]
+fn a_command_that_fails_twice_is_offered_as_a_report() {
+    let answer = calls_then_says(vec![read_missing(), read_missing()]);
+    let w = world(answer, |_| rest());
+    w.writes("m1", "what's on the list?");
+    let looks = w.looks();
+    assert_eq!(looks.len(), 1, "{looks:#?}");
+    assert!(
+        looks[0].contains("These calls of yours failed: `read_file` (2 times). ")
+            && looks[0].contains(OFFER),
+        "{}",
+        looks[0]
+    );
+    // Nothing is filed unless the agent chooses to.
+    let requests = w.model.requests();
+    assert_eq!(called(requests.last().unwrap(), "report_friction"), 0);
+}
+
+#[test]
+fn an_error_worked_round_is_offered_once() {
+    let answer = calls_then_says(vec![read_missing(), works()]);
+    let w = world(answer, |_| rest());
+    w.writes("m1", "what's on the list?");
+    w.writes("m2", "thanks");
+    let looks = w.looks();
+    assert_eq!(looks.len(), 2, "{looks:#?}");
+    assert!(
+        looks[0].contains("failed: `read_file`. ") && looks[0].contains(OFFER),
+        "{}",
+        looks[0]
+    );
+    assert!(!looks[1].contains("report_friction"), "{}", looks[1]);
+}
+
+#[test]
+fn a_tool_that_left_something_out_can_be_reported_and_a_report_made_is_not_asked_for_again() {
+    let w = world(calls_then_says(vec![works()]), |_| rest());
+    w.writes("m1", "what's on the list?");
+    let looks = w.looks();
+    assert!(
+        looks[0].contains(OFFER) && !looks[0].contains("calls of yours failed"),
+        "{}",
+        looks[0]
+    );
+
+    let report = json!({
+        "component": "tool:read_file", "severity": "medium", "symptom": "It can't find the list.",
+    });
+    let answer = calls_then_says(vec![read_missing(), ("report_friction", report)]);
+    let w = world(answer, |_| rest());
+    w.writes("m1", "what's on the list?");
+    let looks = w.looks();
+    assert!(!looks[0].contains("report_friction"), "{}", looks[0]);
+}

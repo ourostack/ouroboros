@@ -700,7 +700,8 @@ mod tests {
     #[test]
     fn a_second_look_that_finds_nothing_settles_nothing() {
         let mut look = turn(true);
-        look.message = ouro_core::waiting::look_again("Theo", &["can you look at this?".into()]);
+        look.message =
+            ouro_core::waiting::look_again("Theo", &["can you look at this?".into()], None);
         let quiet = rested("nothing missed", None);
         let observed = |heard, rest| {
             let told = ToldSoFar {

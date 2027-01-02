@@ -1,0 +1,1 @@
+- After your agent answers a friend on iMessage, Teams or Telegram, its second look now names any of its tools that failed and offers to report them, or anything they left out. Before, a fault it met could stay known to that one chat. Nothing is reported unless the agent chooses to.
