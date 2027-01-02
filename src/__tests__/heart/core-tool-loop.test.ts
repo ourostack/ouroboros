@@ -3150,7 +3150,11 @@ describe("runAgent tool loop guard", () => {
       const result = await runWith(channel, {})
       expect(result.outcome).toBe(right === "rest" ? "rested" : "settled")
       expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 2)
-      for (const [request] of mockCreate.mock.calls.slice(-2)) expect(JSON.stringify(request.messages)).toContain(`so the tools for more work are closed. call ${right} now`)
+      for (const [request] of mockCreate.mock.calls.slice(-2)) {
+        expect(JSON.stringify(request.messages)).toContain("the step budget for this turn is used up")
+        expect(JSON.stringify(request.messages)).toContain(`call ${right} now`)
+        expect(request.tools.map((tool: any) => tool.function.name)).not.toContain("probe")
+      }
     })
 
     it("ends a turn that keeps making a closing call it isn't offered", async () => {
@@ -3160,7 +3164,7 @@ describe("runAgent tool loop guard", () => {
       const result = await runWith("inner", { hardDisableTools: true }, callbacks)
       expect(result.outcome).toBe("errored")
       expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS)
-      expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(/iteration limit exhausted.*no way to report/) }), "terminal")
+      expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(/iteration limit exhausted.*before tool execution/) }), "terminal")
     })
 
     it("takes a rest whose arguments were put right after the last report was turned down for them", async () => {

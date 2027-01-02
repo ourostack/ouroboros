@@ -3241,18 +3241,9 @@ async function runCountedTurn(
               cap: NO_TOOL_CALL_MAX_RETRIES,
             },
           });
-          // This refusal lets messages through, so an effect that is itself a message can still be tried again.
-          if (stepReportIteration !== null) mayMessageInWrapUp = true
-          const stillSent = retryableHistoricalTools.filter(goesThroughInWrapUp)
-          const closed = retryableHistoricalTools.filter((name) => !stillSent.includes(name))
           rejectAttempt(msg, [{
             role: "user",
-            content: stepReportIteration !== null
-              ? [
-                closed.length > 0 ? `this exact request failed before through ${closed.join(", ")}, and that change is still unconfirmed. It can't be tried again in this turn. Say plainly that it isn't confirmed; don't report it as done.` : "",
-                stillSent.length > 0 ? `what failed before through ${stillSent.join(", ")} can still be sent in this turn: send exactly that again, and don't report it as done unless it succeeds.` : "",
-              ].filter(Boolean).join(" ")
-              : `this exact request previously reached a tool that is advertised again now. Its unresolved historical effect is through ${retryableHistoricalTools.join(", ")}. Read current state if needed, then retry the exact failed effect. Do not report completion until the effect succeeds.`,
+            content: `this exact request previously reached a tool that is advertised again now. Its unresolved historical effect is through ${retryableHistoricalTools.join(", ")}. Read current state if needed, then retry the exact failed effect. Do not report completion until the effect succeeds.`,
           }]);
           continue;
         }
@@ -3947,8 +3938,7 @@ async function runCountedTurn(
           if (refusals.has(entry.call)) continue
           const args = validatedCallArguments.get(entry.call)!
           const fingerprint = effectFingerprint(entry.call.name, entry.call.arguments, toolSelection)
-          // Past the step budget the failed effect's tool may be closed, so a message no longer waits for it.
-          if (messageStepsLeft === Infinity && forcingHistoricalEffect && !refusedAnotherChange && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
+          if (forcingHistoricalEffect && !refusedAnotherChange && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
             anotherChange = true
             refusals.set(entry.call, { reason: "inadmissible", text: becauseOfEarlierFailure(unresolvedHistoricalEffects) })
           } else if (entry.call.name === "send_message" && args.friendId === "self" && !isPrivateRuntimeChannel && looksLikePrivateReturnRequest(latestUserMessageText(messages))) {
