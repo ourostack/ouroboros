@@ -291,12 +291,16 @@ impl BlueBubbles {
                     }
                     _ => (200, String::new()),
                 };
-                let reply = json!({"status": status, "message": "scripted", "data": {
+                let mut data = json!({
                     "guid": guid, "error": if status >= 500 { 33 } else { 0 },
                     "chatGuid": CHAT, "tempGuid": if status == 502 { None } else { temp },
-                    "isFromMe": true, "isSent": status == 200,
+                    "isFromMe": true,
                     "dateDelivered": if status == 503 { Some(1) } else { None }
-                }});
+                });
+                if status != 200 {
+                    data["isSent"] = json!(false);
+                }
+                let reply = json!({"status": status, "message": "scripted", "data": data});
                 let _ = req.respond(
                     tiny_http::Response::from_string(reply.to_string())
                         .with_status_code(tiny_http::StatusCode(status)),

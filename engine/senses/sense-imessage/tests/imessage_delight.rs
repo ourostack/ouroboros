@@ -784,11 +784,18 @@ impl BlueBubbles {
                 if path.ends_with("/message/text") {
                     texts += 1;
                 }
+                let mut data = json!({
+                    "guid": format!("bb-text-{texts}"),
+                    "error": if reply.status == 500 { 33 } else { 0 },
+                    "tempGuid": temp, "chatGuid": chat, "isFromMe": true
+                });
+                if reply.status != 200 {
+                    data["isSent"] = json!(false);
+                }
                 let payload = json!({
                     "status": reply.status,
                     "message": "scripted",
-                    "data": {"guid": format!("bb-text-{texts}"), "error": if reply.status == 500 { 33 } else { 0 },
-                        "tempGuid": temp, "chatGuid": chat, "isFromMe": true, "isSent": reply.status == 200},
+                    "data": data,
                 })
                 .to_string();
                 let (shown, log) = (Arc::clone(&shown), Arc::clone(&calls));
