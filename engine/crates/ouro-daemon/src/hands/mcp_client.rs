@@ -5505,6 +5505,7 @@ mod tests {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         };
         let refused = tools.run(&call, &ctx, &CancelToken::new(), None, &|_| {
             Some(original.clone())
