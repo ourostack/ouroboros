@@ -2804,6 +2804,10 @@ fn a_chat_that_streams_is_told_its_text_is_seen_as_written_and_others_are_not() 
     assert_eq!(saved_first, as_written);
     let once = told("after the calls write only what's new, first any answer they don't have yet");
     assert_eq!(once, as_written);
+    let failed = told("tell them if something you said you'd do failed");
+    assert_eq!(failed, as_written);
+    let nothing_new = told("If nothing is new, call rest.");
+    assert_eq!(nothing_new, as_written);
     // Where nothing shows until the reply is whole, what is written behind an answer delays it
     // (#6584).
     let answer_first = told("send it by itself with send_message before");
