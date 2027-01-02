@@ -9,6 +9,7 @@ use ouro_core::{
     ToolOutcome, Trust, Usage,
 };
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest, run_habit_now_on_daemon};
+use ouro_sense_host::identity::{GroupChat, Participant};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
@@ -387,6 +388,10 @@ fn a_turn_that_loops_for_an_hour_is_told_of_its_own_cost() {
     assert!(jumps[0].0 <= 60, "{told:?}");
     assert!(jumps[0].1.contains("times its usual hour"), "{told:?}");
     // Its next turn that day isn't told again.
+    let next = Busy::new(&w, 1, 5);
+    let shared = Arc::clone(&next) as Arc<dyn ModelExecutor>;
+    run_habit_now_on_daemon(&w.daemon, shared, "tidy").unwrap();
+    assert_eq!(next.told(), []);
     w.tidy(&usual);
     assert_eq!(usual.told(), [""; 0]);
 }
@@ -430,6 +435,28 @@ fn a_long_turn_that_gets_somewhere_hears_once_what_it_has_used() {
         line.contains("not for the chat") && !line.contains("`costs`"),
         "{line}"
     );
+
+    // Family asks, and someone else reads the answer.
+    let group = long();
+    w.clock.advance(10);
+    let mut turn = TurnRequest::new("group", BUSY);
+    turn.trust = Trust::Family;
+    turn.group = Some(GroupChat {
+        name: None,
+        participants: vec![Participant {
+            handle: "+15550100001".into(),
+            friend: None,
+            saved: None,
+        }],
+    });
+    let shared = Arc::clone(&group) as Arc<dyn ModelExecutor>;
+    w.daemon.run_turn_arc(&turn, shared).unwrap();
+    assert!(once(&group).contains("not for the chat"));
+
+    // The first look at finished work hears nothing else of what goes on.
+    let look = long();
+    chat("scheduled:first-look-job-1", Trust::Family, BUSY, &look);
+    assert!(once(&look).contains("not for the chat"));
 
     let child = long();
     let spawn = format!("/tool subagent_spawn {}", json!({"task": BUSY}));

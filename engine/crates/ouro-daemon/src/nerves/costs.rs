@@ -10,7 +10,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{ModelCall, ModelCallLog};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_core::{CancelToken, Clock, Trust};
+use ouro_core::{CancelToken, Clock};
 use ouro_mind::now::NEWS_PREFIX;
 use ouro_providers::prices::{PRICES_READ_ON, list_price};
 use serde_json::{Value, json};
@@ -314,7 +314,7 @@ pub(crate) struct OwnCost<'a> {
     arc: &'a ArcStore,
     clock: &'a dyn Clock,
     session: &'a str,
-    trust: Trust,
+    for_owner: bool,
     began_ms: u64,
     /// Whether the turn's job has jumped, told now or earlier that day.
     jumped: bool,
@@ -322,17 +322,18 @@ pub(crate) struct OwnCost<'a> {
 }
 
 impl<'a> OwnCost<'a> {
+    /// `for_owner`: only the owner's own read what this turn answers, so it may speak of the cost.
     pub(crate) fn of_turn(
         arc: &'a ArcStore,
         clock: &'a dyn Clock,
         session: &'a str,
-        trust: Trust,
+        for_owner: bool,
     ) -> Self {
         Self {
             arc,
             clock,
             session,
-            trust,
+            for_owner,
             began_ms: clock.now_ms(),
             jumped: false,
             told: false,
@@ -344,10 +345,10 @@ impl<'a> OwnCost<'a> {
         let now_ms = self.clock.now_ms();
         let what = self.jump(now_ms).or_else(|| self.so_far(now_ms))?;
         self.told = true;
-        let whom = if self.trust.is_guest() {
-            "This is for you, not for the chat."
-        } else {
+        let whom = if self.for_owner {
             "If it matters to your owner, say so. `costs` has the totals."
+        } else {
+            "This is for you, not for the chat."
         };
         Some(format!(
             "{NEWS_PREFIX} {what} Weigh what is left against what was asked: finish, find a \

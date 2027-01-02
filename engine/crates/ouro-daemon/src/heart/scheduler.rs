@@ -3843,8 +3843,12 @@ impl HabitRunner for LiveHabitRunner {
             approval_id: None,
         });
         let mut first = true;
-        let mut cost =
-            crate::costs::OwnCost::of_turn(&self.store, self.clock.as_ref(), &session, trust);
+        let mut cost = crate::costs::OwnCost::of_turn(
+            &self.store,
+            self.clock.as_ref(),
+            &session,
+            !trust.is_guest(),
+        );
         let mut news = |history: &[Message], step: &mut ouro_core::turn::NewsStep| {
             let news = view.news(self.clock.now_ms());
             let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));
