@@ -57,12 +57,16 @@ pub const WROTE_CALL_PROMPT: &str = "[harness: call not made] Your last step wro
 /// 3 in a row: Slugger 2026-12-31, as v1 answers the same slip (ourostack/ouroboros#3857); guess, not measured
 const WROTE_CALL_LIMIT: u32 = 3;
 
-/// Opens the message that has a turn go on after the daemon restarted or the model failed.
-pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them, until they have the reply you owe.]";
+/// Opens the message that has a turn go on after the daemon restarted or the model failed. What it
+/// goes on to follows: [`UNTIL_REPLIED`], or the second look it was.
+pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them";
 
 /// Opens it instead when the restart cut nothing off: the daemon let the turn go between two steps,
 /// or each call it was in the middle of has its own result.
-pub const LET_GO: &str = "[The daemon restarted, and that cut nothing off: any calls you made have their results above. Go on from there without repeating them, except one whose result says it did not run, until they have the reply you owe.]";
+pub const LET_GO: &str = "[The daemon restarted, and that cut nothing off: any calls you made have their results above. Go on from there without repeating them, except one whose result says it did not run";
+
+/// Ends [`GO_ON`] and [`LET_GO`] in a turn that owes somebody a reply.
+pub const UNTIL_REPLIED: &str = ", until they have the reply you owe.]";
 
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
 const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with it";

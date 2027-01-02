@@ -1,0 +1,1 @@
+- After an answer, the agent looks once more at what somebody wrote. When a restart cut that look off, the agent went on as if it still owed a reply, so it could write to them again for no reason. It now still knows that it is only looking, and says nothing when nothing is missing.

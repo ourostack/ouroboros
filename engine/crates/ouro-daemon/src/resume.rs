@@ -13,7 +13,7 @@ use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
 use ouro_core::turn::{
     EXPIRED_TOOL_RESULT_PREFIX, GO_ON, HOOK_BLOCKED_TOOL_RESULT_PREFIX,
-    INTERRUPTED_TOOL_RESULT_PREFIX, LET_GO, SKIPPED_TOOL_RESULT_PREFIX,
+    INTERRUPTED_TOOL_RESULT_PREFIX, LET_GO, SKIPPED_TOOL_RESULT_PREFIX, UNTIL_REPLIED,
 };
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_mind::prompt::turn_context_of;
@@ -783,7 +783,10 @@ pub(crate) fn find_with(
     if let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end]) {
         return Ok(Found::Reply(reply));
     }
-    let mut ask = String::from(if whole { LET_GO } else { GO_ON });
+    let opens = if whole { LET_GO } else { GO_ON };
+    // A second look owes no reply, unless a message joined it.
+    let looks = ouro_core::waiting::is_look(&req.message) && store.joined_to(key)?.is_empty();
+    let mut ask = format!("{opens}{}", if looks { ".]" } else { UNTIL_REPLIED });
     // Only this line depends on it, so a turn goes on without it when it can't be read.
     let ran_on = store.turn_ran_on(key).ok().flatten();
     if let Some(said) = moved(ran_on.as_deref(), crate::ENGINE_VERSION) {
@@ -810,7 +813,9 @@ pub(crate) fn find_with(
     if !changed.is_empty() {
         ask = format!("{ask}\n\n{CHANGED}\n{}", changed.join("\n"));
     }
-    if others_ran(&history[end..]) {
+    if looks {
+        ask = format!("{ask}\n\n{}", req.message);
+    } else if others_ran(&history[end..]) {
         ask = format!("{ask}\n\nThe message you were answering:\n{}", req.message);
     }
     Ok(Found::Steps { start, ask, added })
@@ -1448,6 +1453,25 @@ mod tests {
         ));
         assert_eq!(history[3].content.len(), 1, "its call is answered in place");
         assert_eq!(history.len(), 6);
+    }
+
+    #[test]
+    fn a_look_that_goes_on_is_told_it_is_one_until_a_message_of_theirs_joins_it() {
+        let (_dir, store) = store();
+        let look = ouro_core::waiting::look_again("Nora", &["book it".into()]);
+        let req = TurnRequest::new("desk", &look);
+        let ask = || {
+            let mut history = vec![opening(&look, "k"), call("call_0", "note", json!({}))];
+            match find(&store, &req, "k", &mut history, &|_| false).unwrap() {
+                Found::Steps { ask, .. } => ask,
+                _ => panic!("its steps are saved"),
+            }
+        };
+        assert!(ask().ends_with(&look), "{}", ask());
+        assert!(!ask().contains(UNTIL_REPLIED), "{}", ask());
+        store.join_turn("k", "theirs", 1).unwrap();
+        assert!(ask().contains(UNTIL_REPLIED), "{}", ask());
+        assert!(!ask().contains(&look), "{}", ask());
     }
 
     #[test]
