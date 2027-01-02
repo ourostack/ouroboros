@@ -10,7 +10,7 @@ use ouro_arc::TurnStatus;
 use ouro_core::exec::{CancelToken, Clock, Trust};
 use ouro_core::telemetry::{BeforeReady, Late};
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
-use ouro_sense_host::host::Say;
+use ouro_sense_host::host::{Copies, Say};
 use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner};
 use ouro_sense_host::steer::QUEUE_MODE;
 use ouro_sense_sdk::{BargeIn, InboundParams, SenseClient};
@@ -422,7 +422,7 @@ fn a_strangers_burst_and_one_tried_before_are_gathered_first() {
     let all = tried.asked.lock().unwrap().clone();
     assert_eq!(all.len(), 1, "{all:?}");
     assert_eq!((all[0].attempt, rec.texts().len()), (2, 1));
-    assert_eq!(tried.late(), [Some(Late::TriedBefore)]);
+    assert_eq!(tried.late(), [Some(Late::CameBack)]);
     assert!(all[0].text.contains("one") && all[0].text.contains("two"));
     client.shutdown();
 
@@ -581,4 +581,83 @@ fn a_held_message_says_how_long_and_an_unreadable_row_says_so() {
         assert_eq!(before.late, late, "{before:?}");
         client.shutdown();
     }
+}
+
+/// Another copy that answers "theirs", and that takes a while to say so and to let "slow" go.
+#[derive(Default)]
+struct SlowToSay(Mutex<u32>);
+
+impl Copies for SlowToSay {
+    fn alone(&self) -> bool {
+        false
+    }
+    fn done(&self, _: &str) -> bool {
+        false
+    }
+    fn given(&self, _: &str) -> Say {
+        Say::Act
+    }
+    fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        Say::Act
+    }
+    fn nobody_on(&self, _: &str, _: u64) -> bool {
+        true
+    }
+    fn take(&self, key: &str, _: &str, _: &str, _: Option<&str>) -> Option<Say> {
+        let say = match key.rsplit(':').next() {
+            Some("slow") => Say::Act,
+            Some("theirs") => Say::Done,
+            _ => return Some(Say::Act),
+        };
+        let mut asked = self.0.lock().unwrap();
+        *asked += 1;
+        (*asked % 6 == 0).then_some(say)
+    }
+}
+
+/// Chats that waited for a place each say how long their own message was held, and not how long the
+/// one before it in line was.
+#[test]
+fn a_hold_is_counted_for_the_chat_that_was_held() {
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let runner = Arc::new(Readies {
+        prepare: Box::new(move |req| {
+            if req.text.contains("busy") {
+                gate.lock().unwrap().recv_timeout(T).unwrap();
+            }
+            None
+        }),
+        readied: Mutex::default(),
+        asked: Mutex::default(),
+        before: Mutex::default(),
+    });
+    let rig = rig_on(Arc::new(BurstClock::new()), runner.clone(), |c| {
+        c.max_queued_turns = 1;
+        c.settle_ms = 0;
+        let transports = vec![TransportBinding {
+            transport: "imessage".into(),
+            trust_ceiling: Trust::Family,
+        }];
+        (c.senses).push(SenseBinding::new("imessage", "tok-im", transports, true));
+    });
+    rig.host.set_copies(Arc::new(SlowToSay::default()));
+    let (client, _rec) = connect(&rig.host, "imessage", "tok-im", typing_caps());
+    assert!(client.wait_connected(T));
+    for (at, key) in ["busy", "slow", "theirs", "quick"].into_iter().enumerate() {
+        let text = inbound("imessage", key, "dana-ext", key, key);
+        client.send_inbound(&text).unwrap();
+        wait_for("it to be in line", || {
+            let intake = rig.host.intake_snapshot();
+            (&intake["running"], &intake["waiting"]) == (&json!(1), &json!(at))
+        });
+    }
+    go.send(()).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let held: Vec<_> = (runner.before.lock().unwrap().iter())
+        .map(|before| before.held_ms)
+        .collect();
+    assert_eq!(held.len(), 3, "{held:?}");
+    assert!(held[1] >= 500 && held[2] < 500, "{held:?}");
+    client.shutdown();
 }

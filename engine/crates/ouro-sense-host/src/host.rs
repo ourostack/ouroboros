@@ -1593,6 +1593,8 @@ impl Conv {
         self.give_back(|_, _| false);
         let mut again = self.turn.opening.clone();
         again.burst = own;
+        // The try that died has said what it waited for.
+        again.before = BeforeReady::default();
         self.queue.push_front(again);
     }
 
@@ -5651,11 +5653,9 @@ impl Host {
     fn drain(&self, ck: String, first: Job) {
         let mut next = Some((ck, first));
         while let Some((ck, first)) = next {
-            let asked = Instant::now();
             let Some((ck, mut job)) = self.take_up(ck, first) else {
                 return;
             };
-            job.before.held_ms += asked.elapsed().as_millis() as u64;
             let key = job.key.clone();
             let opening = job.clone();
             let outcome = loop {
@@ -5816,7 +5816,7 @@ impl Host {
             _ if job.ask.is_some() => Some(Late::Question),
             _ if has_card => Some(Late::OpenCard),
             None => Some(Late::OnItsOwn),
-            Some(turn) => (!turn.is_empty()).then_some(Late::TriedBefore),
+            Some(turn) => (!turn.is_empty()).then_some(Late::CameBack),
         };
         if let Some(late) = late {
             return Err(late);
@@ -5829,7 +5829,7 @@ impl Host {
             let mut convs = lock(&self.inner.convs);
             let conv = (convs.running.get_mut(ck))
                 .filter(|conv| tried == conv.turn.attempt.unwrap_or(0))
-                .ok_or(Late::TriedBefore)?;
+                .ok_or(Late::CameBack)?;
             let (waiting, _) = conv.more(job.burst.as_ref(), ck);
             conv.turn.early = Some(Early {
                 with: waiting.iter().map(|job| job.key.clone()).collect(),
@@ -9827,6 +9827,7 @@ impl Host {
             payload["key"] = json!(job.key);
             payload["params"]["idempotency_key"] = json!(job.params.idempotency_key);
             (job.saved, job.told) = (false, false);
+            job.before = BeforeReady::default();
             // A photo and its question stay together.
             let (opened, burst) = first.get_or_insert_with(|| (was, job.key.clone()));
             if job.burst.is_some() {
@@ -15426,7 +15427,10 @@ mod card_tests {
         conv.queue.push_back(job("m2"));
         conv.turn.goes_on = true;
         conv.close();
+        conv.turn.opening.before.held_ms = 45_000;
         conv.go_on();
+        let again = conv.queue[0].before;
+        assert_eq!(again, BeforeReady::default(), "the first try has said that");
 
         let stopped = conv.stop("m1");
         assert!(stopped.running && stopped.queued.is_empty());

@@ -223,8 +223,8 @@ pub enum Late {
     OpenCard,
     /// What they write next can't be part of it, as when it asked for a turn of its own.
     OnItsOwn,
-    /// An earlier try of it began.
-    TriedBefore,
+    /// It was put back to be answered, as after a restart, whether or not a try of it had begun.
+    CameBack,
     /// Whether an earlier try began couldn't be read.
     StoreFailed,
 }
