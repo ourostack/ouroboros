@@ -5,10 +5,13 @@ use crate::lanes_reminders_checkpoints::{
     Reply, ScriptedModel, TeamsSense, call, make_bundle, say,
 };
 use ouro_core::waiting::LOOK_AGAIN;
-use ouro_core::{ContentBlock, Message, ModelError, ModelExecutor, ModelRequest, Role};
+use ouro_core::{
+    CancelToken, ContentBlock, Message, ModelError, ModelExecutor, ModelRequest, ModelStream, Role,
+};
 use ouro_daemon::Daemon;
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 struct World {
     teams: Option<TeamsSense>,
@@ -48,6 +51,16 @@ fn world_at(
     answer: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
     look: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
 ) -> World {
+    world_on(trust, answer, look, |model| model)
+}
+
+/// As [`world_at`], in chats that `chat` makes of the model.
+fn world_on(
+    trust: &str,
+    answer: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
+    look: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
+    chat: impl FnOnce(Arc<ScriptedModel>) -> Arc<dyn ModelExecutor>,
+) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "handy", json!({}));
     std::fs::create_dir_all(root.join("friends")).unwrap();
@@ -63,7 +76,7 @@ fn world_at(
             false => answer(request),
         },
     );
-    let chat = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let chat = chat(Arc::clone(&model));
     let teams = Some(TeamsSense::connect_with(&daemon, &root, chat));
     World {
         teams,
@@ -449,4 +462,74 @@ fn a_tool_that_left_something_out_can_be_reported_and_a_report_made_is_not_asked
     w.writes("m1", "what's on the list?");
     let looks = w.looks();
     assert!(!looks[0].contains("report_friction"), "{}", looks[0]);
+}
+
+const NOTE: &str = "The van is back.";
+
+/// Writes [`NOTE`] first, and doesn't end it until `go`. `model` is asked everything after it.
+struct Noting {
+    model: Arc<ScriptedModel>,
+    begun: Mutex<Option<Sender<()>>>,
+    go: Arc<Mutex<Receiver<()>>>,
+}
+
+impl ModelExecutor for Noting {
+    fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        let Some(begun) = self.begun.lock().unwrap().take() else {
+            return self.model.complete(r, c);
+        };
+        let go = Arc::clone(&self.go);
+        let note = say(NOTE).into_iter().enumerate();
+        Ok(Box::new(note.map(move |(at, event)| {
+            if at == 1 {
+                begun.send(()).unwrap();
+                let _ = (go.lock().unwrap()).recv_timeout(crate::patience::PATIENCE);
+            }
+            Ok(event)
+        })))
+    }
+}
+
+/// A job's note whose text has begun isn't cut off, and when the agent says that it goes as it is,
+/// the turn ends with what they wrote read but not answered (ouroboros#6595).
+#[test]
+fn who_writes_while_a_note_is_written_out_is_answered_after_it() {
+    let found = || Ok(say("Milk too."));
+    for (look, sent) in [
+        (found as fn() -> Reply, &[NOTE, "Milk too."][..]),
+        // The note was their answer.
+        (rest, &[NOTE]),
+    ] {
+        let (begun, at_note) = channel();
+        let (go, wait) = channel();
+        let w = world_on(
+            "friend",
+            |_| Ok(say("SEND")),
+            move |_| look(),
+            |model| {
+                let (begun, go) = (Mutex::new(Some(begun)), Arc::new(Mutex::new(wait)));
+                Arc::new(Noting { model, begun, go })
+            },
+        );
+        let chat = serde_json::from_value(json!({
+            "idempotency_key": "m0", "transport": "teams", "conversation_id": "conv-nora",
+            "sender_external_id": "nora-ext", "sent_at": 1, "content_blocks": [],
+        }));
+        let job = ("scheduled:van", ouro_core::exec::Trust::Friend);
+        let host = w.daemon.sense_host().unwrap();
+        host.put_in_chat("teams", &chat.unwrap(), job, None, "van", "It's back.")
+            .unwrap();
+        at_note.recv_timeout(crate::patience::PATIENCE).unwrap();
+        let teams = w.teams.as_ref().unwrap();
+        teams.nora_sends("m1", "did we get milk?");
+        go.send(()).unwrap();
+        teams.idle();
+        assert_eq!(w.sent(), sent);
+        // It was asked once whether the note still goes, and looked once.
+        let asked = w.model.prompts();
+        assert_eq!(asked.len(), 2, "{asked:#?}");
+        assert!(asked[0].contains("did we get milk?") && asked[0].contains("SEND"));
+        let looks = w.looks();
+        assert!(looks[0].contains("- \"did we get milk?\"\n"), "{looks:#?}");
+    }
 }
