@@ -65,6 +65,7 @@ def limit_seconds(error):
     """How long a rate limit asks us to wait, at least a minute; None for any other refusal."""
     headers = error.headers or {}
     asked = headers.get("Retry-After") or ""
+    asked_ms = headers.get("Retry-After-Ms") or ""
     if error.code == 403:
         if not hasattr(error, "said"):  # A body reads only once.
             try:
@@ -72,13 +73,16 @@ def limit_seconds(error):
             except (OSError, http.client.HTTPException):
                 error.said = ""
         # GitHub also limits with a 403, told apart as in the engine's wire.rs.
-        if not (asked or headers.get("Retry-After-Ms") or
+        if not (asked or asked_ms or
                 headers.get("X-RateLimit-Remaining") == "0" or
                 "rate limit" in error.said or "rate_limit" in error.said):
             return None
     elif error.code != 429:
         return None
-    return max(LIMIT_WAIT_SECONDS, int(asked) if asked.isdecimal() else 0)
+    seconds = int(asked) if asked.isdecimal() else 0
+    if not asked and asked_ms.isdecimal():
+        seconds = -(-int(asked_ms) // 1000)
+    return max(LIMIT_WAIT_SECONDS, seconds)
 
 
 def why(error):
@@ -302,15 +306,12 @@ def outcome(messages, events, errors, control=False, shared=False):
         return "ERROR"
     if shared:
         # Either answer may name both appliances, so the topic patterns can't tell them apart.
-        # Place and count decide; whoever reads the transcript checks what each answer says.
+        # Only place and count decide: read the transcript for what each answer says.
         if len(events) != len(messages):
             return "missing" if len(events) < len(messages) else "duplicated"
         thread = next((key, original) for key, _, original, _ in messages if original)
-        ordinary = next(pattern for _, _, original, pattern in messages if not original)
-        answers = {"thread" if where in thread else where: text for where, text in events}
-        if set(answers) != {"thread", "top"}:
-            return "misplaced"
-        return "ok" if re.search(ordinary, answers["top"]) else "swapped"
+        places = {"thread" if where in thread else where for where, _ in events}
+        return "ok" if places == {"thread", "top"} else "misplaced"
     if control:
         allowed = messages[0][2]
         destination = {messages[0][0], allowed} if allowed else {"top"}

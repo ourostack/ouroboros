@@ -11,8 +11,8 @@ from pathlib import Path
 from mixed_replies import (
     CHAT_GUID, IN_TURN_WAIT_SECONDS, LiveSession, MomentBubbles, MomentModel, Patience,
     bearer, cases,
-    delivered_events, delivery_receipts, discover_models, joined_message, live_request, main,
-    outcome, play_through_limits, provider_headers, seed_originals,
+    delivered_events, delivery_receipts, discover_models, joined_message, limit_seconds,
+    live_request, main, outcome, play_through_limits, provider_headers, seed_originals,
     targets, unpack, version_in_profile,
 )
 from run_lived_in import BlueBubblesMock
@@ -116,6 +116,9 @@ class MixedMomentTests(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError):
                     Patience(budget, self.fail).open("request", longest)
                 call.assert_called_once()
+        limited = refusal(429)
+        limited.headers["Retry-After-Ms"] = "300001"
+        self.assertEqual(limit_seconds(limited), 301)
         slept.clear()
         with patch("mixed_replies.urllib.request.urlopen", side_effect=refusal(429)):
             with self.assertRaises(urllib.error.HTTPError):
@@ -271,7 +274,6 @@ class MixedMomentTests(unittest.TestCase):
             ([["top", oven], ["clock-original", clock]], "ok"),
             ([["a", clock], ["b", oven]], "misplaced"),  # starts a thread on the ordinary message
             ([["top", clock], ["top", oven]], "misplaced"),
-            ([["a", oven], ["top", "The kitchen clock is on standard time."]], "swapped"),
             ([["top", clock]], "missing"),
             ([["a", clock], ["top", oven], ["top", oven]], "duplicated"),
         ):

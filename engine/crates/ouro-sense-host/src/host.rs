@@ -438,9 +438,11 @@ const APART_META: &str = "written_apart";
 /// Without it Sonnet mostly answers both in one text, in one place (ourostack/ouroboros#3714).
 const JOINED_APART: &str = "[This message's reply_to is not the one this turn opened with (in turn_context). If both still wait on you, answer each with its own send_message to its own reply_to, and keep each topic out of the other.]";
 
-/// [`JOINED_APART`] for the messages of a burst, said under the last of them. Sonnet answered an
-/// ordinary one in a thread of its own in 4 of 10 until it said when to leave in_reply_to out.
+/// [`JOINED_APART`] for the messages of a burst, said under the last of them. When it didn't say
+/// when to leave in_reply_to out, Sonnet started a thread on the ordinary message in 4 of 10.
 const BURST_APART: &str = "[These messages have different reply_to addresses. Answer at each address with its own send_message, leave in_reply_to out where its reply_to has none, and keep each topic out of the other.]";
+
+const BURST_APART_START: &str = "[These messages have different reply_to addresses. ";
 
 fn is_heading(line: &str) -> bool {
     line.ends_with(']')
@@ -463,8 +465,10 @@ pub fn split_headings(text: &str) -> (Vec<String>, String) {
                 .iter()
                 .any(|start| line.starts_with(start))
     };
+    // By its start: saved sessions hold BURST_APART as it was worded before.
+    let burst = |line: &str| line.ends_with(']') && line.starts_with(BURST_APART_START);
     let heading =
-        |line: &&str| [JOINED_APART, BURST_APART].contains(line) || is_heading(line) || note(line);
+        |line: &&str| *line == JOINED_APART || burst(line) || is_heading(line) || note(line);
     let (headings, words): (Vec<_>, Vec<_>) = text.lines().partition(heading);
     let ids = headings.iter().filter_map(|h| h.strip_prefix("[message "));
     let ids = ids.filter_map(|h| h.split([',', ']']).next().map(str::to_string));
