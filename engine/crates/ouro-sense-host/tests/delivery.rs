@@ -3990,7 +3990,7 @@ fn a_late_word_that_nothing_was_sent_is_kept_and_lets_the_words_go_again() {
 /// that nothing went. Its writer was told it goes out, so the hand-off sends it after all.
 #[test]
 fn a_handed_imessage_refused_after_a_crash_still_goes_out_once() {
-    let (sent, status, on_record) = handed_imessage_after_a_crash(Tries::Left, false);
+    let (sent, status, on_record) = handed_imessage_after_a_crash(Tries::Left, false, false);
     assert_eq!((sent, status), (1, SideEffectStatus::Receipt));
     assert!(on_record.is_empty(), "{on_record:?}");
 }
@@ -4000,10 +4000,10 @@ fn a_handed_imessage_refused_after_a_crash_still_goes_out_once() {
 fn a_handed_imessage_given_up_by_a_crash_is_only_on_record_if_it_never_went() {
     // A second crash can come after it was given up and before iMessage was asked.
     for tries in [Tries::Last, Tries::GivenUp] {
-        let (sent, status, on_record) = handed_imessage_after_a_crash(tries, true);
+        let (sent, status, on_record) = handed_imessage_after_a_crash(tries, true, false);
         assert_eq!((sent, status), (0, SideEffectStatus::Receipt));
         assert!(on_record.is_empty(), "{on_record:?}");
-        let (sent, status, on_record) = handed_imessage_after_a_crash(tries, false);
+        let (sent, status, on_record) = handed_imessage_after_a_crash(tries, false, false);
         assert_eq!((sent, status), (0, SideEffectStatus::Cleared));
         assert_eq!(on_record.len(), 1, "{on_record:?}");
         assert!(on_record[0].contains("never went out"), "{on_record:?}");
@@ -4146,15 +4146,25 @@ fn a_given_up_message_another_sense_settled_is_on_record() {
 }
 
 /// How often the message was sent after the crash, what became of it, and what went on record.
+#[test]
+fn a_handed_imessage_refused_after_a_crash_goes_back_once_someone_wrote() {
+    let (sent, status, on_record) = handed_imessage_after_a_crash(Tries::Left, false, true);
+    assert_eq!((sent, status), (0, SideEffectStatus::Cleared));
+    assert!(on_record.is_empty(), "{on_record:?}");
+}
+
 fn handed_imessage_after_a_crash(
     tries: Tries,
     arrived: bool,
+    wrote: bool,
 ) -> (usize, SideEffectStatus, Vec<String>) {
     use ouro_core::Clock;
     use std::sync::atomic::AtomicUsize;
 
     struct Phone {
         arrived: bool,
+        wrote: bool,
+        store: ouro_arc::ArcStore,
         lookups: AtomicUsize,
         sent: Mutex<Vec<String>>,
     }
@@ -4169,6 +4179,21 @@ fn handed_imessage_after_a_crash(
         }
         fn recover_outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
             self.lookups.fetch_add(1, Ordering::SeqCst);
+            if self.wrote {
+                let params = inbound("imessage", "c1", "dana-ext", "newer", "got it, thanks");
+                let key = "imessage:imessage:newer";
+                let event = ouro_arc::InboundEvent {
+                    transport: "imessage",
+                    idempotency_key: key,
+                    payload: &serde_json::json!({
+                        "sense_id": "imessage", "key": key, "params": params,
+                        "bound_approval": null
+                    }),
+                };
+                self.store.record_inbound(&event, NOW).unwrap();
+                self.store.begin_turn(key, 3, NOW).unwrap();
+                self.store.complete_turn(key).unwrap();
+            }
             if !self.arrived {
                 return Err(RpcError::new(code::TERMINAL, "refused").nothing_sent());
             }
@@ -4193,6 +4218,8 @@ fn handed_imessage_after_a_crash(
 
     let phone = Arc::new(Phone {
         arrived,
+        wrote,
+        store: rig.store.clone(),
         lookups: AtomicUsize::new(0),
         sent: Mutex::default(),
     });
@@ -4206,6 +4233,7 @@ fn handed_imessage_after_a_crash(
     assert_eq!(phone.lookups.load(Ordering::SeqCst), 1);
     let row = rig.store.get_side_effect(key).unwrap().unwrap();
     assert!(runner.left_out.lock().unwrap().is_empty());
+    assert_eq!(runner.moved_on.lock().unwrap().len(), usize::from(wrote));
     let sent = phone.sent.lock().unwrap().len();
     let friction = runner.friction.lock().unwrap();
     let on_record = friction.iter().map(|f| f.symptom.clone()).collect();

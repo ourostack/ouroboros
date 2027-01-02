@@ -5,7 +5,7 @@ use super::*;
 use ouro_core::policy::ApprovalAnswer;
 use ouro_daemon::{BackgroundScheduler, SchedulerConfig};
 use ouro_sense_host::relay::{HELD_BACK, HELD_END};
-use ouro_sense_host::runner::Wrote;
+use ouro_sense_host::runner::NewerMessage;
 use std::collections::VecDeque;
 
 const ASK: &str = "Which train are you on?";
@@ -319,6 +319,11 @@ fn a_jobs_returned_message_owes_no_result_after_an_approval() {
         panic!("one approval expected, got {waiting:?}");
     };
     assert_eq!(cp.session_id, writer);
+    let job_id = writer.strip_prefix("scheduled:").unwrap();
+    let mut job = store.get_record("hand_offs", job_id).unwrap().unwrap().body;
+    job["held"] = json!("wait for the fares");
+    job["waits"] = json!(1);
+    store.put_record("hand_offs", job_id, &job).unwrap();
     let answer = ApprovalAnswer {
         checkpoint_id: cp.id.clone(),
         digest: cp.digest.clone(),
@@ -329,6 +334,8 @@ fn a_jobs_returned_message_owes_no_result_after_an_approval() {
     req.trust = Trust::Family;
     let went_on = daemon.resume(&req, &answer, held.w.model.as_ref());
     assert_eq!(went_on.map(|report| report.status).unwrap(), "completed");
+    let job = store.get_record("hand_offs", job_id).unwrap().unwrap().body;
+    assert_eq!(job["held"], "wait for the fares");
     let end = store.held(&handed.id(), HELD_END).unwrap().unwrap();
     assert_eq!(end["outcome"], "sent");
     assert!(!held.is_reported());
@@ -489,7 +496,7 @@ fn a_message_back_in_a_chat_leaves_the_work_to_jobs() {
 /// People can write more than a turn should be given: it is shown the newest, and told so.
 #[test]
 fn a_returned_message_shows_only_the_newest_of_very_much() {
-    let wrote = |text: String| Wrote {
+    let wrote = |text: String| NewerMessage {
         who: "Sam Rivera".into(),
         text,
     };
@@ -530,7 +537,7 @@ fn a_returned_message_shows_no_links_key() {
         key: "train",
     };
     for before in [0, 7_970] {
-        let since = [Wrote {
+        let since = [NewerMessage {
             who: "Sam Rivera".into(),
             text: format!("{} {link}", "a".repeat(before)),
         }];
@@ -571,7 +578,7 @@ fn a_message_no_turn_could_judge_stays_open_and_is_reported() {
 /// that it lacks the history.
 #[test]
 fn a_returned_message_shows_what_its_writer_may_see() {
-    let since = [Wrote {
+    let since = [NewerMessage {
         who: "Sam Rivera".into(),
         text: ANSWER.into(),
     }];
