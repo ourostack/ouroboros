@@ -5,8 +5,7 @@
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use ouro_arc::{
-    ArcStore, CallTokens, JobHour, ModelCallRow, NoticeDecision, NoticePolicy, Spent,
-    format_iso8601_utc,
+    ArcStore, JobHour, ModelCallRow, NoticeDecision, NoticePolicy, Spent, format_iso8601_utc,
 };
 use ouro_core::exec::{ModelCall, ModelCallLog};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -68,9 +67,11 @@ impl ModelCallLog for Ledger {
 
     fn record(&self, call: ModelCall, ended_ms: Option<u64>) {
         let model = call.actual_model.as_deref().unwrap_or(&call.model);
-        let usd = (call.usage.as_ref())
+        let usd = call
+            .usage
+            .and_then(|usage| usage.measured())
             .zip(call.account.as_deref())
-            .and_then(|(usage, account)| list_price(account, model, usage));
+            .and_then(|(usage, account)| list_price(account, model, &usage));
         let row = ModelCallRow {
             id: call.id,
             started_ms: call.started_ms,
@@ -83,12 +84,7 @@ impl ModelCallLog for Ledger {
             model: call.model,
             actual_model: call.actual_model,
             response_id: call.response_id,
-            tokens: call.usage.map(|u| CallTokens {
-                input: u.input_tokens,
-                cached: u.cache_read_tokens,
-                cache_write: u.cache_write_tokens,
-                output: u.output_tokens,
-            }),
+            tokens: call.usage,
             usd,
         };
         if let Err(error) = self.store.record_model_call(&row) {

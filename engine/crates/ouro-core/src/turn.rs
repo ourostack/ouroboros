@@ -8107,7 +8107,7 @@ fn execute_group(
                         ))
                     })
                 };
-                if !out.is_error && writes.contains(&member.call.name) {
+                if !out.activity_tracked && !out.is_error && writes.contains(&member.call.name) {
                     cancel.acted();
                 }
                 cancel.beat();
@@ -8287,6 +8287,7 @@ fn settle(
         content,
         is_error,
         media,
+        ..
     } = out;
     let mut usage = event(deps, cfg, "tool_call", Level::Debug)
         .attr("tool", call.name.as_str())
@@ -8324,6 +8325,7 @@ pub fn after_tool(
         content,
         mut is_error,
         mut media,
+        activity_tracked,
     } = out;
     let mut content = redactor.redact(&content);
     let mut input =
@@ -8345,6 +8347,7 @@ pub fn after_tool(
         content: with_hook_context(content, &context),
         is_error,
         media,
+        activity_tracked,
     }
 }
 
