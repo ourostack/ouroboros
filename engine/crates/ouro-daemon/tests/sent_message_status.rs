@@ -342,7 +342,7 @@ fn sent_message_status_uses_the_tool_receipt_and_distinguishes_running_completed
         name: Some("Receiver".into()),
     };
     sender_sense.handler().register_peer(contact(Some(url)));
-    let tools = DaemonTools::new(from.path().into(), sender_clock)
+    let tools = DaemonTools::new(from.path().into(), sender_clock.clone())
         .with_sense_host(Arc::new(Mutex::new(Some(sender_host.clone()))));
     let ctx = ToolContext {
         bundle_id: "sender".into(),
@@ -469,7 +469,8 @@ fn sent_message_status_uses_the_tool_receipt_and_distinguishes_running_completed
     assert_eq!(http, 409, "{error}");
     assert_eq!(error["error"]["code"], "message_status_unknown");
     let disconnected = ControlServer::start(
-        Arc::new(Daemon::open(from.path()).unwrap()),
+        // The same clock, or the heartbeat is long overdue and asks the model.
+        Arc::new(Daemon::open(from.path()).unwrap().with_clock(sender_clock)),
         sender_model.clone(),
         None,
         ControlConfig::default(),
