@@ -459,6 +459,7 @@ pub(super) fn pause(
     watch.paused_from = Some(WatchPosition {
         status: std::mem::replace(&mut task.status, TASK_PAUSED.into()),
         next_run_ms: task.next_run_ms.take(),
+        pause_group: None,
     });
     task.enabled = false;
     watch.control_epoch = control_epoch;
@@ -1520,7 +1521,22 @@ pub(super) fn save(
     monitor: &JobMonitor,
     task: Option<(u64, &ScheduledTask)>,
 ) -> ouro_arc::Result<()> {
+    save_with_pause(arc, id, generation, monitor, task, None, None)
+}
+
+pub(super) fn save_with_pause(
+    arc: &ArcStore,
+    id: &str,
+    generation: u64,
+    monitor: &JobMonitor,
+    task: Option<(u64, &ScheduledTask)>,
+    pause: Option<&super::watch_pause::Stop>,
+    decision: Option<&super::watch_pause::Decision>,
+) -> ouro_arc::Result<()> {
     arc.transaction(|tx| {
+        if let Some(decision) = decision {
+            decision.check(tx, id)?;
+        }
         tx.cas_update(
             KIND_JOB_MONITORS,
             id,
@@ -1537,6 +1553,9 @@ pub(super) fn save(
         }
         if monitor.done {
             tx.note_scheduled_end(id)?;
+        }
+        if let Some(pause) = pause {
+            super::watch_pause::save_member(tx, pause, id)?;
         }
         Ok(())
     })
@@ -1630,6 +1649,8 @@ pub(crate) struct Watched {
     pub held: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub pause: Value,
     #[serde(default)]
     pub created_at_ms: Option<u64>,
     /// Missing while it has a wake to work on, which goes on past its expiry, and from a build
@@ -1723,6 +1744,10 @@ pub(crate) fn watched(
             held: !live,
             standing: monitor.max_wakes > 1,
             paused: t.status == TASK_PAUSED,
+            pause: match super::watch_pause::describe(arc, &monitor) {
+                Ok(pause) => redactor.redact_value(&ouro_core::redact::hide_link_keys_in(&pause)),
+                Err(e) => json!({"unknown":redactor.redact(&e.to_string())}),
+            },
             created_at_ms: t.created_at_ms,
             expires_at_ms: deadline(&monitor),
             ends_at_ms: Some(monitor.expires_at_ms),
