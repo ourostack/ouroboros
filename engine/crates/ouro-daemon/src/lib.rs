@@ -2831,9 +2831,9 @@ struct TrimState {
     overflow_retries: u32,
     /// What this turn tells of cuts, including any made before the loop started.
     notice: Option<TrimNotice>,
-    /// The turn's latest measure: of a request without thinking that held the whole history. It
-    /// stays until the provider counts another, so a refusal inside a stream, which counts
-    /// nothing, doesn't lose it.
+    /// The turn's latest measure: of a request without thinking that held the whole history, as
+    /// the lane's own model counted it, never a backup. It stays until that one counts another, so
+    /// a refusal inside a stream, which counts nothing, doesn't lose it.
     measured: Arc<Mutex<Option<Measure>>>,
     /// Whether the latest request left out some of the history.
     partial: bool,
@@ -3155,7 +3155,9 @@ impl<'a> TrimmingExecutor<'a> {
         let measured = Arc::clone(&state.measured);
         let mut most = 0;
         let stream: ModelStream = Box::new(stream.inspect(move |event| {
-            if let Ok(ModelEvent::Usage(u)) = event {
+            if let Ok(ModelEvent::Usage(u)) = event
+                && !u.by_another
+            {
                 let prompt = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens;
                 if prompt > most {
                     most = prompt;

@@ -12,7 +12,10 @@ use crate::heart::copies::Copies;
 use crate::providers::{LOOK_AGAIN, LaneExecutorRegistry, LiveLanes, parse_lane_fallbacks};
 use ouro_arc::ArcStore;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream, NotYet};
+use ouro_core::{
+    CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream, NotYet,
+    Usage,
+};
 use ouro_mind::LaneName;
 use ouro_mind::bundle::BundleWatcher;
 use std::collections::BTreeSet;
@@ -511,7 +514,16 @@ where
                 request.may_ask(name)?;
                 request.model.clone_from(name);
             }
-            model.complete(&request, cancel)
+            let stream = model.complete(&request, cancel)?;
+            Ok(Box::new(stream.map(|event| {
+                event.map(|event| match event {
+                    ModelEvent::Usage(usage) => ModelEvent::Usage(Usage {
+                        by_another: true,
+                        ..usage
+                    }),
+                    other => other,
+                })
+            })) as ModelStream)
         };
         let tell = |event, level, why: &str| {
             let now = sign_ins.clock.now_ms();

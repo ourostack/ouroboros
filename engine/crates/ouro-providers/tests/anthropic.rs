@@ -76,6 +76,7 @@ fn a_cancelled_stream_keeps_usage_already_received_without_double_counting_compl
         output_tokens: 1,
         cache_read_tokens: 3,
         cache_write_tokens: 2,
+        ..Default::default()
     };
     for cancelled in [true, false] {
         let t = Arc::new(FakeTransport::new());
@@ -151,6 +152,7 @@ fn streams_thinking_text_and_tool_use() {
                 output_tokens: 42,
                 cache_read_tokens: 100,
                 cache_write_tokens: 7,
+                ..Default::default()
             }),
             ModelEvent::Stop(StopReason::ToolUse),
         ]

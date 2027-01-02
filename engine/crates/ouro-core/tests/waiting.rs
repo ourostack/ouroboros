@@ -1134,6 +1134,7 @@ fn what_each_words_request_read_from_the_cache_is_on_record() {
         output_tokens: 5,
         cache_read_tokens: 400_000,
         cache_write_tokens: 40,
+        ..Default::default()
     };
     let word = || {
         let mut events = says("Checking the timetable.");
