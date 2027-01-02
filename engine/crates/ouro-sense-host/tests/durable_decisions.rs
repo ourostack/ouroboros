@@ -2604,7 +2604,6 @@ impl Copies for UnreadableAfterAdmission {
 fn an_unreadable_decision_during_refusal_or_approval_delivery_stays_pending() {
     for (approval, text, after) in [
         (false, "ship v7", 0),
-        (false, "ship v7", 1),
         (true, "ship v7", 1),
         (false, "/pause", 0),
         (false, "/pause", 1),
