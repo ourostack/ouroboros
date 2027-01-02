@@ -223,15 +223,21 @@ fn listed() -> Listed {
 fn only_a_text_that_reached_them_brings_the_list_and_only_once() {
     let (tools, made) = open_things(true);
     made.send(listed()).unwrap();
+    let ctx = ToolContext {
+        bundle_id: "pip".into(),
+        session_id: "imessage:kit".into(),
+        trust: Trust::Family,
+        approved: false,
+        subagent_depth: 0,
+        action_key: None,
+    };
     let sent = |to: &str, text: &str, cancel: &CancelToken| {
         let call = ToolCall {
             id: "1".into(),
             name: "send_message".into(),
             input: send(to, text),
         };
-        tools
-            .execute_cancellable(&call, &ToolContext::default(), cancel)
-            .content
+        tools.execute_cancellable(&call, &ctx, cancel).content
     };
     let go = CancelToken::new();
     assert_eq!(sent("kit", "lost", &go), "not sent");
