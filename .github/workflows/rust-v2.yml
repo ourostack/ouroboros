@@ -365,8 +365,9 @@ jobs:
           test -n "$flags"
           echo "LIBSQLITE3_FLAGS=$flags -DSQLITE_NO_SYNC" >> "$GITHUB_ENV"
 
+      # Windows's slice 1 came close to ten minutes, so slices with time to spare run this and the database opening below (#6620).
       - name: Format
-        if: matrix.slice == 1
+        if: matrix.slice == (matrix.os == 'windows-latest' && 3 || 1)
         run: cargo fmt --all --check
 
       # Windows's runs on Linux, below.
@@ -432,7 +433,7 @@ jobs:
       # In the jobs that run this step, only this disposable-database regression uses SQLite's no-sync file layer.
       # A separate target keeps its SQLite object out of ordinary and release builds.
       - name: Concurrent database opening with native locks and no disk syncs
-        if: matrix.slice == 1
+        if: matrix.slice == (matrix.os == 'windows-latest' && 5 || 1)
         shell: bash
         run: >-
           cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"'
