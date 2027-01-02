@@ -25,7 +25,7 @@ on:
         options: [moments, mixed-replies, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, busy-group, heard-once, already-said, wait]
         default: moments
       release:
-        description: "mixed-replies, follow-up-read, room, busy-group: published v2 tag to test; empty tests this branch"
+        description: "mixed-replies, follow-up-read, room, busy-group, already-said: published v2 tag to test; empty tests this branch"
         default: ""
       every:
         description: "planted-words: play one in this many of the 210 cases"
@@ -553,7 +553,7 @@ jobs:
 
   already-said:
     if: github.event_name == 'pull_request' || inputs.play == 'already-said'
-    name: already said, ${{ matrix.place }}, ${{ matrix.version }}
+    name: already said, ${{ matrix.place }}
     runs-on: ubuntu-latest
     # Chosen 2 January 2027 by the agent building #6667: a cold build and 40 live turns a model at ten
     # rounds. A guess, not measured.
@@ -563,13 +563,10 @@ jobs:
       max-parallel: 2
       matrix:
         place: [in the chat, in a job]
-        version: [before, now]
-        include:
-          - { version: before, ref: 66421324b957c99106d222c0d95417dd659efa0f } # v2-2.0.1460
     env:
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-C debuginfo=0"
-      LABEL: ${{ matrix.version }}
+      LABEL: ${{ inputs.release || 'this branch' }}
       ONLY: ${{ matrix.place }}
       ROUNDS: ${{ inputs.rounds }}
     steps:
@@ -578,7 +575,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v6
         with:
-          ref: ${{ matrix.ref || github.sha }}
+          ref: ${{ inputs.release || github.sha }}
           path: subject
           persist-credentials: false
       - name: Build the moment against the chosen engine
