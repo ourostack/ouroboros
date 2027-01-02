@@ -12,7 +12,6 @@ use ouro_core::{
     ModelRequest, Role, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust,
 };
-use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{
     BackgroundScheduler, Daemon, LaneExecutorRegistry, SchedulerConfig, SyntheticModel, TurnRequest,
@@ -6907,7 +6906,8 @@ fn stopping_a_turn_stops_the_first_look_it_waits_for() {
     let ended = w.daemon.run_turn_unjournaled_arc(&req, model, cancel);
     let ended = ended.map_err(|e| e.to_string());
     assert!(stops.join().unwrap(), "the look never began: {ended:?}");
-    let looks = || w.arc().list(SUBAGENT_ARC_KIND).unwrap();
+    let kind = ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
+    let looks = || w.arc().list(kind).unwrap();
     let stopped = (0..600).any(|_| {
         std::thread::sleep(Duration::from_millis(50));
         looks()
