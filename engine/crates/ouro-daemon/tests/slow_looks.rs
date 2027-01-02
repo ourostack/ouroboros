@@ -861,6 +861,8 @@ fn a_detached_write_counts_its_result_not_its_pending_receipt() {
             in_reply_to: None,
         });
         request.inbound_key = Some("fictional-detached-write".into());
+        // Nobody in a group is timed, so a slow machine asks for no first line here.
+        request.group = Some(Default::default());
         std::thread::scope(|scope| {
             let turn = scope.spawn(|| w.daemon.run_turn(&request, model.as_ref()));
             until("the gated fictional write", || {
