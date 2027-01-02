@@ -1056,11 +1056,8 @@ fn request_words(
             .or_else(|| p.thread_id.clone())
     };
     let mut messages = Vec::new();
-    let mut joined = Vec::new();
-    for turn in ouro_sense_host::host::looked_at(&first) {
-        joined.push(turn.to_owned());
-        joined.extend(store.joined_to(turn).map_err(|e| e.to_string())?);
-    }
+    let mut joined =
+        ouro_sense_host::host::reviewed_keys(store, &first).map_err(|e| e.to_string())?;
     joined.extend(store.joined_to(key).map_err(|e| e.to_string())?);
     if let Some(current) = continued.filter(|c| *c != key) {
         joined.extend(store.joined_to(current).map_err(|e| e.to_string())?);

@@ -1726,6 +1726,26 @@ impl ArcStore {
         })
     }
 
+    /// A person's next turn can run ahead of a queued second look. Keep its refreshed sources
+    /// with the look so a later hand-off, including one after a restart, reads the same requests.
+    pub fn note_look_sources(&self, reader: &str, also: &[String]) -> Result<()> {
+        self.transaction(|tx| {
+            let changed = tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, \
+                 '$.params.transport_meta.relay.also_look', json(?2)) \
+                 WHERE idempotency_key = ?1 AND json_type(payload, '$.params.transport_meta.relay.look') = 'text'",
+                params![reader, serde_json::to_string(also)?],
+            )?;
+            if changed == 0 {
+                return Err(ArcError::NotFound {
+                    kind: "second look".into(),
+                    id: reader.into(),
+                });
+            }
+            Ok(())
+        })
+    }
+
     /// Records the failed messages shown by this attempt, replacing an earlier attempt's list.
     /// They stay pending until the reader completes.
     pub fn note_failed_turns(&self, reader: &str, keys: &[String]) -> Result<()> {

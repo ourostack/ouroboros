@@ -2185,6 +2185,16 @@ pub fn looked_at(p: &InboundParams) -> impl Iterator<Item = &str> {
         .chain(also.into_iter().flatten().filter_map(Value::as_str))
 }
 
+/// Each turn's opening and the messages it read with it, in the order they were reviewed.
+pub fn reviewed_keys(store: &ArcStore, p: &InboundParams) -> ouro_arc::Result<Vec<String>> {
+    let mut keys = Vec::new();
+    for turn in looked_at(p) {
+        keys.push(turn.to_owned());
+        keys.extend(store.joined_to(turn)?);
+    }
+    Ok(keys)
+}
+
 fn inbound_key(sense_id: &str, p: &InboundParams) -> String {
     format!("{sense_id}:{}:{}", p.transport, p.idempotency_key)
 }
@@ -3822,10 +3832,52 @@ impl Host {
             || reply_target(&turn.opening.params),
             |place| place.thread.clone(),
         );
-        turn.read()
+        let mut others: Vec<_> = turn
+            .read()
             .filter(|job| reply_target(&job.params) != original)
             .filter_map(|job| job.as_read())
-            .collect()
+            .collect();
+        if !turn.opening.is_look() {
+            return others;
+        }
+        let opening = turn.opening.clone();
+        drop(convs);
+        let reviewed = self.reviewed_threads(&opening, session, original.as_deref());
+        match reviewed {
+            Ok(lines) => others.extend(lines),
+            Err(e) => self.alert("reply_context_unavailable", &opening.key, &e.to_string()),
+        }
+        others
+    }
+
+    fn reviewed_threads(
+        &self,
+        opening: &Job,
+        session: &str,
+        original: Option<&str>,
+    ) -> ouro_arc::Result<Vec<String>> {
+        let store = &self.inner.store;
+        let mut lines = Vec::new();
+        for key in reviewed_keys(store, &opening.params)? {
+            let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+            let Some(mut row) = store.find_payload(sql, &[&key])? else {
+                continue;
+            };
+            let p: InboundParams = serde_json::from_value(row["params"].take())?;
+            if p.transport != opening.params.transport
+                || p.conversation_id != opening.params.conversation_id
+                || relay::is_relay(&p.transport_meta)
+                || reply_target(&p).as_deref() == original
+            {
+                continue;
+            }
+            if let Some(to) = self.address(&opening.sense_id, &p, session)
+                && let Some(words) = describe_heard(&p)
+            {
+                lines.push(format!("[reply_to: {}]\n{words}", to.arguments()));
+            }
+        }
+        Ok(lines)
     }
 
     /// The key of the turn that asked for the approval `turn_key` answers.
@@ -6460,6 +6512,11 @@ impl Host {
             if conv.unlooked.last() != Some(&ctx.origin.key) {
                 conv.unlooked.push(ctx.origin.key.clone());
             }
+            // A yes resumes the request, but corrections join the yes's mailbox.
+            if ctx.origin.key != job.key {
+                let corrections = conv.turn.absorbed.iter().filter(|j| j.is_their_words());
+                conv.unlooked.extend(corrections.map(|j| j.key.clone()));
+            }
             // A newer message gets its own look, which covers these words too.
             if waits || (conv.queue.iter()).any(|j| j.is_look() || j.is_their_words()) {
                 return None;
@@ -6851,6 +6908,22 @@ impl Host {
             && ctx.afresh
         {
             // They may have written more, and had it answered, since this was queued.
+            let changed = self.on_conv(&ck, |conv| {
+                if conv.unlooked.is_empty() {
+                    return None;
+                }
+                let opening = &mut conv.turn.opening.params;
+                let mut also: Vec<_> = looked_at(opening).skip(1).map(str::to_owned).collect();
+                also.append(&mut conv.unlooked);
+                opening.transport_meta[relay::RELAY_META]["also_look"] = json!(also);
+                Some(also)
+            });
+            if let Some(also) = changed.flatten()
+                && let Err(e) = self.inner.store.note_look_sources(&ctx.job.key, &also)
+            {
+                self.alert("second_look_not_refreshed", &ctx.job.key, &e.to_string());
+                return false;
+            }
             match self.second_look(ctx, after) {
                 Some(now) => text = now,
                 None => return true,
