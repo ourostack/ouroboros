@@ -6813,14 +6813,17 @@ fn a_scheduled_task_reads_what_a_first_look_found_before_it_tells_them() {
         .iter()
         .partition(|r| newest_prompt(r).starts_with("Somebody asked for something"));
     let own = format!("{:?}", own[0]);
-    assert!(own.contains("SECRET-CARD"), "the task sees the card: {own}");
+    assert!(
+        own.contains("1 idle cards"),
+        "the task sees the board: {own}"
+    );
     assert!(own.contains("call first_look once it is finished"), "{own}");
     assert_eq!(looks.len(), 1);
     let given = format!("{:?}", looks[0]);
     for part in ["four of us", LIST, "/tmp/old-list.html"] {
         assert!(given.contains(part), "{part}: {given}");
     }
-    for hidden in ["SECRET-CARD", "SECRET-BRIEF"] {
+    for hidden in ["idle cards", "SECRET-CARD", "SECRET-BRIEF"] {
         assert!(!given.contains(hidden), "{hidden}: {given}");
     }
     let tools: Vec<&str> = looks[0].tools.iter().map(|t| t.name.as_str()).collect();
