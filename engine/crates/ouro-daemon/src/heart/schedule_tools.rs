@@ -1810,7 +1810,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "hand_off",
-                "Move a job of more than a few minutes out of this chat, tell them you're on it and keep answering here. It has your tools and this turn's trust. You are woken when it ends, asks something or goes quiet, so never wait for it; for a part you need before you reply, use a sub-agent. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on, and `say` \"wait\" holds one until \"go on\"; `cancel_scheduled_task` stops one.",
+                "Move a job of more than a few minutes out of this chat, tell them you're on it and keep answering here. Just noting news, or that they settled or called something off, isn't a job: do it here with `desk_record_write`. It has your tools and this turn's trust. You are woken when it ends, asks something or goes quiet, so never wait for it; for a part you need before you reply, use a sub-agent. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on, and `say` \"wait\" holds one until \"go on\"; `cancel_scheduled_task` stops one.",
                 json!({
                     "type": "object",
                     "properties": {
