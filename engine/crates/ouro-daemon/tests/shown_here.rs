@@ -113,9 +113,13 @@ fn job_for(home: &Home, id: &str, chat: Option<&str>) {
 
 impl Home {
     fn sees(&self, session: &str, friend: Option<&str>) -> String {
+        self.sees_when_asked("anything new?", session, friend)
+    }
+
+    fn sees_when_asked(&self, ask: &str, session: &str, friend: Option<&str>) -> String {
         self.clock.advance(1);
         let model = Recording(Mutex::new(Vec::new()));
-        let mut req = TurnRequest::new(session, "anything new?");
+        let mut req = TurnRequest::new(session, ask);
         req.trust = Trust::Family;
         req.friend_id = friend.map(|id| format!("friend-{id}"));
         self.d.run_turn(&req, &model).unwrap();
@@ -202,6 +206,20 @@ fn a_limit_comes_with_what_the_one_who_set_it_has_written_since() {
         seen.contains(quiet) && !seen.contains("Mum has sent"),
         "{seen}"
     );
+}
+
+#[test]
+fn a_go_said_in_a_chat_kept_from_somebody_is_not_told_where_they_read() {
+    let home = home(|root, _| {
+        let card = "---\ntitle: Cake\nstatus: processing\n---\n**Go:** Mum: \"hello\"\n";
+        write(root, "desk/party/cake/task.md", card);
+        json!([mums("imessage:chat-Mum")])
+    });
+    for (who, told) in [("Pia", false), ("Kit", true)] {
+        let session = format!("imessage:chat-{who}");
+        let seen = home.sees_when_asked("how is party/cake?", &session, Some(who));
+        assert_eq!(seen.contains("Go on party/cake"), told, "{who}: {seen}");
+    }
 }
 
 #[test]

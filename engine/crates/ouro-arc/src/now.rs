@@ -796,7 +796,12 @@ const PREVIOUS_MESSAGE_SQL: &str = "SELECT received_at_ms, transport,
                                  'peer-refused:' || inbound_journal.idempotency_key) AND f.value = 1)
              THEN json_object('transport', transport, 'refused', json('true'), 'params', json_object(
                  'sent_at', json_extract(payload, '$.params.sent_at'),
-                 'conversation_id', json_extract(payload, '$.params.conversation_id')))
+                 'conversation_id', json_extract(payload, '$.params.conversation_id')),
+                 'refused_message', json_object(
+                 'transport', json_extract(payload, '$.params.transport'),
+                 'conversation_id', json_extract(payload, '$.params.conversation_id'),
+                 'thread_id', json_extract(payload, '$.params.thread_id'),
+                 'message_id', json_extract(payload, '$.params.transport_meta.message_id')))
              ELSE payload END
     FROM inbound_journal
     WHERE seq < coalesce((SELECT seq FROM inbound_journal WHERE idempotency_key = ?1),

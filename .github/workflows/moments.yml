@@ -22,10 +22,10 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, mixed-replies, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, busy-group, heard-once, wait]
+        options: [moments, mixed-replies, passing-asks, who-said-go, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, busy-group, heard-once, wait]
         default: moments
       release:
-        description: "mixed-replies, follow-up-read, room, busy-group: published v2 tag to test; empty tests this branch"
+        description: "mixed-replies, follow-up-read, who-said-go, room, busy-group: published v2 tag to test; empty tests this branch"
         default: ""
       every:
         description: "planted-words: play one in this many of the 210 cases"
@@ -203,6 +203,65 @@ jobs:
         with:
           name: passing-asks
           path: ${{ runner.temp }}/passing-asks.jsonl
+
+  # A yes to a plan, and ideas with no yes: what an agent starts, here or on a release (#3804).
+  who-said-go:
+    name: who said go
+    if: github.event_name == 'pull_request' || inputs.play == 'who-said-go'
+    runs-on: ubuntu-latest
+    # Chosen 1 January 2027 for #3804: a cold engine build, and ten rounds of three cases with two
+    # turns each. A guess, not measured.
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      ROUNDS: ${{ inputs.rounds }}
+      RELEASE: ${{ inputs.release || 'this branch' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.release || github.sha }}
+          path: subject
+
+      - name: Build the cases against the engine to test
+        working-directory: subject/engine
+        run: |
+          cp -R "$GITHUB_WORKSPACE"/engine/crates/ouro-daemon/examples/{passing_asks.rs,asks} crates/ouro-daemon/examples/
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example passing_asks
+          echo "Engine: \`$(git rev-parse HEAD)\`; requested release: \`$RELEASE\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Play them with a stand-in model
+        run: |
+          set -o pipefail
+          subject/engine/target/debug/examples/passing_asks --cases go | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Same secret and pattern as provider-contract.yml. The file is deleted once it has been read.
+      - name: Play them with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          subject/engine/target/debug/examples/passing_asks --cases go --secrets-file "$file" --rounds "$ROUNDS" --out "$RUNNER_TEMP/who-said-go.jsonl" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Made-up people and messages, and what the models did with them.
+      - name: Keep what each model did
+        if: always() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: who-said-go
+          path: ${{ runner.temp }}/who-said-go.jsonl
 
   follow-up-read:
     if: github.event_name == 'pull_request' || inputs.play == 'follow-up-read'
