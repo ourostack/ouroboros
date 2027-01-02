@@ -4149,6 +4149,22 @@ impl McpClientTools {
                 ));
             }
         };
+        if cancel.is_cancelled() {
+            return self.failure(&if once {
+                format!("`{}` was not sent: this turn was stopped first.", call.name)
+            } else {
+                format!(
+                    "`{}` did not run, because the turn was stopped first.",
+                    call.name
+                )
+            });
+        }
+        if let Some(limit) = within.spent().map(human_duration) {
+            return self.failure(&format!(
+                "`{}` did not run, because its {limit} were over before the `{server}` MCP server was ready.",
+                call.name
+            ));
+        }
         // A server that came back since the call was planned may list the tool differently,
         // or not at all: the call is sent only under what this connection lists.
         let contract = match first.recheck(&args, cleared, cancel.is_look()) {
@@ -4158,7 +4174,10 @@ impl McpClientTools {
                     &call.name,
                     &server,
                     revival,
-                    first.restarted_because.as_deref(),
+                    first
+                        .restarted_because
+                        .as_deref()
+                        .filter(|why| *why != SESSION_ENDED),
                     &breach,
                 ));
             }
@@ -4484,12 +4503,14 @@ impl McpClientTools {
         loop {
             let cut_now = lost.is_some() && cut.is_some() && sessions_ended == 0;
             let live = match first.take() {
-                Some(first) => self
-                    .live_now(*server_idx, &tool, None, cancel, within)
-                    .map(|mut live| {
-                        live.restarted_because = live.restarted_because.or(first.restarted_because);
-                        live
-                    }),
+                Some(first) => {
+                    self.live_now(*server_idx, &tool, None, cancel, within)
+                        .map(|mut live| {
+                            live.restarted_because =
+                                live.restarted_because.or(first.restarted_because);
+                            live
+                        })
+                }
                 None => self.live_now(*server_idx, &tool, lost.take(), cancel, within),
             };
             if let Some(cut) = cut.as_mut().filter(|_| cut_now) {
@@ -4581,7 +4602,7 @@ impl McpClientTools {
                             Some(head) => not_run_again(head, &call.name, revival, &breach),
                             None => not_sent(
                                 &call.name,
-                                &server,
+                                server,
                                 revival,
                                 restarted_because.as_deref(),
                                 &breach,
@@ -4591,7 +4612,7 @@ impl McpClientTools {
                     );
                 }
             };
-            if let Some(why) = contract.below_family(&call.name, &args, ctx.trust) {
+            if let Some(why) = contract.below_family(&call.name, args, ctx.trust) {
                 return (
                     self.failure(&match head {
                         Some(head) => format!("{head} {why}"),
@@ -4626,8 +4647,11 @@ impl McpClientTools {
                             || (contract.trades() && unanswered::leaves_open(&result.text())));
                     let mut out = self.outcome(&result, note);
                     if open {
-                        out.content
-                            .push_str("\n\n[Whether it took effect is unknown.]");
+                        out.content.push_str(if cut.is_some() {
+                            "\n\n[Whether the first try took effect is unknown.]"
+                        } else {
+                            "\n\n[Whether it took effect is unknown.]"
+                        });
                     }
                     return (out, open);
                 }
