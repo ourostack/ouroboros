@@ -20,6 +20,7 @@ use crate::nerves::friction::{Backlog, accepted_by, offer_id, severity_rank};
 use crate::proprioception::card_words::CardDesks;
 use crate::proprioception::peer_board::is_agent;
 use crate::proprioception::related::{Desk, OpenCards, about};
+use crate::proprioception::shown::Shown;
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, Mark, Moment, MomentKind, RunningInbound,
@@ -57,6 +58,8 @@ pub(crate) struct View<'a> {
     /// Everyone who reads this session is Family, so other chats' words may show whole. They stay
     /// in its history, where anyone who writes in the chat can get at them.
     pub whole: bool,
+    /// What of it is kept from somebody who reads here.
+    pub shown: Shown,
     /// The agent's copies on other machines.
     pub copies: Option<&'a Copies>,
     /// How far back to read (`context.nowBoardHours`).
@@ -179,6 +182,15 @@ impl Lately {
             }
         }
         lately
+    }
+}
+
+impl Lately {
+    /// Leaves out what comes from a chat that `may` not be shown.
+    fn keep(&mut self, may: impl Fn(&str) -> bool) {
+        self.running.retain(|r| may(&r.chat.id));
+        self.chats
+            .retain(|c| may(&c.chat.id) && c.newest.iter().all(|said| may(&said.by.id)));
     }
 }
 
@@ -376,7 +388,7 @@ impl View<'_> {
         let mut senders: Vec<(String, Option<String>)> = Vec::new();
         let working = active
             .iter()
-            .filter(|t| t.session_id != self.session)
+            .filter(|t| t.session_id != self.session && self.shown.session(arc, &t.session_id))
             .map(|t| {
                 let (ext, what) = answering(t, running.as_deref().unwrap_or_default());
                 senders.push((t.transport.clone(), ext.clone()));
@@ -423,6 +435,7 @@ impl View<'_> {
             board.problems = self.problems();
             board.unheard = crate::heart::hand_off::unheard(arc)
                 .into_iter()
+                .filter(|job| self.shown.session(arc, &job.asker))
                 .map(|job| ouro_mind::now::Unheard {
                     chat: labels.session(&job.asker),
                     ago_ms: now_ms.saturating_sub(job.since_ms),
@@ -507,7 +520,10 @@ impl View<'_> {
         for steer in self.arc.steers().unwrap_or_default() {
             chats.entry(steer.session.clone()).or_default().push(steer);
         }
-        chats.retain(|chat, _| chat != self.session && labels.with_people(chat));
+        chats.retain(|chat, _| {
+            let may = chat != self.session && self.shown.session(self.arc, chat);
+            may && labels.with_people(chat)
+        });
         let mut waiting = Vec::new();
         for (chat, notes) in chats {
             // Newest first, and a chat reads all it has at once, so the rest were read too.
@@ -574,7 +590,10 @@ impl View<'_> {
         tasks.retain(|t| {
             let ours = |m: &JobMonitor| !m.done && monitors::kept_by(self.arc, t, m).is_none();
             let watch = watches.get(&t.id);
-            if t.status == TASK_PAUSED && watch.is_some_and(ours) {
+            if t.status == TASK_PAUSED
+                && watch.is_some_and(ours)
+                && self.shown.task(self.arc, &t.id)
+            {
                 board.paused_watches.push((t.id.clone(), t.prompt.clone()));
             }
             let over =
@@ -739,16 +758,19 @@ impl View<'_> {
         } else {
             Vec::new()
         };
-        moments.retain(|m| shows(m, self.session));
+        moments.retain(|m| shows(m, self.session) && self.shown.moment(self.arc, m));
         let (mut sends, mut rests): (Vec<_>, Vec<_>) = moments
             .into_iter()
             .partition(|m| m.kind == MomentKind::Sent);
         let (sends_here, rests_here) = (sends.len(), rests.len());
         // What another machine sent in this very chat is news: this history doesn't hold it.
-        let there = match self.copies {
+        let mut there = match self.copies {
             Some(copies) if self.whole => copies.elsewhere(),
             _ => Vec::new(),
         };
+        for there in &mut there {
+            there.lately.keep(|chat| self.shown.session(self.arc, chat));
+        }
         let mut said_there = Vec::new();
         for (on, there) in there.iter().enumerate() {
             for spoke in &there.lately.chats {
@@ -1412,6 +1434,7 @@ mod tests {
                 session,
                 friend_id: None,
                 whole,
+                shown: Default::default(),
                 copies: None,
                 hours: 3,
                 no_calls: None,
@@ -1611,6 +1634,7 @@ mod tests {
             session: "cli:board",
             friend_id: None,
             whole: true,
+            shown: Default::default(),
             copies: None,
             hours: 3,
             no_calls: None,
@@ -1642,6 +1666,7 @@ mod tests {
             session: "cli:board",
             friend_id: None,
             whole: true,
+            shown: Default::default(),
             copies: None,
             hours: 3,
             no_calls: None,

@@ -33,13 +33,13 @@ const GROUP: &str = "chat-book-club";
 const OWNER_CHAT: &str = "chat-owner";
 const APOLOGY: &str = "sam!! sorry i went quiet, a cable came loose on my end";
 
-fn write(root: &Path, rel: &str, text: &str) {
+pub fn write(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
 }
 
-fn bundle(dir: &Path) -> PathBuf {
+pub fn bundle(dir: &Path) -> PathBuf {
     let root = dir.join("agent.ouro");
     write(
         &root,
@@ -70,7 +70,7 @@ fn bundle(dir: &Path) -> PathBuf {
 }
 
 /// An iMessage arriving, journaled as the sense host journals it.
-fn inbound(d: &Daemon, id: &str, conv: &str, from: &str, chat_name: Option<&str>, text: &str) {
+pub fn inbound(d: &Daemon, id: &str, conv: &str, from: &str, chat_name: Option<&str>, text: &str) {
     let mut meta = json!({"is_group": chat_name.is_some()});
     if let Some(name) = chat_name {
         meta["chat_name"] = json!(name);
@@ -96,7 +96,7 @@ fn inbound(d: &Daemon, id: &str, conv: &str, from: &str, chat_name: Option<&str>
 }
 
 /// A delivered message, journaled as `send_message` journals it from `session`.
-fn delivered(d: &Daemon, key: &str, conv: &str, text: &str) {
+pub fn delivered(d: &Daemon, key: &str, conv: &str, text: &str) {
     delivered_on("imessage", d, key, conv, text);
 }
 
@@ -5796,12 +5796,12 @@ const DEFERRED: &str =
     "\"the release app isn't coming any time soon\": don't ask Pat before the 4th";
 
 /// What friends keeps about one person, each limit as `correct` writes it.
-fn impressions(root: &Path, person: &str, kept: serde_json::Value) {
+pub fn impressions(root: &Path, person: &str, kept: serde_json::Value) {
     let file = format!("friends/_impressions/{person}.json");
     write(root, &file, &kept.to_string());
 }
 
-fn limit(person: &str, said_by: &str, text: &str, until: Option<&str>) -> serde_json::Value {
+pub fn limit(person: &str, said_by: &str, text: &str, until: Option<&str>) -> serde_json::Value {
     let mut limit = json!({"id": "i-1", "about": {"person": person}, "kind": "limit",
         "basis": "stated", "text": text, "saidBy": said_by});
     if let Some(until) = until {
@@ -5898,12 +5898,14 @@ fn a_limit_about_an_agent_reaches_its_family_chat_and_other_family_turns() {
         json!({"id": "friend-scout", "name": "Scout", "kind": "agent", "trustLevel": "family"});
     write(&root, "friends/friend-scout.json", &agent.to_string());
     let ends = "2026-12-20T15:00:00Z";
-    let about_peer = limit(
+    let mut about_peer = limit(
         "friend-peer",
         "friend-owner",
         "keep my job private",
         Some(ends),
     );
+    // How to treat the agent, not something to keep from it.
+    about_peer["secret"] = json!(false);
     let mut by_agent = limit("friend-scout", "friend-peer", "ask before calling", None);
     by_agent["id"] = json!("i-2");
     let mut by_owner = limit("friend-scout", "friend-owner", "ask before calling", None);

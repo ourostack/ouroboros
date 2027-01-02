@@ -1558,6 +1558,7 @@ mod tests {
             session: "cli:desk",
             friend_id: None,
             whole: true,
+            shown: Default::default(),
             copies: None,
             hours: 3,
             no_calls: None,

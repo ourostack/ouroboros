@@ -14,4 +14,5 @@ pub(crate) mod peer_board;
 pub(crate) mod receipts;
 pub(crate) mod related;
 pub(crate) mod room_left;
+pub(crate) mod shown;
 pub mod steering;

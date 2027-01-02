@@ -34,6 +34,9 @@ pub(crate) struct Limit {
     /// When it stops holding, in ISO 8601.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
+    /// Whether it keeps something from whom it is about, if that is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<bool>,
     /// The records here of whom it is about and who said it: a first name can be two people's.
     #[serde(skip)]
     pub rests_on: Vec<String>,
@@ -48,6 +51,26 @@ fn ms(at: Option<&str>) -> Option<u64> {
 pub(super) enum Audience {
     Turn,
     PeerBoard,
+}
+
+/// Every limit in somebody's own words, as friends keeps it.
+pub(super) fn stated(bundle_root: &Path) -> impl Iterator<Item = Value> + use<> {
+    let files = std::fs::read_dir(bundle_root.join("friends/_impressions"));
+    let kept: Vec<Value> = files
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|file| std::fs::read(file.path()).ok())
+        .filter_map(|raw| serde_json::from_slice::<Vec<Value>>(&raw).ok())
+        .flatten()
+        .collect();
+    let kept = without_forgotten(kept).into_iter();
+    kept.filter(|i| i["kind"] == "limit" && i["basis"] == "stated")
+}
+
+pub(super) fn holds_now(limit: &Value, now_ms: u64) -> bool {
+    ms(limit["validFrom"].as_str()).is_none_or(|from| from <= now_ms)
+        && ms(limit["validUntil"].as_str()).is_none_or(|until| now_ms < until)
 }
 
 /// A local Family turn can name agents as subjects and speakers. A board names only people.
@@ -74,20 +97,8 @@ pub(super) fn own(
         }
         Some(name)
     };
-    let files = std::fs::read_dir(bundle_root.join("friends/_impressions"));
-    let kept: Vec<Value> = files
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|file| std::fs::read(file.path()).ok())
-        .filter_map(|raw| serde_json::from_slice::<Vec<Value>>(&raw).ok())
-        .flatten()
-        .collect();
-    let mut limits: Vec<Limit> = without_forgotten(kept)
-        .into_iter()
-        .filter(|i| i["kind"] == "limit" && i["basis"] == "stated")
-        .filter(|i| ms(i["validFrom"].as_str()).is_none_or(|from| from <= now_ms))
-        .filter(|i| ms(i["validUntil"].as_str()).is_none_or(|until| now_ms < until))
+    let mut limits: Vec<Limit> = stated(bundle_root)
+        .filter(|limit| holds_now(limit, now_ms))
         .filter_map(|i| {
             let (about, by) = (&i["about"]["person"], &i["saidBy"]);
             let other = (by.is_string() && by != about)
@@ -97,6 +108,7 @@ pub(super) fn own(
                 said_by: other,
                 text: i["text"].as_str()?.to_string(),
                 until: i["validUntil"].as_str().map(str::to_string),
+                secret: i["secret"].as_bool(),
                 rests_on: [about, by]
                     .iter()
                     .filter_map(|id| id.as_str().map(str::to_string))
@@ -148,6 +160,7 @@ pub(crate) fn told(
                 .map(|limit| (limit, from.clone())),
         );
     }
+    limits.retain(|(limit, _)| view.shown.limit(limit));
     let mut seen = BTreeSet::new();
     let mut lines = String::new();
     for (limit, from) in limits {
@@ -176,11 +189,14 @@ pub(crate) fn told(
             lines.push_str(&from);
         }
     }
-    (!lines.is_empty()).then(|| {
+    let limits = (!lines.is_empty()).then(|| {
         format!(
             "limits people and agents set, as they stand now. Keep to them in what you send, pass on \
              or plan for the person or agent named, whoever asked, unless the one who set the limit \
              has said otherwise since:{lines}"
         )
-    })
+    });
+    let always = view.shown.always_said().map(str::to_string);
+    let told: Vec<String> = limits.into_iter().chain(always).collect();
+    (!told.is_empty()).then(|| told.join("\n"))
 }

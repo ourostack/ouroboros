@@ -3917,6 +3917,7 @@ fn a_peers_watch_covers_the_card_it_names_until_expiry_and_notes_from_older_copi
         session: "cli:reader",
         friend_id: None,
         whole: true,
+        shown: Default::default(),
         copies: Some(&here),
         hours: 3,
         no_calls: None,

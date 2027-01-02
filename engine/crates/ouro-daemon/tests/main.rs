@@ -52,6 +52,7 @@ mod second_look;
 mod send_message_attachments;
 mod sent_message_status;
 mod set_effort;
+mod shown_here;
 #[cfg(target_os = "macos")]
 mod sign_ins;
 #[cfg(unix)]
