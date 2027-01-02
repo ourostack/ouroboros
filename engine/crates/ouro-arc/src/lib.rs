@@ -12,6 +12,7 @@
 //!   live database taken while the daemon keeps writing, with SHA-256, `PRAGMA integrity_check`
 //!   and retention under `state/backups/`.
 
+mod agreements;
 mod backoff;
 mod backup;
 mod bundle;
@@ -42,6 +43,7 @@ mod schema;
 mod store;
 mod util;
 
+pub use agreements::{Agreed, Counts, WentAhead, YESES_TO_GO_AHEAD, Yes};
 pub use backoff::{
     BackoffDecision, BackoffPolicy, SideEffectApprovalIdentity, SideEffectPayloadKind,
     StoredSideEffectPayload,
