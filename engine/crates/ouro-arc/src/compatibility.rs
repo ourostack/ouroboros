@@ -72,6 +72,7 @@ pub fn supported_schema(program: &Path) -> Result<Option<u32>> {
                 ));
             }
         }
+        // unseen: reset the binary scanner's scratch buffer; no output or schema result is shortened.
         record.truncate(1);
     }
     Ok(found)
