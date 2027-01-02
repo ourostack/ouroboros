@@ -65,6 +65,7 @@ use crate::heart::refused_sign_in::{SignIns, Waiter, WaitsForSignIn};
 use crate::heart::schedule_tools::HabitRunnerSlot;
 use crate::heart::scheduler::LiveHabitRunner;
 use crate::proprioception::applies::{Applies, Audience};
+use crate::proprioception::open_things::{OpenThings, WithOpenThings};
 use crate::proprioception::peer_board;
 use crate::proprioception::receipts;
 use crate::proprioception::related::{self, Desk, Shelf, Topic, cards_room};
@@ -358,6 +359,12 @@ const HANDS_OFF_ITS_OWN: &str = "What you want changed in yourself goes the same
 /// keeps the few tools it has.
 fn hands_off(req: &TurnRequest) -> bool {
     HANDS_OFF_IN.contains(&turn_sense(req)) && req.trust >= Trust::Friend
+}
+
+/// The friend `req` is from when nobody else reads that chat, whose own asks may be named there.
+fn alone_with(req: &TurnRequest) -> Option<&str> {
+    let alone = hands_off(req) && req.group.is_none();
+    req.friend_id.as_deref().filter(|_| alone)
 }
 
 /// The `tools` a turn for `req` holds. One in a chat has those that read and those marked for it,
@@ -1089,6 +1096,8 @@ pub fn end_commands(bundle: &Path) {
 struct SharedState {
     /// Picks what was said before that applies now. Its rests are its own, not those of searches.
     picker: Arc<hands::memory_reader::MemoryReader>,
+    /// Lists what somebody has open when they ask how everything is. Its rests are its own too.
+    lister: Arc<hands::memory_reader::MemoryReader>,
     /// Where a turn's own file writers write; see [`heart::scheduler::writing_for`].
     files: ouro_hands::Place,
     arc: Arc<ArcStore>,
@@ -3921,15 +3930,18 @@ impl Daemon {
         let _ = jobs.reconcile();
         let _ = DaemonSubagentSpawner::reconcile_interrupted(&arc);
         let base_tools = self.custom_tools.clone().unwrap_or(built_tools);
-        let picker = Arc::new(hands::memory_reader::MemoryReader::new(
-            lane_sampler(
-                &self.live_lanes,
-                &self.lanes,
-                &self.background,
+        let reader = || {
+            Arc::new(hands::memory_reader::MemoryReader::new(
+                lane_sampler(
+                    &self.live_lanes,
+                    &self.lanes,
+                    &self.background,
+                    self.telemetry_sink(),
+                ),
                 self.telemetry_sink(),
-            ),
-            self.telemetry_sink(),
-        ));
+            ))
+        };
+        let (picker, lister) = (reader(), reader());
         let runner = Arc::new(LiveHabitRunner {
             picker: Arc::clone(&picker),
             versions: Arc::clone(&self.versions),
@@ -3952,6 +3964,7 @@ impl Daemon {
         self.habit_runner_slot.set(runner);
         let shared = Arc::new(SharedState {
             picker,
+            lister,
             files,
             arc,
             jobs,
@@ -9412,6 +9425,27 @@ impl Daemon {
         {
             push_line(&mut evidence, &text);
         }
+        let fresh = !apart && !goes_on && !cancel.is_unasked();
+        let friend = alone_with(req).filter(|_| fresh).map(str::to_owned);
+        let open_things = friend.and_then(|friend| {
+            OpenThings::start(
+                Arc::clone(&shared.lister),
+                Arc::clone(&self.redactor),
+                self.bundle().root().to_path_buf(),
+                friend,
+                spoken_text(&user_message),
+                TelemetryEvent::new("daemon", "open_things", Level::Info, self.clock.now_ms())
+                    .attr("session_id", req.session.as_str()),
+            )
+        });
+        let active_tools = match (open_things, cfg.waiting.clone()) {
+            (Some(open), Some(chat)) => Arc::new(WithOpenThings {
+                tools: active_tools,
+                open,
+                chat,
+            }),
+            _ => active_tools,
+        };
         if let Some(applies) = picks.as_ref().filter(|_| !goes_on) {
             preparation.next(Phase::SaidBefore);
             let said = applies.opening(

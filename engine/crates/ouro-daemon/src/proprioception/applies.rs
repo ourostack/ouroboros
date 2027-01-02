@@ -39,11 +39,11 @@ const PICKING: Duration = Duration::from_secs(20);
 /// How much of one remark, and of the message it is picked for, the model reads, in characters. As
 /// in the tests in #4130.
 const REMARK: usize = 400;
-const MESSAGE: usize = 3000;
+pub(super) const MESSAGE: usize = 3000;
 
 /// The most the model is given to read, in bytes; the newest remarks go first. Chosen 1 January
 /// 2027 by the agent building #4130, to match `memory_reader`. The tests read about 140,000.
-const MOST_TO_READ: usize = 120_000;
+pub(super) const MOST_TO_READ: usize = 120_000;
 
 /// The most of one remark that is shown, in characters, and of a step around a name that came up.
 /// Chosen 1 January 2027 by the agent building #4130: a long message is mostly about something
@@ -574,12 +574,12 @@ fn day(ms: u64) -> String {
         .to_owned()
 }
 
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The end of `text`, begun by [`MARK`] when there was more before it.
-fn last(text: &str, most: usize) -> String {
+pub(super) fn last(text: &str, most: usize) -> String {
     match text.char_indices().rev().nth(most) {
         Some((at, left)) => format!("{MARK}{}", &text[at + left.len_utf8()..]),
         None => text.to_owned(),
@@ -643,12 +643,18 @@ fn window(text: &str, at: usize) -> String {
     format!("{before}{}", cut(&text[at..], AROUND))
 }
 
+/// What the last JSON object in `answer` that has `name` says there.
+pub(super) fn field(answer: &str, name: &str) -> Option<Value> {
+    answer.rmatch_indices('{').find_map(|(at, _)| {
+        let mut read = serde_json::Deserializer::from_str(&answer[at..]).into_iter::<Value>();
+        read.next()?.ok()?.get(name).cloned()
+    })
+}
+
 /// The numbers in the last `{"picks": […]}` of an answer that are lines, each once.
 fn picks(answer: &str, count: usize) -> Option<Vec<usize>> {
-    let list = answer.rmatch_indices('{').find_map(|(at, _)| {
-        let mut read = serde_json::Deserializer::from_str(&answer[at..]).into_iter::<Value>();
-        read.next()?.ok()?.get("picks")?.as_array().cloned()
-    })?;
+    let list = field(answer, "picks")?;
+    let list = list.as_array()?;
     let mut picked = Vec::new();
     for at in list.iter().filter_map(Value::as_u64) {
         let at = usize::try_from(at).ok()?;
