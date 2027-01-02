@@ -4418,6 +4418,40 @@ fn shell_still_takes_each_setting_and_its_reply_says_how_to_change_them() {
 }
 
 #[test]
+fn unused_watch_counts_preserve_limits_while_zero_clears_debounce() {
+    let w = world();
+    let (reply, failed) = w.call(
+        "schedule_task",
+        json!({
+            "title": "Ready", "prompt": "Check what changed", "on_event": "READY",
+            "max_wakes": 7, "expires_in_minutes": 60, "debounce_seconds": 5
+        }),
+    );
+    assert!(!failed, "{reply}");
+    let id = w.arc().list(KIND_JOB_MONITORS).unwrap()[0].id.clone();
+    let before = w.record(&id);
+    let (reply, failed) = w.call(
+        "tune_watch",
+        json!({
+            "id": id, "max_wakes": 0, "expires_in_minutes": 0, "debounce_seconds": 0
+        }),
+    );
+    assert!(!failed && reply["changed"] == true, "{reply}");
+    assert_eq!(reply["debounce_seconds"], 0, "{reply}");
+    let mut want = before;
+    want.debounce_ms = 0;
+    want.settings_epoch += 1;
+    assert_eq!(w.record(&id), want);
+    for key in ["max_wakes", "expires_in_minutes"] {
+        let mut input = json!({"id": id});
+        input[key] = json!(-1);
+        let (reply, failed) = w.call("tune_watch", input);
+        assert!(failed && reply.to_string().contains(key), "{reply}");
+        assert_eq!(w.record(&id), want);
+    }
+}
+
+#[test]
 fn tune_watch_changes_only_the_settings_it_is_given() {
     let w = world();
     let Some(id) = w.monitor("sleep 60", json!({"wake_on": "line", "match": "READY"})) else {
@@ -4461,17 +4495,6 @@ fn tune_watch_changes_only_the_settings_it_is_given() {
     // While it is held, a setting changes without letting it go.
     let (reply, failed) = tune(json!({"max_wakes": 8}));
     assert!(!failed && reply["status"] == "paused", "{reply}");
-    assert_eq!(w.status(&id), "paused");
-    let before = w.record(&id);
-    let (reply, failed) = tune(json!({
-        "max_wakes": 0, "expires_in_minutes": 0, "debounce_seconds": 0
-    }));
-    assert!(!failed && reply["changed"] == true, "{reply}");
-    assert_eq!(reply["debounce_seconds"], 0, "{reply}");
-    let mut want = before;
-    want.debounce_ms = 0;
-    want.settings_epoch += 1;
-    assert_eq!(w.record(&id), want);
     assert_eq!(w.status(&id), "paused");
     let same = w.record(&id);
     for (input, says) in [
