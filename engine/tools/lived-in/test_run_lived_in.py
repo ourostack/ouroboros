@@ -366,6 +366,23 @@ class ModelMockTests(unittest.TestCase):
         self.assertTrue(entry["capabilities"]["supports"]["vision"])
         self.assertTrue(entry["capabilities"]["supports"]["tool_calls"])
 
+    def test_a_revoked_sign_in_is_refused_everywhere_and_another_is_not(self) -> None:
+        model = self.start()
+        model.revoked = "old"
+        for path, body in (("/models", None), ("/chat/completions", self.ask("hi", stream=False))):
+            for token, status in (("old", 401), ("new", 200)):
+                request = urllib.request.Request(
+                    model.url + path, headers={"Authorization": f"Bearer {token}"},
+                    data=None if body is None else json.dumps(body).encode())
+                try:
+                    with urllib.request.urlopen(request, timeout=10) as answer:
+                        got = answer.status
+                except urllib.error.HTTPError as refused:
+                    with refused:
+                        got = refused.code
+                self.assertEqual(got, status, f"{path} with the {token} sign-in")
+        self.assertEqual((model.refusals, len(model.requests)), (2, 1))
+
     def test_the_quick_question_about_a_chat_is_answered_apart_from_the_turns(self) -> None:
         model = self.start()
         model.add_rule("plan", li.when_user_says("plan?"), li.Reply(text="The plan."))

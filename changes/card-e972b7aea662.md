@@ -1,0 +1,1 @@
+Each release is now tried on two more things people rely on before it ships. When the agent's sign-in to its model is refused, a message waits and is answered once a new sign-in is stored. And when the agent was down while a reminder came due, a watched command ended or several texts arrived, it catches up once, in order. What the agent does is unchanged.
