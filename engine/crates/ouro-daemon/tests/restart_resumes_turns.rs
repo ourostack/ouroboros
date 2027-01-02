@@ -837,8 +837,36 @@ fn connected_with(
     connected_in("imessage", root, tools, model, now, stall)
 }
 
+/// [`chatting`] at noon, with a model that takes its own second looks.
+fn looking(
+    root: &Path,
+    model: Arc<dyn ModelExecutor>,
+) -> (Host, SenseClient, Arc<Outbox>, Arc<ManualClock>) {
+    let tool = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+    let (_, host, sense, outbox, clock) = connected_as("imessage", root, tool, model, NOON, None);
+    (host, sense, outbox, clock)
+}
+
 /// [`connected_with`], in `sense`.
 fn connected_in(
+    sense: &str,
+    root: &Path,
+    tools: Arc<dyn ToolExecutor>,
+    model: Arc<dyn ModelExecutor>,
+    now: u64,
+    stall: Option<Duration>,
+) -> (
+    Arc<Daemon>,
+    Host,
+    SenseClient,
+    Arc<Outbox>,
+    Arc<ManualClock>,
+) {
+    connected_as(sense, root, tools, Arc::new(QuietLooks(model)), now, stall)
+}
+
+/// [`connected_in`], whose model is asked for second looks too.
+fn connected_as(
     sense: &str,
     root: &Path,
     tools: Arc<dyn ToolExecutor>,
@@ -867,7 +895,7 @@ fn connected_in(
         friends: Arc::new(BundleFriends::new(root)),
         runner: Arc::new(DaemonTurnRunner::new(
             Arc::clone(&daemon),
-            Arc::new(QuietLooks(model)),
+            model,
             LaneName::Outward,
         )),
         clock: daemon.clock(),
@@ -4225,6 +4253,97 @@ fn until_over(store: &ArcStore, keys: &[&str]) {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// Answers a chat, and in its second look calls `note`, where a stuck one stays. It ends a look with
+/// `rest` only while the last thing it reads still asks for one, as most models do.
+struct LookingModel(Arc<Stuck>, Mutex<Vec<String>>);
+
+impl ModelExecutor for LookingModel {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let calls = req.messages.iter().filter(|m| m.has_tool_use()).count();
+        // Looks past the line under a call's results that says how long somebody has waited.
+        let asked = |m: &&Message| {
+            m.role == Role::User && !m.text().is_empty() && !m.text().contains(" has waited ")
+        };
+        let last = req.messages.iter().rfind(asked).map(Message::text);
+        let last = last.unwrap_or_default();
+        self.1.lock().unwrap().push(last.clone());
+        let call = |name: &str, input: Value| {
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use(format!("call_{calls}"), name, input)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        };
+        let events = match (last.contains(ouro_core::waiting::LOOK_AGAIN), calls) {
+            (true, 0) => call("note", json!({})),
+            (true, _) => {
+                self.0.stay();
+                call("rest", json!({"reason": "nothing is missing"}))
+            }
+            (false, _) => vec![
+                ModelEvent::TextDelta(REPLY.into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ],
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// Re-entered by the test below: a daemon killed in a second look, after the look's first call.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_dies_in_a_second_look() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(line.trim());
+    let stuck = Arc::new(Stuck(Some(Default::default())));
+    let model = Arc::new(LookingModel(Arc::clone(&stuck), Mutex::default()));
+    let (_host, sense, outbox, _clock) = looking(root, model);
+    say(&sense, "m1", "note it", NOON);
+    stuck.wait_for(1);
+    assert_eq!(*outbox.0.lock().unwrap(), [REPLY]);
+    println!("{STUCK}");
+    std::thread::sleep(PATIENCE);
+}
+
+/// What it read last after a restart was that a reply is owed, and no longer that this was a second
+/// look, so one that found nothing wrote to them again (ouroboros#6680).
+#[test]
+fn a_second_look_that_goes_on_after_a_restart_still_knows_it_is_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    killed_once_stuck(
+        "restart_resumes_turns::daemon_that_dies_in_a_second_look",
+        &root,
+    );
+    let model = Arc::new(LookingModel(Arc::new(Stuck(None)), Mutex::default()));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, outbox, _) = looking(&root, brain);
+    let store = ArcStore::open_bundle(&root).unwrap();
+    until_over(&store, &[&format!("{CHAT}#look")]);
+    assert!(host.wait_idle(PATIENCE));
+    let asked = model.1.lock().unwrap();
+    let went_on = asked.last().unwrap();
+    assert!(went_on.contains("without repeating them"), "{went_on}");
+    assert!(!went_on.contains("the reply you owe"), "{went_on}");
+    let (_, asks) = went_on.split_once("</turn_context>").unwrap();
+    assert!(ouro_core::waiting::is_look(asks), "{went_on}");
+    assert!(
+        went_on.ends_with("If nothing is missing, call rest.]"),
+        "{went_on}"
+    );
+    assert!(
+        outbox.0.lock().unwrap().is_empty(),
+        "it wrote to them again"
+    );
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    assert_eq!(notes.lines().count(), 1, "its call ran once");
+    sense.shutdown();
+    host.shutdown();
 }
 
 /// What each model call was asked last.
