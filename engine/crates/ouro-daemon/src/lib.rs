@@ -12483,6 +12483,7 @@ mod approval_durability_tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn process_identity_unresolved_command_blocks_its_turn_until_settled() {
         let dir = tempfile::tempdir().unwrap();
