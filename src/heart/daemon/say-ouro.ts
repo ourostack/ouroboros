@@ -3,7 +3,7 @@
 import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { shellArg } from "./mcp-canary"
-import { V2_COMMANDS } from "./cli-commands/v2"
+import { V2_COMMANDS, V2_VAULT_COMMANDS } from "./cli-commands/v2"
 
 /** What a command is called under `ouro`, given the words after its name; null when `ouro` has nothing that does the same. */
 type Translate = (rest: string, agent: string) => string | null
@@ -46,7 +46,7 @@ const HANDED_OVER: Readonly<Record<string, RegExp>> = {
   doctor: /^(?:--probe|--moved|--sense \S+)(?: --json)?$/,
 }
 
-const SAME = new Set(V2_COMMANDS.filter((command) => command.v2 === "agent").map((command) => command.name))
+const SAME = new Set<string>([...V2_COMMANDS.filter((command) => command.v2 === "agent").map((command) => command.name), ...V2_VAULT_COMMANDS])
 
 const WORD = /(?:'[^']*'|\\.|[^\s'\\])+/g
 
@@ -65,6 +65,11 @@ function asOuroFor(typed: string, agent: string): string | null {
   // The name comes in the words after it.
   if (typed === "down --agent") return "ouro stop --agent"
   const words: string[] = typed.match(WORD) ?? []
+  const pipe = words.indexOf("|")
+  if (pipe > 0) {
+    const instead = asOuroFor(words.slice(0, pipe).join(" "), agent)
+    return instead && `${instead} ${words.slice(pipe).join(" ")}`
+  }
   let named = shellArg(agent)
   for (const flag of ["--agent", "--bundle"]) {
     const at = words.indexOf(flag)
@@ -82,8 +87,7 @@ function asOuroFor(typed: string, agent: string): string | null {
       else if (path.basename(bundle) !== `${agent}.ouro`) return null
     }
   }
-  const two = words.slice(0, 2).join(" ")
-  const name = SAME.has(two) ? two : words[0] ?? ""
+  const name = [3, 2].map((count) => words.slice(0, count).join(" ")).find((start) => SAME.has(start)) ?? words[0] ?? ""
   const rest = words.slice(name.split(" ").length).join(" ")
   if (RENAMED[name] && rest === "--help") return `ouro ${name === "down" ? "stop" : name} --help`
   if (SAME.has(name)) return `ouro ${name}${rest && ` ${rest}`} --agent ${named}`

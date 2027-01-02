@@ -26,6 +26,49 @@ pub enum StoreKind {
     PlaintextFile,
 }
 
+impl StoreKind {
+    /// What `ouro` and `OURO_VAULT_UNLOCK_STORE` call each store.
+    const NAMES: [(Self, &str); 5] = [
+        (Self::MacosKeychain, "macos-keychain"),
+        (Self::WindowsDpapi, "windows-dpapi"),
+        (Self::LinuxSecretService, "linux-secret-service"),
+        (Self::PlaintextFile, "plaintext-file"),
+        (Self::SealedFile, "sealed-file"),
+    ];
+
+    pub fn name(self) -> &'static str {
+        let named = Self::NAMES.iter().find(|(kind, _)| *kind == self);
+        named.map_or("", |(_, name)| name)
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        let named = Self::NAMES.iter().find(|(_, named)| *named == name);
+        named.map(|(kind, _)| *kind)
+    }
+
+    /// Why this machine can't have such a store, when it can't.
+    fn elsewhere(self) -> Option<&'static str> {
+        let (here, only) = match self {
+            Self::MacosKeychain => (cfg!(target_os = "macos"), "macOS"),
+            Self::WindowsDpapi => (cfg!(windows), "Windows"),
+            Self::LinuxSecretService => (cfg!(target_os = "linux"), "Linux"),
+            Self::SealedFile => (cfg!(unix), "Linux and macOS"),
+            Self::PlaintextFile => (true, ""),
+        };
+        (!here).then_some(only)
+    }
+
+    pub(crate) fn here(self) -> Result<Self, VaultError> {
+        match self.elsewhere() {
+            None => Ok(self),
+            Some(only) => Err(VaultError::failed(format!(
+                "the unlock store {} is only on {only}",
+                self.name()
+            ))),
+        }
+    }
+}
+
 /// One secret's place in every store.
 #[derive(Debug, Clone)]
 pub struct Slot {
@@ -501,6 +544,36 @@ fn identity(source: &str) -> Option<String> {
         std::fs::read_to_string(file).ok()?.replace('\0', "")
     };
     Some(text.trim().to_owned()).filter(|t| !t.is_empty())
+}
+
+/// Whether a sealed file can be tied to this machine.
+pub(crate) fn can_seal() -> bool {
+    match cfg!(target_os = "macos") {
+        true => identity(MAC_IDENTITY).is_some(),
+        false => IDENTITIES.iter().any(|(name, _)| identity(name).is_some()),
+    }
+}
+
+/// What `secret-tool` says where nothing answers as the Secret Service. A locked keyring answers.
+const NO_SECRET_SERVICE: [&str; 8] = [
+    "its command-line tool is not installed",
+    "dbus",
+    "d-bus",
+    "message bus",
+    "org.freedesktop.secrets",
+    "activatable",
+    "could not connect",
+    "it did not answer",
+];
+
+/// Whether a Secret Service answers here, asked by looking `slot` up.
+pub(crate) fn secret_service_answers(slot: &Slot) -> bool {
+    let mut c = Command::new("secret-tool");
+    c.args(["lookup", "service", &slot.service, "account", &slot.account]);
+    // In English, whatever language the person reads.
+    c.env("LC_ALL", "C");
+    let said = run(c, None, TOOL_WAIT).detail.to_lowercase();
+    !NO_SECRET_SERVICE.iter().any(|no| said.contains(no))
 }
 
 /// This user's number: who owns a file this process makes says it without `unsafe`.

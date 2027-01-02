@@ -16,6 +16,9 @@ export function v2Errors(name: string): CliErrorCard[] {
 /** For a command that also takes an agent on v1, so it never refuses one for that. */
 const eitherEngineErrors = (name: string): CliErrorCard[] => v2Errors(name).filter((card) => card.code !== "needs-v2")
 
+/** The `ouro vault` commands ouro-v2 also has, which `ouro` hands over (vault-on-v2.ts). Their cards are in vault.ts, for agents on v1 too. */
+export const V2_VAULT_COMMANDS = ["vault status", "vault config status", "vault item list", "vault item status", "vault item get"] as const
+
 export const V2_COMMANDS: readonly CliCommandDeclaration[] = [
   { name: "sessions", v2: "agent", effect: "private", readOnly: true, summary: "List an agent's saved conversations, or show one's messages.", example: "sessions --limit 5", ax: { id: "cli:sessions", group: "friends", effect: "read", when: "Read back what was said in an ouro-v2 agent's conversations: list them, then --show one or print a single --message whole.", errors: v2Errors("sessions") } },
   { name: "obligations", v2: "agent", effect: "private", readOnly: true, summary: "List the promises an agent made, or show one in full.", example: "obligations --status all", ax: { id: "cli:obligations", group: "mind", effect: "read", when: "Check what an ouro-v2 agent still owes people, or what it promised one --friend and already closed; --show gives one whole, with what is keeping it.", errors: v2Errors("obligations") } },

@@ -1,0 +1,1 @@
+`ouro-v2` can now show an agent's credential vault itself, with no Node program: `vault status`, `vault config status`, `vault item list` and `vault item status`, and `vault item get`, which passes one saved value to the next command in a pipe. They take the flags and print the lines `ouro vault` does, and `ouro vault` hands them over for an agent on ouro-v2.

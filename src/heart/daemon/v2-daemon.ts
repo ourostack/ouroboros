@@ -179,7 +179,7 @@ export function v2AuthArgs(provider: string, from: "stdin" | "vault" | "new-in-v
  * The ouro-v2 commands whose answers are about the setup and suggest what to type next. The others print what an agent
  * said, remembers or asks approval for, which must reach the reader as it is, so only their errors are said as `ouro`'s.
  */
-const SUGGESTS = new Set(["auth", "backup", "cancel", "connect-messages", "doctor", "models", "restart", "rollback", "senses"])
+const SUGGESTS = new Set(["auth", "backup", "cancel", "connect-messages", "doctor", "models", "restart", "rollback", "senses", "vault"])
 
 /** Of those, what is about this computer or several agents, so no one agent is known. */
 const OF_NO_AGENT = new Set(["connect-messages", "doctor", "rollback"])
@@ -203,6 +203,8 @@ function suggestsFor(args: string[]): SaysOuro | undefined {
   const json = args.includes("--json")
   if (agent !== "" && args[0] === "memory" && args[1] === "search") return { agent, errorsOnly: false, json, only: "search" }
   if (agent !== "" && args[0] === "undo-later" && !json) return { agent, errorsOnly: false, only: "undo" }
+  // Its answer is a secret for the next command in the pipe, which has to be this process's own output.
+  if (args.slice(0, 3).join(" ") === "vault item get") return { agent, errorsOnly: true }
   return { agent, errorsOnly: !SUGGESTS.has(args[0]!) || (agent === "" && !OF_NO_AGENT.has(args[0]!)), json }
 }
 

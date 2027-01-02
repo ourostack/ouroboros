@@ -10702,6 +10702,12 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     return executeRepair(command, deps)
   }
 
+  if (command.kind.startsWith("vault.")) {
+    const vault = command as VaultCliCommand
+    const { vaultOnV2 } = await import("./vault-on-v2")
+    if (runsOnV2(vault.agent!, deps) && await vaultOnV2(vault, agentBundleRoot(vault.agent!, deps), deps)) return ""
+  }
+
   if (command.kind === "vault.unlock") {
     return executeVaultUnlock(command, deps)
   }

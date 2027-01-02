@@ -2,6 +2,7 @@
 
 use crate::AgentVault;
 use crate::client::{self, Items};
+use crate::contents::unknown_item;
 use crate::error::VaultError;
 use crate::local::Secret;
 use crate::unlock;
@@ -338,12 +339,8 @@ impl AgentVault {
 
 pub(crate) fn item_in(items: &Items, name: &str) -> Result<Option<ItemText>, VaultError> {
     let Some(item) = items.all.iter().find(|item| item.name == name) else {
-        // Saying "none" here could make a caller write a second one, with a new key in it.
         if items.unreadable > 0 {
-            return Err(VaultError::failed(format!(
-                "{} items in the vault can't be decrypted, so whether it has {name} is unknown",
-                items.unreadable
-            )));
+            return Err(unknown_item(items.unreadable, name));
         }
         return Ok(None);
     };
