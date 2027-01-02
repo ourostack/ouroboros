@@ -82,17 +82,18 @@ describe("what the merge queue tests of the engine", () => {
     )
     if (workflow === "rust-v2.yml") {
       // A job that starts at once has a checkout of its own, one commit deep. It tests exactly when `changes` leaves it to these jobs.
-      const atOnce = (BASE: string): string => {
+      const atOnce = (BASE: string, WATCH_PATTERN = "^engine/"): string => {
         rmSync(checkout, { recursive: true, force: true })
         git(dir, "clone", "-q", "--depth=1", "--branch=queue", `file://${origin}`, checkout)
         git(checkout, "update-ref", "-d", "refs/remotes/origin/queue")
         git(checkout, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
-        const own = outputs(runStep(workflow, "See whether the engine changed", { BASE, WATCH_PATTERN: "^engine/" }))
+        const own = outputs(runStep(workflow, "See whether the engine changed", { BASE, WATCH_PATTERN }))
         expect(git(checkout, "for-each-ref", "refs/remotes/origin/main")).toBe("")
         return own.engine!
       }
       expect(atOnce(base)).toBe(String(at_once === "true"))
       for (const unknown of ["", "0".repeat(40)]) expect(atOnce(unknown)).toBe("true")
+      expect(atOnce(base, "(")).toBe("true") // grep can't tell
     }
     return { engine, same: same?.split(" ").map((sha) => files[shas.indexOf(sha)]) }
   }
@@ -460,8 +461,10 @@ describe("the job that waits for Linux and Windows in the merge queue", () => {
       const jobs = answer.split(", ").map((job) => {
         const [name, conclusion] = job.split(": ")
         const link = name!.startsWith("posted ") ? "https://github.com/o/r/runs/2" : "https://github.com/o/r/actions/runs/1/job/2"
-        const steps = [{ name: "Nothing to test", conclusion: name!.endsWith(" without tests") ? "success" : "skipped" }]
-        return { name: name!.replace("posted ", "").replace(" without tests", ""), steps, conclusion: conclusion === "going" ? null : conclusion, html_url: link }
+        // `changes` has a step for each thing it can say, and "at once: success" is that job saying the first.
+        const says = { "at once": "The jobs that started at once count", nothing: "Nothing to test" }
+        const steps = Object.entries(says).map(([said, step]) => ({ name: step, conclusion: said === name ? conclusion : "skipped" }))
+        return { name: name! in says || name === "changes" ? "rust-v2 changes" : name!.replace("posted ", ""), steps, conclusion: conclusion === "going" ? null : conclusion, html_url: link }
       })
       const own = { name: "rust-v2 on Linux and Windows", conclusion: null, html_url: "https://github.com/o/r/actions/runs/1/job/1" }
       writeFileSync(join(dir, `answer-${at + 1}`), answer === "refused" ? "" : JSON.stringify({ jobs: [own, ...jobs] }))
@@ -483,18 +486,26 @@ exec jq -r "$2" "${dir}/answer-$n"
   }
 
   it.each<[string, string[], string, number]>([
-    ["passes only once GitHub has worked out that everything did", ["changes: success, slice 1: success, slice 2: going", "changes: success, slice 1: success, slice 2: success", "slice 1: success, rust-v2 failed: skipped"], "success", 3],
-    ["passes when there was nothing to test", ["changes: success, rust: skipped, rust-v2 failed: skipped"], "success", 1],
-    ["passes once there's nothing to test, whoever still waits for a machine", ["rust-v2 changes: going, slice 1: going", "rust-v2 changes without tests: success, slice 1: going, rust-v2 failed: going"], "success", 2],
-    ["waits for the tests when there are some", ["rust-v2 changes: success, slice 1: going", "rust-v2 changes: success, slice 1: failure"], "failure", 2],
-    ["fails at the first failure, while others go on", ["changes: success, slice 1: failure, slice 2: going"], "failure", 1],
-    ["fails for one that was cancelled", ["slice 1: cancelled, rust-v2 failed: going"], "failure", 1],
-    ["never passes beside a failure", ["slice 1: timed_out, rust-v2 failed: skipped"], "failure", 1],
-    ["isn't failed by a Mac's check, which GitHub lists here too", ["posted rust-v2 on macOS: neutral, slice 1: going", "posted rust-v2 on macOS: failure, slice 1: success, rust-v2 failed: skipped"], "success", 2],
-    ["isn't passed by a check that was posted", ["posted rust-v2 failed: skipped, slice 1: going", "slice 1: failure"], "failure", 2],
-    ["looks again when GitHub doesn't answer", ["refused", "rust-v2 failed: going", "rust-v2 failed: skipped"], "success", 3],
+    ["passes only once GitHub has worked out that everything did", ["at once: going, slice 1 (at once): success", "at once: success, slice 1 (at once): success, slice 2 (at once): success", "at once: success, slice 1 (at once): success, rust-v2 failed: skipped"], "success", 3],
+    ["passes once there's nothing to test, whoever still waits for a machine or failed", ["nothing: going, slice 1 (at once): failure", "nothing: success, slice 1 (at once): failure, slice 2 (at once): going, rust-v2 failed: going"], "success", 2],
+    ["fails at the first failure, while others go on", ["at once: success, slice 1 (at once): failure, slice 2 (at once): going"], "failure", 1],
+    ["fails for one that was cancelled", ["at once: success, slice 1 (at once): cancelled, rust-v2 failed: going"], "failure", 1],
+    ["fails when `changes` did", ["changes: timed_out, slice 1 (at once): going"], "failure", 1],
+    ["never passes beside a failure", ["changes: success, slice 1: timed_out, rust-v2 failed: skipped"], "failure", 1],
+    ["goes by the other jobs when they count", ["changes: going, slice 1 (at once): failure", "changes: success, slice 1 (at once): failure, slice 1: going", "changes: success, slice 1 (at once): failure, slice 1: failure"], "failure", 3],
+    ["isn't failed by a Mac's check, which GitHub lists here too", ["at once: success, posted rust-v2 on macOS: neutral, slice 1 (at once): going", "at once: success, posted rust-v2 on macOS: failure, slice 1 (at once): success, rust-v2 failed: skipped"], "success", 2],
+    ["isn't passed by a check that was posted", ["at once: success, posted rust-v2 failed: skipped, slice 1 (at once): going", "at once: success, slice 1 (at once): failure"], "failure", 2],
+    ["looks again when GitHub doesn't answer", ["refused", "at once: success, rust-v2 failed: going", "at once: success, rust-v2 failed: skipped"], "success", 3],
   ])("%s", (_, answers, result, looks) => {
     expect(wait(...answers)).toEqual({ result, looks })
+  })
+
+  it("knows the jobs that started at once, and what `changes` says, by their names", () => {
+    const text = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2.yml"), "utf8")
+    const names = [...text.matchAll(/\n {2}([\w-]+):\n(?: {4}#.*\n)* {4}name: (.+)\n/g)]
+    expect(names.length).toBeGreaterThan(10)
+    for (const [, job, name] of names) expect([job, name!.endsWith("at once)")]).toEqual([job, job!.endsWith("-at-once")])
+    for (const step of ["The jobs that started at once count", "Nothing to test"]) expect(text).toContain(`\n      - name: ${step}\n`)
   })
 
   it("isn't failed by a step that only helps, such as a download that hangs", () => {
