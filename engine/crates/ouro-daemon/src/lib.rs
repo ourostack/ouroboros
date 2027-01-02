@@ -892,6 +892,8 @@ struct SendCall<'a> {
     input: &'a Value,
     result: &'a str,
     error: bool,
+    /// The harness held it back, so nothing left.
+    not_run: bool,
 }
 
 impl SendCall<'_> {
@@ -928,6 +930,7 @@ fn send_calls(turn: &[Message]) -> impl Iterator<Item = SendCall<'_>> {
                 tool_use_id,
                 content,
                 is_error,
+                not_run,
                 ..
             } => {
                 let (step, input) = calls.remove(tool_use_id.as_str())?;
@@ -937,6 +940,7 @@ fn send_calls(turn: &[Message]) -> impl Iterator<Item = SendCall<'_>> {
                     input,
                     result: content,
                     error: *is_error,
+                    not_run: *not_run,
                 })
             }
             _ => None,

@@ -85,7 +85,8 @@ struct Model {
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
     /// Asked this, it calls [`LookUp`] before it answers.
     looks_up: Option<&'static str>,
-    /// What it says when it reads a chat once more at the end of a turn.
+    /// What it says when it reads a chat once more at the end of a turn. [`HELD_BACK`] is words of a
+    /// send that never runs, after which it says nothing.
     rereads: Option<&'static str>,
     /// What the next answer on any copy says, instead of words of its own; it takes it.
     says: Arc<Mutex<Option<String>>>,
@@ -176,6 +177,8 @@ impl ToolExecutor for LookUp {
         ToolOutcome::ok("found")
     }
 }
+
+const HELD_BACK: &str = "one more th";
 
 /// Whether `message` says `what`, apart from the harness's own words before it.
 fn says(message: &ouro_core::Message, what: &str) -> bool {
@@ -301,6 +304,30 @@ impl ModelExecutor for Model {
             });
             let words = std::iter::once(Ok(ModelEvent::TextDelta(words)));
             return Ok(Box::new(words.chain(rest)));
+        }
+        if self.rereads == Some(HELD_BACK) {
+            let content = last.map(|m| &m.content[..]).unwrap_or_default();
+            let held = |b: &ouro_core::ContentBlock| matches!(b, ouro_core::ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "held");
+            let events = if content.iter().any(held) {
+                [
+                    ModelEvent::TextDelta(ouro_core::SILENT_REPLY.into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]
+            } else if last.is_some_and(crate::quiet_looks::is_look) {
+                // Arguments that were cut off, which the harness doesn't run.
+                let cut = json!(format!("{{\"text\": \"{HELD_BACK}"));
+                let call = ouro_core::ContentBlock::tool_use("held", "send_message", cut);
+                [
+                    ModelEvent::Block(call),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]
+            } else {
+                [
+                    ModelEvent::TextDelta("blue it is".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]
+            };
+            return Ok(Box::new(events.into_iter().map(Ok)));
         }
         let reread = (self.rereads)
             .filter(|_| last.is_some_and(crate::quiet_looks::is_look))
@@ -9808,6 +9835,60 @@ fn conversation_shows_a_gap_for_an_unconfirmed_tool_send_in_teams() {
         !unsure.contains(UNSURE) && unsure.contains("history may be missing"),
         "{unsure}"
     );
+}
+
+#[test]
+fn conversation_has_no_gap_for_a_send_the_harness_held_back() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let (here, there) = (w.teams_on(&a), w.teams_on(&b));
+    let dm = || json!({"conversation_type": "personal"});
+    a.copies.beat();
+    b.copies.beat();
+    // The asker is an acquaintance, for whom it may not send.
+    let input = json!({"sense": "teams", "conversation_id": "a:chat", "text": UNSURE});
+    *w.tool.lock().unwrap() = Some(("send_message", input));
+    let first = "where is the spare?";
+    next_in_chat(&w, &a, &here, first, dm());
+    let saved = a.store.session_history_blob("teams:a:chat").unwrap();
+    assert!(saved.unwrap().contains("\"not_run\":true"));
+    let said = here.sent.lock().unwrap().clone();
+    assert_eq!(said.len(), 1, "{said:?}");
+    a.copies.beat();
+    b.copies.beat();
+    let asked = next_in_chat(&w, &b, &there, "say again?", dm());
+    assert!(asked.contains(first) && asked.contains(&said[0]), "{asked}");
+    assert!(
+        !asked.contains(UNSURE) && !asked.contains("history may be missing"),
+        "{asked}"
+    );
+}
+
+#[test]
+fn conversation_has_no_gap_for_a_closing_reread_whose_only_send_was_held_back() {
+    let mut w = World::new();
+    w.rereads = Some(HELD_BACK);
+    for machine in ["mini", "studio"] {
+        let asker = w.root(machine).join("friends/asker.json");
+        let known = std::fs::read_to_string(&asker).unwrap();
+        std::fs::write(&asker, known.replace("acquaintance", "friend")).unwrap();
+    }
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let (here, there) = (w.teams_on(&a), w.teams_on(&b));
+    let dm = || json!({"conversation_type": "personal"});
+    a.copies.beat();
+    b.copies.beat();
+    next_in_chat(&w, &a, &here, "the spare is blue", dm());
+    let saved = a.store.session_history_blob("teams:a:chat").unwrap();
+    assert!(saved.unwrap().contains("\"not_run\":true"));
+    assert_eq!(*here.sent.lock().unwrap(), ["blue it is"]);
+    a.copies.beat();
+    b.copies.beat();
+    next_in_chat(&w, &b, &there, "which spare?", dm());
+    let asked = b.model.asked.lock().unwrap();
+    let asked = format!("{:?}", asked[0].last.as_ref().unwrap().content);
+    assert!(asked.contains("the spare is blue"), "{asked}");
+    assert!(!asked.contains("history may be missing"), "{asked}");
 }
 
 #[test]
