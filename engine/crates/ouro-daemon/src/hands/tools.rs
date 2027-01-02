@@ -4982,7 +4982,7 @@ fn run_child(
         &rt.clock,
         Arc::clone(&rt.telemetry),
         &cfg.session_id,
-        cfg.cause.as_ref().map(|cause| cause.key()),
+        cfg.turn_id.as_deref(),
     );
     let counted = crate::costs::counted(cancel, Some(&ledger));
     let cancel = &counted;

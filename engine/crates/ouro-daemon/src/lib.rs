@@ -8574,6 +8574,7 @@ impl Daemon {
     ) -> TurnConfig {
         let mut cfg = self.lane_turn_config(req, &turn.model);
         cfg.cause.clone_from(&turn.cause);
+        cfg.turn_id.clone_from(&turn.turn_id);
         cfg.message.clone_from(&turn.message);
         cfg.remind.clone_from(&turn.remind);
         let instructions = instructions_for(&self.instructions, cfg.trust);
@@ -9762,7 +9763,7 @@ impl Daemon {
         let hooks = Arc::new(self.hooks()?);
         let child_model = child_model.filter(|_| !hands_off(req) && !first_look);
         let mut cfg = self.conversation_turn_config(req, model_name);
-        cfg.cause = Some(ouro_core::turn::Cause::new(key));
+        cfg.turn_id = Some(key.to_owned());
         let applies = (!apart && req.transport.as_deref() != Some("subagent"))
             .then(|| self.applies(req, view.whole, req.friend_id.as_deref(), &shared.arc))
             .flatten();
@@ -11154,10 +11155,7 @@ impl Daemon {
         ));
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
-        cfg.cause = original_key.as_deref().map(ouro_core::turn::Cause::new);
-        if let Some(key) = original_key.as_deref() {
-            resume::restore_calls(&history, key, &cfg);
-        }
+        cfg.turn_id.clone_from(&original_key);
         // Who else is in a group is known only when the approval came from it.
         let applies = (!first_look && (!group || req.group.is_some()))
             .then(|| self.applies(req, view.whole, friend.as_deref(), &shared.arc))

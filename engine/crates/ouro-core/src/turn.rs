@@ -157,6 +157,9 @@ pub struct TurnConfig {
     pub expects_result: bool,
     /// What the turn answers, which its calls' [`ToolContext::action_key`]s come from.
     pub cause: Option<Arc<Cause>>,
+    /// The turn its model calls and activity are recorded under. Unlike `cause`, every turn has one,
+    /// also one whose sender gave no key, and it never decides whether an action is a repeat.
+    pub turn_id: Option<String>,
     /// The message the turn answers, for [`CancelToken::message`].
     pub message: Option<Arc<crate::exec::Answering>>,
     /// What was said before about a tool, asked just before each call. Sub-agents have it too.
@@ -191,10 +194,6 @@ pub struct Cause {
 }
 
 impl Cause {
-    pub fn key(&self) -> &str {
-        &self.key
-    }
-
     pub fn new(key: &str) -> Arc<Self> {
         Arc::new(Self {
             key: key.into(),
@@ -249,6 +248,7 @@ impl TurnConfig {
             rest_enabled: false,
             expects_result: false,
             cause: None,
+            turn_id: None,
             message: None,
             remind: None,
             brings: None,
