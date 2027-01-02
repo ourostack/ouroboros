@@ -1029,22 +1029,24 @@ fn what_task_is(record: &Value, schedule_too: bool) -> Option<Value> {
     Some(what)
 }
 
-/// Of two copies' records of one task, whether the first is the one to keep: the one that got
-/// further, whole. Every copy picks the same one. None when they differ in what the task is, such
-/// as its words, its trust or a time somebody gave it, which somebody has to settle.
-pub fn keeps_first_task(first: &Value, second: &Value) -> Option<bool> {
-    let read = |record: &Value| ScheduledTask::deserialize(record).ok();
-    let (a, b) = (read(first)?, read(second)?);
-    let when_made = |task: &ScheduledTask| {
-        let at = parse_iso8601_utc_ms(&task.schedule).ok();
-        at.is_some_and(|at| task.created_at_ms.map(|made| made / 1000) == Some(at / 1000))
-    };
-    let schedule_too = !(when_made(&a) && when_made(&b));
-    if what_task_is(first, schedule_too)? != what_task_is(second, schedule_too)? {
-        return None;
+impl ScheduledTask {
+    /// Of two copies' records of one task, whether the first is the one to keep: the one that got
+    /// further, whole. Every copy picks the same one. None when they differ in what the task is, such
+    /// as its words, its trust or a time somebody gave it, which somebody has to settle.
+    pub fn keeps_first(first: &Value, second: &Value) -> Option<bool> {
+        let read = |record: &Value| ScheduledTask::deserialize(record).ok();
+        let (a, b) = (read(first)?, read(second)?);
+        let when_made = |task: &ScheduledTask| {
+            let at = parse_iso8601_utc_ms(&task.schedule).ok();
+            at.is_some_and(|at| task.created_at_ms.map(|made| made / 1000) == Some(at / 1000))
+        };
+        let schedule_too = !(when_made(&a) && when_made(&b));
+        if what_task_is(first, schedule_too)? != what_task_is(second, schedule_too)? {
+            return None;
+        }
+        let order = a.how_far().cmp(&b.how_far());
+        Some(order.then_with(|| first.to_string().cmp(&second.to_string())) != Ordering::Less)
     }
-    let order = a.how_far().cmp(&b.how_far());
-    Some(order.then_with(|| first.to_string().cmp(&second.to_string())) != Ordering::Less)
 }
 
 /// How a task's trust is saved. An older build runs a one-shot task as Family when it doesn't know

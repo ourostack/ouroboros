@@ -20,7 +20,7 @@ use crate::bundle::assert_state_ignored;
 use crate::error::{Result, io_err};
 use crate::import::{ImportReceipt, events_of, import_v1_arc};
 use crate::machine::{names_a_file, remembered};
-use crate::schedule::{ScheduledTask, keeps_first_task, parse_iso8601_utc_ms};
+use crate::schedule::{ScheduledTask, parse_iso8601_utc_ms};
 use crate::store::{
     ArcStore, KIND_CARES, KIND_CONTEXT_LOSS_SENTINEL, KIND_EPISODES, KIND_EVOLUTION_CASES,
     KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS,
@@ -561,7 +561,7 @@ fn theirs_stays(path: &Path, mine: &Value, rendered: &str, last_written: Option<
         return false;
     };
     last_written != Some(sha256_hex(&bytes).as_str())
-        && keeps_first_task(&theirs, mine)
+        && ScheduledTask::keeps_first(&theirs, mine)
             .unwrap_or_else(|| last_written == Some(sha256_hex(rendered.as_bytes()).as_str()))
 }
 
@@ -592,7 +592,7 @@ pub fn task_ended_elsewhere(
     let known = serde_json::from_str(&store.hide_chat_text(&known).ok()?).ok()?;
     let ended = ["completed", "rested", "failed", "cancelled"];
     let ended = ended.contains(&theirs["status"].as_str()?);
-    (ended && keeps_first_task(&theirs, &known)?)
+    (ended && ScheduledTask::keeps_first(&theirs, &known)?)
         .then(|| serde_json::from_value(theirs).ok())
         .flatten()
 }

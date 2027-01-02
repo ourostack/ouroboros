@@ -306,7 +306,7 @@ fn keeps_ours(path: &str, ours: &str, theirs: &str) -> Option<bool> {
             serde_json::from_str(ours).ok()?,
             serde_json::from_str(theirs).ok()?,
         );
-        return ouro_arc::keeps_first_task(&ours, &theirs);
+        return ouro_arc::ScheduledTask::keeps_first(&ours, &theirs);
     }
     let (ours, our_time) = habit_without_last_run(ours)?;
     let (theirs, their_time) = habit_without_last_run(theirs)?;
