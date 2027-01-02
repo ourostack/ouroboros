@@ -2150,6 +2150,40 @@ describe("Telegram sense", () => {
         expect(sent(f.api.request).map(([, body]: any) => body.text)).toEqual(["All systems nominal.", "Private notice.", "All systems nominal."])
       })
 
+      it("holds the remaining chunks of an in-flight notice when the handoff arrives", async () => {
+        let resume!: () => void
+        let entered!: () => void
+        const waiting = new Promise<void>((resolve) => { entered = resolve })
+        const blocked = new Promise<void>((resolve) => { resume = resolve })
+        const text = "Private notice. ".repeat(700)
+        const chunks = splitTelegramMarkdown(text)
+        expect(chunks.length).toBeGreaterThan(2)
+        const request = vi.fn(async (method: string, body?: Record<string, unknown>) => {
+          if (method === "sendMessage" && body?.text === chunks[0]) {
+            entered()
+            await blocked
+          }
+          return { message_id: request.mock.calls.length }
+        })
+        const f = fixture({ api: { request, stop: vi.fn() }, resolveRelationshipAuthorization: relationship })
+        const notice = f.app.sendOwnerNotice({ noticeId: "chunk-race", text })
+        const denied = expect(notice).rejects.toThrow("handed off")
+        await waiting
+        await receiveHandoff(f)
+        resume()
+        await denied
+        const journal = new FileTelegramEffectJournal(f.agentRoot)
+        const artifact = journal.readByIdempotencyKey("owner-notice:chunk-race")!
+        expect(artifact.parts[0]).toMatchObject({ state: "accepted", attempts: 1 })
+        expect(artifact.parts.slice(1)).toEqual(chunks.slice(1).map(() => expect.objectContaining({ state: "prepared" })))
+        expect(artifact.parts.slice(1).every((part) => part.attempts === undefined)).toBe(true)
+        expect(sent(request).map(([, body]: any) => body.text)).toEqual([chunks[0], "All systems nominal."])
+        vi.setSystemTime(Date.now() + afterwards)
+        await f.getOnMessage()({ updateId: 96, messageId: "97", userId: "42", chatId: "42", text: "I'm back." })
+        expect(sent(request).map(([, body]: any) => body.text)).toEqual([chunks[0], "All systems nominal.", ...chunks.slice(1), "All systems nominal."])
+        expect(journal.read(artifact.id).parts.every((part) => part.state === "session_recorded" && part.attempts === 1)).toBe(true)
+      })
+
       it("restores a pending outage alert if preparation was refused before its journal entry", async () => {
         let deny = true
         const authorizeEffect = vi.fn(async (input: any) => {

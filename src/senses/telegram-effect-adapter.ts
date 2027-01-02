@@ -473,16 +473,16 @@ export async function executeTelegramEffect(
       store.write(artifact)
       throw new Error("Telegram effect has an indeterminate part after an interrupted send and cannot be retried blindly")
     }
-    const authorization = await reauthorize(artifact)
-    if (!authorization.allowed) throw new Error(`Telegram effect authorization denied: ${authorization.reason}`)
-    if (Date.parse(authorization.expiresAt) <= Date.now()) throw new Error("Telegram effect authorization expired")
-    if (!/^[1-9][0-9]*$/u.test(authorization.transport.chatId)) throw new Error("Telegram effect authorization returned an invalid transport route")
-    if (artifact.target.kind === "admission_gate" && authorization.transport.chatId !== artifact.target.chatId) throw new Error("Telegram admission transport route changed")
-    artifact.authorizationReceiptId = authorization.receiptId
-    artifact.authorizationExpiresAt = authorization.expiresAt
     for (const part of artifact.parts) {
       if (part.state === "accepted" || part.state === "session_recorded") continue
       if (signal?.aborted) throw signal.reason
+      const authorization = await reauthorize(artifact)
+      if (!authorization.allowed) throw new Error(`Telegram effect authorization denied: ${authorization.reason}`)
+      if (Date.parse(authorization.expiresAt) <= Date.now()) throw new Error("Telegram effect authorization expired")
+      if (!/^[1-9][0-9]*$/u.test(authorization.transport.chatId)) throw new Error("Telegram effect authorization returned an invalid transport route")
+      if (artifact.target.kind === "admission_gate" && authorization.transport.chatId !== artifact.target.chatId) throw new Error("Telegram admission transport route changed")
+      artifact.authorizationReceiptId = authorization.receiptId
+      artifact.authorizationExpiresAt = authorization.expiresAt
       const attemptingAt = new Date().toISOString()
       part.state = "attempting"
       part.attempts = (part.attempts ?? 0) + 1
