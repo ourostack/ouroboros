@@ -3605,6 +3605,7 @@ pub(crate) struct LiveHabitRunner {
     /// Whether stderr is a log.
     pub(crate) logs: Arc<AtomicBool>,
     pub(crate) policy: PolicyEngine,
+    pub(crate) credentials: Arc<crate::credentials::CredentialManager>,
     pub(crate) session_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     pub(crate) lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
     pub(crate) base_tools: Weak<dyn ToolExecutor>,
@@ -3749,6 +3750,10 @@ impl HabitRunner for LiveHabitRunner {
             format_trust(trust)
         );
         if let Some(line) = req.habit_evidence(&self.redactor) {
+            crate::push_line(&mut evidence, &line);
+        }
+        let provider = lane_cfg.provider.as_deref();
+        if let Some(line) = provider.and_then(|p| self.credentials.who_pays(p)) {
             crate::push_line(&mut evidence, &line);
         }
         if trust == Trust::Family
@@ -4458,10 +4463,11 @@ mod tests {
         request.inbound_key = Some("cli:busy-chat".into());
         crate::TEST_FAIL_NEXT_HISTORY_READ_BUSY.with(|cell| cell.set(true));
 
+        let (on, _) = daemon.pin_lane(request.lane).unwrap();
         let error = daemon
             .run_journaled(
                 &request,
-                "synthetic",
+                &on,
                 &shared,
                 &model,
                 None,
