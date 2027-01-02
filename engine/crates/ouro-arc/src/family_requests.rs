@@ -48,6 +48,8 @@ pub struct FamilyReview {
     pub waiting: Option<String>,
     /// When `waiting` is a question the owner was asked.
     pub owner_asked_at_ms: Option<u64>,
+    /// The kept reason that question named.
+    pub goes_by: Option<String>,
 }
 
 /// A question the owner was asked about a request and hasn't answered.
@@ -331,6 +333,19 @@ impl ArcStore {
                 end_review(tx, id)?;
             }
             Ok(held)
+        })
+    }
+
+    /// Counts the question just recorded for request `id`, and keeps which reason it named.
+    pub fn owner_was_asked(&self, id: &str, goes_by: Option<&str>, at_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "UPDATE runtime_blobs SET body = json_set(body, '$.goes_by', ?2),
+                     generation = generation + 1
+                 WHERE key = 'family_request:' || ?1",
+                params![id, goes_by],
+            )?;
+            crate::agreements::count(tx, "asked", at_ms)
         })
     }
 
