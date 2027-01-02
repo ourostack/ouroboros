@@ -6343,8 +6343,8 @@ fn drive_on<'scope>(
     // news is shown whole.
     let mut kept_back = deps.cancel.read_news();
     // The step a turn that has read news was writing when somebody wrote: it is asked whether that
-    // still goes.
-    let mut in_question: Option<ModelResponse> = None;
+    // still goes. Beside it, whether a word had promised it.
+    let mut in_question: Option<(ModelResponse, bool)> = None;
     // In a turn that only news opened, who writes is read at once: the request it was on is let go,
     // unless it has begun to answer.
     let opened_unasked = deps.cancel.is_unasked();
@@ -6442,7 +6442,7 @@ fn drive_on<'scope>(
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
         // The last step there may be writes what goes out, with what they wrote in front of it.
         in_question = in_question.filter(|_| steps_left);
-        if let Some(step) = &in_question {
+        if let Some((step, _)) = &in_question {
             let (since, times) = held_up.get_or_insert((now_ms, 0));
             *times += 1;
             let waited = now_ms.saturating_sub(*since);
@@ -6608,8 +6608,9 @@ fn drive_on<'scope>(
             }
             let beside = beside.is_some();
             stays |= word_step && first_word.late && asking.stay();
-            // A panic while the word is read ends its request too.
-            let _ends = word_step.then(|| EndsWith(asking.clone()));
+            // A panic while this thread reads a request of its own ends that too.
+            let read_here = word_step || asks_first && until.is_none();
+            let _ends = read_here.then(|| EndsWith(asking.clone()));
             promised = first.as_ref().is_some_and(|first| first.promised);
             became = first.as_ref().map(Running::became);
             let heard = match (first, until) {
@@ -6746,7 +6747,7 @@ fn drive_on<'scope>(
                     });
                     (goes, overtaken) = read(&resp);
                     match (goes, &in_question) {
-                        (Some(StillGoes::Yes | StillGoes::Now), Some(step)) => {
+                        (Some(StillGoes::Yes | StillGoes::Now), Some((step, _))) => {
                             pending = step.text();
                         }
                         (Some(_), _) => pending.clear(),
@@ -6887,7 +6888,7 @@ fn drive_on<'scope>(
                 }
                 // It hasn't ended: it may still go out.
                 None if !continuing && says_or_does(&response) => {
-                    in_question = Some(response);
+                    in_question = Some((response, promised));
                 }
                 // The start it went on with may still go out too.
                 None if continuing => {}
@@ -6901,7 +6902,7 @@ fn drive_on<'scope>(
             held_up = None;
         }
         match (goes, in_question.take()) {
-            (Some(StillGoes::Yes | StillGoes::Now), Some(step)) => response = step,
+            (Some(StillGoes::Yes | StillGoes::Now), Some(step)) => (response, promised) = step,
             // A `rest` may have words too, such as a call's goodbye.
             (Some(StillGoes::Silence), _) => {
                 response.blocks = vec![ContentBlock::text(crate::SILENT_REPLY)];

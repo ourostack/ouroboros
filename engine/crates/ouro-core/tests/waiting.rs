@@ -1561,6 +1561,21 @@ fn who_wrote_over_a_note_is_answered_by_the_request_their_word_went_beside() {
     }
 }
 
+/// The word told them that it is still to come, so it goes out once it is read over what they wrote.
+#[test]
+fn a_promised_answer_they_wrote_over_is_sent_once_it_still_goes() {
+    for streams in [false, true] {
+        for goes in ["SEND", "SEND NOW"] {
+            let answer = OnceWordBegan(Box::new(TakenAsTheyWrite(says("At 4."))));
+            let steps = vec![thinks_about_a_note(), answer, Says(says(goes))];
+            let word = vec![Says(words_with_more(streams).remove(0))];
+            let ran = speak_on(on_news(), ari(streams), SOON, word, steps);
+            assert_eq!(reached(&ran), ["Checking the timetable.", "At 4."]);
+            assert_eq!(ran.answered, [WORD, STEP, STEP]);
+        }
+    }
+}
+
 /// What reached them, in order.
 fn reached(ran: &Ran) -> Vec<String> {
     let sent = ran.calls.iter().filter(|(name, _)| name == "send_message");
@@ -2156,6 +2171,16 @@ fn a_panic_while_a_word_is_read_ends_its_request() {
         assert!(std::panic::catch_unwind(read).is_err());
         assert!(under.lock().unwrap().is_cancelled(), "{within:?}");
     }
+}
+
+/// So would what waits on a request that gives way to what they write.
+#[test]
+fn a_panic_while_a_thought_about_a_note_is_read_ends_its_request() {
+    let under = Arc::new(Mutex::new(CancelToken::new()));
+    let thought = vec![Panics(Arc::clone(&under))];
+    let read = || speak_on(on_news(), ari(false), LATER, vec![], thought);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).is_err());
+    assert!(under.lock().unwrap().is_cancelled());
 }
 
 /// Its provider says more later, and the request beside it hears from its own.
