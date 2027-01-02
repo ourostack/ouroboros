@@ -4834,6 +4834,11 @@ impl Host {
     /// Admits a job to its conversation, unless the same job is already in flight.
     fn start(&self, mut job: Job) {
         job.at = self.inner.clock.instant();
+        self.start_since(job);
+    }
+
+    /// [`Self::start`] for a job that came at its `at`.
+    fn start_since(&self, mut job: Job) {
         if !lock(&self.inner.active_keys).insert(job.key.clone()) {
             return;
         }
@@ -5060,6 +5065,11 @@ impl Host {
         }
         let settle = Duration::from_millis(self.inner.config.settle_ms);
         let burst = loop {
+            let coming = self.coming(job, ck);
+            if !coming.is_zero() {
+                std::thread::sleep(coming);
+                continue;
+            }
             let waiting = (lock(&self.inner.convs).running.get_mut(ck))
                 .map_or(Ok(Vec::new()), |conv| {
                     conv.burst(job, ck, settle, self.inner.clock.as_ref(), usize::MAX)
@@ -5145,6 +5155,7 @@ impl Host {
     /// the turn has to start again.
     fn quiet(&self, ck: &str, first: &Job, ended: &Receiver<()>) -> bool {
         let (burst, joined) = loop {
+            let coming = self.coming(first, ck);
             let left = {
                 let mut convs = lock(&self.inner.convs);
                 let Some(conv) = convs.running.get_mut(ck) else {
@@ -5155,7 +5166,12 @@ impl Host {
                     return false;
                 };
                 let (settle, most) = (early.settle, early.with.len());
-                match conv.burst(first, ck, settle, self.inner.clock.as_ref(), most) {
+                let burst = if coming.is_zero() {
+                    conv.burst(first, ck, settle, self.inner.clock.as_ref(), most)
+                } else {
+                    Err(coming)
+                };
+                match burst {
                     Err(left) => left,
                     Ok(burst) => {
                         let early = conv.turn.early.take().filter(|early| early.asks);

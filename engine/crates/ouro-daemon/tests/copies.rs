@@ -9554,6 +9554,7 @@ fn restarted_while_answering_a_text(both: bool, also: bool) -> (u64, usize) {
     let took = w.clock.now_ms() - cut_off;
     w.pass_for_chats(5 * MINUTE, &[&back, &other]);
     hangs.store(false, SeqCst);
+    assert_eq!(back.copies.no_other_hears("imessage", cut_off), !both);
     (took, answers())
 }
 
@@ -9612,6 +9613,8 @@ fn two_copies_that_start_together_after_a_night_off_answer_a_text_once() {
     // Both are asked before either has told the other.
     let [a, b] = &both;
     caught_up(&[a, b]);
+    let only = [a, b].map(|copy| copy.copies.no_other_hears("imessage", 0));
+    assert_eq!(only, [false, false], "the notes are from before");
     w.pass_for_chats(5 * MINUTE, &[a, b]);
     assert_eq!(a.sent() + b.sent(), 1);
     assert_eq!(total(&[a, b], "question one"), 1);
@@ -9803,6 +9806,16 @@ mod reconnect {
             drop(later);
         });
         assert_eq!(judge(), Say::Act);
+
+        // What comes next isn't in its note yet, for another copy to find.
+        let only = |since| studio.copies.no_other_hears("imessage", since);
+        studio.copies.beat();
+        assert!(only(w.clock.now_ms()));
+        git(&root, &["config", "remote.origin.receivepack", "false"]);
+        w.clock.advance(SECOND);
+        studio.copies.beat();
+        assert!(!only(w.clock.now_ms()));
+        assert!(only(w.clock.now_ms() - SECOND));
     }
 
     /// One that starts meanwhile can read that note, and answer on the strength of it.
