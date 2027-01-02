@@ -7,7 +7,7 @@ use ouro_core::{Clock, ManualClock};
 use ouro_daemon::Daemon;
 use ouro_daemon::senses::peers::{
     CHECK_EVERY, DARK_AFTER, DoctorRead, Fault, OWNER_DECIDES, Peer, READ_EVERY, RESTART_TAKES,
-    SAY_AGAIN, SETTLES, Seen, check as check_with_tailscale, daemon_answers, dark_prompt,
+    SAY_AGAIN, SETTLES, Seen, Uptime, check as check_with_tailscale, daemon_answers, dark_prompt,
     doctor_probed, doctor_said, names_a_restart, names_an_upgrade, observe, peers, probe_card,
     recovery, report, spawn, told, told_but_settling, watch_own,
 };
@@ -2196,6 +2196,8 @@ struct Restarting {
     daemon: Daemon,
     answers: Cell<bool>,
     started: Cell<Option<u64>>,
+    /// The last run before this one that stayed up for [`SETTLES`], unless it's an older build.
+    settled: Cell<Option<u64>>,
     /// Whether its doctor can be read.
     readable: Cell<bool>,
     red: RefCell<Vec<Value>>,
@@ -2215,6 +2217,7 @@ impl Restarting {
             clock,
             answers: Cell::new(true),
             started: Cell::new(Some(now - 24 * 60 * 60_000)),
+            settled: Cell::new(Some(0)),
             readable: Cell::new(true),
             red: RefCell::new(vec![]),
             reads: Cell::new(0),
@@ -2225,7 +2228,22 @@ impl Restarting {
     }
 
     fn restarts(&self) {
+        self.settled.set(self.up().settled_run);
         self.started.set(Some(self.clock.now_ms()));
+    }
+
+    fn up(&self) -> Uptime {
+        let up_ms = self.started.get().map(|at| self.clock.now_ms() - at);
+        let settled = up_ms.is_some_and(|up| up >= SETTLES.as_millis() as u64);
+        let before = self.settled.get();
+        Uptime {
+            up_ms,
+            settled_run: if settled {
+                before.and(self.started.get())
+            } else {
+                before
+            },
+        }
     }
 
     fn says(&self, red: &[Value]) {
@@ -2252,7 +2270,7 @@ impl Restarting {
                     self.reads.set(self.reads.get() + 1);
                     Ok(DoctorRead {
                         lines: self.red.borrow().clone(),
-                        up_ms: self.started.get().map(|at| self.clock.now_ms() - at),
+                        up: self.up(),
                     })
                 },
                 &|| Err("local status unavailable in this test".into()),
@@ -2447,6 +2465,46 @@ fn a_peer_that_keeps_restarting_is_told_of_all_the_same() {
             peer.minutes(1);
         }
         assert_eq!(peer.told().len(), told);
+    }
+}
+
+/// A wait began, and the daemon then restarted three times before a read found a line to settle
+/// again. Nobody read it while it had been up for long.
+#[test]
+fn a_peer_that_stayed_up_between_two_reads_gets_a_new_wait() {
+    // How long it ran between the first two of those restarts, whether its build says which run
+    // settled, whether the line then clears, and the turns at that read and in the end.
+    for (ran, says, clears, turns) in [
+        (21, true, true, [0, 0]),
+        (21, true, false, [0, 1]),
+        (21, false, true, [1, 1]),
+        (9, true, true, [1, 1]),
+    ] {
+        let peer = Restarting::new();
+        if !says {
+            peer.settled.set(None);
+        }
+        peer.minutes(28);
+        peer.restarts();
+        peer.says(&[connecting()]);
+        peer.next_read();
+        peer.minutes(8);
+        peer.restarts();
+        peer.says(&[]);
+        peer.next_read();
+        peer.minutes(ran - 2);
+        peer.restarts();
+        peer.minutes(21 - ran + 2);
+        peer.restarts();
+        peer.says(&[connecting()]);
+        peer.next_read();
+        let at_once = peer.told().len();
+        if clears {
+            peer.says(&[]);
+        }
+        peer.minutes(10);
+        let case = format!("ran {ran}, says: {says}, clears: {clears}");
+        assert_eq!([at_once, peer.told().len()], turns, "{case}");
     }
 }
 

@@ -370,6 +370,10 @@ pub(super) fn report_with(
         data["started_ms"] = json!(desc.started_at_ms);
         // For a reader on another machine, whose clock can be off.
         data["up_ms"] = json!(daemon.clock().now_ms().saturating_sub(desc.started_at_ms));
+        // For one that left its lines alone before: whether it has settled since.
+        data["settled_run"] = json!(ouro_daemon::heart::progress::settled_run(
+            daemon.bundle().root()
+        ));
         if (bot_red || !copies_line(&copies).ok)
             && let Some(place) = ouro_daemon::heart::copies::Place::of(daemon.bundle().root())
         {
@@ -948,12 +952,12 @@ pub(crate) struct Line {
     pub probed: bool,
     /// Of the line of a doctor that ran out of time: how many checks it had started.
     pub got_to: u64,
-    /// On a report's first line: how long its daemon had been up. An older build doesn't say.
-    pub up_ms: Option<u64>,
+    /// On a report's first line: how long its daemon has run.
+    pub up: Option<ouro_daemon::senses::peers::Uptime>,
     /// Each red is about messages of its own, so perhaps about another person than the last one.
     pub about_messages: bool,
     /// A daemon that has just started can be red here with nothing wrong, until it has settled
-    /// ([`crate::passing_reds::settles`]). Whoever reads it judges by `up_ms` how long to allow.
+    /// ([`crate::passing_reds::settles`]). Whoever reads it judges by [`Self::up`] how long to allow.
     /// Only [`crate::doctor_tell`] makes such a line `ok`, when it leaves it alone for now.
     pub settles: bool,
 }

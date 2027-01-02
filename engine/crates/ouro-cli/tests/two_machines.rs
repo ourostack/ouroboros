@@ -888,8 +888,22 @@ fn doctor_says_when_the_daemon_started_and_last_wrote_a_note() {
         &["init", "-q", "--bare", "-b", "main", "remote.git"],
     );
     let mut only = Machine::new(dir.path(), "mac", "mac");
+    // A run of an hour that was killed, as the build before this one wrote it down.
+    let record = only.root().join("state/progress.json");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    let killed = json!({"started_at_ms": 7, "moves": 1, "answered_ms": 7, "ticked_ms": 7,
+        "written_ms": 7 + 60 * 60_000});
+    std::fs::write(&record, killed.to_string()).unwrap();
     only.start();
     let started = read_descriptor(&only.root()).unwrap().started_at_ms;
+    wait_for(
+        "the daemon shows its progress",
+        Duration::from_secs(60),
+        || {
+            let now: Value = serde_json::from_slice(&std::fs::read(&record).ok()?).ok()?;
+            (now["started_at_ms"] == started).then_some(())
+        },
+    );
     let data = wait_for("doctor finds a note", Duration::from_secs(60), || {
         let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
             .args(["doctor", "--json", "--bundle"])
@@ -902,6 +916,7 @@ fn doctor_says_when_the_daemon_started_and_last_wrote_a_note() {
         data["own_note"].is_object().then_some(data)
     });
     assert_eq!(data["started_ms"], started);
+    assert_eq!(data["settled_run"], 7);
     let own = &data["own_note"];
     assert!(own["at_ms"].as_u64().unwrap() >= started, "{own}");
     assert!(own["age_ms"].as_u64().unwrap() < 5 * 60_000, "{own}");
