@@ -137,6 +137,13 @@ impl Running {
                     knows.note("first_request_answered");
                 }
                 match &event {
+                    // So is one beside a request that the next model answers.
+                    Err(error)
+                        if matches!(error, ModelError::RefusedForNow { .. })
+                            || asks.is_handed_over() && error.passes_over_a_stand_in() =>
+                    {
+                        token.handed_over();
+                    }
                     Ok(ModelEvent::TextDelta(text)) => wrote.borrow_mut().push_str(text),
                     Ok(ModelEvent::Block(block)) => {
                         // A label also goes where a block follows it.
@@ -200,6 +207,13 @@ impl Running {
 
     pub(crate) fn became(&self) -> Arc<Became> {
         Arc::clone(&self.rest.became)
+    }
+
+    /// Whether the provider has refused it as invalid since the turn last looked. It is then over:
+    /// this reads that.
+    pub(crate) fn was_invalid(&self) -> bool {
+        let next = || self.rest.events.try_recv();
+        self.held.is_empty() && matches!(next(), Ok(Err(ModelError::InvalidRequest(_))))
     }
 
     /// The turn goes on without it, and `why`, once it is dropped.
