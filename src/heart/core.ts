@@ -1334,13 +1334,13 @@ function privateReturnAckLeakError(answer: string | undefined, heldTokens: Reado
 
 function claimsPrivateReturnQueued(answer: string | undefined): boolean {
   if (!answer) return false
-  const normalized = answer.toLowerCase()
-  const negation = /\b(?:can't|cannot|won't|will not)\s+(?:promise|claim|say|guarantee|return|queue)\b/
-  if (negation.test(normalized) && !normalized.split(/[,;.!?]|\bbut\b/).some((clause) =>
-    !negation.test(clause) && /\b(?:i(?:'ve| have)?\s+queued|(?:private pass|private work)\s+(?:is|has been)\s+queued)\b/.test(clause),
-  )) return false
-  return /\b(queued|queue|will return|return when|when .*complete|when .*completes|private pass|private runtime completes|inner dialog completes|later)\b/.test(normalized)
-    && /\b(private|inner|return|queued|later)\b/.test(normalized)
+  const normalized = answer.toLowerCase().replace(/\u2019/g, "'")
+  const negation = /\b(?:can't|cannot|won't|(?:will|have|has|is|was|do|did|would|should) not|haven't|hasn't|isn't|wasn't|don't|didn't|wouldn't|shouldn't|not going to|neither|nor|no private (?:work|pass))\b/
+  return normalized.split(/[,;.!?]|\b(?:but|although)\b/).some((clause) =>
+    !negation.test(clause)
+    && /\b(queued|queue|will return|return when|when .*complete|when .*completes|private pass|private runtime completes|inner dialog completes|later)\b/.test(clause)
+    && /\b(private|inner|return|queued|later)\b/.test(clause),
+  )
 }
 
 /** For a step without `ponder`: answer now, but allow for a later step to reopen it. */
@@ -2243,13 +2243,16 @@ async function runCountedTurn(
   let noToolCallRetries = 0;
   // The wording match is loose ("later" is enough), so a step without ponder is corrected once; after that the answer goes out.
   let toldNothingQueued = false;
-  const privateReturnRefusal = (answer: string, withoutPonder: string | null): string | null => {
-    if (withoutPonder !== null && toldNothingQueued) return null
+  const latestPrivateReturnRequest = (): string | undefined => {
     const requests = [
       latestUserMessageText(messages.slice(0, turnStartLength)),
       ...messages.slice(turnStartLength).filter((message) => message.role === "user").map((message) => messageContentText(message.content)),
     ]
-    const refusal = privateReturnMissingPonderError({ latestUserRequest: requests.findLast(looksLikePrivateReturnRequest) ?? "", answer, sawPonder, withoutPonder })
+    return requests.findLast(looksLikePrivateReturnRequest)
+  }
+  const privateReturnRefusal = (answer: string, withoutPonder: string | null): string | null => {
+    if (withoutPonder !== null && toldNothingQueued) return null
+    const refusal = privateReturnMissingPonderError({ latestUserRequest: latestPrivateReturnRequest() ?? "", answer, sawPonder, withoutPonder })
     if (refusal !== null && withoutPonder !== null && stepReportIteration !== null) {
       stepReportIteration = providerIterations + 1
     }
@@ -4075,7 +4078,9 @@ async function runCountedTurn(
                 const kind = parsedArgs.kind;
                 const objective = typeof parsedArgs.objective === "string" ? parsedArgs.objective.trim() : "";
                 const summary = typeof parsedArgs.summary === "string" ? parsedArgs.summary.trim() : "";
-                const sourceRequest = currentOrigin && !isInnerChannel ? latestUserMessageText(messages) : "";
+                const sourceRequest = currentOrigin && !isInnerChannel
+                  ? latestPrivateReturnRequest() ?? latestUserMessageText(messages)
+                  : "";
                 privateReturnSourceRequest = sourceRequest;
 
                 if (!kind || !objective || !successCriteria || !payload) {

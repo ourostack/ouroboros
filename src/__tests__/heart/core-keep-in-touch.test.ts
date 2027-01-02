@@ -187,7 +187,7 @@ describe("nobody is left on read (keep in touch)", () => {
 
   const advance = (ms: number) => vi.setSystemTime(Date.now() + ms)
 
-  function harness(options: { context?: Record<string, unknown>; answerGates?: { brevity?: boolean }; flushNow?: () => Promise<void>; toolMs?: number; run?: Record<string, unknown> } = {}) {
+  function harness(options: { request?: string; context?: Record<string, unknown>; answerGates?: { brevity?: boolean }; flushNow?: () => Promise<void>; toolMs?: number; run?: Record<string, unknown> } = {}) {
     const visible: Visible[] = []
     const work: WorkRun[] = []
     let pending = ""
@@ -207,7 +207,7 @@ describe("nobody is left on read (keep in touch)", () => {
       advance(options.toolMs ?? 40_000)
       return "ok"
     })
-    const run = (channel = "bluebubbles") => runAgent([{ role: "user", content: ASK }], callbacks, channel, undefined, {
+    const run = (channel = "bluebubbles") => runAgent([{ role: "user", content: options.request ?? ASK }], callbacks, channel, undefined, {
       ...options.run, execTool, toolContext: { signin: async () => undefined, ...(options.context ? { context: options.context } : {}), ...(options.answerGates ? { answerGates: options.answerGates } : {}) },
     })
     return { visible, work, run, callbacks }
@@ -361,6 +361,37 @@ describe("nobody is left on read (keep in touch)", () => {
     const lastSent = (step: number) => JSON.stringify(mockCreate.mock.calls[step]![0].messages.at(-1))
     const nudges = () => mockEmitNervesEvent.mock.calls.filter(([event]: any[]) => event.event === "engine.turn_end_skips_held_calls").length
     const holds = () => mockEmitNervesEvent.mock.calls.filter(([event]: any[]) => event.event === "engine.keep_in_touch_held").length
+
+    it("uses the reopened budget after a held-call correction before directing private work", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const falseQueued = "I queued the private pass and will return with it."
+      const honest = "I haven't started a private pass."
+      script(
+        [20_000, [call("held_write", "write_file", CHANGE)]],
+        ...Array.from({ length: MAX_PROVIDER_ITERATIONS - 3 }, (_value, index): [number, any[]] =>
+          [500, [call(`invalid_${index}`, "not_a_tool", {})]]),
+        [500, settle("held_answer", falseQueued)],
+        [500, settle("private_answer", falseQueued)],
+        [500, settle("honest_answer", honest)],
+      )
+      const { callbacks, work, run } = harness({
+        request: "Think privately and report back later.",
+        toolMs: 100,
+      })
+
+      expect((await run()).outcome).toBe("settled")
+
+      const reopened = mockCreate.mock.calls[MAX_PROVIDER_ITERATIONS - 1]![0]
+      expect(JSON.stringify(reopened.messages.at(-1))).toContain("held-call-not-run")
+      expect(reopened.tools.map((tool: any) => tool.function.name)).toContain("ponder")
+      const correction = mockCreate.mock.calls[MAX_PROVIDER_ITERATIONS]![0]
+      expect(JSON.stringify(correction.messages)).toContain("call ponder(action=create")
+      expect(correction.tools.map((tool: any) => tool.function.name)).toContain("ponder")
+      expect(answered(callbacks)).toContain(honest)
+      expect(answered(callbacks)).not.toContain(falseQueued)
+      expect(work).toEqual([])
+      expect(holds()).toBe(1)
+    })
 
     it.each([
       ["a settle", settle("settle_2", FALSE_DONE)],
