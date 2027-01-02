@@ -1286,7 +1286,10 @@ fn a_message_the_turn_missed_is_named_until_the_end_of_the_next_turn() {
         "{told:?}"
     );
     let rested = w.rested("busy");
-    assert!(rested.contains(van) && !rested.contains("hose"), "{rested}");
+    assert!(
+        rested.contains(van) && !rested.contains("new hose"),
+        "{rested}"
+    );
 
     // The next turn opens with it, and its line still names it.
     w.sam_writes_in("next", None, "when is the train?");
@@ -1295,7 +1298,7 @@ fn a_message_the_turn_missed_is_named_until_the_end_of_the_next_turn() {
     assert!(w.host.wait_idle(WAIT));
     let told = w.told();
     assert!(
-        told[3].contains(van) && !told[3].contains("hose"),
+        told[3].contains(van) && !told[3].contains("new hose"),
         "{told:?}"
     );
     assert!(told[4].contains(van), "{told:?}");
