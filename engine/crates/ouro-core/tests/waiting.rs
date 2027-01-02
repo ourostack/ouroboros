@@ -753,7 +753,10 @@ impl ToolExecutor for Kept {
         let kept = (call.name.clone(), call.input.clone());
         self.0.lock().unwrap().push(kept);
         if call.name == "set_effort" {
-            return ToolOutcome::ok(ouro_core::effort::effort_set(Effort::Max, true));
+            return ToolOutcome::ok(ouro_core::effort::effort_set(
+                Effort::Max,
+                call.input["for"] == "turn",
+            ));
         }
         ToolOutcome::ok("ok")
     }
@@ -876,7 +879,7 @@ fn names(ran: &Ran) -> Vec<&str> {
 
 const SOON: Duration = Duration::from_millis(20);
 const LATER: Duration = Duration::from_secs(600);
-const WORD: (bool, Option<Effort>) = (true, Some(Effort::Low));
+const WORD: (bool, Option<Effort>) = (true, Some(Effort::High));
 const STEP: (bool, Option<Effort>) = (false, Some(Effort::High));
 
 #[test]
@@ -902,7 +905,7 @@ fn a_model_that_thinks_on_in_silence_is_asked_for_a_word_and_then_goes_on() {
         ],
         ["teams", "c1", "Checking the timetable.", "m-7"]
     );
-    // Only the word is written with little thought.
+    // At another effort, its request would lose the chat's prompt cache.
     assert_eq!(ran.answered, [WORD, STEP, STEP]);
     assert!(!ran.history.iter().any(|m| m.text().contains(ASKED)));
 }
@@ -1058,14 +1061,20 @@ fn words_beside_a_rest_are_handed_back_where_the_word_was_not_shown() {
 
 #[test]
 fn the_effort_the_agent_chose_outlasts_the_word() {
-    let choose = calls("", &[("e", "set_effort", json!({"effort": "max"}))]);
-    let ran = speak(
-        ari(false),
-        Duration::ZERO,
-        vec![Says(choose), Says(says("Checking the timetable."))],
-        vec![Says(rest())],
-    );
-    assert_eq!(ran.answered, [WORD, WORD, (false, Some(Effort::Max))]);
+    for lasts in ["step", "turn"] {
+        let choose = calls(
+            "",
+            &[("e", "set_effort", json!({"effort": "max", "for": lasts}))],
+        );
+        let ran = speak(
+            ari(false),
+            Duration::ZERO,
+            vec![Says(choose), Says(says("Checking the timetable."))],
+            vec![Says(rest())],
+        );
+        let max = Some(Effort::Max);
+        assert_eq!(ran.answered, [WORD, (true, max), (false, max)], "{lasts}");
+    }
 }
 
 #[test]

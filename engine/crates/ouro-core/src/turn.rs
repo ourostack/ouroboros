@@ -7275,8 +7275,9 @@ impl FirstWord {
         (may_ask && self.tries < WORD_TRIES).then_some(due)
     }
 
-    /// The effort of the next step, when it isn't the lane's. A word is written with little
-    /// thought, and the step it went before still gets what the agent `chose` for it.
+    /// The effort of the next step, when it isn't the lane's. A word is asked for at the same one,
+    /// since a provider's prompt cache is lost at another (measured on #6564), and the step it went
+    /// before still gets what the agent `chose` for it.
     fn effort(
         &mut self,
         chosen: Option<crate::exec::Effort>,
@@ -7285,7 +7286,6 @@ impl FirstWord {
         let next = self.held.take().or(chosen);
         if word_step {
             self.held = next;
-            return Some(crate::exec::Effort::Low);
         }
         next
     }
