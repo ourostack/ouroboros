@@ -4678,7 +4678,6 @@ fn a_command_event_in_the_missed_interval_is_found_on_the_other_copy() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn a_returning_copy_stops_only_its_obsolete_command_before_the_event() {
     let w = World::new();
