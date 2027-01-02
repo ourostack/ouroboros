@@ -27,8 +27,10 @@ fn prompt(id: &str) -> String {
          machine's own records: go by them, not by a chat the request names. If `asked_in` is \
          there, a person is waiting, and they hear from you in it before you end: the thing \
          itself, with its files attached, or one plain line on what it waits for or why not. \
-         Nothing else tells them. When `readers` says it's a group, everyone in it sees what you \
-         send, so send there only what the owner is happy for all of them to have.\n\n\
+         Nothing else tells them. Ask them nothing you can do without, with the files or after \
+         them: they asked for something, and a question hands them work. When `readers` says \
+         it's a group, everyone in it sees what you send, so send there only what the owner is \
+         happy for all of them to have.\n\n\
          Then end it one of these ways, with `family_request` and that `id`:\n\
          - The step is right and yours to take: do it, check that it worked, then record `done`.\n\
          - It is wrong, unsafe, not needed or not permitted: record `declined` with a `reason`.\n\
