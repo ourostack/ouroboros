@@ -137,16 +137,12 @@ impl ModelExecutor for Watched {
         let events: Vec<_> = match self.then.complete(req, stop) {
             Ok(stream) => stream.collect(),
             Err(e) => {
-                // A call the engine let go of, as it does with a slow answer in a chat, is no failure.
-                if !matches!(e, ModelError::Cancelled) {
-                    *self.failed.lock().unwrap() = Some(e.to_string());
-                }
+                *self.failed.lock().unwrap() = Some(e.to_string());
                 return Err(e);
             }
         };
         *self.took.lock().unwrap() = Some(began.elapsed());
-        let mut failed = events.iter().filter_map(|event| event.as_ref().err());
-        if let Some(e) = failed.find(|e| !matches!(e, ModelError::Cancelled)) {
+        if let Some(Err(e)) = events.iter().find(|event| event.is_err()) {
             *self.failed.lock().unwrap() = Some(e.to_string());
         }
         Ok(Box::new(events.into_iter()))

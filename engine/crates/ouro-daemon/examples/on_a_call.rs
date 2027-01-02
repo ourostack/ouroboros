@@ -186,21 +186,14 @@ impl ModelExecutor for OnTheLine {
             return Ok(stream(Some(bye), ""));
         }
         let seen = Arc::clone(&self.seen);
-        // A call the engine let go of, as it does with a slow answer in a chat, is no failure.
-        let failed = |e: &ModelError| {
-            if !matches!(e, ModelError::Cancelled) {
-                seen.lock().unwrap().error = Some(e.to_string());
-            }
-        };
+        let failed = |e: &ModelError| seen.lock().unwrap().error = Some(e.to_string());
         let answer = (self.then.complete(request, cancel)).inspect_err(failed)?;
         let seen = Arc::clone(&self.seen);
         Ok(Box::new(answer.inspect(move |event| match event {
             Ok(ModelEvent::Block(ContentBlock::ToolUse { name, input, .. })) => {
                 seen.lock().unwrap().own.push(own_call(name, input));
             }
-            Err(e) if !matches!(e, ModelError::Cancelled) => {
-                seen.lock().unwrap().error = Some(e.to_string());
-            }
+            Err(e) => seen.lock().unwrap().error = Some(e.to_string()),
             _ => {}
         })))
     }
