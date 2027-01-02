@@ -2475,6 +2475,10 @@ pub(crate) fn still_runs(desc: &ouro_daemon::DaemonDescriptor) -> bool {
 }
 
 fn process_exited(desc: &ouro_daemon::DaemonDescriptor) -> bool {
+    #[cfg(unix)]
+    if desc.process_start_token.is_some() {
+        return desc.unix_process_gone();
+    }
     #[cfg(windows)]
     if desc.windows_process.is_some() {
         return desc.windows_process_gone();
@@ -6071,6 +6075,13 @@ fn execute(
     let daemon = match Daemon::open(&bundle_dir) {
         Ok(d) => d,
         Err(e) => {
+            if p.command == "status"
+                && !Startup::in_progress(&bundle_dir)
+                && !previous_daemon_exited(&bundle_dir)
+                && let Some(desc) = contact_descriptor(&bundle_dir)
+            {
+                let _ = p.status_daemon.set((desc, false));
+            }
             let o = daemon_error_outcome(
                 &p.command,
                 &e,
@@ -8462,6 +8473,9 @@ pub fn run_printing(
     if parsed.command == "status" {
         if let Some((desc, live)) = parsed.status_daemon.get()
             && !process_exited(desc)
+            && parsed.bundle.get().is_some_and(|root| {
+                !Startup::in_progress(root) && read_descriptor(root).as_ref() == Some(desc)
+            })
         {
             let ok = matches!(out.exit, EXIT_DONE | EXIT_FINDINGS);
             #[cfg(windows)]

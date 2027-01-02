@@ -495,6 +495,8 @@ mod tests {
                 token: self.token.clone(),
                 agent: "proxy-agent".into(),
                 started_at_ms: 1,
+                #[cfg(unix)]
+                process_start_token: None,
                 #[cfg(windows)]
                 windows_process: None,
                 sense_socket: None,
