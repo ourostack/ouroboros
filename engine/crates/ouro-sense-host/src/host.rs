@@ -752,8 +752,8 @@ struct Conv {
     queue: VecDeque<Job>,
     unheard: side::Unheard,
     left_out: Vec<LeftOut>,
-    /// The first message whose turn got no second look yet, so that the next look starts there.
-    unlooked: Option<String>,
+    /// Turns covered by the next second look, in order, so a job it starts can find their requests.
+    unlooked: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -1294,7 +1294,7 @@ impl Conv {
             queue: VecDeque::new(),
             unheard: Default::default(),
             left_out: Vec::new(),
-            unlooked: None,
+            unlooked: Vec::new(),
         }
     }
 
@@ -2174,6 +2174,16 @@ pub fn looked_at(key: &str) -> Option<&str> {
 
 /// Where a second look's relay mark keeps the key of the message it starts at.
 const LOOK: &str = "look";
+
+/// The turns a second look is reading, not the relay's own summary of them.
+pub fn looked_at(p: &InboundParams) -> impl Iterator<Item = &str> {
+    let relay = &p.transport_meta[relay::RELAY_META];
+    let after = relay[LOOK].as_str();
+    let also = relay["also_look"].as_array().filter(|_| after.is_some());
+    after
+        .into_iter()
+        .chain(also.into_iter().flatten().filter_map(Value::as_str))
+}
 
 fn inbound_key(sense_id: &str, p: &InboundParams) -> String {
     format!("{sense_id}:{}:{}", p.transport, p.idempotency_key)
@@ -6447,21 +6457,25 @@ impl Host {
             if !read.any(Job::is_their_words) {
                 return None;
             }
-            let since = conv.unlooked.take().unwrap_or(ctx.origin.key.clone());
+            if conv.unlooked.last() != Some(&ctx.origin.key) {
+                conv.unlooked.push(ctx.origin.key.clone());
+            }
             // A newer message gets its own look, which covers these words too.
             if waits || (conv.queue.iter()).any(|j| j.is_look() || j.is_their_words()) {
-                conv.unlooked = Some(since);
                 return None;
             }
-            Some(since)
+            Some(std::mem::take(&mut conv.unlooked))
         });
         let Some(since) = since.flatten() else {
             return;
         };
         // The chat may no longer hold the first of them.
-        let mut starts = [since, ctx.origin.key.clone()].into_iter();
-        let look = starts.find_map(|after| Some((self.second_look(ctx, &after)?, after)));
-        let Some((text, after)) = look else {
+        let mut starts = [since.as_slice(), std::slice::from_ref(&ctx.origin.key)].into_iter();
+        let look = starts.find_map(|keys| {
+            let (after, also) = keys.split_first()?;
+            Some((self.second_look(ctx, after)?, after, also))
+        });
+        let Some((text, after, also)) = look else {
             return;
         };
         let mut params = relay::asked(&job.params);
@@ -6471,6 +6485,7 @@ impl Host {
             "from": ctx.session_id,
             "trust": ctx.sender.effective.as_str(),
             LOOK: after,
+            "also_look": also,
         });
         params.content_blocks = vec![ContentBlock::Text { text }];
         match self.journal_own(&job.sense_id, params) {

@@ -3749,9 +3749,13 @@ fn the_latest_preference_in_a_burst_reaches_the_next_turn() {
         },
     );
     w.teams.take().unwrap().close(&w.daemon);
-    let host =
-        ouro_daemon::build_sense_host(w.daemon.clone(), w.model.clone(), LaneName::Outward, vec![])
-            .unwrap();
+    let host = crate::quiet_looks::build_sense_host(
+        w.daemon.clone(),
+        w.model.clone(),
+        LaneName::Outward,
+        vec![],
+    )
+    .unwrap();
     let caps = ouro_sense_sdk::Capabilities {
         typing: true,
         ..Default::default()

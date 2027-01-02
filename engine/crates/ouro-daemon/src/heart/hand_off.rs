@@ -1056,7 +1056,12 @@ fn request_words(
             .or_else(|| p.thread_id.clone())
     };
     let mut messages = Vec::new();
-    let mut joined = store.joined_to(key).map_err(|e| e.to_string())?;
+    let mut joined = Vec::new();
+    for turn in ouro_sense_host::host::looked_at(&first) {
+        joined.push(turn.to_owned());
+        joined.extend(store.joined_to(turn).map_err(|e| e.to_string())?);
+    }
+    joined.extend(store.joined_to(key).map_err(|e| e.to_string())?);
     if let Some(current) = continued.filter(|c| *c != key) {
         joined.extend(store.joined_to(current).map_err(|e| e.to_string())?);
     }
@@ -1077,7 +1082,7 @@ fn request_words(
             continue;
         }
         if messages.is_empty() {
-            // News opened the turn. The person who joined it made the request.
+            // News or a second look opened the turn. Follow the first actual request.
             first_thread = thread(&next);
             // A topic with its own session is already addressed by the host's thread_id.
             if !native_topic(&next) {

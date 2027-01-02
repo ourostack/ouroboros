@@ -350,5 +350,18 @@ fn a_look_put_off_for_a_newer_message_covers_both() {
     let looks: Vec<_> = log.iter().filter(|l| l.starts_with(LOOK)).collect();
     let after = |key: &str| format!("{LOOK}chat:chat-dm:{key}");
     assert_eq!(looks, [&after("k1"), &after("k3")], "{log:?}");
+    let requests = |key: &str| {
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        let mut row = rig.store.find_payload(sql, &[key]).unwrap().unwrap();
+        let params = serde_json::from_value(row["params"].take()).unwrap();
+        ouro_sense_host::host::looked_at(&params)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        requests("chat:chat-dm:k2#look"),
+        ["chat:chat-dm:k1", "chat:chat-dm:k2"]
+    );
+    assert_eq!(requests("chat:chat-dm:k3#look"), ["chat:chat-dm:k3"]);
     client.shutdown();
 }
