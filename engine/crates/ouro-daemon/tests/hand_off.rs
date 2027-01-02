@@ -882,7 +882,7 @@ fn what_they_asked_goes_under_the_cards_asked_for_when_a_job_ends() {
         }
     }));
     lisbon(&w);
-    // How many prompts of jobs, and of the news of them, have the line.
+    // How much of the news has the line. No job does: an open line has Desk start a worker on it.
     let told = |trust, change: Value| {
         let mut job = comparison();
         job["part_of"] = json!("trips/lisbon, getting about");
@@ -904,31 +904,30 @@ fn what_they_asked_goes_under_the_cards_asked_for_when_a_job_ends() {
         let prompts = w.model.prompts().split_off(before);
         let (news, jobs): (Vec<_>, Vec<_>) = prompts.into_iter().partition(|p| p.contains(NEWS));
         assert!(!news.is_empty() && !jobs.is_empty(), "{jobs:#?}\n{news:#?}");
-        let with = |prompts: &[String]| prompts.iter().filter(|p| p.contains(LINE)).count();
-        (with(&jobs), with(&news))
+        assert!(!jobs.iter().any(|p| p.contains(LINE)), "{jobs:#?}");
+        news.iter().filter(|p| p.contains(LINE)).count()
     };
-    assert_eq!(told(Trust::Family, json!({})), (1, 0));
-    // No try can tell what the others left.
-    assert_eq!(told(Trust::Family, json!({"tries": 2})), (0, 1));
+    assert_eq!(told(Trust::Family, json!({})), 1);
+    assert_eq!(told(Trust::Family, json!({"tries": 2})), 1);
     // What a model refused isn't put to one again.
-    assert_eq!(told(Trust::Family, json!({"job": "Refuse"})), (1, 0));
+    assert_eq!(told(Trust::Family, json!({"job": "Refuse"})), 0);
     let news = w.model.prompts().pop().unwrap();
-    let item = "on `trips/lisbon`, beginning `- [ ] 2026-12-27 17:00 UTC:`";
+    let item = "\n- [ ] 2026-12-27 17:00 UTC: what they asked in job `handoff-";
     assert!(news.contains(item), "{news}");
     for (trust, change) in [
         (Trust::Friend, json!({})),
         (Trust::Family, json!({"part_of": "trips/porto"})),
         (Trust::Family, json!({"words": null, "answer_to": null})),
     ] {
-        assert_eq!(told(trust, change.clone()), (0, 0), "{change}");
+        assert_eq!(told(trust, change.clone()), 0, "{change}");
     }
     // This model writes to nobody, so the news can come more than once.
-    assert!(told(Trust::Family, json!({"job": "Cut off"})).1 > 0);
+    assert!(told(Trust::Family, json!({"job": "Cut off"})) > 0);
 }
 
 #[cfg(unix)]
 #[test]
-fn the_chat_puts_what_they_asked_on_the_card_of_a_coding_tools_job() {
+fn what_they_ask_of_a_coding_tool_later_goes_on_the_card_too() {
     let kit = Kit::new();
     lisbon(&kit.w);
     let mut job = kit.job();
@@ -937,10 +936,18 @@ fn the_chat_puts_what_they_asked_on_the_card_of_a_coding_tools_job() {
     let id = kit.w.hand_off(&job).remove(0);
     let brief = kit.read(&id, "brief");
     assert!(!brief.contains("## Asked for"), "{brief}");
+    let more = json!({"id": id, "say": "The metro too.", "words": "And the metro?"});
+    let (text, is_error) = kit.w.hand_off_as(Trust::Family, &more);
+    assert!(!is_error, "{text}");
     kit.shows(&id, &json!({"state": "stopped", "text": "Tram A."}));
     let news = kit.sent(1);
-    let line = "\n- [ ] 2026-12-27 17:00 UTC: \"Compare the trams.\"\n";
-    assert!(news.contains(line), "{news}");
+    let lines = "\n- [ ] 2026-12-27 17:00 UTC: \"Compare the trams.\"\n\
+                 - [ ] 2026-12-27 17:00 UTC: \"And the metro?\"\n";
+    assert!(news.contains(lines), "{news}");
+    // It goes on, so no worker should start on those beside it.
+    let more = json!({"id": id, "say": "Trams B and C are missing."});
+    let (text, _) = kit.w.hand_off_as(Trust::Family, &more);
+    assert!(text.contains("take it off while the job goes on"), "{text}");
 }
 
 #[test]
@@ -2647,6 +2654,7 @@ fn a_try_that_waits_for_a_yes_holds_up_no_other() {
 #[test]
 fn a_refused_try_says_whether_another_one_has_the_work() {
     for first_refused in [true, false] {
+        let on_card = |text: &str| text.contains("has to stand on the card");
         let w = approval_world(model(move |_, request| {
             let first = |m: &ouro_core::Message| m.text().contains("This is try 1 of 2");
             let waits = request.messages.iter().any(first);
@@ -2659,9 +2667,15 @@ fn a_refused_try_says_whether_another_one_has_the_work() {
         }));
         let mut job = comparison();
         job["tries"] = json!(2);
-        let ids = w.hand_off(&job);
+        job["part_of"] = json!("trips/lisbon");
+        job["words"] = json!("Book a table.");
+        lisbon(&w);
+        let (text, is_error) = w.hand_off_as(Trust::Family, &job);
+        assert!(!is_error, "{text}");
+        let text: Value = serde_json::from_str(&text).unwrap();
+        let first = text["handed_off"][0].as_str().unwrap();
         w.settle();
-        decide(&w, &ids[0], true);
+        decide(&w, first, true);
         w.settle();
         w.settle();
         let sent = w.sent();
@@ -2675,6 +2689,9 @@ fn a_refused_try_says_whether_another_one_has_the_work() {
         };
         assert!(refusal.contains(told), "{refusal}");
         assert!(!refusal.contains("Nobody is on this job"), "{refusal}");
+        // What they asked goes on the card with the news of the try that did it.
+        assert!(!on_card(refusal), "{refusal}");
+        assert!(sent.iter().any(|s| on_card(s)), "{sent:#?}");
         assert!(sent.iter().any(|s| s.contains(other)), "{sent:#?}");
     }
 }

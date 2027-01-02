@@ -79,7 +79,7 @@ pub(crate) struct HandOff {
     /// The plan it belongs to and which part, or where one was looked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     part_of: Option<String>,
-    /// Where its words go on the desk once it is over. `None` without a card, and for a guest.
+    /// What they asked and the card it goes on once this is over. `None` without a card, and for a guest.
     #[serde(skip_serializing_if = "Option::is_none")]
     on_card: Option<OnCard>,
     /// Who asked for it and where, for a habit it makes. `None` when that isn't known.
@@ -265,38 +265,54 @@ struct Ended {
 }
 
 /// What a person asked, for the `## Asked for` of the card a job is part of. Desk takes up first
-/// what somebody asked for, and knows it only by the open items there.
+/// what somebody asked for, and knows it only by the open items there. It starts a worker on those,
+/// so they go there once the job has ended and nobody has it go on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct OnCard {
     cards: String,
-    /// When they asked, as a card writes it.
-    at: String,
-    /// Their words, on one line.
-    words: String,
-    /// The job can't put them there itself: a coding tool can't reach the desk, and one of several
-    /// tries can't tell what the others did.
-    by_chat: bool,
+    /// What they wrote, each on one line, and when, oldest first.
+    asked: Vec<(u64, String)>,
 }
 
 impl OnCard {
+    fn add(&mut self, words: &str, at_ms: u64) {
+        let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.asked.push((at_ms, words));
+    }
+
     /// How to put it there. Whether words ask for anything takes a reader, so that is left to
-    /// whoever reads this.
-    fn how(&self) -> String {
-        let Self {
-            cards, at, words, ..
-        } = self;
+    /// whoever reads this. With `refused`, the job whose request a model refused, it names that job
+    /// instead of their words.
+    fn how(&self, refused: Option<&str>) -> String {
+        let line = |(at_ms, words): &(u64, String)| {
+            let at = format_iso8601_utc(*at_ms);
+            let what = match refused {
+                Some(id) => format!("what they asked in job `{id}`"),
+                None => format!("\"{words}\""),
+            };
+            format!("- [ ] {} {} UTC: {what}\n", &at[..10], &at[11..16])
+        };
+        let shown = if refused.is_some() {
+            1
+        } else {
+            self.asked.len()
+        };
+        let lines: String = self.asked.iter().take(shown).map(line).collect();
         format!(
-            "what they asked has to stand on the card this is part of ({cards}), or whatever is \
-             left of it waits as if nobody asked. Read that card's `## Asked for`. If their words \
-             ask for something and aren't there yet, add this line at the end of that section, \
-             making the section if there is none, with `task_update` and its `replace_section`. \
-             That replaces the whole section, so give it all that stands there too, without the \
-             heading. Then read the card again to see that the line is there.\n\
-             - [ ] {at}: \"{words}\"\n\
-             Write `- [x]` instead if all they asked there is done, and tick a line that stands \
-             there already once it is. If something is left, say what in the card's next step, and \
-             if the card is done or archived, bring it back to `processing`. Words that only talk \
-             something over, or ask how it stands, add nothing."
+            "\nOnce you have told them, and unless this job goes on or you hand the rest off: what \
+             they asked has to stand on the card this is part of ({}), or whatever is left of it \
+             waits as if nobody asked. Read that card's `## Asked for`. Each line below that asks \
+             for something and isn't there yet goes at the end of that section, or in a new one if \
+             there is none, with `task_update` and its `replace_section`. That replaces the whole \
+             section, so give it all that stands there too, without the heading. Then read the \
+             card again to see that it is there.\n\
+             {lines}\
+             Write `- [x]` instead for one that is all done, and tick one that stands there already \
+             once it is. If something is left, say what in the card's next step, and if the card is \
+             done or archived, bring it back to `processing`: Desk then starts a worker on it. \
+             Words that only talk something over, answer a question or ask how it stands add \
+             nothing.",
+            self.cards
         )
     }
 }
@@ -602,21 +618,13 @@ impl HandOff {
                 )
             }
         });
-        if let Some(theirs) = self.on_card.as_ref().filter(|_| kind == Kind::Ended) {
-            let nobody_has_it = stopped && !self.has_result && !news.is_some_and(|n| n.one_waits);
-            if refused && nobody_has_it {
-                // Their words are what was refused, so this leaves them out.
-                body.push_str(&format!(
-                    " If you hand nothing off for it, add an open item for it at the end of `## \
-                     Asked for` on {}, beginning `- [ ] {}:`, so that it counts as asked for.",
-                    theirs.cards, theirs.at
-                ));
-            } else if !refused && (stopped || theirs.by_chat) {
-                body.push_str(&format!(
-                    "\nUnless you have it go on, do this too: {}",
-                    theirs.how()
-                ));
-            }
+        // Another try may still do it, or its result was told with this already.
+        let others_have_it = stopped && (self.has_result || news.is_some_and(|n| n.one_waits));
+        if kind == Kind::Ended
+            && !others_have_it
+            && let Some(theirs) = self.on_card.as_ref().filter(|on| !on.asked.is_empty())
+        {
+            body.push_str(&theirs.how(refused.then_some(id)));
         }
         body
     }
@@ -1291,18 +1299,18 @@ fn start(
     // The brief may name other cards too, and the ask is on this one.
     let its_card = desk.map(|root| live_cards(root, plan));
     // A guest's job has no desk to put them on.
-    let theirs = words
-        .zip(its_card)
-        .filter(|(_, cards)| !cards.is_empty() && !ctx.trust.is_guest())
-        .map(|(words, cards)| {
+    let theirs = its_card
+        .filter(|cards| !cards.is_empty() && !ctx.trust.is_guest())
+        .map(|cards| {
             let sent_ms = asked.as_ref().map(|(_, message)| message.sent_at);
-            let at = format_iso8601_utc(sent_ms.filter(|at| *at > 0).unwrap_or(now_ms));
-            OnCard {
+            let mut theirs = OnCard {
                 cards,
-                at: format!("{} {} UTC", &at[..10], &at[11..16]),
-                words: words.split_whitespace().collect::<Vec<_>>().join(" "),
-                by_chat: tool.is_some() || tries > 1,
+                asked: Vec::new(),
+            };
+            if let Some(words) = words {
+                theirs.add(words, sent_ms.filter(|at| *at > 0).unwrap_or(now_ms));
             }
+            theirs
         });
     let made = format!("{PREFIX}{now_ms}-{}", random_hex(&OsRng, 4));
     let mut ids = Vec::new();
@@ -1332,15 +1340,6 @@ fn start(
         }
         if let Some(words) = words {
             prompt.push_str(&format!("What they asked, in their words:\n{words}\n"));
-        }
-        if let Some(theirs) = theirs.as_ref().filter(|theirs| !theirs.by_chat) {
-            prompt.push_str(&format!(
-                "When all you can do here is done, just before your final text: {} Do the same \
-                 with anything more they asked while you worked. Not earlier, and not when you \
-                 only stop to ask or wait: an open line has Desk start another worker on it, \
-                 beside you.\n",
-                theirs.how()
-            ));
         }
         if let Some(by) = text(input, "by") {
             prompt.push_str(&format!("Wanted by: {by}\n"));
@@ -2039,6 +2038,11 @@ fn say_whole(
         // One that somebody still looks at is no news yet.
         let finished = job.ended.as_ref().filter(|e| e.stopped.is_none());
         let untold = finished.filter(|_| !job.done).map(how_it_ended);
+        if let (Some(words), Some(on_card)) =
+            (theirs.filter(|_| !ctx.trust.is_guest()), &mut job.on_card)
+        {
+            on_card.add(words, now_ms);
+        }
         job.words_since.extend(theirs.map(Into::into));
         job.wake = None;
         // What comes of it now is told afresh. One that was over goes on to something else than the
@@ -2099,6 +2103,7 @@ fn say_whole(
     let ((next, result), was, set) = told.map_err(|asks| {
         format!("{asks}\nAnswer that with `say`, along with what you wanted to tell it.")
     })?;
+    let was_over = was.0.done || was.0.ended.is_some();
     if let Some(mut heard) = heard.take() {
         forget_unsaved(store, id, &mut heard);
         if was_held && word != Some(WaitWord::GoOn) && word != Some(WaitWord::Wait) {
@@ -2151,6 +2156,20 @@ fn say_whole(
         "told": id,
         "next": format!("{next} You are woken again when it has news."),
     });
+    // The news of its end may have had the chat put a line there already.
+    if let Some(on) = set
+        .0
+        .on_card
+        .as_ref()
+        .filter(|on| was_over && !on.asked.is_empty())
+    {
+        told["asked_for"] = json!(format!(
+            "If you put an open line for this job under `## Asked for` on {}, take it off while \
+             the job goes on, or Desk starts a worker beside it. The news of its end gives you \
+             the line again.",
+            on.cards
+        ));
+    }
     if let Some(result) = result {
         told["until_now"] = json!(result);
     }
