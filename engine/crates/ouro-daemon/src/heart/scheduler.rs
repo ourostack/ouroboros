@@ -1047,7 +1047,14 @@ pub(super) fn tell_lost(
              before you send it again.\n"
         )
     });
-    let what_for = format!("\nWhat it was for:\n\n{found}{}", task.prompt.trim());
+    let what_for = if id.starts_with(super::watch_pause::PREFIX) {
+        "\nThis was a stop review. Watches remain paused unless that review changed them. \
+         This notice grants no watch decisions: inspect the original review session and report \
+         what failed; do not resume or cancel watches from this notice."
+            .into()
+    } else {
+        format!("\nWhat it was for:\n\n{found}{}", task.prompt.trim())
+    };
     let (told, prompt) = match how {
         Lost::CutOff => (
             format!("Cut off: {title}"),
@@ -2211,6 +2218,25 @@ impl BackgroundScheduler {
         report: &mut TickReport,
     ) -> bool {
         let unanswered = claimed.task.id.starts_with(ouro_arc::UNANSWERED_WAKE);
+        let _watch_review = if claimed.task.id.starts_with(super::watch_pause::PREFIX) {
+            let Some(review) = habit_pause::Review::begin(arc, &claimed) else {
+                self.leave_busy(arc, &claimed, now_ms, report);
+                return false;
+            };
+            Some(review)
+        } else {
+            None
+        };
+        match super::watch_pause::refresh(arc, &mut claimed.task) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(e) => {
+                report.errors.push(e.to_string());
+                let released = arc.release_scheduled_task_claim(&claimed);
+                report.errors.extend(released.err().map(|e| e.to_string()));
+                return false;
+            }
+        }
         if unanswered {
             let (id, claim) = (&claimed.task.id, &claimed.claim_token);
             match self.daemon.unanswered_prompt(arc, id, claim) {
@@ -2913,7 +2939,9 @@ impl BackgroundScheduler {
                 let given_up = task_outcome == GIVEN_UP && job.is_none() && !scan_has_it;
                 let failed_once = task_outcome == "failed" && !no_result;
                 // The next look at the cards starts another of these, and counts it.
-                let here = claimed.task.one_shot && !super::left::is_turn(&claimed.task.id);
+                let here = claimed.task.one_shot
+                    && !super::left::is_turn(&claimed.task.id)
+                    && !claimed.task.id.starts_with(super::watch_pause::PREFIX);
                 let again = (here && (given_up || failed_once))
                     .then(|| backoff(&task_outcome))
                     .flatten();
@@ -3268,11 +3296,17 @@ impl BackgroundScheduler {
         let mut errors = Vec::new();
         let lookup: &(dyn Fn(&str) -> notes::Ended + Sync) =
             &|name| notes::ended(name, self.github);
-        let made = habit_pause::check(arc, now, github.then_some(lookup), &mut errors)
+        let habits = habit_pause::check(arc, now, github.then_some(lookup), &mut errors)
             .unwrap_or_else(|e| {
                 errors.push(e.to_string());
                 false
             });
+        let watches = super::watch_pause::check(arc, now, github.then_some(lookup), &mut errors)
+            .unwrap_or_else(|e| {
+                errors.push(e.to_string());
+                false
+            });
+        let made = habits || watches;
         if made {
             self.daemon.mark_snapshots_dirty();
         }
