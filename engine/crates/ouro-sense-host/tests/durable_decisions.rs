@@ -2434,10 +2434,16 @@ fn an_approved_call_replays_when_another_copy_answers_the_same_text() {
         .set_copies(Arc::new(OtherCopy(first_store.clone())));
     let (other_client, other_rec) = connected_imessage(&other);
     other_client.send_inbound(&imessage_dm("m2", "1")).unwrap();
+    wait_for("second copy's approval-text reply", || {
+        imessage_turn(&other, "m2").0 == TurnStatus::Completed
+    });
     assert!(other.host.wait_idle(T), "{}", idle_report(&other));
     other_client
         .send_inbound(&imessage_dm("m3", "ordinary message"))
         .unwrap();
+    wait_for("second copy's ordinary reply", || {
+        imessage_turn(&other, "m3").0 == TurnStatus::Completed
+    });
     assert!(other.host.wait_idle(T), "{}", idle_report(&other));
     assert_eq!(other_rec.texts(), ["echo: 1", "echo: ordinary message"]);
     assert_eq!(imessage_turn(&other, "m2"), (TurnStatus::Completed, 1));
@@ -2470,6 +2476,9 @@ fn an_approved_call_replays_when_another_copy_answers_the_same_text() {
     wait_for("recovered approval", || {
         imessage_turn(&recovered, "m2").0 == TurnStatus::Completed
     });
+    wait_for("recovered copy's ordinary duplicate", || {
+        imessage_turn(&recovered, "m3").0 == TurnStatus::Completed
+    });
     assert!(recovered.host.wait_idle(T), "{}", idle_report(&recovered));
 
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
@@ -2501,6 +2510,9 @@ fn an_ordinary_duplicate_is_answered_by_one_copy_only() {
     let (client, rec) = connected_imessage(&first);
     let (other_client, other_rec) = connected_imessage(&second);
     client.send_inbound(&imessage_dm("m1", "hello")).unwrap();
+    wait_for("first copy's ordinary reply", || {
+        imessage_turn(&first, "m1").0 == TurnStatus::Completed
+    });
     assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     other_client
         .send_inbound(&imessage_dm("m1", "hello"))
@@ -2650,6 +2662,11 @@ fn an_unreadable_decision_during_refusal_or_approval_delivery_stays_pending() {
         }));
         let (client, rec) = connected_imessage(&rig);
         client.send_inbound(&imessage_dm("m1", text)).unwrap();
+        wait_for("decision became unreadable during reply", || {
+            host_events(&rig, "decision_store_failed")
+                .iter()
+                .any(|e| attr(e, "step") == "copy_replay")
+        });
         assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
         assert_eq!(imessage_turn(&rig, "m1").0, TurnStatus::Pending);
         assert!(!rig.store.turn_refused("imessage:imessage:m1").unwrap());
