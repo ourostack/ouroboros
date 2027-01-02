@@ -222,6 +222,12 @@ fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
 
 const ALREADY_HANDED: &str = "already handed over by this same call; don't resend it";
 
+/// What a turn answers that another copy can take over, in its host, and the turn's own token.
+type CanPassOn<'a> = (&'a Host, &'a HandedOver, &'a CancelToken);
+
+/// For a send whose turn ended while it waited for another copy.
+const STOPPED_FIRST: &str = "not sent: this turn was stopped first";
+
 /// Why a job's message to a chat went nowhere.
 fn nobody_to_tell(sense: &str, conversation_id: &str) -> String {
     format!(
@@ -1637,7 +1643,7 @@ impl DaemonTools {
         ctx: &ToolContext,
         to: &Destination<'_>,
         (text, said, asked_ms): (&str, &str, Option<u64>),
-        this: &str,
+        (this, cancel): (&str, &CancelToken),
         left: impl FnOnce(bool) -> Result<bool, String>,
     ) -> Result<(), String> {
         let (session, guest) = (&ctx.session_id, ctx.trust.is_guest());
@@ -1651,6 +1657,9 @@ impl DaemonTools {
             && there.as_ref().is_some_and(|there| there.wait)
             && began.elapsed() < SETTLES_THERE
         {
+            if cancel.is_cancelled() {
+                return Err(STOPPED_FIRST.into());
+            }
             std::thread::sleep(SETTLES_LOOK);
             there = look();
         }
@@ -1691,12 +1700,13 @@ impl DaemonTools {
         &self,
         copies: &Copies,
         ctx: &ToolContext,
-        on: Option<(&Host, &HandedOver)>,
+        on: Option<CanPassOn<'_>>,
     ) -> Result<Option<u64>, String> {
-        let Some((host, on)) = on else {
+        let Some((host, on, cancel)) = on else {
             return Ok(None);
         };
-        if host.finished_elsewhere(on) {
+        let finished = host.finished_elsewhere(on, cancel);
+        if finished.ok_or(STOPPED_FIRST)? {
             let sent = copies.sends_from(&[&ctx.session_id]);
             let sent = sent.filter(|_| !ctx.trust.is_guest());
             let sent = sent.map_or_else(String::new, |sent| {
@@ -1722,7 +1732,7 @@ impl DaemonTools {
         to: &Destination<'_>,
         (text, said): (&str, &str),
         key: &str,
-        on: Option<(&Host, &HandedOver)>,
+        on: Option<CanPassOn<'_>>,
     ) -> Result<Option<String>, String> {
         loop {
             let (sense, chat) = (to.sense, to.conversation_id);
@@ -1731,7 +1741,7 @@ impl DaemonTools {
             let unannounced = told
                 .err()
                 .map(|why| self::unannounced(ctx.trust.is_guest(), &why));
-            let Some((host, this)) = on else {
+            let Some((host, this, cancel)) = on else {
                 return Ok(unannounced);
             };
             let shared = copies.may_be_shared(this.key());
@@ -1747,8 +1757,12 @@ impl DaemonTools {
             if shared {
                 let asked = this.asked_ms().saturating_sub(CLOCKS_APART);
                 let words = (text, said, Some(asked));
-                self.not_sent_by_a_copy(copies, ctx, to, words, key, |_| Ok(false))
+                self.not_sent_by_a_copy(copies, ctx, to, words, (key, cancel), |_| Ok(false))
                     .inspect_err(|_| copies.after_send(key, true))?;
+            }
+            if cancel.is_cancelled() {
+                copies.after_send(key, true);
+                return Err(STOPPED_FIRST.into());
             }
             return Ok(unannounced);
         }
@@ -1845,14 +1859,14 @@ impl DaemonTools {
                     let mut again = copies.announced(&idempotency_key);
                     let on = host.as_ref().filter(|_| !again);
                     let on = on.and_then(|host| Some((host, host.handed_over(cancel)?)));
-                    let on = on.as_ref().map(|(host, on)| (*host, on));
+                    let on = on.as_ref().map(|(host, on)| (*host, on, cancel));
                     let asked = self.still_this_ones(copies, ctx, on)?;
                     if !again {
                         // A copy whose turn this one took over may have left this same call.
                         let (session, key) = (&ctx.session_id, &idempotency_key);
                         let left = |this| copies.was_left(session, key, &input, this, cancel);
                         let words = (text, said.as_str(), asked);
-                        self.not_sent_by_a_copy(copies, ctx, &to, words, key, left)?;
+                        self.not_sent_by_a_copy(copies, ctx, &to, words, (key, cancel), left)?;
                     }
                     let from = &ctx.session_id;
                     again |= copies.may_be_out(from, &idempotency_key, &input);
@@ -1991,11 +2005,11 @@ impl DaemonTools {
         let begun = tried || copies.is_some_and(|copies| copies.announced(&idempotency_key));
         let on = copies.filter(|_| !begun);
         let on = on.and_then(|_| host.handed_over(cancel));
-        let on = on.as_ref().map(|on| (&host, on));
+        let on = on.as_ref().map(|on| (&host, on, cancel));
         if let Some(copies) = copies.filter(|_| !tried) {
             let asked = self.still_this_ones(copies, ctx, on)?;
             let (key, words) = (&idempotency_key, (text, said.as_str(), asked));
-            self.not_sent_by_a_copy(copies, ctx, &to, words, key, |_| Ok(false))?;
+            self.not_sent_by_a_copy(copies, ctx, &to, words, (key, cancel), |_| Ok(false))?;
         }
         {
             let content = sent_content(&to, text);

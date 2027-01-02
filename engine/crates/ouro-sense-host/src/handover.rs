@@ -11,6 +11,7 @@
 
 use super::*;
 use ouro_arc::HEARD_BY_EVERY_COPY;
+use ouro_core::Alive;
 
 /// The `transport_meta` key for where a sense reaches the chat, which its plugin on another
 /// machine can use ([`method::TAKE_OVER`]).
@@ -469,19 +470,25 @@ impl Host {
     /// Whether another copy answered `job`, asked just before its answer goes out. Waits for as
     /// long as one is on it.
     pub(super) fn taken_over(&self, job: &Job) -> bool {
+        self.taken_over_unless(job, &|| false).unwrap_or(false)
+    }
+
+    /// The same, or `None` when this host closed or `stops` said so before the other was done.
+    fn taken_over_unless(&self, job: &Job, stops: &dyn Fn() -> bool) -> Option<bool> {
         let Some(copies) = self.inner.copies.get().filter(|_| job.is_handed_over()) else {
-            return false;
+            return Some(false);
         };
+        let stops = || self.inner.closed.load(Ordering::SeqCst) || stops();
         if owed::is_owed_replay(&job.key) {
-            return self.owed_to_other(copies.as_ref(), job);
+            return self.owed_to_other(copies.as_ref(), job, &stops);
         }
         let chat = conv_key(&job.params.transport, &job.params.conversation_id);
         let looking = self.inner.looks.join(Looker::Chat(chat));
         loop {
             let look = looking.begin();
             match copies.still_mine(&job.key, job.left.is_some()) {
-                Say::Act => return false,
-                Say::Wait if self.inner.closed.load(Ordering::SeqCst) => return false,
+                Say::Act => return Some(false),
+                Say::Wait if stops() => return None,
                 Say::Wait => {
                     looking.end(look);
                     std::thread::sleep(YIELD_LOOK);
@@ -495,7 +502,7 @@ impl Host {
                         Level::Info,
                         &[("key", json!(job.key))],
                     );
-                    return true;
+                    return Some(true);
                 }
             }
         }
@@ -567,11 +574,16 @@ impl Host {
 
     /// Whether another copy is to answer, or answered, the owed message of `job`, asked just before
     /// its answer goes out.
-    pub(super) fn owed_to_other(&self, copies: &dyn Copies, job: &Job) -> bool {
+    fn owed_to_other(
+        &self,
+        copies: &dyn Copies,
+        job: &Job,
+        stops: &dyn Fn() -> bool,
+    ) -> Option<bool> {
         self.tell_and_hear(self.now());
         loop {
             match self.owed_to_me(copies, job) {
-                Say::Act => return false,
+                Say::Act => return Some(false),
                 Say::Done => {
                     self.answers_no_other(&job.key);
                     // What it was about to send isn't on its way after all.
@@ -588,9 +600,9 @@ impl Host {
                         Level::Info,
                         &[("key", json!(job.key))],
                     );
-                    return true;
+                    return Some(true);
                 }
-                Say::Wait if self.inner.closed.load(Ordering::SeqCst) => return false,
+                Say::Wait if stops() => return None,
                 Say::Wait => std::thread::sleep(YIELD_LOOK),
             }
         }
@@ -656,13 +668,16 @@ impl Host {
 
     /// Before the turn that answers `on` writes to somebody else: waits while another copy, which
     /// took the message over when this one went quiet, is at work on it. Whether that one finished
-    /// it, so that this turn has nothing left to tell anybody.
-    pub fn finished_elsewhere(&self, on: &HandedOver) -> bool {
-        let finished = self.taken_over(&on.0);
+    /// it, so that this turn has nothing left to tell anybody. `None` when the turn, which runs on
+    /// `token`, or this host was stopped first.
+    pub fn finished_elsewhere(&self, on: &HandedOver, token: &CancelToken) -> Option<bool> {
+        // However long the other takes, this turn isn't stuck.
+        let _open = token.alive_while(Alive::WaitingFor("your copy on another machine"));
+        let finished = self.taken_over_unless(&on.0, &|| token.is_cancelled())?;
         if !finished {
             self.answers_itself(&on.0.key);
         }
-        finished
+        Some(finished)
     }
 
     /// Whether the message `on` is still for this copy to answer, as far as it knows now.
