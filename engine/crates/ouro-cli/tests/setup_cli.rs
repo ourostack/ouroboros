@@ -269,7 +269,12 @@ fn nothing_is_changed_when_it_cannot_be_done_safely() {
     );
     home.agent("old", &json!({"runtimeVersion": "0.1.0"}));
     let v1 = home.run(&["setup", "--tool", "claude-code", "--agent", "old"]);
-    assert!(v1.err.contains("`ouro setup --agent old`"), "{}", v1.err);
+    assert!(
+        v1.err
+            .contains("`ouro setup --tool claude-code --agent old`"),
+        "{}",
+        v1.err
+    );
     let vague = home.run(&["setup", "--agent", "ada"]);
     assert_eq!(vague.exit, EXIT_USAGE, "{}", vague.err);
 }

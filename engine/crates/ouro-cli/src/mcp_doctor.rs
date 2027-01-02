@@ -344,15 +344,16 @@ impl Tried {
     }
 }
 
-/// A command ouro-v2 refuses for an agent on v1, whose own `ouro` has it. `None` for any other.
-pub(crate) fn refuse_v1(action: &str, root: &Path) -> Option<OutcomeBuilder> {
+/// The refusal of `action` for an agent on v1, whose own `ouro` does it when given `words`. `None`
+/// for any other agent.
+pub(crate) fn refuse_v1(action: &str, words: &str, root: &Path) -> Option<OutcomeBuilder> {
     ouro_update::runs_on_v1(root).then(|| {
         let agent = agent_word(root);
         failure(
             action,
             "runs_on_v1",
             format!("{agent} runs on v1, which `{TOOL_NAME} {action}` doesn't work with"),
-            format!("use v1's own command: `ouro {action} --agent {agent}`"),
+            format!("use v1's own command: `ouro {words} --agent {agent}`"),
         )
     })
 }
@@ -361,7 +362,7 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     let action = p.invoked_as.as_str();
     let root = daemon.bundle().root();
     let redactor = daemon.redactor();
-    if let Some(refusal) = refuse_v1(action, root) {
+    if let Some(refusal) = refuse_v1(action, action, root) {
         return finish(refusal, "", &redactor);
     }
     let needed: Vec<&str> = flag(p, REQUIRE_SENSE)

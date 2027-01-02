@@ -481,10 +481,10 @@ pub(crate) fn run(p: &Parsed, root: &Path) -> ExecResult {
             "name the agent with `--agent <name>`".into(),
         ));
     }
-    if let Some(refusal) = refuse_v1(SETUP, root) {
+    let asked = flag(p, "tool").unwrap_or_default();
+    if let Some(refusal) = refuse_v1(SETUP, &format!("{SETUP} --tool {asked}"), root) {
         return finish(refusal, "", &redactor);
     }
-    let asked = flag(p, "tool").unwrap_or_default();
     let tool = if asked == "codex" {
         Tool::Codex
     } else {
