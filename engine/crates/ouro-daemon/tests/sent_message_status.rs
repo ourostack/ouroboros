@@ -342,7 +342,7 @@ fn sent_message_status_uses_the_tool_receipt_and_distinguishes_running_completed
         name: Some("Receiver".into()),
     };
     sender_sense.handler().register_peer(contact(Some(url)));
-    let tools = DaemonTools::new(from.path().into(), sender_clock)
+    let tools = DaemonTools::new(from.path().into(), sender_clock.clone())
         .with_sense_host(Arc::new(Mutex::new(Some(sender_host.clone()))));
     let ctx = ToolContext {
         bundle_id: "sender".into(),
@@ -469,7 +469,8 @@ fn sent_message_status_uses_the_tool_receipt_and_distinguishes_running_completed
     assert_eq!(http, 409, "{error}");
     assert_eq!(error["error"]["code"], "message_status_unknown");
     let disconnected = ControlServer::start(
-        Arc::new(Daemon::open(from.path()).unwrap()),
+        // By the real clock the heartbeat would be long overdue and run at once.
+        Arc::new(Daemon::open(from.path()).unwrap().with_clock(sender_clock)),
         sender_model.clone(),
         None,
         ControlConfig::default(),
@@ -511,6 +512,8 @@ fn sent_message_status_uses_the_tool_receipt_and_distinguishes_running_completed
         unsupported.is_error && unsupported.content.contains("does not support"),
         "{unsupported:?}"
     );
+    // Long enough for a turn that a daemon here starts by itself to ask the model.
+    std::thread::sleep(Duration::from_secs(1));
     assert_eq!(sender_model.0.load(Ordering::SeqCst), 0);
     sender_sense.stop();
     sender_host.shutdown();
