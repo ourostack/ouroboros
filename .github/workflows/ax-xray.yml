@@ -18,6 +18,11 @@ on:
 permissions:
   contents: read
 
+# A newer commit stops its pull request's older run. Main, the merge queue and runs by hand each have a group of their own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # A stalled checkout is tried again; coverage.yml says why these numbers.
 env:
   GIT_HTTP_LOW_SPEED_LIMIT: 1000
