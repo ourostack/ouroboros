@@ -123,6 +123,16 @@ impl Host {
         Ok(vouches)
     }
 
+    /// Whether `session`'s turn answers the owner. A side turn may answer somebody other than who
+    /// last wrote, so it never does.
+    pub fn answers_owner(&self, session: &str) -> bool {
+        let asked = (!session.ends_with(ouro_core::waiting::BESIDE))
+            .then(|| self.asked_by(session, None, Trust::Family))
+            .flatten();
+        let friend = asked.and_then(|(_, p)| self.friend_at(&p, &p.sender_external_id));
+        friend.is_some_and(|f| self.inner.friends.owner().is_some_and(|o| o.id == f.id))
+    }
+
     /// Keeps the word of whoever `session`'s turn answers that `address` is with them, or with
     /// `take_back` forgets it. Says why not when it can't be theirs to give.
     pub fn vouch(&self, session: &str, address: &str, take_back: bool) -> Result<Vouched, String> {
