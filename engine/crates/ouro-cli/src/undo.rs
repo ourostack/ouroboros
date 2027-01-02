@@ -9,6 +9,7 @@ use crate::memory_cli::shell_word;
 use crate::minder::{self, Starter};
 use crate::{ExecResult, TOOL_NAME, failure};
 use ouro_arc::{ArcStore, format_iso8601_utc};
+use ouro_core::exec::OutputOnceEnded;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::Write;
@@ -542,7 +543,7 @@ fn set(bundle: &Path, asked: &Asked<'_>, now: u64) -> Result<Set, String> {
     // `-n` only reads the command, so it ends at once.
     let read = Command::new("/bin/sh")
         .args(["-n", "-c", asked.command])
-        .output()
+        .output_once_ended()
         .map_err(|e| format!("/bin/sh can't be run: {e}"))?;
     if asked.command.trim().is_empty() || !read.status.success() {
         // What the shell says repeats the command, which may hold a login.

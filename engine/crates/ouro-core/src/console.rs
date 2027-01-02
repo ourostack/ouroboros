@@ -43,6 +43,7 @@ pub fn before_cut(bytes: &[u8]) -> &[u8] {
 
 #[cfg(windows)]
 mod windows {
+    use crate::exec::OutputOnceEnded;
     use codepage_strings::Coding;
     use std::process::{Command, Stdio};
 
@@ -76,7 +77,7 @@ mod windows {
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .output()
+            .output_once_ended()
             .ok()?;
         let digits: Vec<u8> = said
             .stdout

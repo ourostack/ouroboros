@@ -8,8 +8,7 @@
 use super::{A2AKeyStore, KeyCustody, KeyStoreError, decode_seed_b64, encode_seed_b64};
 use ouro_core::macos_keychain as mac;
 pub use ouro_core::macos_keychain::Reply as ToolOutput;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -96,29 +95,11 @@ impl KeychainTool for SystemKeychainTool {
         args: &[&str],
         stdin: Option<&[u8]>,
     ) -> std::io::Result<ToolOutput> {
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            // A tool that exits without reading its input still reports why through its status.
-            match pipe.write_all(input) {
-                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e),
-                _ => {}
-            }
-        }
-        let out = child.wait_with_output()?;
-        Ok(ToolOutput {
-            code: out.status.code(),
-            stdout: Zeroizing::new(out.stdout),
-            stderr: out.stderr,
-        })
+        let mut tool = Command::new(program);
+        tool.args(args);
+        // The keychain runner shares the existing save budget, including input and output.
+        // A macOS-inherited pipe may lose an answer, but cannot hold a sense past that deadline.
+        mac::run(tool, stdin, std::time::Instant::now() + mac::SAVE_WAIT)
     }
 }
 

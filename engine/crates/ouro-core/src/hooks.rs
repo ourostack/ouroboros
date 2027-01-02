@@ -1111,6 +1111,8 @@ fn run_command(
             let _ = stdin.write_all(payload.as_bytes());
         });
     }
+    // The hook's deadline bounds the reader too, including a pipe inherited by an unrelated
+    // macOS process. Keep that bound here: hook output also has its own strict size limit.
     let stdout = read_pipe(child.stdout.take(), MAX_HOOK_OUTPUT_BYTES, true);
     let stderr = read_pipe(child.stderr.take(), MAX_HOOK_STDERR_BYTES, false);
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);

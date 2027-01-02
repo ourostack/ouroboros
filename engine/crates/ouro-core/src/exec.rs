@@ -83,64 +83,18 @@ pub trait OutputOnceEnded {
     /// unrelated process started at that moment can hold it open for as long as it lives. What
     /// something the program left running writes later is not read. Standard input is empty.
     fn output_once_ended(&mut self) -> std::io::Result<std::process::Output>;
-}
 
-impl OutputOnceEnded for std::process::Command {
-    #[cfg(not(unix))]
-    fn output_once_ended(&mut self) -> std::io::Result<std::process::Output> {
-        self.stdin(std::process::Stdio::null()).output()
-    }
-
+    /// Like [`Self::output_once_ended`], but a program still running after `limit` is ended, and
+    /// the error is `TimedOut`. With no time left it isn't started.
     #[cfg(unix)]
-    fn output_once_ended(&mut self) -> std::io::Result<std::process::Output> {
-        use std::os::{fd::OwnedFd, unix::net::UnixStream};
-        use std::process::Stdio;
-        let (mut out, its_out) = UnixStream::pair()?;
-        let (mut err, its_err) = UnixStream::pair()?;
-        out.set_nonblocking(true)?;
-        err.set_nonblocking(true)?;
-        self.stdin(Stdio::null())
-            .stdout(OwnedFd::from(its_out))
-            .stderr(OwnedFd::from(its_err));
-        let child = self.spawn();
-        // Lets go of the program's ends, which `self` would keep.
-        self.stdout(Stdio::null()).stderr(Stdio::null());
-        let mut child = child?;
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let mut pause = Duration::from_millis(1);
-        loop {
-            // Looked at before reading, so all the program wrote is there to read.
-            let ended = child.try_wait()?;
-            let before = stdout.len() + stderr.len();
-            read_waiting(&mut out, &mut stdout)?;
-            read_waiting(&mut err, &mut stderr)?;
-            if let Some(status) = ended {
-                return Ok(std::process::Output {
-                    status,
-                    stdout,
-                    stderr,
-                });
-            }
-            if stdout.len() + stderr.len() > before {
-                pause = Duration::from_millis(1);
-                continue;
-            }
-            std::thread::sleep(pause);
-            pause = (pause * 2).min(Duration::from_millis(10));
-        }
-    }
-}
+    fn output_within(&mut self, limit: Duration) -> std::io::Result<std::process::Output>;
 
-/// Adds what waits in `stream` to `kept`.
-#[cfg(unix)]
-fn read_waiting(
-    stream: &mut std::os::unix::net::UnixStream,
-    kept: &mut Vec<u8>,
-) -> std::io::Result<()> {
-    match std::io::Read::read_to_end(stream, kept) {
-        Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => Err(e),
-        _ => Ok(()),
-    }
+    /// Like [`Self::output_once_ended`], but streams stdout to `to` rather than keeping it in memory.
+    /// The returned output has empty stdout.
+    fn output_to_once_ended(
+        &mut self,
+        to: &mut dyn std::io::Write,
+    ) -> std::io::Result<std::process::Output>;
 }
 
 #[cfg(unix)]

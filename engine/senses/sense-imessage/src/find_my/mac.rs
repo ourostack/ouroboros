@@ -5,8 +5,10 @@ use accessibility::{AXAttribute, AXUIElement, AXUIElementAttributes, Error};
 use accessibility_sys::{kAXErrorCannotComplete, kAXErrorNoValue};
 use core_foundation::array::CFArray;
 use core_foundation::string::CFString;
+use ouro_sense_sdk::OutputOnceEnded;
 use std::cell::RefCell;
-use std::process::{Command, Output, Stdio};
+use std::io::ErrorKind;
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 /// How long one question to Find My waits for its answer, and `id` for its own. 5 s: Claude
@@ -150,29 +152,13 @@ fn walk<T: Thing>(windows: Vec<T>, late: &dyn Fn() -> bool) -> Result<Vec<(Shown
 
 /// What a program said, unless it takes longer than `limit`.
 fn output(program: &str, args: &[&str], limit: Duration) -> Result<Output, String> {
-    let slow = || format!("`{program}` took too long");
-    let failed = |e| format!("`{program}` didn't run: {e}");
-    if limit.is_zero() {
-        return Err(slow());
-    }
-    let began = Instant::now();
-    let mut child = Command::new(program)
+    Command::new(program)
         .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(failed)?;
-    while child.try_wait().map_err(failed)?.is_none() {
-        if began.elapsed() >= limit {
-            let _ = child.kill();
-            // On a Mac short of memory even its end can take a while.
-            std::thread::spawn(move || child.wait());
-            return Err(slow());
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    child.wait_with_output().map_err(failed)
+        .output_within(limit)
+        .map_err(|e| match e.kind() {
+            ErrorKind::TimedOut => format!("`{program}` took too long"),
+            _ => format!("`{program}` didn't run: {e}"),
+        })
 }
 
 fn run(program: &str, args: &[&str], limit: Duration) -> Result<String, String> {

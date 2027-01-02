@@ -15,13 +15,15 @@ pub const INPUTS: &[&str] = &[
 ];
 
 pub fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .current_dir(dir)
         .args(["--no-optional-locks", "--no-replace-objects"])
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()?;
+        .env("GIT_TERMINAL_PROMPT", "0");
+    // Both the build script and updater include this module. The runtime supplies its
+    // exit-based reader without making the build script depend on ouro-core.
+    let out = super::source_output(&mut command).ok()?;
     if !out.status.success() {
         return None;
     }

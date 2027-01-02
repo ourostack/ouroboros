@@ -380,6 +380,10 @@ impl Download {
     }
 
     fn download(&self, to: &Path) -> Result<(), String> {
+        self.download_with(to, &mut Command::new(program("curl")))
+    }
+
+    fn download_with(&self, to: &Path, curl: &mut Command) -> Result<(), String> {
         /// Held while downloading, so whoever comes next finds the file there.
         static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
         let _one = (ONE_AT_A_TIME.lock()).unwrap_or_else(PoisonError::into_inner);
@@ -404,22 +408,13 @@ impl Download {
                 .map_err(io)?;
             let have = file.seek(SeekFrom::End(0)).map_err(io)?.to_string();
             // A connection that brings nothing for a minute is dead: without this, curl waits on.
-            let mut curl = Command::new(program("curl"))
+            let out = curl
                 .args(["-fsSL", "--speed-limit", "1", "--speed-time", "60", "-C"])
                 .args([&have, &self.url])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| fail(format!("curl could not start: {e}")))?;
-            let copied = match curl.stdout.take() {
-                Some(mut bytes) => std::io::copy(&mut bytes, &mut file),
-                None => Ok(0),
-            }
+                .output_to_once_ended(&mut file)
+                .map_err(io)?;
             // On the disk before it gets its name, so losing power leaves no broken program.
-            .and_then(|_| file.sync_all());
-            let out = curl.wait_with_output().map_err(io)?;
-            copied.map_err(io)?;
+            file.sync_all().map_err(io)?;
             if !out.status.success() {
                 return Err(fail(String::from_utf8_lossy(&out.stderr).trim().into()));
             }
@@ -555,6 +550,53 @@ impl Download {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_ends_with_curl_not_an_inherited_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let destination = dir.path().join("download");
+        let holder = dir.path().join("holder");
+        let bytes = vec![b'x'; 300_000];
+        std::fs::write(&source, &bytes).unwrap();
+        let download = Download {
+            url: format!("file://{}", source.display()),
+            sha256: format!("{:x}", Sha256::digest(&bytes)),
+        };
+        let mut curl = Command::new("/bin/sh");
+        curl.args([
+            "-c",
+            "sleep 60 & echo $! > \"$1\"; shift; exec /usr/bin/curl \"$@\"",
+            "curl-with-inherited-output",
+        ])
+        .arg(&holder);
+        let to = destination.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(download.download_with(&to, &mut curl));
+        });
+        // A 20-second test watchdog, chosen for loaded GitHub Macs by the #5167 author on
+        // 2026-12-30; not a download limit. The writer deliberately outlives that budget.
+        let got = rx.recv_timeout(Duration::from_secs(20));
+        let pid = std::fs::read_to_string(&holder).unwrap();
+        let pid = pid.trim();
+        let alive = Command::new("/bin/kill")
+            .args(["-0", pid])
+            .status()
+            .unwrap();
+        Command::new("/bin/kill")
+            .args(["-KILL", pid])
+            .status()
+            .unwrap();
+        worker.join().unwrap();
+        assert!(alive.success(), "nothing held curl's output open");
+        assert!(
+            got.is_ok(),
+            "download waited for an inherited writer: {got:?}"
+        );
+        assert_eq!(got.unwrap(), Ok(()));
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+    }
 
     #[test]
     fn a_program_that_comes_in_an_archive_is_unpacked_whole_or_not_at_all() {

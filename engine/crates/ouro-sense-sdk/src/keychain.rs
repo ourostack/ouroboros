@@ -1,7 +1,7 @@
 //! A sense's own secrets in the login keychain, where `ouro-v2 senses --connect` saves them, so
 //! no job or file holds them.
 
-use ouro_core::exec::OutputOnceEnded;
+use crate::OutputOnceEnded;
 use ouro_core::macos_keychain as mac;
 use std::process::Command;
 use std::time::Instant;

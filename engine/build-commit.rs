@@ -43,6 +43,11 @@ mod code;
 #[path = "crates/ouro-cli/src/build_source.rs"]
 mod source;
 
+// Build-time only: the runtime updater supplies an exit-based reader for the shared source checks.
+fn source_output(command: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    command.output()
+}
+
 // A shallow boundary older than the common history doesn't affect the result. If either
 // divergent side ends early we cannot prove a negative.
 fn complete_range(commit: &str, tip: &str) -> bool {

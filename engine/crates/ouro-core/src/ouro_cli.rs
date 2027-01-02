@@ -71,6 +71,17 @@ pub fn output_for_stand_in(
     capture(cmd, input, stop, &mut None)
 }
 
+#[cfg(unix)]
+fn capture(
+    cmd: &mut Command,
+    input: Option<Zeroizing<Vec<u8>>>,
+    stop: &dyn Fn() -> bool,
+    partial: &mut Option<std::process::Output>,
+) -> std::io::Result<std::process::Output> {
+    crate::process::capture(cmd, input, stop, partial)
+}
+
+#[cfg(not(unix))]
 fn capture(
     cmd: &mut Command,
     input: Option<Zeroizing<Vec<u8>>>,

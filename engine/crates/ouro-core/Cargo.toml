@@ -34,6 +34,9 @@ codepage-strings = "1.0.2"
 # `event`: waiting on a socket without `unsafe`.
 rustix = { workspace = true, features = ["event"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [lints]
 workspace = true
 
@@ -44,3 +47,5 @@ path = "tests/main.rs"
 [dev-dependencies]
 jiff.workspace = true
 rusqlite.workspace = true
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "visit"] }
