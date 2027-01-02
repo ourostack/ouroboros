@@ -129,6 +129,11 @@ class LocalInstall(unittest.TestCase):
         self.git("switch", "--quiet", "-c", "topic")
         self.commit("unmerged")
         self.build()
+        # A new checkout has no packed refs. Waiting for that file, cargo compiled the engine again at every command (#6620).
+        self.assertFalse((self.src / ".git/packed-refs").exists())
+        again = subprocess.run(["cargo", "build", "--verbose", "--locked", "--bin", "ouro-v2", "--target-dir", self.target],
+                               check=True, cwd=self.src / "engine", env=self.env, capture_output=True, text=True)
+        self.assertIn("Fresh ouro-cli ", again.stderr)
         refusal = self.install()
         self.assertEqual(refusal.returncode, 1, refusal.stderr)
         self.assertIn("is not on origin/main", refusal.stderr)
