@@ -7183,9 +7183,22 @@ fn late_hold(destination: &str) {
     input["answer_to"]["conversation_id"] = json!(destination);
     let id = w.nora_hands_off_with(&Value::Null, input);
     let told = || {
-        let history = w.arc().session_history_blob("teams:conv-nora");
-        let history = history.unwrap().unwrap_or_default();
-        history.matches("A job you handed off stands still").count()
+        let history = w
+            .arc()
+            .session_history_blob("teams:conv-nora")
+            .unwrap()
+            .unwrap();
+        let messages: Vec<Message> = serde_json::from_str(&history).unwrap();
+        // Count the incoming notice, not the synthetic model's clipped echo of it.
+        messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| {
+                m.text()
+                    .matches("A job you handed off stands still")
+                    .count()
+            })
+            .sum::<usize>()
     };
     w.while_settling(|| {
         job.began.recv_timeout(Duration::from_secs(60)).unwrap();
@@ -7202,6 +7215,12 @@ fn late_hold(destination: &str) {
             w.teams.as_ref().unwrap().idle();
         }
         assert_eq!(told(), 1);
+        assert!(
+            w.teams()
+                .sent()
+                .iter()
+                .all(|p| p.conversation_id == "conv-nora")
+        );
         assert_eq!(w.trams_answer_to()["conversation_id"], destination);
         w.writes("nora", "conv-nora", "go on", Value::Null);
         assert_eq!(w.stands_still(&id), Value::Null);
