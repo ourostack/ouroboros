@@ -286,7 +286,7 @@ jobs:
     name: rust (${{ matrix.os }}${{ matrix.os != 'macos-latest' && format(', slice {0}', matrix.slice) || '' }})
     needs: changes
     if: needs.changes.outputs.engine == 'true' && needs.changes.outputs.at_once != 'true'
-    runs-on: &rust-runs-on ${{ github.event_name == 'merge_group' && matrix.os == 'ubuntu-latest' && 'ubuntu-26.04' || matrix.os }}
+    runs-on: &rust-runs-on ${{ github.event_name == 'merge_group' && (matrix.os == 'ubuntu-latest' && 'ubuntu-26.04' || matrix.os == 'windows-latest' && 'windows-2025') || matrix.os }}
     # A Mac took 41 minutes on 31 December, up from 33 the day before, and 45 stopped builds with no failed test.
     # 80 min: Claude 12-31, twice the usual time, so it stops only a job that hangs; measured.
     timeout-minutes: &rust-timeout-minutes ${{ matrix.os == 'macos-latest' && 80 || 30 }}
