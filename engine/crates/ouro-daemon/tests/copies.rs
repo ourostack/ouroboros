@@ -85,6 +85,8 @@ struct Model {
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
     /// Asked this, it calls [`LookUp`] before it answers.
     looks_up: Option<&'static str>,
+    /// What it says when it reads a chat once more at the end of a turn.
+    rereads: Option<&'static str>,
     /// What the next answer on any copy says, instead of words of its own; it takes it.
     says: Arc<Mutex<Option<String>>>,
     /// How the next answer on any copy goes; it takes it.
@@ -221,7 +223,10 @@ impl ModelExecutor for Model {
             let words = std::iter::once(Ok(ModelEvent::TextDelta(words)));
             return Ok(Box::new(words.chain(rest)));
         }
-        if let Some(words) = self.says.lock().unwrap().take() {
+        let reread = (self.rereads)
+            .filter(|_| last.is_some_and(crate::quiet_looks::is_look))
+            .map(|words| format!("{words} ({})", self.machine));
+        if let Some(words) = reread.or_else(|| self.says.lock().unwrap().take()) {
             let events = [
                 ModelEvent::TextDelta(words),
                 ModelEvent::Stop(StopReason::EndTurn),
@@ -331,6 +336,8 @@ struct World {
     /// The tool call the next model call on any copy makes; it takes it.
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
     /// What the copies' models look up first, and how often they did.
+    /// What a copy says when it reads a chat once more at the end of a turn.
+    rereads: Option<&'static str>,
     looks_up: Option<&'static str>,
     looked_up: Arc<AtomicUsize>,
     /// See [`Model::says`].
@@ -379,6 +386,7 @@ impl World {
             hang: Arc::default(),
             tool: Arc::default(),
             looks_up: None,
+            rereads: None,
             looked_up: Arc::default(),
             says: Arc::default(),
             breaks_off: Arc::default(),
@@ -535,6 +543,7 @@ impl World {
             hung: Mutex::default(),
             tool: Arc::clone(&self.tool),
             looks_up: self.looks_up,
+            rereads: self.rereads,
             says: Arc::clone(&self.says),
             breaks_off: Arc::clone(&self.breaks_off),
             refused: AtomicBool::new(false),
@@ -560,7 +569,7 @@ impl World {
                 telemetry: daemon.telemetry_sink(),
             })
         } else {
-            let build = match self.looks {
+            let build = match self.looks || self.rereads.is_some() {
                 true => ouro_daemon::build_sense_host,
                 false => build_sense_host,
             };
@@ -9255,6 +9264,47 @@ fn conversation_follows_the_guest_back_and_forth_without_copying_private_context
         assert!(!asked.contains(first), "{asked}");
         assert!(asked.contains("history may be missing"), "{asked}");
     }
+}
+
+/// A reread without the quotes took back what the turn had rightly answered from them (#6703).
+#[test]
+fn conversation_is_still_there_in_the_closing_reread_and_what_that_says_is_shared() {
+    let mut w = World::new();
+    w.rereads = Some("one more thing");
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let (here, there) = (w.teams_on(&a), w.teams_on(&b));
+    let personal = |tenant: &str| json!({"conversation_type":"personal","tenant_id":tenant});
+    a.copies.beat();
+    b.copies.beat();
+    let first = "the spare is blue";
+    next_in_chat(&w, &a, &here, first, personal("one"));
+    let said = here.sent.lock().unwrap().clone();
+    assert_eq!(said.len(), 2, "{said:?}");
+    a.copies.beat();
+    b.copies.beat();
+
+    next_in_chat(&w, &b, &there, "which spare?", personal("one"));
+    {
+        let asked = b.model.asked.lock().unwrap();
+        let [turn, reread] = &asked[..] else {
+            panic!("{} requests", asked.len());
+        };
+        assert!(crate::quiet_looks::is_look(reread.last.as_ref().unwrap()));
+        for asked in [turn, reread] {
+            let asked = format!("{:?}", asked.last.as_ref().unwrap().content);
+            assert_eq!(asked.matches(", them: ").count(), 1, "{asked}");
+            assert!(asked.contains(first), "{asked}");
+            assert!(said.iter().all(|words| asked.contains(words)), "{asked}");
+            assert!(!asked.contains("history may be missing"), "{asked}");
+        }
+    }
+    let saved = b.store.session_history_blob("teams:a:chat").unwrap();
+    assert!(!saved.unwrap().contains(first), "only the requests have it");
+
+    let visitor = next_in_chat(&w, &b, &there, "which spare then?", personal("two"));
+    assert!(visitor.contains("Your turn here is over"), "{visitor}");
+    assert!(!visitor.contains(first), "{visitor}");
+    assert!(!visitor.contains(&said[1]), "{visitor}");
 }
 
 #[test]

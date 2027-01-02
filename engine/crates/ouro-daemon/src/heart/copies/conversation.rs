@@ -12,6 +12,7 @@ use ouro_core::CancelToken;
 use ouro_core::telemetry::{NotesRead, NotesReadEnd};
 use ouro_core::{Message, Role, Trust};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+use ouro_sense_host::host::looked_at;
 use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
 use std::sync::TryLockError;
@@ -243,6 +244,7 @@ fn is_group(p: &InboundParams) -> bool {
 }
 
 struct Opening {
+    /// The person's message. A second look has none of its own, and has that of the turn before it.
     first: InboundParams,
     audience: String,
     joined: Vec<(String, InboundParams)>,
@@ -251,7 +253,12 @@ struct Opening {
 /// The host may gather a burst or pass a correction to the running turn. One message with
 /// a different or unknown audience rules out quoting the entire exchange, in either direction.
 fn opening(store: &ArcStore, key: &str) -> ouro_arc::Result<Option<Opening>> {
-    let Some(first) = inbound(store, key)? else {
+    let first = match looked_at(key) {
+        // The harness wrote it, for whoever could read that turn.
+        Some(before) => opening(store, before)?.map(|o| o.first),
+        None => inbound(store, key)?,
+    };
+    let Some(first) = first else {
         return Ok(None);
     };
     let Some(place) = audience(&first) else {
@@ -570,7 +577,10 @@ impl Copies {
         if turn.is_empty() || turn.iter().any(|m| m.removed.is_some()) {
             return Ok(None);
         }
+        // What a second look read again is told with the turn before it.
+        let look = looked_at(&t.key).is_some();
         let words = std::iter::once(&p)
+            .filter(|_| !look)
             .chain(joined.iter().map(|(_, p)| p))
             .flat_map(|p| &p.content_blocks)
             .filter_map(|block| match block {
@@ -583,7 +593,8 @@ impl Copies {
         let Some(answers) = replies(&self.store, &friends, &t.key, &p, &turn)? else {
             return Ok(None);
         };
-        if words.is_empty() || (t.went_out == Some(true) && answers.is_empty()) {
+        let said = !answers.is_empty();
+        if words.is_empty() && !(look && said) || (t.went_out == Some(true) && !said) {
             return Ok(None);
         }
         Ok(Some(Exchange {
@@ -1073,6 +1084,7 @@ impl Copies {
             }
             let at = format_iso8601_utc(exchange.at_ms);
             if here.is_empty()
+                && !exchange.person.is_empty()
                 && quoted_people.insert((&exchange.key, &exchange.from, &exchange.person))
             {
                 let who = exchange.from.as_ref();

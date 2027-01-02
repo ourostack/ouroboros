@@ -2014,7 +2014,12 @@ const LOOKS: &str = "#look";
 
 /// Whether the turn `key` is a second look at what a person wrote.
 pub fn is_look(key: &str) -> bool {
-    key.ends_with(LOOKS)
+    looked_at(key).is_some()
+}
+
+/// The turn that the second look `key` comes after.
+pub fn looked_at(key: &str) -> Option<&str> {
+    key.strip_suffix(LOOKS)
 }
 
 /// Where a second look's relay mark keeps the key of the message it starts at.
