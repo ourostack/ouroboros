@@ -1,0 +1,1 @@
+`ouro-v2 git install` brings a portable git to a Linux computer that has none, and `ouro-v2 git status` shows which git is in use. Neither needs Node.js. Every `ouro-v2` command and the daemon now use that git by themselves while the computer has no git of its own.

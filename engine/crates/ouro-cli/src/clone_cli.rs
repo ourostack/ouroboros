@@ -350,7 +350,7 @@ impl Coming {
                 "git_missing",
                 format!("git doesn't run on this computer ({why})"),
                 format!(
-                    "install git (on Linux, `ouro git install` brings one), then {}",
+                    "install git (on Linux, `{TOOL_NAME} git install` brings one), then {}",
                     self.once_more()
                 ),
             );

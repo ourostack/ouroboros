@@ -16,7 +16,7 @@ Each command is in one row, and the row says one of these:
 | Commands | What becomes of them | Notes |
 |---|---|---|
 | `status`, `doctor`, `up`, `down`, `restart`, `mind`, `cancel` | In ouro-v2 | |
-| `hatch`, `clone`, `migrate-arc` | In ouro-v2 | |
+| `hatch`, `clone`, `migrate-arc`, `git status`, `git install` | In ouro-v2 | |
 | `chat`, `run-turn`, `time-turns`, `sessions`, `memory search`, `approvals`, `obligations` | In ouro-v2 | |
 | `auth`, `models`, `senses`, `connect-messages`, `flight`, `peer-board` | In ouro-v2 | |
 | `mcp-serve`, `acp-serve`, `mcp list`, `mcp call`, `mcp updates` | In ouro-v2 | |
@@ -39,7 +39,7 @@ Each command is in one row, and the row says one of these:
 | `logs`, `logs prune` | Becomes `doctor` | Doctor says what is wrong. On a Mac the daemon's own output is in `state/daemon.log` in the agent's folder. |
 | `a2a serve`, `voice status` | Becomes `senses` | ouro-v2 runs a program of its own for each sense. |
 | `poke` | Becomes `run-turn` | ouro-v2 runs its own habits, so nothing outside wakes one. Send the agent a message instead. |
-| `ax`, `bundle`, `db`, `friction`, `memory`, `mcp` | Becomes `help` | Alone, these words list the commands under them. |
+| `ax`, `bundle`, `db`, `friction`, `git`, `memory`, `mcp` | Becomes `help` | Alone, these words list the commands under them. |
 
 ## Still to build in the Rust program
 
@@ -58,7 +58,6 @@ Each command is in one row, and the row says one of these:
 | `vault config`, `vault config set`, `vault config status`, `vault item`, `vault item list`, `vault item set`, `vault item get`, `vault item status` | To build | |
 | `friend`, `friend list`, `friend show`, `friend create`, `friend update`, `friend link`, `friend unlink`, `friend merge`, `friend dedupe`, `link` | To build | `link` is the older word for `friend link`. |
 | `habit`, `habit list`, `habit create` | To build | |
-| `git`, `git status`, `git install` | To build | `ouro-v2 clone` needs git, and sends people on Linux to `ouro git install` when it is missing. |
 | `sync` | To build | The agent syncs its own bundle as it runs. This does it at once, on request. |
 | `a2a`, `a2a message`, `a2a card`, `a2a identity`, `a2a onboard`, `a2a outbox`, `a2a outbox list`, `a2a outbox ack`, `a2a outbox resolve`, `a2a relay`, `a2a relay join`, `a2a relay leave` | To build | |
 | `desk`, `desk task`, `desk task list`, `desk task new`, `desk task done`, `desk task archive`, `desk task show`, `desk track`, `desk track new`, `desk track show` | To build | `ouro` already sends these to the Desk server of an agent on ouro-v2. |

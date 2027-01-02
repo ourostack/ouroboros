@@ -35,6 +35,7 @@ mod doctor_tools;
 mod early_end;
 mod first_backup;
 mod flight_cli;
+mod git_cli;
 mod hatch;
 mod launchd_check;
 mod mcp_cli;
@@ -66,6 +67,8 @@ mod time_turns;
 mod tryout;
 mod undo;
 pub mod updater;
+#[cfg(target_os = "linux")]
+pub use git_cli::begin_again_with_git;
 #[cfg(unix)]
 pub use messages_door::messages_door;
 
@@ -344,6 +347,33 @@ const COMMANDS: &[Command] = &[
             "vault_unusable",
         ],
         example: "ouro-v2 clone https://github.com/you/ada.ouro.git",
+    },
+    Command {
+        name: "git status",
+        aliases: &[],
+        summary: "Show which git Ouro uses to bring an agent here and sync it: this computer's own, or the portable one `git install` brings",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[],
+        refusals: &[],
+        example: "ouro-v2 git status",
+    },
+    Command {
+        name: "git install",
+        aliases: &[],
+        summary: "Bring a portable git to a Linux computer that has none, into ~/.ouro-cli/tools. Ouro uses it only while the computer has no git of its own",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[Flag::bool_opt(
+            "force",
+            "Download it again and replace the one that is there",
+        )],
+        refusals: &["git_install_failed", "no_home", "no_portable_git"],
+        example: "ouro-v2 git install",
     },
     Command {
         name: "up",
@@ -6042,6 +6072,13 @@ fn execute(
     // Its bundle isn't here yet.
     if p.command == "clone" {
         return clone_cli::run(p);
+    }
+    // For this computer, not an agent.
+    if p.command == "git status" {
+        return Ok(git_cli::status());
+    }
+    if p.command == "git install" {
+        return Ok(git_cli::install(p));
     }
 
     // The reader serves every agent on the Mac: no bundle needed.
