@@ -746,6 +746,9 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
+# The tests your branch adds or edits, many times at once on this machine, to find those that fail by chance
+python3 tools/repeat_tests.py
+
 # Deterministic fault-injection simulator (16 seeds default; 400 seeds for the full matrix)
 OURO_SIM_SEEDS=400 cargo test -p ouro-sim --locked
 # Replay any single seed deterministically:

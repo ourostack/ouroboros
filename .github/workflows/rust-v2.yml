@@ -563,6 +563,10 @@ jobs:
         if: steps.mine.outputs.engine != 'false'
         run: python3 tools/test_trim_cargo_cache.py
 
+      - name: Check what runs new and edited tests many times
+        if: steps.mine.outputs.engine != 'false'
+        run: python3 tools/test_repeat_tests.py
+
       - name: Check a local install and a running daemon across builds
         if: steps.mine.outputs.engine != 'false'
         run: python3 -u tools/test_v2_install.py -v
