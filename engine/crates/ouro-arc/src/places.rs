@@ -237,23 +237,23 @@ impl ArcStore {
         })
     }
 
-    /// The lines of the diary and the notes in `bundle_root` that this machine wrote from a place
-    /// that `is_held`, each trimmed. One whose place can't be read counts as held.
-    pub fn lines_from(
-        &self,
-        bundle_root: &Path,
-        is_held: impl Fn(&Place) -> bool,
-    ) -> Result<HashSet<String>> {
+    /// The lines of the diary and the notes in `bundle_root`, each trimmed, with the place this
+    /// machine wrote it from: `None` when that can't be read.
+    pub fn line_places(&self, bundle_root: &Path) -> Result<Vec<(String, Option<Place>)>> {
         self.read_transaction(|tx| {
-            let Some(machine) = remembered(tx)? else {
-                return Ok(HashSet::new());
-            };
-            let mut held = crate::fts::desk_lines(bundle_root);
-            held.retain(|line| {
-                let source = tx.source_at(&line_key(&machine, line));
-                source.map_or(true, |source| is_held(&source.place))
+            let machine = remembered(tx)?;
+            let lines = crate::fts::desk_lines(bundle_root).into_iter();
+            let placed = lines.map(|line| {
+                let place = match &machine {
+                    Some(machine) => {
+                        let source = tx.source_at(&line_key(machine, &line));
+                        source.ok().map(|source| source.place)
+                    }
+                    None => Some(Place::Unknown),
+                };
+                (line, place)
             });
-            Ok(held)
+            Ok(placed.collect())
         })
     }
 
