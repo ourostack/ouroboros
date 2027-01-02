@@ -1,6 +1,6 @@
 //! Live `/models` discovery with a bounded TTL cache and per-field static fallback.
 
-use crate::chat::OpenAiCompatConfig;
+use crate::minimax;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
     anthropic_effort, anthropic_effort_levels, openai_effort, retry_after_hint_ms, send_checked,
@@ -238,8 +238,8 @@ pub fn effort_taken(provider: &str, model: &str, asked: Effort) -> Result<String
             let listed = listings().lock().unwrap_or_else(|e| e.into_inner());
             return copilot_effort(&listed, model, asked);
         }
-        "minimax" if !OpenAiCompatConfig::minimax("", None).send_reasoning_effort => None,
-        "openai" | "openai-compat" | "openai-codex" | "minimax" => {
+        "minimax" => minimax::effort(asked, model),
+        "openai" | "openai-compat" | "openai-codex" => {
             model_supports_effort(model).then(|| openai_effort(asked, model))
         }
         _ => match anthropic_effort_levels(model) {

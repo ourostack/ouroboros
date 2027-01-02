@@ -54,7 +54,8 @@ pub struct OpenAiCompatConfig {
     pub api_key: String,
     pub extra_headers: Vec<(String, String)>,
     pub max_tokens_field: MaxTokensField,
-    /// Send `reasoning_effort` when the request asks for thinking.
+    /// Send `reasoning_effort` when the request asks for thinking. MiniMax's goes by its model
+    /// instead (`minimax::effort`).
     pub send_reasoning_effort: bool,
     /// Send and read what only MiniMax does (see `minimax.rs`).
     pub minimax: bool,
@@ -196,8 +197,10 @@ impl ModelExecutor for OpenAiCompatibleProvider {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        let effort = if self.config.send_reasoning_effort {
-            resolved_openai_effort(request).map(str::to_string)
+        let effort = if self.config.minimax {
+            (request.effort).and_then(|asked| minimax::effort(asked, &request.model))
+        } else if self.config.send_reasoning_effort {
+            resolved_openai_effort(request)
         } else {
             None
         };
@@ -206,7 +209,7 @@ impl ModelExecutor for OpenAiCompatibleProvider {
         let headers = self.auth_headers();
         let options = ChatOptions {
             max_tokens_field: self.config.max_tokens_field,
-            reasoning_effort: effort,
+            reasoning_effort: effort.map(str::to_string),
             max_output_tokens_limit: None,
         };
         if !self.config.minimax {

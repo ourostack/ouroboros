@@ -4,10 +4,11 @@
 
 use crate::common::*;
 use ouro_core::exec::{
-    CancelToken, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelResponse, StopReason,
-    collect_response,
+    CancelToken, Effort, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelResponse,
+    StopReason, ThinkingConfig, collect_response,
 };
 use ouro_core::message::{ContentBlock, Message};
+use ouro_providers::catalog::{NoEffort, effort_taken};
 use ouro_providers::{FakeResponse, FakeTransport, OpenAiCompatConfig, OpenAiCompatibleProvider};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -435,4 +436,45 @@ fn a_minimax_call_is_recorded_with_what_it_used() {
     assert_eq!(calls[0].response_id.as_deref(), Some("made-up"));
     let usage = calls[0].usage.unwrap();
     assert_eq!((usage.input_tokens, usage.output_tokens), (17, 3));
+}
+
+/// Its levels: <https://platform.minimax.io/docs/guides/text-models-matrix.md>, 2 January 2027.
+#[test]
+fn minimax_is_sent_the_effort_it_takes() {
+    let sent = |model: &str, effort: Option<Effort>| {
+        let t = Arc::new(FakeTransport::new());
+        t.push(FakeResponse::sse(&stream(&pieces("Hi.", 9), "stop")));
+        let mut r = req(model);
+        r.effort = effort;
+        r.thinking = Some(ThinkingConfig {
+            adaptive: true,
+            budget_tokens: None,
+        });
+        events(&minimax(&t), &r);
+        t.last_request().unwrap().body_json().unwrap()
+    };
+    for asked in ["low", "medium", "high", "xhigh", "max"] {
+        let effort = Effort::parse(asked).unwrap();
+        for model in [
+            "MiniMax-M3.1-Flash",
+            "MiniMax-M4",
+            "MiniMax-M4-Highspeed",
+            "minimax-m4",
+        ] {
+            let body = sent(model, Some(effort));
+            assert_eq!(body["reasoning_effort"], asked, "{model}");
+            let told = effort_taken("minimax", model, effort);
+            assert_eq!(told.as_deref(), Ok(asked), "{model}");
+        }
+        // M3 thinks or doesn't. What the others take, nobody has looked up.
+        for model in ["MiniMax-M3", "MiniMax-M2.5", "MiniMax-M4.5", "MiniMax-M9"] {
+            assert_eq!(sent(model, Some(effort)), sent(model, None), "{model}");
+            let told = effort_taken("minimax", model, effort);
+            assert_eq!(told, Err(NoEffort::NoSetting), "{model}");
+        }
+    }
+    // Nobody asked, so the model keeps its own default, as `set_effort` says.
+    for model in ["MiniMax-M3.1-Flash", "MiniMax-M3"] {
+        assert!(sent(model, None).get("reasoning_effort").is_none());
+    }
 }
