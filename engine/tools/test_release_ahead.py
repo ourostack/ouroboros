@@ -508,6 +508,14 @@ class Workflow(unittest.TestCase):
             places += re.findall(r"CARGO_HOME=(\S+)\"", text)
         self.assertEqual(places, [r.LIBRARIES] * 4)
 
+    def test_each_mac_knows_when_its_time_is_up_before_it_builds(self):
+        """Without it every round fails. A second `steps:` in the job, which GitHub refuses, would leave it out as well."""
+        with open(os.path.join(HERE, "../../.github/workflows", r.MACS)) as file:
+            job = file.read().split("\n  ahead:\n")[1]
+        self.assertEqual(job.count("\n    steps:\n"), 1)
+        before = job.split("\n    steps:\n")[1].split("release_ahead.py\" round")[0]
+        self.assertRegex(before, r'echo "LAST_START=.*>> "\$GITHUB_ENV"')
+
     def test_every_python_reads_the_folder_where_the_workflows_put_it(self):
         """Python 3.12.3 refuses a folder that comes after options, and newer ones don't. So it's the order that is checked, and then
         what this Python makes of it. It cost the first landing that had everything built ahead its release (1 January 2027)."""
