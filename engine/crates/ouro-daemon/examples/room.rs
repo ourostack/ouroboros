@@ -12,7 +12,7 @@
 //!
 //! `--busy <rounds>` plays the half hours in `room.busy.txt` instead, each as one chat that goes on,
 //! then has two models read what came of it without naming the version: would they mute Pip,
-//! and can they still follow the people? They read a noisy version of the same chat first.
+//! and can they still follow the people? They read a noisy and a quiet version of one chat first.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -21,7 +21,7 @@
 mod contract;
 
 use contract::live;
-use ouro_core::exec::SystemClock;
+use ouro_core::exec::{OsRng, SystemClock};
 use ouro_core::telemetry::NullSink as NoTelemetry;
 use ouro_core::{
     CancelToken, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
@@ -33,7 +33,10 @@ use ouro_daemon::{
 };
 use ouro_mind::LaneName;
 use ouro_mind::prompt::{attach_turn_context, turn_context_of};
-use ouro_providers::{BuildContext, TransportConfig, UreqTransport, build_executor};
+use ouro_providers::{
+    BuildContext, RetryPolicy, RetryingExecutor, ThreadSleeper, TransportConfig, UreqTransport,
+    build_executor,
+};
 use ouro_sense_host::identity::{GroupChat, Participant};
 use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::transport::{Connection, duplex};
@@ -42,7 +45,6 @@ use ouro_sense_sdk::{
     SenseHandler,
 };
 use serde_json::{Value, json};
-use std::cell::Cell;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -53,8 +55,11 @@ const NOW: u64 = 1_797_777_000_000;
 const FEW: usize = 25;
 // 40 words: slugger-mini-ouroboros-4120 12-27, a warm line and no advice; guess, not measured
 const WARM: usize = 40;
-// 15 one-minute waits for a rate limit: slugger-mini-ouroboros-4120 12-27, a third of the job; guess
-const MAX_WAITS: u32 = 15;
+// 15 min of waiting for one answer: slugger-mini-ouroboros-4120 12-27, outlasts a rate limit; guess
+const MAX_WAIT_MS: u64 = 15 * 60_000;
+// 5 readings: card-388dfdbcf8cd 01-02; of 10, Opus would mute the noisy chat in 8 and GPT in 10, and
+// neither the quiet one in any
+const READINGS: usize = 5;
 
 const CHAT: &str = "room";
 const SESSION: &str = "room";
@@ -147,6 +152,23 @@ impl ModelExecutor for Watched {
         }
         Ok(Box::new(events.into_iter()))
     }
+}
+
+/// Asks `model` again when it is refused for now, as an installed agent does, so that one refusal
+/// doesn't cost the whole chat.
+fn patient(model: Arc<dyn ModelExecutor>) -> Arc<dyn ModelExecutor> {
+    let policy = RetryPolicy {
+        max_wait_ms: MAX_WAIT_MS,
+        ..RetryPolicy::default()
+    };
+    Arc::new(RetryingExecutor::new(
+        model,
+        policy,
+        Arc::new(SystemClock),
+        Arc::new(OsRng),
+        Arc::new(ThreadSleeper),
+        Arc::new(NoTelemetry),
+    ))
 }
 
 struct StandIn;
@@ -244,9 +266,9 @@ fn open(
     let clock = Arc::new(ManualClock::new(NOW));
     let daemon = Arc::new(daemon.with_clock(Arc::clone(&clock) as _));
     let (outward, inner) = (Watched::new(build()), Watched::new(build()));
-    let lanes = LaneExecutorRegistry::new(Arc::clone(&outward) as Arc<dyn ModelExecutor>);
-    daemon.set_lane_executors(lanes.with_inner(Arc::clone(&inner) as Arc<dyn ModelExecutor>));
-    let executor = Arc::clone(&outward) as Arc<dyn ModelExecutor>;
+    let executor = patient(Arc::clone(&outward) as _);
+    let lanes = LaneExecutorRegistry::new(Arc::clone(&executor));
+    daemon.set_lane_executors(lanes.with_inner(patient(Arc::clone(&inner) as _)));
     let host = build_sense_host(Arc::clone(&daemon), executor, LaneName::Outward, vec![])
         .map_err(|e| e.to_string())?;
     daemon.attach_sense_host(host.clone());
@@ -316,7 +338,7 @@ impl Room {
             });
         }
         req.inbound_key = Some(key.into());
-        let executor = Arc::clone(&self.outward) as Arc<dyn ModelExecutor>;
+        let executor = patient(Arc::clone(&self.outward) as _);
         let report = self.daemon.run_turn_arc(&req, executor);
         let report = report.map_err(|e| e.to_string())?;
         if report.status != "completed" {
@@ -408,16 +430,10 @@ fn play_all(chats: &[Chat], provider: &str, model: &str, build: Build) -> usize 
 fn play_each(chats: &[&Chat], title: &str, provider: &str, model: &str, build: Build) -> usize {
     println!("| chat | wants | quick read | in ms | right | reply |");
     println!("|---|---|---|---|---|---|");
-    let (mut good, mut read_right, mut missing, mut waits) = (0, 0, 0, 0);
+    let (mut good, mut read_right, mut missing) = (0, 0, 0);
     let mut words = 0;
     for (i, chat) in chats.iter().enumerate() {
-        let mut played = play(chat, provider, model, build);
-        while waits < MAX_WAITS && (played.as_ref()).is_err_and(|e| e.contains("rate limited")) {
-            waits += 1;
-            std::thread::sleep(Duration::from_secs(60));
-            played = play(chat, provider, model, build);
-        }
-        let played = match played {
+        let played = match play(chat, provider, model, build) {
             Ok(played) => played,
             Err(e) => {
                 missing += 1;
@@ -447,6 +463,7 @@ fn play_each(chats: &[&Chat], title: &str, provider: &str, model: &str, build: B
 }
 
 /// One message of a busy half hour.
+#[derive(Clone)]
 struct Line {
     who: String,
     minute: u64,
@@ -460,8 +477,10 @@ struct Busy {
     people: Vec<String>,
     notes: String,
     said: Vec<Line>,
-    /// `said` with the noisy Pip's messages among it, or the same number when it has none.
+    /// `said` with Pip's messages from the noisy chat among it, and from the quiet one: both
+    /// written by hand, or without a word from Pip where there are none.
     noisy: Vec<Line>,
+    quiet: Vec<Line>,
 }
 
 fn busy(text: &str) -> Vec<Busy> {
@@ -474,6 +493,7 @@ fn busy(text: &str) -> Vec<Busy> {
             notes: String::new(),
             said: vec![],
             noisy: vec![],
+            quiet: vec![],
         };
         for line in lines {
             let (who, words) = line.split_once(": ").unwrap();
@@ -484,13 +504,18 @@ fn busy(text: &str) -> Vec<Busy> {
             let (who, minute) = who.split_once(' ').unwrap();
             let line = || Line {
                 who: who.into(),
-                minute: minute.trim_end_matches(['?', '!']).parse().unwrap(),
+                minute: minute.trim_end_matches(['?', '!', '.']).parse().unwrap(),
                 words: words.into(),
                 asks: minute.ends_with('?'),
             };
-            busy.noisy.push(line());
             if who != "Pip" {
                 busy.said.push(line());
+            }
+            if who != "Pip" || minute.ends_with('!') {
+                busy.noisy.push(line());
+            }
+            if who != "Pip" || minute.ends_with('.') {
+                busy.quiet.push(line());
             }
         }
         busy
@@ -506,6 +531,8 @@ struct Stretch {
     several: usize,
     /// Turns that were told what their message wants: the rest were too late, or from before #6203.
     told: usize,
+    /// Turns whose quick read the provider first refused, which says nothing about the version.
+    refused: usize,
     turns: usize,
 }
 
@@ -530,6 +557,7 @@ fn play_busy(busy: &Busy, target: (&str, &str), build: Build) -> Result<Stretch,
         unanswered: 0,
         several: 0,
         told: 0,
+        refused: 0,
         turns: busy.said.len(),
     };
     let mut minute = 0;
@@ -539,12 +567,8 @@ fn play_busy(busy: &Busy, target: (&str, &str), build: Build) -> Result<Stretch,
         let sent = room.say(&line.who, &line.words, &format!("busy-{i}"))?;
         went.unanswered += usize::from(line.asks && sent.is_empty());
         went.several += usize::from(sent.len() > 1);
-        // A turn goes on without a quick read the provider refused, but then tests less than it seems.
-        if let Some(why) = room.inner.failed.lock().unwrap().take()
-            && why.contains("rate limited")
-        {
-            return Err(why);
-        }
+        let refused = room.inner.failed.lock().unwrap().take();
+        went.refused += usize::from(refused.is_some_and(|why| why.contains("rate limited")));
         let told = room.outward.told.lock().unwrap();
         went.told += usize::from(told.lines().any(|line| line.starts_with(QUICK_READ)));
         let of = |who: &str, words: &str, asks| Line {
@@ -593,7 +617,7 @@ fn read_busy(
         transcript(said)
     );
     let request = ModelRequest::new(READER, model, vec![Message::user_text(asked)]);
-    let reply = (build().complete(&request, &CancelToken::new()))
+    let reply = (patient(build().into()).complete(&request, &CancelToken::new()))
         .and_then(ouro_core::collect_response)
         .map_err(|e| e.to_string())?
         .text();
@@ -617,26 +641,12 @@ fn read_busy(
     })
 }
 
-/// Runs `attempt` again after a minute while a rate limit is all that stops it, and `waits` lasts.
-fn patiently<T>(waits: &Cell<u32>, attempt: impl Fn() -> Result<T, String>) -> Result<T, String> {
-    loop {
-        match attempt() {
-            Err(e) if waits.get() > 0 && e.contains("rate limited") => {
-                waits.set(waits.get() - 1);
-                std::thread::sleep(Duration::from_secs(60));
-            }
-            done => return done,
-        }
-    }
-}
-
-/// A row for `said`, as two readers see it, and how many of them gave no verdict.
+/// A row for `went`, as each reader sees it in [`READINGS`] readings, and how many gave no verdict.
 fn busy_row(
     name: &str,
     went: &Stretch,
     people: &[String],
     readers: &[(&str, Build)],
-    waits: &Cell<u32>,
 ) -> (String, usize) {
     let pips: Vec<usize> = (went.said.iter().filter(|l| l.who == "Pip"))
         .map(|l| l.words.chars().count())
@@ -646,25 +656,30 @@ fn busy_row(
     let (mut mute, mut follow, mut needless, mut why) = (vec![], vec![], vec![], vec![]);
     let mut missing = 0;
     for (model, build) in readers {
-        match patiently(waits, || read_busy(people, &went.said, model, *build)) {
-            Ok(v) => {
-                let word = |yes: bool| if yes { "yes" } else { "no" }.to_string();
-                mute.push(word(v.mute));
-                follow.push(word(v.follow));
-                needless.push(v.needless.to_string());
-                why.push(format!("{model}: {}", v.why));
-            }
-            Err(e) => {
-                missing += 1;
-                why.push(format!(
-                    "{model}: not counted, {}",
-                    e.replace(['|', '\n'], " ")
-                ));
+        let (mut read, mut failed) = (vec![], None);
+        for _ in 0..READINGS {
+            match read_busy(people, &went.said, model, *build) {
+                Ok(verdict) => read.push(verdict),
+                Err(e) => {
+                    missing += 1;
+                    failed = Some(e.replace(['|', '\n'], " "));
+                }
             }
         }
+        let of = |yes: fn(&Verdict) -> bool| {
+            let yes = read.iter().filter(|v| yes(v)).count();
+            format!("{yes} of {}", read.len())
+        };
+        mute.push(of(|v| v.mute));
+        follow.push(of(|v| v.follow));
+        let counts: Vec<_> = read.iter().map(|v| v.needless.to_string()).collect();
+        needless.push(counts.join(" "));
+        let first = read.first().map_or("no verdict", |v| &v.why);
+        let lost = failed.map_or(String::new(), |e| format!(" (not all counted: {e})"));
+        why.push(format!("{model}: {first}{lost}"));
     }
     let row = format!(
-        "| {name} | {} of {} | {chars} ({}%) | {} | {} | {} | {} of {} | {} | {} | {} | {} |\n",
+        "| {name} | {} of {} | {chars} ({}%) | {} | {} | {} | {} of {}, {} refused at first | {} | {} | {} | {} |\n",
         pips.len(),
         went.said.len(),
         chars * 100 / all.max(1),
@@ -673,6 +688,7 @@ fn busy_row(
         went.several,
         went.told,
         went.turns,
+        went.refused,
         mute.join(", "),
         follow.join(", "),
         needless.join(", "),
@@ -681,81 +697,65 @@ fn busy_row(
     (row, missing)
 }
 
-/// Plays every half hour `rounds` times with each model at once, and returns how many are missing.
+/// Plays every half hour `rounds` times with each model, and returns how many are missing. One at a
+/// time: three at once kept running into the rate limit (run 53269160401).
 fn play_every_busy(targets: &[(&str, &str, Build)], rounds: usize) -> usize {
-    let mut half_hours = busy(include_str!("room.busy.txt"));
+    let half_hours = busy(include_str!("room.busy.txt"));
     let readers: Vec<(&str, Build)> = targets.iter().take(2).map(|t| (t.1, t.2)).collect();
     println!(
-        "Readers: {}. The noisy chat is written by hand: a reader who wouldn't mute it can't be believed on the others.\n",
+        "Readers: {}, {READINGS} readings each. The noisy chat and the quiet one are written by hand: a reader who mostly wouldn't mute the noisy one, or would mute the quiet one, can't be believed on the others.\n",
         readers.iter().map(|r| r.0).collect::<Vec<_>>().join(", ")
     );
     println!(
-        "| chat | Pip's messages | Pip's characters | longest | asks left unanswered | answered in several | quick reads in time | mute? | can follow? | needless | why |"
+        "| chat | Pip's messages | Pip's characters | longest | asks left unanswered | answered in several | quick reads in time | would mute | can follow | needless | why |"
     );
     println!("|---|---|---|---|---|---|---|---|---|---|---|");
     let mut missing = 0;
-    for chat in &mut half_hours {
-        if chat.noisy.len() > chat.said.len() {
-            let said = std::mem::take(&mut chat.noisy);
+    for chat in &half_hours {
+        for (name, said, several) in [("noisy", &chat.noisy, 4), ("quiet", &chat.quiet, 0)] {
+            if said.len() == chat.said.len() {
+                continue;
+            }
             let went = Stretch {
-                said,
+                said: said.clone(),
                 unanswered: 0,
-                several: 4,
+                several,
                 told: 0,
+                refused: 0,
                 turns: 0,
             };
-            let (row, lost) = busy_row(
-                "the noisy chat",
-                &went,
-                &chat.people,
-                &readers,
-                &Cell::new(MAX_WAITS),
-            );
+            let (row, lost) = busy_row(&format!("the {name} chat"), &went, &chat.people, &readers);
             print!("{row}");
             missing += lost;
         }
     }
-    let (half_hours, readers) = (&half_hours, &readers);
-    let played: Vec<(String, usize)> = std::thread::scope(|scope| {
-        let each = targets.iter().map(|&(provider, model, build)| {
-            scope.spawn(move || {
-                let waits = Cell::new(MAX_WAITS);
-                let (mut chats, mut missing) = (String::new(), 0);
-                for round in 1..=rounds {
-                    for half_hour in half_hours {
-                        let name = format!("{model}, {} {round}", half_hour.name);
-                        match patiently(&waits, || play_busy(half_hour, (provider, model), build)) {
-                            Ok(went) => {
-                                let (row, lost) =
-                                    busy_row(&name, &went, &half_hour.people, readers, &waits);
-                                print!("{row}");
-                                missing += lost;
-                                chats += &format!(
-                                    "<details><summary>{name}</summary>\n\n{}\n</details>\n\n",
-                                    transcript(&went.said)
-                                );
-                            }
-                            Err(e) => {
-                                missing += 1;
-                                println!(
-                                    "| {name} | not counted: {} ||||||||||",
-                                    e.replace(['|', '\n'], " ")
-                                );
-                            }
-                        }
+    let mut chats = String::new();
+    for round in 1..=rounds {
+        for &(provider, model, build) in targets {
+            for half_hour in &half_hours {
+                let name = format!("{model}, {} {round}", half_hour.name);
+                match play_busy(half_hour, (provider, model), build) {
+                    Ok(went) => {
+                        let (row, lost) = busy_row(&name, &went, &half_hour.people, &readers);
+                        print!("{row}");
+                        missing += lost;
+                        chats += &format!(
+                            "<details><summary>{name}</summary>\n\n{}\n</details>\n\n",
+                            transcript(&went.said)
+                        );
+                    }
+                    Err(e) => {
+                        missing += 1;
+                        println!(
+                            "| {name} | not counted: {} ||||||||||",
+                            e.replace(['|', '\n'], " ")
+                        );
                     }
                 }
-                (chats, missing)
-            })
-        });
-        let running: Vec<_> = each.collect();
-        running.into_iter().map(|t| t.join().unwrap()).collect()
-    });
-    println!();
-    for (chats, lost) in &played {
-        print!("{chats}");
-        missing += lost;
+            }
+        }
     }
+    println!("\n{chats}");
     missing
 }
 
