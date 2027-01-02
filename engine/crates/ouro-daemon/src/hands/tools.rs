@@ -1177,7 +1177,12 @@ impl DaemonTools {
 
     /// `open_folder`: opens a folder of the bundle to one chat's guests, closes it, or says which
     /// are open.
-    fn open_folder(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn open_folder(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         if ctx.trust < Trust::Family {
             return Err(format!(
                 "`open_folder` decides what a chat may see, which needs Family trust; effective trust is {:?}. Fix: have the owner ask in their own chat.",
@@ -1254,6 +1259,7 @@ impl DaemonTools {
             }
         }
         let (folder, now) = place.open(folder, &chat, open, self.clock.now_ms())?;
+        cancel.acted();
         let mut ended = String::new();
         if let Some(jobs) = self.jobs.as_ref().filter(|_| !open) {
             let (stopped, left) = jobs.stop_guests(&chat).map_err(|e| {
@@ -3553,7 +3559,7 @@ impl ToolExecutor for DaemonTools {
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "family_request" => self.family_request(&call.input, ctx),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
-            "open_folder" => self.open_folder(&call.input, ctx),
+            "open_folder" => self.open_folder(&call.input, ctx, cancel),
             "peek_session" => self.peek_session(&call.input, &call.id, ctx, cancel),
             "whereabouts" => self.whereabouts(call, ctx, cancel),
             "mail_sender" => self.mail_sender(&call.input, ctx),
@@ -3565,9 +3571,14 @@ impl ToolExecutor for DaemonTools {
                 ctx.session_id
             )),
         };
-        match result {
+        let outcome = match result {
             Ok(text) => ToolOutcome::ok(text),
             Err(text) => ToolOutcome::error(text),
+        };
+        if call.name == "open_folder" {
+            outcome.with_tracked_activity()
+        } else {
+            outcome
         }
     }
 }

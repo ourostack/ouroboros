@@ -29,6 +29,7 @@ fn older_call_rows_stay_unknown_and_turn_activity_survives_call_updates() {
         "ALTER TABLE model_calls DROP COLUMN turn_id;
          ALTER TABLE model_calls DROP COLUMN requested_model;
          ALTER TABLE model_calls DROP COLUMN actual_model;
+         ALTER TABLE model_calls DROP COLUMN total_input_tokens;
          ALTER TABLE turn_attempts DROP COLUMN outcome;
          INSERT INTO model_calls (id, started_ms, job, session, model)
          VALUES ('old', 100, 'scheduled:monitor', 'scheduled:monitor', 'old-model');",
@@ -73,7 +74,7 @@ fn older_call_rows_stay_unknown_and_turn_activity_survives_call_updates() {
     let store = store_in(b.path());
     let rows = query_readonly_sql(
         store.path(),
-        "SELECT c.id, c.turn_id, c.requested_model, c.actual_model, t.outcome \
+        "SELECT c.id, c.turn_id, c.requested_model, c.actual_model, c.total_input_tokens, t.outcome \
          FROM model_calls c LEFT JOIN turn_attempts t ON t.inbound_key = c.turn_id ORDER BY c.id",
         QueryOptions::default(),
     )
@@ -82,11 +83,72 @@ fn older_call_rows_stay_unknown_and_turn_activity_survives_call_updates() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["outcome"], "acted");
     assert!(
-        ["turn_id", "requested_model", "actual_model", "outcome"]
+        ["turn_id", "requested_model", "actual_model", "total_input_tokens", "outcome"]
             .iter()
             .all(|field| rows[1][field].is_null()),
         "{rows:?}"
     );
+}
+
+#[test]
+fn partial_usage_stays_unknown_and_out_of_complete_usage_totals() {
+    use ouro_arc::{ModelCallRow, query_readonly_sql};
+    use ouro_core::exec::{ReportedUsage, Usage};
+
+    let b = bundle();
+    let store = store_in(b.path());
+    for (id, tokens) in [
+        ("unknown", None),
+        (
+            "partial",
+            Some(ReportedUsage {
+                output_tokens: Some(3),
+                total_input_tokens: Some(9),
+                ..ReportedUsage::default()
+            }),
+        ),
+        (
+            "complete",
+            Some(
+                Usage {
+                    input_tokens: 6,
+                    cache_read_tokens: 3,
+                    output_tokens: 2,
+                    ..Usage::default()
+                }
+                .into(),
+            ),
+        ),
+    ] {
+        store
+            .record_model_call(&ModelCallRow {
+                id: id.into(),
+                started_ms: 100,
+                job: "scheduled:fictional-monitor".into(),
+                model: "fictional".into(),
+                tokens,
+                ..ModelCallRow::default()
+            })
+            .unwrap();
+    }
+    let spent = store.spent_since(0).unwrap().remove(0);
+    assert_eq!((spent.calls, spent.counted), (3, 1));
+    assert_eq!((spent.tokens.input, spent.tokens.cached, spent.tokens.output), (6, 3, 2));
+    let hours = store.job_hours_since(0).unwrap().remove(0);
+    assert_eq!((hours.calls, hours.counted, hours.tokens), (3, 1, 11));
+    drop(store);
+    let store = store_in(b.path());
+    let rows = query_readonly_sql(
+        store.path(),
+        "SELECT input_tokens,cached_tokens,output_tokens,total_input_tokens \
+         FROM model_calls WHERE id='partial'",
+        QueryOptions::default(),
+    )
+    .unwrap()
+    .rows;
+    assert!(rows[0]["input_tokens"].is_null() && rows[0]["cached_tokens"].is_null());
+    assert_eq!(rows[0]["output_tokens"], 3);
+    assert_eq!(rows[0]["total_input_tokens"], 9);
 }
 
 /// `body` read back as a record from before sources, whatever it hints at.

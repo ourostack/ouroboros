@@ -7,6 +7,60 @@ use super::{
 };
 use std::sync::{Arc, Mutex, PoisonError};
 
+/// Measurements reported by a provider, not zero-filled budget counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReportedUsage {
+    pub input_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_input_tokens: Option<u64>,
+}
+
+impl ReportedUsage {
+    pub fn measured(&self) -> Option<Usage> {
+        Some(Usage {
+            input_tokens: self.input_tokens?,
+            cache_read_tokens: self.cache_read_tokens?,
+            cache_write_tokens: self.cache_write_tokens?,
+            output_tokens: self.output_tokens?,
+        })
+    }
+
+    /// The existing step budget needs numbers before every field is reported. This projection
+    /// is not the call record: its missing measurements remain `None` above.
+    pub fn budget_usage(&self) -> Usage {
+        let cached = self.cache_read_tokens.unwrap_or(0);
+        let written = self.cache_write_tokens.unwrap_or(0);
+        Usage {
+            input_tokens: self.input_tokens.unwrap_or_else(|| {
+                self.total_input_tokens
+                    .unwrap_or(0)
+                    .saturating_sub(cached)
+                    .saturating_sub(written)
+            }),
+            cache_read_tokens: cached,
+            cache_write_tokens: written,
+            output_tokens: self.output_tokens.unwrap_or(0),
+        }
+    }
+}
+
+impl From<Usage> for ReportedUsage {
+    fn from(usage: Usage) -> Self {
+        Self {
+            input_tokens: Some(usage.input_tokens),
+            cache_read_tokens: Some(usage.cache_read_tokens),
+            cache_write_tokens: Some(usage.cache_write_tokens),
+            output_tokens: Some(usage.output_tokens),
+            total_input_tokens: usage
+                .input_tokens
+                .checked_add(usage.cache_read_tokens)
+                .and_then(|n| n.checked_add(usage.cache_write_tokens)),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ModelCall {
     pub started_ms: u64,
@@ -17,7 +71,7 @@ pub struct ModelCall {
     pub id: String,
     pub response_id: Option<String>,
     pub actual_model: Option<String>,
-    pub usage: Option<Usage>,
+    pub usage: Option<ReportedUsage>,
 }
 
 pub trait ModelCallLog: Send + Sync {
@@ -45,7 +99,7 @@ impl std::fmt::Debug for CallReport {
 
 impl CallReport {
     /// Provider metadata and the latest cumulative usage, including on interrupted streams.
-    pub fn response(&self, id: Option<&str>, model: Option<&str>, usage: Option<Usage>) {
+    pub fn response(&self, id: Option<&str>, model: Option<&str>, usage: Option<ReportedUsage>) {
         let Some(scope) = &self.0 else { return };
         let mut pending = scope.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(call) = pending.as_mut() else { return };
@@ -113,7 +167,7 @@ impl Recording {
         if let Some(mut call) = pending
             && !scope.turn.is_abandoned()
         {
-            call.usage = self.streamed.or(call.usage);
+            call.usage = call.usage.or_else(|| self.streamed.map(Into::into));
             scope.log.record(call, Some(scope.log.now_ms()));
         }
     }
