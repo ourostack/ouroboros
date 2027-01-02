@@ -538,10 +538,11 @@ class Workflow(unittest.TestCase):
         """Once a program needed a home folder to start, each release built ahead failed after its change had landed, and a Mac had to
         come for it again (2 January 2027, ourostack/.github#922). Both start it with nothing set but what they name."""
         with open(os.path.join(HERE, "../../.github/workflows", r.RELEASE)) as file:
-            checks, ahead = (file.read() + "\n  end:\n").split("\n  check-binaries:\n")[1].split("\n  ahead:\n")
+            checks, release = (file.read() + "\n  end:\n").split("\n  check-binaries:\n")[1].split("\n  release:\n")
         bare = r'env -i (.*?) "(?:\./)?\$BIN" --version --json'
-        self.assertEqual(len(re.findall(bare, ahead)), 1)
-        self.assertEqual(re.findall(bare, checks), re.findall(bare, ahead))
+        self.assertEqual(len(re.findall(bare, release)), 1)  # written once, and both ways of releasing use it
+        self.assertEqual((release.count("run: &what-they-are |"), release.split("\n  ahead:\n")[1].count("run: *what-they-are\n")), (1, 1))
+        self.assertEqual(re.findall(bare, checks), re.findall(bare, release))
 
     def test_what_a_release_is_made_of_is_what_starts_one(self):
         with open(os.path.join(HERE, "../../.github/workflows", r.RELEASE)) as file:
