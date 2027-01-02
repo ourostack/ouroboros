@@ -3697,6 +3697,48 @@ fn a_backup_reporting_for_family_is_mentioned_once_across_jobs_and_chat() {
 }
 
 #[test]
+fn a_job_noticed_on_the_second_look_keeps_the_request_and_its_thread() {
+    let model = model(|prompt, request| {
+        Ok(if prompt.contains("This job was handed to you") {
+            say("Tram A is cheaper.")
+        } else if prompt.contains(NEWS) {
+            say("Take tram A.")
+        } else if has_result(request) {
+            say("I'll compare them.")
+        } else if prompt.contains(ouro_core::waiting::LOOK_AGAIN) {
+            call(
+                "off",
+                "hand_off",
+                json!({"job":"Compare tram A and tram B.", "done_when":"Both fares are known."}),
+            )
+        } else {
+            say("Good morning!")
+        })
+    });
+    let mut w = world(Arc::clone(&model));
+    nora_and_oli(&mut w, model);
+    w.teams.take().unwrap().close(&w.daemon);
+    w.teams = Some(TeamsSense::connect_with(
+        &w.daemon,
+        &w.root,
+        w.model.clone(),
+    ));
+    let words = "Morning! Compare the fares. Don't buy a ticket.";
+    w.teams().nora_sends_with(
+        words,
+        json!({"message_id":"msg-7", "reply_to":{"message_id":"root","text":"Buy now?"}}),
+    );
+    w.teams().idle();
+    let tasks = w.arc().list_scheduled_tasks().unwrap();
+    assert!(tasks.iter().any(|job| job.prompt.contains(words)));
+    assert_eq!(w.trams_answer_to(), comparison()["answer_to"]);
+    w.run_on();
+    let sent = w.teams().sent();
+    let news = sent.iter().find(|p| p.text == "Take tram A.").unwrap();
+    assert_eq!(news.in_reply_to.as_deref(), Some("msg-7"));
+}
+
+#[test]
 fn the_latest_preference_in_a_burst_reaches_the_next_turn() {
     let mut w = nora_asked_with(
         |_, _| Ok(say("Tram A.")),

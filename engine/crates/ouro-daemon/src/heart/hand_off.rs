@@ -4771,6 +4771,23 @@ mod turn_tests {
         let (words, to) = request_words(&arc, "news", None, false).unwrap();
         assert_eq!(words.as_deref(), Some("Compare the bus."));
         assert_eq!(to.unwrap()["in_reply_to"], "west");
+
+        let mut look = relay;
+        look["params"]["transport_meta"]["relay"] = json!({"from":"imessage:room","look":"first"});
+        arc.record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: "first#look",
+                payload: &look,
+            },
+            4,
+        )
+        .unwrap();
+        assert!(
+            request_words(&arc, "first#look", None, false)
+                .unwrap_err()
+                .contains("answer_to")
+        );
     }
 
     #[test]
