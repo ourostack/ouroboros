@@ -4251,14 +4251,48 @@ fn a_line_from_a_cards_log_keeps_its_date_and_condition_and_a_template_is_never_
 /// 2,300: Ari 2026-12-31, about 20k before a person's first word; this is the chat's share; guess
 const CHAT_TOKENS: f64 = 2_300.0;
 
-#[test]
-fn a_busy_chats_context_stays_small() {
+/// What a turn of `chat` is given while six others run, with cards, sends to `chats`, rests,
+/// this message owed and a limit Pat set. The agent has `own` tokens of its own files, and its model counts
+/// [`COUNTED`] for each estimated token, or has counted nothing yet. Also gives what doctor
+/// counts of it: the fixed part, then the turn's context. `said` replaces
+/// what Pat said on the open card.
+fn busy_chat(chat: &str, chats: usize, own: f64, counted: bool, said: &str) -> (String, f64, f64) {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     desk(&root);
+    use ouro_daemon::nerves::opening::{Kind, Opening, prose_tokens};
+    let words = prose_tokens(2) * COUNTED;
+    write(
+        &root,
+        "psyche/SOUL.md",
+        &"k ".repeat((own / words) as usize),
+    );
+    let owner = "friend-owner";
+    impressions(&root, owner, json!([limit(owner, owner, NO_CALLS, None)]));
+    let clock = Arc::new(ManualClock::new(T1430 - 10));
     let d = Daemon::open(&root)
         .unwrap()
-        .with_clock(Arc::new(ManualClock::new(T1430)));
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    let asks = |text: &str| {
+        let mut req = TurnRequest::new(chat, text);
+        req.trust = Trust::Family;
+        if chat.starts_with("imessage:") {
+            req.transport = Some("imessage".into());
+            req.friend_id = Some(owner.into());
+        }
+        let (sense, conversation) = chat.split_once(':').unwrap();
+        req.reply_to = Some(ouro_sense_host::runner::ReplyTo {
+            sense: sense.into(),
+            conversation_id: conversation.into(),
+            message_id: None,
+            in_reply_to: None,
+        });
+        req
+    };
+    // Too long to count by, so its parts are still estimates.
+    d.run_turn(&asks(&"x".repeat(200_000)), &SyntheticModel)
+        .unwrap();
+    clock.advance(10);
     let long = "The paint went on twice and dried by noon. ".repeat(40);
     let list = format!("- [x] {long}\n").repeat(8);
     let card = |id: &str, next: &str, log: &str| {
@@ -4269,12 +4303,13 @@ fn a_busy_chats_context_stays_small() {
         write(&root, &format!("desk/{id}/log.md"), log);
     };
     let step = format!("Calibrate the lighthouse telescope lens. {long}\n{list}");
-    let said: String = (1..6)
+    let caps: String = (1..6)
         .map(|n| {
             format!("## Day {n}\n\n{long}Pat: \"keep lens cap {n} on until dark\". {long}\n\n")
         })
         .collect();
-    card("home/observatory", &step, &said);
+    let said = if said.is_empty() { &caps } else { said };
+    card("home/observatory", &step, said);
     card(
         "home/boat",
         &format!("Book the boat for Sunday. {long}"),
@@ -4288,7 +4323,7 @@ fn a_busy_chats_context_stays_small() {
     for n in 0..40 {
         card(&format!("idle/card-{n}"), "Wait.", "");
     }
-    for n in 0..3 {
+    for n in 0..chats {
         let chat = format!("chat-{n}");
         inbound(&d, &format!("in-{n}"), &chat, OWNER, None, &long);
         delivered(&d, &format!("out-{n}"), &chat, &long);
@@ -4302,6 +4337,11 @@ fn a_busy_chats_context_stays_small() {
         arc.record_rest(&format!("rest-{n}"), &rest, T1430 - 1)
             .unwrap();
     }
+    let saved = root.join("state/opening.json");
+    let mut opening: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+    opening["scale"] = json!(counted.then_some(COUNTED));
+    std::fs::write(&saved, opening.to_string()).unwrap();
     let lanes: Vec<_> = (0..6).map(|_| drafting()).collect();
     let (models, signals): (Vec<_>, Vec<_>) =
         lanes.into_iter().map(|(m, s, r)| (m, (s, r))).unzip();
@@ -4309,8 +4349,12 @@ fn a_busy_chats_context_stays_small() {
     let seen = std::thread::scope(|s| {
         for (n, model) in models.iter().enumerate() {
             // As the scheduler writes a handed-off job.
+            let goal = match n {
+                0 => "Get the telescope lens ready for dark.".to_string(),
+                _ => format!("Sand the hull of boat {n} before the paint goes on."),
+            };
             let job = format!(
-                "[Scheduled Task: Sand the hull of boat {n} before the paint goes on. (id: job-{n}-5f0c1e7a92)]\n\
+                "[Scheduled Task: {goal} (id: job-{n}-5f0c1e7a92)]\n\
                  Triggered at (UTC): 2026-12-31T14:30:00Z\n\n{long}"
             );
             let session = format!("scheduled:job-{n}-5f0c1e7a92");
@@ -4320,10 +4364,7 @@ fn a_busy_chats_context_stays_small() {
             started.recv_timeout(Duration::from_secs(30)).unwrap();
         }
         let ask = "home/boat and home/shed can wait. Calibrate the lighthouse telescope lens now?";
-        let mut req = TurnRequest::new("imessage:chat-owner", ask);
-        req.trust = Trust::Family;
-        req.transport = Some("imessage".into());
-        req.friend_id = Some("friend-owner".into());
+        let req = asks(ask);
         let model = Recording(Mutex::default());
         let ran = d.run_turn(&req, &model);
         for (_, release) in &signals {
@@ -4332,10 +4373,26 @@ fn a_busy_chats_context_stays_small() {
         ran.unwrap();
         turn_context(&model.0.into_inner().unwrap()[0])
     });
+    let context = |kind| matches!(kind, Kind::Board | Kind::Turn);
+    let parts = Opening::read(&root).unwrap().parts;
+    let counts = |own: &dyn Fn(Kind) -> bool| -> u64 {
+        (parts.iter().filter(|p| own(p.kind)))
+            .map(|p| p.tokens)
+            .sum()
+    };
+    let fixed = counts(&|kind| !context(kind)) as f64;
+    (seen, fixed, counts(&context) as f64)
+}
+
+const NO_CALLS: &str = "no calls after nine in the evening";
+
+#[test]
+fn a_busy_chats_context_stays_small() {
+    let (seen, ..) = busy_chat("imessage:chat-owner", 3, 10.0, false, "");
     let tokens = ouro_daemon::nerves::opening::prose_tokens(seen.len());
     println!("A busy chat's context: {tokens:.0} tokens");
     for part in [
-        "in flight for longer: 2 more",
+        "in flight too: 2 more",
         "- sent ",
         "rested since you last looked: 9",
         "1 problem reports (",
@@ -4354,6 +4411,80 @@ fn a_busy_chats_context_stays_small() {
         "{tokens:.0} tokens before a person's first word. Say it in fewer words, or say where it \
          can be read: {seen}"
     );
+}
+
+/// On 2027-01-02 two chats opened at 20,639 and 20,434 tokens, 17,192 of them fixed.
+#[test]
+fn what_can_wait_takes_only_the_room_that_the_rest_of_a_turn_leaves() {
+    let left = "- not shown, for room";
+    // Enough for a turn of 3,500 tokens beside the fixed ones.
+    const CHATS: usize = 21;
+    for chat in ["imessage:chat-owner", "a2a:did:key:z6MkPeer"] {
+        let (all, fixed, whole) = busy_chat(chat, CHATS, 1_000.0, true, "");
+        assert!(!all.contains(left), "{all}");
+        let waits = [
+            "- sent ",
+            "- in flight",
+            "- sessions that rested",
+            "- backlog, not about this chat",
+        ];
+        for room in [20_700.0 - whole, 17_200.0, 18_000.0, 19_000.0, 25_000.0] {
+            let own = room - (fixed - 1_000.0);
+            let (seen, fixed, context) = busy_chat(chat, CHATS, own, true, "");
+            let total = fixed + context;
+            println!(
+                "{chat}, {room:.0} fixed: {total:.0} in all, {:.0} with all of it",
+                room + whole
+            );
+            // Each of doctor's parts is rounded. A bigger fixed part than these two can put a turn
+            // over, but only once nothing that can wait is left in it.
+            if total > 19_705.0 {
+                assert!(room > 17_200.0, "{room}: {total}: {seen}");
+                for line in ["- sent ", "- sessions that rested", "- backlog, not about"] {
+                    assert!(!seen.contains(line), "{room}: {total}: {line}: {seen}");
+                }
+            }
+            for stays in [
+                NO_CALLS,
+                "still owed (1): ",
+                "keep lens cap 5 on until dark",
+                "Get the telescope lens ready",
+            ] {
+                assert!(seen.contains(stays), "{stays}: {seen}");
+            }
+            // Each line that is gone is in the count, and only those.
+            let said = seen.lines().find(|l| l.starts_with(left)).unwrap_or("");
+            for (line, counted) in
+                waits
+                    .iter()
+                    .zip(["to other chats", "in flight", "rested", "in the backlog"])
+            {
+                let gone = all.matches(line).count() > seen.matches(line).count();
+                assert_eq!(said.contains(counted), gone, "{line}: {seen}");
+            }
+            assert_eq!(seen.matches(left).count(), usize::from(!said.is_empty()));
+        }
+    }
+}
+
+/// A person's newest words are shown however long they are, and the sends give way to them too.
+#[test]
+fn the_sends_give_back_the_room_that_a_persons_long_newest_words_take() {
+    let quote = |day: u32, word: &str| {
+        let said = format!("{word} went over to Robin's for supper. ").repeat(60);
+        format!("## Day {day}\n\nPat: \"{said}\"\n\n")
+    };
+    let newest = quote(7, "Everybody") + &quote(8, "Nobody");
+    let chat = "imessage:chat-owner";
+    let (_, least, _) = busy_chat(chat, 21, 1_000.0, true, &newest);
+    let own = 16_256.0 - (least - 1_000.0);
+    let (seen, fixed, context) = busy_chat(chat, 21, own, true, &newest);
+    assert!(
+        seen.contains("Everybody went") && seen.contains("Nobody went"),
+        "{seen}"
+    );
+    assert!(seen.contains("sends to other chats"), "{seen}");
+    assert!(fixed + context <= 19_705.0, "{}: {seen}", fixed + context);
 }
 
 /// What a turn's context says of cards: the open one and those named in its chat.

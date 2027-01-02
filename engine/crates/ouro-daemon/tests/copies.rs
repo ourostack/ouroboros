@@ -2383,6 +2383,14 @@ mod other_machines {
         assert!(seen.contains("- on mini, sent 1m ago to teams"), "{seen}");
         assert!(seen.contains(HOURS), "{seen}");
         assert!(!seen.contains("is quiet"), "{seen}");
+        // What a turn has no room for is read with this call.
+        let list = tool_on(&b, "peek_session", json!({"on": "mini"})).unwrap();
+        let mini = &list["machines"][0];
+        assert_eq!(mini["running"][0]["received"], MENU, "{list}");
+        assert_eq!(mini["chats"][0]["sent"]["text"], HOURS, "{list}");
+        assert_eq!(mini["state"], "up", "{list}");
+        let why = tool_on(&b, "peek_session", json!({"on": "attic"})).unwrap_err();
+        assert!(why.contains("they are: mini"), "{why}");
         // The chat it was sent to has no other way to know: its history here doesn't hold it.
         assert!(family(&b, "teams:guest-01").contains(HOURS));
 
@@ -2392,6 +2400,20 @@ mod other_machines {
         let later = family(&b, "imessage:sam");
         assert!(!later.contains("in flight"), "{later}");
         assert!(later.contains(HOURS), "{later}");
+
+        b.daemon.redactor().add_vault_value("at \"five\" made up");
+        send_from(
+            &a,
+            "imessage:requester",
+            "guest-01",
+            "Shut at \"five\" made up",
+        )
+        .unwrap();
+        exchange(&w, &a, &b);
+        let list = tool_on(&b, "peek_session", json!({"on": "mini", "message": ""})).unwrap();
+        let text = list["machines"][0]["chats"][0]["sent"]["text"].as_str();
+        let text = text.unwrap();
+        assert!(text.starts_with("Shut") && !text.contains("five"), "{list}");
     }
 
     #[test]
