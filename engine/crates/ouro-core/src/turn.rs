@@ -6777,7 +6777,8 @@ fn drive_on<'scope>(
     let mut listens_on = false;
     // The request that had said nothing when a first word became due. It goes on meanwhile.
     let mut kept: Option<Running> = None;
-    // Whether they were told of an answer whose request was let go for what there is to read first.
+    // Whether they were told of an answer that no request is writing: there was none beside the
+    // word, or it was let go for what there is to read first.
     let mut still_owed = false;
     // Since when what it has to say is held up like that, and how many times it was asked.
     let mut held_up: Option<(u64, u32)> = None;
@@ -6844,6 +6845,7 @@ fn drive_on<'scope>(
         {
             // It was asked before they wrote this, or before there was this news.
             first.let_go("first_request_let_go_more_to_read");
+            still_owed |= first.promised;
         }
         sent_len = history.len();
         deps.cancel.beat();
@@ -7041,7 +7043,7 @@ fn drive_on<'scope>(
         let before =
             |cut_start: bool| turn_so_far(deps, cfg, history, dctx.turn_start).told(cut_start);
         // Whether this is the answer that a word said was still to come.
-        let mut promised;
+        let mut promised = false;
         // Whether this is a word that the step beside it can't cut off.
         let mut stays = false;
         let mut became;
@@ -7089,6 +7091,8 @@ fn drive_on<'scope>(
             } else if !word_step {
                 kept_picture_repair = None;
             }
+            // The request before this one ended without it.
+            still_owed |= promised;
             promised = first.as_ref().is_some_and(|first| first.promised);
             became = first.as_ref().map(Running::became);
             let heard = match (first, until) {
@@ -7265,6 +7269,7 @@ fn drive_on<'scope>(
                     take_over(deps, cfg, fallback, category, *to, before(cut_start))?;
                     if let Some(mut first) = kept.take() {
                         first.let_go("first_request_let_go_turn_handed_over");
+                        still_owed |= first.promised;
                     }
                     hand_over(&mut request, &system, fallback);
                     continue;
@@ -7413,6 +7418,7 @@ fn drive_on<'scope>(
                     take_over(deps, cfg, fallback, category, *to, before(cut_start))?;
                     if let Some(mut first) = kept.take() {
                         first.let_go("first_request_let_go_turn_handed_over");
+                        still_owed |= first.promised;
                     }
                     hand_over(&mut request, &system, fallback);
                     continue;
@@ -7430,6 +7436,7 @@ fn drive_on<'scope>(
             }
         };
         let Some(mut response) = response else {
+            still_owed |= promised;
             if hung {
                 gave_up += 1;
                 let silent = event(deps, cfg, "hung_request_let_go", Level::Info);
@@ -7470,11 +7477,11 @@ fn drive_on<'scope>(
             became.rested();
         }
         // It didn't know of the word, so its silence doesn't say that nothing is to come. One asked
-        // anew after the word is asked once more too: they still wait for what it promised.
-        if (promised || std::mem::take(&mut still_owed))
-            && !says_or_does(&response)
-            && !matches!(response.stop, StopReason::MaxTokens | StopReason::WroteCall)
-        {
+        // anew after the word is asked once more too: they still wait for what it promised. Another
+        // word isn't that answer.
+        let owed = !word_step && std::mem::take(&mut still_owed);
+        let cut = matches!(response.stop, StopReason::MaxTokens | StopReason::WroteCall);
+        if (promised || owed) && !says_or_does(&response) && !cut {
             answer_ended(crate::Reached::Nothing);
             continue;
         }
@@ -7484,9 +7491,15 @@ fn drive_on<'scope>(
         if no_word {
             // Asked again, it might send what it just chose to keep to itself.
             first_word.tries = WORD_TRIES;
-        } else if word_step && held && (overtaken || !says_or_does(&response)) {
+        } else if word_step
+            && (held && overtaken || (held || still_owed && !cut) && !says_or_does(&response))
+        {
             answer_ended(crate::Reached::Nothing);
-            first_word.asked(&[]);
+            if !held && rests(&response) {
+                first_word.tries = WORD_TRIES;
+            } else {
+                first_word.asked(&[]);
+            }
             kept = first;
             continue;
         }
@@ -7659,6 +7672,7 @@ fn drive_on<'scope>(
                     stuck_tries = STUCK_TRIES;
                 }
                 kept = first.filter(|_| more).map(Running::promise);
+                still_owed |= more && kept.is_none();
                 continue;
             }
         }
@@ -7941,6 +7955,7 @@ fn drive_on<'scope>(
         if sent {
             first_word.record(deps, cfg, reached);
             kept = kept.map(Running::promise);
+            still_owed |= more && kept.is_none();
         }
         answer_ended(if sent {
             crate::Reached::Message

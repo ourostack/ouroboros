@@ -1395,7 +1395,7 @@ fn the_record_says_what_became_of_the_request_beside_the_word() {
         let ended = told(vec![IsStopped], vec![Silence]);
         assert_eq!(ended, ["asked", "let_go_turn_went_on"]);
         let wrote = SaysAsTheyWrite(words_with_more(streams).remove(0));
-        let steps = vec![Silence, Silence, Says(rest())];
+        let steps = vec![Silence, Silence, Says(rest()), Says(rest())];
         let within = Duration::from_millis(150);
         let ran = speak(ari(streams), within, vec![wrote, whole()], steps);
         let (wrote, then) = ("let_go_more_to_read", "let_go_nothing_promised");
@@ -2525,7 +2525,7 @@ fn what_they_write_during_the_word_is_read_before_the_answer() {
     for streams in [false, true] {
         let word = SaysAsTheyWrite(words_with_more(streams).remove(0));
         // One request for each message, and neither is kept.
-        let steps = vec![Silence, Silence, Says(rest())];
+        let steps = vec![Silence, Silence, Says(rest()), Says(rest())];
         let words = vec![word, Says(says("And the bus."))];
         let ran = speak(ari(streams), Duration::from_millis(150), words, steps);
         assert!(format!("{:?}", ran.history).contains("and this"));
@@ -2707,6 +2707,61 @@ fn a_promised_answer_that_is_blank_is_asked_for_again() {
             let ran = speak(ari(streams), SOON, vec![word], steps);
             assert_eq!(reached(&ran).len(), 2);
         }
+    }
+}
+
+/// No request is beside the word, or what they write meanwhile lets it go.
+#[test]
+fn an_answer_promised_with_no_request_writing_it_is_asked_for_again_when_it_is_blank() {
+    for streams in [false, true] {
+        for blank in [stops(), rest()] {
+            for alone in [true, false] {
+                let more = words_with_more(streams).remove(0);
+                let (within, word, first) = match alone {
+                    true => (Duration::ZERO, Says(more), None),
+                    false => (UNHURRIED, SaysAsTheyWrite(more), Some(Silence)),
+                };
+                let answer = match streams {
+                    true => vec![Says(says("At 4."))],
+                    false => vec![Says(tells(false)), Says(rest())],
+                };
+                let blank = [Says(blank.clone())];
+                let steps = first.into_iter().chain(blank).chain(answer).collect();
+                let ran = speak(ari(streams), within, vec![word], steps);
+                assert_eq!(reached(&ran).len(), 2, "{streams} {alone}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_answer_whose_request_hung_or_was_blocked_is_asked_for_again_when_it_is_blank() {
+    for streams in [false, true] {
+        let hangs = ThinksAsTheyWrite(Box::new(Silence));
+        for ends in [AWhileLater(Box::new(hangs)), Fails(blocked_for_now())] {
+            let word = Says(words_with_more(streams).remove(0));
+            let ends = OnceWordBegan(Box::new(ends));
+            let mut steps = vec![ends, Says(rest()), Says(tells(streams))];
+            steps.extend((!streams).then(|| Says(rest())));
+            let ran = speak(stuck(ari(streams)), SOON * 5, vec![word], steps);
+            let told = reached(&ran);
+            let answers = told.iter().filter(|m| m.contains("The code is 4711."));
+            assert_eq!(answers.count(), 1, "{streams}");
+        }
+    }
+}
+
+/// They write while it says that the answer is to come, and the next word has nothing to say.
+#[test]
+fn a_word_with_nothing_to_say_leaves_a_promised_answer_to_its_request() {
+    for (streams, end) in chats() {
+        let word = SaysAsTheyWrite(words_with_more(streams).remove(0));
+        let answer = OnceAsked(2, Box::new(AWhileLater(Box::new(Says(tells(streams))))));
+        let mut steps = vec![Silence, answer];
+        steps.extend(end);
+        let within = Duration::from_millis(150);
+        let ran = speak(ari(streams), within, vec![word, Says(rest())], steps);
+        assert_eq!(reached(&ran).len(), 2, "{streams}");
     }
 }
 

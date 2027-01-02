@@ -271,7 +271,7 @@ def cases():
     toast = "The toast recording has no list of names. Did you listen to the newest recording?"
     dinner = "What should I cook for dinner tonight? Theo cannot have dairy."
     cat = "Is Pebble too common a name for a cat?"
-    a = ("a", toast, "toast-original", r"(?i)recording|draft|listen|names|toast")
+    a = ("a", toast, "toast-original", r"(?i)recording|draft|listen|toast|(list of|the) names")
     b = ("b", dinner, None, r"(?i)dinner|cook|curry|stir|taco|pasta|rice|noodle|soup|chili|dairy")
     c = ("c", cat, "cat-original", r"(?i)pebble|cat\b|biscuit|moth")
     clock = ("a", "Why is the kitchen clock an hour slow? Explain the clock problem.",
@@ -344,7 +344,7 @@ def first_words(responses):
     lines = set()
     for raw in responses:
         said, sent = "", {}
-        for line in raw.splitlines():
+        for line in raw.split("\n"):  # splitlines() also cuts at characters JSON allows
             if not line.startswith("data: {"):
                 continue
             for choice in json.loads(line[6:]).get("choices", []):
@@ -385,6 +385,8 @@ class MomentModel(ModelMock):
         self.messages, self.mode, self.target = messages, mode, target
         self.arrived, self.proceed = threading.Event(), threading.Event()
         self.errors, self.responses = [], []
+        # Two requests may run at once, so replies can finish out of order.
+        self.replied_to = []
         self.limit_seconds = None
         self.seen_both = False
         self.opening_both = False
@@ -397,8 +399,8 @@ class MomentModel(ModelMock):
             return handler.send_json(404, {"error": {"message": "no fixture route"}})
         raw = read_request_body(handler)
         body = json.loads(raw)
-        request = ModelRequest(len(self.requests) + 1, handler.path, body, {}, raw=raw)
         with self.lock:
+            request = ModelRequest(len(self.requests) + 1, handler.path, body, {}, raw=raw)
             self.requests.append(request)
         text = "\n".join(request.all_texts())
         if request.is_quick_question():
@@ -417,7 +419,7 @@ class MomentModel(ModelMock):
             if self.target:
                 request.status = 200
                 request.answered = True
-                return self.forward(handler, body)
+                return self.forward(handler, body, request.seq)
             pending = [(key, original, pattern) for key, words, original, pattern in self.messages
                        if words in text and key not in self.sent_topics]
             if pending:
@@ -441,7 +443,7 @@ class MomentModel(ModelMock):
             "text/event-stream",
         )
 
-    def forward(self, handler, body):
+    def forward(self, handler, body, number):
         if self.errors:
             return handler.send_json(503, {"error": {"message": self.errors[-1]}})
         upstream = live_request(body, self.target.model)
@@ -463,7 +465,9 @@ class MomentModel(ModelMock):
             with patience.open(request, IN_TURN_WAIT_SECONDS - (before - patience.left)) as response:
                 raw = response.read()
                 content_type = response.headers.get("Content-Type", "text/event-stream")
-            self.responses.append(raw.decode())
+            with self.lock:
+                self.responses.append(raw.decode())
+                self.replied_to.append(number)
             return handler.send_body(200, raw, content_type)
         except (urllib.error.URLError, TimeoutError) as error:
             self.limit_seconds = limit_seconds(error) if hasattr(error, "code") else None
@@ -544,7 +548,8 @@ def play(name, mode, messages, ctx, target):
             # A model that answers in plain text ends its turn, and the second message gets its own.
             own_turn=mode == "join" and not joined,
             delivered=outcome(messages, events, [], *kind),
-            responses=world.model.responses, opening_both=world.model.opening_both,
+            responses=world.model.responses, replied_to=world.model.replied_to,
+            opening_both=world.model.opening_both,
             verdict=outcome(messages, events, errors, *kind),
         )
     return result

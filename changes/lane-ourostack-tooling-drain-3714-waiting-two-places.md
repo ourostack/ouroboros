@@ -1,0 +1,1 @@
+When somebody writes from a second place in the chat while the agent is still answering the first, and the answer is slow, the agent now says it's still working instead of rushing out one text for both.

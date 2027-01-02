@@ -247,6 +247,9 @@ impl Waiting {
     ///
     /// What the turn has already `sent` them is quoted, so a second word doesn't go against the
     /// first.
+    ///
+    /// Messages from two places get no answer here, since one text can't reach both, and asked for
+    /// a send to each, Sonnet stopped saying that the answer was still to come (#3714).
     pub fn ask(
         &self,
         now_ms: u64,
@@ -290,8 +293,15 @@ impl Waiting {
                 crate::so_far::quoted(sent)
             ),
         };
+        // Without a request beside this one, the word already leaves the answer for later.
+        let places = match wait.joined && (goes_on || !news) {
+            true => format!(
+                " If messages with different reply_to addresses wait on you, write only the {MORE} line or that warning, even if you have both answers: each then goes to its own address."
+            ),
+            false => String::new(),
+        };
         format!(
-            "[{who} has waited {waited} and you haven't written to them since they wrote. Write to them now, as plain text, in the voice you always write to them in: {word}. It reaches them as soon as you've written it{then}{sent}]"
+            "[{who} has waited {waited} and you haven't written to them since they wrote. Write to them now, as plain text, in the voice you always write to them in: {word}.{places} It reaches them as soon as you've written it{then}{sent}]"
         )
     }
 
@@ -594,6 +604,17 @@ mod tests {
         );
         let group = Waiting { who: None, ..ari() };
         assert_eq!(group.line(48_000, &ari().wait, true), None);
+    }
+
+    #[test]
+    fn a_word_to_messages_from_two_places_is_not_one_text_for_both() {
+        let mut wait = ari().wait;
+        let asks = |wait: &Wait| ari().ask(48_000, wait, false, true, &[]);
+        let on_news = |wait: &Wait| ari().ask(48_000, wait, true, false, &[]);
+        assert!(!asks(&wait).contains("different reply_to"));
+        wait.read(5_000);
+        assert!(asks(&wait).contains("write only the MORE: line"));
+        assert!(!on_news(&wait).contains("whole answer"));
     }
 
     #[test]

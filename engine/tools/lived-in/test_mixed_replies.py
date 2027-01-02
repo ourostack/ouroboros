@@ -149,7 +149,7 @@ class MixedMomentTests(unittest.TestCase):
         model = MomentModel(cases()["control_plain"][1], "single",
                             LiveSession("sonnet", {"token": "gho_fiction"}, Patience(900, self.fail)))
         with patch("mixed_replies.urllib.request.urlopen", side_effect=limited):
-            model.forward(Mock(), {})
+            model.forward(Mock(), {}, 1)
         self.assertEqual(model.limit_seconds, 600)
         self.assertEqual(model.errors, ["provider authentication failed: 403, Retry-After 600"])
 
@@ -240,6 +240,12 @@ class MixedMomentTests(unittest.TestCase):
         self.assertEqual(outcome(messages, [["elsewhere", events[0][1]], events[1]], []),
                          "misplaced")
         self.assertEqual(outcome(messages, events + [["top", "Unrelated"]], []), "extra")
+
+    def test_common_names_in_the_cat_answer_is_not_the_recording(self):
+        _, messages = cases()["burst_two_threads"]
+        events = [["a", "The newest toast recording hasn't been transcribed."],
+                  ["c", "Pebble is a good cat name. Common names are easy to call."]]
+        self.assertEqual(outcome(messages, events, []), "ok")
 
     def test_the_line_a_slow_turn_says_first_is_told_from_an_answer(self):
         def streamed(*parts):
