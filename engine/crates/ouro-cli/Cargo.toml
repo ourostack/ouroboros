@@ -22,6 +22,7 @@ ouro-arc.workspace = true
 ouro-mind.workspace = true
 ouro-providers.workspace = true
 ouro-daemon.workspace = true
+ouro-hands.workspace = true
 ouro-mcp.workspace = true
 ouro-vault.workspace = true
 base64.workspace = true

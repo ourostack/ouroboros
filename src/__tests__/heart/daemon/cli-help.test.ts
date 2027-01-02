@@ -202,6 +202,13 @@ describe("getCommandHelp()", () => {
     expect(getCommandHelp("rollback")).toContain("ouro update")
   })
 
+  it("knows plugin and each command under it", () => {
+    for (const name of ["plugin", "plugin install", "plugin list", "plugin remove"]) {
+      expect(getCommandHelp(name), name).toContain(`ouro ${name} - `)
+      expect(parseOuroCommand([...name.split(" "), "--help"])).toEqual({ kind: "help", command: name })
+    }
+  })
+
   it("documents truthful MCP freeze diagnostics", () => {
     const help = getCommandHelp("mcp doctor")!
     expect(help).toContain("--host-stall-observed")

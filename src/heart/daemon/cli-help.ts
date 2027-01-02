@@ -539,6 +539,13 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     example: "ouro mcp doctor --agent ouroboros",
     subcommands: ["list", "call", "updates", "canary", "doctor"],
   },
+  plugin: {
+    category: "System",
+    description: "Install, list and remove an agent's plugins",
+    usage: "ouro plugin <install|list|remove>",
+    example: "ouro plugin list --agent ouroboros",
+    subcommands: ["install", "list", "remove"],
+  },
   "mcp-serve": {
     category: "System",
     description: "Start an MCP server for dev tool integration",
@@ -697,6 +704,21 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     description: "Inspect or repair the native BlueBubbles host. Same-user actions run directly; dedicated-user actions return one nonce-bound `human-required` Terminal command and a matching collect command.",
     usage: "ouro bluebubbles host <install|status|repair|remove> [--username <name> --uid <uid> --home <path>] [--json]\nouro bluebubbles host collect --request-id <uid>-<nonce> [--json]",
     example: "ouro bluebubbles host status --json",
+  },
+  "plugin install": {
+    description: "Install a plugin from a git repository, and turn it on for the agent you name",
+    usage: "ouro plugin install <source> [--agent <name>] [--version <version>]",
+    example: "ouro plugin install github:ourostack/desk:plugins/desk --agent ouroboros",
+  },
+  "plugin list": {
+    description: "List the plugins on this machine, or the ones turned on for one agent",
+    usage: "ouro plugin list [--agent <name>]",
+    example: "ouro plugin list --agent ouroboros",
+  },
+  "plugin remove": {
+    description: "Turn a plugin off for one agent, or without --agent remove it from this machine",
+    usage: "ouro plugin remove <plugin> [--agent <name>]",
+    example: "ouro plugin remove desk --agent ouroboros",
   },
   "mcp doctor": {
     description: "Run a bounded direct MCP bridge check. Use `--host-stall-observed` only when the host app was independently observed stalled; `host-stall-unexplained` preserves that evidence but does not prove a host-app cause.",
