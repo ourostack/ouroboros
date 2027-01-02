@@ -603,6 +603,7 @@ fn control_api_enforces_auth_serves_all_routes_composed_ui_and_live_websocket() 
         )
         .unwrap();
     assert_eq!(decided["status"], "completed");
+    assert_eq!(decided["call_ran"], true);
     assert_eq!(ran.load(Ordering::SeqCst), 1);
     let (_, ev_decided) = read_ws_text_frame(&mut ws_reader);
     assert_eq!(

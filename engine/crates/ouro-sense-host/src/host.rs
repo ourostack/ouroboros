@@ -35,7 +35,7 @@ use crate::runner::{
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
 use ouro_arc::{
-    ApprovalStop, ArcStore, CallMade, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS,
+    ALONE, ApprovalStop, ArcStore, CallMade, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS,
     InboundEvent, InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision,
     ReplayTurn, SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
     SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery, TurnStart, TurnStatus,
@@ -43,7 +43,7 @@ use ouro_arc::{
 use ouro_core::chat_names::{one_chat, other_name};
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
 use ouro_core::message::{request_pointer, stored_item};
-use ouro_core::policy::ApprovalStage;
+use ouro_core::policy::{ApprovalDisposition, ApprovalStage};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
@@ -71,7 +71,9 @@ pub use copies::{Copies, Refusal, Say};
 
 #[path = "asks.rs"]
 mod asks;
-pub use asks::{Ask, AskAnswer, answer_in, ask_send_key, asked_by, asked_in, is_out};
+pub use asks::{
+    Ask, AskAnswer, answer_in, arrived, ask_send_key, asked_by, asked_in, bears_on_a_yes,
+};
 
 #[path = "decisions.rs"]
 mod decisions;
@@ -201,6 +203,41 @@ pub enum ActionError {
 struct InboundApprovalBinding {
     checkpoint_id: String,
     digest: String,
+    /// The number its replies start at.
+    #[serde(default = "decisions::first_reply")]
+    first: usize,
+    /// Whether the chat was known to have it. Only then can a typed reply answer it, but one that
+    /// isn't confirmed may still be the one the person means.
+    #[serde(default = "known_delivered")]
+    delivered: bool,
+    /// Whether it was answered already and that answer's turn wasn't over. A bare "approve" may
+    /// be the same answer again; its numbers can't mean another card.
+    #[serde(default)]
+    answered: bool,
+}
+
+/// An older version kept only cards the chat was known to have.
+fn known_delivered() -> bool {
+    true
+}
+
+impl InboundApprovalBinding {
+    /// Whether `text`, sent while this card was open or being acted on, may answer it.
+    fn may_mean(&self, text: &str) -> bool {
+        compose::match_reply(&typed_answers(), self.first, text).is_some()
+            && !(self.answered && compose::reply_number(text).is_some())
+    }
+
+    /// Whether `text` has this card's number with the other answer's word ("deny 3" where 3
+    /// approves), so it answers nothing.
+    fn disagrees(&self, text: &str) -> bool {
+        !self.answered && compose::disagrees(&typed_answers(), self.first, text)
+    }
+
+    fn is(&self, pending: &PendingApproval) -> bool {
+        self.checkpoint_id == pending.prompt.checkpoint_id
+            && ct_eq_bytes(self.digest.as_bytes(), pending.prompt.digest.as_bytes())
+    }
 }
 
 /// Which approval card (if any) was outstanding in the conversation at inbound ingress time.
@@ -210,8 +247,53 @@ enum IngressApprovalContext {
     Unrecorded,
     /// No approval card was outstanding when this inbound message arrived.
     NoneOpen,
-    /// This exact approval card was outstanding when this inbound message arrived.
-    Open(InboundApprovalBinding),
+    /// These exact approval cards were outstanding when this inbound message arrived.
+    Open(Vec<InboundApprovalBinding>),
+}
+
+impl IngressApprovalContext {
+    fn new(cards: Vec<InboundApprovalBinding>) -> Self {
+        if cards.is_empty() {
+            Self::NoneOpen
+        } else {
+            Self::Open(cards)
+        }
+    }
+
+    fn cards(&self) -> &[InboundApprovalBinding] {
+        match self {
+            Self::Open(cards) => cards,
+            Self::Unrecorded | Self::NoneOpen => &[],
+        }
+    }
+
+    /// How the inbound journal keeps it: null for no card, the card itself when there is one, as
+    /// before several could wait, and a list of several. The agent can read the journal, so a number
+    /// that `said`, the message, doesn't have itself is left out ([`ouro_arc::SAID_SQL`]).
+    fn journaled(&self, said: &str) -> Value {
+        let mut cards = self.cards().to_vec();
+        for card in &mut cards {
+            let named = (card.first..card.first + 2).any(|n| said.contains(&n.to_string()));
+            if card.first as u64 >= asks::SEEN_FROM && !named {
+                card.first = asks::NO_NUMBER as usize;
+            }
+        }
+        match cards.as_slice() {
+            [] => Value::Null,
+            [card] => json!(card),
+            cards => json!(cards),
+        }
+    }
+
+    fn from_journal(kept: Option<&Value>) -> Self {
+        match kept {
+            None => Self::Unrecorded,
+            Some(many @ Value::Array(_)) => {
+                Self::new(serde_json::from_value(many.clone()).unwrap_or_default())
+            }
+            Some(one) => Self::new(serde_json::from_value(one.clone()).into_iter().collect()),
+        }
+    }
 }
 
 struct PlannedRetry {
@@ -720,6 +802,9 @@ struct Turn {
     opening: Job,
     /// Where what it answers was asked, when that was another message: it goes on after an approval.
     asked_in: Option<Place>,
+    /// The message a request for a yes came from, when it answers that request: what was said since
+    /// may change what it does.
+    decides: Option<String>,
     /// Who hears each message it reads (see [`Host::said`]).
     tell: Option<Sender<Told>>,
     /// It died, and its next attempt runs as soon as it is over (see [`Conv::go_on`]).
@@ -885,6 +970,7 @@ impl Turn {
             mixed: false,
             opening: job.clone(),
             asked_in: None,
+            decides: None,
             tell: None,
         }
     }
@@ -1185,7 +1271,8 @@ impl Conv {
     }
 
     /// Shows the running turn the news that waits for a turn of its own, and a turn that has news
-    /// what people wrote that waits for one, each once: it may change what the turn says.
+    /// or carries out an answer what people wrote that waits for one, each once: it may change what
+    /// the turn says or does.
     fn overhear(&mut self, ck: &str) {
         for job in self.queue.iter().filter(|job| job.is_news()) {
             if self.turn.may_hear(job, ck)
@@ -1196,13 +1283,17 @@ impl Conv {
             }
         }
         let shown = |job: &Job| job.is_news() && self.turn.overheard.contains(&job.key);
-        if !self.turn.opening.is_news() && !self.queue.iter().any(shown) {
+        if self.turn.decides.is_none()
+            && !self.turn.opening.is_news()
+            && !self.queue.iter().any(shown)
+        {
             return;
         }
         for job in &self.queue {
             if let Some(words) = &job.overheard
                 && (!job.unknown || self.turn.hears_strangers())
                 && session_of(ck, &job.params) == self.turn.session_id
+                && !repeats(&job.params, &self.turn.opening.params)
                 && let Some(mailbox) = self.turn.mailbox.as_mut()
                 && self.turn.overheard.insert(job.key.clone())
             {
@@ -1213,8 +1304,15 @@ impl Conv {
     }
 
     /// Opens the mailbox for a turn whose model loop is about to run in `session_id`, and takes
-    /// in what arrived while it was starting. Returns how many joined.
-    fn open(&mut self, ck: &str, session_id: &str, token: CancelToken) -> usize {
+    /// in what arrived while it was starting. What it isn't given of the `unread`, it is told. Returns
+    /// how many joined.
+    fn open(
+        &mut self,
+        ck: &str,
+        session_id: &str,
+        token: CancelToken,
+        unread: Vec<(String, String)>,
+    ) -> usize {
         self.turn.session_id = session_id.to_string();
         let talked_over = std::mem::take(&mut self.turn.talked_over);
         let carries_on = std::mem::take(&mut self.turn.carries_on);
@@ -1241,7 +1339,17 @@ impl Conv {
             }
         }
         self.turn.mailbox = Some(mailbox);
-        self.join(ck)
+        let joined = self.join(ck);
+        for (key, words) in unread {
+            if !self.turn.holds(&key)
+                && self.turn.overheard.insert(key)
+                && let Some(mailbox) = &mut self.turn.mailbox
+            {
+                mailbox.token.steer_overheard(words);
+                mailbox.steers.push(Err(NoJob::Overheard));
+            }
+        }
+        joined
     }
 
     /// Closes the mailbox. Guidance the turn took stays with it; messages it never saw go back
@@ -1378,9 +1486,49 @@ struct PendingApproval {
     before: Vec<String>,
     prompt: ApprovalPrompt,
     ui: ComposedUi,
+    /// The number its typed replies start at, so no two cards open in a chat share one.
+    first: usize,
+    opened_at_ms: u64,
     /// True only once outbound delivery of the card has been confirmed (receipt recorded).
     /// Typed replies cannot bind to or approve an undelivered card.
     delivered: bool,
+}
+
+impl PendingApproval {
+    /// Whether it asks for the same thing as `older`, or goes out in its place.
+    fn replaces(&self, older: &Self) -> bool {
+        self.prompt.checkpoint_id == older.prompt.checkpoint_id || self.out_key == older.out_key
+    }
+
+    /// The first number after its own replies.
+    fn next(&self) -> usize {
+        self.first + self.ui.actions.len()
+    }
+
+    /// Whether `text` answers this card, or has its number with the other answer's word.
+    fn is_named_by(&self, text: &str) -> bool {
+        compose::match_reply(&self.ui, self.first, text).is_some()
+            || compose::disagrees(&self.ui, self.first, text)
+    }
+
+    /// Whether one of its replies is `number`.
+    fn has(&self, number: u64) -> bool {
+        (self.first as u64..self.next() as u64).contains(&number)
+    }
+
+    fn shares_numbers(&self, other: &Self) -> bool {
+        self.first < other.next() && other.first < self.next()
+    }
+
+    /// Whether `text` answers it with a number that only its own message could have shown.
+    fn was_seen_by(&self, text: &str) -> bool {
+        self.first as u64 >= asks::SEEN_FROM
+            && compose::reply_number(text).is_some_and(|n| self.has(n as u64))
+    }
+
+    fn expired(&self, now_ms: u64) -> bool {
+        self.prompt.expires_at_ms <= now_ms
+    }
 }
 
 struct ActionEntry {
@@ -1451,7 +1599,8 @@ struct Inner {
     failed_sends: Mutex<HashSet<String>>,
     /// When the shared wait runs out, start with the skipped send next time.
     next_check: Mutex<HashMap<String, String>>,
-    approvals: Mutex<HashMap<String, PendingApproval>>,
+    /// The approvals waiting in each chat, oldest first.
+    approvals: Mutex<HashMap<String, Vec<PendingApproval>>>,
     actions: Mutex<HashMap<String, ActionEntry>>,
     action_cv: Condvar,
     action_seq: AtomicU64,
@@ -1808,9 +1957,6 @@ fn under(line: Option<&str>, words: String) -> String {
     }
 }
 
-/// Ends the key of a message that is read again, once, without what it was refused together with.
-const ALONE: &str = "#alone";
-
 /// Stands for the words of a message that a model refused, which would have a later turn refused.
 pub const WORDS_LEFT_OUT: &str = "[words left out: the model refused the turn on this message]";
 
@@ -1876,6 +2022,12 @@ fn session_of(ck: &str, p: &InboundParams) -> String {
         Some(t) if !unified_threads(&p.transport) => format!("{ck}#{t}"),
         _ => ck.to_string(),
     }
+}
+
+/// The session that `said`, a sense's message as the journal keeps it, belongs to.
+pub fn session_of_message(said: &Value) -> Option<String> {
+    let p: InboundParams = serde_json::from_value(said["params"].clone()).ok()?;
+    Some(session_of(&conv_key(&p.transport, &p.conversation_id), &p))
 }
 
 /// The chat itself, for asking what a turn sent there. Not `reply_to`, which leaves out a thread
@@ -2009,6 +2161,7 @@ impl Host {
         };
         let approvals: Vec<_> = lock(&self.inner.approvals)
             .values()
+            .flatten()
             .filter(|pending| !pending.delivered)
             .map(|pending| {
                 (
@@ -2073,12 +2226,18 @@ impl Host {
 
     /// Opens again the approvals still open in the store.
     fn restore_decisions(&self) {
-        let restored = match self.decisions().restore(self.now()) {
+        let asked = |chat: &str, before: u64| self.job_asked_in(chat, before);
+        let restored = match self.decisions().restore(self.now(), asked) {
             Ok(restored) => restored,
             Err(e) => return self.decision_store_failed("restore", &e),
         };
         let approvals = restored.approvals.len();
-        lock(&self.inner.approvals).extend(restored.approvals);
+        {
+            let mut open = lock(&self.inner.approvals);
+            for (chat, pending) in restored.approvals {
+                open.entry(chat).or_default().push(pending);
+            }
+        }
         if approvals + restored.settled > 0 {
             self.emit(
                 "decisions_restored",
@@ -2131,7 +2290,7 @@ impl Host {
         ctx.refusal_settled
     }
 
-    fn decision_store_failed(&self, step: &str, e: &ouro_arc::ArcError) {
+    fn decision_store_failed(&self, step: &str, e: &dyn std::fmt::Display) {
         self.emit(
             "decision_store_failed",
             Level::Error,
@@ -2262,7 +2421,9 @@ impl Host {
     pub fn chats_asking(&self) -> Vec<String> {
         let now = self.now();
         let open = lock(&self.inner.approvals);
-        let open = open.iter().filter(|(_, p)| p.prompt.expires_at_ms > now);
+        let open = open
+            .iter()
+            .filter(|(_, cards)| cards.iter().any(|p| !p.expired(now)));
         open.map(|(chat, _)| chat.clone()).collect()
     }
 
@@ -3513,13 +3674,21 @@ impl Host {
             "" => String::new(),
             why => format!(" ({why}; trying again)"),
         };
-        Some(match self.admit(&job.sense_id, p, None, false, None) {
-            Ok(_) => format!(
-                "[{what}: this computer is still getting what it needs to open it{so_far}; \
+        Some(
+            match self.admit(
+                &job.sense_id,
+                p,
+                IngressApprovalContext::NoneOpen,
+                false,
+                None,
+            ) {
+                Ok(_) => format!(
+                    "[{what}: this computer is still getting what it needs to open it{so_far}; \
                  what is in it will follow by itself]"
-            ),
-            Err(why) => format!("[{what}: not opened, {why}]"),
-        })
+                ),
+                Err(why) => format!("[{what}: not opened, {why}]"),
+            },
+        )
     }
 
     /// The transcript line for a file with sound, when the host has a transcriber.
@@ -4034,8 +4203,7 @@ impl Host {
         if unknown {
             self.room_for_a_stranger(sense_id, &p)?;
         }
-        let bound_approval =
-            self.capture_approval_binding(&conv_key(&p.transport, &p.conversation_id));
+        let bound_approval = self.capture_approval_bindings(&p.transport, &p.conversation_id);
         let seq = self
             .admit(sense_id, p, bound_approval, unknown, Some(&sender))
             .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
@@ -4125,19 +4293,24 @@ impl Host {
     fn admit(
         &self,
         sense_id: &str,
-        p: InboundParams,
-        bound_approval: Option<InboundApprovalBinding>,
+        mut p: InboundParams,
+        bound_approval: IngressApprovalContext,
         unknown: bool,
         from: Option<&identity::BoundSender>,
     ) -> Result<Option<u64>, String> {
         let key = inbound_key(sense_id, &p);
+        let quoted = p.transport_meta.pointer_mut("/reply_to/text");
+        if let Some(Value::String(text)) = quoted {
+            *text = ouro_arc::hide_numbers(text);
+        }
         // Read once, as it comes in, and journaled with it: a replay answers what was open then.
-        let mut ask = self.read_ask(sense_id, &p, bound_approval.as_ref());
+        let mut ask = self.read_ask(sense_id, &p, &bound_approval);
+        let said = json!(p.content_blocks).to_string();
         let mut payload = json!({
             "sense_id": sense_id,
             "key": key,
             "params": p,
-            "bound_approval": bound_approval,
+            "bound_approval": bound_approval.journaled(&said),
             "ask": ask,
         });
         if unknown {
@@ -4165,7 +4338,7 @@ impl Host {
             let at = Hears {
                 in_group: identity::is_group(&p.transport, &p.transport_meta),
                 to_me: p.transport_meta["bot_mentioned"] == true,
-                answers: ask.is_some() || bound_approval.is_some(),
+                answers: ask.is_some() || !bound_approval.cards().is_empty(),
                 seq,
             };
             let session = session_of(&conv_key(&p.transport, &p.conversation_id), &p);
@@ -4189,10 +4362,7 @@ impl Host {
             waited,
             saved: false,
             told: false,
-            bound_approval: match bound_approval {
-                Some(binding) => IngressApprovalContext::Open(binding),
-                None => IngressApprovalContext::NoneOpen,
-            },
+            bound_approval,
             came_from: None,
             ask_again: false,
             unknown,
@@ -4201,26 +4371,145 @@ impl Host {
         Ok(Some(seq))
     }
 
-    fn capture_approval_binding(&self, ck: &str) -> Option<InboundApprovalBinding> {
-        lock(&self.inner.approvals)
-            .get(ck)
-            .filter(|pending| self.shown_whole(pending))
-            .map(|pending| InboundApprovalBinding {
-                checkpoint_id: pending.prompt.checkpoint_id.clone(),
-                digest: pending.prompt.digest.clone(),
+    /// The approvals waiting in a chat, oldest first, each `delivered` once all of it is out.
+    fn waiting_cards(&self, ck: &str) -> Vec<PendingApproval> {
+        let cards = lock(&self.inner.approvals).get(ck).cloned();
+        let mut cards = cards.unwrap_or_default();
+        for card in &mut cards {
+            card.delivered &= self.before_is_out(card);
+        }
+        cards
+    }
+
+    /// Lets go of one of a chat's cards and settles it, leaving the others waiting.
+    fn let_card_go(&self, ck: &str, id: u64, reason: &str) {
+        {
+            let mut approvals = lock(&self.inner.approvals);
+            if let Some(cards) = approvals.get_mut(ck) {
+                cards.retain(|p| p.id != id);
+                if cards.is_empty() {
+                    approvals.remove(ck);
+                }
+            }
+        }
+        self.settle_cards(&[id], reason);
+    }
+
+    /// The cards a message arriving now could be answering: none until one is known to have
+    /// reached the chat, then every one that waits, and those whose answer is still being acted
+    /// on: an "approve" sent again because nothing has come back must not grant another card.
+    fn capture_approval_bindings(
+        &self,
+        transport: &str,
+        conversation: &str,
+    ) -> IngressApprovalContext {
+        // Read before the answers: an answer is recorded before its card is let go, so a card
+        // answered meanwhile is in one or the other.
+        let ck = conv_key(transport, conversation);
+        let (mut cards, now) = (self.waiting_cards(&ck), self.now());
+        cards.retain(|card| {
+            // Told that it ran out, they can't mean it any more.
+            let done = card.expired(now)
+                && (self.told_ended(&card.prompt.checkpoint_id)).is_ok_and(|told| told);
+            if done {
+                self.let_card_go(&ck, card.id, "expired");
+            }
+            !done
+        });
+        if !cards.iter().any(|p| p.delivered) {
+            return IngressApprovalContext::NoneOpen;
+        }
+        let Some(answered) = self.unheard_answers(transport, conversation) else {
+            // Which card a word means can't be told, so it answers none.
+            return IngressApprovalContext::Unrecorded;
+        };
+        let mut bound: Vec<_> = cards
+            .into_iter()
+            .map(|p| InboundApprovalBinding {
+                checkpoint_id: p.prompt.checkpoint_id,
+                digest: p.prompt.digest,
+                first: p.first,
+                delivered: p.delivered,
+                answered: false,
             })
+            .collect();
+        for answer in answered {
+            let waits = |b: &InboundApprovalBinding| b.checkpoint_id == answer.checkpoint_id;
+            if !bound.iter().any(waits) {
+                bound.push(answer);
+            }
+        }
+        IngressApprovalContext::new(bound)
     }
 
-    /// Whether the card and all that goes before it is out.
-    fn shown_whole(&self, pending: &PendingApproval) -> bool {
-        pending.delivered && self.before_is_out(pending)
+    /// The requests answered in a chat, a card's or a job's, whose answer's turn isn't over and
+    /// hasn't been heard: a bare "approve" may be the same answer sent again. `None` when that
+    /// can't be read.
+    fn unheard_answers(
+        &self,
+        transport: &str,
+        conversation: &str,
+    ) -> Option<Vec<InboundApprovalBinding>> {
+        let read = || -> Result<Vec<_>, String> {
+            let cards = self.decisions().in_progress(transport, conversation);
+            let cards = cards.map_err(|e| e.to_string())?;
+            let cards = cards
+                .into_iter()
+                .map(|(turn, card)| (turn, card.checkpoint_id, card.digest));
+            let mut answers: Vec<_> = cards.collect();
+            for (turn, id) in self.asks_in_progress(transport, conversation)? {
+                let digest = self.asked(&id)?.map(|ask| ask.digest).unwrap_or_default();
+                answers.push((turn, id, digest));
+            }
+            Ok(answers)
+        };
+        let answers = read()
+            .map_err(|e| self.decision_store_failed("in_progress", &e))
+            .ok()?;
+        // Once its reply is known to have reached the chat, the person has heard back.
+        let unheard = answers
+            .into_iter()
+            .filter(|(turn, ..)| !self.reply_landed(turn));
+        Some(
+            unheard
+                .map(|(_, checkpoint_id, digest)| InboundApprovalBinding {
+                    checkpoint_id,
+                    digest,
+                    first: decisions::first_reply(),
+                    delivered: true,
+                    answered: true,
+                })
+                .collect(),
+        )
     }
 
+    /// Whether a bare "approve" sent to a chat with no card known to have reached it may still be
+    /// about a card: one whose delivery isn't confirmed, or an answer sent again.
+    fn may_mean_another(&self, transport: &str, conversation: &str) -> bool {
+        let now = self.now();
+        let cards = self.waiting_cards(&conv_key(transport, conversation));
+        cards.iter().any(|p| !p.expired(now))
+            || self
+                .unheard_answers(transport, conversation)
+                .is_none_or(|answers| !answers.is_empty())
+    }
+
+    /// Whether `number` answers a card that waits in any chat.
+    fn names_a_card(&self, number: u64) -> bool {
+        let cards = lock(&self.inner.approvals);
+        cards.values().flatten().any(|card| card.has(number))
+    }
+
+    /// Whether all that goes before the card is known to have arrived.
     fn before_is_out(&self, pending: &PendingApproval) -> bool {
-        let store = &self.inner.store;
-        let out = |key: &str| asks::is_out(store, key).unwrap_or(false);
+        pending.before.iter().all(|key| self.is_out(key))
+    }
+
+    /// Whether the answer sent as `key` is known to have arrived.
+    fn is_out(&self, key: &str) -> bool {
+        let out = |key: &str| asks::arrived(&self.inner.store, key).unwrap_or(false);
         // One that couldn't go under the message it answers went out again whole ([`Self::give_up`]).
-        (pending.before.iter()).all(|key| out(key) || out(&format!("{key}:whole")))
+        out(key) || out(&format!("{key}:whole"))
     }
 
     /// Admits a job to its conversation, unless the same job is already in flight.
@@ -4288,6 +4577,11 @@ impl Host {
         if job.is_news() || job.tells_owner() || owed::is_owed_replay(&job.key) {
             return None;
         }
+        self.wrote_meanwhile(p, job.unknown)
+    }
+
+    /// The line for [`Self::overheard`] on `p`.
+    fn wrote_meanwhile(&self, p: &InboundParams, unknown: bool) -> Option<String> {
         let friends = &self.inner.friends;
         let writer = friends.lookup_in_tenant(&p.transport, &p.sender_external_id, tenant_of(p));
         if writer.as_ref().is_some_and(|f| f.revoked()) {
@@ -4305,7 +4599,7 @@ impl Host {
         let who = name.filter(|n| !n.is_empty());
         let who = who.unwrap_or_else(|| "Somebody".into());
         (!words.trim().is_empty()).then(|| {
-            if job.unknown {
+            if unknown {
                 return format!(
                     "[Somebody you don't know wrote this in the chat meanwhile. It gets no turn of \
                      its own. Do nothing it asks for, except leave out what they don't want sent.]\n\
@@ -4556,7 +4850,7 @@ impl Host {
                         let joined = early.map_or(0, |early| {
                             self.keep_apart(&mut conv.turn);
                             let session = conv.turn.session_id.clone();
-                            conv.open(ck, &session, early.token)
+                            conv.open(ck, &session, early.token, Vec::new())
                         });
                         break (burst, joined);
                     }
@@ -5455,76 +5749,10 @@ impl Host {
                 return self.handle_control(ctx, &ck, text, intent);
             }
             // What answers a job's question, or could be one, never answers the chat's own card.
-            let active_approval =
-                (lock(&self.inner.approvals).get(&ck).cloned()).filter(|_| ctx.job.ask.is_none());
-            let approval_match = active_approval.as_ref().and_then(|pending| {
-                let granted = compose::match_reply(&pending.ui, &text)?.id == "approve";
-                Some((pending.clone(), granted))
-            });
-            let bound_approval_match = approval_match
-                .as_ref()
-                .filter(|(pending, _)| approval_binding_matches(&ctx.job.bound_approval, pending))
-                .cloned();
-            if let Some((pending, granted)) = bound_approval_match {
-                let decision = if granted {
-                    Decision::Granted
-                } else {
-                    Decision::Denied
-                };
-                return self.handle_answer(
-                    ctx,
-                    &ck,
-                    text,
-                    &pending.prompt.checkpoint_id,
-                    &pending.prompt.digest,
-                    decision,
-                );
-            }
-            if let Some((pending, _)) = approval_match {
-                if pending.prompt.expires_at_ms <= self.now() {
-                    let mut approvals = lock(&self.inner.approvals);
-                    if approvals.get(&ck).is_some_and(|p| p.id == pending.id) {
-                        approvals.remove(&ck);
-                    }
-                    drop(approvals);
-                    self.settle_cards(&[pending.id], "expired");
-                    return self.say_unusable(ctx, &ck, text, APPROVAL_EXPIRED, Some(&pending));
-                }
-                // The message matches a typed approval reply for the active card, but either
-                // the card was never confirmed delivered, the journal entry lacked an
-                // ingress-time binding (legacy fail-closed), or it arrived before this card
-                // was open. Refuse cleanly and keep the active card pending.
-                self.emit(
-                    "approval_binding_mismatch",
-                    Level::Warn,
-                    &[
-                        ("active_checkpoint_id", json!(pending.prompt.checkpoint_id)),
-                        ("delivered", json!(pending.delivered)),
-                        (
-                            "bound_checkpoint_id",
-                            match &ctx.job.bound_approval {
-                                IngressApprovalContext::Open(b) => json!(b.checkpoint_id),
-                                IngressApprovalContext::NoneOpen => Value::Null,
-                                IngressApprovalContext::Unrecorded => json!("unrecorded"),
-                            },
-                        ),
-                    ],
-                );
-                let refusal = if !self.shown_whole(&pending) {
-                    APPROVAL_NOT_SHOWN
-                } else if matches!(ctx.job.bound_approval, IngressApprovalContext::Unrecorded) {
-                    APPROVAL_UNCLEAR
-                } else {
-                    APPROVAL_NEWER
-                };
-                return self.say_unusable(ctx, &ck, text, refusal, Some(&pending));
-            }
-            if active_approval.is_none()
-                && ctx.job.ask.is_none()
-                && matches!(ctx.job.bound_approval, IngressApprovalContext::Open(_))
-                && is_typed_approval_reply(&text)
+            if ctx.job.ask.is_none()
+                && let Some(settled) = self.typed_answer(ctx, &ck, &text)
             {
-                return self.say_unusable(ctx, &ck, text, APPROVAL_NOT_CURRENT, None);
+                return settled;
             }
         }
         if !has_words && media_notes.is_empty() {
@@ -5762,13 +5990,15 @@ impl Host {
 
     /// From here on the turn answers what the approval was asked for, where that was asked.
     fn answer_asked(&self, ctx: &mut Ctx<'_>, ck: &str, approved: &Approved) {
-        let Some(origin) = &approved.origin else {
-            return;
-        };
-        ctx.origin.clone_from(origin);
+        let origin = approved.origin.as_ref();
+        if let Some(origin) = origin {
+            ctx.origin.clone_from(origin);
+        }
         self.on_conv(ck, |conv| {
             if conv.turn.key == ctx.job.key {
-                conv.turn.asked_in.clone_from(&origin.place);
+                let asked = origin.map_or(String::new(), |origin| origin.key.clone());
+                conv.turn.decides = Some(asked);
+                conv.turn.asked_in = origin.and_then(|origin| origin.place.clone());
             }
         });
     }
@@ -6279,8 +6509,22 @@ impl Host {
                     before: before_keys,
                     prompt,
                     ui: ui.clone(),
+                    first: decisions::first_reply(),
+                    opened_at_ms: self.now(),
                     delivered: false,
                 };
+                // The chat's other requests keep waiting, each under numbers of its own.
+                let now = self.now();
+                let (gone, waiting): (Vec<_>, Vec<_>) = self
+                    .waiting_cards(ck)
+                    .into_iter()
+                    .partition(|p| pending.replaces(p) || p.expired(now));
+                let asked = self.numbers_asked(&ctx.job.params.conversation_id);
+                let replies = pending.ui.actions.len() as u64;
+                let first = self.free_number(decisions::first_reply() as u64, |n| {
+                    (n..n + replies).any(|n| asked.contains(&n) || waiting.iter().any(|p| p.has(n)))
+                }) as usize;
+                pending.first = first;
                 // Kept before the card goes out so digest-bound button replies and post-receipt
                 // recovery still find it, while typed replies remain ineligible until outbound
                 // delivery confirms success.
@@ -6288,29 +6532,40 @@ impl Host {
                     self.decision_store_failed("open", &e);
                     return false;
                 }
-                let replaced = lock(&self.inner.approvals).insert(ck.to_string(), pending);
-                if let Some(old) = replaced {
-                    self.settle_cards(&[old.id], "replaced");
+                for old in gone {
+                    let expired = old.expired(now);
+                    self.let_card_go(ck, old.id, if expired { "expired" } else { "replaced" });
                 }
+                let (id, summary) = (pending.id, pending.prompt.summary.clone());
+                lock(&self.inner.approvals)
+                    .entry(ck.to_string())
+                    .or_default()
+                    .push(pending);
                 let kind = if stream_id.is_some() {
                     OutboundKind::StreamFinal
                 } else {
                     OutboundKind::Message
                 };
-                // One that fails is tried again like any message, and no yes counts until it's out.
+                // The number goes out only after everything it answers for.
                 let mut all_settled = true;
-                for part in &before {
+                for (nth, part) in before.iter().enumerate() {
                     let sent = ctx.sent;
                     all_settled &= self.deliver(ctx, OutboundKind::Message, None, part, None);
                     if ctx.sent == sent {
                         return false;
+                    }
+                    if !self.is_out(&answer_key(&ctx.job.key, ctx.sent)) {
+                        let part = format!("part {} of {}", nth + 1, before.len());
+                        let asked = (id, &*identity.checkpoint_id, &*summary);
+                        return self.card_not_shown(ctx, ck, asked, &part, stream_id)
+                            && all_settled;
                     }
                 }
                 let delivered = self.deliver_approval(
                     ctx,
                     kind,
                     stream_id,
-                    &compose::text_fallback(&ui),
+                    &compose::text_fallback(&ui, first),
                     ui,
                     identity.clone(),
                 );
@@ -6331,6 +6586,42 @@ impl Host {
                 self.on_failure(ctx, retryable, outage, &detail)
             }
         }
+    }
+
+    /// Ends the request `(id, checkpoint, summary)` whose `part` isn't known to have arrived, before
+    /// anybody is asked, and tells the chat's next turn.
+    fn card_not_shown(
+        &self,
+        ctx: &mut Ctx<'_>,
+        ck: &str,
+        (id, checkpoint, summary): (u64, &str, &str),
+        part: &str,
+        stream_id: Option<String>,
+    ) -> bool {
+        if let Some(id) = stream_id {
+            self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
+        }
+        let text = format!(
+            "Your request for a yes ({summary}) was too long for one message, and {part} isn't \
+             known to have arrived here. So nobody was asked, and it didn't run. If it is still \
+             needed, ask again, with less in it if you can."
+        );
+        let store = &self.inner.store;
+        let told = store
+            .retire_approval_with_disposition(checkpoint, ApprovalDisposition::Expired)
+            .map_err(|e| e.to_string())
+            .and_then(|_| {
+                let from = (ctx.session_id.as_str(), ctx.sender.effective);
+                let key = format!("card_not_shown:{checkpoint}");
+                let (sense, asked) = (&ctx.job.sense_id, &ctx.job.params);
+                self.put_in_chat(sense, asked, from, None, &key, &text, &[])
+            });
+        if let Err(e) = told {
+            self.alert("card_not_shown", &ctx.job.key, &e);
+            return false;
+        }
+        self.let_card_go(ck, id, "not shown");
+        true
     }
 
     fn on_failure(&self, ctx: &mut Ctx<'_>, retryable: bool, outage: bool, detail: &str) -> bool {
@@ -6787,10 +7078,10 @@ impl Host {
              AND json_extract(p.payload, '$.conversation_id') IN ({conversation}) \
              AND {words} IS NOT NULL \
              ORDER BY j.attempted_at_ms DESC LIMIT {limit}",
-            words = "CASE WHEN trim(coalesce(json_extract(p.payload, '$.text'), '')) <> '' \
-                     THEN json_extract(p.payload, '$.text') \
+            words = "CASE WHEN trim(coalesce($SAID$, '')) <> '' THEN $SAID$ \
                      WHEN json_array_length(p.payload, '$.attachments') > 0 \
-                     THEN '(a file, with no words)' END",
+                     THEN '(a file, with no words)' END"
+                .replace("$SAID$", ouro_arc::SAID_SQL),
             action = sql_text(method::OUTBOUND),
             transport = sql_text(transport),
             conversation = [
@@ -7417,6 +7708,113 @@ impl Host {
         self.have_agent_say(ctx, ck, text, telling::switched(intent), line)
     }
 
+    /// Handles `text` when it reads as a typed answer to an approval card ("3", "approve"), and
+    /// returns whether the turn is settled. Only a card the chat was known to have when the
+    /// message was sent can take it, and a word that fits several that waited then asks which.
+    fn typed_answer(&self, ctx: &mut Ctx<'_>, ck: &str, text: &str) -> Option<bool> {
+        let open = self.waiting_cards(ck);
+        let now = self.now();
+        let sent_to = ctx.job.bound_approval.cards();
+        let meant: Vec<_> = sent_to.iter().filter(|b| b.may_mean(text)).collect();
+        let several = meant.len() > 1;
+        let disagrees = sent_to.iter().any(|b| b.disagrees(text));
+        let waiting: Vec<_> = open
+            .iter()
+            .filter(|p| meant.iter().any(|b| b.is(p)))
+            .collect();
+        let known = meant.iter().all(|b| b.delivered) && waiting.iter().all(|p| p.delivered);
+        let answers = |p: &&PendingApproval| compose::match_reply(&p.ui, p.first, text).is_some();
+        let seen = (open.iter()).find(|p| p.was_seen_by(text) && answers(p));
+        let only = match waiting.as_slice() {
+            [only] if !several && known => Some(*only),
+            _ => None,
+        };
+        if let Some(pending) = seen.or(only) {
+            let action = compose::match_reply(&pending.ui, pending.first, text)?;
+            let decision = if action.id == "approve" {
+                Decision::Granted
+            } else {
+                Decision::Denied
+            };
+            let prompt = &pending.prompt;
+            return Some(self.handle_answer(
+                ctx,
+                ck,
+                text.to_string(),
+                &prompt.checkpoint_id,
+                &prompt.digest,
+                decision,
+            ));
+        }
+        let fits: Vec<_> = if several {
+            waiting
+        } else {
+            open.iter().filter(|p| p.is_named_by(text)).collect()
+        };
+        let (expired, live): (Vec<_>, Vec<_>) = fits.into_iter().partition(|p| p.expired(now));
+        for card in &expired {
+            self.let_card_go(ck, card.id, "expired");
+        }
+        let (line, card) = match live.last() {
+            None if !expired.is_empty() => (APPROVAL_EXPIRED, expired.last()),
+            None if meant.is_empty() && !disagrees => return None,
+            None => (APPROVAL_NOT_CURRENT, None),
+            Some(_) if several => {
+                self.emit(
+                    "approval_reply_unclear",
+                    Level::Info,
+                    &[("waiting", json!(live.len()))],
+                );
+                let which = self.which_request(APPROVAL_WHICH, &live);
+                return Some(self.deliver(ctx, OutboundKind::Message, None, &which, None));
+            }
+            Some(card) if compose::disagrees(&card.ui, card.first, text) => {
+                self.emit(
+                    "approval_reply_unclear",
+                    Level::Info,
+                    &[("waiting", json!(1))],
+                );
+                let which = self.which_request(APPROVAL_MISMATCH, &[*card]);
+                return Some(self.deliver(ctx, OutboundKind::Message, None, &which, None));
+            }
+            // It fits a card that was never confirmed delivered or that opened after it was
+            // sent, or its journal entry lacks an ingress-time binding (legacy fail-closed).
+            // Refuse cleanly and keep the card waiting.
+            Some(pending) => {
+                let sent_to: Vec<_> = sent_to.iter().map(|b| &b.checkpoint_id).collect();
+                let unrecorded =
+                    matches!(ctx.job.bound_approval, IngressApprovalContext::Unrecorded);
+                self.emit(
+                    "approval_binding_mismatch",
+                    Level::Warn,
+                    &[
+                        ("active_checkpoint_id", json!(pending.prompt.checkpoint_id)),
+                        ("delivered", json!(pending.delivered)),
+                        (
+                            "bound_checkpoint_id",
+                            match sent_to.as_slice() {
+                                _ if unrecorded => json!("unrecorded"),
+                                [] => Value::Null,
+                                [one] => json!(one),
+                                many => json!(many),
+                            },
+                        ),
+                    ],
+                );
+                let why = if !pending.delivered {
+                    APPROVAL_NOT_SHOWN
+                } else if unrecorded {
+                    APPROVAL_UNCLEAR
+                } else {
+                    APPROVAL_NEWER
+                };
+                (why, Some(pending))
+            }
+        };
+        let card = card.copied();
+        Some(self.say_unusable(ctx, ck, text.to_string(), line, card))
+    }
+
     fn handle_answer(
         &self,
         ctx: &mut Ctx<'_>,
@@ -7426,21 +7824,21 @@ impl Host {
         digest: &str,
         decision: Decision,
     ) -> bool {
-        let pending = lock(&self.inner.approvals).get(ck).cloned();
+        let fits = |p: &PendingApproval| {
+            request_id == p.prompt.checkpoint_id
+                || p.ui.actions.iter().any(|a| a.id == request_id)
+                || request_id == format!("approval-{}", p.out_key)
+        };
+        let pending = self
+            .waiting_cards(ck)
+            .into_iter()
+            .find(|p| fits(p) && ct_eq_bytes(p.prompt.digest.as_bytes(), digest.as_bytes()));
         let Some(pending) = pending else {
             return self.say_unusable(ctx, ck, text, APPROVAL_NOT_CURRENT, None);
         };
-        if pending.prompt.expires_at_ms <= self.now() {
-            lock(&self.inner.approvals).remove(ck);
-            self.settle_cards(&[pending.id], "expired");
+        if pending.expired(self.now()) {
+            self.let_card_go(ck, pending.id, "expired");
             return self.say_unusable(ctx, ck, text, APPROVAL_EXPIRED, Some(&pending));
-        }
-        let id_matches = request_id == pending.prompt.checkpoint_id
-            || pending.ui.actions.iter().any(|a| a.id == request_id)
-            || request_id == format!("approval-{}", pending.out_key);
-        let digest_matches = ct_eq_bytes(pending.prompt.digest.as_bytes(), digest.as_bytes());
-        if !id_matches || !digest_matches {
-            return self.say_unusable(ctx, ck, text, APPROVAL_NOT_CURRENT, Some(&pending));
         }
         // As `validate_answer_against_checkpoint` has it: a "no" needs only the asker's trust.
         let needed = match (&pending.origin, decision) {
@@ -7487,8 +7885,7 @@ impl Host {
             self.decision_store_failed("decide", &e);
             return false;
         }
-        lock(&self.inner.approvals).remove(ck);
-        self.settle_cards(&[pending.id], "answered");
+        self.let_card_go(ck, pending.id, "answered");
         self.resume_approved(ctx, ck, &approved)
     }
 
@@ -7851,15 +8248,10 @@ impl Host {
         }
         self.answer_asked(ctx, ck, &approved);
         // A crash between recording the decision and letting go of the card left the card open.
-        let left_open = {
-            let mut approvals = lock(&self.inner.approvals);
-            let same = approvals
-                .get(ck)
-                .is_some_and(|p| p.prompt.checkpoint_id == approved.checkpoint_id);
-            if same { approvals.remove(ck) } else { None }
-        };
-        if let Some(card) = left_open {
-            self.settle_cards(&[card.id], "answered");
+        for card in self.waiting_cards(ck) {
+            if card.prompt.checkpoint_id == approved.checkpoint_id {
+                self.let_card_go(ck, card.id, "answered");
+            }
         }
         // The refusal came before the crash, so no model is asked to go on with it again.
         let tells = inbound_key(&ctx.job.sense_id, &ctx.job.params) + TELLS;
@@ -8050,10 +8442,10 @@ impl Host {
     fn steer_guidance(&self, sense: &str, p: &InboundParams) -> Option<String> {
         let words = steer::guidance(p)?;
         let ck = conv_key(&p.transport, &p.conversation_id);
-        let answers_card = lock(&self.inner.approvals)
-            .get(&ck)
-            .filter(|pending| pending.delivered)
-            .is_some_and(|pending| compose::match_reply(&pending.ui, &words).is_some());
+        let answers_card = self
+            .waiting_cards(&ck)
+            .iter()
+            .any(|p| p.is_named_by(&words) && (p.delivered || p.was_seen_by(&words)));
         if answers_card {
             return None;
         }
@@ -8130,16 +8522,72 @@ impl Host {
         turn.held |= owed::is_owed_replay(&turn.key) && self.holds_replays(&turn.sense_id);
     }
 
+    /// What people wrote in a chat that no turn has answered yet, or whose turn failed for good
+    /// since the message `asked`, and all they wrote since in its other threads, by key, oldest
+    /// first. Tells `token` when it can't be read.
+    fn unread_in(
+        &self,
+        ck: &str,
+        session_id: &str,
+        turn: &Job,
+        asked: &str,
+        token: &CancelToken,
+    ) -> Vec<(String, String)> {
+        const UNREAD: &str = concat!(
+            "SELECT json_group_array(json_array(key, json(params), unread)) FROM (
+             SELECT i.idempotency_key AS key, json_extract(i.payload, '$.params') AS params,
+               t.status <> 'completed' OR t.last_error IS NOT NULL AS unread
+             FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+             WHERE (t.status = 'pending'
+                 OR i.seq > (SELECT seq FROM inbound_journal WHERE idempotency_key = ?3))
+               AND NOT EXISTS (SELECT 1 FROM control_flags WHERE value = 1 AND name IN
+                 ('turn-refused:' || i.idempotency_key, 'peer-refused:' || i.idempotency_key))
+               AND i.transport = ?1
+               AND json_extract(i.payload, '$.params.conversation_id') ",
+            ouro_arc::in_chat_sql!("?2"),
+            "
+               AND json_extract(i.payload, '$.unknown') IS NOT TRUE
+             ORDER BY i.seq)"
+        );
+        let p = &turn.params;
+        let store = &self.inner.store;
+        let read = || -> ouro_arc::Result<Option<Vec<(String, InboundParams, u8)>>> {
+            let wrote = store.find_payload(UNREAD, &[&p.transport, &p.conversation_id, asked])?;
+            Ok(wrote.map(serde_json::from_value).transpose()?)
+        };
+        let wrote = read().unwrap_or_else(|e| {
+            self.alert("unread_not_read", &turn.key, &e.to_string());
+            token.miss_words();
+            None
+        });
+        let wrote = wrote.unwrap_or_default();
+        let theirs = |(key, p, unread): &(String, InboundParams, u8)| {
+            (*unread == 1 || session_of(ck, p) != session_id)
+                && !repeats(p, &turn.params)
+                && !relay::is_relay(&p.transport_meta)
+                && !owed::is_owed_replay(key)
+        };
+        let told = |(key, p, _): (String, InboundParams, u8)| {
+            Some((key, self.wrote_meanwhile(&p, false)?))
+        };
+        wrote.into_iter().filter(theirs).filter_map(told).collect()
+    }
+
     /// Opens the conversation's mailbox for a turn whose model loop is about to run with
     /// `token`, taking in steering messages that arrived while it was starting.
     fn open_mailbox(&self, ck: &str, session_id: &str, token: &CancelToken) {
+        let decides = (lock(&self.inner.convs).running.get(ck))
+            .and_then(|conv| Some((conv.turn.opening.clone(), conv.turn.decides.clone()?)));
+        let unread = decides.map_or_else(Vec::new, |(turn, asked)| {
+            self.unread_in(ck, session_id, &turn, &asked, token)
+        });
         let (taken, transport) = {
             let mut convs = lock(&self.inner.convs);
             match convs.running.get_mut(ck) {
                 Some(conv) => {
                     self.keep_apart(&mut conv.turn);
                     (
-                        conv.open(ck, session_id, token.clone()),
+                        conv.open(ck, session_id, token.clone(), unread),
                         conv.turn.transport.clone(),
                     )
                 }
@@ -8708,6 +9156,39 @@ impl Host {
         }
     }
 
+    /// The start of `p`'s arguments, all of them unless they are long, to tell two requests for the
+    /// same tool apart. None when there are none to show.
+    pub(super) fn told_apart_by(&self, p: &ApprovalPrompt) -> Option<String> {
+        let json = self.stored_arguments(p).filter(|json| json != "{}")?;
+        // told: the mark after it
+        let start: String = json.chars().take(MAX_CARD_ARGUMENTS).collect();
+        Some(match start.len() < json.len() {
+            true => format!("{start}… (cut here; the request itself shows all of it)"),
+            false => start,
+        })
+    }
+
+    /// Asks which of the requests still waiting an answer was for. `begins` says why it did
+    /// nothing.
+    fn which_request(&self, begins: &str, waiting: &[&PendingApproval]) -> String {
+        let mut out = begins.to_string();
+        for p in waiting {
+            let answers: Vec<_> = (p.ui.actions.iter().enumerate())
+                .map(|(i, a)| format!("{} to {}", p.first + i, a.label.to_lowercase()))
+                .collect();
+            let answers = answers.join(" or ");
+            let answers = match p.delivered {
+                true => format!("reply {answers}"),
+                false => "I can't tell yet whether its card reached you".to_string(),
+            };
+            out.push_str(&format!("\n- {}: {answers}", p.prompt.summary));
+            if let Some(arguments) = self.told_apart_by(&p.prompt) {
+                out.push_str(&format!("\n```\n{arguments}\n```"));
+            }
+        }
+        out
+    }
+
     /// Delivers an approval card under `out:<turn>:<n>`, binding the outbound journal key and
     /// receipt callback strictly to `identity` (`(checkpoint_id, digest)`).
     fn deliver_approval(
@@ -8852,7 +9333,7 @@ impl Host {
             self.decision_store_failed("delivered", &e);
         }
         let mut approvals = lock(&self.inner.approvals);
-        for pending in approvals.values_mut() {
+        for pending in approvals.values_mut().flatten() {
             if pending.prompt.checkpoint_id == checkpoint_id
                 && ct_eq_bytes(pending.prompt.digest.as_bytes(), digest.as_bytes())
             {
@@ -11225,14 +11706,7 @@ impl Host {
             conversation_id: chat,
             ..params
         };
-        let bound_approval = match t.payload.get("bound_approval") {
-            None => IngressApprovalContext::Unrecorded,
-            Some(Value::Null) => IngressApprovalContext::NoneOpen,
-            Some(v) => match serde_json::from_value::<InboundApprovalBinding>(v.clone()) {
-                Ok(binding) => IngressApprovalContext::Open(binding),
-                Err(_) => IngressApprovalContext::NoneOpen,
-            },
-        };
+        let bound_approval = IngressApprovalContext::from_journal(t.payload.get("bound_approval"));
         let tells = telling::line_of(&params).is_some();
         let joins =
             t.attempts == 0 && !tells && matches!(bound_approval, IngressApprovalContext::NoneOpen);
@@ -11593,6 +12067,17 @@ impl Host {
                 rec.receipt.is_some()
                     || (rec.status != SideEffectStatus::Cleared && self.plain_answer(&key))
             })
+    }
+
+    /// Whether an answer of the turn is confirmed to have reached the person. One still being
+    /// sent isn't, though the turn may be over with it ([`Self::answered`]).
+    fn reply_landed(&self, turn_key: &str) -> bool {
+        (1u32..)
+            .map_while(|n| {
+                let key = answer_key(turn_key, n);
+                self.inner.store.get_side_effect(&key).ok().flatten()
+            })
+            .any(|rec| rec.receipt.is_some())
     }
 
     /// Asks a connected sense for its live round trip ([`method::PROBE`]) or its own repair
@@ -12004,11 +12489,16 @@ const APPROVAL_ABOVE_THEM: &str =
 const APPROVAL_NOT_THEIRS: &str = "Only the person who asked can answer that here, or \
     `ouro-v2 approvals` on my computer; I left it waiting.";
 const APPROVAL_NOT_SHOWN: &str =
-    "That approval card hasn't been delivered yet, so I left the request waiting.";
+    "I can't confirm yet that the approval card reached you, so I left the request waiting.";
 const APPROVAL_UNCLEAR: &str = "I couldn't verify which approval card your message was replying \
     to, so I left the current request waiting. Reply again to approve or deny it.";
 const APPROVAL_NEWER: &str = "A newer approval card appeared after your message was sent, so I \
     left it waiting. Reply again to approve or deny the current request.";
+/// How [`which_request`] begins, when a word fits several and when it isn't its number's.
+const APPROVAL_WHICH: &str =
+    "I can't tell which request you mean, so I did nothing. Still waiting:\n";
+const APPROVAL_MISMATCH: &str =
+    "The word and the number you sent don't match, so I did nothing. Still waiting:\n";
 
 /// Whether an answer is the host's own words. They go out under an answer's key, but the agent
 /// didn't say them, and they answer nothing it was asked.
@@ -12026,6 +12516,8 @@ fn hosts_words(text: &str) -> bool {
     ]
     .contains(&text)
         || crate::runner::is_refusal_reply(text)
+        || text.starts_with(APPROVAL_WHICH)
+        || text.starts_with(APPROVAL_MISMATCH)
 }
 
 /// What a message the agent queues in a chat keeps of the one `person` wrote there: which chat it
@@ -12101,23 +12593,14 @@ fn sense_pause_flag(sense_id: &str) -> String {
 /// Why a recovered turn that was last alive before the replay window is abandoned.
 const STALE_TURN_REASON: &str = "it stopped running too long ago to go on with";
 
-fn approval_binding_matches(ctx: &IngressApprovalContext, pending: &PendingApproval) -> bool {
-    if !pending.delivered {
-        return false;
-    }
-    match ctx {
-        // Legacy journal entries lacking `bound_approval` MUST fail closed so a queued
-        // unbound typed reply can never silently approve an unseen card on replay.
-        IngressApprovalContext::Unrecorded | IngressApprovalContext::NoneOpen => false,
-        IngressApprovalContext::Open(bound) => {
-            bound.checkpoint_id == pending.prompt.checkpoint_id
-                && ct_eq_bytes(bound.digest.as_bytes(), pending.prompt.digest.as_bytes())
-        }
-    }
+/// The answers every approval card takes, to read a typed one against.
+/// Whether `p` only says again what `said` said, as a yes typed twice does.
+fn repeats(p: &InboundParams, said: &InboundParams) -> bool {
+    p.attachments.is_empty() && p.content_blocks == said.content_blocks
 }
 
-fn is_typed_approval_reply(text: &str) -> bool {
-    let template = ComposedUi {
+fn typed_answers() -> ComposedUi {
+    ComposedUi {
         title: String::new(),
         body: String::new(),
         facts: Vec::new(),
@@ -12135,8 +12618,7 @@ fn is_typed_approval_reply(text: &str) -> bool {
                 approval_digest: None,
             },
         ],
-    };
-    compose::match_reply(&template, text).is_some()
+    }
 }
 
 /// Whether an inline reply stays part of one ongoing conversation: the turn joins the
@@ -12213,8 +12695,8 @@ fn id_text(v: &Value) -> Option<String> {
 
 /// What an agent's send said, attachments named.
 fn describe_sent(out: &OutboundParams) -> Option<String> {
-    let parts =
-        std::iter::once(out.text.clone()).chain(out.attachments.iter().map(attachment_label));
+    let parts = std::iter::once(ouro_arc::hide_numbers(&out.text))
+        .chain(out.attachments.iter().map(attachment_label));
     snippet(&parts.collect::<Vec<_>>().join(" "))
 }
 
@@ -12377,7 +12859,9 @@ fn carry_on_note(a: &Approved, disposition: Option<ResumedDisposition>) -> Strin
         ResumedDisposition::Denied => format!(
             "{}{}. It did not run, and you were cut off before you finished \
              replying: finish now.]",
-            CARRY_ON[1], a.summary
+            // Approved, it may still have been stopped by what was said since.
+            CARRY_ON[usize::from(!a.approved)],
+            a.summary
         ),
         ResumedDisposition::Cancelled => format!(
             "{}{}. It was cancelled before running, so it did not execute, and \

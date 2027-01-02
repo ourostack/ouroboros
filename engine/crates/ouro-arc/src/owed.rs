@@ -115,6 +115,9 @@ pub struct OwedMessage {
     pub machine: Option<String>,
 }
 
+/// Ends the key of a message that is read again, once, without what it was refused together with.
+pub const ALONE: &str = "#alone";
+
 /// The message a turn answers: a turn that answers an owed message has a key of its own.
 pub fn answers(key: &str) -> &str {
     key.strip_prefix(OWED_REPLAY_PREFIX)

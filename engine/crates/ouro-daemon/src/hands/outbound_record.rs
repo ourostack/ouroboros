@@ -950,39 +950,62 @@ pub(crate) fn waiting_guidance(
         let Some(root) = waiting.take() else {
             return Ok(Vec::new());
         };
-        let pending = load_pending(root, session)?;
-        let mut ready = Vec::new();
-        for (_, record) in pending {
-            match record
-                .settlement(arc, history, None)
-                .map_err(|e| e.to_string())?
-            {
-                // Either way the history already holds it.
-                Settlement::Recorded | Settlement::AwaitingDecision => continue,
-                Settlement::Missing | Settlement::Refused(_) => {}
-            }
-            let id = record.history_id();
-            // Left in the queue: the history keeps it once the turn is over.
-            if viewer.is_guest()
-                && note_trust(&id).is_some_and(|of| of.is_none_or(|trust| trust > viewer))
-            {
-                continue;
-            }
-            let id = (record.note || record.tracks_note_id).then_some(id);
-            if let Some(words) = record.guidance {
-                ready.push((id, words));
-            }
-        }
-        // Finish every fallible read before claiming anything. A live producer
-        // can win right up to this point, including while the journal is read.
-        Ok(ready
-            .into_iter()
-            .filter_map(|(id, words)| {
-                id.is_none_or(|id| cancel.claim_pending_note(&id))
-                    .then_some(words)
-            })
-            .collect())
+        let unread = unread(root, arc, session, viewer, cancel, history)?;
+        Ok(unread.into_iter().filter_map(|r| r.guidance).collect())
     }
+}
+
+/// The records waiting for `session` that `history` doesn't hold, as that history will keep them,
+/// for a turn that goes on from a call just answered.
+pub(crate) fn since_asked(
+    bundle_root: &Path,
+    arc: &ArcStore,
+    session: &str,
+    viewer: Trust,
+    cancel: &CancelToken,
+    history: &[Message],
+) -> Result<Vec<Message>, String> {
+    let unread = unread(bundle_root, arc, session, viewer, cancel, history)?;
+    Ok(unread.iter().map(PendingRecord::message).collect())
+}
+
+/// The records waiting for `session` that `viewer` may read and `history` doesn't hold, which
+/// nothing else gives to the turn of `cancel` from here on.
+fn unread(
+    bundle_root: &Path,
+    arc: &ArcStore,
+    session: &str,
+    viewer: Trust,
+    cancel: &CancelToken,
+    history: &[Message],
+) -> Result<Vec<PendingRecord>, String> {
+    let mut ready = Vec::new();
+    for (_, record) in load_pending(bundle_root, session)? {
+        match record
+            .settlement(arc, history, None)
+            .map_err(|e| e.to_string())?
+        {
+            // Either way the history already holds it.
+            Settlement::Recorded | Settlement::AwaitingDecision => continue,
+            Settlement::Missing | Settlement::Refused(_) => {}
+        }
+        // Left in the queue: the history keeps it once the turn is over.
+        if viewer.is_guest()
+            && note_trust(&record.history_id())
+                .is_some_and(|of| of.is_none_or(|trust| trust > viewer))
+        {
+            continue;
+        }
+        if record.guidance.is_some() {
+            ready.push(record);
+        }
+    }
+    // Finish every fallible read before claiming anything. A live producer
+    // can win right up to this point, including while the journal is read.
+    ready.retain(|record| {
+        !(record.note || record.tracks_note_id) || cancel.claim_pending_note(&record.history_id())
+    });
+    Ok(ready)
 }
 
 /// Appends every record waiting for `session` to its authoritative SQLite history, oldest first,
