@@ -778,9 +778,9 @@ mod tests {
         ] {
             write_raw(root, "one.json", &saved.to_string());
             assert_eq!(fixed_at(root, "one"), Some(fixed), "{saved}");
-            close(root, &one, "drained", "issue", 9).unwrap();
+            close(root, &one, "drained", "issue", 9, || {}).unwrap();
             assert_eq!(fixed_at(root, "one"), Some(fixed), "{saved}");
-            close(root, &one, "resolved", "fix", 10).unwrap();
+            close(root, &one, "resolved", "fix", 10, || {}).unwrap();
             assert_eq!(fixed_at(root, "one"), Some(10));
         }
     }
