@@ -783,9 +783,9 @@ pub enum ActionName {
     #[serde(rename = "person.vouch")]
     PersonVouch,
     /// Everybody in the chat `conversation_id`, as its app has it now:
-    /// `{"people": [{"account": "...", "joined_at_ms": 0}]}`, the date only if it is known. The
-    /// agent's own accounts are left out when the sense knows them. A sense that can't name every
-    /// one of the others answers with an error.
+    /// `{"people": [{"account": "...", "joined_at_ms": 0, "name": "...", "tenant_id": "..."}]}`,
+    /// all but the account only if known. The agent's own accounts are left out when the sense
+    /// knows them. A sense that can't name every one of the others answers with an error.
     #[serde(rename = "place.people")]
     PlacePeople,
     /// Lets a mail sender in or turns them away: `{"changed": bool}`.

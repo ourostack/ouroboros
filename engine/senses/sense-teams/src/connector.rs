@@ -33,6 +33,10 @@ pub struct ConversationRef {
     pub user: Account,
 }
 
+/// 4 pages of 500, the most Teams gives at once: for #6566. The host waits only seconds for the
+/// whole list; a guess, not measured.
+const MEMBER_PAGES: usize = 4;
+
 pub struct BotApi {
     agent: ureq::Agent,
     tokens: Arc<dyn TokenProvider>,
@@ -202,6 +206,31 @@ impl BotApi {
             encode_segment(id)
         );
         self.call("GET", &url, &Value::Null, &r.service_url, Effect::NoMessage)
+    }
+
+    /// Everybody in a chat now, a page at a time. An error when Teams doesn't list them all in
+    /// [`MEMBER_PAGES`].
+    pub fn members(&self, conv_id: &str, r: &ConversationRef) -> Result<Vec<Value>, RpcError> {
+        let first = format!(
+            "{}/v3/conversations/{}/pagedmembers?pageSize=500",
+            r.service_url.trim_end_matches('/'),
+            encode_segment(conv_id)
+        );
+        let (mut url, mut members) = (first.clone(), Vec::new());
+        for _ in 0..MEMBER_PAGES {
+            let page = self.call("GET", &url, &Value::Null, &r.service_url, Effect::NoMessage)?;
+            let Some(listed) = page["members"].as_array() else {
+                break;
+            };
+            members.extend(listed.iter().cloned());
+            match page["continuationToken"].as_str().filter(|t| !t.is_empty()) {
+                Some(next) => {
+                    url = format!("{first}&continuationToken={}", encode_segment(next));
+                }
+                None => return Ok(members),
+            }
+        }
+        Err(RpcError::new(code::TERMINAL, "Teams didn't list everyone"))
     }
 
     fn call(

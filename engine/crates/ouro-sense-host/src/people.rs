@@ -23,15 +23,24 @@ const ASK_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum Who {
-    /// The accounts in it, and when each joined if the place says. An account is not a friend:
-    /// that takes its own confirmation.
-    These(BTreeMap<String, Option<u64>>),
+    /// The accounts in it. An account is not a friend: that takes its own confirmation.
+    These(BTreeMap<String, Member>),
     /// Anybody can read it.
     Everyone,
     /// The place didn't say, or not lately. That is as good as everyone when something would be
     /// shown there, and nobody when something came from there.
     #[default]
     Unknown,
+}
+
+/// What a place says of one account in it, where it says so.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub joined_at_ms: Option<u64>,
+    /// What the person is called there, which may be their own choice.
+    pub name: Option<String>,
+    /// The organisation the account is in.
+    pub tenant: Option<String>,
 }
 
 /// What a place said, which stops counting after a minute.
@@ -66,7 +75,17 @@ impl People {
     fn of_chat(answer: &Value, asked_ms: u64) -> Self {
         let member = |member: &Value| {
             let account = member["account"].as_str()?.trim();
-            (!account.is_empty()).then(|| (account.into(), member["joined_at_ms"].as_u64()))
+            let text = |key: &str| {
+                let text = member[key].as_str()?.split_whitespace();
+                let text = text.collect::<Vec<_>>().join(" ").replace(['(', ')'], "");
+                (!text.is_empty()).then_some(text)
+            };
+            let about = Member {
+                joined_at_ms: member["joined_at_ms"].as_u64(),
+                name: text("name"),
+                tenant: text("tenant_id"),
+            };
+            (!account.is_empty()).then(|| (account.to_string(), about))
         };
         let these = (answer["people"].as_array())
             .filter(|people| !people.is_empty())
@@ -105,16 +124,16 @@ impl Host {
     }
 
     /// Everybody in `sense`'s chat `conversation_id` now, by name for a friend who was let in
-    /// and has the account to themselves, else by account. `None` when the chat can't name them all.
+    /// and has the account to themselves, else by account and what they are called there. `None` when the chat can't name them all.
     pub fn named_in(&self, sense: &str, conversation_id: &str, now_ms: u64) -> Option<Vec<String>> {
         let place = Place::Chat(format!("{sense}:{conversation_id}"));
         let Who::These(accounts) = self.people_in(&place, now_ms).who else {
             return None;
         };
         let friends = self.friend_records();
-        let named = |handle: String| {
+        let named = |(handle, member): (String, Member)| {
             let has = |f: &&FriendRecord| {
-                (f.external_ids.iter()).any(|e| e.matches(sense, &handle, None))
+                (f.external_ids.iter()).any(|e| e.matches(sense, &handle, member.tenant.as_deref()))
             };
             let mut having = friends.iter().filter(has);
             let friend = (having.next())
@@ -122,7 +141,7 @@ impl Host {
                     f.admission_state.as_deref() == Some("active") && having.next().is_none()
                 })
                 .map(|f| (f.name.clone(), f.id.clone()));
-            let saved = None;
+            let saved = friend.is_none().then_some(member.name).flatten();
             Participant {
                 handle,
                 friend,
@@ -130,6 +149,6 @@ impl Host {
             }
             .label()
         };
-        Some(accounts.into_keys().map(named).collect())
+        Some(accounts.into_iter().map(named).collect())
     }
 }

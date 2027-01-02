@@ -1,0 +1,1 @@
+After your agent sends a message to a Teams chat, it now sees who is in that chat, as it already does on iMessage, so a message that went to the wrong chat is noticed at once. People it has no record of are shown by their Teams name. Channels don't get this, because Teams can leave out people a channel is shared with.
