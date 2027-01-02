@@ -6362,16 +6362,35 @@ fn the_owners_yes_in_the_room_settles_it_once() {
     assert!(!world.context_of("thanks all").contains(id));
 
     // The request's own turn may still run when the owner says yes here.
+    let review_sends = |id: &str, text: &str| {
+        let sent = json!({"sense": "imessage", "conversation_id": "trip", "text": text});
+        let session = format!("scheduled:family-request-{id}");
+        let mut review = TurnRequest::new(&session, &format!("/tool send_message {sent}"));
+        review.trust = Trust::Family;
+        (world.daemon.run_turn(&review, &SyntheticModel).unwrap()).text
+    };
     let sent = world.outbox.sent.lock().unwrap().len();
-    let answer = json!({"sense": "imessage", "conversation_id": "trip", "text": "Joe, 555 0199"});
-    let mut review = TurnRequest::new(
-        &format!("scheduled:family-request-{id}"),
-        &format!("/tool send_message {answer}"),
-    );
-    review.trust = Trust::Family;
-    let said = world.daemon.run_turn(&review, &SyntheticModel).unwrap();
-    assert!(said.text.contains("Nothing was sent"), "{}", said.text);
+    let said = review_sends(id, "Joe, 555 0199");
+    assert!(said.contains("Nothing was sent"), "{said}");
     assert_eq!(world.outbox.sent.lock().unwrap().len(), sent);
+
+    // Or it was quicker than the yes.
+    let ask = json!({"step": "Send the roofer's number", "why": "A leak", "evidence": "The chat"});
+    let left = world.family_request("imessage:trip", Trust::Friend, ask);
+    let id = left["id"].as_str().unwrap();
+    review_sends(id, "Kim, 555 0144");
+    let settle = json!({"id": id, "status": "done"});
+    world.group_hears(
+        "trip",
+        FAMILY_PHONE,
+        &format!("/tool family_request {settle}"),
+    );
+    let told: Value = serde_json::from_str(&world.last_result("imessage:trip")).unwrap();
+    assert_eq!(
+        told["sent_here_already"],
+        json!(["Kim, 555 0144"]),
+        "{told}"
+    );
 }
 
 #[test]

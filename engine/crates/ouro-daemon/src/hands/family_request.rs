@@ -167,11 +167,10 @@ impl DaemonTools {
                     };
                     let mut row = json!({"id": r.id, "left": left, "state": state});
                     if let Some(reason) = &r.waiting {
-                        row["reason"] = json!(if in_the_room && r.owner_asked {
-                            WITH_THE_OWNER
-                        } else {
-                            reason
-                        });
+                        row["reason"] = match in_the_room {
+                            true => json!(in_front_of_everybody(r.owner_asked)),
+                            false => json!(reason),
+                        };
                     }
                     row
                 })
@@ -225,6 +224,7 @@ impl DaemonTools {
             }
         }
         let mut receipt_note = None;
+        let mut sent_here = Vec::new();
         if has_id && given > 1 {
             if !family {
                 return Err("Only Family can decide. Give just `id` to check your receipt.".into());
@@ -260,6 +260,16 @@ impl DaemonTools {
                 {
                     return Err("Already decided. Give only `id` to read the receipt.".into());
                 }
+                if in_the_room && decision == FamilyDecision::Done {
+                    // The request's own turn may have given it while this one ran.
+                    sent_here = family_reviews::sent_by_review(
+                        store,
+                        &id,
+                        review.request.at_ms,
+                        &ctx.session_id,
+                    )
+                    .map_err(error)?;
+                }
                 review.decision = Some(decision);
             } else {
                 receipt_note = Some(ALREADY_SETTLED);
@@ -287,12 +297,11 @@ impl DaemonTools {
                     receipt["note"] = json!(note(turn));
                 }
                 if let Some(reason) = &review.waiting {
-                    receipt["waiting"] = match review.owner_asked_at_ms {
-                        // What the owner was asked in their own chat stays out of this one.
-                        _ if family && !in_the_room => json!(reason),
-                        Some(_) => json!(WITH_THE_OWNER),
-                        None if acquaintance => json!("It's still being checked."),
-                        None => json!(reason),
+                    let asked = review.owner_asked_at_ms.is_some();
+                    receipt["waiting"] = if in_the_room || acquaintance || (asked && !family) {
+                        json!(in_front_of_everybody(asked))
+                    } else {
+                        json!(reason)
                     };
                 }
                 receipt
@@ -301,6 +310,10 @@ impl DaemonTools {
         receipt["id"] = json!(id);
         if let Some(note) = receipt_note {
             receipt["note"] = json!(note);
+        }
+        if !sent_here.is_empty() {
+            receipt["sent_here_already"] = json!(sent_here);
+            receipt["note"] = json!(SENT_HERE);
         }
         if !family {
             // An editor, a terminal or an MCP client has no chat to answer in, and a call ends.
@@ -374,6 +387,18 @@ const CHECKING: &str = "A Family turn of its own takes this from here: it asks t
 
 /// What a lower-trust session is told of a request the owner was asked about.
 const WITH_THE_OWNER: &str = "The owner was asked and hasn't answered yet.";
+
+/// What is said of a request that waits where others read it: its reason can be a question for the
+/// owner alone, or say what there is to be had.
+fn in_front_of_everybody(owner_asked: bool) -> &'static str {
+    match owner_asked {
+        true => WITH_THE_OWNER,
+        false => "It's still being checked.",
+    }
+}
+
+/// For a yes given in the room while the request's own turn was answering there.
+const SENT_HERE: &str = "You sent `sent_here_already` in this chat for this request while this turn ran. If that gave them the thing, give nothing more.";
 
 /// For a turn that settles what another settled first, such as a yes given in two chats.
 const ALREADY_SETTLED: &str = "It was settled before this call, so whatever it asked for was dealt with then. Give or send nothing more for it.";
