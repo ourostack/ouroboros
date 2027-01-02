@@ -292,9 +292,11 @@ const REMARK: &str = "Before you answer, look anything up or redo any work, go t
 const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It goes where the message that opened this turn was written, in its thread or the main chat; answer one from anywhere else in the chat with send_message. For the message that opened it, write a word or an update as plain text just before the tool calls it goes with (it is sent as its own message), end with the answer as plain text, and use send_message only to send a file. Once you use send_message here, plain text no longer reaches them this turn: send the rest with it too.";
 
 /// How long someone on a chat goes without a word before the turn is made to write one. Chosen by
-/// the agent on #4434, 2026-12-31, from a week of one person's chats: of 401 turns, one had spoken
-/// within 6 s and half were still silent at 40 s. Fairly sure of the size, not of the second.
-const WORD_WITHIN: std::time::Duration = std::time::Duration::from_secs(6);
+/// the agent on #6564, 2027-01-02, so that the first words go out within 10 s: a turn took 3.5 s to
+/// be ready and a word 4 s to write, both in the middle. Timed at 6, 4, 2 and 0 s, the answer came
+/// at the same moment at all but 0, where it waited for the word. Sure of that, less so that 2 s
+/// is better than 3.
+const WORD_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
 /// mid-turn is shown to the model as how long they have waited, since `since_ms`.
