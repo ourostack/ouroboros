@@ -362,9 +362,9 @@ fn read_missing() -> (&'static str, serde_json::Value) {
     )
 }
 
-/// A call that works: the agent's own saved name.
+/// A call that works in a friend's chat.
 fn works() -> (&'static str, serde_json::Value) {
-    ("read_file", json!({"path": "agent.json"}))
+    ("sense_status", json!({}))
 }
 
 #[test]
@@ -399,6 +399,35 @@ fn an_error_worked_round_is_offered_once() {
         looks[0]
     );
     assert!(!looks[1].contains("report_friction"), "{}", looks[1]);
+}
+
+#[test]
+fn a_report_made_at_one_look_does_not_hide_what_fails_next() {
+    let w = world(
+        |request| {
+            let reads = called(request, "read_file");
+            match reads > called(request, "report_friction") {
+                true => Ok(say("I couldn't read it.")),
+                false => Ok(call("read", "read_file", read_missing().1)),
+            }
+        },
+        |request| match called(request, "report_friction") {
+            0 => {
+                let report =
+                    json!({"component": "tool:shell", "severity": "low", "symptom": "It stops."});
+                Ok(call("report", "report_friction", report))
+            }
+            _ => rest(),
+        },
+    );
+    w.writes("m1", "what's on the list?");
+    w.writes("m2", "and now?");
+    let looks = w.looks();
+    let last = looks.last().unwrap();
+    assert!(
+        last.contains("failed: `read_file`. ") && last.contains(OFFER),
+        "{last}"
+    );
 }
 
 #[test]

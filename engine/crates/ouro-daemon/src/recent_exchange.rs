@@ -13,7 +13,9 @@ use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
 use ouro_core::cut::cut;
 use ouro_core::turn::{
-    CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, LET_GO, THOUGHT_ONLY_PROMPT, WROTE_CALL_PROMPT,
+    CONTINUE_PROMPT, CUT_CALL_PROMPT, EXPIRED_TOOL_RESULT_PREFIX, GO_ON,
+    HOOK_BLOCKED_TOOL_RESULT_PREFIX, INTERRUPTED_TOOL_RESULT_PREFIX, LET_GO,
+    SKIPPED_TOOL_RESULT_PREFIX, THOUGHT_ONLY_PROMPT, WROTE_CALL_PROMPT,
 };
 use ouro_core::waiting::is_look;
 use ouro_core::{ContentBlock, Message, Role, Trust};
@@ -434,42 +436,56 @@ fn since_last_look(history: &[Message], after: &str) -> Option<(usize, usize)> {
     })
 }
 
-/// Whether the agent used a tool since its last look, or from the turn `after` on, and reported
-/// nothing with `report_friction`: then the tools whose calls failed, with how often when that was
+/// How the harness's own answer to a call it stopped starts: no fault of the tool.
+const NOT_THE_TOOL: [&str; 5] = [
+    SKIPPED_TOOL_RESULT_PREFIX,
+    EXPIRED_TOOL_RESULT_PREFIX,
+    INTERRUPTED_TOOL_RESULT_PREFIX,
+    HOOK_BLOCKED_TOOL_RESULT_PREFIX,
+    "denied",
+];
+
+/// Whether the agent used a tool since its last look, or from the turn `after` on, without a
+/// `report_friction` after it: then the tools whose calls failed, with how often when that was
 /// more than once.
 pub(crate) fn unreported(history: &[Message], after: &str) -> Option<Vec<String>> {
     let (start, _) = since_last_look(history, after)?;
     let mut calls = Vec::new();
     for message in history[start..].iter().filter(|m| !m.proactive_outbound) {
         for (id, name, input) in message.tool_uses() {
-            calls.push((id, name, input, false));
+            calls.push((id, name, input, None));
         }
         for block in &message.content {
             if let ContentBlock::ToolResult {
                 tool_use_id,
+                content,
                 is_error: true,
                 ..
             } = block
                 // A later turn may use an id again.
                 && let Some(call) = calls.iter_mut().rev().find(|c| c.0 == tool_use_id)
             {
-                call.3 = true;
+                call.3 = Some(content.as_str());
             }
         }
     }
     let mut used = false;
     let mut failed: Vec<(&str, usize)> = Vec::new();
     for (_, name, input, error) in calls {
+        if error.is_some_and(|e| NOT_THE_TOOL.iter().any(|start| e.starts_with(start))) {
+            continue;
+        }
         match name {
             // Without a component it only looks at a report, or takes one.
             "report_friction" => {
                 let about = input["component"].as_str().unwrap_or_default();
-                if !error && !about.trim().is_empty() {
-                    return None;
+                if error.is_none() && !about.trim().is_empty() {
+                    used = false;
+                    failed.clear();
                 }
             }
             "rest" => {}
-            _ if error => match failed.iter_mut().find(|(n, _)| *n == name) {
+            _ if error.is_some() => match failed.iter_mut().find(|(n, _)| *n == name) {
                 Some((_, times)) => *times += 1,
                 None => failed.push((name, 1)),
             },
@@ -1937,7 +1953,7 @@ mod tests {
         let result = |id: &str, error| {
             Message::user(vec![ContentBlock::tool_result(id, "what it said", error)])
         };
-        let mut history = turn("Family (saved)", "Apples?", None);
+        let mut history = vec![Message::user_text("Apples?")];
         history[0].id = Some("turn:k".into());
         assert_eq!(unreported(&history, "k"), None);
 
@@ -1958,6 +1974,17 @@ mod tests {
         history.push(use_tool("t", "report_friction", about));
         history.push(result("t", false));
         assert_eq!(unreported(&history, "k"), None);
+
+        // What fails after a report still needs one, but a call the harness stopped didn't fail.
+        let stopped = "skipped: new guidance arrived before this ran";
+        history.push(use_tool("u", "shell", json!({})));
+        history.push(Message::user(vec![ContentBlock::tool_result(
+            "u", stopped, true,
+        )]));
+        assert_eq!(unreported(&history, "k"), None);
+        history.push(use_tool("v", "count", json!({})));
+        history.push(result("v", true));
+        assert_eq!(unreported(&history, "k"), Some(vec!["`count`".into()]));
     }
 
     #[test]
