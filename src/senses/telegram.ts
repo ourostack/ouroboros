@@ -86,6 +86,7 @@ import {
   createTelegramApprovalEffectPort,
   isSystemFailsafeNotice,
   FileTelegramEffectJournal,
+  prepareTelegramEffect,
   recordTelegramEffectsInSession,
   recoverTelegramEffectOutbox,
   resolveTelegramControlArtifact,
@@ -94,6 +95,7 @@ import {
   type TelegramEffectArtifact,
   type TelegramEffectAuthorization,
   type TelegramEffectAuthorizationInput,
+  type TelegramAuthorizedEffectInput,
   type TelegramEffectTarget,
 } from "./telegram-effect-adapter"
 import { createTelegramChatActions } from "./telegram-chat-actions"
@@ -196,7 +198,7 @@ const acceptedByTelegram = (artifact: TelegramEffectArtifact): boolean => artifa
 /** Telegram refused it, or it was never tried, so sending it again can't repeat it. */
 const safeToSendAgain = (artifact: TelegramEffectArtifact): boolean => !acceptedByTelegram(artifact) && artifact.parts.every((part) => part.state !== "attempting" && part.state !== "indeterminate")
 /** Messages the agent started itself. Never sent into the owner's chat while it is handed to someone else; replies are. */
-const SELF_STARTED_KEY = /^(?:external-event|held-batch|owner-notice|proactive):/u
+const SELF_STARTED_KEY = /^(?:external-event|held-batch|owner-notice|owner-route-watch|proactive):/u
 
 type TelegramTurnRunner = (options: RunSenseTurnOptions) => Promise<RunSenseTurnResult>
 type TelegramLongPollFactory = (options: TelegramLongPollOptions) => TelegramLongPoll
@@ -861,6 +863,10 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
   const authorizeAndNoteSpoke: typeof authorizeEffect = async (input) => {
     const authorization = await authorizeEffect(input)
     if (input.phase !== "send" || !authorization.allowed) return authorization
+    if (input.target.kind === "approved_relationship" && input.target.friendId === configuredOwnerFriendId
+      && input.target.sessionKey === configuredOwnerSessionKey && SELF_STARTED_KEY.test(input.idempotencyKey) && ownerChatIsHandedOff()) {
+      return { allowed: false, reason: "the owner's chat is handed off" }
+    }
     try {
       noteInboundSpoke(input.idempotencyKey)
     } catch (error) {
@@ -1125,9 +1131,10 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
   // (see telegram-handoff). Releases run one at a time so two callers never send the same held notice twice, and a notice leaves the
   // held file before it is sent: from then on the effect journal owns it, exactly like a notice that was never held.
   const heldNoticesPath = path.join(agentRoot, "state", "telegram", "held-owner-notices.json")
+  let incomingHandoffs = 0
   const ownerChatIsHandedOff = (): boolean => {
     const sessionPath = getSenseSessionPath(options.agentName, configuredOwnerFriendId, "telegram", configuredOwnerSessionKey, agentRoot)
-    return ownerChatHandedOff(loadSessionEnvelopeFile(sessionPath)?.events ?? [], Date.now())
+    return incomingHandoffs > 0 || ownerChatHandedOff(loadSessionEnvelopeFile(sessionPath)?.events ?? [], Date.now())
   }
   const holdNoticeDuringHandoff = (text: string, key: string): boolean => {
     if (!ownerChatIsHandedOff()) return false
@@ -1182,41 +1189,75 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     return { text: null, status: "saved", reached: "held", detail: heldForPeer() }
   }
   const ownerRouteWatchPath = path.join(agentRoot, "state", "telegram", "owner-route-watch.json")
-  const readOwnerRouteWatch = (): { failures: number; alertedAt: string | null } => {
+  type OwnerRouteWatch = { failures: number; alertedAt: string | null; pendingDownDetail?: string }
+  const readOwnerRouteWatch = (): OwnerRouteWatch => {
     try {
-      const parsed = JSON.parse(readFileSync(ownerRouteWatchPath, "utf8")) as { failures?: unknown; alertedAt?: unknown }
-      return { failures: Number.isSafeInteger(parsed.failures) ? parsed.failures as number : 0, alertedAt: typeof parsed.alertedAt === "string" ? parsed.alertedAt : null }
+      const parsed = JSON.parse(readFileSync(ownerRouteWatchPath, "utf8")) as { failures?: unknown; alertedAt?: unknown; pendingDownDetail?: unknown }
+      return {
+        failures: Number.isSafeInteger(parsed.failures) ? parsed.failures as number : 0,
+        alertedAt: typeof parsed.alertedAt === "string" ? parsed.alertedAt : null,
+        ...(typeof parsed.pendingDownDetail === "string" ? { pendingDownDetail: parsed.pendingDownDetail } : {}),
+      }
     } catch {
       return { failures: 0, alertedAt: null }
     }
   }
-  const writeOwnerRouteWatch = (state: { failures: number; alertedAt: string | null }): void => {
+  const writeOwnerRouteWatch = (state: OwnerRouteWatch): void => {
     mkdirSync(path.dirname(ownerRouteWatchPath), { recursive: true })
     writeFileAtomicSync(ownerRouteWatchPath, JSON.stringify(state))
   }
-  const checkOwnerRoute = async (): Promise<void> => {
+  const prepareOwnerRouteAlert = async (input: TelegramAuthorizedEffectInput): Promise<void> => {
+    if (getEffectJournal().readByIdempotencyKey(input.idempotencyKey)) return
+    acceptanceAuditBarrier()
+    const authorization = await authorizeEffect({ phase: "prepare", ...input })
+    prepareTelegramEffect(getEffectJournal(), { ...input, authorization })
+  }
+  const downAlert = (alertedAt: string, detail: string): TelegramAuthorizedEffectInput => ({
+    idempotencyKey: `owner-route-watch:down:${alertedAt}`, target: configuredOwnerTarget(), authorClass: "butler",
+    effect: { kind: "text", text: `${ownerRouteDownText(routeWords().peer)} What failed: ${detail}` },
+  })
+  const checkOwnerRouteOnce = async (): Promise<void> => {
     const probe = options.ownerRoute?.probe
     if (!probe) return
+    const before = readOwnerRouteWatch()
+    if (before.alertedAt && before.pendingDownDetail !== undefined) await prepareOwnerRouteAlert(downAlert(before.alertedAt, before.pendingDownDetail))
+    if (!ownerChatIsHandedOff()) await recoverEffectOutbox(true)
     const outcome = await probe()
     const state = readOwnerRouteWatch()
     if (outcome.status === "delivered") {
-      // The record is cleared before the silent "back" notice goes out: one that sticks must not keep the next outage from being told.
-      if (state.failures || state.alertedAt) writeOwnerRouteWatch({ failures: 0, alertedAt: null })
       if (state.alertedAt) {
-        await executeAuthorizedEffect({ idempotencyKey: `owner-route-watch:back:${state.alertedAt}`, target: configuredOwnerTarget(), authorClass: "butler", effect: { kind: "text", text: ownerRouteBackText(routeWords().peer), silent: true } })
-        emitNervesEvent({ component: "senses", event: "senses.telegram_owner_route_back", message: "told the owner, silently, that the primary agent is reachable again", meta: { agentName: options.agentName, downSince: state.alertedAt } })
+        const alert: TelegramAuthorizedEffectInput = { idempotencyKey: `owner-route-watch:back:${state.alertedAt}`, target: configuredOwnerTarget(), authorClass: "butler", effect: { kind: "text", text: ownerRouteBackText(routeWords().peer), silent: true } }
+        await prepareOwnerRouteAlert(alert)
+        // Clear before sending: a stuck "back" notice must not hide a later outage.
+        writeOwnerRouteWatch({ failures: 0, alertedAt: null })
+        if (!ownerChatIsHandedOff()) {
+          await executeAuthorizedEffect(alert)
+          emitNervesEvent({ component: "senses", event: "senses.telegram_owner_route_back", message: "told the owner, silently, that the primary agent is reachable again", meta: { agentName: options.agentName, downSince: state.alertedAt } })
+        }
+      } else if (state.failures) {
+        writeOwnerRouteWatch({ failures: 0, alertedAt: null })
       }
       return
     }
     const failures = state.failures + 1
     if (failures < OWNER_ROUTE_WATCH_FAILURES || state.alertedAt) {
-      writeOwnerRouteWatch({ failures, alertedAt: state.alertedAt })
+      writeOwnerRouteWatch({ ...state, failures })
       return
     }
     const alertedAt = new Date().toISOString()
-    await executeAuthorizedEffect({ idempotencyKey: `owner-route-watch:down:${alertedAt}`, target: configuredOwnerTarget(), authorClass: "butler", effect: { kind: "text", text: `${ownerRouteDownText(routeWords().peer)} What failed: ${outcome.detail}` } })
-    writeOwnerRouteWatch({ failures, alertedAt })
-    emitNervesEvent({ level: "warn", component: "senses", event: "senses.telegram_owner_route_down", message: "told the owner on Telegram that the primary agent has been unreachable for 15 minutes", meta: { agentName: options.agentName, detail: outcome.detail } })
+    writeOwnerRouteWatch({ failures, alertedAt, pendingDownDetail: outcome.detail })
+    const alert = downAlert(alertedAt, outcome.detail)
+    await prepareOwnerRouteAlert(alert)
+    if (!ownerChatIsHandedOff()) {
+      await executeAuthorizedEffect(alert)
+      emitNervesEvent({ level: "warn", component: "senses", event: "senses.telegram_owner_route_down", message: "told the owner on Telegram that the primary agent has been unreachable for 15 minutes", meta: { agentName: options.agentName, detail: outcome.detail } })
+    }
+  }
+  let ownerRouteCheck: Promise<void> = Promise.resolve()
+  const checkOwnerRoute = (): Promise<void> => {
+    const check = ownerRouteCheck.then(checkOwnerRouteOnce)
+    ownerRouteCheck = check.catch(() => undefined)
+    return check
   }
   /** With an owner route, held notices go to the peer one by one; a critical one it can't take goes to Telegram as a fallback. */
   const releaseHeldNoticesToRoute = async (route: OwnerRoute, signal?: AbortSignal): Promise<void> => {
@@ -1604,13 +1645,15 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     ),
     ...(options.admission.createDisplayCode ? { createDisplayCode: options.admission.createDisplayCode } : {}),
   }) : undefined
-  const recoverEffectOutbox = async (): Promise<void> => {
+  const recoverEffectOutbox = async (routeWatchOnly = false): Promise<void> => {
     if (!effectJournal && !existsSync(path.join(agentRoot, "state", "telegram", "effects"))) return
     const handedOff = ownerChatIsHandedOff()
     await recoverTelegramEffectOutbox({
       store: getEffectJournal(),
       execute: executeAuthorizedEffect,
-      matches: (artifact) => artifact.target.kind === "approved_relationship" && !(handedOff && SELF_STARTED_KEY.test(artifact.idempotencyKey)),
+      matches: (artifact) => artifact.target.kind === "approved_relationship"
+        && (!routeWatchOnly || artifact.idempotencyKey.startsWith("owner-route-watch:"))
+        && !(handedOff && SELF_STARTED_KEY.test(artifact.idempotencyKey)),
     })
     const accepted = getEffectJournal().list().filter((artifact) => artifact.target.kind === "approved_relationship" && artifact.parts.some((part) => part.state === "accepted"))
     for (const artifact of accepted) {
@@ -1962,10 +2005,16 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
   }
 
   const onMessage = (inbound: TelegramInboundMessage): Promise<void> => runWithAcceptanceAuditOwner(async () => {
-    const message = await nameReactionTarget(inbound)
-    const turn = beginInbound(inboundIdFor(message.updateId))
-    if (!turn) return
-    await runInboundTurn(turn, () => handleAuthorizedMessage(message))
+    const handoff = handoffWordsForMessage(inbound.text, [], Date.now()) !== null
+    if (handoff) incomingHandoffs += 1
+    try {
+      const message = await nameReactionTarget(inbound)
+      const turn = beginInbound(inboundIdFor(message.updateId))
+      if (!turn) return
+      await runInboundTurn(turn, () => handleAuthorizedMessage(message))
+    } finally {
+      if (handoff) incomingHandoffs -= 1
+    }
   })
 
   const handleAuthorizedMessage = async (message: TelegramInboundMessage): Promise<void> => {

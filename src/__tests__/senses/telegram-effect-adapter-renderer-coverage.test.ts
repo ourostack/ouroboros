@@ -11,6 +11,7 @@ vi.mock("../../senses/telegram-client", async (importOriginal) => ({
 }))
 
 import { executeTelegramEffect, FileTelegramEffectJournal, prepareTelegramEffect } from "../../senses/telegram-effect-adapter"
+import type { TelegramBotApi } from "../../senses/telegram-client"
 
 const roots: string[] = []
 const target = { kind: "approved_relationship" as const, friendId: "ari", sessionKey: "telegram:ari" }
@@ -27,9 +28,15 @@ describe("Telegram effect renderer contract", () => {
     roots.push(root)
     const store = new FileTelegramEffectJournal(root)
     const artifact = prepareTelegramEffect(store, { idempotencyKey: "renderer:drift", target, authorClass: "butler", effect: { kind: "text", text: "One part" }, authorization })
-    sendTelegramText.mockResolvedValue([1, 2])
+    sendTelegramText.mockImplementation(async (api: TelegramBotApi, chatId: string, text: string) => {
+      await api.request("sendMessage", { chat_id: chatId, text })
+      await api.request("sendMessage", { chat_id: chatId, text })
+      return [1, 2]
+    })
+    const request = vi.fn(async () => ({ message_id: 1 }))
 
-    await expect(executeTelegramEffect(store, artifact.id, { request: vi.fn() }, () => authorization)).rejects.toThrow("unexpected message count")
+    await expect(executeTelegramEffect(store, artifact.id, { request }, () => authorization)).rejects.toThrow("unexpected message count")
+    expect(request).toHaveBeenCalledTimes(2)
     expect(store.read(artifact.id).parts[0]).toMatchObject({ state: "indeterminate" })
   })
 })

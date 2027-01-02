@@ -634,6 +634,28 @@ describe("Telegram effect adapter", () => {
     await expect(executeDuring({ idempotencyKey: "cancel:send", target, authorClass: "butler", effect: { kind: "text", text: "No" }, signal: during.signal })).rejects.toThrow("cancelled before send")
   })
 
+  it("defers an HTML fallback cancelled after the first request was refused", async () => {
+    const store = journal()
+    const controller = new AbortController()
+    const reason = new Error("cancelled before fallback")
+    const request = vi.fn(async () => {
+      if (request.mock.calls.length === 1) {
+        controller.abort(reason)
+        throw new TelegramApiError("bad html", { status: 400, errorCode: 400 })
+      }
+      return { message_id: 73 }
+    })
+    const execute = createTelegramAuthorizedEffectExecutor({ store, api: { request }, authorize: () => authorization })
+    const input = { idempotencyKey: "cancel:fallback", target, authorClass: "butler" as const, effect: { kind: "text" as const, text: "**No**" } }
+
+    await expect(execute({ ...input, signal: controller.signal })).rejects.toBe(reason)
+    expect(request).toHaveBeenCalledOnce()
+    expect(store.readByIdempotencyKey(input.idempotencyKey)?.parts).toEqual([expect.objectContaining({ state: "prepared", attempts: 1 })])
+
+    await expect(execute(input)).resolves.toMatchObject({ parts: [{ state: "accepted", messageId: 73, attempts: 2 }] })
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+
   it("handles explicit card rendering rejection and fences admission route drift", async () => {
     const store = journal()
     const card = prepareTelegramEffect(store, { idempotencyKey: "card:fallback", target, authorClass: "control", effect: { kind: "card", text: "<Allow?>", buttons: [[{ text: "Allow", callbackData: "allow:2" }]] }, authorization })

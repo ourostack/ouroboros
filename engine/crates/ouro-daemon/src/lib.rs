@@ -317,7 +317,7 @@ const WORD_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 const WORD_LATE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// How long a chat's turn waits for a silent model or a tool call once there is something for it to
-/// read.
+/// read, and how long somebody who wrote again waits for a silent model before they are told.
 // 30 s: agent ouroboros 2027-01-02, as long as another session waited before it wrote past a stuck turn (#6153); fairly sure
 const LETS_GO_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -348,6 +348,7 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         word_late: Some(WORD_LATE),
         // A call's provider looks whether it is still wanted only when more comes.
         lets_go_after: (chat.is_some() && to.sense != "voice").then_some(LETS_GO_AFTER),
+        stuck_after: (waits && to.sense != "voice").then_some(LETS_GO_AFTER),
     })
 }
 
@@ -8497,6 +8498,7 @@ impl Daemon {
             cfg.waiting =
                 waiting(req, self.asked_at(req)).map(|chat| ouro_core::waiting::Waiting {
                     lets_go_after: chat.lets_go_after.map(|_| self.lets_go_after),
+                    stuck_after: chat.stuck_after.map(|_| self.lets_go_after),
                     ..chat
                 });
             if let (Some(waiting), Some(chat)) = (&mut cfg.waiting, rest::Chat::of(self, req)) {
@@ -9778,6 +9780,22 @@ impl Daemon {
             Some((first, also)) => (first.as_str(), also),
             None => (key, &[][..]),
         };
+        // Whether any try at this message, whichever build ran it, told them that the model is
+        // stuck. Read before the history is trimmed. What else is still owed there doesn't count:
+        // a line about that says nothing to somebody who asks something new.
+        if let Some(waiting) = &mut cfg.waiting {
+            let saved = if req.clean_context { &kept } else { &history };
+            let before = self.goes_on(saved, key, None, saved.len());
+            let mut asked = before.map_or_else(Vec::new, |before| before.keys);
+            asked.extend([key.to_string(), answers.to_string()]);
+            let ours = |turn: &str| {
+                let about = ouro_arc::answers(turn);
+                asked.iter().any(|key| ouro_arc::answers(key) == about)
+            };
+            if ouro_core::turn::told_stuck(saved, ours) {
+                waiting.stuck_after = None;
+            }
+        }
         let answering = if req.clean_context {
             Answering::afresh(answers, hands::unanswered::fresh_key())
         } else {

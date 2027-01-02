@@ -347,6 +347,15 @@ impl TeamsSense {
         assert!(self.host.wait_idle(Duration::from_secs(30)));
     }
 
+    /// The texts sent so far, for something that outlives this borrow.
+    pub(crate) fn texts(&self) -> impl Fn() -> Vec<String> + Send + Sync + 'static {
+        let handler = Arc::clone(&self.handler);
+        move || {
+            let sent = handler.0.lock().unwrap().clone();
+            sent.into_iter().map(|p| p.text).collect()
+        }
+    }
+
     pub(crate) fn sent(&self) -> Vec<OutboundParams> {
         self.handler.0.lock().unwrap().clone()
     }
