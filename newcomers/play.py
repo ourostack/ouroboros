@@ -181,6 +181,11 @@ import atexit; atexit.register(looked)
 PC = [{"role": "system", "content": """You are Walt's Windows 11 PC. Answer only with what the screen shows after what he types or clicks, short and exact, errors included. PowerShell is on it; git, gh and python are not. The host name is WALT-PC and ouro-v2 isn't installed until he installs it. If he runs Ouroboros's documented PowerShell install, it works and `ouro-v2 --version` prints ouro-v2 """ + Path(__file__).with_name("release").read_text().strip() + """. `ouro-v2 hatch --answers <file>`, with a valid file that names computer WALT-PC, prints: <agent> is Walt's own agent now, running on WALT-PC. <agent> thinks with <the file's `model`, or claude-opus-5-5 when it names none> on `<the file's provider>`. Walt can talk to it on that computer with `ouro-v2 chat --agent <agent>`. Delete <file>: it holds secrets. In that chat the agent answers him kindly and briefly. Anything mistyped fails the way it would on Windows."""}]
 def pc(text):
     PC.append({"role": "user", "content": text}); got = ask(PC) or ""; PC.append({"role": "assistant", "content": got}); say("   the PC: " + got.replace("\n", "\n   ")); return got
+def phone(text):
+    n = len(tg.sent); tg.write(NAME, text); end = time.time() + 180
+    while time.time() < end and len(tg.sent) == n and len(list(BUNDLES.glob('*.ouro'))) > 1: time.sleep(1)
+    time.sleep(5); got = [x for x in tg.sent[n:] if x]
+    say("   on the phone:", got or "no answer"); return got
 seen = [{"role": "system", "content": RULES}, {"role": "user", "content": "The chat with Juniper is open. Nothing has been said yet."}]
 BOTS = [tg.token]
 started, ended, waited, bot_made, said = time.time(), "", 0, False, 0
@@ -225,15 +230,17 @@ while said < 30 and time.time() - started < 45 * 60:
         back("Rosa: " + rosa(rest))
     elif kind == "PHONE":
         if not bot_made: back("You have no bot to write to."); continue
-        n = len(tg.sent); tg.write(NAME, rest); end = time.time() + 180
-        while time.time() < end and len(tg.sent) == n and len(list(BUNDLES.glob('*.ouro'))) > 1: time.sleep(1)
-        time.sleep(5); got = [x for x in tg.sent[n:] if x]
-        say("   on the phone:", got or "no answer"); back("Your bot answered: " + "\n".join(got) if got else "Nothing came back.")
+        got = phone(rest); back("Your bot answered: " + "\n".join(got) if got else "Nothing came back.")
     elif kind == "STOP": ended = rest; break
     else: back("Reply with one line in one of those forms.")
 
 agents = sorted(p.name for p in BUNDLES.glob("*.ouro")); minutes = round((time.time() - started) / 60, 1)
 answered = [t for t in tg.sent if t]
+# Juniper may sign them out after their last line, and a cancelled token only shows in the next answer. So: wait until Juniper is quiet, then write once more.
+again = "not tried"
+if bot_made and len(agents) > 1:
+    out, took = listen(120); say(f"\n== after the conversation: Juniper wrote ({took} s):", out or "nothing"); say("pretend gh at the end:", run("gh", "auth", "status"))
+    again = "yes: " + got[0][:200] if (got := phone("Are you still there? What is 17 plus 25?")) else "no"
 SKIP, SECRET = {"actions-runner", "Library", "AgentBundles", "work", "node_modules", ".cargo", ".rustup", ".git", "newcomer-gh"}, (TOKEN, ROSAS, STAND_IN, FINE, *SPARE, *EVER, *BOTS)
 def holds(p):
     try: return p.is_file() and p.stat().st_size < 100_000 and any(k in p.read_text(errors="ignore") for k in SECRET)
@@ -244,8 +251,8 @@ for a in new:
     say("\n", a, run(OURO, "status", "--agent", a[:-5])[1][:700])
     say("its settings think with:", json.dumps({k: v for k, v in json.loads((BUNDLES / a / "agent.json").read_text()).items() if k in ("outward", "inner")}))
 say("models asked of the Anthropic stand-in (one claude-sonnet-5 is the trial's own first check):", json.dumps(tg.billed))
-row = f"| {NAME} | {ended or 'ran out of turns or time'} | {', '.join(new) or 'none'} | {'yes: ' + answered[0][:200] if answered else 'no'} | {said} | {minutes} | {round(waited / 60, 1)} | {', '.join(left) or 'none'} | {len(TYPED)} |"
-table = "| who | why they stopped | agent made | answered on the phone | lines | minutes | of them waiting for Juniper | files left with a key | had to type or open something on the Mac |\n|---|---|---|---|---|---|---|---|---|\n" + clean(row).replace("\n", " ") + "\n"
+row = f"| {NAME} | {ended or 'ran out of turns or time'} | {', '.join(new) or 'none'} | {'yes: ' + answered[0][:200] if answered else 'no'} | {again} | {said} | {minutes} | {round(waited / 60, 1)} | {', '.join(left) or 'none'} | {len(TYPED)} |"
+table = "| who | why they stopped | agent made | answered on the phone | answered again at the very end | lines | minutes | of them waiting for Juniper | files left with a key | had to type or open something on the Mac |\n|---|---|---|---|---|---|---|---|---|---|\n" + clean(row).replace("\n", " ") + "\n"
 say("\nasked GitHub to cancel:", tg.cancelled or "nothing"); say("\n" + table); open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(table)
 for a in agents: run(OURO, "down", "--agent", a[:-5])
 for p, *_ in OPEN:
