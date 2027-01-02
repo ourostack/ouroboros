@@ -258,7 +258,11 @@ impl Running {
                 None => self.rest.events.recv().ok(),
             };
             match event {
-                Some(Err(error)) if self.held.is_empty() => {
+                // Blocked while it only thought, it hadn't begun to answer either.
+                Some(Err(error))
+                    if self.held.is_empty()
+                        || matches!(error, ModelError::RefusedForNow { .. }) =>
+                {
                     self.taken();
                     return Heard::Answer(Err(error));
                 }

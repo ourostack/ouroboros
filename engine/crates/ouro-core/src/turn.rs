@@ -6297,9 +6297,12 @@ fn stood_in_just_now(
     cfg: &TurnConfig,
     before: &[Message],
 ) -> Option<crate::exec::ModelFallback> {
-    let last = (before.iter()).rfind(|m| m.role == Role::Assistant && !m.proactive_outbound)?;
-    let to = last.stand_in.as_deref()?;
-    let asked = before.iter().rev().find_map(|m| m.turn_clock.as_ref())?;
+    let last = (before.iter()).rposition(|m| m.role == Role::Assistant && !m.proactive_outbound)?;
+    let to = before[last].stand_in.as_deref()?;
+    let asked = before[..last]
+        .iter()
+        .rev()
+        .find_map(|m| m.turn_clock.as_ref())?;
     let recent = deps.clock.now_ms().saturating_sub(asked.shown_ms) <= STOOD_IN_FOR_MS;
     (recent && to.may_go_on(&cfg.model, &cfg.never_stand_in))
         .then(|| crate::exec::ModelFallback::beside(&cfg.model, &to.to))
@@ -6677,8 +6680,8 @@ fn drive_on<'scope>(
         // Whether this is a word that the step beside it can't cut off.
         let mut stays = false;
         let mut became;
-        // Who answered here a moment ago thinks meanwhile. It is gone once the usual model answers or
-        // a word falls due, so there are never three requests.
+        // Who answered here a moment ago thinks meanwhile. It is let go once the usual model answers,
+        // or a word falls due: two at a time are enough.
         let mut early = (breaker.steps() == 1 && !word_step && !held)
             .then(|| stood_in_just_now(deps, cfg, &history[..dctx.turn_start]))
             .flatten()
@@ -6789,6 +6792,7 @@ fn drive_on<'scope>(
                 }) => {
                     let mut to = *to;
                     let early = early.filter(|(_, model)| to.starts_with(model));
+                    let stood_in = fallback.is_some();
                     take_over(deps, cfg, fallback, category, to, before(cut_start))?;
                     if let Some(mut first) = kept.take() {
                         first.let_go("first_request_let_go_turn_handed_over");
@@ -6797,8 +6801,8 @@ fn drive_on<'scope>(
                         let now = Instant::now();
                         first_word.early.push(("early_stand_in_took_over", now));
                         kept = Some(early);
-                    } else if became.is_some() && until.is_none() {
-                        // Who is next has its own time to answer before a word is due.
+                    } else if stood_in && became.is_some() && until.is_none() {
+                        // Its stop ended the word too. Who is next has its own time before one is due.
                         break None;
                     }
                     hand_over(&mut request, &system, fallback);
