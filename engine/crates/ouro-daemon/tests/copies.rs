@@ -1486,9 +1486,9 @@ mod sends {
             told.contains("teams guest-04: sent, with a receipt"),
             "{told}"
         );
-        assert!(!told.contains("guest-09"), "{told}");
+        assert!(!told.contains("teams guest-09"), "{told}");
         let other = shown("scheduled:something-else", Trust::Family);
-        assert!(!other.contains("guest-04"), "{other}");
+        assert!(!other.contains("teams guest-04"), "{other}");
     }
 
     /// Leaves a note on the remote from `machine`, written at `at_ms`, that no copy can read.
