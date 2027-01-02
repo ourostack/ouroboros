@@ -3346,7 +3346,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense of any of your machines. Check an unconfirmed one by its chat in `peek_session` before resending; never resend an iMessage. A2A `submission` is acceptance or relay queueing, not completion. Keep `message_id` for `sent_message_status`.",
+                "Send a message through a sense of any of your machines. Check an unconfirmed one by its chat in `peek_session` before resending; never resend an iMessage.",
                 json!({
                     "type": "object",
                     "required": [AS_SAID, "sense", "conversation_id"],
