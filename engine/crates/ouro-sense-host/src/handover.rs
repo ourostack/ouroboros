@@ -11,6 +11,7 @@
 
 use super::*;
 use ouro_arc::HEARD_BY_EVERY_COPY;
+use ouro_core::Alive;
 
 /// The `transport_meta` key for where a sense reaches the chat, which its plugin on another
 /// machine can use ([`method::TAKE_OVER`]).
@@ -27,6 +28,21 @@ const YIELD_LOOK: Duration = Duration::from_secs(1);
 
 /// The most messages a copy tells of; the newest, as the older ones had their time.
 const TOLD: u32 = 50;
+
+/// The message a turn answers, which another copy can take over ([`Host::handed_over`]).
+#[derive(Clone)]
+pub struct HandedOver(Job);
+
+impl HandedOver {
+    pub fn key(&self) -> &str {
+        self.0.message()
+    }
+
+    /// When the person sent it, by their service's clock.
+    pub fn asked_ms(&self) -> u64 {
+        self.0.params.sent_at
+    }
+}
 
 /// A message whose turn is open, with what another copy needs to finish it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,8 +89,8 @@ impl Left {
         let name = &self.name;
         let mut brief = format!(
             "[Your copy on {name} got this and went quiet before it was known to be answered. \
-             Answer it here, whole. What that copy did besides isn't listed: check before you \
-             repeat anything that can't be undone.]"
+             Answer it here, whole. Only messages it sent other people may be listed: check before \
+             you repeat what can't be undone.]"
         );
         for (text, arrived) in &self.so_far.wrote {
             let wrote = crate::runner::Wrote {
@@ -453,19 +469,25 @@ impl Host {
     /// Whether another copy answered `job`, asked just before its answer goes out. Waits for as
     /// long as one is on it.
     pub(super) fn taken_over(&self, job: &Job) -> bool {
+        self.taken_over_unless(job, &|| false).unwrap_or(false)
+    }
+
+    /// The same, or `None` when this host closed or `stops` said so before the other was done.
+    fn taken_over_unless(&self, job: &Job, stops: &dyn Fn() -> bool) -> Option<bool> {
         let Some(copies) = self.inner.copies.get().filter(|_| job.is_handed_over()) else {
-            return false;
+            return Some(false);
         };
+        let stops = || self.inner.closed.load(Ordering::SeqCst) || stops();
         if owed::is_owed_replay(&job.key) {
-            return self.owed_to_other(copies.as_ref(), job);
+            return self.owed_to_other(copies.as_ref(), job, &stops);
         }
         let chat = conv_key(&job.params.transport, &job.params.conversation_id);
         let looking = self.inner.looks.join(Looker::Chat(chat));
         loop {
             let look = looking.begin();
             match copies.still_mine(&job.key, job.left.is_some()) {
-                Say::Act => return false,
-                Say::Wait if self.inner.closed.load(Ordering::SeqCst) => return false,
+                Say::Act => return Some(false),
+                Say::Wait if stops() => return None,
                 Say::Wait => {
                     looking.end(look);
                     std::thread::sleep(YIELD_LOOK);
@@ -479,7 +501,7 @@ impl Host {
                         Level::Info,
                         &[("key", json!(job.key))],
                     );
-                    return true;
+                    return Some(true);
                 }
             }
         }
@@ -551,11 +573,16 @@ impl Host {
 
     /// Whether another copy is to answer, or answered, the owed message of `job`, asked just before
     /// its answer goes out.
-    pub(super) fn owed_to_other(&self, copies: &dyn Copies, job: &Job) -> bool {
+    fn owed_to_other(
+        &self,
+        copies: &dyn Copies,
+        job: &Job,
+        stops: &dyn Fn() -> bool,
+    ) -> Option<bool> {
         self.tell_and_hear(self.now());
         loop {
             match self.owed_to_me(copies, job) {
-                Say::Act => return false,
+                Say::Act => return Some(false),
                 Say::Done => {
                     self.answers_no_other(&job.key);
                     // What it was about to send isn't on its way after all.
@@ -572,9 +599,9 @@ impl Host {
                         Level::Info,
                         &[("key", json!(job.key))],
                     );
-                    return true;
+                    return Some(true);
                 }
-                Say::Wait if self.inner.closed.load(Ordering::SeqCst) => return false,
+                Say::Wait if stops() => return None,
                 Say::Wait => std::thread::sleep(YIELD_LOOK),
             }
         }
@@ -624,6 +651,45 @@ impl Host {
         }
     }
 
+    fn opening_of(&self, token: &CancelToken) -> Option<Job> {
+        lock(&self.inner.convs).running.values().find_map(|conv| {
+            let mailbox = conv.turn.mailbox.as_ref()?;
+            let here = mailbox.token.shares_mailbox(token);
+            here.then(|| conv.turn.opening.clone())
+        })
+    }
+
+    /// What the turn that runs on `token` answers, if another copy can take that over.
+    pub fn handed_over(&self, token: &CancelToken) -> Option<HandedOver> {
+        let job = self.opening_of(token).filter(Job::is_handed_over);
+        job.map(HandedOver)
+    }
+
+    /// Before the turn that answers `on` writes to somebody else: waits while another copy, which
+    /// took the message over when this one went quiet, is at work on it. Whether that one finished
+    /// it, so that this turn has nothing left to tell anybody. `None` when the turn, which runs on
+    /// `token`, or this host was stopped first.
+    pub fn finished_elsewhere(&self, on: &HandedOver, token: &CancelToken) -> Option<bool> {
+        // However long the other takes, this turn isn't stuck.
+        let _open = token.alive_while(Alive::WaitingFor("your copy on another machine"));
+        let finished = self.taken_over_unless(&on.0, &|| token.is_cancelled())?;
+        if !finished {
+            self.answers_itself(&on.0.key);
+        }
+        Some(finished)
+    }
+
+    /// Whether the message `on` is still for this copy to answer, as far as it knows now.
+    pub fn is_still_here(&self, on: &HandedOver) -> bool {
+        let copies = self.inner.copies.get();
+        copies.is_none_or(|c| c.still_mine(on.key(), on.0.left.is_some()) == Say::Act)
+    }
+
+    /// Waits until the other copies can know how things stand here now, and were heard after.
+    pub fn hear_the_others(&self) {
+        self.tell_and_hear(self.now());
+    }
+
     /// Before the turn that runs on `token` writes to its own chat with a tool: has the other copies
     /// know, and refuses it once one of them answered.
     pub fn before_own_send(
@@ -632,12 +698,8 @@ impl Host {
         sense_id: &str,
         conversation_id: &str,
     ) -> Result<(), String> {
-        let job = lock(&self.inner.convs).running.values().find_map(|conv| {
-            let mailbox = conv.turn.mailbox.as_ref()?;
-            let here = conv.turn.sense_id == sense_id
-                && conv.turn.conversation_id == conversation_id
-                && mailbox.token.shares_mailbox(token);
-            here.then(|| conv.turn.opening.clone())
+        let job = self.opening_of(token).filter(|job| {
+            job.sense_id == sense_id && job.params.conversation_id == conversation_id
         });
         let Some(job) = job.filter(Job::is_handed_over) else {
             return Ok(());

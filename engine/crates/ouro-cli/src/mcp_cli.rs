@@ -459,6 +459,7 @@ pub(crate) fn call(p: &Parsed, daemon: &Daemon) -> ExecResult {
         approved: false,
         subagent_depth: 0,
         action_key: None,
+        room_bytes: None,
     };
     let execute = |request: &ToolCall| {
         let asked = Instant::now();

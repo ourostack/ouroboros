@@ -1,0 +1,1 @@
+When your agent asks to read a whole file, or a range of lines it names, it now gets all of it in one go if the chat has room. Before, it always got 64 KiB at a time, so a long file took several steps. When it doesn't fit, the agent is told how much does. The agent is also told up front how much of a command's output it sees directly and where the rest is kept.

@@ -628,7 +628,9 @@ fn lines_joined(text: &str, with: &str) -> String {
 fn words(m: &Value) -> String {
     match text(m, "unsent_at") {
         Some(_) => "[unsent]".into(),
-        None => text(m, "text").unwrap_or_default().replace('\u{fffc}', ""),
+        None => {
+            ouro_arc::hide_numbers(&text(m, "text").unwrap_or_default().replace('\u{fffc}', ""))
+        }
     }
 }
 
@@ -1886,6 +1888,7 @@ mod tests {
             approved: false,
             subagent_depth: 0,
             action_key,
+            room_bytes: None,
         };
         let out = tools.execute(&call, &ctx);
         match out.is_error {

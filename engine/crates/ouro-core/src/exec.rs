@@ -282,6 +282,10 @@ struct Steering {
     gives_way: Option<Beside>,
     /// The request under way in a chat's turn, which an answer that went out beside it lets go.
     under_way: Option<Beside>,
+    /// Whether words that bear on what the turn resumes with can't be shown to it.
+    misses_words: bool,
+    /// Whether a provider refused a request of this turn, which went again without its pictures.
+    pictures_refused: bool,
 }
 
 impl Steering {
@@ -1761,6 +1765,12 @@ impl CancelToken {
         }
     }
 
+    /// The model last asked, or `None` when no provider has said.
+    pub fn model_asked(&self) -> Option<String> {
+        let asking = lock_model(&self.0).asking.clone();
+        (!asking.is_empty()).then_some(asking)
+    }
+
     /// Says that the model being asked worked on the request, and used `usage` for it. One that
     /// only refused it, or never got it, did not.
     pub fn model_worked(&self, usage: Usage) {
@@ -1978,6 +1988,24 @@ impl CancelToken {
         );
     }
 
+    /// Says that something written since the request this turn resumes with can't be shown to it,
+    /// so a yes to that request isn't used.
+    pub fn miss_words(&self) {
+        self.steering().misses_words = true;
+    }
+
+    pub fn misses_words(&self) -> bool {
+        self.steering().misses_words
+    }
+
+    pub(crate) fn refuse_pictures(&self) {
+        self.steering().pictures_refused = true;
+    }
+
+    pub fn pictures_refused(&self) -> bool {
+        self.steering().pictures_refused
+    }
+
     /// Says that the turn opened with something another of the agent's sessions brought.
     pub fn opens_with_news(&self) {
         self.steering().read_news = true;
@@ -2177,7 +2205,7 @@ impl CancelToken {
 
     /// The step must show live guidance to its news reader before it knows
     /// whether that read will succeed. Keep the original queue for recovery.
-    pub(crate) fn preview_guidance(&self) -> (usize, usize, Vec<ContentBlock>) {
+    pub fn preview_guidance(&self) -> (usize, usize, Vec<ContentBlock>) {
         let steering = self.steering();
         let mut blocks = Vec::new();
         for piece in &steering.queued {
@@ -2886,6 +2914,10 @@ pub trait OnBackup: Send + Sync {
     /// limit ends with the steps that finish it. Called as soon as something it wrote got to
     /// whoever the turn answers, because the turn may still fail.
     fn answer_ended(&self, reached: Reached);
+    /// Tool replies from this step, for a reporting job whose final text reaches nobody.
+    fn messages_sent(&self, _calls: &[ToolCall], _results: &[ContentBlock]) {}
+    /// Bytes already written by earlier models before this backup's first text in the step.
+    fn text_started(&self, _prefix_bytes: usize) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2930,6 +2962,7 @@ pub struct Credit {
     cancel: CancelToken,
     /// What to tell when it is picked. `None` from then on.
     held: Mutex<Option<Vec<(String, AnsweredBy, String)>>>,
+    prefix: Mutex<Option<usize>>,
 }
 
 impl Credit {
@@ -2938,11 +2971,21 @@ impl Credit {
             turn,
             cancel,
             held: Mutex::new(Some(Vec::new())),
+            prefix: Mutex::new(None),
         })
     }
 
     pub fn picked(&self) {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(prefix) = self
+            .prefix
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .copied()
+        {
+            self.turn.0.text_started(prefix);
+        }
         for (main, by, model) in held.take().into_iter().flatten() {
             self.turn.0.answered(&main, by, &model);
         }
@@ -2950,6 +2993,18 @@ impl Credit {
 }
 
 impl OnBackup for Credit {
+    fn text_started(&self, prefix_bytes: usize) {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut prefix = self.prefix.lock().unwrap_or_else(PoisonError::into_inner);
+        if prefix.is_some() {
+            return;
+        }
+        *prefix = Some(prefix_bytes);
+        if held.is_none() && !self.cancel.is_cancelled() {
+            self.turn.0.text_started(prefix_bytes);
+        }
+    }
+
     fn standing_in(&self, stand_in: &StandIn) -> Option<String> {
         self.turn.0.standing_in(stand_in)
     }
@@ -3501,6 +3556,12 @@ pub trait ModelExecutor: Send + Sync {
         Vec::new()
     }
 
+    /// The tokens the turn can still add to its latest request before its chat is cut to fit.
+    /// `None` before the first request, or when this model doesn't measure them.
+    fn room_tokens(&self) -> Option<usize> {
+        None
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
@@ -3728,6 +3789,10 @@ pub struct ToolContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// For a `shell` call it can also name the job to start (`ouro_hands::jobs::START_AS`).
     pub action_key: Option<String>,
+    /// About how many bytes of output this call can add before the chat is cut to fit. `None` when
+    /// nobody measured the chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_bytes: Option<usize>,
 }
 
 impl ToolContext {

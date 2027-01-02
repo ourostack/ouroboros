@@ -121,7 +121,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             engine/target
-          key: rust-v2-release-x86_64-unknown-linux-gnu-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          key: rust-v2-release-x86_64-unknown-linux-gnu-${{ hashFiles('engine/Cargo.lock', 'engine/Cargo.toml', 'engine/rust-toolchain.toml') }}
           restore-keys: rust-v2-release-x86_64-unknown-linux-gnu-
 
       - name: Check packager syntax
@@ -277,7 +277,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             engine/target
-          key: rust-v2-release-x86_64-pc-windows-msvc-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          key: rust-v2-release-x86_64-pc-windows-msvc-${{ hashFiles('engine/Cargo.lock', 'engine/Cargo.toml', 'engine/rust-toolchain.toml') }}
       - name: Release binary startup gate self-tests
         run: python -B engine/tools/test_release_binaries.py
       - name: Build every shipped Windows program
@@ -299,7 +299,10 @@ jobs:
     if: ${{ !cancelled() && (!inputs.windows_startup_only || inputs.binary_verification_only) && needs.ahead.outputs.done != 'true' }}
     # This one, `ahead` and `ask` are short and hold up everything after them, and this machine comes soonest. On 1 January 2027,
     # 11:15 to 13:10 UTC, it took 0.5 minutes at the median, ubuntu-24.04 3.9 and the newer ones 5 to 7.
-    runs-on: ubuntu-24.04-arm
+    # By the next day pull requests and the merge queue had filled that line too, and a release's short jobs waited 5 to 9 minutes in
+    # it. So a landed change asks for ubuntu-26.04-arm, which nothing else here uses: GitHub keeps one line for each name
+    # (ourostack/.github#922). Keep it that way.
+    runs-on: ${{ github.event_name == 'push' && 'ubuntu-26.04-arm' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 5
     outputs:
       version: ${{ steps.resolve.outputs.version }}
@@ -359,7 +362,7 @@ jobs:
           # for the build, and about 1 for this one. So nothing was released for two hours.
           - { runner: ubuntu-26.04, target: x86_64-unknown-linux-gnu }
           - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          # Each program is optimized as a whole at the end, and on one Windows machine the senses held up ouro-v2, which takes the
+          # On one Windows machine the senses held up ouro-v2, which takes the
           # longest. No dependency is built differently in a half: #6172.
           - { runner: windows-latest, target: x86_64-pc-windows-msvc, ext: .exe, half: ouro-v2 }
           - { runner: windows-latest, target: x86_64-pc-windows-msvc, ext: .exe, half: senses }
@@ -397,7 +400,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             engine/target
-          key: rust-v2-release-${{ matrix.target }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          key: rust-v2-release-${{ matrix.target }}-${{ hashFiles('engine/Cargo.lock', 'engine/Cargo.toml', 'engine/rust-toolchain.toml') }}
           restore-keys: rust-v2-release-${{ matrix.target }}-
 
       # Not saved: a queue build's caches would push main's out (#3074). And only main's count, because this is released: a pull
@@ -416,7 +419,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             engine/target
-          key: rust-v2-release-${{ matrix.target }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          key: rust-v2-release-${{ matrix.target }}-${{ hashFiles('engine/Cargo.lock', 'engine/Cargo.toml', 'engine/rust-toolchain.toml') }}
           restore-keys: rust-v2-release-${{ matrix.target }}-
 
       - name: Build stripped release binaries
@@ -687,19 +690,26 @@ jobs:
         if: steps.take.outputs.commit
         run: python3 -B engine/tools/test_release_binaries.py
 
+      # Cargo knows a compiled library by the folder its source is in. A build ahead runs as a user who can't read this one's home,
+      # so main's libraries are compiled from a folder that either can have: `LIBRARIES` in release_ahead.py.
+      - name: Put cargo's libraries where a build ahead finds them
+        if: steps.take.outputs.commit
+        run: &libraries |
+          sudo mkdir -p /opt/ouro-cargo
+          sudo chown "$USER" /opt/ouro-cargo
+          echo "CARGO_HOME=/opt/ouro-cargo" >> "$GITHUB_ENV"
+
       - name: Cache cargo
         id: cargo
         if: steps.take.outputs.commit
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            /opt/ouro-cargo/registry
+            /opt/ouro-cargo/git
             engine/target
-          key: rust-v2-release-apple-darwin-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
-          restore-keys: |
-            rust-v2-release-apple-darwin-
-            rust-v2-release-aarch64-apple-darwin-
+          key: rust-v2-release-apple-darwin-${{ hashFiles('engine/Cargo.lock', 'engine/Cargo.toml', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-release-apple-darwin-
 
       - name: Build stripped release binaries
         if: steps.take.outputs.commit
@@ -927,7 +937,7 @@ jobs:
     # For the commit the Mac took, which can be another push's.
     needs: build-macos
     if: ${{ !cancelled() && needs.build-macos.result == 'success' && needs.build-macos.outputs.commit && !inputs.binary_verification_only }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04-arm # a line of its own: see `resolve-version`
     # The most GitHub gives a job. It waits below while the commit's other builds stand in line for machines, and that line can be
     # longer than an hour. The wait itself ends when one fails or gets stuck, or when a newer release has the commit.
     timeout-minutes: 360
@@ -1062,7 +1072,7 @@ jobs:
   ahead:
     name: publish what was built ahead
     if: github.event_name == 'push'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm # a line of its own: see `resolve-version`
     # It waits for a build that's still going, because that one began before any begun now: PATIENCE in release_ahead.py.
     timeout-minutes: 60
     continue-on-error: true
@@ -1093,7 +1103,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: |
           KEPT="$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&key=rust-v2-release-x86_64-pc-windows-msvc-" --jq .total_count || echo unknown)"
-          if [ "$KEPT" = 0 ] || ! git diff --quiet "$BEFORE" HEAD -- engine/Cargo.lock engine/rust-toolchain.toml; then
+          if [ "$KEPT" = 0 ] || ! git diff --quiet "$BEFORE" HEAD -- engine/Cargo.lock engine/Cargo.toml engine/rust-toolchain.toml; then
             echo "libraries=changed" >> "$GITHUB_OUTPUT"
           fi
 
@@ -1243,19 +1253,21 @@ jobs:
       matrix:
         include:
           # The machines `build-binaries` has, because what one compiles may not run on an older system.
-          - { runner: ubuntu-26.04, key: x86_64-unknown-linux-gnu, targets: x86_64-unknown-linux-gnu }
-          - { runner: ubuntu-24.04-arm, key: aarch64-unknown-linux-gnu, targets: aarch64-unknown-linux-gnu }
-          - { runner: windows-latest, key: x86_64-pc-windows-msvc, targets: x86_64-pc-windows-msvc }
-          - { runner: macos-15, key: apple-darwin, targets: aarch64-apple-darwin x86_64-apple-darwin }
+          - { runner: ubuntu-26.04, key: x86_64-unknown-linux-gnu, targets: x86_64-unknown-linux-gnu, cargo: ~/.cargo }
+          - { runner: ubuntu-24.04-arm, key: aarch64-unknown-linux-gnu, targets: aarch64-unknown-linux-gnu, cargo: ~/.cargo }
+          - { runner: windows-latest, key: x86_64-pc-windows-msvc, targets: x86_64-pc-windows-msvc, cargo: ~/.cargo }
+          - { runner: macos-15, key: apple-darwin, targets: aarch64-apple-darwin x86_64-apple-darwin, cargo: /opt/ouro-cargo }
     steps:
       - uses: actions/checkout@v6
+      - if: runner.os == 'macOS'
+        run: *libraries
       - uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ${{ matrix.cargo }}/registry
+            ${{ matrix.cargo }}/git
             engine/target
-          key: rust-v2-release-${{ matrix.key }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          key: rust-v2-release-${{ matrix.key }}-${{ hashFiles('engine/Cargo.lock', 'engine/Cargo.toml', 'engine/rust-toolchain.toml') }}
           restore-keys: rust-v2-release-${{ matrix.key }}-
       - working-directory: engine
         env:

@@ -589,6 +589,7 @@ mod tests {
                     approved: false,
                     subagent_depth: 0,
                     action_key: None,
+                    room_bytes: None,
                 },
             );
             assert!(!out.is_error, "{}", out.content);
@@ -934,6 +935,7 @@ mod tests {
                     approved: false,
                     subagent_depth: 0,
                     action_key: None,
+                    room_bytes: None,
                 },
             );
             assert!(!out.is_error, "{}", out.content);

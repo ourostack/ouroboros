@@ -252,6 +252,7 @@ mod tests {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         };
         let call = |name: &str, input| {
             tools.execute(
@@ -338,6 +339,7 @@ mod tests {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         };
         let redactor = SecretRedactor::new();
         for input in [
