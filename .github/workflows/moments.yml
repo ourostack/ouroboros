@@ -303,8 +303,8 @@ jobs:
     if: github.event_name == 'pull_request' || inputs.play == 'one-talker'
     runs-on: ubuntu-latest
     # Chosen 2027-01-02 for #4683: a cold build, then ten rounds of about 22 minutes, three at a
-    # time. A guess, not measured.
-    timeout-minutes: 180
+    # time, and scenes played again for up to two hours. A guess, not measured.
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       # One at a time, so neither version's first words wait on the other's share of the provider.
@@ -354,9 +354,13 @@ jobs:
           printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
           unset OURO_REAL_SMOKE_SECRETS_JSON
           jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          set +e
           subject/engine/target/debug/examples/one_talker --label "$LABEL" --secrets-file "$file" --rounds "$ROUNDS" | tee "$RUNNER_TEMP/one-talker.md"
-          # A step's summary holds 1 MiB; the kept file has every transcript.
-          head -c 900000 "$RUNNER_TEMP/one-talker.md" >> "$GITHUB_STEP_SUMMARY"
+          ran=("${PIPESTATUS[@]}")
+          # A step's summary holds 1 MiB, so it gets the table; the kept file has every transcript.
+          sed -n '/^### One Pip/,$p' "$RUNNER_TEMP/one-talker.md" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${ran[0]}" -ne 0 ]; then exit "${ran[0]}"; fi
+          exit "${ran[1]}"
       # Made-up people and messages.
       - name: Keep what was said
         if: always() && github.event_name == 'workflow_dispatch'

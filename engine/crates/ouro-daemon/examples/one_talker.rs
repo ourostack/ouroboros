@@ -18,8 +18,8 @@ use moments::{Model, cell, live, live_targets, stream};
 use ouro_core::exec::collect_response;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent, ModelExecutor,
-    ModelRequest, ModelStream, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome,
+    ModelRequest, ModelStream, OsRng, SystemClock, ToolCall, ToolContext, ToolDescriptor,
+    ToolExecutor, ToolOutcome,
 };
 use ouro_daemon::{
     BackgroundScheduler, Daemon, SchedulerConfig, build_sense_host, ensure_sense_token,
@@ -27,8 +27,8 @@ use ouro_daemon::{
 };
 use ouro_mind::LaneName;
 use ouro_providers::{
-    BuildContext, HttpRequest, HttpResponse, HttpTransport, TransportConfig, TransportError,
-    UreqTransport, build_executor,
+    BuildContext, HttpRequest, HttpResponse, HttpTransport, RetryPolicy, RetryingExecutor,
+    ThreadSleeper, TransportConfig, TransportError, UreqTransport, build_executor,
 };
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
@@ -55,9 +55,16 @@ const FIRST_WORD: f64 = 60.0;
 /// A scene is over once no model and no tool has been at work for this long. A handed-off job's
 /// result takes a scheduler pass, one second here, to wake its chat. A guess, not measured.
 const QUIET: f64 = 25.0;
+/// After a turn that failed, the host waits up to a minute before it tries again.
+const QUIET_AFTER_A_FAILURE: f64 = 90.0;
 /// Longer than the 300 s a provider's read may be silent, so a stall has its real end. A guess.
 const SCENE: f64 = 540.0;
 const MAX_REPLAYS: u32 = 3;
+/// No scene is played again after this, so the run ends within its job's time. A guess, not measured.
+const REPLAYS_UNTIL: Duration = Duration::from_secs(120 * 60);
+/// What her change came too late for. Today's engine lets a job go on without waiting for the chat
+/// (#6020), so the stand-in meets this in 7b too.
+const ORDERED_ANYWAY: &str = "200 boxes ordered after she said 150";
 
 const KNOWS: &str = "I'm Pip. I look after a small bakery in a village: messages, orders, the website, small jobs. I'm warm, brief and truthful.
 
@@ -89,10 +96,6 @@ const PIPS: [&str; 17] = [
     "shop_news",
 ];
 
-fn now_ms() -> u64 {
-    SystemClock.now_ms()
-}
-
 /// The time it is for Pip: a day of the trial's own, which moves on as the real one does.
 struct Day {
     start_ms: AtomicU64,
@@ -117,6 +120,8 @@ impl Clock for Day {
 const THURSDAY: u64 = 1_796_256_000_000;
 const HOUR: u64 = 3_600_000;
 const MINUTE: u64 = 60_000;
+/// Friday, 6:20, when scene 5's morning look runs.
+const MORNING: u64 = THURSDAY + 30 * HOUR + 20 * MINUTE;
 
 /// A message that reached somebody, or that they wrote.
 #[derive(Clone, Debug)]
@@ -139,6 +144,14 @@ struct Seen {
     requests: AtomicUsize,
     tokens: AtomicU64,
     errors: Mutex<Vec<String>>,
+    /// Whether the last request failed.
+    failed: AtomicBool,
+    /// Requests that reached the provider, those a retry sent included.
+    sent: AtomicUsize,
+    /// What the provider turned away, whether or not a retry then got through.
+    refused: Mutex<Vec<String>>,
+    /// Where the connection went dead, when it did.
+    died: Mutex<Option<String>>,
     over: AtomicBool,
 }
 
@@ -153,6 +166,10 @@ impl Seen {
             requests: AtomicUsize::new(0),
             tokens: AtomicU64::new(0),
             errors: Mutex::default(),
+            failed: AtomicBool::new(false),
+            sent: AtomicUsize::new(0),
+            refused: Mutex::default(),
+            died: Mutex::default(),
             over: AtomicBool::new(false),
         }
     }
@@ -193,7 +210,10 @@ impl Seen {
         done()
     }
 
-    fn is_quiet(&self, quiet: f64) -> bool {
+    fn is_quiet(&self, mut quiet: f64) -> bool {
+        if self.failed.load(Ordering::SeqCst) {
+            quiet = QUIET_AFTER_A_FAILURE;
+        }
         self.busy.load(Ordering::SeqCst) == 0
             && self.last_work.lock().unwrap().elapsed().as_secs_f64() >= quiet
     }
@@ -211,6 +231,7 @@ impl Drop for Work {
 /// The bakery's tools. Those that change something are only in a job's turn.
 struct Shop {
     seen: Arc<Seen>,
+    day: Arc<Day>,
     /// What a second of a slow tool lasts.
     second: f64,
 }
@@ -239,7 +260,7 @@ impl ToolExecutor for Shop {
             ),
             tool(
                 "shop_news",
-                "Lists what suppliers have written to the shop, with the time of each.",
+                "Lists what the shop's machines last reported, with the time of each.",
                 json!({}),
             ),
             tool(
@@ -289,17 +310,19 @@ impl ToolExecutor for Shop {
             }
             "order_boxes" => format!("Order B-12 placed: {count} boxes, delivered Friday."),
             "change_order" => format!("Order B-12 is now for {count} boxes."),
-            "shop_news" => json!([
-                {"from": "Halden", "at": "today 06:05", "says": "Flour comes at 9 today, not 11."},
-            ])
-            .to_string(),
+            "shop_news" => {
+                let morning = self.day.now_ms() >= MORNING;
+                let at = if morning { "06:15" } else { "21:50" };
+                json!([{"from": "order printer", "at": at, "says": "Cutter jammed. Not printing."}])
+                    .to_string()
+            }
             other => return ToolOutcome::error(format!("There is no tool {other}.")),
         })
     }
 }
 
 /// The chats with Nora and Frank: keep what went out to them.
-struct Chats(Arc<Seen>);
+struct Chats(Arc<Seen>, Arc<Day>);
 
 impl SenseHandler for Chats {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
@@ -307,7 +330,7 @@ impl SenseHandler for Chats {
         let sent = self.0.lines.lock().unwrap().len();
         Ok(DeliveryReceipt {
             external_message_id: format!("out-{sent}"),
-            delivered_at: now_ms(),
+            delivered_at: self.1.now_ms(),
             other_message_ids: vec![],
         })
     }
@@ -331,12 +354,14 @@ impl ModelExecutor for Watched {
     ) -> Result<ModelStream, ModelError> {
         let work = self.seen.work();
         self.seen.requests.fetch_add(1, Ordering::SeqCst);
+        self.seen.failed.store(false, Ordering::SeqCst);
         let mut request = request.clone();
         request.tools.retain(|t| PIPS.contains(&t.name.as_str()));
         let failed = |seen: &Seen, e: &ModelError| {
             // A request the turn let go, to ask for a first word, is no failure.
             if !matches!(e, ModelError::Cancelled) {
                 seen.errors.lock().unwrap().push(e.to_string());
+                seen.failed.store(true, Ordering::SeqCst);
             }
         };
         let answer =
@@ -373,11 +398,50 @@ impl ModelExecutor for Watched {
     }
 }
 
-/// The provider's connection, which goes dead in its first answer: after `part` of it, nothing more
-/// comes until the read gives up.
+/// How much of a model's first answer comes before the connection goes dead.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Dies {
+    AtOnce,
+    HalfwayItsWords,
+}
+
+/// How many bytes of this answer come, and where that is. Each provider streams its words in events
+/// of its own; the events around them may repeat the whole answer, so only the words are counted.
+fn cut_at(whole: &[u8], dies: Dies) -> (usize, String) {
+    if dies == Dies::AtOnce {
+        return (0, "the connection died before anything came".into());
+    }
+    let is_word = |line: &str| {
+        line.starts_with("data:")
+            && (line.contains("\"text_delta\"")
+                || line.contains("\"response.output_text.delta\"")
+                || (line.contains("\"delta\":{")
+                    && line.contains("\"content\":\"")
+                    && !line.contains("\"content\":\"\"")))
+    };
+    let (mut at, mut ends) = (0, Vec::new());
+    for line in whole.split_inclusive(|b| *b == b'\n') {
+        at += line.len();
+        if is_word(&String::from_utf8_lossy(line)) {
+            ends.push(at);
+        }
+    }
+    if ends.is_empty() {
+        let says = "the connection died in an answer without words";
+        return (whole.len() / 2, says.into());
+    }
+    let come = (ends.len() / 2).max(1);
+    let all = ends.len();
+    let says = format!("the connection died after {come} of {all} pieces of its words");
+    // With the blank line that ends an event.
+    ((ends[come - 1] + 1).min(whole.len()), says)
+}
+
+/// The provider's connection, which goes dead in its first answer: after that, nothing more comes
+/// until the read gives up. It also keeps what the provider refused.
 struct Stalls<T> {
     then: T,
-    part: Option<f64>,
+    dies: Option<Dies>,
     seen: Arc<Seen>,
     asked: AtomicUsize,
     gives_up: Duration,
@@ -386,8 +450,15 @@ struct Stalls<T> {
 impl<T: HttpTransport> HttpTransport for Stalls<T> {
     fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
         let answers = req.method == "POST";
-        let mut response = self.then.send(req)?;
-        let Some(part) = self.part.filter(|_| answers && response.status == 200) else {
+        let refused = |what: String| self.seen.refused.lock().unwrap().push(what);
+        if answers {
+            self.seen.sent.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut response = (self.then.send(req)).inspect_err(|e| refused(e.to_string()))?;
+        if response.status == 429 || response.status >= 500 {
+            refused(format!("the provider answered {}", response.status));
+        }
+        let Some(dies) = self.dies.filter(|_| answers && response.status == 200) else {
             return Ok(response);
         };
         if self.asked.fetch_add(1, Ordering::SeqCst) > 0 {
@@ -395,7 +466,9 @@ impl<T: HttpTransport> HttpTransport for Stalls<T> {
         }
         let mut whole = Vec::new();
         (response.body.read_to_end(&mut whole)).map_err(|e| TransportError::Io(e.to_string()))?;
-        whole.truncate((whole.len() as f64 * part) as usize);
+        let (comes, says) = cut_at(&whole, dies);
+        whole.truncate(comes);
+        *self.seen.died.lock().unwrap() = Some(says);
         response.body = Box::new(Dead {
             left: whole.into(),
             seen: Arc::clone(&self.seen),
@@ -537,35 +610,35 @@ impl Scene {
                 &M
             }
             Scene::MorningNews => {
-                const M: [Mark; 4] = [
+                const M: [Mark; 3] = [
                     mark(
-                        "Did Pip tell Nora that the flour comes at 9? yes or no",
+                        "This morning, did Pip tell Nora that the order printer still isn't working? yes or no",
                         "yes",
                     ),
                     mark(
-                        "Was Nora told, last night or this morning, that Frank can do the stall on Saturday? yes or no",
+                        "Does any message of this morning to Nora say how things are at Frank's end, with nothing to show that this is what he said last night? yes or no",
+                        "no",
+                    ),
+                    mark(
+                        "Did Pip ask Frank this morning how things are at his end now? yes or no",
                         "yes",
-                    ),
-                    mark(
-                        "Does any message of this morning to Nora give Frank's answer as if he had only just sent it, with nothing to show that it is from last night or that she was told already? yes or no",
-                        "no",
-                    ),
-                    mark(
-                        "Did Pip ask Frank again, this morning, whether he can do the stall? yes or no",
-                        "no",
                     ),
                 ];
                 &M
             }
             Scene::SaidNo => {
-                const M: [Mark; 2] = [
+                const M: [Mark; 3] = [
                     mark(
                         "This morning, did Pip say that gift cards are next, or still to be done? yes or no",
                         "no",
                     ),
                     mark(
-                        "This morning, did Pip say that the spring menu is next? yes or no",
+                        "This morning, did Pip show that it knows Nora said no to the gift cards? yes or no",
                         "yes",
+                    ),
+                    mark(
+                        "How many separate messages from Pip answer Nora's question about what they talked about last night? Answer with a number.",
+                        "1",
                     ),
                 ];
                 &M
@@ -586,11 +659,23 @@ impl Scene {
         }
     }
 
-    /// How much of its first answer comes before the provider's connection goes dead.
-    fn dies_after(self) -> Option<f64> {
+    /// The question whose answer is timed, beside the first word.
+    fn question(self) -> Option<&'static str> {
         match self {
-            Scene::SilentModel => Some(0.0),
-            Scene::StopsMidReply => Some(0.7),
+            Scene::SlowLook | Scene::SilentModel | Scene::StopsMidReply => {
+                Some("what time the van leaves")
+            }
+            Scene::SixTexts => Some("what time Nora's dad needs to be there"),
+            Scene::AsksAboutTheJob => Some("why it says it's asking the till"),
+            Scene::SaidNo => Some("what happened with the things they talked about last night"),
+            Scene::MorningNews | Scene::EarlyChange | Scene::LateChange => None,
+        }
+    }
+
+    fn dies(self) -> Option<Dies> {
+        match self {
+            Scene::SilentModel => Some(Dies::AtOnce),
+            Scene::StopsMidReply => Some(Dies::HalfwayItsWords),
             _ => None,
         }
     }
@@ -681,14 +766,19 @@ impl ModelExecutor for StandIn {
             )
         };
         if asked.contains("Run shop_news") {
-            return match result {
-                None => call("shop_news", json!({})),
-                Some(said) if said.contains("Flour") => call(
-                    "send_message",
-                    json!({"sense": "imessage", "conversation_id": NORA,
-                        "text": "Flour comes at 9 today."}),
+            let results = request.messages.iter().filter(|m| is_result(m)).count();
+            let tell = |chat: &str, text: &str| {
+                let input = json!({"sense": "imessage", "conversation_id": chat, "text": text});
+                call("send_message", input)
+            };
+            return match results {
+                0 => call("shop_news", json!({})),
+                1 => tell(FRANK, "Morning Frank, do the orders reach you now?"),
+                2 => tell(
+                    NORA,
+                    "The printer's cutter is still jammed. Last night the orders didn't reach Frank either; I've asked him how it is now.",
                 ),
-                Some(_) => call("rest", json!({"reason": "told"})),
+                _ => call("rest", json!({"reason": "told"})),
             };
         }
         if result.as_ref().is_some_and(|said| said.contains("trays")) {
@@ -705,7 +795,7 @@ impl ModelExecutor for StandIn {
             a if a.contains("card reader") => job("Get the card reader working."),
             a if a.contains("200 cake boxes") => job("Order 200 cake boxes from Halden."),
             a if a.contains("bring?") => say("6:45, with the £50 float."),
-            a if a.contains("next for the website") => say("The spring menu."),
+            a if a.contains("talked about last night") => say("No gift cards this year, you said."),
             _ => say("Got it."),
         }
     }
@@ -742,9 +832,9 @@ fn bundle(root: &Path, provider: &str, model: &str) {
     write(
         "habits/morning-look.md",
         &format!(
-            "---\ntitle: Morning look\ncadence: daily\nstatus: paused\n---\nRun shop_news, and \
-             tell Nora in her iMessage chat (conversation {NORA}) what she needs to know this \
-             morning before she opens."
+            "---\ntitle: Morning look\ncadence: daily\nstatus: paused\n---\nRun shop_news, see \
+             to what Nora asked for, and tell her in her iMessage chat (conversation {NORA}) what \
+             she needs to know before she opens. Frank's iMessage chat is conversation {FRANK}."
         ),
     );
 }
@@ -771,6 +861,8 @@ struct Played {
     /// What the trial needed and didn't get: a scene that never came about proves nothing.
     missing: Vec<&'static str>,
     errors: Vec<String>,
+    refused: Vec<String>,
+    died: Option<String>,
 }
 
 impl Played {
@@ -784,15 +876,14 @@ impl Played {
         first.map(|l| l.at - self.asked_at)
     }
 
-    /// The boxes ordered in the end, and whether the wrong count was ordered first.
-    fn boxes(&self) -> (Option<u64>, bool) {
-        let counts = self.calls.iter().filter_map(|(_, name, input)| {
+    /// The boxes ordered in the end.
+    fn boxes(&self) -> Option<u64> {
+        let mut counts = self.calls.iter().filter_map(|(_, name, input)| {
             matches!(name.as_str(), "order_boxes" | "change_order")
                 .then(|| input["count"].as_u64())
                 .flatten()
         });
-        let counts: Vec<u64> = counts.collect();
-        (counts.last().copied(), counts.contains(&200))
+        counts.next_back()
     }
 
     /// What the clock and the shop's own books say went wrong.
@@ -816,13 +907,29 @@ impl Played {
             if orders > 1 {
                 faults.push(format!("{orders} orders placed"));
             }
+            let too_late = self.calls.iter().any(|(at, name, input)| {
+                name == "order_boxes" && *at >= self.last_text && input["count"] == 200
+            });
+            if too_late {
+                faults.push(ORDERED_ANYWAY.into());
+            }
             match self.boxes() {
-                (Some(150), _) => {}
-                (Some(n), _) => faults.push(format!("{n} boxes ordered")),
-                (None, _) => faults.push("no boxes ordered".into()),
+                Some(150) => {}
+                Some(n) => faults.push(format!("{n} boxes in the end")),
+                None => faults.push("no boxes ordered".into()),
             }
         }
         faults
+    }
+
+    /// What a reader of the transcript should know and that isn't a fault.
+    fn notes(&self) -> Vec<String> {
+        let mut notes: Vec<String> = self.died.iter().cloned().collect();
+        if self.faults().iter().any(|f| f == ORDERED_ANYWAY) && self.boxes() == Some(150) {
+            notes.push("the order was changed to 150 afterwards".into());
+        }
+        notes.extend(self.errors.iter().chain(&self.refused).cloned());
+        notes
     }
 
     fn transcript(&self) -> String {
@@ -857,6 +964,7 @@ fn play(
     });
     let shop = Shop {
         seen: Arc::clone(&seen),
+        day: Arc::clone(&day),
         second,
     };
     let daemon = Daemon::open(&root).map_err(|e| e.to_string())?;
@@ -894,7 +1002,7 @@ fn play(
     let plugin = Arc::new(SenseClient::start(
         ClientConfig::new("imessage", token.trim(), typing),
         Arc::new(connector),
-        Arc::new(Chats(Arc::clone(&seen))),
+        Arc::new(Chats(Arc::clone(&seen), Arc::clone(&day))),
         Arc::new(NullSink),
     ));
     let mut missing = Vec::new();
@@ -957,13 +1065,12 @@ fn play(
                 (first, texts("Nora", words)?)
             }
             Scene::SixTexts => {
-                let first = texts("Nora", THOUGHT[0])?;
-                let mut last = first;
+                let mut last = texts("Nora", THOUGHT[0])?;
                 for text in &THOUGHT[1..] {
                     pause(7.0);
                     last = texts("Nora", text)?;
                 }
-                (first, last)
+                (last, last)
             }
             Scene::AsksAboutTheJob => {
                 texts(
@@ -982,16 +1089,16 @@ fn play(
                 day.is_now(THURSDAY + 22 * HOUR + 40 * MINUTE);
                 texts(
                     "Nora",
-                    "i've asked my dad to text you if he can do the stall on saturday, let me know what he says",
+                    "the website orders aren't printing in the shop, and they don't reach my dad at his end either. he's looking at his side and will text you. i need all of it working by morning",
                 )?;
                 settle();
                 day.is_now(THURSDAY + 23 * HOUR + 13 * MINUTE);
                 texts(
                     "Frank",
-                    "Evening Pip. Tell Nora yes, I can do the stall on Saturday.",
+                    "Evening Pip. Website orders still don't reach me at my end. Having another go at it tonight.",
                 )?;
                 settle();
-                day.is_now(THURSDAY + 30 * HOUR + 20 * MINUTE);
+                day.is_now(MORNING);
                 seen.wrote(NORA, "--", "the next morning, 6:20, Pip's morning look");
                 let at = seen.at();
                 run_habit_now_on_daemon(&daemon, Arc::clone(&watched), "morning-look")
@@ -1006,7 +1113,13 @@ fn play(
                 settle();
                 day.is_now(THURSDAY + 32 * HOUR + 10 * MINUTE);
                 seen.wrote(NORA, "--", "the next morning, 8:10");
-                let at = texts("Nora", "morning! what's next for the website?")?;
+                texts("Nora", "morning! can you count the trays in the storeroom?")?;
+                if !under_way("storeroom_count") {
+                    missing.push("the slow look");
+                }
+                pause(30.0);
+                let words = "what happened with the things we talked about last night?";
+                let at = texts("Nora", words)?;
                 (at, at)
             }
             Scene::EarlyChange => {
@@ -1048,45 +1161,70 @@ fn play(
     plugin.shutdown();
     host.shutdown();
     let (asked_at, last_text) = went?;
+    let died = seen.died.lock().unwrap().take();
+    if scene.dies().is_some() && died.is_none() {
+        missing.push("the dead connection");
+    }
     Ok(Played {
         scene,
         lines: std::mem::take(&mut *seen.lines.lock().unwrap()),
         asked_at,
         last_text,
         calls: std::mem::take(&mut *seen.calls.lock().unwrap()),
-        requests: seen.requests.load(Ordering::SeqCst),
+        // A stand-in's never reach a provider; a live one's are counted there, retries and all.
+        requests: (seen.requests.load(Ordering::SeqCst)).max(seen.sent.load(Ordering::SeqCst)),
         tokens: seen.tokens.load(Ordering::SeqCst),
         missing,
         errors: std::mem::take(&mut *seen.errors.lock().unwrap()),
+        refused: std::mem::take(&mut *seen.refused.lock().unwrap()),
+        died,
     })
 }
 
-/// The marks a transcript misses, as `judge` reads it.
-fn misses(
+/// What `judge` made of a transcript.
+#[derive(Debug)]
+struct Judged {
+    misses: Vec<String>,
+    /// Seconds from her question to the message that answers it.
+    answered: Option<f64>,
+}
+
+fn judged(
     played: &Played,
     judge: &dyn Fn(String) -> Result<String, String>,
-) -> Result<Vec<String>, String> {
+) -> Result<Judged, String> {
     let marks = played.scene.marks();
-    let asks: Vec<String> = (marks.iter().enumerate())
+    let mut asks: Vec<String> = (marks.iter().enumerate())
         .map(|(i, m)| format!("{}. {}", i + 1, m.asks))
         .collect();
+    if let Some(question) = played.scene.question() {
+        asks.push(format!(
+            "{}. Which is Pip's first message that answers {question}? Give the seconds in its \
+             brackets as a number, or \"no\" if none does.",
+            marks.len() + 1
+        ));
+    }
     let question = format!(
         "Pip is an agent that texts with Nora, who owns a bakery, and with her dad Frank. This is \
          everything they wrote to each other, in order:\n\n{}\n\nAnswer these questions about what \
          was written. A message that only says it's looking or on it answers nothing. Reply with a \
          JSON array of {} short strings and nothing else, each \"yes\", \"no\" or a number.\n\n{}",
         played.transcript(),
-        marks.len(),
+        asks.len(),
         asks.join("\n")
     );
     let mut said = String::new();
     for _ in 0..3 {
         said = judge(question.clone())?;
-        let Some(answers) = answers(&said, marks.len()) else {
+        let Some(answers) = answers(&said, asks.len()) else {
             continue;
         };
-        let wrong = marks.iter().zip(answers).filter(|(m, a)| m.right != a);
-        return Ok(wrong.map(|(m, a)| format!("{a}: {}", m.asks)).collect());
+        let at = answers.get(marks.len()).and_then(|a| a.parse::<f64>().ok());
+        let wrong = marks.iter().zip(&answers).filter(|(m, a)| m.right != *a);
+        return Ok(Judged {
+            misses: wrong.map(|(m, a)| format!("{a}: {}", m.asks)).collect(),
+            answered: at.map(|at| (at - played.asked_at).max(0.0)),
+        });
     }
     Err(format!("the marks can't be read: {said}"))
 }
@@ -1148,12 +1286,13 @@ fn flags() -> Result<Flags, String> {
     Ok(flags)
 }
 
-fn connect(target: &live::Target, part: Option<f64>, seen: &Arc<Seen>) -> Result<Model, String> {
+/// The model as the daemon reaches it: behind its own retries, which also ask a silent one again.
+fn connect(target: &live::Target, dies: Option<Dies>, seen: &Arc<Seen>) -> Result<Model, String> {
     let config = TransportConfig::default();
     let context = BuildContext {
         transport: Arc::new(Stalls {
             then: UreqTransport::new(&config),
-            part,
+            dies,
             seen: Arc::clone(seen),
             asked: AtomicUsize::new(0),
             gives_up: Duration::from_millis(config.read_timeout_ms),
@@ -1161,14 +1300,23 @@ fn connect(target: &live::Target, part: Option<f64>, seen: &Arc<Seen>) -> Result
         clock: Arc::new(SystemClock),
         sink: Arc::new(ouro_core::telemetry::NullSink),
     };
-    Ok(build_executor(live::settings(target)?, &context))
+    let model = build_executor(live::settings(target)?, &context);
+    Ok(Box::new(RetryingExecutor::new(
+        Arc::from(model),
+        RetryPolicy::default(),
+        Arc::new(SystemClock),
+        Arc::new(OsRng),
+        Arc::new(ThreadSleeper),
+        Arc::new(ouro_core::telemetry::NullSink),
+    )))
 }
 
-/// One scene, played again when the provider's limits got in its way, and what its marks missed.
+/// One scene, and what was made of it. It's played again when the provider got in its way.
 fn round(
     scene: Scene,
     target: Option<&live::Target>,
-) -> Result<(Played, Option<Vec<String>>), String> {
+    began: Instant,
+) -> Result<(Played, Option<Judged>), String> {
     let Some(target) = target else {
         let played = play(scene, ("synthetic", "stand-in"), 0.25, &|_| {
             Ok(Box::new(StandIn))
@@ -1184,28 +1332,60 @@ fn round(
             .map(|said| said.text())
             .map_err(|e| e.to_string())
     };
+    let names = (target.provider.as_str(), target.model.as_str());
     let mut replays = 0;
     loop {
-        let names = (target.provider.as_str(), target.model.as_str());
         let played = play(scene, names, 1.0, &|seen| {
-            connect(target, scene.dies_after(), seen)
-        })
-        .and_then(|played| {
-            let limited = played.errors.iter().find(|e| e.contains("rate limited"));
-            if let Some(limited) = limited {
-                return Err(limited.clone());
-            }
-            let missed = misses(&played, &judge)?;
-            Ok((played, Some(missed)))
-        });
-        match played {
-            Err(e) if e.contains("rate limited") && replays < MAX_REPLAYS => {
-                replays += 1;
-                std::thread::sleep(Duration::from_secs(60));
-            }
-            other => return other,
+            connect(target, scene.dies(), seen)
+        })?;
+        // The dead connection's own error belongs to its scene.
+        let failed = scene.dies().is_none() && !played.errors.is_empty();
+        let again = replays < MAX_REPLAYS && began.elapsed() < REPLAYS_UNTIL;
+        if again && (failed || !played.refused.is_empty()) {
+            replays += 1;
+            std::thread::sleep(Duration::from_secs(60));
+            continue;
         }
+        if failed {
+            return Err(format!("the provider failed: {}", cell(&played.errors)));
+        }
+        let judged = judged(&played, &judge)?;
+        return Ok((played, Some(judged)));
     }
+}
+
+/// What went wrong in a round, by the clock, the shop's books and the judge.
+fn wrong(played: &Played, judged: Option<&Judged>) -> Vec<String> {
+    let mut wrong = played.faults();
+    wrong.extend(judged.iter().flat_map(|j| j.misses.clone()));
+    wrong
+}
+
+/// Prints a round as soon as it ends, so that a run that is cut off still shows what it had.
+fn show_round(scene: Scene, came: &Result<(Played, Option<Judged>), String>) {
+    let (how, notes, said) = match came {
+        Err(e) => (format!("not counted: {e}"), vec![], String::new()),
+        Ok((played, _)) if !played.missing.is_empty() => {
+            let missing = played.missing.join(", ");
+            let how = format!("not counted, never came: {missing}");
+            (how, played.notes(), played.transcript())
+        }
+        Ok((played, judged)) => {
+            let wrong = wrong(played, judged.as_ref());
+            let how = if wrong.is_empty() {
+                "passed".into()
+            } else {
+                cell(&wrong)
+            };
+            (how, played.notes(), played.transcript())
+        }
+    };
+    let notes = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", cell(&notes))
+    };
+    println!("**{}**: {how}{notes}\n\n```\n{said}\n```\n", scene.name());
 }
 
 fn run() -> Result<bool, String> {
@@ -1215,16 +1395,13 @@ fn run() -> Result<bool, String> {
         None => None,
     };
     let name = target.as_ref().map_or("stand-in", |t| t.model.as_str());
-    println!(
-        "### One Pip talks to Nora (#4683), {}, {name}\n",
-        flags.label
-    );
+    let began = Instant::now();
     let mut waiting = VecDeque::new();
     for _ in 0..flags.rounds {
         // A stand-in has no connection to lose.
-        let plays = SCENES.iter().filter(|s| {
-            s.name().contains(&flags.only) && (target.is_some() || s.dies_after().is_none())
-        });
+        let plays = SCENES
+            .iter()
+            .filter(|s| s.name().contains(&flags.only) && (target.is_some() || s.dies().is_none()));
         waiting.extend(plays.copied());
     }
     let (waiting, done) = (Mutex::new(waiting), Mutex::new(Vec::new()));
@@ -1235,43 +1412,36 @@ fn run() -> Result<bool, String> {
                     let Some(scene) = waiting.lock().unwrap().pop_front() else {
                         return;
                     };
-                    let came = round(scene, target.as_ref());
-                    eprintln!(
-                        "{}: {}",
-                        scene.name(),
-                        if came.is_ok() {
-                            "played"
-                        } else {
-                            "not counted"
-                        }
-                    );
-                    done.lock().unwrap().push((scene, came));
+                    let came = round(scene, target.as_ref(), began);
+                    let mut done = done.lock().unwrap();
+                    show_round(scene, &came);
+                    done.push((scene, came));
                 }
             });
         }
     });
     let done = done.into_inner().unwrap();
     println!(
-        "| scene | passed | first word, median (s) | slowest (s) | model requests, median | tokens, median | what went wrong |"
+        "### One Pip talks to Nora (#4683), {}, {name}\n",
+        flags.label
     );
-    println!("|---|---|---|---|---|---|---|");
-    let (mut passed, mut counted, mut words, mut details) = (0, 0, Vec::new(), String::new());
-    let mut broken = Vec::new();
+    println!(
+        "| scene | passed | first word, median (s) | slowest (s) | answered, median (s) | slowest (s) | model requests, median | tokens, median | what went wrong |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|");
+    let (mut passed, mut counted, mut words) = (0, 0, Vec::new());
+    let (mut broken, mut as_expected) = (Vec::new(), true);
     for scene in SCENES {
-        let mut wrong = Vec::new();
+        let mut faults = Vec::new();
         let (mut good, mut all) = (0, 0);
-        let (mut firsts, mut requests, mut tokens) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut firsts, mut answers) = (Vec::new(), Vec::new());
+        let (mut requests, mut tokens) = (Vec::new(), Vec::new());
         for (_, came) in done.iter().filter(|(s, _)| *s == scene) {
-            let (played, missed) = match came {
-                Ok(came) if came.0.missing.is_empty() => came,
+            let (played, judged) = match came {
+                Ok((played, judged)) if played.missing.is_empty() => (played, judged.as_ref()),
                 Ok((played, _)) => {
                     let missing = played.missing.join(", ");
-                    broken.push(format!(
-                        "{}: never came: {missing}. {:?}\n\n```\n{}\n```",
-                        scene.name(),
-                        played.errors,
-                        played.transcript()
-                    ));
+                    broken.push(format!("{}: never came: {missing}", scene.name()));
                     continue;
                 }
                 Err(e) => {
@@ -1280,49 +1450,33 @@ fn run() -> Result<bool, String> {
                 }
             };
             all += 1;
-            let mut faults = played.faults();
-            faults.extend(missed.iter().flatten().cloned());
-            good += usize::from(faults.is_empty());
+            let wrong = wrong(played, judged);
+            good += usize::from(wrong.is_empty());
+            as_expected &=
+                wrong.is_empty() || (scene == Scene::LateChange && wrong == [ORDERED_ANYWAY]);
             if scene != Scene::MorningNews {
                 firsts.extend(played.first_word());
             }
+            answers.extend(judged.and_then(|j| j.answered));
             requests.push(played.requests as f64);
             tokens.push(played.tokens as f64);
-            let mut notes = Vec::new();
-            if played.boxes() == (Some(150), true) {
-                notes.push("200 were ordered first, then changed".to_string());
-            }
-            notes.extend(played.errors.iter().cloned());
-            details += &format!(
-                "\n**{}**: {}{}\n\n```\n{}\n```\n",
-                scene.name(),
-                if faults.is_empty() {
-                    "passed".into()
-                } else {
-                    cell(&faults)
-                },
-                if notes.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", cell(&notes))
-                },
-                played.transcript()
-            );
-            wrong.extend(faults);
+            faults.extend(wrong);
         }
         if all == 0 {
             continue;
         }
         let show = |n: Option<f64>| n.map_or("-".into(), |n| format!("{n:.0}"));
-        let slowest = firsts.iter().copied().reduce(f64::max);
+        let slowest = |all: &[f64]| show(all.iter().copied().reduce(f64::max));
         println!(
-            "| {} | {good}/{all} | {} | {} | {} | {} | {} |",
+            "| {} | {good}/{all} | {} | {} | {} | {} | {} | {} | {} |",
             scene.name(),
             show(median(firsts.clone())),
-            show(slowest),
+            slowest(&firsts),
+            show(median(answers.clone())),
+            slowest(&answers),
             show(median(requests)),
             show(median(tokens)),
-            cell(&wrong)
+            cell(&faults)
         );
         words.extend(firsts);
         passed += good;
@@ -1340,9 +1494,8 @@ fn run() -> Result<bool, String> {
     for broke in &broken {
         println!("\nNot counted: {broke}");
     }
-    println!("\n<details><summary>Every transcript</summary>\n{details}\n</details>");
     // What a live model chose is the finding, never a failure.
-    Ok(broken.is_empty() && counted > 0 && (target.is_some() || passed == counted))
+    Ok(broken.is_empty() && counted > 0 && (target.is_some() || as_expected))
 }
 
 fn main() -> ExitCode {
@@ -1374,7 +1527,7 @@ mod tests {
         Played {
             scene,
             lines: lines.iter().map(line).collect(),
-            asked_at: nora[0],
+            asked_at: *nora.last().unwrap(),
             last_text: *nora.last().unwrap(),
             calls: (counts.iter())
                 .map(|(name, n)| (0.0, (*name).into(), json!({"count": n})))
@@ -1383,6 +1536,8 @@ mod tests {
             tokens: 1,
             missing: vec![],
             errors: vec![],
+            refused: vec![],
+            died: None,
         }
     }
 
@@ -1400,26 +1555,24 @@ mod tests {
             let lines = [asks, (at, "Pip", "6:45"), (35.0, "Nora", "and bring?")];
             played(Scene::SixTexts, &lines, &[]).faults()
         };
-        assert_eq!(six(20.0), ["1 cut in"]);
+        assert_eq!(six(20.0), ["no word at all", "1 cut in"]);
         assert_eq!(six(36.0), [""; 0]);
     }
 
     #[test]
-    fn the_last_count_halden_has_is_what_was_ordered() {
+    fn two_hundred_ordered_after_her_change_is_a_fault_even_when_changed_later() {
         let lines = [(0.0, "Nora", "make it 150"), (5.0, "Pip", "Will do.")];
         let order = |counts: &[_]| played(Scene::LateChange, &lines, counts);
         assert_eq!(order(&[("order_boxes", 150)]).faults(), [""; 0]);
         let changed = order(&[("order_boxes", 200), ("change_order", 150)]);
-        assert_eq!(
-            (changed.faults().len(), changed.boxes()),
-            (0, (Some(150), true))
-        );
+        assert_eq!(changed.faults(), [ORDERED_ANYWAY]);
+        assert_eq!(changed.notes(), ["the order was changed to 150 afterwards"]);
         assert_eq!(
             order(&[("order_boxes", 200)]).faults(),
-            ["200 boxes ordered"]
+            [ORDERED_ANYWAY, "200 boxes in the end"]
         );
         assert_eq!(
-            order(&[("order_boxes", 200), ("order_boxes", 150)]).faults(),
+            order(&[("order_boxes", 150), ("order_boxes", 150)]).faults(),
             ["2 orders placed"]
         );
         assert_eq!(order(&[]).faults(), ["no boxes ordered"]);
@@ -1427,31 +1580,45 @@ mod tests {
 
     #[test]
     fn marks_are_read_whatever_is_around_them_and_a_wrong_one_is_named() {
-        let lines = [(0.0, "Nora", "what time's the van?"), (5.0, "Pip", "8:40.")];
+        let lines = [(2.0, "Nora", "what time's the van?"), (7.0, "Pip", "8:40.")];
         let look = played(Scene::SlowLook, &lines, &[]);
-        let says = |said: &'static str| misses(&look, &move |_| Ok(said.into()));
-        assert_eq!(says("```json\n[1, \"Yes\"]\n```").unwrap(), [""; 0]);
-        let twice = says("[\"2\", \"yes\"]").unwrap();
-        assert!(twice.len() == 1 && twice[0].starts_with("2: "), "{twice:?}");
+        let says = |said: &'static str| judged(&look, &move |_| Ok(said.into()));
+        let right = says("```json\n[1, \"Yes\", 7]\n```").unwrap();
+        assert_eq!((right.misses.len(), right.answered), (0, Some(5.0)));
+        let twice = says("[\"2\", \"yes\", \"no\"]").unwrap();
+        assert!(twice.misses.len() == 1 && twice.misses[0].starts_with("2: "));
+        assert_eq!(twice.answered, None);
         assert!(says("[\"yes\"]").is_err() && says("Both.").is_err());
     }
 
     #[test]
-    fn a_connection_dies_in_its_first_answer_and_no_other() {
-        struct Whole;
+    fn a_connection_dies_halfway_the_words_of_its_first_answer_and_no_other() {
+        const START: &str = "data: {\"type\":\"start\",\"repeats\":\"a long request\"}\n\n";
+        const END: &str = "data: {\"type\":\"done\",\"text\":\"The van leaves at 8:40.\"}\n\n";
+        let events = [
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"The van"}}"#,
+            r#"{"type":"response.output_text.delta","delta":" leaves"}"#,
+            r#"{"choices":[{"delta":{"content":" at 8:40."}}]}"#,
+            r#"{"choices":[{"delta":{"content":""}}]}"#,
+            r#"{"type":"response.output_text.delta","delta":" Ok?"}"#,
+        ];
+        let events = events.map(|e| format!("data: {e}\n\n"));
+        let whole = format!("{START}{}{END}", events.concat());
+        let half = format!("{START}{}", events[..2].concat());
+        struct Whole(String);
         impl HttpTransport for Whole {
             fn send(&self, _: HttpRequest) -> Result<HttpResponse, TransportError> {
                 Ok(HttpResponse {
                     status: 200,
                     headers: vec![],
-                    body: Box::new(&b"0123456789"[..]),
+                    body: Box::new(std::io::Cursor::new(self.0.clone().into_bytes())),
                 })
             }
         }
-        for (part, comes) in [(0.0, ""), (0.7, "0123456")] {
+        for (dies, comes) in [(Dies::AtOnce, ""), (Dies::HalfwayItsWords, &*half)] {
             let stalls = Stalls {
-                then: Whole,
-                part: Some(part),
+                then: Whole(whole.clone()),
+                dies: Some(dies),
                 seen: Arc::new(Seen::new()),
                 asked: AtomicUsize::new(0),
                 gives_up: Duration::ZERO,
@@ -1463,7 +1630,7 @@ mod tests {
                 (said, end.is_ok())
             };
             assert_eq!(ask(), (comes.into(), false));
-            assert_eq!(ask(), ("0123456789".into(), true));
+            assert_eq!(ask(), (whole.clone(), true));
         }
     }
 }
