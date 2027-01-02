@@ -654,13 +654,15 @@ enum Answer {
     OnceWordBegan(Box<Answer>),
     /// A word that thinks until that many other requests have begun, unless it was asked for alone.
     OnceStepsBegan(usize, Box<Answer>),
+    /// The turn is cancelled, and then the request ends like this all the same.
+    CancelledAnd(Box<Answer>),
     /// Thinks until the request beside it has ended.
     OnceEarlyEnded(Box<Answer>),
 }
 use Answer::{
-    BlockedAsTheyWrite, Fails, IsStopped, OnceAsked, OnceEarlyEnded, OnceStepsBegan, OnceWordBegan,
-    Panics, Says, SaysAsTheyWrite, SaysSlowly, Silence, TakenAsTheyWrite, ThinksAndFails,
-    ThinksAsTheyWrite,
+    BlockedAsTheyWrite, CancelledAnd, Fails, IsStopped, OnceAsked, OnceEarlyEnded, OnceStepsBegan,
+    OnceWordBegan, Panics, Says, SaysAsTheyWrite, SaysSlowly, Silence, TakenAsTheyWrite,
+    ThinksAndFails, ThinksAsTheyWrite,
 };
 
 /// A model on real time, which answers the request for a first word apart from the turn's others.
@@ -749,6 +751,10 @@ impl Thinker {
             IsStopped => {
                 self.turn.cancel();
                 return Err(ModelError::Cancelled);
+            }
+            CancelledAnd(then) => {
+                self.turn.cancel();
+                return self.answer(*then, asked, req, token);
             }
             Panics(under) => {
                 *under.lock().unwrap() = token.clone();
@@ -950,6 +956,8 @@ struct Ran {
     who: Vec<String>,
     /// What its records say of the model asked beside the usual one.
     early: Vec<String>,
+    /// The block that ended it.
+    blocked: Option<ouro_core::Refusal>,
 }
 
 /// Runs a turn whose first word is due after `within`.
@@ -1085,8 +1093,11 @@ fn speak_in(
         run_turn(&deps, &cfg, &mut history, go)
     };
     // A block with no model to stand in ends the turn.
-    let blocked = matches!(&out, Err(TurnError::Model(ModelError::Refused(_))));
-    assert!(out.is_ok() || blocked, "{out:?}");
+    let blocked = match &out {
+        Err(TurnError::Model(ModelError::Refused(why))) => Some(why.clone()),
+        _ => None,
+    };
+    assert!(out.is_ok() || blocked.is_some(), "{out:?}");
     assert!(
         model.words.lock().unwrap().is_empty(),
         "a word wasn't asked for"
@@ -1121,6 +1132,7 @@ fn speak_in(
             .map(|(name, _)| name)
             .collect(),
         who: model.who.into_inner().unwrap(),
+        blocked,
         history,
         calls: tools.calls.into_inner().unwrap(),
         got: tools.got.into_inner().unwrap(),
@@ -2396,6 +2408,13 @@ fn the_word_and_the_request_beside_it_give_way_to_each_other() {
     word.take();
     assert!(first.may_ask_twice());
 
+    // One asked beside the usual model isn't asked twice until the turn goes on with it, and then
+    // the word still counts.
+    let first = turn.beside_usual();
+    assert!(first.begin() && !first.may_ask_twice());
+    first.is_wanted();
+    assert!(first.may_ask_twice());
+
     // A late word outlasts the first answer, but not a second try at a request that hangs.
     let first = turn.first_request();
     let word = turn.word_beside(&first);
@@ -3407,12 +3426,29 @@ fn one_that_was_stopped_beside_the_usual_model_has_had_its_turn() {
     );
     assert!(ran.shown.contains("Answered by Fourth"), "{}", ran.shown);
     assert_eq!((times(&ran, "second"), ran.who.len()), (1, 3));
-    // With nobody after it, the block stands.
-    let ran = beside_second(
-        vec![Fails(stopped("second", &[]))],
-        vec![Fails(stopped("test-model", &["second"]))],
-    );
+    // With nobody after it, the usual model's block stands, with its words.
+    let mut usual = stopped("test-model", &["second"]);
+    let why = ouro_core::Said::Provider("Not about trains.".into());
+    if let ModelError::RefusedForNow { fallback, .. } = &mut usual {
+        fallback.tried[0].said = Some(why.clone());
+    }
+    let ran = beside_second(vec![Fails(stopped("second", &[]))], vec![Fails(usual)]);
     assert_eq!((ran.shown.as_str(), ran.who.len()), ("", 2));
+    let stands = ran.blocked.unwrap();
+    assert_eq!((&*stands, stands.said()), ("cyber", Some(&why)));
+}
+
+/// The stand-in had already answered, and nothing of that is read once the turn is cancelled.
+#[test]
+fn a_turn_cancelled_as_the_usual_model_is_stopped_shows_nothing_of_who_was_asked_early() {
+    for ends in [Fails as fn(ModelError) -> Answer, ThinksAndFails] {
+        let stopped = ends(stopped("test-model", &["second"]));
+        let ran = beside_second(
+            vec![Says(calls("Not this.", &[shell("s1")]))],
+            vec![OnceEarlyEnded(Box::new(CancelledAnd(Box::new(stopped))))],
+        );
+        assert_eq!((ran.shown.as_str(), names(&ran)), ("", vec![]));
+    }
 }
 
 /// A turn there, with the word due soon.

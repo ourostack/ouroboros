@@ -443,7 +443,18 @@ type Tried = (&'static str, usize, &'static str, Option<usize>);
 impl Declined {
     /// Counts what the turn was declined with, and has the summaries it calls for written on a
     /// thread, so nobody waits. `asked` is what the stand-in answered.
-    pub(crate) fn start(self, model: Arc<dyn ModelExecutor>, asked: ModelRequest) {
+    pub(crate) fn start(self, model: Arc<dyn ModelExecutor>, mut asked: ModelRequest) {
+        // Asked before anyone was stopped, it doesn't know who was tried and who is next.
+        let by = self
+            .history
+            .iter()
+            .rev()
+            .find_map(|m| m.stand_in.as_deref());
+        if asked.beside_usual
+            && let Some(by) = by
+        {
+            asked = asked.taken_over(by);
+        }
         match self.count(&asked) {
             Ok(tried) => tried.into_iter().for_each(|tried| self.tell(tried)),
             Err(error) => return self.lost(&error),

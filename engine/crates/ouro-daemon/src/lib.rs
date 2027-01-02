@@ -3040,6 +3040,7 @@ impl<'a> TrimmingExecutor<'a> {
                     silent_chat: request.silent_chat.clone(),
                     ends_turn: request.ends_turn,
                     beside_another: request.beside_another,
+                    beside_usual: request.beside_usual,
                 };
                 self.inner.complete(&sent, cancel)?
             }

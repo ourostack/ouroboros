@@ -12,6 +12,7 @@ use ouro_core::{
     ToolDescriptor, ToolExecutor, ToolOutcome, TriedModel, Trust,
 };
 use ouro_daemon::{Daemon, TurnReport, TurnRequest};
+use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -675,6 +676,36 @@ fn the_next_model_writes_the_summary_when_the_stand_in_will_not() {
         let note = &w.notes()[0];
         assert!(note.contains("Claude Opus 5 wrote it"), "{note}");
     }
+}
+
+/// The stand-in was asked beside the usual model, before anybody knew who would be next.
+#[test]
+fn the_next_model_writes_it_too_after_a_turn_that_went_to_both_at_once() {
+    let w = World::new();
+    *w.models.then.lock().unwrap() = vec![NEXT.into()];
+    *w.models.unwilling.lock().unwrap() = vec![(STAND_IN, ModelError::Refused("cyber".into()))];
+    w.stops(true);
+    let model = || Arc::clone(&w.models) as Arc<dyn ModelExecutor>;
+    for (n, text) in ["Which stone?", "And the edge?"].iter().enumerate() {
+        w.clock.advance(60_000);
+        let mut req = TurnRequest::new("teams:garden", text);
+        req.trust = Trust::Family;
+        req.transport = Some("teams".into());
+        req.reply_to = Some(ReplyTo {
+            sense: "teams".into(),
+            conversation_id: "garden".into(),
+            message_id: None,
+            in_reply_to: None,
+        });
+        let done = w.daemon.run_turn_arc(&req, model()).unwrap();
+        assert!(done.text.contains("Answered by Claude Opus 5.5"));
+        // The first turn's summary, and then one more try at that and the second's.
+        w.tries(n, n + 1);
+    }
+    assert_eq!(w.requests(|r| r.beside_usual).len(), 1);
+    let asked = w.summaries();
+    let models: Vec<_> = asked.iter().map(ModelRequest::asked_model).collect();
+    assert_eq!(models, [STAND_IN, NEXT, STAND_IN, NEXT, STAND_IN, NEXT]);
 }
 
 #[test]

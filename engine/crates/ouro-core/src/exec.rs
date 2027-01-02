@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -858,35 +858,37 @@ impl std::fmt::Debug for Ask {
 /// short word for somebody who waits, asked for beside it. Only one of them gets to speak first.
 #[derive(Debug, Clone)]
 struct Beside {
-    both: Arc<AtomicU8>,
+    both: Arc<AtomicU16>,
     is_word: bool,
     asked: Instant,
     first_byte: OnceLock<Duration>,
 }
 
 /// The first request began to answer.
-const FIRST_BEGAN: u8 = 1;
+const FIRST_BEGAN: u16 = 1;
 /// The word began, so it goes out whatever the first request does.
-const WORD_BEGAN: u8 = 2;
+const WORD_BEGAN: u16 = 2;
 /// The first request was asked a second time, which takes the word's place.
-const ASKED_TWICE: u8 = 4;
-const FIRST_ENDED: u8 = 8;
+const ASKED_TWICE: u16 = 4;
+const FIRST_ENDED: u16 = 8;
 /// The word goes on even once the first request begins.
-const WORD_STAYS: u8 = 16;
+const WORD_STAYS: u16 = 16;
 /// The first request wrote a whole answer that goes out, so nobody needs the word.
-const FIRST_ANSWERED: u8 = 32;
+const FIRST_ANSWERED: u16 = 32;
 /// Somebody wrote before the first request began, so it is asked again with what they wrote.
-const GAVE_WAY: u8 = 64;
+const GAVE_WAY: u16 = 64;
 /// The turn gave the word up as late, so it can no longer begin.
-const WORD_OVER: u8 = 128;
+const WORD_OVER: u16 = 128;
+/// Asked beside the usual model, which hasn't been stopped yet.
+const UNDECIDED: u16 = 256;
 
 impl Beside {
-    fn stands(&self) -> u8 {
+    fn stands(&self) -> u16 {
         self.both.load(Ordering::SeqCst)
     }
 
     /// Adds `mark`, unless one of `unless` is there. Says whether `mark` is there now.
-    fn mark(&self, mark: u8, unless: u8) -> bool {
+    fn mark(&self, mark: u16, unless: u16) -> bool {
         let add = |now| (now & unless == 0).then_some(now | mark);
         let was = self
             .both
@@ -895,7 +897,7 @@ impl Beside {
     }
 
     /// The marks that end a word which hasn't begun, as things stand `now`.
-    fn ends_a_word(now: u8) -> u8 {
+    fn ends_a_word(now: u16) -> u16 {
         match now & WORD_STAYS {
             0 => FIRST_BEGAN | ASKED_TWICE,
             _ => FIRST_ANSWERED | ASKED_TWICE,
@@ -1276,6 +1278,23 @@ impl CancelToken {
         })
     }
 
+    /// A [first request](Self::first_request) asked beside the usual model's. Until it is
+    /// [wanted](Self::is_wanted) it isn't asked twice, so that three are out at most.
+    pub fn beside_usual(&self) -> Self {
+        let request = self.first_request();
+        if let Some(beside) = request.beside() {
+            beside.mark(UNDECIDED, 0);
+        }
+        request
+    }
+
+    /// The usual model was stopped, so the turn goes on with this request.
+    pub fn is_wanted(&self) {
+        if let Some(beside) = self.beside() {
+            beside.both.fetch_and(!UNDECIDED, Ordering::SeqCst);
+        }
+    }
+
     /// A [`child`](Self::child) for the word asked for beside `first`. It is cancelled once
     /// `first` begins to answer, unless the word [began](Self::begin) before.
     pub fn word_beside(&self, first: &Self) -> Self {
@@ -1390,7 +1409,7 @@ impl CancelToken {
     pub fn may_ask_twice(&self) -> bool {
         self.beside().is_none_or(|beside| match beside.is_word {
             true => beside.stands() & FIRST_ENDED != 0,
-            false => beside.mark(ASKED_TWICE, WORD_BEGAN),
+            false => beside.mark(ASKED_TWICE, WORD_BEGAN | UNDECIDED),
         })
     }
 
@@ -2721,7 +2740,7 @@ impl ModelFallback {
     /// Whether it may go on with a turn that stopped: `model` is still the one it stands in for, and
     /// it isn't among those who may `never` stand in, however their ids are written.
     pub(crate) fn may_go_on(&self, model: &str, never: &[String]) -> bool {
-        let same = |a: &str, b: &str| model_name(a) == model_name(b);
+        let same = |a: &str, b: &str| model_name(a).eq_ignore_ascii_case(&model_name(b));
         same(&self.from, model) && !never.iter().any(|never| same(never, &self.to))
     }
 
@@ -2921,6 +2940,18 @@ impl ModelRequest {
     /// Whether this is the blocked request itself, which nothing may shorten.
     pub fn is_handed_over(&self) -> bool {
         self.fallback.as_ref().is_some_and(|f| !f.answered)
+    }
+
+    /// A request asked [beside](Self::beside_usual) the usual model as it reads once `by` stands in:
+    /// told that it does, and who was tried.
+    pub fn taken_over(mut self, by: &ModelFallback) -> Self {
+        let beside = self.fallback.take().unwrap_or_default().note_beside();
+        for block in &mut self.system {
+            block.text = block.text.replace(&beside, &by.note(""));
+        }
+        self.fallback = Some(by.clone());
+        self.beside_usual = false;
+        self
     }
 
     /// The model that is to answer this: the older one, once it took over from `model`.

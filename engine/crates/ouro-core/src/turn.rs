@@ -6700,8 +6700,7 @@ fn drive_on<'scope>(
                 append_uncached_system_note(&mut asks.system, to.note_beside());
                 asks.fallback = Some(to.clone());
                 asks.beside_usual = true;
-                asks.silent_chat = None;
-                let own = deps.cancel.first_request();
+                let own = deps.cancel.beside_usual();
                 early = Running::start(requests, deps.model, &asks, own, !wrote)
                     .map(|running| (running, to.to));
                 if early.is_some() {
@@ -6806,10 +6805,9 @@ fn drive_on<'scope>(
                     let stood_in = fallback.is_some();
                     take_over(deps, cfg, fallback, category, to, before(cut_start))?;
                     kept = goes_to(ready, kept, promised, first_word);
-                    if word_step && kept.is_some()
-                        || stood_in && became.is_some() && until.is_none()
-                    {
-                        // Its stop ended the word too. Who is next has its own time before one is due.
+                    if kept.is_some() || stood_in && became.is_some() && until.is_none() {
+                        // It is heard once nobody has cancelled or written more. Or the stop ended
+                        // the word too, and who is next has its own time before one is due.
                         break None;
                     }
                     hand_over(&mut request, &system, fallback);
@@ -6952,7 +6950,7 @@ fn drive_on<'scope>(
                         (early.take()).filter(|(_, model)| !cut_start && to.starts_with(model));
                     take_over(deps, cfg, fallback, category, to, before(cut_start))?;
                     kept = goes_to(ready, kept, promised, first_word);
-                    if word_step && kept.is_some() {
+                    if kept.is_some() {
                         break None;
                     }
                     hand_over(&mut request, &system, fallback);
@@ -7888,9 +7886,19 @@ fn take_over(
     // Blocked beside the usual model, it knows nobody else. The usual model's block says who is next.
     if let (true, Some((asked, blocked))) = (to.to.is_empty(), fallback.as_ref()) {
         let (tried, next) = asked.clone().with_outcome(to.tried.remove(0));
-        deps.cancel.set_models_tried(tried);
         category.clone_from(&blocked.category);
-        to = next.ok_or_else(|| ModelError::Refused(category.clone().into()))?;
+        let Some(next) = next else {
+            let why = crate::exec::Refusal::from(category);
+            let said = tried.first().and_then(|first| first.said.clone());
+            deps.cancel.set_models_tried(tried);
+            return Err(ModelError::Refused(match said {
+                Some(said) => why.with(said),
+                None => why,
+            })
+            .into());
+        };
+        deps.cancel.set_models_tried(tried);
+        to = next;
     }
     // Each model is asked once, so this ends.
     if (fallback.as_ref()).is_some_and(|(last, _)| !to.comes_after(last)) {
@@ -7926,6 +7934,7 @@ fn goes_to(
         first.let_go("first_request_let_go_turn_handed_over");
     }
     let (early, _) = early?;
+    early.cancel().is_wanted();
     let now = Instant::now();
     first_word.early.push(("early_stand_in_took_over", now));
     Some(if promised { early.promise() } else { early })
