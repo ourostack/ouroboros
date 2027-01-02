@@ -189,6 +189,10 @@ impl Chat {
         let seen = Arc::new(std::sync::OnceLock::<std::sync::Weak<Rig>>::new());
         let (h, a, r) = (hold.clone(), asked.clone(), seen.clone());
         let run = move |req: &TurnRequest, _: &mut dyn FnMut(&str)| {
+            // Told what a refused turn had sent, it finds nothing left open.
+            if req.text.contains("refused your turn on") {
+                return TurnReply::Rested;
+            }
             a.lock().unwrap().push(req.text.clone());
             if req.text.starts_with("[harness: owed]") {
                 return then(&r.get().unwrap().upgrade().unwrap(), &[]);
@@ -388,7 +392,8 @@ fn a_refusal_after_a_completed_hand_off_neither_reopens_nor_resends_it() {
         .unwrap();
     assert_eq!(handed.status, ouro_arc::TurnStatus::Completed);
     assert!(handed.last_error.is_none());
-    assert_eq!(rig.store.list_scheduled_tasks().unwrap().len(), 1);
+    // The turn that read what they got weighed what is still owed, so no task asks for that too.
+    assert!(rig.store.list_scheduled_tasks().unwrap().is_empty());
 }
 
 #[test]

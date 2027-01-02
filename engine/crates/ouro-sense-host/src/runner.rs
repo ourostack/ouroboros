@@ -141,12 +141,18 @@ pub fn refusal_reply(asked: Option<&str>) -> String {
 }
 
 /// How [`news_refusal_reply`] starts.
-const NEWS_REFUSAL_REPLY: &str =
-    "The AI model I run on refused to continue, so I couldn’t pass on ";
+const NEWS_REFUSAL_REPLY: &str = "The AI model I run on refused to continue, so I couldn’t ";
 
 /// What a chat is told when no model would tell it the news another session had for it. `about` is
-/// the job or reminder the news is of. Nobody here wrote it, so it speaks of no message of theirs.
-pub(crate) fn news_refusal_reply(about: Option<About>, now_ms: u64, asked: Option<&str>) -> String {
+/// the job or reminder the news is of, and `begun` whether they had got something of it. Nobody here
+/// wrote it, so it speaks of no message of theirs.
+pub(crate) fn news_refusal_reply(
+    about: Option<About>,
+    begun: bool,
+    now_ms: u64,
+    asked: Option<&str>,
+) -> String {
+    let missed = if begun { "finish with" } else { "pass on" };
     let (what, state) = match about {
         Some(About {
             asked_ms,
@@ -154,7 +160,7 @@ pub(crate) fn news_refusal_reply(about: Option<About>, now_ms: u64, asked: Optio
             ..
         }) => {
             let line = format!(
-                "{NEWS_REFUSAL_REPLY}what I do here regularly, which I set up {}. I’ll try it again \
+                "{NEWS_REFUSAL_REPLY}{missed} what I do here regularly, which I set up {}. I’ll try it again \
                  at its next time, and I won’t tell you each time it is blocked. Anything already \
                  done still stands.",
                 how_long_ago(now_ms, asked_ms)
@@ -184,7 +190,7 @@ pub(crate) fn news_refusal_reply(about: Option<About>, now_ms: u64, asked: Optio
         None => ("something I had for this chat".to_string(), ""),
     };
     let line = format!(
-        "{NEWS_REFUSAL_REPLY}{what}.{state} I won’t try to tell you again by myself. Anything already \
+        "{NEWS_REFUSAL_REPLY}{missed} {what}.{state} I won’t try to tell you again by myself. Anything already \
          done still stands, so check what was before asking for it again."
     );
     with_reasons(line, asked)

@@ -1144,6 +1144,53 @@ fn a_restarted_approval_losing_ownership_keeps_its_previously_joined_message() {
     stop(rig, client);
 }
 
+/// The chat's telling was saved, and the crash came before the refusal was on record.
+#[test]
+fn a_crash_before_a_refusal_after_an_approval_is_recorded_still_refuses_what_was_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let (asked, decision) = (turn_key("asked"), turn_key("decision"));
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    for (id, text) in [
+        ("asked", "ship v7"),
+        ("decision", "1"),
+        ("decision#refused", "the facts"),
+    ] {
+        let key = turn_key(id);
+        let payload = json!({"sense_id": "chat", "key": key, "params": dm(id, text),
+            "bound_approval": null});
+        let event = InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        store.record_inbound(&event, START_MS).unwrap();
+    }
+    store.begin_turn(&asked, 3, START_MS).unwrap();
+    store.complete_turn(&asked).unwrap();
+    store.begin_turn(&decision, 3, START_MS).unwrap();
+    let approved = json!({"kind": "approval", "session_id": "chat-dm:c1", "checkpoint_id": "cp1",
+        "digest": "dig1", "approved": true, "actor_trust": "family", "summary": "Run `deploy`",
+        "origin": {"key": asked, "friend_id": null, "trust": "family"}});
+    store
+        .save_side_effect_payload(&format!("decisions:turn:{decision}"), &approved)
+        .unwrap();
+    drop(store);
+
+    let mut runner = FnRunner::new(|_, _| TurnReply::Text("It was blocked.".into()));
+    Arc::get_mut(&mut runner).unwrap().resume =
+        Box::new(|_| panic!("the refused turn was asked again"));
+    let rig = host_on(dir.path(), &clock, runner);
+    let (client, rec) = connected(&rig);
+    wait_for("the refusal on record", || {
+        rig.store.turn_refused(&asked).unwrap()
+    });
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert!(rig.store.turn_refused(&decision).unwrap());
+    assert_eq!(rec.texts(), ["It was blocked."]);
+    stop(rig, client);
+}
+
 #[test]
 fn a_crash_while_resuming_resumes_again_when_the_turn_is_recovered() {
     let dir = tempfile::tempdir().unwrap();

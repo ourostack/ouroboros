@@ -476,18 +476,37 @@ impl Job {
         self.params.transport_meta[relay::RELAY_META]["refused"]["news"] == true
     }
 
+    /// Whether it may leave the chat as it is: nobody there asked, or it read what they already got
+    /// and can tell that nothing was left open. What they wrote after that was left open.
+    fn may_leave_refused(&self) -> bool {
+        let refused = &self.params.transport_meta[relay::RELAY_META]["refused"];
+        (self.tells_news_refused() || refused["sent"] == true) && !self.tells_later_refused()
+    }
+
+    /// Whether somebody wrote after the last that the refused turn sent them.
+    fn tells_later_refused(&self) -> bool {
+        self.params.transport_meta[relay::RELAY_META]["refused"]["later"] == true
+    }
+
     /// What the chat is told when no model will: of news as that, and of a person's message as
     /// theirs. `asked` is what each model answered when it was this that they refused.
     fn refusal_line(&self, now_ms: u64, asked: Option<&str>) -> String {
         let meta = &self.params.transport_meta;
         let refused = &meta[relay::RELAY_META]["refused"];
         let (news, asked) = match self.tells_refused() {
-            true => (self.tells_news_refused(), refused["said"].as_str()),
+            true => (
+                self.tells_news_refused() && !self.tells_later_refused(),
+                refused["said"].as_str(),
+            ),
             false => (self.is_news(), asked),
         };
         // An agent on an older build knows only the other line for one that wants no answer.
+        let begun = refused["sent"] == true;
         match news && self.sense_id != "a2a" {
-            true => crate::runner::news_refusal_reply(relay::About::kept(meta), now_ms, asked),
+            true => {
+                let about = relay::About::kept(meta);
+                crate::runner::news_refusal_reply(about, begun, now_ms, asked)
+            }
             false => crate::runner::refusal_reply(asked),
         }
     }
@@ -994,6 +1013,15 @@ struct Unseen {
 }
 
 impl Turn {
+    /// How many messages people wrote after the last that it sent them, without those `again` gives
+    /// turns of their own.
+    fn after_its_last_word(&self, again: &[Job]) -> usize {
+        let through = self.written_through.max(self.spoken_through);
+        let later = self.absorbed.iter().skip(through.max(self.opened_with));
+        let own = |job: &Job| (again.iter()).any(|j| j.key.strip_suffix(ALONE) == Some(&*job.key));
+        (later.filter(|job| job.is_their_words() && !own(job))).count()
+    }
+
     /// Whether it is a second look that no message of theirs joined.
     fn only_looks(&self) -> bool {
         self.opening.is_look() && !self.absorbed.iter().any(Job::is_their_words)
@@ -3024,34 +3052,89 @@ impl Host {
     /// Whether any try at the turn `key`, or the turn its message is read again alone after, sent
     /// words that it wrote before calling a tool.
     fn wrote_before_a_tool(&self, key: &str) -> bool {
-        let sent = "SELECT payload FROM side_effect_payloads WHERE idempotency_key > ?1 \
-             AND idempotency_key < ?2 AND json_extract(payload, '$.kind') = 'stream_final' LIMIT 1";
         [Some(key), key.strip_suffix(ALONE)]
             .into_iter()
             .flatten()
-            .any(|key| {
-                let (from, to) = (format!("notice:{key}:"), format!("notice:{key};"));
-                self.recall_payload(sent, &[&from, &to]).is_some()
-            })
+            .any(|key| !self.shown_before_a_tool(key).is_empty())
+    }
+
+    /// What the tries at the turn `key` wrote before calling a tool, oldest first. A chat that
+    /// streams got each as a message of its own.
+    fn shown_before_a_tool(&self, key: &str) -> Vec<Wrote> {
+        const SENT: &str = "SELECT json_group_array(json_array(text, arrived)) FROM (\
+             SELECT json_extract(p.payload, '$.text') AS text, j.receipt IS NOT NULL AS arrived \
+             FROM side_effect_payloads p \
+             LEFT JOIN side_effect_journal j ON j.idempotency_key = p.idempotency_key \
+             WHERE p.idempotency_key > ?1 AND p.idempotency_key < ?2 \
+             AND json_extract(p.payload, '$.kind') = 'stream_final' \
+             AND json_extract(p.payload, '$.text') <> '' ORDER BY p.rowid)";
+        let (from, to) = (format!("notice:{key}:"), format!("notice:{key};"));
+        let sent = self.recall_payload(SENT, &[&from, &to]);
+        let sent: Vec<(String, u8)> = sent
+            .and_then(|sent| serde_json::from_value(sent).ok())
+            .unwrap_or_default();
+        let wrote = |(text, arrived)| Wrote {
+            by: key.to_string(),
+            text,
+            confirmed: arrived == 1,
+        };
+        sent.into_iter().map(wrote).collect()
     }
 
     /// Journals the one more turn that lets the agent tell a chat, in its own words, that a model
-    /// refused the turn of `ctx`. It brings the facts and none of what was refused.
-    fn tell_refused(&self, ctx: &Ctx<'_>, why: &ouro_core::Refusal) -> Result<Job, String> {
+    /// refused the turn of `ctx`. It brings the facts and what the chat had got from that turn by
+    /// then, which the agent needs to judge whether anything is still open. It brings none of the
+    /// request that was refused.
+    fn tell_refused(
+        &self,
+        ctx: &Ctx<'_>,
+        why: &ouro_core::Refusal,
+        already_sent: bool,
+        unfinished: bool,
+        again: &[Job],
+        ck: &str,
+    ) -> Result<Job, String> {
         let job = ctx.job;
-        let said = why
-            .asked()
-            .map(|said| self.inner.config.redactor.redact(said));
+        let redactor = &self.inner.config.redactor;
+        let said = why.asked().map(|said| redactor.redact(said));
+        // Words it wrote before an approval, or before its message was read again alone, are kept
+        // under the key that the turn had then.
+        let mut keys: Vec<&str> = (ctx.origin.key.strip_suffix(ALONE).into_iter())
+            .chain([ctx.origin.key.as_str(), job.key.as_str()])
+            .collect();
+        keys.dedup();
+        let shown = keys.into_iter().flat_map(|k| self.shown_before_a_tool(k));
+        let mut wrote: Vec<Wrote> = shown.collect();
+        let told = match already_sent {
+            true => self.written(ctx),
+            false => Vec::new(),
+        };
+        let mixed = !wrote.is_empty() && !told.is_empty();
+        wrote.extend(told);
+        for one in &mut wrote {
+            one.text = redactor.redact(&one.text);
+        }
+        let sent = already_sent || !wrote.is_empty();
+        let later = self.on_conv(ck, |conv| conv.turn.after_its_last_word(again));
+        let later = later.filter(|_| sent).unwrap_or_default();
+        let got = relay::Got {
+            wrote,
+            mixed,
+            unfinished,
+            later,
+        };
         let relay = &job.params.transport_meta[relay::RELAY_META];
         let about = relay::About::kept(&job.params.transport_meta);
-        let on = match job.is_news() {
-            true => relay::On::News {
+        let news = job.is_news() && !job.is_look();
+        let on = match (job.is_look(), news) {
+            (true, _) => relay::On::Look,
+            (_, true) => relay::On::News {
                 from: relay["from"].as_str().unwrap_or_default(),
                 about,
             },
-            false => relay::On::Message(job.params.sent_at),
+            (_, false) => relay::On::Message(job.params.sent_at),
         };
-        let asked = !job.is_news() && !owed::is_owed_replay(&job.key);
+        let asked = !news && !owed::is_owed_replay(&job.key);
         let mut params = relay::asked(&job.params);
         params.idempotency_key = job.params.idempotency_key.clone() + TELLS;
         params.sent_at = self.now();
@@ -3059,10 +3142,11 @@ impl Host {
             "from": ctx.session_id,
             "trust": ctx.sender.effective.as_str(),
             "about": about,
-            "refused": {"said": said, "asked": asked, "news": job.is_news()},
+            "refused": {"said": said, "asked": asked, "news": news, "sent": sent,
+                "later": later > 0},
         });
         params.content_blocks = vec![ContentBlock::Text {
-            text: relay::refused(why, said.as_deref(), &on),
+            text: relay::refused(why, said.as_deref(), &on, sent.then_some(&got)),
         }];
         self.journal_own(&job.sense_id, params)
     }
@@ -6753,13 +6837,21 @@ impl Host {
                         && self.only_overheard(ck, &key, &ctx.job.params);
                 // The agent tells the chat itself, in one more turn. When that is refused too, or the
                 // person already sees part of an answer, the harness's own line ends it. So it does for
-                // another agent, and on a call, where the caller waits for an answer by its key.
-                let tells =
-                    !(already_sent || split || decided || overheard || ctx.job.tells_refused())
-                        && stream_id.is_none()
-                        && !["a2a", "voice"].contains(&ctx.job.sense_id.as_str())
-                        && elsewhere == Say::Act;
-                let tell = tells.then(|| self.tell_refused(ctx, &reason)).transpose();
+                // another agent, and on a call, where the caller waits for an answer by its key. What
+                // it had already sent may have promised the rest or been all of it, and nothing here
+                // can tell which, so that turn reads those words and judges.
+                let wrote = already_sent || look && self.wrote_before_a_tool(&ctx.job.key);
+                let tells = (wrote || !(split || decided || overheard) && stream_id.is_none())
+                    && !ctx.job.tells_refused()
+                    && !["a2a", "voice"].contains(&ctx.job.sense_id.as_str())
+                    && elsewhere == Say::Act;
+                let tell = tells
+                    .then(|| {
+                        let part = stream_id.is_some();
+                        self.tell_refused(ctx, &reason, already_sent, part, &again, ck)
+                    })
+                    .transpose();
+                let untold = tell.is_err();
                 let tell = tell.unwrap_or_else(|e| {
                     self.alert("refusal_not_told", &key, &e);
                     None
@@ -6778,12 +6870,13 @@ impl Host {
                     })
                     .transpose();
                 let text = ctx.job.refusal_line(now, reason.asked());
-                let says_line = !(already_sent
-                    || ctx.peer_has_it == Some(true)
-                    || split
-                    || overheard
-                    || tell.is_some()
-                    || receipt)
+                let says_line = (untold
+                    || !(already_sent
+                        || ctx.peer_has_it == Some(true)
+                        || split
+                        || overheard
+                        || tell.is_some()
+                        || receipt))
                     && (ctx.job.sense_id != "a2a" || ctx.job.params.transport_meta["peer"] == true);
                 let kind = match stream_id {
                     Some(_) => OutboundKind::StreamFinal,
@@ -6831,7 +6924,6 @@ impl Host {
                 ctx.refusal_settled = true;
                 again.extend(tell);
                 self.queue_first(ck, again);
-                // A send already confirmed in this chat must not acquire a second answer.
                 if !says_line && let Some(id) = stream_id {
                     self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
                 }
@@ -6918,10 +7010,10 @@ impl Host {
                     self.note_tried(&ctx.job.key, &ctx.job.sense_id, false);
                     return true;
                 }
-                // It read what became of the news and chose to leave it, as any turn may. A person
-                // whose own message was refused waits, and the turn that tells them doesn't have
-                // their words, so it can't know that they want no answer.
-                if ctx.job.tells_refused() && !(chose && ctx.job.tells_news_refused()) {
+                // It read what became of the news, or what they had already got, and chose to leave it
+                // at that. A person whose message got nothing waits, and the turn that tells them
+                // doesn't have their words, so it can't know that they want no answer.
+                if ctx.job.tells_refused() && !(chose && ctx.job.may_leave_refused()) {
                     let text = ctx.job.refusal_line(self.now(), None);
                     return self.deliver(ctx, OutboundKind::Message, None, &text, None);
                 }
@@ -8565,6 +8657,17 @@ impl Host {
         };
         if let Some(card) = left_open {
             self.settle_cards(&[card.id], "answered");
+        }
+        // The refusal came before the crash, so no model is asked to go on with it again.
+        let tells = inbound_key(&ctx.job.sense_id, &ctx.job.params) + TELLS;
+        if matches!(self.inner.store.turn_attempt(&tells), Ok(Some(_))) {
+            return (self.finish_retired_refusal(ctx, ck, &approved)).unwrap_or_else(|| {
+                let refused = TurnReply::Refused {
+                    reason: "refusal".into(),
+                    already_sent: true,
+                };
+                self.finish_reply(ctx, ck, &approved.session_id, refused, None)
+            });
         }
         let resumed_record = match self.decisions().resumed_record(&ctx.job.key) {
             Ok(record) => record,
@@ -12806,10 +12909,13 @@ impl Host {
         // itself wasn't recorded.
         let key = inbound_key(&job.sense_id, &job.params);
         let goes_on = |as_: &str| self.inner.store.turn_attempt(&(key.clone() + as_));
-        if [ALONE, TELLS]
-            .map(goes_on)
-            .iter()
-            .any(|t| matches!(t, Ok(Some(_))))
+        // An answer to an approval is settled with the turn that asked ([`Self::replay_approval`]).
+        let decided = matches!(self.decisions().decided(&job.key), Ok(Some(_)));
+        if !decided
+            && [ALONE, TELLS]
+                .map(goes_on)
+                .iter()
+                .any(|t| matches!(t, Ok(Some(_))))
         {
             let notes = ouro_core::SteerNotes::default();
             let now = self.now();
