@@ -856,6 +856,7 @@ describe("ponder packets in runAgent", () => {
     "I can't promise a date, but I'll return when the private work completes.",
     "I queued the private pass although I can't promise when.",
     "It is queued privately, but I can't promise when.",
+    "I cannot promise a date and I queued the private pass.",
   ])("rejects a queued claim even alongside an unrelated qualification: %s", async (answer) => {
     mockCreate.mockReturnValueOnce(makeStream(settleChunks(answer)))
     mockCreate.mockReturnValueOnce(makeStream(settleChunks("I have not started the work.")))
@@ -877,6 +878,9 @@ describe("ponder packets in runAgent", () => {
     "I can\u2019t return later.",
     "I cannot say I queued the private pass, nor that private work is queued.",
     "No private work was queued.",
+    "I never queued the private pass.",
+    "I am not running a private pass.",
+    "I cannot think privately, reflect on it, or return later.",
   ])("delivers an honest refusal without treating it as a queued claim: %s", async (answer) => {
     mockCreate.mockReturnValueOnce(makeStream(settleChunks(answer)))
     mockCreate.mockReturnValueOnce(makeStream(settleChunks("unexpected retry")))
@@ -956,7 +960,7 @@ describe("ponder packets in runAgent", () => {
     )
     expect(mockCreateReturnObligation).toHaveBeenCalledWith(
       "testagent",
-      expect.objectContaining({ delegatedContent: expect.stringContaining(request) }),
+      expect.objectContaining({ delegatedContent: expect.stringContaining("source request: Think privately and report back later") }),
     )
     expect(result.completion?.answer).toBe("Private pass queued. Will return when ready.")
   })

@@ -1335,8 +1335,8 @@ function privateReturnAckLeakError(answer: string | undefined, heldTokens: Reado
 function claimsPrivateReturnQueued(answer: string | undefined): boolean {
   if (!answer) return false
   const normalized = answer.toLowerCase().replace(/\u2019/g, "'")
-  const negation = /\b(?:can't|cannot|won't|(?:will|have|has|is|was|do|did|would|should) not|haven't|hasn't|isn't|wasn't|don't|didn't|wouldn't|shouldn't|not going to|neither|nor|no private (?:work|pass))\b/
-  return normalized.split(/[,;.!?]|\b(?:but|although)\b/).some((clause) =>
+  const negation = /\b(?:can't|cannot|won't|not|never|haven't|hasn't|isn't|wasn't|don't|didn't|wouldn't|shouldn't|neither|nor|no private (?:work|pass))\b/
+  return normalized.split(/[;.!?]|\b(?:but|although)\b|,\s*(?=(?:i|it|the|private|inner)\b)|\band\s+(?=(?:i|it|the|private|inner)\b)/).some((clause) =>
     !negation.test(clause)
     && /\b(queued|queue|will return|return when|when .*complete|when .*completes|private pass|private runtime completes|inner dialog completes|later)\b/.test(clause)
     && /\b(private|inner|return|queued|later)\b/.test(clause),
