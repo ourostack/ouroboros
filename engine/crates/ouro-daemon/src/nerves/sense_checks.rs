@@ -252,6 +252,15 @@ impl SenseVerdict {
         self.problem.is_none()
     }
 
+    pub fn known_ok(&self) -> Option<bool> {
+        let ok = self.ok();
+        if self.unknown || self.pause_unread || (ok && self.activity.read_error().is_some()) {
+            None
+        } else {
+            Some(ok)
+        }
+    }
+
     pub fn unread(&self) -> bool {
         self.unknown
             || self.pause_unread
@@ -265,7 +274,7 @@ impl SenseVerdict {
     pub fn to_json(&self) -> Value {
         let a = &self.activity;
         let incoming =
-            (self.ok() && !self.unknown && a.read_error().is_none() && self.runs_on.is_none())
+            (self.known_ok() == Some(true) && self.runs_on.is_none())
                 .then(|| match a.unusually_quiet() {
                     Some(true) => "quiet",
                     Some(false) => "usual",
@@ -273,7 +282,7 @@ impl SenseVerdict {
                 });
         json!({
             "sense": self.sense,
-            "ok": (!self.unknown).then_some(self.ok()),
+            "ok": self.known_ok(),
             "says": self.says,
             "code": self.problem.as_ref().map(|p| p.code),
             "fix": self.problem.as_ref().map(|p| p.fix.as_str()),

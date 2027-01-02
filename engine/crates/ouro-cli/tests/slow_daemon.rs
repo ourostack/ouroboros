@@ -5,9 +5,10 @@ use ouro_cli::{run, run_printing};
 use ouro_daemon::read_descriptor;
 use serde_json::{Value, json};
 use std::io::{Cursor, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// A made-up agent.
@@ -215,13 +216,26 @@ fn ask_partial_with(
     unread.extend(also.map(|part| json!(part)));
     edit(&mut partial);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    record(&root, std::process::id(), &addr);
-    std::thread::spawn(move || {
-        for asked in listener.incoming() {
-            let mut asked = asked.unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    record(&root, std::process::id(), &addr.to_string());
+    let finished = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&finished);
+    let server = std::thread::spawn(move || {
+        while !stop.load(Ordering::Acquire) {
+            let mut asked = match listener.accept() {
+                Ok((asked, _)) => asked,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(error) => panic!("synthetic partial-status listener: {error}"),
+            };
+            asked
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
             let mut request = [0; 4096];
-            let n = asked.read(&mut request).unwrap_or(0);
+            let n = asked.read(&mut request).unwrap();
             // One that only looks whether anybody listens says nothing, and has gone.
             if n == 0 {
                 continue;
@@ -236,11 +250,17 @@ fn ask_partial_with(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            let _ = asked.write_all(reply.as_bytes());
+            asked.write_all(reply.as_bytes()).unwrap();
         }
     });
     let args = [command, "--bundle", bundle, "--json"].map(String::from);
     let out = run(&args, &mut Cursor::new(Vec::new()));
+    finished.store(true, Ordering::Release);
+    server.join().unwrap();
+    assert!(
+        TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err(),
+        "synthetic partial-status listener stayed open after its call"
+    );
     let v = serde_json::from_str(&format!("{}{}", out.stdout, out.stderr)).unwrap();
     (out.exit, v, full)
 }
