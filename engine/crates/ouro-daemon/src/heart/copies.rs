@@ -1706,6 +1706,7 @@ impl Copies {
             call: 0,
             limit_ms: 0,
             went_out: None,
+            delivered: None,
         }));
         let here = (self.here)();
         let worked = self.see_working(&here, now);
@@ -3492,6 +3493,14 @@ impl OtherCopies for Copies {
         let message = answers(key);
         state.left_is_answered(message)
             || !state.is_left(message) && state.any_says(key, |note, t| state.is_done(note, t))
+    }
+
+    fn answered(&self, key: &str) -> bool {
+        let state = lock(&self.state);
+        if !key.starts_with("a2a:") {
+            return state.left_is_answered(answers(key));
+        }
+        state.any_says(key, |_, t| t.state == "done" && t.delivered == Some(true))
     }
 
     fn is_up(&self, machine: &str, sense: &str) -> bool {

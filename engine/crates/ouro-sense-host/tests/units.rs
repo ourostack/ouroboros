@@ -1,7 +1,9 @@
 use ouro_arc::{ArcStore, BackoffPolicy};
 use ouro_core::exec::Trust;
 use ouro_sense_host::auth::Authenticator;
-use ouro_sense_host::compose::{Rendered, disagrees, match_reply, render, text_fallback};
+use ouro_sense_host::compose::{
+    Rendered, disagrees, match_reply, may_answer, render, text_fallback,
+};
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::control::{ControlIntent, classify};
 use ouro_sense_host::friends::{
@@ -175,6 +177,38 @@ fn composed_ui_renders_natively_or_as_mobile_safe_text() {
     ] {
         assert!(match_reply(&card(), 3, text).is_none(), "{text}");
         assert!(!disagrees(&card(), 3, text), "{text}");
+    }
+}
+
+#[test]
+fn whatever_answers_a_card_with_any_number_may_be_an_answer() {
+    for text in [
+        "4821",
+        "#4821",
+        "4821.",
+        "approve",
+        "Deny!",
+        "approve 4821",
+        "deny 4821",
+        "Deny #4822.",
+    ] {
+        assert!(may_answer(&card(), text), "{text}");
+    }
+    for text in [
+        "",
+        "where is it?",
+        "room 4821",
+        "approve it 4821",
+        "$4821",
+        "approve $4821",
+        "approve 4821?",
+        "4821 4822",
+    ] {
+        assert!(!may_answer(&card(), text), "{text}");
+        for first in [1, 4820, 4821, 4822] {
+            assert!(match_reply(&card(), first, text).is_none(), "{text}");
+            assert!(!disagrees(&card(), first, text), "{text}");
+        }
     }
 }
 

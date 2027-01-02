@@ -195,6 +195,12 @@ impl Recorder {
     }
 }
 
+/// The number that `text` answers a card with to approve it.
+pub fn number_in(text: &str) -> u64 {
+    let (_, reply) = text.split_once("Reply ").unwrap();
+    reply.split(' ').next().unwrap().parse().unwrap()
+}
+
 pub fn wait_for(what: &str, cond: impl Fn() -> bool) {
     let end = Instant::now() + T;
     while Instant::now() < end {

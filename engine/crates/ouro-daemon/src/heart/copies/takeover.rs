@@ -386,6 +386,7 @@ mod tests {
             call: 0,
             limit_ms: 0,
             went_out: None,
+            delivered: None,
         }
     }
 
@@ -576,6 +577,7 @@ mod tests {
             call: 0,
             limit_ms: 0,
             went_out: None,
+            delivered: None,
         });
         lock(&here.state)
             .peers

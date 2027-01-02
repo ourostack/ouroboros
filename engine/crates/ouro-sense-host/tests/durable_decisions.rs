@@ -8268,12 +8268,6 @@ fn a_card_with_a_part_that_may_be_missing_never_shows_its_number() {
     }
 }
 
-/// The number that `text` answers a card with to approve it.
-fn number_in(text: &str) -> u64 {
-    let (_, reply) = text.split_once("Reply ").unwrap();
-    reply.split(' ').next().unwrap().parse().unwrap()
-}
-
 #[test]
 fn a_cards_number_shows_it_was_seen_though_nothing_confirmed_it() {
     let dir = tempfile::tempdir().unwrap();

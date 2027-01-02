@@ -664,6 +664,21 @@ impl Job {
             && self.params.attachments.is_empty()
     }
 
+    /// Whether it may be the word on an approval or a question. A typed one goes by its words alone:
+    /// a number can answer a card that wasn't known to have arrived when the message came
+    /// ([`PendingApproval::was_seen_by`]).
+    fn may_answer_card(&self) -> bool {
+        let blocks = &self.params.content_blocks;
+        let typed = blocks.iter().filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        });
+        let typed = typed.collect::<Vec<_>>().join("\n");
+        self.ask.is_some()
+            || (blocks.iter()).any(|b| matches!(b, ContentBlock::ApprovalAnswer { .. }))
+            || compose::may_answer(&typed_answers(), &typed)
+    }
+
     /// Whether it can't start before the model can be asked. What goes out as written, or has a fixed
     /// line to fall back on, can.
     fn waits_for_model(&self) -> bool {

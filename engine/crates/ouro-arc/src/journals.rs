@@ -253,8 +253,14 @@ pub struct RecentTurn {
     /// each certainly never left ([`ArcStore::mark_unsent`]), `None` when there was none or its
     /// build doesn't say. One written with `send_message` counts ([`ArcStore::mark_wrote`]). For a
     /// line handed to the chat, `true` once the person has it ([`ArcStore::confirm_relay`]).
+    /// Also `false` for a stranger's Teams message that was only held.
     #[serde(default)]
     pub went_out: Option<bool>,
+    /// Set for an A2A message once the other agent itself took every part of the answer. Absent
+    /// whenever that isn't certain: a send that failed, or that a relay still holds, an approval
+    /// card, an answer written with `send_message`, or a build before notes said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<bool>,
 }
 
 /// `which` picks the messages, by the journal row `i`.
@@ -293,7 +299,18 @@ SELECT i.idempotency_key,
                 AND name < 'waited:' || i.idempotency_key || char(11)) a
         LEFT JOIN side_effect_journal j ON j.idempotency_key > 'out:' || a.key || ':'
         AND j.idempotency_key < 'out:' || a.key || ';'
-        WHERE j.idempotency_key IS NOT NULL OR {wrote}))
+        WHERE j.idempotency_key IS NOT NULL OR {wrote}),
+       (SELECT 0 FROM side_effect_journal h WHERE i.transport = 'teams'
+        AND h.idempotency_key = 'stranger:' || i.idempotency_key)),
+       -- Not by `went_out`, which counts what may have left. `direct` is the receiver's own word.
+       CASE WHEN i.transport = 'a2a' THEN (
+         SELECT min((j.receipt ->> '$.external_message_id' LIKE 'direct:%'
+                     OR j.receipt ->> '$.external_message_id' LIKE 'a2a-text-only:direct:%') IS TRUE
+                    AND NOT EXISTS (SELECT 1 FROM side_effect_payloads p
+                                    WHERE p.idempotency_key = j.idempotency_key
+                                    AND p.payload_kind = 'approval'))
+         FROM side_effect_journal j WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
+         AND j.idempotency_key < 'out:' || i.idempotency_key || ';') END
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE {which}
 ORDER BY i.seq DESC LIMIT ?1"
@@ -1034,6 +1051,7 @@ impl ArcStore {
                     call: 0,
                     limit_ms: 0,
                     went_out: r.get(5)?,
+                    delivered: r.get::<_, Option<bool>>(6)?.filter(|all| *all),
                 })
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)

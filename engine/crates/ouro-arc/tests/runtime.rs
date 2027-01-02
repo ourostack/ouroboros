@@ -4517,6 +4517,89 @@ fn a_message_that_joined_a_turn_shares_whether_its_answer_went_out() {
     assert_eq!(went_out(), [Some(true); 2]);
 }
 
+/// Who is held is told once on each machine, so a text that moves with its channel stays held here.
+#[test]
+fn only_a_held_strangers_teams_message_is_told_as_unanswered() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let payload = json!({"params": {"conversation_id": "c1"}});
+    let went_out = |transport: &str| {
+        let key = &format!("{transport}:one");
+        let ev = InboundEvent {
+            transport,
+            idempotency_key: key,
+            payload: &payload,
+        };
+        store.record_inbound(&ev, 100).unwrap();
+        let why = json!({"reason": "unknown"});
+        store.hold_stranger(key, key, &why, 101).unwrap();
+        let turns = store.recent_turns(0, 9).unwrap();
+        turns.iter().find(|t| t.key == *key).unwrap().went_out
+    };
+    assert_eq!(
+        ["imessage", "mail", "a2a", "teams"].map(went_out),
+        [None, None, None, Some(false)]
+    );
+}
+
+/// Another machine leaves the same message alone only on this.
+#[test]
+fn an_a2a_answer_is_told_as_delivered_only_when_the_other_agent_took_all_of_it() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let payload = json!({"params": {"conversation_id": "c1"}});
+    let delivered = |transport: &str, name: &str, parts: &[Option<&str>], card: bool| {
+        let key = &format!("{transport}:{name}");
+        let ev = InboundEvent {
+            transport,
+            idempotency_key: key,
+            payload: &payload,
+        };
+        store.record_inbound(&ev, 100).unwrap();
+        for (part, id) in (1..).zip(parts) {
+            let out = format!("out:{key}:{part}");
+            let send = attempt(&out, false, false);
+            let card = card.then_some(("checkpoint", "digest"));
+            store
+                .begin_side_effect_with_payload(&send, &json!({}), card, 101)
+                .unwrap();
+            match id {
+                Some(id) => {
+                    let id = format!("{id}:{out}");
+                    let receipt = json!({"external_message_id": id, "delivered_at": 102});
+                    store.record_receipt(&out, &receipt, 102).unwrap();
+                }
+                None => store.quarantine_side_effect(&out, 102).unwrap(),
+            }
+        }
+        let turns = store.recent_turns(0, 50).unwrap();
+        let turn = turns.iter().find(|t| t.key == *key).unwrap();
+        // A note says nothing at all when it isn't certain.
+        let said = serde_json::to_value(turn).unwrap();
+        assert_eq!(said.get("delivered").is_some(), turn.delivered.is_some());
+        turn.delivered
+    };
+    let direct = Some("direct");
+    let text_only = Some("a2a-text-only:direct");
+    assert_eq!(
+        delivered("a2a", "whole", &[direct, text_only], false),
+        Some(true)
+    );
+    let unsure: [(&str, &[Option<&str>]); 6] = [
+        ("rest", &[]),
+        ("failed", &[None]),
+        ("half", &[direct, None]),
+        ("relay", &[Some("relay")]),
+        ("relay-text", &[Some("a2a-text-only:relay")]),
+        ("no-address", &[Some("a2a-no-reply")]),
+    ];
+    for (name, parts) in unsure {
+        assert_eq!(delivered("a2a", name, parts, false), None, "{name}");
+    }
+    assert_eq!(delivered("a2a", "card", &[direct], true), None);
+    assert_eq!(delivered("teams", "whole", &[direct], false), None);
+}
+
 /// The times are those of a real declined turn: it was started before the engine took it up, which is
 /// when a block counts from.
 #[test]

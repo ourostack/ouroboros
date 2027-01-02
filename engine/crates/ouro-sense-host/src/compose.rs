@@ -110,6 +110,16 @@ pub fn match_reply<'a>(ui: &'a ComposedUi, first: usize, text: &str) -> Option<&
     }
 }
 
+/// Whether a typed reply could answer some card with these actions, whatever that card's numbers
+/// are: only a number, or the word for an action, with a number or without.
+pub fn may_answer(ui: &ComposedUi, text: &str) -> bool {
+    let parts = reply_parts(text);
+    match parts.0 {
+        Some(_) => named(ui, 0, &parts).0.is_some(),
+        None => parts.1.is_some(),
+    }
+}
+
 /// Whether a typed reply has this card's number with the word for another of its actions, such as
 /// "deny 1" where 1 approves.
 pub fn disagrees(ui: &ComposedUi, first: usize, text: &str) -> bool {

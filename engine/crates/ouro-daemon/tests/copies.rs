@@ -8687,10 +8687,10 @@ enum Notes {
 
 /// The same Teams or A2A message reaches a second copy if a delivery is retried after the bot
 /// was pointed at another machine, or a peer tries it again at the agent's new address. The
-/// copies never look for Teams or A2A messages in each other's notes, so the second copy
-/// answers it too, whatever the notes say: the person and the peer each get two answers.
+/// second copy does nothing with one that the first's note says it answered. While it can't know
+/// that, it answers too: late or twice, never lost.
 #[test]
-fn a_message_that_reaches_both_copies_is_answered_twice_unless_its_teams_answer_is_in_the_notes() {
+fn a_message_that_reaches_both_copies_is_answered_twice_unless_its_answer_is_in_the_notes() {
     for notes in [Notes::SayAnswered, Notes::RemoteAway, Notes::FirstStopped] {
         let w = World::with_remote();
         let (a, b) = (w.start("mini"), w.start("studio"));
@@ -8730,12 +8730,12 @@ fn a_message_that_reaches_both_copies_is_answered_twice_unless_its_teams_answer_
         assert_eq!(reach.a2a_to(&b, &sealed), a2a);
         assert!(b.host.wait_idle(crate::patience::PATIENCE), "{notes:?}");
         let (chat, (took, refused)) = (reach.teams(), reach.peer());
-        let in_teams: &[&str] = match notes {
+        let answered: &[&str] = match notes {
             Notes::SayAnswered => &["mini"],
             Notes::RemoteAway | Notes::FirstStopped => &["mini", "studio"],
         };
-        assert_eq!(by(&chat), in_teams, "{notes:?}");
-        assert_eq!(by(&took), ["mini", "studio"], "{notes:?}");
+        assert_eq!(by(&chat), answered, "{notes:?}");
+        assert_eq!(by(&took), answered, "{notes:?}");
         assert!(chat.iter().all(|r| r.from == BOT), "{chat:?}");
         assert!(took.iter().all(|r| r.from == reach.agent.did), "{took:?}");
         assert!(refused.is_empty(), "{notes:?}: {refused:?}");
@@ -10623,6 +10623,7 @@ fn a_text_cut_off_by_a_restart_is_answered_once_when_the_other_copy_has_imessage
     assert_eq!(restarted_while_answering_a_text(true, false).1, 1);
 }
 
+mod repeats;
 #[cfg(unix)]
 mod slow_git;
 #[cfg(unix)]
