@@ -1887,7 +1887,7 @@ impl ToolExecutor for ScheduleTools {
                 json!({
                     "type": "object",
                     "properties": {
-                        "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat, with the files, links and facts it needs. Write a limit as what mustn't happen, such as new spending, never as a stop to ask because a site may want a sign-in. Refused inside a handed-off job: use a sub-agent for a part of it, and list separate work in your result, for the conversation to hand off."},
+                        "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat, with the files, links and facts it needs. Write a limit as what mustn't happen, such as new spending, never as a stop to ask because a site may want a sign-in."},
                         "done_when": {"type": "string", "description": "What is true when it is done."},
                         "words": {"type": "string", "description": "What the person wrote, letter for letter, with anything they agreed to since. Give it with `say` too when they wrote something new: whoever tries the finished work knows only this."},
                         "part_of": {"type": "string", "description": "Always give it with job: the open card or bigger ask of theirs this helps finish, as `track/slug` and which part, or else where you looked."},
