@@ -6182,6 +6182,7 @@ impl Daemon {
                     approved: false,
                     subagent_depth: 0,
                     action_key: None,
+                    room_bytes: None,
                 };
                 let tools =
                     DaemonTools::new(self.bundle().root().to_path_buf(), Arc::clone(&self.clock))

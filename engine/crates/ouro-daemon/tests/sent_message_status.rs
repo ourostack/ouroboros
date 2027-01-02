@@ -141,6 +141,7 @@ pub(super) fn sending_chat(session: &str) -> ToolContext {
         approved: false,
         subagent_depth: 0,
         action_key: None,
+        room_bytes: None,
     }
 }
 
@@ -351,6 +352,7 @@ fn sent_message_status_uses_the_tool_receipt_and_distinguishes_running_completed
         approved: false,
         subagent_depth: 0,
         action_key: None,
+        room_bytes: None,
     };
     let run = |name: &str, input, ctx: &ToolContext| {
         tools.execute(
