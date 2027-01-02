@@ -24,6 +24,7 @@ use crate::heart::coding_tools::{
     Do, Failed, Held, Run, State, Status, Tools, busy_until, hold, is_held,
 };
 use crate::heart::fresh_look;
+use crate::heart::job_claims;
 use crate::heart::looks;
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
@@ -856,6 +857,52 @@ pub(crate) fn wakes_of(store: Arc<ArcStore>) -> Arc<ouro_hands::alarms::Wakes> {
         let woken = woken(&store, std::slice::from_ref(task)).ok()?;
         Some(wakes_only(&store, woken.get(&task.id)?, ctx))
     })
+}
+
+/// What a job is doing, for what looks after its claims.
+#[derive(Debug)]
+pub(crate) enum Standing {
+    /// It works, and finished its last step then.
+    Works(u64),
+    /// It sleeps until one of these wakes it.
+    Sleeps(Vec<(ScheduledTask, Option<ouro_arc::JobMonitor>)>),
+    /// It waits for whoever asked for it, to answer or to let it go on.
+    Asks,
+    Ended,
+}
+
+/// The brief of job `id` and what it is doing. `None` when another machine has it or there is none.
+pub(crate) fn standing(arc: &ArcStore, id: &str) -> Option<(String, Standing)> {
+    let rec = arc.get_record(KIND_HAND_OFFS, id).ok()??;
+    let job: HandOff = serde_json::from_value(rec.body).ok()?;
+    let task = arc.get_scheduled_task(id).ok()?;
+    let machine = task.as_ref().and_then(|t| t.body.machine_id.as_deref());
+    if arc.elsewhere()(machine) {
+        return None;
+    }
+    let row = Row {
+        id: id.into(),
+        generation: rec.generation,
+        kept: job.clone(),
+        job,
+        task,
+        awaits_yes: false,
+    };
+    let job = &row.job;
+    let standing = if row.is_over() {
+        Standing::Ended
+    } else if job.question.is_some() || job.held.is_some() {
+        Standing::Asks
+    } else if row.status() == TASK_WATCHING {
+        let tasks = arc.list_scheduled_tasks().ok()?;
+        let own = tasks.into_iter().filter(|task| is_own(id, job, task));
+        let own = own.filter(|task| !matches!(task.status.as_str(), "completed" | "cancelled"));
+        Standing::Sleeps(own.map(|t| (t.clone(), monitors::of(arc, &t.id))).collect())
+    } else {
+        Standing::Works(job.moved_ms)
+    };
+    let brief = format!("{}\n{}", row.job.job, row.job.done_when);
+    Some((brief, standing))
 }
 
 /// Whether job `id` finished its turn while a watch or one-time task of its own still runs.
@@ -2231,7 +2278,7 @@ pub(crate) fn job_in(session: &str) -> Option<&str> {
     session.strip_prefix("scheduled:")?.split("/sub-").next()
 }
 
-fn saved_history(arc: &ArcStore, session: &str) -> Vec<Message> {
+pub(super) fn saved_history(arc: &ArcStore, session: &str) -> Vec<Message> {
     let saved = arc.session_history_blob(session).ok().flatten();
     saved
         .and_then(|text| serde_json::from_str(&text).ok())
@@ -4226,6 +4273,9 @@ impl<'a> InTurn<'a> {
         }
         let mut news = news(self.arc, &self.key.1, self.trust, history);
         news.extend(looks::news(self.arc, &self.key.1, self.trust, history));
+        if let Some(id) = self.key.1.strip_prefix("scheduled:") {
+            news.extend(job_claims::news(self.arc, id, history));
+        }
         news.iter().map(|text| self.redactor.redact(text)).collect()
     }
 
