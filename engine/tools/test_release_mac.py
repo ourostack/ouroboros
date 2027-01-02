@@ -2,6 +2,7 @@
 """What a release Mac takes, against a real git history and a made-up GitHub."""
 
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -144,6 +145,11 @@ class Take(unittest.TestCase):
         r.run("git", "fetch", "-q", "--tags")
         self.assertEqual([r.version(c) for c in self.commits[1:]], first)
 
+    def test_the_release_stops_waiting_once_a_newer_one_that_came_out_meanwhile_has_it(self):
+        self.git("tag", "v2-2.0.69", self.commits[3])
+        with mock.patch.object(r, "jobs", return_value=[job("check (x86_64-unknown-linux-gnu)", "queued")]):
+            self.assertEqual(r.wait(3, 0, self.commits[2]), "v2-2.0.69")
+
     def test_the_release_waits_for_a_check_that_github_doesnt_list_yet(self):
         checks = ["check (x86_64-unknown-linux-gnu)", "check (aarch64-unknown-linux-gnu)", "check (x86_64-pc-windows-msvc)"]
         for missing in checks:
@@ -162,8 +168,110 @@ class Take(unittest.TestCase):
         self.assertEqual(asked.call_count, 3)
         with mock.patch.object(r, "jobs", return_value=failed), self.assertRaisesRegex(SystemExit, "arm64"):
             r.wait(3, 45)
-        with mock.patch.object(r, "jobs", return_value=going), mock.patch.object(r.time, "sleep"), self.assertRaisesRegex(SystemExit, "Still waiting"):
-            r.wait(3, 0)
+
+
+def clock(text):
+    hours, minutes, seconds = map(int, text.split(":"))
+    return hours * 3600 + minutes * 60 + seconds
+
+
+# When each job got in line, began and ended on 2 January 2027 (UTC), by what GitHub says of these runs. Each `wait` gave up after 45
+# minutes, with the Linux check in line for a machine.
+LINUX, ARM, WINDOWS = r.CHECKS
+REAL = {
+    "88273e181 (waited for from run 53260761436)": ("07:25:20", "08:23:49", {
+        r.NUMBER: ("06:59:07", "06:59:58", "07:00:05"),
+        "container (amd64)": ("07:00:05", "07:32:42", "07:36:28"),
+        "build (x86_64-unknown-linux-gnu)": ("07:00:05", "07:32:42", "07:39:03"),
+        "build (x86_64-pc-windows-msvc, ouro-v2)": ("07:00:05", "07:02:20", "07:08:43"),
+        WINDOWS: ("07:39:03", "07:40:49", "07:41:51"),
+        ARM: ("07:39:03", "07:41:12", "07:41:43"),
+        LINUX: ("07:39:03", "08:18:02", "08:23:49"),
+    }),
+    "5f687ed64 (waited for from run 53259502761)": ("07:40:10", "08:35:06", {
+        r.NUMBER: ("07:10:19", "07:10:24", "07:10:32"),
+        "container (amd64)": ("07:10:32", "07:43:15", "07:48:50"),
+        "build (x86_64-unknown-linux-gnu)": ("07:10:32", "07:43:26", "07:48:29"),
+        "build (x86_64-pc-windows-msvc, ouro-v2)": ("07:10:32", "07:10:36", "07:15:13"),
+        WINDOWS: ("07:48:29", "07:48:37", "07:49:49"),
+        ARM: ("07:48:29", "07:48:58", "07:49:18"),
+        LINUX: ("07:48:29", "08:29:12", "08:35:06"),
+    }),
+}
+
+
+class Wait(unittest.TestCase):
+    """Against a clock that only sleeping moves."""
+
+    def wait(self, begins, jobs_at, out=lambda now: None, commit=None):
+        """(what it answers, when)."""
+        now = [clock(begins)]
+        with mock.patch.object(r.time, "monotonic", lambda: now[0]), mock.patch.object(r.time, "sleep", lambda s: now.__setitem__(0, now[0] + s)), \
+                mock.patch.object(r, "jobs", lambda _: jobs_at(now[0])), mock.patch.object(r, "released", lambda _: out(now[0])), \
+                mock.patch.object(r.subprocess, "run"):
+            try:
+                return r.wait(3, r.STILL, commit), now[0]
+            finally:
+                self.ended = now[0]
+
+    @staticmethod
+    def real(jobs, ends={}):
+        def at(now):
+            return [job(name, "queued" if now < clock(began) else "in_progress" if now < clock(ended) else "completed", ends.get(name, "success"))
+                    for name, (listed, began, ended) in jobs.items() if now >= clock(listed)]
+        return at
+
+    def test_a_check_that_was_in_line_for_long_and_passes_is_released(self):
+        for name, (begins, passed, jobs) in REAL.items():
+            with self.subTest(name):
+                answer, when = self.wait(begins, self.real(jobs))
+                self.assertIsNone(answer)
+                self.assertGreater(when - clock(begins), 45 * 60)
+                self.assertLessEqual(when - clock(passed), 20)  # and as soon as it has passed
+
+    def test_a_check_that_was_in_line_for_long_and_fails_is_not(self):
+        for name, (begins, passed, jobs) in REAL.items():
+            for end in "failure", "cancelled", "timed_out":
+                with self.subTest(name, end=end), self.assertRaisesRegex(SystemExit, "x86_64-unknown-linux-gnu.* didn't pass"):
+                    self.wait(begins, self.real(jobs, {LINUX: end}))
+                self.assertGreaterEqual(self.ended, clock(passed))
+
+    def test_a_line_of_hours_at_any_place_is_waited_out(self):
+        later = lambda *times: tuple(f"{int(t[:2]) + 4:02}{t[2:]}" for t in times)
+        begins, _, jobs = REAL["88273e181 (waited for from run 53260761436)"]
+        number, build = ("07:00:05", *later("07:00:05", "07:00:15")), ("07:00:05", *later("07:32:42", "07:39:03"))
+        after = lambda first: {name: later(*times) for name, times in jobs.items() if name not in first}
+        for first in {r.NUMBER: number}, {r.NUMBER: jobs[r.NUMBER], "build (x86_64-unknown-linux-gnu)": build}:
+            with self.subTest(list(first)[-1]):
+                answer, when = self.wait(begins, self.real(first | after(first)))
+                self.assertIsNone(answer)
+                self.assertGreaterEqual(when, clock("12:23:49"))
+
+    def test_one_that_is_gone_or_never_ends_is_given_up(self):
+        built = [job(r.NUMBER), job("build (x86_64-unknown-linux-gnu)")]
+        stuck = [*built, job(WINDOWS), job(ARM), job(LINUX, "in_progress")]
+        # A Mac in line says nothing about the others.
+        for name, there in (("never listed", [*built, job(r.MAC, "queued")]), ("never ends", stuck), ("nothing at all", []),
+                            ("never ends, and another is in line", [*stuck, job("container (amd64)", "queued")])):
+            with self.subTest(name), self.assertRaisesRegex(SystemExit, "Still waiting for .*x86_64-unknown-linux-gnu"):
+                self.wait("07:00:00", lambda _: there)
+            self.assertAlmostEqual(self.ended - clock("07:00:00"), r.STILL * 60, delta=60)
+
+    def test_an_older_one_ends_quietly_once_a_newer_release_has_it(self):
+        begins, _, jobs = REAL["5f687ed64 (waited for from run 53259502761)"]
+        newer = lambda now: "v2-2.0.1240" if now >= clock("08:24:30") else None
+        for ends in {}, {LINUX: "failure"}:
+            answer, when = self.wait(begins, self.real(jobs, ends), newer, commit="5f687ed64")
+            self.assertEqual(answer, "v2-2.0.1240")
+            self.assertLess(when, clock("08:29:12"))
+
+    def test_it_outlasts_every_job_it_waits_for_and_its_own_job_outlasts_it(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../.github/workflows", r.WORKFLOW)) as file:
+            its = {b.split(":")[0]: b for b in re.split(r"\n  (?=[a-z-]+:\n)", file.read())}
+        limit = lambda name: int(re.search(r"\n    timeout-minutes: (\d+)", its[name])[1])
+        for name in "resolve-version", "build-binaries", "check-binaries", "build-container":
+            self.assertLess(limit(name), r.STILL)
+        self.assertEqual(limit("release"), 360)  # GitHub's most: a shorter one would end the wait for a machine
 
 
 if __name__ == "__main__":
