@@ -13,11 +13,28 @@ pub const OPENING_TOKENS_LIMIT: u64 = 20_000;
 
 /// Bytes a token takes in prose and in a tool's JSON, as claude-opus-5.6 counted this engine's own
 /// on 2026-12-31. Tools are denser, so one ratio for both would hide a quarter of them.
-pub(crate) const PROSE_BYTES: f64 = 3.4;
+const PROSE_BYTES: f64 = 3.4;
 const TOOL_BYTES: f64 = 2.65;
+/// In a turn's context, which is full of ids, times and calls. 2.75: arimendelow 2027-01-02, from
+/// 42 real ones of 1,500 bytes and up. claude-opus-5.6 counted a token for each 2.44 bytes (2.30 to
+/// 2.58), and this gives that at the 1.13 below. In GPT they are denser than prose by as much.
+const CONTEXT_BYTES: f64 = 2.75;
+/// What a model is taken to count for each estimated token until it has counted a short chat.
+/// 1.13: arimendelow 2027-01-02, what claude-opus-5.6 counted on two real agents, and the most of
+/// nine models: the newer Claudes count alike, and older ones, GPT and Grok count less, so
+/// with those a turn may leave out more than it has to until its first short chat.
+const USUAL_SCALE: f64 = 1.13;
 
 pub fn prose_tokens(bytes: usize) -> f64 {
     bytes as f64 / PROSE_BYTES
+}
+
+pub fn context_tokens(bytes: usize) -> f64 {
+    bytes as f64 / CONTEXT_BYTES
+}
+
+pub(crate) fn context_bytes(tokens: f64) -> usize {
+    (tokens * CONTEXT_BYTES) as usize
 }
 
 /// What `tool` costs, as a provider is sent it.
@@ -54,7 +71,11 @@ pub struct Opening {
     pub model: String,
     /// The agent's own `frontTools` chose the loaded tools.
     pub own_front: bool,
-    /// What the provider counts for each estimated token. `None`: it has counted no short chat.
+    /// The build that counted it. Empty: one from before this was kept.
+    #[serde(default)]
+    pub engine: String,
+    /// What the provider counts for each estimated token. `None`: it has counted no short chat,
+    /// and the parts are at [`USUAL_SCALE`].
     pub scale: Option<f64>,
     pub parts: Vec<Part>,
 }
@@ -76,25 +97,33 @@ impl Opening {
         let scale = if others <= own / 4.0 {
             Some(counted as f64 / (own + others))
         } else {
-            last.and_then(|l| l.scale_for(model))
+            last.and_then(|l| l.counted_by(model))
         };
         let parts = parts.into_iter().map(|(kind, name, tokens)| Part {
             kind,
             name,
-            tokens: (tokens * scale.unwrap_or(1.0)).round() as u64,
+            tokens: (tokens * scale.unwrap_or(USUAL_SCALE)).round() as u64,
         });
         Self {
             at_ms,
             model: model.into(),
             own_front,
+            engine: ouro_core::build::identity(),
             scale,
             parts: parts.collect(),
         }
     }
 
-    /// What `model` counts for each estimated token, if this is a count of its own.
-    pub(crate) fn scale_for(&self, model: &str) -> Option<f64> {
-        self.scale.filter(|_| self.model == model)
+    fn counted_by(&self, model: &str) -> Option<f64> {
+        // One with no build may be a stand-in's, which was once kept as the usual model's.
+        self.scale
+            .filter(|_| self.model == model && !self.engine.is_empty())
+    }
+
+    /// What `model` counts for each estimated token.
+    pub(crate) fn scale_for(bundle_root: &Path, model: &str) -> f64 {
+        let counted = Self::read(bundle_root).and_then(|last| last.counted_by(model));
+        counted.unwrap_or(USUAL_SCALE)
     }
 
     pub fn total(&self) -> u64 {

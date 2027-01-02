@@ -4253,7 +4253,8 @@ fn a_line_from_a_cards_log_keeps_its_date_and_condition_and_a_template_is_never_
     assert!(seen.contains(shown), "{seen}");
 }
 
-/// 2,300: Ari 2026-12-31, about 20k before a person's first word; this is the chat's share; guess
+/// 2,300, counted as prose: Ari 2026-12-31, about 20k before a person's first word; this is the
+/// chat's share; guess
 const CHAT_TOKENS: f64 = 2_300.0;
 
 /// What a turn of `chat` is given while six others run, with cards, sends to `chats`, rests,
@@ -4485,6 +4486,57 @@ fn what_can_wait_takes_only_the_room_that_the_rest_of_a_turn_leaves() {
     }
 }
 
+/// Where every chat is long, no count says yet what the model takes for a token. Such an agent
+/// opened at 22,172 on 2027-01-02.
+#[test]
+fn an_agent_with_only_long_chats_still_has_its_cap() {
+    let chat = "imessage:chat-owner";
+    let (all, least, _) = busy_chat(chat, 21, 1_000.0, false, "");
+    assert!(!all.contains("- not shown, for room"), "{all}");
+    let (_, more, _) = busy_chat(chat, 21, 2_000.0, false, "");
+    let own = 1_000.0 + 1_000.0 * (17_200.0 - least) / (more - least);
+    let (seen, fixed, context) = busy_chat(chat, 21, own, false, "");
+    assert!((17_190.0..=17_210.0).contains(&fixed), "{fixed}");
+    assert!(seen.contains("- not shown, for room"), "{seen}");
+    assert!(fixed + context <= 19_705.0, "{}: {seen}", fixed + context);
+    assert!(seen.contains(NO_CALLS), "{seen}");
+}
+
+/// A release before this one could save a stand-in's count as the usual model's.
+#[test]
+fn a_count_that_no_build_is_named_for_does_not_loosen_the_cap() {
+    use ouro_daemon::nerves::opening::{Kind, Opening};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let long = || {
+        asked(&d, OWNER_CHAT, Trust::Family, &"x".repeat(200_000));
+        Opening::read(&root).unwrap()
+    };
+    let usual = long();
+    let saved = root.join("state/opening.json");
+    let mut old = serde_json::to_value(&usual).unwrap();
+    old["scale"] = json!(0.74);
+    old.as_object_mut().unwrap().remove("engine");
+    std::fs::write(&saved, old.to_string()).unwrap();
+    let next = long();
+    let engine = |o: &Opening| -> u64 {
+        let own = o.parts.iter().filter(|p| p.kind == Kind::Engine);
+        own.map(|p| p.tokens).sum()
+    };
+    assert_eq!((next.scale, engine(&next)), (None, engine(&usual)));
+}
+
+/// A turn of 10,570 bytes on 2027-01-02 was 4,184 tokens, and was taken for 3,487.
+#[test]
+fn a_context_full_of_ids_is_not_counted_as_prose() {
+    let counted = ouro_daemon::nerves::opening::context_tokens(10_570) * 1.129;
+    assert!((4_184.0..4_400.0).contains(&counted), "{counted}");
+    let (seen, _, context) = busy_chat("imessage:chat-owner", 3, 10.0, true, "");
+    let by_bytes = ouro_daemon::nerves::opening::context_tokens(seen.len()) * COUNTED;
+    assert!((by_bytes - context).abs() < 50.0, "{context}, {by_bytes}");
+}
+
 /// A stand-in that counts the same text as half as many tokens once left a turn all it asked for,
 /// as if the usual model had counted so.
 #[test]
@@ -4537,7 +4589,7 @@ fn the_sends_give_back_the_room_that_a_persons_long_newest_words_take() {
     let newest = quote(7, "Everybody") + &quote(8, "Nobody");
     let chat = "imessage:chat-owner";
     let (_, least, _) = busy_chat(chat, 21, 1_000.0, true, &newest);
-    let own = 16_256.0 - (least - 1_000.0);
+    let own = 15_700.0 - (least - 1_000.0);
     let (seen, fixed, context) = busy_chat(chat, 21, own, true, &newest);
     assert!(
         seen.contains("Everybody went") && seen.contains("Nobody went"),
@@ -4588,6 +4640,10 @@ fn a_long_open_card_and_thirty_changed_ones_share_a_budget_and_none_goes_unnamed
     for n in 0..30 {
         card(&id(n), &next(n), "");
     }
+    // A model that counts what the estimate says, so the cards get all of their share.
+    let counted = json!({"at_ms": 0, "model": "synthetic-1", "own_front": false, "engine": "1",
+        "scale": 1.0, "parts": []});
+    write(&root, "state/opening.json", &counted.to_string());
     let d = Daemon::open(&root).unwrap();
     let context = |text: &str| turn_context(&asked(&d, OWNER_CHAT, Trust::Family, text)[0]);
     // The one named last was talked about last.
@@ -4597,9 +4653,9 @@ fn a_long_open_card_and_thirty_changed_ones_share_a_budget_and_none_goes_unnamed
         ids.join(", ")
     ));
     let cards = of_cards(&seen);
-    let tokens = ouro_daemon::nerves::opening::prose_tokens(cards.len());
+    let tokens = ouro_daemon::nerves::opening::context_tokens(cards.len());
     println!("The cards of a turn: {tokens:.0} tokens");
-    assert!(tokens <= 600.0, "{tokens:.0} tokens: {cards}");
+    assert!(tokens <= 740.0, "{tokens:.0} tokens: {cards}");
     assert!(cards.contains(ruling), "{cards}");
     assert!(
         cards.contains("Calibrate the telescope lens by hand."),
@@ -4618,8 +4674,8 @@ fn a_long_open_card_and_thirty_changed_ones_share_a_budget_and_none_goes_unnamed
     let mut shown = seen.clone();
     for _ in 0..8 {
         let seen = context("ok");
-        let tokens = ouro_daemon::nerves::opening::prose_tokens(of_cards(&seen).len());
-        assert!(tokens <= 600.0, "{tokens:.0} tokens: {seen}");
+        let tokens = ouro_daemon::nerves::opening::context_tokens(of_cards(&seen).len());
+        assert!(tokens <= 740.0, "{tokens:.0} tokens: {seen}");
         shown.push_str(&seen);
     }
     for n in 0..30 {
@@ -4632,9 +4688,8 @@ const COUNTED: f64 = 1.25;
 const STOP: &str = "Pat: \"stop, leave it until Monday\".";
 
 /// The cards of a busy turn, and the whole opening as doctor then counts it, for an agent with
-/// `own` tokens in its own file. Its model counts [`COUNTED`] for each estimated token, or has
-/// counted nothing yet.
-fn busy_opening(own: f64, counted: bool) -> (String, f64) {
+/// `own` tokens in its own file. Its model counts [`COUNTED`] for each estimated token.
+fn busy_opening(own: f64) -> (String, f64) {
     use ouro_daemon::nerves::opening::{Opening, prose_tokens};
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
@@ -4684,7 +4739,7 @@ fn busy_opening(own: f64, counted: bool) -> (String, f64) {
     let saved = root.join("state/opening.json");
     let mut opening: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
-    opening["scale"] = json!(counted.then_some(COUNTED));
+    opening["scale"] = json!(COUNTED);
     std::fs::write(&saved, opening.to_string()).unwrap();
     let ids: Vec<String> = (0..14).map(|n| format!("errands/job-{n}")).collect();
     let seen = say(&format!(
@@ -4697,49 +4752,45 @@ fn busy_opening(own: f64, counted: bool) -> (String, f64) {
     }
     assert!(cards.contains(STOP), "{cards}");
     let opening = Opening::read(&root).unwrap();
-    assert_eq!(opening.scale, counted.then_some(COUNTED));
+    assert_eq!(opening.scale, Some(COUNTED));
     (cards, opening.total() as f64)
 }
 
 /// On 2027-01-01 a busy chat opened at 20,472 tokens, 737 of them from cards.
 #[test]
 fn the_cards_take_only_the_room_that_the_rest_of_a_turn_leaves() {
-    let tokens = |cards: &str| ouro_daemon::nerves::opening::prose_tokens(cards.len()) * COUNTED;
-    let (cards, total) = busy_opening(1_000.0, true);
+    let tokens = |cards: &str| ouro_daemon::nerves::opening::context_tokens(cards.len()) * COUNTED;
+    let (cards, total) = busy_opening(1_000.0);
     let others = total - tokens(&cards) - 1_000.0;
     println!(
         "With room: {:.0} tokens of cards, {total:.0} in all",
         tokens(&cards)
     );
-    assert!((400.0..=600.0).contains(&tokens(&cards)), "{cards}");
+    assert!((400.0..=740.0).contains(&tokens(&cards)), "{cards}");
 
-    // What the same turn has with no count yet, as every turn had before.
-    let whole = tokens(&busy_opening(1_000.0, false).0);
-    assert!(whole > 600.0 && whole <= 600.0 * COUNTED, "{whole}");
-
-    let (cards, total) = busy_opening(19_700.0 - 450.0 - others, true);
+    let (cards, total) = busy_opening(19_700.0 - 500.0 - others);
     println!(
-        "450 left: {:.0} tokens of cards, {total:.0} in all",
+        "500 left: {:.0} tokens of cards, {total:.0} in all",
         tokens(&cards)
     );
     assert!(total <= 19_705.0, "{total}: {cards}");
 
     // What Pat said on the card takes some of what is kept to spare.
-    let (cards, total) = busy_opening(19_700.0 - 300.0 - others, true);
+    let (cards, total) = busy_opening(19_700.0 - 300.0 - others);
     println!(
         "300 left: {:.0} tokens of cards, {total:.0} in all",
         tokens(&cards)
     );
     assert!(total <= 20_000.0, "{total}: {cards}");
 
-    let (least, total) = busy_opening(25_000.0, true);
+    let (least, total) = busy_opening(25_000.0);
     println!(
         "None left: {:.0} tokens of cards, {total:.0} in all",
         tokens(&least)
     );
     assert!(total > 20_000.0);
     // What Pat said on the card stays, and so do the ids.
-    assert!(tokens(&least) < 500.0, "{least}");
+    assert!(tokens(&least) < 600.0, "{least}");
 }
 
 /// The older words that fit are the ones the message is about, and the newer may have changed them.
@@ -4808,8 +4859,8 @@ fn a_persons_words_that_fit_come_before_the_agents_own_notes() {
     let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, ask)[0]);
     let cards = of_cards(&seen);
     assert!(cards.contains(words), "{seen}");
-    let tokens = ouro_daemon::nerves::opening::prose_tokens(cards.len());
-    assert!(tokens <= 600.0, "{tokens:.0} tokens: {cards}");
+    let tokens = ouro_daemon::nerves::opening::context_tokens(cards.len());
+    assert!(tokens <= 740.0, "{tokens:.0} tokens: {cards}");
     assert!(
         cards.contains(
             "[cut; 2 more on this: read desk/home/slipway/log.md and desk/home/slipway/task.md]"
