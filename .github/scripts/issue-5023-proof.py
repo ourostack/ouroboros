@@ -236,9 +236,9 @@ def remove_copy():
     copies[0].unlink()
 
 
-def pending():
+def pending(args=None):
     check(dialogs() == 0, "no unrelated authentication dialog before starting own command")
-    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    child = subprocess.Popen(command if args is None else args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True, start_new_session=True, env=identity_env)
     children.append(child)
     command_dialogs[child.pid] = set()
@@ -313,6 +313,23 @@ try:
 
     remove_copy()
     check(security("lock-keychain", keychain).returncode == 0, "locked without copy for Cancel")
+    moved = re.fullmatch(r"macos-keychain \(service (\S+), account (.+)\)", json.loads(before)["movedTo"])
+    check(moved is not None, "identity names the native keychain item to compare")
+    native = pending(["/usr/bin/security", "find-generic-password", "-s", moved[1], "-a", moved[2], "-w"])
+    observe(native, 8)
+    check(dialogs() > 0, "first-party baseline has a real unlock dialog")
+    remember_prompt(native)
+    capture("native-before-cancel")
+    cancel_owned()
+    native_stdout, native_stderr = finish(native)
+    check(native.returncode == 128, "first-party Cancel returns its native cancellation status")
+    native_reason = native_stderr.strip() or native_stdout.strip() or f"exit {native.returncode}"
+    print(f"NATIVE CANCEL exit={native.returncode}; diagnostic={'present' if native_stderr.strip() or native_stdout.strip() else 'empty'}",
+          flush=True)
+    time.sleep(2)
+    check(dialogs() == 0, "first-party Cancel closes its real dialog")
+    check(file.read_bytes() == before, "first-party baseline leaves identity unchanged")
+    check(security("lock-keychain", keychain).returncode == 0, "locked again for the command's Cancel")
     process = pending()
     observe(process, 8)
     check(dialogs() > 0, "Cancel case has a real unlock dialog")
@@ -322,7 +339,7 @@ try:
     stdout, stderr = finish(process)
     report_reason(stdout, stderr)
     check(process.returncode != 0, "Cancel ends command without success")
-    check("User canceled the operation" in stdout + stderr, "Cancel preserves macOS diagnostic")
+    check(native_reason in stdout + stderr, "Cancel preserves the observed first-party diagnostic or exit status")
     check("Blocked by the person at this Mac" in stdout + stderr, "Cancel explains actor and repair")
     check(file.read_bytes() == before, "Cancel neither replaces nor mints identity")
     time.sleep(2)
