@@ -1,0 +1,46 @@
+name: active work synthetic proof
+on:
+  workflow_dispatch:
+  push:
+    branches: [arimendelow/3795-informed-failure]
+  pull_request:
+    paths:
+      - .github/moments/active-work.cjs
+      - .github/moments/active-work-engine.cjs
+      - .github/workflows/active-work-proof.yml
+      - src/heart/session-events.ts
+      - src/senses/inbound-journal.ts
+      - src/a2a/server.ts
+      - src/heart/commitments.ts
+      - src/heart/awaiting/await-loader.ts
+      - src/repertoire/tools-session.ts
+  merge_group:
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    # Chosen by #3795's worker, 2026-12-31: a clean npm install, build and bounded synthetic walk; generous initial estimate.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run build && npm run release:preflight
+      - run: npx vitest run src/__tests__/a2a/inbound-outcomes.test.ts src/__tests__/heart/session-events.test.ts src/__tests__/heart/awaiting/await-loader.test.ts src/__tests__/repertoire/tools-query-active-work.test.ts
+      - name: Walk the transport, saved state and real tool
+        run: |
+          mkdir -p "$RUNNER_TEMP/active-work-home"
+          HOME="$RUNNER_TEMP/active-work-home" node .github/moments/active-work.cjs "$RUNNER_TEMP/active-work-evidence" | tee -a "$GITHUB_STEP_SUMMARY"
+          HOME="$RUNNER_TEMP/active-work-home" node .github/moments/active-work-engine.cjs "$RUNNER_TEMP/active-work-evidence" | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash --noprofile --norc -eo pipefail {0}
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: active-work-evidence
+          path: ${{ runner.temp }}/active-work-evidence

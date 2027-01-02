@@ -54,6 +54,12 @@ export interface InboundOutcomeRecord {
   detail?: string
   /** Keep the receipt while it is the chat's only evidence of the answer. */
   sessionPending?: true
+  /** The transport confirmed sending this failure to the sender, not merely recording it. */
+  failureNotified?: true
+  /** The sender subsequently withdrew this settled request. */
+  withdrawn?: true
+  /** A previously lost answer was subsequently sent in an authorized task read. */
+  answerRetrieved?: true
 }
 
 export interface InboundJournal<T> {
@@ -83,6 +89,10 @@ export interface InboundJournal<T> {
   /** Record the inbound's one outcome. False when it was not pending (never recorded, or already settled). */
   settle(id: string, outcome: InboundOutcome, detail?: string, sessionPending?: boolean): boolean
   recordedInSession(id: string): void
+  /** Keep a confirmed failure notice until its saved chat has recorded it. */
+  markFailureNotified(id: string, sessionPending?: boolean, fallback?: InboundOutcomeRecord): boolean
+  markWithdrawn(id: string, sessionPending?: boolean, fallback?: InboundOutcomeRecord): boolean
+  markAnswerRetrieved(id: string, sessionPending?: boolean, fallback?: InboundOutcomeRecord): boolean
   /** Pending inbounds, oldest first. */
   pending(): Array<PendingInbound<T>>
   /** How long the oldest pending inbound has waited, or null when none is pending. */
@@ -227,6 +237,24 @@ export function openInboundJournal<T>(agentRoot: string, sense: string, options:
       if (!record?.sessionPending) throw new Error("missing pending session receipt")
       delete record.sessionPending
       writeJsonAtomicSync(outcomePath(id), record)
+    },
+    markFailureNotified(id, sessionPending, fallback) {
+      const record = readJson<InboundOutcomeRecord>(outcomePath(id)) ?? (fallback?.id === id && fallback.sense === sense ? fallback : undefined)
+      if (record?.outcome !== "failed") return false
+      writeJsonAtomicSync(outcomePath(id), { ...record, failureNotified: true, ...(sessionPending ? { sessionPending: true } : {}) })
+      return true
+    },
+    markWithdrawn(id, sessionPending, fallback) {
+      const record = readJson<InboundOutcomeRecord>(outcomePath(id)) ?? (fallback?.id === id && fallback.sense === sense ? fallback : undefined)
+      if (!record) return false
+      writeJsonAtomicSync(outcomePath(id), { ...record, withdrawn: true, ...(sessionPending ? { sessionPending: true } : {}) })
+      return true
+    },
+    markAnswerRetrieved(id, sessionPending, fallback) {
+      const record = readJson<InboundOutcomeRecord>(outcomePath(id)) ?? (fallback?.id === id && fallback.sense === sense ? fallback : undefined)
+      if (!record) return false
+      writeJsonAtomicSync(outcomePath(id), { ...record, answerRetrieved: true, ...(sessionPending ? { sessionPending: true } : {}) })
+      return true
     },
     settle(id, outcome, detail, sessionPending) {
       const entry = get(id)

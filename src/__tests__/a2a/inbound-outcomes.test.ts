@@ -19,6 +19,7 @@ import { INBOUND_OUTCOME_RETENTION_MS, openInboundJournal, readInboundOutcome } 
 import * as failureReports from "../../heart/failure-reports"
 import * as relationshipAuthorization from "../../repertoire/relationship-authorization"
 import * as net from "node:net"
+import { createHash } from "node:crypto"
 
 // Every A2A inbound is written down before its turn runs and ends in exactly one recorded outcome: answered,
 // a visible failure, or canceled. A process that dies mid-turn leaves it pending, and the next process replays
@@ -46,6 +47,9 @@ function bundle(name: string): TmpBundleHandle {
 
 async function start(options: Parameters<typeof startA2AServer>[0]): Promise<A2AServerHandle> {
   const server = await startA2AServer(options)
+  const close = server.close
+  let stopped: Promise<void> | undefined
+  server.close = () => stopped ??= close()
   closers.push(() => server.close())
   return server
 }
@@ -160,6 +164,175 @@ describe("A2A inbound outcomes", () => {
     openInboundJournal(tmp.agentRoot, "a2a", { now: () => Date.now() + INBOUND_OUTCOME_RETENTION_MS + 1 })
     expect(outcomes(tmp.agentRoot)).toHaveLength(mode === "busy" ? 1 : 0)
     expect(timing().unansweredInboundCount).toBe(mode === "disconnected" ? 2 : 1)
+  })
+
+  it("closes a visible failure after an answered retry, and keeps withdrawn messages closed once receipts expire", async () => {
+    const tmp = bundle("a2a-asked-again")
+    let file = ""
+    const timing = () => deriveSessionChronology(loadSessionEnvelopeFile(file)!.events)
+    const server = await start({
+      agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0,
+      turnRunner: async ({ peerAgentId, sessionKey, message, inboundId }) => {
+        file = getSenseSessionPath(tmp.agentName, a2aPeerSessionId(peerAgentId), "a2a", sessionKey, tmp.agentRoot)
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        const saved = fs.existsSync(file) ? loadSessionEnvelopeFile(file)!.events : [
+          { role: "user", content: "an old message with no id" },
+          { role: "assistant", content: "answered long ago" },
+          { role: "user", content: "never mind", provenance: { inbound: { messageId: "a2a:withdrawn" } } },
+        ]
+        const events = [...saved,
+          { role: "user", content: message, provenance: { inbound: { messageId: `a2a:${inboundId}` } } },
+          { role: "assistant", content: message === "first" ? "that failed" : "10:02" },
+        ]
+        fs.writeFileSync(file, JSON.stringify(parseSessionEnvelope({ version: 2, projection: {}, events })))
+        if (message === "first") throw new Error("provider down")
+        return { response: "10:02" }
+      },
+    })
+    const journal = openInboundJournal(tmp.agentRoot, "a2a")
+    journal.record("withdrawn", {})
+    journal.settle("withdrawn", "canceled")
+
+    expect(await postRpc(server, "SendMessage", textMessage("first"))).toHaveProperty("error")
+    await vi.waitFor(() => expect(loadSessionEnvelopeFile(file)!.events.some((event) => event.provenance.inbound?.ended)).toBe(true))
+    expect(timing().unansweredInboundCount).toBe(1)
+    expect(taskOf(await postRpc(server, "SendMessage", textMessage("again"))).status.state).toBe("TASK_STATE_COMPLETED")
+    await vi.waitFor(() => expect(outcomes(tmp.agentRoot).some((entry) => "sessionPending" in entry)).toBe(false))
+    openInboundJournal(tmp.agentRoot, "a2a", { now: () => Date.now() + INBOUND_OUTCOME_RETENTION_MS + 1 })
+    expect(outcomes(tmp.agentRoot)).toHaveLength(0)
+    expect(timing().unansweredInboundCount).toBe(0)
+  })
+
+  it.each(["disconnected", "accepted", "fetched", "expired-fetched", "expired-fetched-busy", "withdrawn", "withdrawn-busy"])("keeps an unreported failure after an unrelated answer unless its sender fetched or withdrew it: %s", async (mode) => {
+    const tmp = bundle(`a2a-unreported-${mode}`)
+    let file = ""
+    let response: http.ServerResponse
+    const timing = () => deriveSessionChronology(loadSessionEnvelopeFile(file)!.events)
+    const runner: A2ATurnRunner = async ({ peerAgentId, sessionKey, message, inboundId }) => {
+      file = getSenseSessionPath(tmp.agentName, a2aPeerSessionId(peerAgentId), "a2a", sessionKey, tmp.agentRoot)
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      const events = [
+        ...(fs.existsSync(file) ? loadSessionEnvelopeFile(file)!.events : []),
+        { role: "user", content: message, provenance: { inbound: { messageId: `a2a:${inboundId}` } } },
+        { role: "assistant", content: "prepared answer" },
+      ]
+      fs.writeFileSync(file, JSON.stringify(parseSessionEnvelope({ version: 2, projection: {}, events })))
+      if (message === "fails") {
+        if (mode === "disconnected") response.destroy()
+        throw new Error("stand-in provider unavailable")
+      }
+      return { response: "unrelated answer" }
+    }
+    let server = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: runner })
+    server.server.on("request", (_req, res) => { response = res })
+    const first = postRpc(server, "SendMessage", {
+      ...textMessage("fails"), configuration: { returnImmediately: mode !== "disconnected" },
+    })
+    if (mode === "disconnected") await expect(first).rejects.toThrow()
+    else {
+      const task = taskOf(await first)
+      expect(task.status.state).toBe("TASK_STATE_WORKING")
+      await vi.waitFor(() => expect(outcomes(tmp.agentRoot)[0]?.outcome).toBe("failed"))
+      if (mode.startsWith("expired-fetched")) {
+        openInboundJournal(tmp.agentRoot, "a2a", { now: () => Date.now() + INBOUND_OUTCOME_RETENTION_MS + 1 })
+        expect(outcomes(tmp.agentRoot)).toHaveLength(0)
+      }
+      if (mode === "fetched" || mode.startsWith("expired-fetched") || mode === "withdrawn-busy") {
+        const busy = mode === "expired-fetched-busy"
+          ? vi.spyOn(sessionTransactions, "withSessionTurnLease").mockRejectedValueOnce(new sessionTransactions.SessionTurnBusyError("busy"))
+          : undefined
+        expect(taskOf(await postRpc(server, "GetTask", { id: task.id, accessToken: tokenOf(task) })).status.state).toBe("TASK_STATE_FAILED")
+        await vi.waitFor(() => expect(loadSessionEnvelopeFile(file)!.events[0]!.provenance.inbound?.ended).toBe(true))
+        busy?.mockRestore()
+      }
+      if (mode.startsWith("withdrawn")) {
+        const busy = mode === "withdrawn-busy"
+          ? vi.spyOn(sessionTransactions, "withSessionTurnLease").mockRejectedValueOnce(new sessionTransactions.SessionTurnBusyError("busy"))
+          : undefined
+        expect(taskOf(await postRpc(server, "CancelTask", { id: task.id, accessToken: tokenOf(task) })).status.state).toBe("TASK_STATE_CANCELED")
+        await vi.waitFor(() => expect(loadSessionEnvelopeFile(file)!.events[0]!.provenance.inbound?.withdrawn).toBe(true))
+        busy?.mockRestore()
+      }
+    }
+    if (!mode.startsWith("expired-fetched")) await vi.waitFor(() => expect(outcomes(tmp.agentRoot)[0]?.outcome).toBe("failed"))
+    expect(timing().unansweredInboundCount).toBe(mode.startsWith("withdrawn") ? 0 : 1)
+    await server.close()
+    server = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: runner })
+    expect(taskOf(await postRpc(server, "SendMessage", textMessage("unrelated"))).status.state).toBe("TASK_STATE_COMPLETED")
+    const expected = mode === "fetched" || mode.startsWith("expired-fetched") || mode.startsWith("withdrawn") ? 0 : 1
+    await vi.waitFor(() => expect(timing().unansweredInboundCount).toBe(expected))
+    await vi.waitFor(() => expect(outcomes(tmp.agentRoot).some((entry) => "sessionPending" in entry)).toBe(false))
+    await server.close()
+    openInboundJournal(tmp.agentRoot, "a2a", { now: () => Date.now() + INBOUND_OUTCOME_RETENTION_MS + 1 })
+    expect(outcomes(tmp.agentRoot)).toHaveLength(0)
+    expect(timing().unansweredInboundCount).toBe(expected)
+  })
+
+  it("removes a withdrawn request without requiring a later answer, across restart and receipt expiry", async () => {
+    const tmp = bundle("a2a-withdrawn-active")
+    const held = heldTurn()
+    let file = ""
+    const server = await start({
+      agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0,
+      turnRunner: async (input) => {
+        file = getSenseSessionPath(tmp.agentName, a2aPeerSessionId(input.peerAgentId), "a2a", input.sessionKey, tmp.agentRoot)
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, JSON.stringify(parseSessionEnvelope({ version: 2, projection: {}, events: [
+          { role: "user", content: input.message, provenance: { inbound: { messageId: `a2a:${input.inboundId}` } } },
+        ] })))
+        return held.runner(input)
+      },
+    })
+    const task = taskOf(await postRpc(server, "SendMessage", { ...textMessage("withdraw"), configuration: { returnImmediately: true } }))
+    await held.started
+    expect(deriveSessionChronology(loadSessionEnvelopeFile(file)!.events).unansweredInboundCount).toBe(1)
+    expect(taskOf(await postRpc(server, "CancelTask", { id: task.id, accessToken: tokenOf(task) })).status.state).toBe("TASK_STATE_CANCELED")
+    await vi.waitFor(() => expect(loadSessionEnvelopeFile(file)!.events[0]!.provenance.inbound?.withdrawn).toBe(true))
+    await server.close()
+    openInboundJournal(tmp.agentRoot, "a2a", { now: () => Date.now() + INBOUND_OUTCOME_RETENTION_MS + 1 })
+    expect(outcomes(tmp.agentRoot)).toHaveLength(0)
+    expect(deriveSessionChronology(loadSessionEnvelopeFile(file)!.events).unansweredInboundCount).toBe(0)
+  })
+
+  it.each([false, true])("closes a lost reply only after its authorized task read confirms the answer, after expiry: %s", async (expire) => {
+    const tmp = bundle("a2a-retrieved-answer")
+    const token = "synthetic-task-token"
+    const hash = createHash("sha256").update(token).digest("hex")
+    new FileA2ATaskStore(tmp.agentRoot).put({
+      id: "lost-task", contextId: "default", status: { state: "TASK_STATE_WORKING", timestamp: new Date().toISOString() },
+      history: [], metadata: { a2a: { accessTokenHash: hash } },
+    }, `a2a-task-token:${hash}`)
+    let file = ""
+    let response: http.ServerResponse
+    const server = await start({
+      agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0,
+      turnRunner: async ({ peerAgentId, sessionKey, message, inboundId }) => {
+        file = getSenseSessionPath(tmp.agentName, a2aPeerSessionId(peerAgentId), "a2a", sessionKey, tmp.agentRoot)
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, JSON.stringify(parseSessionEnvelope({ version: 2, projection: {}, events: [
+          { role: "user", content: message, provenance: { inbound: { messageId: `a2a:${inboundId}` } } },
+          { role: "assistant", content: "the answer" },
+        ] })))
+        response.destroy()
+        return { response: "the answer" }
+      },
+    })
+    server.server.on("request", (_req, res) => { response = res })
+    await expect(postRpc(server, "SendMessage", { ...textMessage("lost", { taskId: "lost-task" }), accessToken: token })).rejects.toThrow()
+    await vi.waitFor(() => expect(outcomes(tmp.agentRoot)[0]?.outcome).toBe("failed"))
+    const timing = () => deriveSessionChronology(loadSessionEnvelopeFile(file)!.events).unansweredInboundCount
+    expect(timing()).toBe(1)
+    if (expire) openInboundJournal(tmp.agentRoot, "a2a", { now: () => Date.now() + INBOUND_OUTCOME_RETENTION_MS + 1 })
+    server.server.once("request", (_req, res) => res.destroy())
+    await expect(postRpc(server, "GetTask", { id: "lost-task", accessToken: token })).rejects.toThrow()
+    expect(timing()).toBe(1)
+    const fetched = taskOf(await postRpc(server, "GetTask", { id: "lost-task", accessToken: token }))
+    expect(fetched.status.state).toBe("TASK_STATE_COMPLETED")
+    expect(JSON.stringify(fetched.metadata)).not.toMatch(/inboundId|peerAgentId|answerReceipt/)
+    await vi.waitFor(() => expect(loadSessionEnvelopeFile(file)!.events[0]!.provenance.inbound?.answered).toBe(true))
+    await server.close()
+    openInboundJournal(tmp.agentRoot, "a2a", { now: () => Date.now() + INBOUND_OUTCOME_RETENTION_MS + 1 })
+    expect(timing()).toBe(0)
   })
 
   it.each(["{}", '{"version":2,"events":[]}'])("leaves an unreadable or unrelated chat untouched after the reply arrives: %s", async (raw) => {
@@ -448,12 +621,22 @@ describe("A2A inbound outcomes", () => {
   ])("settles a pending message whose task already reached %s instead of running it again", async (state, outcome) => {
     const tmp = bundle(`a2a-outcome-replay-${outcome}`)
     journalAccepted(tmp.agentRoot, "finished")
+    const file = getSenseSessionPath(tmp.agentName, a2aPeerSessionId("a2a-peer"), "a2a", "default", tmp.agentRoot)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify(parseSessionEnvelope({ version: 2, projection: {}, events: [
+      { role: "user", content: "finished", provenance: { inbound: { messageId: "a2a:finished" } } },
+      ...(outcome === "answered" ? [{ role: "assistant", content: "answered" }] : []),
+    ] })))
     new FileA2ATaskStore(tmp.agentRoot).put({ id: "task-finished", contextId: "default", status: { state: state as A2ATask["status"]["state"], timestamp: new Date().toISOString() }, history: [] }, "a2a-task-token:hash-finished")
     const turns: A2ATurnRunnerInput[] = []
     const next = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: async (input) => { turns.push(input); return { response: "again" } } })
     await next.replayed
     expect(turns).toEqual([])
     expect(readInboundOutcome(tmp.agentRoot, "a2a", "finished")).toMatchObject({ outcome })
+    await next.close()
+    openInboundJournal(tmp.agentRoot, "a2a", { now: () => Date.now() + INBOUND_OUTCOME_RETENTION_MS + 1 })
+    expect(outcomes(tmp.agentRoot)).toHaveLength(0)
+    expect(deriveSessionChronology(loadSessionEnvelopeFile(file)!.events).unansweredInboundCount).toBe(0)
   })
 
   it("stops replaying when the server shuts down, and spends no attempt on what it did not finish", async () => {

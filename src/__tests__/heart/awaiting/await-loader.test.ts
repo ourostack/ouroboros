@@ -40,11 +40,13 @@ describe("loadPendingAwaitsForCommitments", () => {
     const root = makeTempRoot()
     cleanup.push(root)
     fs.mkdirSync(path.join(root, "friends"))
-    for (const [id, trustLevel] of [["maya", "friend"], ["ari", "family"]]) {
+    for (const [id, trustLevel] of [["stranger", "stranger"], ["acquaintance", "acquaintance"], ["maya", "friend"], ["ari", "family"]]) {
       fs.writeFileSync(path.join(root, "friends", `${id}.json`), JSON.stringify({ id, name: id, trustLevel }))
-      writeAwait(root, `for_${id}`, `---\ncondition: c\ncadence: 5m\nstatus: pending\nfiled_for_friend_id: ${id}\n---\n`)
+      writeAwait(root, `for_${id}`, `---\ncondition: c\nwake_at: 2027-01-01T09:00:00.000Z\nstatus: pending\nfiled_for_friend_id: ${id}\n---\n`)
     }
-    expect(loadPendingAwaitsForCommitments(root).map((item) => item.name)).toEqual(["for_ari"])
+    expect(loadPendingAwaitsForCommitments(root)).toEqual([
+      expect.objectContaining({ name: "for_ari", wakeAt: "2027-01-01T09:00:00.000Z" }),
+    ])
   })
 
   it("loads a single pending await with runtime state", () => {

@@ -882,6 +882,36 @@ describe("session events", () => {
       const saved = parseSessionEnvelope({ version: 2, projection: {}, events })!.events
       expect(deriveSessionChronology(saved.slice(0, 2))).toMatchObject({ lastReplyAt: null, unansweredInboundCount: 1 })
       expect(deriveSessionChronology(saved)).toMatchObject({ lastReplyAt: replyAt, unansweredInboundCount: 1 })
+      const continuation = parseSessionEnvelope({ version: 2, projection: {}, events: [...events, plain] })!.events
+      expect(deriveSessionChronology(continuation).unansweredInboundCount).toBe(1)
+    })
+
+    it.each([
+      ["failed and then asked again", [{ ended: true }, { answered: true }], 0],
+      ["failed with no later answer", [{ ended: true }], 1],
+      ["failed after the last answer", [{ answered: true }, { ended: true }], 1],
+      ["lost without a receipt, then a later answer", [{}, { ended: true }, { answered: true }], 1],
+      ["failed without notice, then an unrelated answer", [{}, { answered: true }], 1],
+      ["withdrawn without a later answer", [{ withdrawn: true }], 0],
+    ])("counts an A2A message that %s", async (_name, requests, unansweredInboundCount) => {
+      const { deriveSessionChronology, parseSessionEnvelope } = await import("../../heart/session-events")
+      const plain = { role: "assistant", content: "10:02", time: { recordedAt: replyAt } }
+      const events = requests.flatMap((outcome, index) => [
+        { ...question, provenance: { inbound: { messageId: `a2a:${index}`, ...outcome } } }, plain,
+      ])
+      expect(deriveSessionChronology(parseSessionEnvelope({ version: 2, projection: {}, events })!.events)).toMatchObject({ unansweredInboundCount })
+    })
+
+    it("does not mistake a failed receipt for a notice its sender received", async () => {
+      const { markInboundOutcome } = await import("../../heart/session-events")
+      const inbound: import("../../heart/session-events").SessionEventInbound = { messageId: "a2a:failed" }
+      markInboundOutcome(inbound, "failed")
+      expect(inbound.ended).toBeUndefined()
+      markInboundOutcome(inbound, "failed", true)
+      expect(inbound.ended).toBe(true)
+      const withdrawn: import("../../heart/session-events").SessionEventInbound = { messageId: "a2a:withdrawn" }
+      markInboundOutcome(withdrawn, "canceled")
+      expect(withdrawn.withdrawn).toBe(true)
     })
 
     it("waits for Telegram to bind an accepted send to the answer, even after the engine reports delivery", async () => {
