@@ -129,7 +129,7 @@ struct Running {
     id: String,
     /// The bundle's database and the chat's session.
     chat: (PathBuf, String),
-    to: Value,
+    owner: Arc<After>,
     other_threads: Vec<String>,
     /// What it may show, so only a turn with the same trust joins it.
     trust: Trust,
@@ -159,7 +159,7 @@ impl Running {
             && self.chat == *chat
             // A second address can justify another read, never a repeat of a running change.
             && (self.changes
-                || (self.to == *to && self.other_threads.is_empty() && other_threads.is_empty()))
+                || (self.owner.chat.to == *to && self.other_threads.is_empty() && other_threads.is_empty()))
             && self.trust == trust
             && self.call.0 == call.name
             && self.call.1 == call.input
@@ -295,7 +295,7 @@ impl Looks {
         let running = Arc::new(Running {
             id: format!("look-{began_ms}-{}", random_hex(&OsRng, 4)),
             chat: turn_key(&after.store, &after.chat.session),
-            to: after.chat.to.clone(),
+            owner: Arc::clone(&after),
             other_threads,
             trust: ctx.trust,
             began_ms,
@@ -315,7 +315,7 @@ impl Looks {
             let (chat, trust) = (&running.chat, running.trust);
             if let Some(joined) = under_way
                 .iter()
-                .find(|r| r.is_for(chat, &running.to, &running.other_threads, trust, call))
+                .find(|r| r.is_for(chat, &after.chat.to, &running.other_threads, trust, call))
             {
                 return Some(Arc::clone(joined));
             }
@@ -379,6 +379,13 @@ impl Looks {
         mut until: Option<Instant>,
         cancel: &CancelToken,
     ) -> ToolOutcome {
+        // A later turn can find a pending change, but only its owner can take the receipt.
+        if running.changes && !Arc::ptr_eq(&running.owner, &self.after) {
+            return ToolOutcome::ok(
+                "Another turn already started this change. The result goes there. Don't repeat the call.",
+            )
+            .with_words(Words::Own);
+        }
         let mut slot = locked(&running.slot);
         let mut beats = 0;
         let mut _alive = None;
@@ -580,7 +587,7 @@ impl ToolExecutor for Looks {
             // One it went on without is asked for again: it still runs.
             let until = locked(&running.slot).let_go.then(Instant::now);
             let out = self.wait(&running, until, cancel);
-            if locked(&running.slot).let_go {
+            if Arc::ptr_eq(&running.owner, &self.after) && locked(&running.slot).let_go {
                 locked(&self.still_run).push((running, cancel.clone()));
             }
             return out;
