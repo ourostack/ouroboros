@@ -7,15 +7,15 @@ mod moments;
 use moments::{Model, Round, Table, stream};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{
-    CancelToken, Effect, ModelError, ModelExecutor, ModelRequest, ModelStream, ToolCall,
-    ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    CancelToken, ContentBlock, Effect, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use ouro_mind::LaneName;
 use serde_json::json;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 struct Order(Arc<AtomicUsize>);
 
@@ -43,6 +43,7 @@ struct Decide {
     questions: AtomicUsize,
     required: Option<String>,
     complete_input: AtomicBool,
+    answer_events: Arc<Mutex<Vec<String>>>,
 }
 
 impl ModelExecutor for Decide {
@@ -73,7 +74,22 @@ impl ModelExecutor for Decide {
                     tool.name == "buy_boxes" && tool.description.contains("five dollars")
                 });
             self.complete_input.fetch_and(complete, Ordering::SeqCst);
-            return self.model.complete(request, cancel);
+            let events = Arc::clone(&self.answer_events);
+            return Ok(Box::new(self.model.complete(request, cancel)?.inspect(
+                move |event| {
+                    let text = match event {
+                        Ok(ModelEvent::TextDelta(text)) => Some(format!("delta: {text}")),
+                        Ok(ModelEvent::Block(ContentBlock::Text { text, .. })) => {
+                            Some(format!("block: {text}"))
+                        }
+                        Ok(ModelEvent::Stop(reason)) => Some(format!("stop: {reason:?}")),
+                        _ => None,
+                    };
+                    if let Some(text) = text {
+                        events.lock().unwrap().push(text);
+                    }
+                },
+            )));
         }
         Ok(stream(None, "The decision is settled."))
     }
@@ -151,6 +167,7 @@ fn play(
         questions: AtomicUsize::new(0),
         required: words.map(str::to_owned),
         complete_input: AtomicBool::new(true),
+        answer_events: Arc::new(Mutex::new(Vec::new())),
     };
     let daemon = open()?;
     let report = daemon
@@ -174,6 +191,9 @@ fn play(
             format!("{:?}", report.call_ran),
             repeat.is_err().to_string(),
             report.status,
+            serde_json::to_string(&*model.answer_events.lock().unwrap())
+                .map_err(|e| e.to_string())?
+                .replace('|', "\\|"),
             if passed { "pass" } else { "FAIL" }.into(),
         ],
         stuck: None,
@@ -193,6 +213,7 @@ fn main() -> ExitCode {
                 "reported call ran",
                 "repeat rejected",
                 "status",
+                "answer text and stop events",
                 "outcome",
             ],
             &flags,
