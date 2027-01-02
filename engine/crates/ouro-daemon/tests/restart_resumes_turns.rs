@@ -1255,7 +1255,8 @@ struct Listener;
 /// The first friends that counts what is owed by what it was told.
 const TAKES_LATE: &str = "@ouro.bot/friends@0.1.0-alpha.62";
 
-/// How long it takes to hear something when a test makes it `slow`.
+/// How long it takes to hear something when a test makes it `slow`, and to answer `perceive` when
+/// one makes it `slow-picture`.
 const SLOW_TO_HEAR: Duration = Duration::from_millis(300);
 
 impl ServerBackend for Listener {
@@ -1288,6 +1289,9 @@ impl ServerBackend for Listener {
             return ToolCallResult::text("{}");
         }
         if name == "perceive" {
+            if Path::new("slow-picture").exists() {
+                std::thread::sleep(SLOW_TO_HEAR);
+            }
             // As friends counts it: what people said since the agent last did. Up to alpha.61 that
             // goes by time, or when it was heard for an event without one; then by what was told.
             let heard = std::fs::read_to_string("heard.jsonl").unwrap_or_default();
@@ -1472,6 +1476,45 @@ fn waiting_for_friends_before_a_turn_is_measured_as_that() {
     assert!(part("friends") >= 300, "{attrs:?}");
     assert!(
         part("host") + part("friends") <= attrs["elapsed_ms"].as_u64().unwrap(),
+        "counted twice: {attrs:?}"
+    );
+    assert!(host.wait_idle(PATIENCE));
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// A turn told late who wrote says which part of that took the time (ouroboros#6635).
+#[test]
+fn a_slow_picture_of_the_room_is_measured_as_that_part_of_what_a_turn_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let _heard = listened(&root);
+    std::fs::write(root.join("slow-picture"), "").unwrap();
+    let quiet = Script::new(vec![], Ok("NO_REPLY"));
+    let (daemon, host, sense, _outbox, _) = connected(&root, Arc::new(Stuck(None)), quiet, NOON);
+    say(&sense, "m1", "note it", NOON);
+    until("no turn", &root, || {
+        let told = daemon.telemetry();
+        told.iter().any(|event| event.name == "turn_preparation")
+    });
+    let told = daemon.telemetry();
+    let ready = told.iter().find(|event| event.name == "turn_preparation");
+    let attrs = &ready.unwrap().attrs;
+    let parts = attrs["evidence_parts"].as_object().unwrap();
+    let part = |name: &str| parts[name].as_u64().unwrap();
+    let slow = SLOW_TO_HEAR.as_millis() as u64;
+    assert!(part("picture_ms") >= slow, "{attrs:?}");
+    let names = [
+        "sender_ms",
+        "owed_ms",
+        "roster_ms",
+        "picture_ms",
+        "sends_ms",
+        "limits_ms",
+    ];
+    let all: u64 = names.iter().map(|name| part(name)).sum();
+    assert!(
+        all <= attrs["phases_ms"]["evidence"].as_u64().unwrap(),
         "counted twice: {attrs:?}"
     );
     assert!(host.wait_idle(PATIENCE));

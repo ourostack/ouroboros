@@ -65,7 +65,7 @@ pub enum PreparationPhase {
     Notes,
     /// Asking what became of sends nobody confirmed.
     UnconfirmedSends,
-    /// The rest of what the turn is told of.
+    /// The rest of what the turn is told of ([`EvidenceParts`]).
     Evidence,
     Desk,
     Board,
@@ -172,6 +172,24 @@ pub enum NotesReadEnd {
     GaveUp,
     /// Not tried, because a beat had just found the remote out of reach.
     RemoteAway,
+}
+
+/// Where telling a turn who wrote, what is owed to them and what limits people set spent its time.
+/// Only times.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceParts {
+    /// Who wrote.
+    pub sender_ms: u64,
+    /// Which chats the owner's agent owes an answer.
+    pub owed_ms: u64,
+    /// Working out who is in the group, and telling the `friends` server.
+    pub roster_ms: u64,
+    /// Waiting for the `friends` server's picture of the room.
+    pub picture_ms: u64,
+    /// What other copies sent from this chat.
+    pub sends_ms: u64,
+    /// The limits people set.
+    pub limits_ms: u64,
 }
 
 const MODEL_BLOCKED: &str = "model_blocked";
@@ -283,6 +301,11 @@ impl TelemetryEvent {
             .and_then(|read| serde_json::from_value::<NotesRead>(read.clone()).ok());
         if let Some(read) = notes_read {
             safe = safe.attr("notes_read", json!(read));
+        }
+        let evidence_parts = (self.attrs.get("evidence_parts"))
+            .and_then(|parts| serde_json::from_value::<EvidenceParts>(parts.clone()).ok());
+        if let Some(parts) = evidence_parts {
+            safe = safe.attr("evidence_parts", json!(parts));
         }
         Some(safe.attr("phases_ms", json!(phases)))
     }

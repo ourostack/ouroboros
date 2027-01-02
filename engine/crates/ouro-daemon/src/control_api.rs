@@ -5465,7 +5465,7 @@ mod tests {
         assert_eq!(req.trust, Trust::Stranger);
         assert!(req.trust_source.is_none());
         assert!(req.sender_name.is_none() && req.friend_id.is_none());
-        let evidence = daemon.turn_evidence_at(&req, 0);
+        let evidence = daemon.turn_evidence_at(&req, 0, &mut Default::default());
         let turn = ouro_core::turn::TurnConfig::new("b", "s", "outward", "synthetic-1");
         let child = daemon.subagent_turn_config(&req, &turn, &evidence);
         assert!(!child.system.is_empty());

@@ -84,7 +84,8 @@ use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::NarrowedTools;
 use ouro_core::telemetry::{
-    EchoSink, Level, NotesRead, RedactingSink, TelemetryEvent, TelemetrySink, Turn, TurnScope,
+    EchoSink, EvidenceParts, Level, NotesRead, RedactingSink, TelemetryEvent, TelemetrySink, Turn,
+    TurnScope,
 };
 use ouro_core::turn::{
     ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, NewsStep, Remind, TurnConfig,
@@ -127,7 +128,7 @@ use proprioception::steering::Steering;
 use resume::Found;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use startup::{Phase, Preparation};
+use startup::{Phase, Preparation, timed};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -6387,7 +6388,7 @@ impl Daemon {
         req.transport = Some("subagent".into());
         // A sub-agent works on its parent's task; the parent's turn carries the board.
         let turn_clock = self.turn_clock(&req, self.clock.now_ms());
-        let evidence = self.turn_evidence_at(&req, turn_clock.shown_ms);
+        let evidence = self.turn_evidence_at(&req, turn_clock.shown_ms, &mut Default::default());
         let turn = self.lane_turn_config(&req, &model_name);
         let cfg = self.subagent_turn_config(&req, &turn, &evidence);
         let allowed_tools: Vec<String> = shared
@@ -7558,12 +7559,24 @@ impl Daemon {
     /// sender's continuity: who they are ([`build_friend_context`]). Nothing is added for a turn
     /// with no bound friend or when nothing is known about them. It rides on the turn's user
     /// message, never in `system`.
-    fn turn_evidence_at(&self, req: &TurnRequest, now_ms: u64) -> String {
-        self.turn_evidence(req, now_ms, &mut CanWait::default())
+    /// Adds to `spent` how long each part took.
+    fn turn_evidence_at(
+        &self,
+        req: &TurnRequest,
+        now_ms: u64,
+        spent: &mut EvidenceParts,
+    ) -> String {
+        self.turn_evidence(req, now_ms, spent, &mut CanWait::default())
     }
 
     /// [`Self::turn_evidence_at`], with what of it can wait in `can_wait`.
-    fn turn_evidence(&self, req: &TurnRequest, now_ms: u64, can_wait: &mut CanWait) -> String {
+    fn turn_evidence(
+        &self,
+        req: &TurnRequest,
+        now_ms: u64,
+        spent: &mut EvidenceParts,
+        can_wait: &mut CanWait,
+    ) -> String {
         let mut evidence = self.volatile_context(req, now_ms);
         let message = req.reply_to.as_ref().and_then(|to| to.message_id.as_ref());
         if message.is_some() && !req.trust.is_guest() {
@@ -7585,10 +7598,16 @@ impl Daemon {
         if let Some(friend_id) = friend {
             // What is owed to others is the agent's own.
             let own = arc_ref.filter(|_| !req.trust.is_guest());
-            if let Some(who) = build_friend_context(self.bundle().root(), friend_id) {
+            let who = timed(&mut spent.sender_ms, || {
+                build_friend_context(self.bundle().root(), friend_id)
+            });
+            if let Some(who) = who {
                 push_line(&mut evidence, &self.redactor.redact(&who));
             }
-            if let Some(owed) = own.and_then(|arc| self.owed_for_owner(arc, friend_id)) {
+            let owed = timed(&mut spent.owed_ms, || {
+                own.and_then(|arc| self.owed_for_owner(arc, friend_id))
+            });
+            if let Some(owed) = owed {
                 push_line(&mut evidence, &self.redactor.redact(&owed));
             }
         }
@@ -7606,7 +7625,7 @@ impl Daemon {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
         // Part of the agent's own turns.
-        let picture = (!req.trust.is_guest()).then(|| self.social_picture(req));
+        let picture = (!req.trust.is_guest()).then(|| self.social_picture(req, spent));
         if let Some(pieces) = picture.flatten() {
             let pieces = room_left::redacted(pieces, |text| self.redactor.redact(text));
             can_wait.push(&mut evidence, pieces);
@@ -7614,7 +7633,10 @@ impl Daemon {
         // What other copies sent from this chat, shown only here and never to a guest.
         let sessions = [req.session.as_str(), &self.canonical_session(&req.session)];
         let sends = self.copies().filter(|_| !req.trust.is_guest());
-        if let Some(text) = sends.and_then(|copies| copies.sends_from(&sessions)) {
+        let sent = timed(&mut spent.sends_ms, || {
+            sends.and_then(|copies| copies.sends_from(&sessions))
+        });
+        if let Some(text) = sent {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
         let own = arc_ref.filter(|_| !req.trust.is_guest());
@@ -7623,9 +7645,11 @@ impl Daemon {
         }
         if let Some(arc) = arc_ref {
             let session = self.canonical_session(&req.session);
-            let view = self.view(req, arc, &session).for_board(req);
-            let now_ms = self.clock.now_ms();
-            let limits = proprioception::limits::told(&view, &evidence, now_ms, &self.redactor);
+            let limits = timed(&mut spent.limits_ms, || {
+                let view = self.view(req, arc, &session).for_board(req);
+                let now_ms = self.clock.now_ms();
+                proprioception::limits::told(&view, &evidence, now_ms, &self.redactor)
+            });
             push_line(&mut evidence, &limits.unwrap_or_default());
         }
         evidence
@@ -7746,16 +7770,17 @@ impl Daemon {
     }
 
     /// friends' picture of the room this turn happened in, when the bundle runs a `friends` server.
-    fn social_picture(&self, req: &TurnRequest) -> Option<Vec<Piece>> {
+    fn social_picture(&self, req: &TurnRequest, spent: &mut EvidenceParts) -> Option<Vec<Piece>> {
         let room = friends_living::room_of(req)?;
-        self.tell_roster(req, &room);
+        timed(&mut spent.roster_ms, || self.tell_roster(req, &room));
         let args = json!({ "room": room, "self": self.bundle().agent.name, "parts": true });
         // Before the call: read after a slow one, a refused message would seem newer than its refusal.
         let now_ms = self.clock.now_ms();
-        let result = self
-            .mcp_tools
-            .call(friends_living::FRIENDS_SERVER, "perceive", args)?
-            .ok()?;
+        let result = timed(&mut spent.picture_ms, || {
+            self.mcp_tools
+                .call(friends_living::FRIENDS_SERVER, "perceive", args)
+        })?
+        .ok()?;
         let reply = req.reply_to.as_ref()?;
         let transport = req.transport.as_deref().unwrap_or(&reply.sense);
         let arc = self.arc_store().ok();
@@ -9077,7 +9102,7 @@ impl Daemon {
         let mut evidence = if apart {
             self.volatile_context(req, shown_ms)
         } else {
-            self.turn_evidence(req, shown_ms, &mut can_wait)
+            self.turn_evidence(req, shown_ms, preparation.evidence_parts(), &mut can_wait)
         };
         mailbox.beat();
         // The trust the stored history is read at, for what the model is sent and what it was told.
@@ -10453,7 +10478,7 @@ impl Daemon {
         let mut evidence = if first_look || history_trust < req.trust {
             self.volatile_context(req, evidence_ms)
         } else {
-            self.turn_evidence_at(req, evidence_ms)
+            self.turn_evidence_at(req, evidence_ms, &mut Default::default())
         };
         let rest = Arc::new(rest::Rest::new(
             self,
