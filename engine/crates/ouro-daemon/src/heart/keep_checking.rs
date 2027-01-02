@@ -12,6 +12,11 @@ use std::path::Path;
 const SECTION: &str = "## Keep checking";
 const RECEIPT: &str = "checks-ended";
 const TASK: &str = "check-";
+
+/// Whether the task `id` is such a check.
+pub(crate) fn is_check(id: &str) -> bool {
+    id.starts_with(TASK)
+}
 /// How often to check when the card's `Every:` can't be read, so that a slip there doesn't leave
 /// it unchecked. The plan for #4137 chose a day on 2027-01-01; a guess, not measured.
 const EVERY_MS: u64 = 24 * 60 * 60 * 1000;

@@ -13,8 +13,9 @@ pub(crate) mod family_reviews;
 pub(crate) mod fresh_look;
 pub mod git;
 pub(crate) mod habit_pause;
-mod keep_checking;
+pub(crate) mod keep_checking;
 pub mod launchd;
+mod left;
 pub mod monitors;
 pub(crate) mod notes;
 pub mod progress;
@@ -30,6 +31,7 @@ pub(crate) mod coding_tools;
 pub(crate) mod hand_off;
 pub(crate) mod looks;
 
+pub(crate) use left::{Starters, work_home};
 use ouro_arc::{ArcError, ArcStore, Source};
 use ouro_core::exec::Trust;
 use ouro_core::{OsRng, random_hex};

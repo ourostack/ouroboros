@@ -13,6 +13,7 @@
 
 use crate::hands::outbound_record::{is_unconfirmed, note_read};
 use crate::heart::copies::{Copies, There, from_abroad, same_chat, same_session};
+use crate::heart::keep_checking::is_check;
 use crate::heart::monitors;
 use crate::local_time;
 use crate::nerves::friction::{Backlog, accepted_by, offer_id, severity_rank};
@@ -34,7 +35,7 @@ use ouro_sense_host::host::Host;
 use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::steer::ActiveTurn;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -442,8 +443,10 @@ impl View<'_> {
             };
             board.cards_unknown = open.partial;
             board.remote_unknown = self.copies.is_some_and(|copies| !copies.observing());
-            let work = running.and_then(|rows| self.idle(&mut board, open, &active, &rows, now_ms));
+            let work = running
+                .and_then(|rows| self.idle(&mut board, open, &active, &rows, now_ms, |_| false));
             board.work_unknown = work.is_err();
+            board.idle = work.map_or(0, |idle| idle.len());
         }
         board
     }
@@ -525,10 +528,10 @@ impl View<'_> {
         waiting
     }
 
-    /// Counts the open cards with nothing live on them, by what a turn, a task or a watch leaves in the
+    /// The open cards with nothing live on them, by what a turn, a task or a watch leaves in the
     /// store anyway. A task or watch counts for each card it names, and for the card of a session
     /// it names or was started by. A habit runs whatever happens, so it counts for none. Of the agent's other
-    /// machines it knows only the watches.
+    /// machines it knows only the watches. Tasks that are `besides` count for none either.
     fn idle(
         &self,
         board: &mut NowBoard,
@@ -536,7 +539,8 @@ impl View<'_> {
         active: &[ActiveTurn],
         running: &[RunningInbound],
         now_ms: u64,
-    ) -> ouro_arc::Result<()> {
+        besides: impl Fn(&ScheduledTask) -> bool,
+    ) -> ouro_arc::Result<BTreeSet<String>> {
         let mut tasks: Vec<_> = self
             .arc
             .scheduled_tasks()
@@ -560,7 +564,7 @@ impl View<'_> {
             !w.paused && !w.held && w.expires_at_ms.is_none_or(|at| now_ms < at)
         });
         if open.ids.is_empty() && !tasks.iter().any(|t| t.status == TASK_PAUSED) {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
         // A malformed row must not silently disappear and make a card look idle.
         let mut watches = HashMap::new();
@@ -575,10 +579,10 @@ impl View<'_> {
             }
             let over =
                 |m: &JobMonitor| !ours(m) || monitors::deadline(m).is_some_and(|at| now_ms >= at);
-            monitors::live_on_board(t, watch, paused) && !watch.is_some_and(over)
+            monitors::live_on_board(t, watch, paused) && !watch.is_some_and(over) && !besides(t)
         });
         if open.ids.is_empty() {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
         let live: Vec<(&ScheduledTask, String)> = tasks
             .iter()
@@ -602,8 +606,34 @@ impl View<'_> {
                 || there.iter().any(|(_, w)| w.cards.contains(id))
                 || on.any(|s| s.running || live.iter().any(|(_, words)| names(words, &s.id)))
         };
-        board.idle = open.ids.iter().filter(|id| !busy(id)).count();
-        Ok(())
+        Ok(open.ids.iter().filter(|id| !busy(id)).cloned().collect())
+    }
+
+    /// The open cards that something live is on, or a chat whose turn is running or waits for a yes.
+    /// A card's regular check counts only while it runs.
+    pub(crate) fn busy_cards(&self, now_ms: u64) -> ouro_arc::Result<BTreeSet<String>> {
+        let since = now_ms.saturating_sub(RUNNING_WINDOW_MS);
+        let running = self.arc.running_inbound(since)?;
+        let active = self.steering.active(None);
+        let mut open = OpenCards::read(self.bundle_root, |_, _, _| {}).0;
+        let board = &mut NowBoard::default();
+        let between = |t: &ScheduledTask| is_check(&t.id) && t.status != "running";
+        let idle = self.idle(board, &open, &active, &running, now_ms, between)?;
+        let mut busy = std::mem::take(&mut open.ids);
+        busy.retain(|id| !idle.contains(id));
+        for turn in active.iter().filter(|t| t.session_id.contains(':')) {
+            let history = self.arc.session_history_blob(&turn.session_id)?;
+            if let Some(id) = history.as_deref().and_then(about) {
+                busy.extend(idle.get(id).cloned());
+            }
+        }
+        for asked in self.arc.list_approvals(Some(now_ms))? {
+            let history = self.arc.session_history_blob(&asked.session_id)?;
+            let history = history.unwrap_or_default();
+            busy.extend(idle.iter().filter(|id| names(&history, id)).cloned());
+        }
+        busy.extend(self.copies.map(Copies::on_cards).unwrap_or_default());
+        Ok(busy)
     }
 
     /// The sessions that may be on an open card: a lane's history is read only if it's running or a

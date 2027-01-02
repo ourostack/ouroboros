@@ -62,6 +62,7 @@ struct RecordingModel {
     evidence: Mutex<Vec<String>>,
     systems: Mutex<Vec<String>>,
     never_stand_in: Mutex<Vec<Vec<String>>>,
+    fails: std::sync::atomic::AtomicBool,
 }
 
 impl RecordingModel {
@@ -73,6 +74,7 @@ impl RecordingModel {
             evidence: Mutex::new(Vec::new()),
             systems: Mutex::new(Vec::new()),
             never_stand_in: Mutex::new(Vec::new()),
+            fails: false.into(),
         }
     }
 
@@ -157,6 +159,9 @@ impl ModelExecutor for RecordingModel {
             str::to_string,
         );
         self.evidence.lock().unwrap().push(evidence);
+        if self.fails.load(Ordering::SeqCst) {
+            return Err(ModelError::ContextOverflow("too long".into()));
+        }
         SyntheticModel.complete(request, cancel)
     }
 }
@@ -3658,7 +3663,10 @@ mod finished_cards_nobody_was_told_about {
         fn turns_in(&self, ms: u64) -> usize {
             let told = || {
                 let prompts = self.model.prompts();
-                prompts.iter().filter(|p| p.contains("trips/boat")).count()
+                // The open step gets its own (`steps_nobody_is_on`).
+                let tells = |p: &&String| !p.contains("A step on a desk card");
+                let told = prompts.iter().filter(|p| p.contains("trips/boat"));
+                told.filter(tells).count()
             };
             let before = told();
             for _ in 0..ms / (5 * MINUTE) {
@@ -3746,6 +3754,333 @@ mod finished_cards_nobody_was_told_about {
         assert_eq!(desk.turns_in(10 * MINUTE), 0);
         desk.card("delivered", "pending", "She asked again");
         assert_eq!(desk.turns_in(10 * DAY), 3);
+    }
+}
+
+/// A step that lost whoever had it, or never had anybody, gets a turn (#6389, #4777).
+mod steps_nobody_is_on {
+    use super::*;
+    use ouro_arc::ArcStore;
+    use ouro_core::Clock;
+
+    const MINUTE: u64 = 60 * 1000;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+
+    struct Desk {
+        dir: tempfile::TempDir,
+        root: PathBuf,
+        clock: Arc<ManualClock>,
+        model: Arc<RecordingModel>,
+        store: ArcStore,
+        scheduler: BackgroundScheduler,
+    }
+
+    impl Desk {
+        /// At noon, on a machine without a work starter.
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = make_bundle(dir.path(), "left", json!({}));
+            let noon = parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap();
+            let clock = Arc::new(ManualClock::new(noon));
+            let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+            let daemon = Arc::new(daemon.with_work_home(&dir.path().join("work")));
+            let store = daemon.arc_store().unwrap();
+            let model = Arc::new(RecordingModel::new());
+            let scheduler =
+                BackgroundScheduler::new(daemon, model.clone(), SchedulerConfig::default());
+            Self {
+                dir,
+                root,
+                clock,
+                model,
+                store,
+                scheduler,
+            }
+        }
+
+        /// A task about the card, due in a day.
+        fn schedule(&self, id: &str) {
+            let prompt = "Go on with trips/boat".into();
+            let due = self.clock.now_ms() + DAY;
+            let mut task = (self.store).wake_task(id.into(), id.into(), prompt, "family", due);
+            task.next_run_ms = Some(due);
+            self.store.create_local_task(&task, None).unwrap();
+        }
+
+        /// A card last changed at 11:58.
+        fn card_as(&self, slug: &str, status: &str, rows: &str) {
+            self.card_at("2026-12-10T11:58:00Z", slug, status, rows);
+        }
+
+        fn card_at(&self, updated: &str, slug: &str, status: &str, rows: &str) {
+            let card = format!(
+                "---\nstatus: {status}\nupdated: '{updated}'\n---\n\
+                 ## Asked for\n\n- [ ] Nora: \"Get us a boat.\"\n\n## Steps\n\n\
+                 | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n{rows}\n"
+            );
+            write_file(&self.root, &format!("desk/trips/{slug}/task.md"), &card);
+        }
+
+        fn card(&self, state: &str, note: &str) {
+            let row = format!("| book | — | — | {state} | {note} |");
+            self.card_as("boat", "processing", &row);
+        }
+
+        fn starter(&self, desk_url: &str) {
+            let work = self.dir.path().join("work");
+            for (dir, url) in [
+                (work.join("desk-0a1b"), "https://github.com/nora/desk.git"),
+                (self.root.join("desk"), desk_url),
+            ] {
+                std::fs::create_dir_all(&dir).unwrap();
+                for args in [&["init", "-q"][..], &["config", "remote.origin.url", url]] {
+                    let mut git = std::process::Command::new("git");
+                    let git = git.arg("-C").arg(&dir).args(args);
+                    assert!(git.status().unwrap().success());
+                }
+            }
+            std::fs::write(work.join("serve.json"), "{}").unwrap();
+        }
+
+        /// How many turns start in `ms` from now.
+        fn turns_in(&self, ms: u64) -> usize {
+            let before = self.model.prompts().len();
+            for _ in 0..ms / (5 * MINUTE) {
+                self.clock.advance(5 * MINUTE);
+                let report = self.scheduler.tick();
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+            }
+            self.model.prompts().len() - before
+        }
+    }
+
+    #[test]
+    fn a_part_whose_helper_stopped_gets_a_turn_once_it_is_quiet() {
+        let desk = Desk::new();
+        desk.card("in progress", "");
+        assert_eq!(desk.turns_in(55 * MINUTE), 0);
+        assert_eq!(desk.turns_in(10 * MINUTE), 1);
+        let prompt = desk.model.prompts().pop().unwrap();
+        assert!(prompt.contains("trips/boat"), "{prompt}");
+        desk.card("delivered", "Booked");
+        assert_eq!(desk.turns_in(3 * DAY), 0);
+    }
+
+    #[test]
+    fn a_part_with_a_go_and_nobody_ever_on_it_is_started() {
+        let desk = Desk::new();
+        desk.card("pending", "");
+        assert_eq!(desk.turns_in(65 * MINUTE), 1);
+        let prompt = desk.model.prompts().pop().unwrap();
+        assert!(prompt.contains("Get us a boat."), "{prompt}");
+    }
+
+    #[test]
+    fn a_part_still_being_talked_through_starts_nothing() {
+        let desk = Desk::new();
+        for note in ["", "Look again by: 2026-12-09"] {
+            let row = format!("| book | — | — | pending | {note} |");
+            desk.card_as("boat", "drafting", &row);
+            assert_eq!(desk.turns_in(DAY), 0, "{note}");
+        }
+    }
+
+    /// What tells a go from thinking aloud is in the person's words, so the turn has to read them.
+    #[test]
+    fn an_old_ask_with_no_go_recorded_is_judged_from_its_words() {
+        let desk = Desk::new();
+        let card = "---\nstatus: processing\nupdated: '2026-12-10T11:58:00Z'\n---\n## Steps\n\n\
+                    | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
+                    | book | — | — | pending | |\n\n\
+                    ## Asked earlier: Boat\n\nNora: \"One day I'd like a boat.\"\n\n\
+                    ## Progress log\n\nLooked at prices.\n";
+        write_file(&desk.root, "desk/trips/boat/task.md", card);
+        assert_eq!(desk.turns_in(65 * MINUTE), 1);
+        let prompt = desk.model.prompts().pop().unwrap();
+        assert!(prompt.contains("One day I'd like a boat."), "{prompt}");
+        assert!(!prompt.contains("Looked at prices."), "{prompt}");
+        assert!(prompt.contains("only thinking aloud"), "{prompt}");
+    }
+
+    #[test]
+    fn the_agents_own_notes_do_not_keep_the_turns_coming() {
+        let desk = Desk::new();
+        desk.card("in progress", "");
+        assert_eq!(desk.turns_in(65 * MINUTE), 1);
+        for (state, note) in [
+            ("pending", "Tried the first harbour"),
+            ("in progress", "Look again by: 2026-12-10T14:00Z"),
+            ("pending", "Look again by: 2026-12-11T14:00Z"),
+            ("pending", "Look again by: 2026-12-12T14:00Z"),
+        ] {
+            desk.card(state, note);
+            desk.turns_in(DAY);
+        }
+        assert_eq!(desk.model.prompts().len(), 3);
+        let last = desk.model.prompts().pop().unwrap();
+        assert!(last.contains("last one that starts by itself"), "{last}");
+        // Another step got done, so this one may go now.
+        let rows = "| pay | — | — | delivered | |\n| book | — | — | pending | |";
+        desk.card_as("boat", "processing", rows);
+        assert_eq!(desk.turns_in(DAY), 3);
+    }
+
+    #[test]
+    fn a_question_nobody_was_asked_gets_one_turn() {
+        let desk = Desk::new();
+        desk.card("blocked", "Which harbour?");
+        assert_eq!(desk.turns_in(DAY), 1);
+        desk.card("blocked", "Which harbour? Asked Nora at 13:05");
+        assert_eq!(desk.turns_in(3 * DAY), 0);
+        // Another step of the card moves, which is no new question. The next note is one.
+        let book = "| pay | — | — | delivered | |\n| book | — | — | blocked | Which";
+        let row = format!("{book} harbour? Asked Nora at 13:05 |");
+        desk.card_at("2026-12-14T11:00:00Z", "boat", "processing", &row);
+        assert_eq!(desk.turns_in(DAY), 0);
+        let row = format!("{book} harbour? Asked Nora at 13:05: north. Which date? |");
+        desk.card_at("2026-12-15T11:00:00Z", "boat", "processing", &row);
+        assert_eq!(desk.turns_in(DAY), 1);
+    }
+
+    #[test]
+    fn a_need_written_without_a_question_mark_is_asked_once_too() {
+        let desk = Desk::new();
+        desk.card("blocked", "Needs the booking code");
+        assert_eq!(desk.turns_in(DAY), 1);
+        desk.card("blocked", "Needs the booking code. Asked Nora: what is it?");
+        assert_eq!(desk.turns_in(DAY), 0);
+        desk.card("blocked", "Needs the harbour's number");
+        assert_eq!(desk.turns_in(DAY), 1);
+    }
+
+    /// What tells of a lost task would be one more turn that nobody counts.
+    #[test]
+    fn turns_that_fail_are_told_of_nowhere_else() {
+        let desk = Desk::new();
+        desk.card("in progress", "");
+        desk.model.fails.store(true, Ordering::SeqCst);
+        for _ in 0..2 * DAY / (5 * MINUTE) {
+            desk.clock.advance(5 * MINUTE);
+            desk.scheduler.tick();
+        }
+        let tasks = desk.store.list_scheduled_tasks().unwrap();
+        let left = tasks.iter().filter(|t| t.id.starts_with("left-"));
+        assert_eq!((left.count(), tasks.len()), (3, 3), "{tasks:?}");
+        // Nor is any of them tried again by itself.
+        assert_eq!(desk.model.prompts().len(), 3);
+    }
+
+    #[test]
+    fn a_part_whose_turn_waits_for_a_yes_starts_no_other() {
+        let desk = Desk::new();
+        desk.card("in progress", "");
+        let session = "scheduled:left-0a1b-0";
+        let said = vec![ouro_core::Message::user_text("Go on with trips/boat")];
+        let said = serde_json::to_string(&said).unwrap();
+        desk.store
+            .put_session_history_blob_cas(session, &said, 0)
+            .unwrap();
+        let call = ouro_core::ToolCall {
+            id: "call".into(),
+            name: "shell".into(),
+            input: json!({"command": "book"}),
+        };
+        let (rng, now) = (ouro_core::OsRng, desk.clock.now_ms());
+        let asked = ouro_core::policy::ApprovalCheckpoint::new(
+            &rng,
+            "left",
+            session,
+            &call,
+            now,
+            5 * HOUR,
+            0,
+            vec![],
+        );
+        ouro_core::policy::ApprovalStore::put(&desk.store, &asked).unwrap();
+        assert_eq!(desk.turns_in(4 * HOUR), 0);
+        assert_eq!(desk.turns_in(90 * MINUTE), 1);
+    }
+
+    /// A copy that was away long may have heard only of the later ones.
+    #[test]
+    fn a_missing_earlier_turn_stops_nothing() {
+        let desk = Desk::new();
+        desk.card("in progress", "");
+        assert_eq!(desk.turns_in(2 * HOUR + 30 * MINUTE), 2);
+        let tasks = desk.store.list("scheduled_tasks").unwrap();
+        let first = tasks.iter().find(|t| t.id.ends_with("-0")).unwrap();
+        desk.store
+            .delete_record("scheduled_tasks", &first.id, first.generation)
+            .unwrap();
+        assert_eq!(desk.turns_in(DAY), 1);
+    }
+
+    /// The check is always scheduled, and says it adds a step "so the work starts".
+    #[test]
+    fn a_card_that_is_checked_regularly_gets_its_turns() {
+        let desk = Desk::new();
+        desk.card("pending", "");
+        desk.schedule("check-0a1b");
+        assert_eq!(desk.turns_in(65 * MINUTE), 1);
+    }
+
+    #[test]
+    fn a_part_somebody_has_starts_nothing() {
+        let desk = Desk::new();
+        desk.card("in progress", "");
+        desk.schedule("remind-1");
+        assert_eq!(desk.turns_in(DAY - HOUR), 0);
+        // That turn, and once it's over nobody has the step.
+        assert_eq!(desk.turns_in(2 * HOUR), 2);
+    }
+
+    #[test]
+    fn a_desk_that_a_work_starter_serves_starts_nothing() {
+        let desk = Desk::new();
+        desk.starter("git@github.com:Nora/desk.git");
+        desk.card("in progress", "");
+        desk.card_as("lunch", "processing", "| ask | — | — | blocked | Where? |");
+        assert_eq!(desk.turns_in(DAY), 0);
+        // It stopped looking.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let state = desk.dir.path().join("work/serve.json");
+        let state = std::fs::File::options().write(true).open(state);
+        state.unwrap().set_modified(old).unwrap();
+        // It may have been asleep with the machine, and look again soon.
+        assert_eq!(desk.turns_in(25 * MINUTE), 0);
+        assert!(desk.turns_in(DAY) > 0);
+    }
+
+    #[test]
+    fn a_starter_for_another_desk_leaves_this_one_its_turns() {
+        let desk = Desk::new();
+        desk.starter("https://github.com/nora/garden");
+        desk.card("in progress", "");
+        assert_eq!(desk.turns_in(65 * MINUTE), 1);
+    }
+
+    /// The issue's own check, with turns that get nowhere: nothing but the limit ends these.
+    #[test]
+    fn twenty_parts_each_get_a_turn_in_eight_hours_and_none_more_than_five() {
+        let desk = Desk::new();
+        for n in 0..20 {
+            let (state, note) = match n % 4 {
+                0 => ("in progress", ""),
+                1 => ("pending", "Look again by: 2026-12-10T12:30Z"),
+                2 => ("blocked", "Which one?"),
+                _ => ("pending", ""),
+            };
+            let row = format!("| part | — | — | {state} | {note} |");
+            desk.card_as(&format!("ask-{n}-end"), "processing", &row);
+        }
+        desk.turns_in(8 * HOUR);
+        let prompts = desk.model.prompts();
+        for n in 0..20 {
+            let named = format!("trips/ask-{n}-end\"");
+            let had = prompts.iter().filter(|p| p.contains(&named)).count();
+            assert!((1..=5).contains(&had), "ask-{n}-end had {had}");
+        }
     }
 }
 
