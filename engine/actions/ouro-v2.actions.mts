@@ -80,8 +80,8 @@ export const ouroV2Actions = defineActions("ouro", [
       ids: { kind: "list", of: { kind: "string", label: "Watch", description: "Watch id." }, minItems: 1, label: "Watches", description: "Watch ids to pause or resume together, instead of id.", optional: true, protocolOnly: true },
       status: { kind: "enum", values: ["restart", "paused", "watching"], label: "Status", description: "Start the command again, pause the watch or resume watching." },
       pauseReason: { kind: "string", wire: "pause_reason", label: "Reason", description: "One-line reason for the pause; required for a group or an agent-wide stop.", optional: true },
-      pauseUntil: { kind: "string", wire: "pause_until", label: "Look again", description: "A future time with a zone, GitHub issue or pull request, or permanent; go-ahead still reviews stop-owned watches.", optional: true },
-      reviewAt: { kind: "string", wire: "review_at", label: "Review time", description: "For a GitHub wait, a future time with a zone; the default is twelve hours.", optional: true },
+      pauseUntil: { kind: "string", wire: "pause_until", label: "Look again", description: "go_ahead when a person said stop, a future time with a zone, GitHub issue or pull request, or permanent; go-ahead still reviews stop-owned watches.", optional: true },
+      reviewAt: { kind: "string", wire: "review_at", label: "Review time", description: "For a GitHub or go_ahead wait, a future time with a zone; the default is twelve hours.", optional: true },
     },
     output: {
       id: { kind: "string", label: "Watch", description: "Identifier for a single-watch call.", optional: true },

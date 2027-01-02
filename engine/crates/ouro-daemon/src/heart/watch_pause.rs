@@ -11,6 +11,10 @@ use std::collections::BTreeSet;
 pub(super) const KIND: &str = "watch_pauses";
 pub(super) const PREFIX: &str = "watch-pause-";
 
+/// Until the person who said stop says to go on. Words in a chat end it, so the agent decides
+/// when that is: every turn's board says so, and `review_at` asks once in case none does.
+pub(crate) const GO_AHEAD: &str = "go_ahead";
+
 pub(super) struct Decision {
     task: String,
     group: String,
@@ -126,10 +130,34 @@ pub(super) fn prepare(
     }) {
         return Ok(None);
     }
-    let changes = habit_pause::changes(input, Some(now_ms))?;
     if text(input, "status") != Some(TASK_PAUSED) {
         return Err("Give pause details with `status: paused`.".into());
     }
+    let changes = if text(input, "pause_until") == Some(GO_AHEAD) {
+        let at = match text(input, "review_at") {
+            Some(at) => ouro_arc::parse_iso8601_utc_ms(at)
+                .ok()
+                .filter(|at| *at > now_ms)
+                .ok_or(
+                    "`review_at` must be a future time with a zone, like 2027-01-04T12:00:00Z",
+                )?,
+            None => now_ms.saturating_add(habit_pause::DEFAULT_REVIEW_MS),
+        };
+        let mut timed = input.clone();
+        timed["pause_until"] = json!(ouro_arc::format_iso8601_utc(at));
+        timed["review_at"] = Value::Null;
+        let mut changes = habit_pause::changes(&timed, Some(now_ms))?;
+        for (key, value) in &mut changes {
+            match *key {
+                "pause_until" => *value = GO_AHEAD.into(),
+                "review_at" => *value = ouro_arc::format_iso8601_utc(at),
+                _ => {}
+            }
+        }
+        changes
+    } else {
+        habit_pause::changes(input, Some(now_ms))?
+    };
     let get = |key| {
         changes
             .iter()
@@ -346,6 +374,13 @@ fn prompt(arc: &ArcStore, stop: &Stop) -> ouro_arc::Result<Option<String>> {
         ouro_core::redact::hide_link_keys(&stop.reason),
         ouro_arc::format_iso8601_utc(stop.since_ms)
     );
+    if stop.until == GO_AHEAD && !stop.ended {
+        prompt.push_str(
+            "They wait for the go-ahead of whoever said stop, and only the time to look again \
+             has come. Leave them paused unless the person has said to go on; if it is unclear \
+             whether they still want the stop, ask them.\n",
+        );
+    }
     for (task, watch) in members {
         let on = monitors::kept_by(arc, &task, &watch).or(task.machine_id);
         let listens = format!(

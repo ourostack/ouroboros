@@ -640,6 +640,8 @@ impl View<'_> {
                         group: group.into(),
                         reason: reason.into(),
                         since: since.into(),
+                        for_go_ahead: w.pause["pause_until"] == crate::heart::watch_pause::GO_AHEAD
+                            && w.pause["stop_ended"] != true,
                     });
                 }
                 board
@@ -669,6 +671,7 @@ impl View<'_> {
                     group: stop.id,
                     reason: ouro_core::redact::hide_link_keys(&stop.reason),
                     since: ouro_arc::format_iso8601_utc(stop.since_ms),
+                    for_go_ahead: stop.until == crate::heart::watch_pause::GO_AHEAD && !stop.ended,
                 });
             }
         }
