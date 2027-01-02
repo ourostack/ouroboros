@@ -75,6 +75,73 @@ impl ArcStore {
         self.receipts_dir().join(name)
     }
 
+    /// What the target returned for this attempt, even while its SQLite write is pending.
+    /// Reading evidence does not settle it or consume the host's arrival notification.
+    pub fn returned_receipt(&self, record: &SideEffectRecord) -> Result<Option<Value>> {
+        if let Some(receipt) = &record.receipt {
+            return Ok(Some(receipt.clone()));
+        }
+        let key = &record.idempotency_key;
+        let state = self
+            .receipt_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mismatch = || ArcError::Invalid {
+            what: "saved receipt",
+            detail: "the receipt does not belong to the current send attempt".into(),
+        };
+        // Another process removes the file only after committing the journal. Read
+        // in that order so a concurrent flush cannot make both copies look absent.
+        let saved = self.read_saved_receipt(key);
+        let current = self
+            .get_side_effect(key)?
+            .filter(|row| row.digest == record.digest && row.attempts == record.attempts)
+            .ok_or_else(mismatch)?;
+        if current.receipt.is_some() {
+            return Ok(current.receipt);
+        }
+        let saved = match saved? {
+            Some(saved) => saved,
+            None => match state.pending.get(key) {
+                Some(PendingReceipt::Bound(saved)) => saved.clone(),
+                Some(PendingReceipt::Returned(..)) => return Err(mismatch()),
+                None => return Ok(None),
+            },
+        };
+        if saved.digest != current.digest
+            || saved.attempt != current.attempts
+            || !(current.status == SideEffectStatus::Attempted
+                || (!saved.strict && current.status == SideEffectStatus::Unknown))
+        {
+            return Err(mismatch());
+        }
+        Ok(Some(saved.receipt))
+    }
+
+    fn read_saved_receipt(&self, key: &str) -> Result<Option<SavedReceipt>> {
+        let path = self.receipt_path(key);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(io_err(&path, e)),
+        };
+        let saved: SavedReceipt = serde_json::from_slice(&bytes)?;
+        if saved.key != key {
+            return Err(ArcError::Invalid {
+                what: "saved receipt",
+                detail: "delivery evidence has the wrong key".into(),
+            });
+        }
+        Ok(Some(saved))
+    }
+
     /// True even for unreadable evidence: inability to read a receipt is not permission
     /// to send its message again.
     pub fn has_saved_receipt(&self, key: &str) -> Result<bool> {
@@ -270,15 +337,11 @@ impl ArcStore {
             Err(e) => return Err(io_err(&path, e)),
         };
         let saved = if on_disk {
-            let saved: SavedReceipt =
-                serde_json::from_slice(&fs::read(&path).map_err(|e| io_err(&path, e))?)?;
-            if saved.key != key {
-                return Err(ArcError::Invalid {
-                    what: "saved receipt",
-                    detail: "delivery evidence has the wrong key".into(),
-                });
-            }
-            saved
+            self.read_saved_receipt(key)?
+                .ok_or_else(|| ArcError::NotFound {
+                    kind: "saved receipt".into(),
+                    id: key.into(),
+                })?
         } else {
             match state.pending.get(key) {
                 Some(PendingReceipt::Bound(saved)) => saved.clone(),

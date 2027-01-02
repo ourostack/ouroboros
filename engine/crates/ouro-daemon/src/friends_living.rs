@@ -69,8 +69,7 @@ pub const HABITS: [(&str, &str, &str, &str, &str); 2] = [
 /// have no room.
 pub fn room_of(req: &TurnRequest) -> Option<String> {
     let reply = req.reply_to.as_ref()?;
-    (!reply.conversation_id.trim().is_empty())
-        .then(|| format!("{}:{}", reply.sense, reply.conversation_id))
+    (!reply.conversation_id.trim().is_empty()).then(|| reply.session())
 }
 
 /// Who spoke: the friend id when a record claims the sender, otherwise the name the sense gave.
@@ -213,9 +212,9 @@ pub fn to_room<'a>(
     delivered: &'a [Delivered],
 ) -> impl Iterator<Item = &'a Delivered> {
     let reply = req.reply_to.as_ref();
-    delivered.iter().filter(move |d| {
-        !d.relay_queued() && reply.is_some_and(|r| d.is_to(&r.sense, &r.conversation_id))
-    })
+    delivered
+        .iter()
+        .filter(move |d| !d.relay_queued() && reply.is_some_and(|r| d.in_room(r)))
 }
 
 /// One message the agent wrote, answering `reply_to`.
@@ -307,7 +306,7 @@ pub fn outbound_observation(
         && rest.is_none()
         && delivered
             .iter()
-            .any(|d| d.relay_queued() && d.is_to(&reply.sense, &reply.conversation_id))
+            .any(|d| d.relay_queued() && d.answers(&reply.sense, &reply.conversation_id))
     {
         return None;
     }
@@ -448,6 +447,44 @@ mod tests {
     }
 
     const NOW: u64 = 1_798_113_600_500;
+
+    #[test]
+    fn a_thread_relay_submission_is_neither_a_room_message_nor_a_rest() {
+        let mut req = turn(false);
+        let reply = req.reply_to.as_mut().unwrap();
+        reply.sense = "a2a".into();
+        reply.conversation_id = "a2a:did:key:p#boat".into();
+        let relay = Delivered::from_receipt(
+            &json!({"sense":"a2a","conversation_id":reply.conversation_id,"text":"Ready."}),
+            &json!({
+                "sense":"a2a","conversation_id":"did:key:p","thread_id":"boat",
+                "session":"a2a:did:key:p#boat","message_id":"relay:key",
+                "submission":"relay_queued","submitted_at":11,
+            }),
+        )
+        .unwrap();
+        assert!(
+            sent_observation(
+                &req,
+                std::slice::from_ref(&relay),
+                &ToldSoFar::default(),
+                NOW
+            )
+            .is_none()
+        );
+        assert!(
+            outbound_observation(
+                &req,
+                "completed",
+                "",
+                &[relay],
+                None,
+                &ToldSoFar::default(),
+                NOW
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn a_relay_submission_does_not_answer_the_chat_in_friends() {
@@ -640,6 +677,7 @@ mod tests {
         Delivered {
             sense: "imessage".into(),
             conversation_id: conversation.into(),
+            thread_session: None,
             message_id: id.map(str::to_string),
             text: "on it".into(),
             at_ms: Some(1_798_113_600_123),

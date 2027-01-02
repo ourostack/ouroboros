@@ -26,6 +26,7 @@ pub mod polled;
 pub mod private_files;
 mod process;
 pub mod redact;
+pub mod session;
 mod so_far;
 pub mod subagent;
 pub mod telemetry;
