@@ -119,7 +119,11 @@ pub(super) fn prepare(
     now_ms: u64,
 ) -> Result<Option<Stop>, String> {
     let fields = ["pause_reason", "pause_until", "review_at"];
-    if fields.iter().all(|key| input.get(key).is_none()) {
+    if fields.iter().all(|key| {
+        input
+            .get(key)
+            .is_none_or(|v| v.as_str().is_some_and(|s| s.trim().is_empty()))
+    }) {
         return Ok(None);
     }
     let changes = habit_pause::changes(input, Some(now_ms))?;
