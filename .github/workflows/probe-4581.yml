@@ -1,0 +1,25 @@
+name: probe-4581
+on: push
+permissions:
+  contents: read
+jobs:
+  see:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v6
+        with: { node-version: 22 }
+      - run: |
+          set +e
+          for v in $(cat versions.txt); do
+            d=$(mktemp -d); (cd "$d" && npm init -y >/dev/null && npm i --no-audit --no-fund "@ouro.bot/cli@$v" >/tmp/i.txt 2>&1; echo "RESULT install $v $?")
+            for c in rest-for-ever report-bad-text report-bad-args report-bad-then-good report-good late-server server-never-up; do
+              h=$(mktemp -d); echo "CASE $v $(HOME=$h timeout 100 node case-4581.mjs "$d/node_modules/@ouro.bot/cli" $c 2>/tmp/e.txt </dev/null | grep '^@@' | cut -c1-2500)"
+            done
+            for c in "tui-notools same beside-settle" "tui-tools same beside-settle" "tui-tools same plain-settle" "tui-tools corrected beside-settle" "tui-tools corrected plain-settle"; do
+              h=$(mktemp -d); echo "TUI $v $(HOME=$h timeout 90 node case-4720.mjs "$d/node_modules/@ouro.bot/cli" $c 2>/tmp/e.txt </dev/null | grep '^@@' | cut -c1-1500)"
+            done
+          done
+          exit 0
