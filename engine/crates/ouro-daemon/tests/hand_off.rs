@@ -13,7 +13,9 @@ use ouro_core::{
     ToolOutcome, Trust,
 };
 use ouro_daemon::heart::monitors::scan;
-use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
+use ouro_daemon::{
+    BackgroundScheduler, Daemon, LaneExecutorRegistry, SchedulerConfig, SyntheticModel, TurnRequest,
+};
 use ouro_mind::LaneName;
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
@@ -5905,8 +5907,24 @@ impl World {
                     scheduler.tick();
                 }
             });
-            meanwhile()
+            let met = std::panic::catch_unwind(std::panic::AssertUnwindSafe(meanwhile));
+            met.unwrap_or_else(|failure| {
+                // A job that stands still would keep the scheduler, and the failure, for good.
+                for task in self.arc().list_scheduled_tasks().unwrap() {
+                    self.tool(
+                        Trust::Family,
+                        "cancel_scheduled_task",
+                        &json!({"id": task.id}),
+                    );
+                }
+                std::panic::resume_unwind(failure)
+            })
         })
+    }
+
+    /// Has the jobs' news reach the chats, with nothing else that is due.
+    fn looks(&self) {
+        scan(&self.daemon, self.clock.now_ms());
     }
 }
 
@@ -5947,6 +5965,267 @@ fn a_bare_wait_stands_the_chats_job_still_until_they_say_go_on() {
     let told = told();
     assert!(told.contains("stands still"), "{told}");
     assert!(told.contains("They wrote: Wait!"), "{told}");
+}
+
+/// Says what `says` makes of each question whether a job should wait, and leaves the rest to `rest`.
+struct Judge<F> {
+    says: F,
+    asked: Mutex<Vec<Value>>,
+    rest: Arc<ScriptedModel>,
+}
+
+impl<F: Fn(&Value) -> Reply + Send + Sync> ModelExecutor for Judge<F> {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        stop: &ouro_core::CancelToken,
+    ) -> Result<ouro_core::ModelStream, ModelError> {
+        if !request.system.iter().any(|b| b.text.contains("UNSURE")) {
+            // What a chat's messages ask for is read by this lane too, and is no step of the job.
+            if newest_prompt(request).starts_with("A chat between") {
+                return Ok(Box::new(say("[]").into_iter().map(Ok)));
+            }
+            return self.rest.complete(request, stop);
+        }
+        let asked: Value = serde_json::from_str(&newest_prompt(request)).unwrap();
+        self.asked.lock().unwrap().push(asked.clone());
+        let events = (self.says)(&asked)?;
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+impl<F> Judge<F> {
+    fn asked(&self) -> Vec<Value> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+/// Has `w` serve its chats, with `says` for whether a job should wait.
+fn judged<F>(w: &World, says: F) -> Arc<Judge<F>>
+where
+    F: Fn(&Value) -> Reply + Send + Sync + 'static,
+{
+    let judge = Arc::new(Judge {
+        says,
+        asked: Mutex::default(),
+        rest: Arc::clone(&w.model),
+    });
+    let lanes = LaneExecutorRegistry::new(Arc::new(SyntheticModel));
+    w.daemon
+        .set_lane_executors(lanes.with_inner(Arc::clone(&judge) as Arc<dyn ModelExecutor>));
+    w.daemon.capture_test_telemetry();
+    w.daemon.interrupted_turns().unwrap();
+    judge
+}
+
+/// The answers to those questions so far, and whether each had the job wait.
+fn weighed(w: &World) -> Vec<(String, bool)> {
+    let events = w.daemon.telemetry().into_iter();
+    let events = events.filter(|event| event.name == "wait_check");
+    events
+        .map(|event| {
+            let answer = event.attrs["answer"].as_str().unwrap().to_string();
+            (answer, event.attrs["held"].as_bool().unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn a_long_message_that_means_stop_pauses_it() {
+    let (model, job) = two_steps();
+    let mut w = world(model);
+    with_friends(&mut w);
+    let judge = judged(&w, |asked| {
+        let stops = asked["they_just_wrote"] == "no, forget that one";
+        Ok(say(if stops { "WAIT" } else { "GO_ON" }))
+    });
+    let id = w.nora_hands_off(&Value::Null);
+    let told = || {
+        let history = w.arc().session_history_blob("teams:conv-nora");
+        history.unwrap().unwrap_or_default()
+    };
+    w.while_settling(|| {
+        job.began.recv_timeout(Duration::from_secs(60)).unwrap();
+        // Another chat's job isn't even asked about.
+        w.writes("nora", "conv-other", "no, forget that one", Value::Null);
+        w.writes("nora", "conv-nora", "how is it going?", Value::Null);
+        eventually("an answer", || weighed(&w) == [("go_on".into(), false)]);
+        assert_eq!(w.stands_still(&id), Value::Null);
+        w.writes("nora", "conv-nora", "no, forget that one", Value::Null);
+        eventually("the hold", || weighed(&w).contains(&("wait".into(), true)));
+        assert_eq!(w.stands_still(&id), "no, forget that one");
+        job.go.send(()).unwrap();
+        eventually("word of it", || {
+            w.looks();
+            told().contains("A quick look took that")
+        });
+        std::thread::sleep(Duration::from_millis(1_500));
+        let asked = job.asked.load(Ordering::SeqCst);
+        assert_eq!(asked, 1, "it went on while it was to wait");
+        // The agent decides what becomes of it.
+        w.say(&id, "go on");
+        assert_eq!(w.stands_still(&id), Value::Null);
+    });
+    assert_eq!(job.asked.load(Ordering::SeqCst), 2);
+    let asked = judge.asked();
+    assert_eq!(asked.len(), 2, "{asked:#?}");
+    assert_eq!(asked[1]["the_work"], "Compare tram A and tram B.");
+    let words = WORDS.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(asked[1]["they_asked"], json!([words]));
+}
+
+#[test]
+fn in_a_group_a_message_is_weighed_only_for_the_agent_and_what_that_person_asked_for() {
+    let (model, _job) = two_steps();
+    let mut w = world(model);
+    with_friends(&mut w);
+    let judge = judged(&w, |_| Ok(say("WAIT")));
+    let group = json!({"is_group": true});
+    let id = w.nora_hands_off(&group);
+    for (who, text) in [
+        ("nora", "Ola, wait for me at the station"),
+        ("ola", "handy, forget about the trams"),
+    ] {
+        w.writes(who, "conv-nora", text, group.clone());
+    }
+    w.writes("nora", "conv-nora", "handy, forget the trams", group);
+    eventually("the hold", || weighed(&w) == [("wait".into(), true)]);
+    assert_eq!(w.stands_still(&id), "handy, forget the trams");
+    assert_eq!(judge.asked().len(), 1);
+    // Said outright, it is no guess any more.
+    w.writes(
+        "nora",
+        "conv-nora",
+        "handy, wait",
+        json!({"is_group": true}),
+    );
+    assert_eq!(w.stands_still(&id), "handy, wait");
+}
+
+#[test]
+fn a_hold_that_comes_after_the_chats_turn_is_told_there_once() {
+    let (model, job) = two_steps();
+    let mut w = world(model);
+    with_friends(&mut w);
+    let (answers, answer) = std::sync::mpsc::channel::<()>();
+    let answer = Mutex::new(answer);
+    let judge = judged(&w, move |_| {
+        let answer = answer.lock().unwrap();
+        let _ = answer.recv_timeout(Duration::from_secs(60));
+        Ok(say("WAIT"))
+    });
+    let id = w.nora_hands_off(&Value::Null);
+    let told = || {
+        let history = w.arc().session_history_blob("teams:conv-nora");
+        let history = history.unwrap().unwrap_or_default();
+        history.matches("A job you handed off stands still").count()
+    };
+    w.while_settling(|| {
+        job.began.recv_timeout(Duration::from_secs(60)).unwrap();
+        w.writes("nora", "conv-nora", "that's the wrong city", Value::Null);
+        eventually("the question", || !judge.asked().is_empty());
+        w.teams.as_ref().unwrap().idle();
+        answers.send(()).unwrap();
+        eventually("the hold", || weighed(&w).contains(&("wait".into(), true)));
+        for _ in 0..3 {
+            eventually("word of it", || {
+                w.looks();
+                told() > 0
+            });
+            w.teams.as_ref().unwrap().idle();
+        }
+        assert_eq!(told(), 1);
+        w.writes("nora", "conv-nora", "go on", Value::Null);
+        assert_eq!(w.stands_still(&id), Value::Null);
+        w.writes("nora", "conv-nora", "/stop", Value::Null);
+        assert_eq!(w.stands_still(&id), "/stop");
+        w.say(&id, "go on");
+        job.go.send(()).unwrap();
+    });
+}
+
+/// A tool that runs until it is let go.
+struct Posts(
+    Effect,
+    std::sync::mpsc::Sender<()>,
+    Mutex<std::sync::mpsc::Receiver<()>>,
+);
+
+impl ToolExecutor for Posts {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let mut tool = ToolDescriptor::new("post", "Posts a card", json!({"type": "object"}))
+            .with_effect(self.0, false);
+        tool.mcp_origin = Some(("post".into(), "post".into()));
+        vec![tool]
+    }
+
+    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        let _ = self.1.send(());
+        let _ = self.2.lock().unwrap().recv_timeout(Duration::from_secs(60));
+        ToolOutcome::ok("posted")
+    }
+}
+
+#[test]
+fn when_no_model_can_say_only_what_cannot_be_undone_waits() {
+    for (effect, holds) in [(Effect::Write, true), (Effect::Read, false)] {
+        let (begins, began) = std::sync::mpsc::channel();
+        let (go, goes) = std::sync::mpsc::channel();
+        let posts = Arc::new(Posts(effect, begins, Mutex::new(goes)));
+        let model = model(|_, request| {
+            Ok(match has_result(request) {
+                true => say("It is done."),
+                false => call("post", "post", json!({})),
+            })
+        });
+        let mut w = world(model);
+        with_friends(&mut w);
+        w.teams.take().unwrap().close(&w.daemon);
+        (w.daemon, w.scheduler) = open_with_tool(&w.root, &w.clock, &w.model, Some(posts));
+        w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+        let judge = judged(&w, |_| {
+            Err(ModelError::InvalidRequest("no such model".into()))
+        });
+        let id = w.nora_hands_off(&Value::Null);
+        w.while_settling(|| {
+            began.recv_timeout(Duration::from_secs(60)).unwrap();
+            w.writes("nora", "conv-nora", "is that the blue one?", Value::Null);
+            eventually("an answer", || weighed(&w) == [("failed".into(), holds)]);
+            assert_eq!(w.stands_still(&id).is_string(), holds);
+            go.send(()).unwrap();
+            if holds {
+                w.say(&id, "go on");
+            }
+        });
+        assert_eq!(judge.asked()[0]["running_now"][0]["tool"], "post");
+    }
+}
+
+#[test]
+fn an_answer_that_comes_after_the_job_was_told_something_changes_nothing() {
+    let (model, job) = two_steps();
+    let mut w = world(model);
+    with_friends(&mut w);
+    let (answers, answer) = std::sync::mpsc::channel::<()>();
+    let answer = Mutex::new(answer);
+    let judge = judged(&w, move |_| {
+        let answer = answer.lock().unwrap();
+        let _ = answer.recv_timeout(Duration::from_secs(60));
+        Ok(say("WAIT"))
+    });
+    let id = w.nora_hands_off(&Value::Null);
+    w.while_settling(|| {
+        job.began.recv_timeout(Duration::from_secs(60)).unwrap();
+        w.writes("nora", "conv-nora", "tram C, not tram B", Value::Null);
+        eventually("the question", || !judge.asked().is_empty());
+        w.say(&id, "Tram C, not tram B.");
+        answers.send(()).unwrap();
+        eventually("an answer", || {
+            weighed(&w).contains(&("wait".into(), false))
+        });
+        assert_eq!(w.stands_still(&id), Value::Null);
+        job.go.send(()).unwrap();
+    });
 }
 
 /// Nothing can have a coding tool stand still, so nobody is told that it does.
@@ -6031,6 +6310,32 @@ fn a_job_cancelled_while_it_stands_still_ends() {
     assert!(!is_error, "{text}");
     assert_eq!(w.status(&id), "cancelled");
     assert!(w.sent().is_empty(), "{:#?}", w.sent());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_cancelled_while_it_runs_a_command_ends_that_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ticks");
+    let ticks = || std::fs::metadata(&file).map_or(0, |ticks| ticks.len());
+    let command = format!(
+        "for i in $(seq 300); do printf x >> '{}'; sleep 0.05; done",
+        file.display()
+    );
+    let w = world(model(move |_, request| {
+        if has_result(request) {
+            return Ok(say("It was cancelled."));
+        }
+        Ok(call("own", "shell", json!({"command": command})))
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    let (told, _) = w.while_settling(|| {
+        eventually("the command", || ticks() > 3);
+        w.tool(Trust::Family, "cancel_scheduled_task", &json!({"id": id}))
+    });
+    assert!(ticks() < 300, "the command ran to its end");
+    assert!(told.contains("has been told to end"), "{told}");
+    assert_eq!(w.status(&id), "cancelled");
 }
 
 #[test]

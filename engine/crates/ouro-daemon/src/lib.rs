@@ -39,6 +39,7 @@ mod slow_git;
 mod startup;
 pub mod synthetic;
 mod version_notice;
+pub mod wait_check;
 mod waiting;
 
 #[cfg(test)]
@@ -7249,6 +7250,16 @@ impl Daemon {
             (Some(_), Some(model)) => Ok((model.clone(), live.executor(lane))),
             _ => Err(DaemonError::LaneIncomplete(lane.as_str().into())),
         }
+    }
+
+    /// The inner lane's model and what it runs on, for a quick question beside a chat's turn.
+    pub(crate) fn quick_model(&self) -> Option<(String, Arc<dyn ModelExecutor>)> {
+        let (name, live) = self.pin_lane(LaneName::Inner).ok()?;
+        let model = live.or_else(|| {
+            let lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+            lanes.as_ref().map(|lanes| lanes.executor(LaneName::Inner))
+        })?;
+        Some((name, model))
     }
 
     /// [`Self::pin_lane`] for a turn handed `model`, which goes on seeing to the turn's calls.
