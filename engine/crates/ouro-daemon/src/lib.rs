@@ -11654,7 +11654,7 @@ mod approval_durability_tests {
                 &self,
                 _: &ModelRequest,
                 _: &CancelToken,
-            ) -> Result<ouro_core::ModelStream, ModelError> {
+            ) -> std::result::Result<ModelStream, ModelError> {
                 Err(ModelError::SignInRefused {
                     provider: None,
                     why: "revoked".into(),

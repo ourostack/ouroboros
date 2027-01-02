@@ -6434,7 +6434,7 @@ def scenario_aj(ctx: Context) -> ScenarioResult:
     # A silent request gets one for a first word beside it. Both wait, and either may go on first.
     word = "Asking them now."
     with World("AJ", ctx) as w:
-        w.model.add_rule("word", when_asked_for_a_word, Reply(text=word))
+        w.model.add_rule("word", when_asked_for_a_word, Reply(text=f"MORE: {word}"))
         w.model.add_rule("loaves", when_user_ends_with(ask), Reply(text=answer))
         w.model.add_rule("bakery", when_user_ends_with(first), Reply(text=first_answer))
         code, said = w.sign_in(OLD_SIGN_IN)
