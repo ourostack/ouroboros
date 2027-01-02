@@ -334,6 +334,9 @@ describe("ouro presence", () => {
     bundle("o", {})
     expect(await runOuroCli(["presence", "handoff", "teams", "x", "--agent", "o"], deps)).toContain("o has no presence roster")
     expect(deps.setExitCode).toHaveBeenCalledWith(1)
+    fs.writeFileSync(path.join(bundle("broken", {}), "agent.json"), "{")
+    expect(await runOuroCli(["presence", "status", "--agent", "broken"], deps)).toContain("cannot read broken's agent.json")
+    expect(deps.setExitCode).toHaveBeenCalledTimes(2)
   })
 
   it("shows status while presence is off on this machine", async () => {
