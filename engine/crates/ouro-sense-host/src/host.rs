@@ -10618,7 +10618,7 @@ impl Host {
                     if never_went && key.starts_with("out:") {
                         let store = &self.inner.store;
                         return match store.never_went(key, retry, &detail, self.now()) {
-                            Ok(true) => self.give_up(link, params, e),
+                            Ok(true) => self.give_up(link, params, e, never_went),
                             Ok(false) => false,
                             Err(error) => {
                                 let error = error.to_string();
@@ -10656,7 +10656,7 @@ impl Host {
                         self.alert("outbound_uncertainty_not_saved", key, &error.to_string());
                         return false;
                     }
-                    self.give_up(link, params, e)
+                    self.give_up(link, params, e, never_went)
                 }
                 _ => {
                     self.inner.replays.request_sweep();
@@ -10898,7 +10898,13 @@ impl Host {
     /// The original answer is now `unknown`: it may have partly landed.
     /// A streamed answer that could not be finished goes out whole as a new message, once, unless
     /// part or all of it is already there for good; anything else that said something is told to the agent on its next turn there.
-    fn give_up(&self, link: &SenseLink, params: &OutboundParams, refusal: &RpcError) -> bool {
+    fn give_up(
+        &self,
+        link: &SenseLink,
+        params: &OutboundParams,
+        refusal: &RpcError,
+        never_went: bool,
+    ) -> bool {
         let key = params.idempotency_key.as_str();
         let says_something = !params.text.trim().is_empty() || params.composed_ui.is_some();
         let partial = refusal.data.as_ref().is_some_and(|d| d["partial"] == true);
@@ -10935,7 +10941,8 @@ impl Host {
             };
             return self.deliver_params(link, &whole, None, is_word_to_owner(key));
         }
-        if whole_reply_refused(&params.transport, refusal)
+        if never_went
+            && whole_reply_refused(&params.transport, refusal)
             && let Err(error) = self.inner.runner.reply_not_sent(key)
         {
             self.alert("backup_model_delivery_unsaved", key, &error);

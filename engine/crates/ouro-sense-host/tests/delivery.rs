@@ -4326,6 +4326,47 @@ fn a_threaded_send_that_waits_goes_out_once_its_sense_is_back() {
 }
 
 #[test]
+fn an_unstarted_retry_does_not_prove_the_previous_reply_was_lost() {
+    let turns = Arc::new(AtomicUsize::new(0));
+    let runner = FnRunner::new(move |_, _| {
+        if turns.fetch_add(1, Ordering::SeqCst) == 0 {
+            TurnReply::Text(ANSWER.into())
+        } else {
+            TurnReply::Silent
+        }
+    });
+    let rig = rig_with(runner.clone(), |cfg| {
+        cfg.outbound_retry_ms = vec![0];
+    });
+    let sense = Scripted::new(|_, n| {
+        if n == 1 {
+            let mut error = network_error();
+            error.data = Some(serde_json::json!({"may_have_arrived": true}));
+            Err(error)
+        } else {
+            Err(RpcError::too_late())
+        }
+    });
+    let client = connect_with(&rig, "chat", Capabilities::default(), sense.clone());
+    client.send_inbound(&dm("fictional-retry", "hi")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let sends = sense.seen.lock().unwrap();
+    assert!(sends.len() >= 2);
+    let key = &sends[0].idempotency_key;
+    assert!(
+        !runner
+            .not_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|lost| lost == key)
+    );
+    drop(sends);
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
 fn a_final_reply_lookup_reports_definite_loss_without_retiring_the_question() {
     struct Lookup {
         too_late: bool,
