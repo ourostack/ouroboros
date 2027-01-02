@@ -336,7 +336,7 @@ impl TeamsSense {
         let id = &meta["message_id"];
         let params = serde_json::from_value(json!({
             "idempotency_key": id, "transport": "teams", "conversation_id": "conv-nora",
-            "sender_external_id": "nora-ext", "sent_at": 1,
+            "sender_external_id": "nora-ext", "sent_at": 0,
             "content_blocks": [{"kind": "text", "text": text}],
             "transport_meta": meta,
         }));

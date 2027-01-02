@@ -6138,7 +6138,12 @@ fn deliver_steering(
     let mut waits = *wait;
     if let Some(waits) = &mut waits {
         let now_ms = deps.clock.now_ms();
-        for sent_ms in deps.cancel.said(count) {
+        let said = deps.cancel.said(count);
+        if deps.cancel.is_unasked() && !said.is_empty() {
+            // Until now it held when the news came, which nobody waited on.
+            waits.since_ms = u64::MAX;
+        }
+        for sent_ms in said {
             // A sense that doesn't say when, or whose clock is ahead, means now.
             waits.read(if sent_ms == 0 {
                 now_ms
@@ -6340,6 +6345,9 @@ fn drive_on<'scope>(
     // The step a turn that has read news was writing when somebody wrote: it is asked whether that
     // still goes.
     let mut in_question: Option<ModelResponse> = None;
+    // In a turn that only news opened, who writes is read at once: the request it was on is let go,
+    // unless it has begun to answer.
+    let opened_unasked = deps.cancel.is_unasked();
     // The request that had said nothing when a first word became due. It goes on meanwhile.
     let mut kept: Option<Running> = None;
     // Since when what it has to say is held up like that, and how many times it was asked.
@@ -6456,13 +6464,24 @@ fn drive_on<'scope>(
             && (live || tools.iter().any(|t| t.name == "send_message"));
         // Nobody waits for a word on news until they write.
         let owed = wait.as_ref().filter(|_| !deps.cancel.is_unasked());
-        let word_due = first_word.due(cfg.waiting.as_ref(), owed, may_ask);
+        // They wrote while it was on something else, such as a slow tool.
+        let waited = owed
+            .filter(|_| opened_unasked)
+            .map_or(0, |wait| now_ms.saturating_sub(wait.since_ms));
+        let waited = Duration::from_millis(waited);
+        let word_due = first_word.due(cfg.waiting.as_ref(), owed, may_ask, waited);
         let overdue = word_due.is_some_and(|due| Instant::now() >= due);
         // The step is asked for before a word that is late, so that it needn't wait for the word to
         // start. An answer to news is asked for again before it goes out, so that one waits.
-        let word_step =
-            overdue && (kept.is_some() || !first_word.had_request || deps.cancel.read_news());
-        first_word.late |= overdue && !word_step;
+        let word_step = overdue
+            && (kept.is_some()
+                || first_word.comes_alone(waited)
+                    && (!first_word.had_request || deps.cancel.read_news()));
+        first_word.late |= overdue && !word_step && first_word.comes_alone(waited);
+        let gives_way = opened_unasked
+            && may_ask
+            && !word_step
+            && cfg.waiting.as_ref().is_some_and(|w| w.who.is_some());
 
         let with_choice;
         let goes_on = cfg.goes_on.as_ref();
@@ -6480,7 +6499,12 @@ fn drive_on<'scope>(
 
         if word_step && let (Some(w), Some(wait)) = (&cfg.waiting, &wait) {
             first_word.asks(deps, cfg);
-            let ask = w.ask(deps.clock.now_ms(), wait, deps.cancel.read_news());
+            let ask = w.ask(
+                deps.clock.now_ms(),
+                wait,
+                deps.cancel.read_news(),
+                kept.is_some(),
+            );
             push_user_blocks(&mut req_messages, vec![ContentBlock::text(ask)]);
         }
 
@@ -6571,23 +6595,28 @@ fn drive_on<'scope>(
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             // A tool's own model, such as a memory search, may have left its list there.
             deps.cancel.set_models_tried(Vec::new());
-            let beside = kept.as_ref().filter(|_| word_step);
+            let first = kept.take_if(|_| !word_step);
+            let beside = kept.as_ref();
+            let asks_first = first.is_none() && (gives_way || until.is_some());
             let asking = match beside {
                 Some(first) => deps.cancel.word_beside(first.cancel()),
-                None if word_step => deps.cancel.first_request(),
+                None if word_step || asks_first => deps.cancel.first_request(),
                 None => deps.cancel.clone(),
             };
+            if gives_way && asks_first {
+                asking.gives_way();
+            }
             let beside = beside.is_some();
             stays |= word_step && first_word.late && asking.stay();
             // A panic while the word is read ends its request too.
             let _ends = word_step.then(|| EndsWith(asking.clone()));
-            let first = kept.take_if(|_| !word_step);
             promised = first.as_ref().is_some_and(|first| first.promised);
             became = first.as_ref().map(Running::became);
             let heard = match (first, until) {
                 (Some(first), _) => first.hear(until),
+                (None, _) if asking.gave_way() => Heard::Answer(Err(ModelError::Cancelled)),
                 (None, Some(until)) => {
-                    let own = deps.cancel.first_request();
+                    let own = asking.clone();
                     let heard = Running::ask(requests, deps.model, &request, own, until, !wrote);
                     if let Heard::Silence(first) = &heard {
                         first_word.beside.push(first.became());
@@ -6599,8 +6628,10 @@ fn drive_on<'scope>(
             let sent = match heard {
                 Heard::Answer(sent) => sent,
                 Heard::Silence(mut first) => {
-                    // News is asked about once more before it goes out, so that isn't kept.
-                    if held {
+                    // A word may promise what it says.
+                    deps.cancel.stays();
+                    // Somebody already waited when the news came: it is asked about on its own.
+                    if held && !opened_unasked {
                         first.let_go("first_request_let_go_read_news");
                     } else {
                         kept = Some(first);
@@ -6611,6 +6642,7 @@ fn drive_on<'scope>(
             if sent.is_err() {
                 asking.take();
             }
+            let goes_on = beside || asking.gave_way();
             let stream = match sent {
                 Ok(stream) => stream,
                 // The older model gets the blocked request as it is or not at all.
@@ -6625,7 +6657,7 @@ fn drive_on<'scope>(
                     repaired = true;
                     continue;
                 }
-                Err(error) if no_word_came(&error, beside) => break None,
+                Err(error) if no_word_came(&error, goes_on) => break None,
                 Err(err @ ModelError::Refused(_)) => return Err(err.into()),
                 Err(ModelError::RefusedForNow {
                     category,
@@ -6755,6 +6787,7 @@ fn drive_on<'scope>(
                 }
             };
             asking.take();
+            let goes_on = beside || asking.gave_way();
             match response_res {
                 Ok(resp) => {
                     if word_step {
@@ -6762,7 +6795,7 @@ fn drive_on<'scope>(
                     }
                     break Some(resp);
                 }
-                Err(error) if no_word_came(&error, beside && !shown_some) => break None,
+                Err(error) if no_word_came(&error, goes_on && !shown_some) => break None,
                 Err(err @ ModelError::Refused(_)) => return Err(err.into()),
                 // What it had begun to say isn't kept, as its docs ask.
                 Err(ModelError::RefusedForNow {
@@ -6801,7 +6834,7 @@ fn drive_on<'scope>(
                 first_word.asked(&[]);
             }
             first_word.let_go = true;
-            first_word.had_request = true;
+            first_word.had_request = word_due.is_some();
             continue;
         };
         if let Some(fence) = dctx.ownership_fence {
@@ -6836,6 +6869,7 @@ fn drive_on<'scope>(
         } else if word_step && held && (overtaken || !says_or_does(&response)) {
             answer_ended(crate::Reached::Nothing);
             first_word.asked(&[]);
+            kept = first;
             continue;
         }
         let was_kept_back = kept_back;
@@ -7358,10 +7392,11 @@ impl Drop for EndsWith {
     }
 }
 
-/// Whether a word ended with `error` while the request it was asked for `beside` goes on, which then
-/// answers instead. A model that blocked it hands the turn on to another.
-fn no_word_came(error: &ModelError, beside: bool) -> bool {
-    beside && !matches!(error, ModelError::RefusedForNow { .. })
+/// Whether a request ended with `error` and the turn `goes_on` without it: the one a word was asked
+/// for beside answers instead, or the turn asks again with what they wrote. A model that blocked it
+/// hands the turn on to another.
+fn no_word_came(error: &ModelError, goes_on: bool) -> bool {
+    goes_on && !matches!(error, ModelError::RefusedForNow { .. })
 }
 
 /// How many times a turn asks for a word before it leaves one message without it. Chosen by the
@@ -7384,7 +7419,7 @@ struct FirstWord {
     /// end, unless that step is asked a second time or its answer is ready first. Otherwise quick
     /// steps would leave them without one for as long as the work goes on.
     late: bool,
-    /// Whether the last request was let go because it became due.
+    /// Whether the last request was let go because it became due, or because they wrote.
     let_go: bool,
     /// The effort the agent chose for the step that the word went before.
     held: Option<crate::exec::Effort>,
@@ -7434,8 +7469,15 @@ impl FirstWord {
     }
 
     /// When the word is due, if one is owed and the turn `may_ask` for it now. Counted from the
-    /// first request after they wrote. A message that comes after a word is owed its own.
-    fn due(&mut self, w: Option<&Waiting>, wait: Option<&Wait>, may_ask: bool) -> Option<Instant> {
+    /// first request after they wrote, which they had then `waited` for. A message that comes after
+    /// a word is owed its own.
+    fn due(
+        &mut self,
+        w: Option<&Waiting>,
+        wait: Option<&Wait>,
+        may_ask: bool,
+        waited: Duration,
+    ) -> Option<Instant> {
         let within = w.filter(|w| w.who.is_some())?.word_within?;
         let wait = wait?;
         if wait.replied {
@@ -7445,14 +7487,26 @@ impl FirstWord {
             (self.due, self.tries, self.after) = (None, 0, wait.last_word_ms);
             (self.had_request, self.late) = (false, false);
         }
+        if !may_ask && !waited.is_zero() {
+            // Set at the next request that may ask, from how long they have waited by then.
+            return None;
+        }
         let now = Instant::now();
         let overdue = self.due.is_some_and(|due| now >= due);
         if overdue && may_ask && self.tries == 0 && !self.had_request {
             self.had_request = true;
-            self.due = None;
+            self.due = Some(now + within);
         }
-        let due = *self.due.get_or_insert_with(|| now + within);
+        let first = || now + within.saturating_sub(waited);
+        let due = *self.due.get_or_insert_with(first);
         (may_ask && self.tries < WORD_TRIES).then_some(due)
+    }
+
+    /// Whether the word may be asked for with no request beside it. One that was already due for
+    /// somebody who had `waited` when they were first read is asked for beside the request that
+    /// answers them.
+    fn comes_alone(&self, waited: Duration) -> bool {
+        waited.is_zero() || self.had_request || self.tries > 0
     }
 
     /// The effort of the next step, when it isn't the lane's. A word is asked for at the same one,
@@ -7531,15 +7585,34 @@ mod first_word_tests {
         };
         let mut word = FirstWord::default();
         let mut wait = waiting.wait;
-        let first = word.due(Some(&waiting), Some(&wait), true);
+        let first = word.due(Some(&waiting), Some(&wait), true, Duration::ZERO);
         std::thread::sleep(Duration::from_millis(2));
         // They have waited since the first of two messages.
         wait.read(1_000);
-        assert_eq!(word.due(Some(&waiting), Some(&wait), true), first);
+        assert_eq!(
+            word.due(Some(&waiting), Some(&wait), true, Duration::ZERO),
+            first
+        );
         // Both came during one step, so the turn first looks when they wait again.
         wait.wrote(2_000);
         wait.read(3_000);
-        assert!(word.due(Some(&waiting), Some(&wait), true) > first);
+        assert!(word.due(Some(&waiting), Some(&wait), true, Duration::ZERO) > first);
+    }
+
+    /// The turn was asked first whether what it had begun to say still goes.
+    #[test]
+    fn who_wrote_over_what_it_was_saying_is_owed_a_word_from_when_they_wrote() {
+        let within = Duration::from_secs(6);
+        let waiting = Waiting {
+            who: Some("Ari".into()),
+            word_within: Some(within),
+            ..Waiting::default()
+        };
+        let wait = waiting.wait;
+        let mut word = FirstWord::default();
+        let mut due = |may_ask, waited| word.due(Some(&waiting), Some(&wait), may_ask, waited);
+        assert_eq!(due(false, Duration::from_secs(1)), None);
+        assert!(due(true, Duration::from_secs(5)).unwrap() <= Instant::now() + within / 6);
     }
 
     /// What follows a slow tool is likely the answer, so it gets its chance before a word is asked
@@ -7553,12 +7626,15 @@ mod first_word_tests {
         };
         let wait = waiting.wait;
         let mut word = FirstWord::default();
-        word.due(Some(&waiting), Some(&wait), true);
+        word.due(Some(&waiting), Some(&wait), true, Duration::ZERO);
         let used_up = Some(Instant::now());
         word.due = used_up;
-        assert!(word.due(Some(&waiting), Some(&wait), true) > used_up);
+        assert!(word.due(Some(&waiting), Some(&wait), true, Duration::ZERO) > used_up);
         word.due = used_up;
-        assert_eq!(word.due(Some(&waiting), Some(&wait), true), used_up);
+        assert_eq!(
+            word.due(Some(&waiting), Some(&wait), true, Duration::ZERO),
+            used_up
+        );
     }
 }
 

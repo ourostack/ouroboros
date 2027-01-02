@@ -277,6 +277,8 @@ struct Steering {
     read_news: bool,
     /// Whether the turn has read nothing that a person wrote for it to answer.
     unasked: bool,
+    /// The request that a message lets go unless it has begun to answer.
+    gives_way: Option<Beside>,
 }
 
 impl Steering {
@@ -286,6 +288,12 @@ impl Steering {
                 .queued
                 .iter()
                 .any(|piece| piece.note_id.as_deref() == Some(id))
+    }
+
+    fn let_go(&mut self) {
+        if let Some(request) = self.gives_way.take() {
+            request.mark(GAVE_WAY, FIRST_BEGAN);
+        }
     }
 
     fn take(&mut self, count: usize) -> impl Iterator<Item = (String, Vec<ContentBlock>)> + '_ {
@@ -840,6 +848,8 @@ const FIRST_ENDED: u8 = 8;
 const WORD_STAYS: u8 = 16;
 /// The first request wrote a whole answer that goes out, so nobody needs the word.
 const FIRST_ANSWERED: u8 = 32;
+/// Somebody wrote before the first request began, so it is asked again with what they wrote.
+const GAVE_WAY: u8 = 64;
 
 impl Beside {
     fn stands(&self) -> u8 {
@@ -863,10 +873,14 @@ impl Beside {
         }
     }
 
-    /// Whether this is a word that the first request left no room for before it began.
+    /// Whether it was let go before it began: a word that the first request left no room for, or a
+    /// first request that gave way to a message.
     fn let_go(&self) -> bool {
         let now = self.stands();
-        self.is_word && now & WORD_BEGAN == 0 && now & Self::ends_a_word(now) != 0
+        match self.is_word {
+            true => now & WORD_BEGAN == 0 && now & Self::ends_a_word(now) != 0,
+            false => now & GAVE_WAY != 0,
+        }
     }
 }
 
@@ -1243,11 +1257,31 @@ impl CancelToken {
         self.0.request()?.beside.as_ref()
     }
 
-    /// This request begins to answer, with words or a call. False for a word that was let go.
+    /// Lets this first request go if they write before it begins to answer, or already did.
+    pub(crate) fn gives_way(&self) {
+        let mut steering = self.steering();
+        steering.gives_way = self.beside().cloned();
+        if steering.queued.iter().any(|piece| piece.sent_ms.is_some()) {
+            steering.let_go();
+        }
+    }
+
+    /// Whether this first request was let go because they wrote.
+    pub(crate) fn gave_way(&self) -> bool {
+        self.beside()
+            .is_some_and(|beside| !beside.is_word && beside.let_go())
+    }
+
+    /// The request that [gives way](Self::gives_way) no longer does.
+    pub(crate) fn stays(&self) {
+        self.steering().gives_way = None;
+    }
+
+    /// This request begins to answer, with words or a call. False when it was let go.
     pub fn begin(&self) -> bool {
         self.beside().is_none_or(|beside| match beside.is_word {
             true => beside.mark(WORD_BEGAN, Beside::ends_a_word(beside.stands())),
-            false => beside.mark(FIRST_BEGAN, 0),
+            false => beside.mark(FIRST_BEGAN, GAVE_WAY),
         })
     }
 
@@ -1852,6 +1886,9 @@ impl CancelToken {
             .is_some_and(|id| steering.knows(id))
         {
             return false;
+        }
+        if piece.sent_ms.is_some() {
+            steering.let_go();
         }
         steering.queued.push(piece);
         true
