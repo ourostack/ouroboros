@@ -1,0 +1,1 @@
+When your agent carries on a card that is stuck on a question for you and passes that question to one of its chats, it no longer notes that you were asked before that chat has asked you. It looks again about an hour later and notes what really happened.
