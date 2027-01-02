@@ -4325,6 +4325,7 @@ mod things_somebody_goes_on_using {
             ("Every: 2027-01-05T10:00Z", 2, true),
             ("Every: 0 0 30 2 *", 2, true),
             ("How often: 2h", 2, true),
+            ("**Next step:** None\n**Every:** 12h", 4, false),
         ] {
             let desk = Desk::new();
             let section = DAILY.replace("Every: 1d", every);
