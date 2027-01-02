@@ -25,6 +25,7 @@ mod doctor_self_healing;
 mod ends_on_panic;
 mod hatch;
 mod mcp_cli;
+mod mcp_doctor;
 mod memory_cli;
 mod no_roster;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

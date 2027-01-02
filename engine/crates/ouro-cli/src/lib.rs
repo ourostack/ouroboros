@@ -38,6 +38,7 @@ mod flight_cli;
 mod hatch;
 mod launchd_check;
 mod mcp_cli;
+mod mcp_doctor;
 mod memory;
 mod memory_cli;
 #[cfg(unix)]
@@ -1302,6 +1303,37 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 mcp call desk desk_status --agent me",
     },
     Command {
+        name: "mcp doctor",
+        aliases: &["mcp canary"],
+        summary: "Check that a coding tool can reach the agent: start its MCP server as the tool would, ask it for the agent's status and say what is broken. As `mcp canary` it also fails when the agent isn't ready or a sense isn't running",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt(
+                mcp_doctor::REQUIRE_SENSE,
+                "Also fail unless this sense is running, such as mail; may be given more than once",
+            )
+            .shown_as("sense"),
+            Flag::bool_opt(
+                "host-stall-observed",
+                "You saw the coding tool itself hang: if the agent's side works, the finding says the hang has another cause",
+            ),
+        ],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "runs_on_v1",
+            "mcp_bridge_failed",
+            "agent_not_answering",
+            "agent_not_well",
+        ],
+        example: "ouro-v2 mcp doctor --agent me",
+    },
+    Command {
         name: "friction add",
         aliases: &[],
         summary: "Record friction locally in desk/_friction/ as the agent's report_friction tool does. A maintainer is not guaranteed to receive it; the receipt says whether a worker accepted it.",
@@ -2014,6 +2046,13 @@ fn parse_command(
                 valid: vec![format!("{min} to {max}")],
             });
         }
+        // The one flag a line may give more than once.
+        let value = match flags.remove(&name) {
+            Some(Some(before)) if name == mcp_doctor::REQUIRE_SENSE => {
+                value.map(|more| format!("{before},{more}"))
+            }
+            _ => value,
+        };
         flags.insert(name, value);
     }
 
@@ -7992,6 +8031,7 @@ fn execute_for_bundle(
         "mcp list" => mcp_cli::list(&daemon, &agent),
         "mcp updates" => mcp_cli::updates(p, &daemon, &agent),
         "mcp call" => mcp_cli::call(p, &daemon),
+        "mcp doctor" => mcp_doctor::run(p, &daemon, &agent),
         "friction add" => memory_cli::friction_add(p, &daemon, &agent),
         "backup" => backup_cli::backup(p, &daemon, &agent)?,
         "backup list" => backup_cli::list(p, &daemon, &agent),
