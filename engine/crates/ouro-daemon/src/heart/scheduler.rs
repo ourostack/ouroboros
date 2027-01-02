@@ -831,9 +831,10 @@ fn build_habit_prompt(
         "[Habit: {title} (id: {habit_id})]\n\
          {cadence_line}\
          Triggered at (UTC): {}\n\n\
-         {}\n\n{TOOL_GAP_BRIEF}",
+         {}\n\n{}\n\n{TOOL_GAP_BRIEF}",
         format_iso8601_utc(now_ms),
-        body.trim()
+        body.trim(),
+        fresh_look::LOOK_FIRST
     );
     let mut req = TurnRequest::new(&format!("habit:{habit_id}"), &prompt);
     req.trust = trust;
@@ -934,7 +935,7 @@ pub(super) const REFUSED: &str = "refused-";
 
 /// How the id of a task that says a message was refused begins. It may do nothing else, so no
 /// other task tells of it.
-const REFUSAL: &str = "refusal-";
+pub(super) const REFUSAL: &str = "refusal-";
 
 /// The longest a task that tells of a lost one waits between tries that nobody heard.
 // 1 h: agent mini 2027-01-01, ouroboros#5963, soon enough after a night's outage, and few tries
@@ -1267,10 +1268,14 @@ fn build_scheduled_task_prompt(
             format_iso8601_utc(at)
         )
     });
+    let look_first = match fresh_look::offered_to(&task.id) {
+        true => format!("{}\n\n", fresh_look::LOOK_FIRST),
+        false => String::new(),
+    };
     format!(
         "{TASK_TITLE}{} (id: {}{TASK_TIME}{}\n\
          {written}{monitor}{target_line}{recent_lines}\n\
-         {}\n\n{TOOL_GAP_BRIEF}",
+         {}\n\n{look_first}{TOOL_GAP_BRIEF}",
         task.title,
         task.id,
         format_iso8601_utc(now_ms),

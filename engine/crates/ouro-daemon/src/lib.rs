@@ -6438,7 +6438,7 @@ impl Daemon {
         // Steps it saved hold their own clock. One with none, and those it starts, were last given a
         // time nobody knows, or none, so they get it at once.
         let clock = self.turn_clock(&req, 0);
-        let own = (base.clone(), clock.clone());
+        let own = (base.clone(), clock.clone(), None);
         let session = left.session.as_str();
         let tools = self.tools_with_subagents(asked, shared, &hooks, own, None, &cancel);
         let stops = self.stops();
@@ -8168,6 +8168,28 @@ impl Daemon {
         cfg
     }
 
+    /// What `first_look` runs with in the turn for `req`, or `None` where it isn't offered. Like a
+    /// handed-off job's look, it is shown no board and no card.
+    fn first_look_config(
+        &self,
+        req: &TurnRequest,
+        turn: &TurnConfig,
+        now_ms: u64,
+    ) -> Option<TurnConfig> {
+        let offered = heart::fresh_look::offered_in(&req.session)
+            && !hands_off(req)
+            && req.transport.as_deref() != Some("subagent");
+        offered.then(|| {
+            let mut bare = TurnRequest::new(&req.session, "");
+            (bare.trust, bare.lane) = (req.trust, req.lane);
+            bare.friend_id.clone_from(&req.friend_id);
+            let evidence = self.volatile_context(&bare, now_ms);
+            let mut cfg = self.subagent_turn_config(&bare, turn, &evidence);
+            cfg.remind = None;
+            cfg
+        })
+    }
+
     /// Runs one journaled turn: inbound journal, turn attempt, optional trim, the turn
     /// loop (with full built-in tools + sub-agents), then durable history.
     pub fn run_turn(&self, req: &TurnRequest, model: &dyn ModelExecutor) -> Result<TurnReport> {
@@ -9307,6 +9329,7 @@ impl Daemon {
                             (
                                 self.subagent_turn_config(req, &cfg, &evidence),
                                 self.turn_clock(req, shown_ms),
+                                self.first_look_config(req, &cfg, shown_ms),
                             ),
                             child_model,
                             &cancel,
@@ -10207,7 +10230,7 @@ impl Daemon {
         asked: AskedBy,
         shared: &Arc<SharedState>,
         hooks: &Arc<Hooks>,
-        (cfg_preview, turn_clock): (TurnConfig, ouro_core::TurnClock),
+        (cfg_preview, turn_clock, look): (TurnConfig, ouro_core::TurnClock, Option<TurnConfig>),
         child_model: Option<Arc<dyn ModelExecutor>>,
         turn: &CancelToken,
     ) -> Arc<dyn ToolExecutor> {
@@ -10238,10 +10261,22 @@ impl Daemon {
         let Some(model) = child_model else {
             return base;
         };
-        let hooks = Arc::clone(hooks);
-        let (cfg, tools) = ((cfg_preview, turn_clock), Arc::clone(&base));
-        let spawner = self.spawner(shared, hooks, cfg, model, tools, (asked, Some(turn)));
-        with_subagents(base, Arc::new(spawner))
+        let starts = |cfg: TurnConfig| {
+            let (hooks, cfg) = (Arc::clone(hooks), (cfg, turn_clock.clone()));
+            let (model, tools) = (Arc::clone(&model), Arc::clone(&base));
+            let whose = (asked.clone(), Some(turn));
+            let spawner = self.spawner(shared, hooks, cfg, model, tools, whose);
+            with_subagents(Arc::clone(&base), Arc::new(spawner))
+        };
+        let tools = starts(cfg_preview);
+        match look {
+            Some(look) => Arc::new(heart::fresh_look::FirstLook::new(
+                tools,
+                starts(look),
+                &base,
+            )),
+            None => tools,
+        }
     }
 
     /// What starts sub-agents for a turn with `cfg`, which run on `model` with `tools`. They stand
@@ -10589,6 +10624,7 @@ impl Daemon {
             (
                 self.subagent_turn_config(req, &cfg, &evidence),
                 self.turn_clock(req, evidence_ms),
+                self.first_look_config(req, &cfg, evidence_ms),
             ),
             child_model.filter(|_| !in_chat && !first_look),
             mailbox.cancel_token(),

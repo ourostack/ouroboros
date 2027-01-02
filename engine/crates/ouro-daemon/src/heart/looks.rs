@@ -619,7 +619,7 @@ pub(super) fn scan(
 }
 
 /// How the id of each such reminder begins.
-const REMINDER: &str = "wake-look-";
+pub(super) const REMINDER: &str = "wake-look-";
 
 /// Whether `session` is that of a reminder [`scan`] made. It has the chat's tools and no others,
 /// because it reads for the chat what its own turn would have read.

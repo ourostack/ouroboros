@@ -6751,3 +6751,116 @@ fn what_a_coding_tool_made_is_looked_at_each_time_it_finishes() {
     );
     assert_eq!(looks(&kit.w).len(), 2);
 }
+
+/// Makes the packing list in a scheduled task that answers in Nora's chat itself, and sends what
+/// it has read by then. `look` is who uses the list first.
+fn list_made_on_schedule(look: impl Fn() -> Reply + Send + Sync + 'static) -> World {
+    let w = world(model(move |prompt, request| {
+        if prompt.starts_with("Somebody asked for something") {
+            return look();
+        }
+        let results: Vec<String> = (request.messages.iter().flat_map(|m| &m.content))
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        Ok(match results.as_slice() {
+            [] => call(
+                "look",
+                "first_look",
+                json!({"words": TRIP, "open": [LIST], "before": "/tmp/old-list.html"}),
+            ),
+            [read] => call(
+                "send",
+                "send_message",
+                json!({"sense": "teams", "conversation_id": "conv-nora", "in_reply_to": "msg-7", "text": read}),
+            ),
+            _ => say("Told them."),
+        })
+    }));
+    let card = w.root.join("desk/trips/ferry/task.md");
+    std::fs::create_dir_all(card.parent().unwrap()).unwrap();
+    let text = "---\nschema_version: 1\nkind: task\ntrack: trips\nslug: ferry\n\
+                title: SECRET-CARD ferry\nstatus: processing\n---\n\n**Next step:** Ask Kit about the SECRET-CARD ferry packing list.\n";
+    std::fs::write(card, text).unwrap();
+    let (text, is_error) = w.tool(
+        Trust::Family,
+        "schedule_task",
+        &json!({
+            "title": "Ferry list",
+            "prompt": "SECRET-BRIEF: make the ferry packing list, for two.",
+            "in_minutes": 1,
+            "target_sense": "teams",
+            "target_conversation_id": "conv-nora",
+        }),
+    );
+    assert!(!is_error, "{text}");
+    w.clock.advance(2 * MINUTE);
+    w.settle();
+    w
+}
+
+#[test]
+fn a_scheduled_task_reads_what_a_first_look_found_before_it_tells_them() {
+    let w = list_made_on_schedule(|| Ok(say("It is for two, not four.")));
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("It is for two, not four."), "{}", sent[0]);
+
+    let all = w.model.requests();
+    let (looks, own): (Vec<_>, Vec<_>) = all
+        .iter()
+        .partition(|r| newest_prompt(r).starts_with("Somebody asked for something"));
+    let own = format!("{:?}", own[0]);
+    assert!(own.contains("SECRET-CARD"), "the task sees the card: {own}");
+    assert!(own.contains("call first_look once it is finished"), "{own}");
+    assert_eq!(looks.len(), 1);
+    let given = format!("{:?}", looks[0]);
+    for part in ["four of us", LIST, "/tmp/old-list.html"] {
+        assert!(given.contains(part), "{part}: {given}");
+    }
+    for hidden in ["SECRET-CARD", "SECRET-BRIEF"] {
+        assert!(!given.contains(hidden), "{hidden}: {given}");
+    }
+    let tools: Vec<&str> = looks[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(tools.contains(&"shell"), "{tools:?}");
+    for kept_back in ["look_up", "send_message", "first_look", "subagent_spawn"] {
+        assert!(!tools.contains(&kept_back), "{kept_back}: {tools:?}");
+    }
+}
+
+#[test]
+fn a_scheduled_task_whose_first_look_fails_hears_that_nobody_used_it() {
+    let w = list_made_on_schedule(|| Err(ModelError::Invalid("the tram site is down".into())));
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(
+        sent[0].contains("Nobody else has used it yet"),
+        "{}",
+        sent[0]
+    );
+}
+
+#[test]
+fn a_first_look_is_offered_only_to_work_that_has_none() {
+    let w = world(looked_at(made_list, |_, _| Ok(say("All there."))));
+    w.hand_off(&packing_list());
+    w.settle();
+    let mut chat = TurnRequest::new("teams:conv-nora", "How long is the ferry?");
+    chat.trust = Trust::Family;
+    chat.transport = Some("teams".into());
+    w.daemon.run_turn_arc(&chat, w.model.clone()).unwrap();
+    let requests = w.model.requests();
+    assert!(requests.len() >= 4, "job, look, wake and chat");
+    for request in requests {
+        let told = format!("{request:?}");
+        assert!(!told.contains("first_look"), "{told}");
+    }
+    let mut terminal = TurnRequest::new("cli", "How long is the ferry?");
+    terminal.trust = Trust::Family;
+    w.daemon.run_turn_arc(&terminal, w.model.clone()).unwrap();
+    let newest = w.model.requests().pop().unwrap();
+    let tool = newest.tools.iter().find(|t| t.name == "first_look");
+    assert!(tool.is_some_and(|t| !t.defer_loading), "loaded, not hidden");
+}

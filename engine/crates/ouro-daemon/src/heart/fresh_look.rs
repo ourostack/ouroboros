@@ -1,13 +1,19 @@
-//! The first look at finished work: a handed-off job that made something is opened by a turn that
-//! knows only what the person wrote, before the chat that asked hears that it is done.
+//! The first look at finished work: something made for a person is opened by somebody who knows
+//! only what the person wrote, before anyone hears that it is done.
 //!
 //! [`crate::heart::hand_off`]'s scan starts one and waits for it. It is a one-time task in a
 //! session of its own, and what it is given is all it knows: it has neither the job's brief and
 //! report nor the agent's cards, memory and other chats.
+//!
+//! A turn that does its work itself and tells the person itself, such as a scheduled task's, a
+//! habit's or one at the terminal, calls [`FirstLook`]'s tool. That look is a sub-agent given just
+//! as little.
 
+use super::{hand_off, looks, scheduler};
 use crate::hands::desk;
-use ouro_core::ToolExecutor;
-use ouro_core::subagent::NarrowedTools;
+use ouro_core::subagent::{MAX_SUBAGENT_WAIT_MS, NarrowedTools};
+use ouro_core::{CancelToken, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 const PREFIX: &str = "first-look-";
@@ -137,6 +143,174 @@ pub(super) fn seen(found: &str) -> String {
 /// What the chat is told when nobody had that look.
 pub(super) fn unseen(why: &str) -> String {
     format!("Nobody else has used it yet: {why}. Don't say that it was checked.")
+}
+
+/// Told to a scheduled task and a habit, which tell people what they did themselves.
+pub(super) const LOOK_FIRST: &str = "If you make or change something here that a person will open \
+    or use, such as a page, a file, an app or a list, call first_look once it is finished and read \
+    what comes back before you tell anyone about it. When you only answer, remind or report, leave \
+    it out.";
+
+/// Whether scheduled task `id` is told of `first_look`. What a handed-off job made has its look
+/// already, and the others only pass word on.
+pub(super) fn offered_to(id: &str) -> bool {
+    !(hand_off::is_of_one(id)
+        || id.starts_with(looks::REMINDER)
+        || id.starts_with(scheduler::REFUSAL))
+}
+
+/// Whether a turn in `session` may be offered it.
+pub(crate) fn offered_in(session: &str) -> bool {
+    session.strip_prefix("scheduled:").is_none_or(offered_to)
+}
+
+const NAME: &str = "first_look";
+
+/// Adds `first_look` to a turn's tools.
+pub(crate) struct FirstLook {
+    inner: Arc<dyn ToolExecutor>,
+    /// Starts sub-agents that are shown none of the agent's own evidence, and waits for them.
+    looks: Arc<dyn ToolExecutor>,
+    opens: Vec<String>,
+}
+
+impl FirstLook {
+    /// `base` is what both hold besides their sub-agents.
+    pub(crate) fn new(
+        inner: Arc<dyn ToolExecutor>,
+        looks: Arc<dyn ToolExecutor>,
+        base: &Arc<dyn ToolExecutor>,
+    ) -> Self {
+        let opens = tools(Arc::clone(base)).descriptors();
+        Self {
+            inner,
+            looks,
+            opens: opens.into_iter().map(|d| d.name).collect(),
+        }
+    }
+
+    fn look(&self, call: &ToolCall, ctx: &ToolContext, cancel: &CancelToken) -> ToolOutcome {
+        let words = call.input["words"].as_str().unwrap_or_default().trim();
+        let places = Places {
+            open: texts(&call.input["open"]),
+            before: texts(&call.input["before"]),
+        };
+        if words.is_empty() || places.open.is_empty() {
+            return ToolOutcome::error(
+                "`words` (what they asked for, in their words) and `open` (where the finished \
+                 thing is) are both required",
+            );
+        }
+        let task = prompt(words, &texts(&call.input["since"]), &places);
+        let ask = |tool: &str, input: Value| {
+            let call = ToolCall {
+                name: tool.into(),
+                input,
+                ..call.clone()
+            };
+            self.looks.execute_cancellable(&call, ctx, cancel)
+        };
+        let begun = ask(
+            "subagent_spawn",
+            json!({"task": task, "allowed_tools": self.opens}),
+        );
+        let id = match read(&begun) {
+            Some(begun) if !begun["id"].is_null() => begun["id"].clone(),
+            _ => return ToolOutcome::ok(unseen(&format!("no look began ({})", begun.content))),
+        };
+        let ended = ask(
+            "subagent_wait",
+            json!({"id": id, "timeout_ms": MAX_SUBAGENT_WAIT_MS}),
+        );
+        let result = read(&ended).unwrap_or_default();
+        let said = result["summary"].as_str().unwrap_or_default();
+        ToolOutcome::ok(match result["status"].as_str() {
+            Some("completed") if !said.trim().is_empty() => found(said),
+            Some("completed") => unseen("the look ended without a word"),
+            Some("running") => format!(
+                "The look goes on ({}). Call subagent_wait with id {id} and read what it found \
+                 before you tell them. Until then nobody else has used it, so don't say that it \
+                 was checked.",
+                result["note"].as_str().unwrap_or("it isn't done yet"),
+            ),
+            _ if said.is_empty() => unseen(&format!("the look failed ({})", ended.content)),
+            _ => unseen(&format!("the look didn't finish ({said})")),
+        })
+    }
+}
+
+/// What the turn that called `first_look` is told of a look that wrote `said`.
+fn found(said: &str) -> String {
+    format!(
+        "Someone who knew only what they wrote used it. This is what they found:\n{}\nRead that \
+         before you tell anyone. Where it doesn't match what they asked, or they can't open it, \
+         put it right first, or tell them yourself what doesn't match.",
+        said.trim()
+    )
+}
+
+fn read(outcome: &ToolOutcome) -> Option<Value> {
+    (!outcome.is_error)
+        .then(|| serde_json::from_str(&outcome.content).ok())
+        .flatten()
+}
+
+/// The texts in `value`, which some models give as one text instead of a list.
+fn texts(value: &Value) -> Vec<String> {
+    let all = match value {
+        Value::Array(all) => all.as_slice(),
+        one => std::slice::from_ref(one),
+    };
+    let texts = all.iter().filter_map(Value::as_str).map(str::trim);
+    texts.filter(|t| !t.is_empty()).map(Into::into).collect()
+}
+
+impl ToolExecutor for FirstLook {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let list = |about: &str| json!({"type": "array", "items": {"type": "string"}, "description": about});
+        let mut all = self.inner.descriptors();
+        all.push(ToolDescriptor::new(
+            NAME,
+            "Have somebody else use what you made before the person hears it is done. Call it once a \
+             page, file, app, list or other thing a person will open is finished, before the \
+             message that says so, and wait for what it returns: call it by itself, not beside that \
+             message. It starts someone who knows only what you pass here, opens the thing as the \
+             person would, and returns what they couldn't open, what is missing or wrong, and what \
+             was lost from an older version. It takes a few minutes. An answer, a reminder or a \
+             report needs none.",
+            json!({
+                "type": "object",
+                "required": ["words", "open"],
+                "properties": {
+                    "words": {"type": "string", "description": "What they asked for, letter for letter as they wrote it. If nobody wrote it, what the task or habit says it is for. Nothing about how you made it, or what you think of it."},
+                    "since": list("What they wrote or agreed to about it since, each in their words."),
+                    "open": list("Where they would open it: the link, the file's full path, or the app and where in it."),
+                    "before": list("Where the version it replaces can still be opened, if there is one."),
+                }
+            }),
+        ));
+        all
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        match call.name == NAME {
+            true => self.look(call, ctx, cancel),
+            false => self.inner.execute_cancellable(call, ctx, cancel),
+        }
+    }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        self.inner.why_missing(tool)
+    }
 }
 
 #[cfg(test)]
