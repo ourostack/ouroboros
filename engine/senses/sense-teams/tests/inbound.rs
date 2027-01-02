@@ -241,6 +241,12 @@ fn attachment_only_message_still_reaches_the_host() {
     let ev = r.sink.wait_events(1);
     assert_eq!(ev[0].attachments.len(), 1);
     assert_eq!(ev[0].content_blocks.len(), 1);
+    assert_eq!(ev[0].transport_meta["attachment_placeholder"], true);
+    act["id"] = json!("captioned");
+    act["text"] = json!("[attachment]");
+    post(&r, &act);
+    let ev = r.sink.wait_events(2);
+    assert_ne!(ev[1].transport_meta["attachment_placeholder"], true);
 }
 
 #[test]

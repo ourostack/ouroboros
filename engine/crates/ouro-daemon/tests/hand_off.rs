@@ -377,21 +377,62 @@ fn later_news_goes_back_to_the_thread_it_was_asked_in() {
 }
 
 #[test]
+fn an_owed_request_and_its_correction_keep_their_words_and_dates() {
+    let w = world(hands_off_with(json!({"part_of":"trips/lisbon"})));
+    lisbon(&w);
+    let arc = w.arc();
+    let first = "Compare the fares. Don't buy anything.";
+    let next = "Include the bus too.";
+    let before = ms("2026-12-26T23:59:00Z");
+    let after = before + MINUTE;
+    for (key, words, at) in [("first", first, before), ("next", next, after)] {
+        let payload = json!({"sense_id":"teams","params":{
+            "idempotency_key":key, "transport":"teams","conversation_id":"conv-nora",
+            "sender_external_id":"nora-ext","sent_at":at,
+            "content_blocks":[{"kind":"text","text":words}],
+            "transport_meta":{"message_id":key,"reply_to":{"message_id":"msg-7"}}
+        }});
+        arc.record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "teams",
+                idempotency_key: key,
+                payload: &payload,
+            },
+            at,
+        )
+        .unwrap();
+    }
+    let mut req = noras_message(next);
+    req.answers = vec!["next".into(), "first".into()];
+    w.daemon.run_turn_arc(&req, w.model.clone()).unwrap();
+    let job = arc
+        .list_scheduled_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|job| job.title.contains("Compare tram A"))
+        .unwrap();
+    let saved = arc.get_record(KIND_HAND_OFFS, &job.id).unwrap().unwrap();
+    assert_eq!(saved.body["words"], format!("{first}\n{next}"));
+    assert_eq!(
+        saved.body["on_card"]["asked"],
+        json!([[before, first], [after, next]])
+    );
+}
+
+#[test]
 fn a_taken_over_attachment_notice_is_not_the_persons_request() {
     use ouro_sense_host::host::Unfinished;
 
     for caption in [None, Some("Compare the fares. Don't buy.")] {
         let w = world(hands_off_with(json!({})));
         let key = "teams:teams:photo";
-        let blocks: Vec<_> = caption
-            .into_iter()
-            .map(|text| json!({"kind":"text","text":text}))
-            .collect();
+        let blocks = json!([{"kind":"text","text":caption.unwrap_or("[attachment]")}]);
         let left = Unfinished {
             key: key.into(),
             payload: json!({"sense_id":"teams","key":key,"params":{
                 "idempotency_key":"photo","transport":"teams","conversation_id":"conv-nora",
-                "sender_external_id":"nora-ext","sent_at":1,"transport_meta":{"message_id":"photo"},
+                "sender_external_id":"nora-ext","sent_at":1,
+                "transport_meta":{"message_id":"photo","attachment_placeholder":caption.is_none()},
                 "content_blocks":blocks,
                 "attachments":[{"handle":"file","mime":"image/png","name":"ticket.png","bytes":5}]
             }}),
@@ -2611,7 +2652,7 @@ fn three_tries_come_back_side_by_side() {
     }
 }
 
-struct Reserve;
+pub(crate) struct Reserve;
 
 impl ouro_core::ToolExecutor for Reserve {
     fn descriptors(&self) -> Vec<ouro_core::ToolDescriptor> {
@@ -4378,6 +4419,33 @@ impl World {
         let opened = requests.iter().filter(|r| !has_result(r));
         opened.filter(|r| newest_prompt(r).contains(words)).count()
     }
+}
+
+#[test]
+fn a_wake_addressed_to_the_main_chat_does_not_follow_its_last_thread() {
+    let w = fare_for(
+        "conv-oli",
+        || Ok(say("The fare is due today.")),
+        || Ok(say("No, it's dry.")),
+    );
+    w.run_on();
+    w.teams().writes(
+        "oli-ext",
+        "conv-oli",
+        "Is it raining?",
+        json!({"message_id":"rain", "reply_to":{"message_id":"weather"}}),
+    );
+    w.teams().idle();
+    w.runs_by_itself(BY_ITSELF[2], None);
+    w.run_on();
+    let sent = w.teams().sent();
+    let fare = sent
+        .iter()
+        .find(|p| p.text == "The fare is due today.")
+        .unwrap();
+    assert_eq!(fare.conversation_id, "conv-oli");
+    assert_eq!(fare.in_reply_to, None);
+    assert_eq!(fare.thread_id, None);
 }
 
 /// One of these texted somebody in the night, from outside their chat.

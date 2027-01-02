@@ -101,6 +101,29 @@ fn a_look_follows_the_answer_and_only_what_it_finds_is_sent() {
 }
 
 #[test]
+fn a_second_look_answers_the_request_not_the_message_it_quoted() {
+    let addresses = Arc::new(Mutex::new(Vec::new()));
+    let seen = addresses.clone();
+    let run = FnRunner::new(move |req: &TurnRequest, _| {
+        let to = req.reply_to.as_ref().and_then(|to| to.in_reply_to.clone());
+        seen.lock().unwrap().push(to);
+        TurnReply::Text("Checked.".into())
+    });
+    *run.look.lock().unwrap() = Some(|after| Some(format!("{LOOK}{after}")));
+    let rig = rig_with(run, |_| {});
+    let (client, _) = open(&rig);
+    let mut ask = dm("fare", "How much?");
+    ask.transport_meta = json!({"message_id":5,"reply_to":{"message_id":3}});
+    client.send_inbound(&ask).unwrap();
+    idle(&rig);
+    assert_eq!(
+        *addresses.lock().unwrap(),
+        [Some("5".to_owned()), Some("5".to_owned())]
+    );
+    client.shutdown();
+}
+
+#[test]
 fn nobody_sees_typing_while_a_look_finds_nothing() {
     let gate = Arc::<Gate>::default();
     let (run, _) = runner(&gate, || TurnReply::Rested);

@@ -309,6 +309,36 @@ fn a_slow_look_carries_on_and_the_chat_answers_meanwhile() {
 }
 
 #[test]
+fn a_call_after_approval_still_runs_as_a_chat_lookup() {
+    use ouro_core::policy::ApprovalAnswer;
+    let w = world_with(
+        |d| d.with_extra_tools(Arc::new(crate::hand_off::Reserve)),
+        |_| Ok(call("step", "reserve", json!({}))),
+    );
+    let mut req = World::asks(Trust::Family, "Reserve a seat, then check the tide.");
+    req.reply_to.as_mut().unwrap().in_reply_to = Some("pier".into());
+    w.daemon.run_turn_arc(&req, w.model.clone()).unwrap();
+    let approvals = w.daemon.approvals_snapshot().unwrap();
+    let approval = &approvals["approvals"][0];
+    let answer = ApprovalAnswer {
+        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+        digest: approval["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    w.tide.open();
+    let resumed = ScriptedModel::new(|n, _| match n {
+        0 => tide_on("Sunday"),
+        _ => Ok(say("High at nine.")),
+    });
+    w.daemon
+        .decide_approval_arc(&answer, None, ouro_mind::LaneName::Outward, resumed)
+        .unwrap();
+    assert_eq!(w.tide.calls(), 1);
+    assert!(w.tide.look.load(Ordering::SeqCst));
+}
+
+#[test]
 fn slow_looks_in_a_row_come_back_together() {
     let days = ["Friday", "Saturday", "Sunday", "Monday", "Tuesday"];
     let w = world(move |request| match results(request).len() {
