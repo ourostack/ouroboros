@@ -7258,10 +7258,9 @@ fn drive_on<'scope>(
         // It didn't know of the word, so its silence doesn't say that nothing is to come. One asked
         // anew after the word is asked once more too: they still wait for what it promised. Another
         // word isn't that answer.
-        if (promised || !word_step && std::mem::take(&mut still_owed))
-            && !says_or_does(&response)
-            && !matches!(response.stop, StopReason::MaxTokens | StopReason::WroteCall)
-        {
+        let owed = !word_step && std::mem::take(&mut still_owed);
+        let cut = matches!(response.stop, StopReason::MaxTokens | StopReason::WroteCall);
+        if (promised || owed) && !says_or_does(&response) && !cut {
             answer_ended(crate::Reached::Nothing);
             continue;
         }
@@ -7272,10 +7271,14 @@ fn drive_on<'scope>(
             // Asked again, it might send what it just chose to keep to itself.
             first_word.tries = WORD_TRIES;
         } else if word_step
-            && (held && overtaken || (held || still_owed) && !says_or_does(&response))
+            && (held && overtaken || (held || still_owed && !cut) && !says_or_does(&response))
         {
             answer_ended(crate::Reached::Nothing);
-            first_word.asked(&[]);
+            if !held && rests(&response) {
+                first_word.tries = WORD_TRIES;
+            } else {
+                first_word.asked(&[]);
+            }
             kept = first;
             continue;
         }
@@ -7440,7 +7443,7 @@ fn drive_on<'scope>(
                 let line = step_line(fallback.as_ref().map(|(to, _)| to), cfg, &mut labelled_step);
                 dctx.observer.step_end(true, line);
                 kept = first.filter(|_| more).map(Running::promise);
-                still_owed = more && kept.is_none();
+                still_owed |= more && kept.is_none();
                 continue;
             }
         }
