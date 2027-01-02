@@ -45,10 +45,10 @@ use std::time::Duration;
 
 // How often a case is played again when a model call fails, a minute later if it was a rate limit,
 // before it is listed as not counted.
-// 5: as `passing_asks` has it, #4111 2026-12-27; guess, not measured
+// 5: the trial for #6563 2027-01-02, the same as `passing_asks`; guess, not measured
 const MAX_RETRIES: u32 = 5;
 // How often one model call waits 20 s for a rate limit to pass, so the case needn't start again.
-// 12: guess, not measured
+// 12: the trial for #6563 2027-01-02, 4 min in all, as its first round lost cases to rate limits; guess, not measured
 const MAX_WAITS: u32 = 12;
 // How long one message's turns may take before a case isn't counted.
 // 10 min: as `passing_asks` has it, #4111 2026-12-27; guess, not measured
