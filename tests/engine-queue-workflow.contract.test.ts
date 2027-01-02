@@ -290,7 +290,7 @@ describe("the slices of the engine's tests", () => {
   // A step that asks for a slice its system hasn't got never runs either. Windows shares these out to stay under ten minutes.
   it.each([
     ["Format", [1], [1], [1]],
-    ["Clippy", [1], [1], [1]],
+    ["Clippy", [1], [1], []],
     ["Test the examples in the documentation", [1], [], [2]],
     ["Run the default-trust shell in a disposable AppContainer", [], [], [2]],
     ["Concurrent database opening with native locks and no disk syncs", [1], [1], [1]],
@@ -309,7 +309,7 @@ describe("the slices of the engine's tests", () => {
 })
 
 describe("the closing job of rust-v2.yml", () => {
-  const tests = ["rust", "mac-code", "install", "audit"]
+  const tests = ["rust", "mac-code", "windows-clippy", "install", "audit"]
   const text = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2.yml"), "utf8")
   const gate = text.slice(text.indexOf("\n  failed:\n"))
 
