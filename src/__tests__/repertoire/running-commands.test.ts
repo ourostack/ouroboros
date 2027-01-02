@@ -44,6 +44,8 @@ async function fresh() {
 }
 
 const alive = (pid: number) => listProcesses().some((row) => row.pid === pid && !row.ended)
+/** Waits, because the system may still be ending a process for a moment after it is killed. */
+const allGone = (pids: number[]) => vi.waitFor(() => expect(pids.filter(alive)).toEqual([]))
 
 /** Runs `source` through the shell tool, and gives the numbers it writes once it is up. */
 async function run(shell: (args: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>, name: string, more: Record<string, unknown> = {}, source = "say([process.pid])", signal?: AbortSignal) {
@@ -80,7 +82,7 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     turn.abort() // The turn ends with the process, and that must not stop it either.
     await ended
     expect(await plain.result).toContain("command-cancelled")
-    expect([...plain.pids, ...back.pids].filter(alive)).toEqual([])
+    await allGone([...plain.pids, ...back.pids])
     expect(update.pids.every(alive)).toBe(true)
     await expect(shell({ command: "touch started" })).rejects.toThrow("did not start")
     await expect(shell({ command: "touch started", background: true })).rejects.toThrow("Ouro is stopping")
@@ -92,7 +94,7 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     const deaf = `const child = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); console.log('up'); ${SLEEP}"], { stdio: ["ignore", "pipe", "ignore"] }); child.stdout.once("data", () => say([process.pid, child.pid]))`
     const { pids } = await run(shell, "back", { background: true }, deaf)
     await endCommands()
-    expect(pids.filter(alive)).toEqual([])
+    await allGone(pids)
   })
 
   it("a background command is followed after its shell has ended, until what it left running ends", async () => {
@@ -116,7 +118,7 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     await vi.waitFor(() => expect(listShellSessions({ agentName: "butler", agentRoot: home }).map(({ status }) => status)).toEqual(["exited", "exited"]))
     expect(pids.every(alive)).toBe(true)
     await endCommands()
-    expect(pids.filter(alive)).toEqual([])
+    await allGone(pids)
   })
 
   it("a background command that can't be stopped doesn't keep the process from ending", async () => {
@@ -136,7 +138,7 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     const groupOf = (pid: number) => listProcesses().find((row) => row.pid === pid)?.group
     expect(groupOf(pids[0])).toBe(groupOf(process.pid))
     await endCommands()
-    expect(pids.filter(alive)).toEqual([])
+    await allGone(pids)
   })
 
   it("a habit's command that is left alone isn't stopped with the habits either", async () => {
@@ -162,7 +164,7 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     fs.writeFileSync(path.join(folder, String(pids[0])), "another program that had this number")
     fs.writeFileSync(path.join(folder, "12.new"), "")
     await endCommands()
-    expect(pids.filter(alive)).toEqual([])
+    await allGone(pids)
     expect(fs.readdirSync(folder)).toEqual(["12.new"])
   })
 
