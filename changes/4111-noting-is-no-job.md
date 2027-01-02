@@ -1,0 +1,1 @@
+- When somebody tells your agent that something is settled or called off, the agent is now told to note it itself, instead of starting a background job just to write it down.
