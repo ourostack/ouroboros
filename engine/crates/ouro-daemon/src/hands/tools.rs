@@ -3132,7 +3132,7 @@ impl ToolExecutor for DaemonTools {
             .refusing_guests(),
             ToolDescriptor::new(
                 "sense_status",
-                "Look here before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up. The daemon's live state as JSON: who can start a turn and what each trust may do (`who_can_reach_you`), which companies and copies a chat reaches (`where_it_goes`), senses with who they let in and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, model lanes, friction backlog and `state/ouro.db` size. `not_known` lists what it can't tell: say so. Secrets are redacted; below Own trust, no paths, machines, lanes or counts.",
+                "Look here before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up. Live daemon state as JSON: who can start a turn and what each trust may do (`who_can_reach_you`), which companies and copies a chat reaches (`where_it_goes`), senses with who they let in and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, model lanes, friction backlog and `state/ouro.db` size. `not_known` lists what it can't tell: say so. Secrets are redacted; below Own trust, no paths, machines, lanes or counts.",
                 json!({
                     "type": "object",
                     "properties": {}
