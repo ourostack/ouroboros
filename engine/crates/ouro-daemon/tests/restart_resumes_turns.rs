@@ -1307,6 +1307,10 @@ impl ServerBackend for Listener {
                     _ => owed.push(event["messageId"].as_str().unwrap().to_string()),
                 }
             }
+            if let Ok(picture) = std::fs::read_to_string("picture.json") {
+                assert_eq!(args["parts"], json!(true));
+                return ToolCallResult::text(picture);
+            }
             if Path::new("quotes").exists() {
                 return ToolCallResult::text(quoted(&events).to_string());
             }
@@ -3360,6 +3364,61 @@ fn a_refused_message_is_not_quoted_by_friends_to_the_chats_next_turn() {
         "{told}"
     );
     assert!(told.contains("0s ago (\\\"what about lunch\\\")"), "{told}");
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// On 2027-01-02 a busy chat opened at 20,639 tokens with every line of friends' picture in it.
+#[test]
+fn a_turn_with_no_room_keeps_what_friends_says_cannot_wait_and_counts_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let _heard = listened(&root);
+    let parts = json!([
+        {"text": "Norm: no calls after nine."},
+        {"text": "\nSam (family)"},
+        {"text": ": likes long walks", "waits": "about", "count": 1},
+        {"text": "; keeps bees", "waits": "about", "count": 1},
+        {"text": "\nYou promised Sam the plan by noon."},
+        {"text": "\nWho is where now: Sam is at the lake", "waits": "where", "count": 1},
+    ]);
+    let text = |waits: bool| -> String {
+        let parts = parts.as_array().unwrap().iter();
+        let parts = parts.filter(|p| waits || p["waits"].is_null());
+        parts.map(|p| p["text"].as_str().unwrap()).collect()
+    };
+    let picture = json!({"text": text(true), "parts": parts});
+    std::fs::write(root.join("picture.json"), picture.to_string()).unwrap();
+    let says = ModelEvent::TextDelta(REPLY.into());
+    let ends = vec![says, ModelEvent::Stop(StopReason::EndTurn)];
+    let model = Arc::new(Ends(Some(ends), Mutex::default()));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, _outbox, clock) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+    let asked = |id: &str, words: &str| {
+        say(&sense, id, words, clock.now_ms());
+        let told = || {
+            let asked = model.1.lock().unwrap();
+            let all = asked.iter().flatten().map(Message::text);
+            all.into_iter().find(|text| text.contains(words))
+        };
+        until("the message has no turn", &root, || told().is_some());
+        assert!(host.wait_idle(PATIENCE));
+        clock.advance(2 * MIN);
+        told().unwrap()
+    };
+    let left = "- not shown, for room";
+    let seen = asked("m1", "what about lunch");
+    assert!(seen.contains(&text(true)) && !seen.contains(left), "{seen}");
+
+    let saved = root.join("state/opening.json");
+    let mut opening: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    opening["scale"] = json!(50.0);
+    std::fs::write(&saved, opening.to_string()).unwrap();
+    let seen = asked("m2", "and what about supper");
+    assert!(seen.contains(&text(false)), "{seen}");
+    assert!(!seen.contains("bees") && !seen.contains("lake"), "{seen}");
+    let count = "2 things about the people here, 1 person's whereabouts (`mcp__friends__perceive {\"room\":";
+    assert!(seen.contains(left) && seen.contains(count), "{seen}");
     sense.shutdown();
     host.shutdown();
 }

@@ -66,7 +66,8 @@ use crate::heart::scheduler::LiveHabitRunner;
 use crate::proprioception::applies::{Applies, Audience};
 use crate::proprioception::peer_board;
 use crate::proprioception::receipts;
-use crate::proprioception::related::{Desk, Shelf, Topic, cards_room};
+use crate::proprioception::related::{self, Desk, Shelf, Topic, cards_room};
+use crate::proprioception::room_left::{self, CanWait};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
@@ -102,6 +103,7 @@ use ouro_mind::context::{
     OutputCuts, SESSION_MEDIA_SCHEME, estimate_sent_tokens, replayed_schema_tokens,
     session_media_path, trim_report_with_tools,
 };
+use ouro_mind::now::{Piece, What};
 use ouro_mind::prompt::{
     TURN_CONTEXT_CLOSE, attach_turn_context, neutralize_turn_context_tags, render_turn_context,
     turn_context_of,
@@ -7537,6 +7539,11 @@ impl Daemon {
     /// with no bound friend or when nothing is known about them. It rides on the turn's user
     /// message, never in `system`.
     fn turn_evidence_at(&self, req: &TurnRequest, now_ms: u64) -> String {
+        self.turn_evidence(req, now_ms, &mut CanWait::default())
+    }
+
+    /// [`Self::turn_evidence_at`], with what of it can wait in `can_wait`.
+    fn turn_evidence(&self, req: &TurnRequest, now_ms: u64, can_wait: &mut CanWait) -> String {
         let mut evidence = self.volatile_context(req, now_ms);
         let message = req.reply_to.as_ref().and_then(|to| to.message_id.as_ref());
         if message.is_some() && !req.trust.is_guest() {
@@ -7580,8 +7587,9 @@ impl Daemon {
         }
         // Part of the agent's own turns.
         let picture = (!req.trust.is_guest()).then(|| self.social_picture(req));
-        if let Some(text) = picture.flatten() {
-            push_line(&mut evidence, &self.redactor.redact(&text));
+        if let Some(pieces) = picture.flatten() {
+            let pieces = room_left::redacted(pieces, |text| self.redactor.redact(text));
+            can_wait.push(&mut evidence, pieces);
         }
         // What other copies sent from this chat, shown only here and never to a guest.
         let sessions = [req.session.as_str(), &self.canonical_session(&req.session)];
@@ -7718,10 +7726,10 @@ impl Daemon {
     }
 
     /// friends' picture of the room this turn happened in, when the bundle runs a `friends` server.
-    fn social_picture(&self, req: &TurnRequest) -> Option<String> {
+    fn social_picture(&self, req: &TurnRequest) -> Option<Vec<Piece>> {
         let room = friends_living::room_of(req)?;
         self.tell_roster(req, &room);
-        let args = json!({ "room": room, "self": self.bundle().agent.name });
+        let args = json!({ "room": room, "self": self.bundle().agent.name, "parts": true });
         // Before the call: read after a slow one, a refused message would seem newer than its refusal.
         let now_ms = self.clock.now_ms();
         let result = self
@@ -7735,7 +7743,7 @@ impl Daemon {
         let refused = arc
             .and_then(|arc| arc.last_refusal(transport, &reply.conversation_id).ok())
             .unwrap_or(Some(now_ms));
-        friends_living::picture(&result, refused, now_ms)
+        friends_living::picture(&result, &room, refused, now_ms)
     }
 
     /// Tells friends everyone who is in the group `req` came from, so its picture has the people who
@@ -9034,6 +9042,7 @@ impl Daemon {
         let quotes = (!first_look)
             .then(|| self.quotes(req, &history, whole, preparation.notes_read()))
             .flatten();
+        let mut can_wait = CanWait::default();
         mailbox.beat();
         preparation.next(Phase::UnconfirmedSends);
         if looks {
@@ -9048,7 +9057,7 @@ impl Daemon {
         let mut evidence = if apart {
             self.volatile_context(req, shown_ms)
         } else {
-            self.turn_evidence_at(req, shown_ms)
+            self.turn_evidence(req, shown_ms, &mut can_wait)
         };
         mailbox.beat();
         // The trust the stored history is read at, for what the model is sent and what it was told.
@@ -9076,16 +9085,17 @@ impl Daemon {
             None => self.open_mailbox(req, Some(key), mailbox),
         };
         let inner_model = (!apart && req.inner_habit() && !req.trust.is_guest()).then_some(model);
-        let mut board_bytes = 0;
         if !apart && inner_model.is_none() {
             let mut board = view.board(now_ms, desk.as_ref());
             let own = |id: &str| heart::copies::same_session(id, &req.session);
             board.without_quoted(quotes.as_deref().unwrap_or_default(), own);
-            if let Some(text) = board.render() {
-                let text = self.redactor.redact_elsewhere(&text);
-                board_bytes = text.len();
-                push_line(&mut evidence, &text);
+            board.asked.clone_from(&req.message);
+            let mut lines = board.lines();
+            for line in lines.iter_mut().skip(1) {
+                line.text.insert(0, '\n');
             }
+            let hide = |text: &str| self.redactor.redact_elsewhere(text);
+            can_wait.push_board(&mut evidence, room_left::redacted(lines, hide));
         }
         cancel.beat();
         preparation.next(Phase::Tools);
@@ -9097,6 +9107,7 @@ impl Daemon {
             &history,
             cut_off.as_ref().map(|(start, _)| *start),
             &mut evidence,
+            &mut can_wait,
         ));
         let chat_history = Arc::new(chat_history::ChatHistory::new(
             history.clone(),
@@ -9338,24 +9349,48 @@ impl Daemon {
             }
         };
         let after_cards = std::mem::replace(&mut evidence, before_cards);
+        // What can wait takes the room that the rest of the turn leaves, or all it wants where no
+        // model has counted an opening yet.
+        let before_cards = evidence.len();
+        let fixed: f64 = self
+            .opening_parts(cfg.trust, &offered, (0, 0))
+            .iter()
+            .map(|p| p.2)
+            .sum();
+        let scale = nerves::opening::Opening::read(self.bundle().root())
+            .and_then(|last| last.scale_for(&cfg.model));
+        let after = after_cards.len() + late_skills(&history).len();
+        let fits = |bytes| {
+            scale.is_none_or(|scale| {
+                nerves::opening::prose_tokens(bytes) <= related::context_room(fixed, scale)
+            })
+        };
+        can_wait.hide();
+        let whole = before_cards + after;
         // A scheduled prompt that names a card gets it as it reads now.
         if let Some(desk) = &desk {
             preparation.next(Phase::DeskContext);
             let topic = Topic::opening(&message, &history);
-            let context = evidence.len() + after_cards.len() + late_skills(&history).len();
-            let context = (board_bytes, context.saturating_sub(board_bytes));
-            let others = self.opening_parts(cfg.trust, &offered, context);
-            let room = cards_room(
-                others.iter().map(|p| p.2).sum(),
-                nerves::opening::Opening::read(self.bundle().root())
-                    .and_then(|last| last.scale_for(&cfg.model)),
-            );
+            // What they show however little room there is comes first, then the sends.
+            let room = |least: f64| {
+                let least = (least * nerves::opening::PROSE_BYTES) as usize;
+                can_wait.show(What::Sent..=What::Sent, now_ms, fits, whole + least);
+                let others = can_wait.bytes(whole, now_ms);
+                cards_room(fixed + nerves::opening::prose_tokens(others), scale)
+            };
             let cards = desk.cards(&topic, &history, Some(&message), room, &self.redactor);
             push_line(&mut evidence, &cards.related.unwrap_or_default());
             push_line(&mut evidence, &cards.changed.unwrap_or_default());
             cancel.beat();
             preparation.next(Phase::Context);
         }
+        let whole = evidence.len() + after;
+        // What the cards show whatever the room can be more than the sends left for it.
+        if !fits(can_wait.bytes(whole, now_ms)) {
+            can_wait.hide();
+        }
+        can_wait.show(What::Sent..=What::Backlog, now_ms, fits, whole);
+        let board_bytes = can_wait.apply(&mut evidence, before_cards, now_ms);
         push_line(&mut evidence, after_cards.trim_start_matches('\n'));
         let turn_evidence = evidence;
         let with_late_skills = |history: &[Message]| {
@@ -10408,6 +10443,7 @@ impl Daemon {
             &history,
             Some(opened),
             &mut evidence,
+            &mut CanWait::default(),
         ));
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
