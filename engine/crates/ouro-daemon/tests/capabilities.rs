@@ -1046,6 +1046,14 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
             desc.description.len(),
             desc.description
         );
+        // A provider refuses the whole request, so every turn, over one tool with these.
+        for refused in ["oneOf", "anyOf", "allOf"] {
+            assert!(
+                desc.input_schema.get(refused).is_none(),
+                "tool `{}` has `{refused}` at the top of its schema; check it when called instead",
+                desc.name
+            );
+        }
         for banned in banned_allcaps {
             assert!(
                 !desc.description.contains(banned),

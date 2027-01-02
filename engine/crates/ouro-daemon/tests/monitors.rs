@@ -5380,10 +5380,7 @@ fn shell_says_briefly_what_a_watch_can_be_set_to_and_tune_watch_says_it_whole() 
         // A reader of `shell` alone meets every one, as a field or by name.
         assert_ne!(of(shell, key).is_object(), wake_on.contains(key), "{key}");
     }
-    assert_eq!(
-        tune.input_schema["oneOf"],
-        json!([{"required":["id"]},{"required":["ids"]}])
-    );
+    assert!(of(tune, "id").is_object() && of(tune, "ids").is_object());
     let brief = of(shell, "portable")["description"].to_string();
     for condition in [
         "just reads",

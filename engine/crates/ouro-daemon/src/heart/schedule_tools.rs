@@ -1109,7 +1109,8 @@ impl ScheduleTools {
         preview: bool,
         amend: bool,
     ) -> Result<String, String> {
-        let id = text(input, "id").ok_or("pass a watch `id` from list_scheduled_tasks")?;
+        let id = text(input, "id")
+            .ok_or("pass a watch `id`, or `ids` for several, from list_scheduled_tasks")?;
         let decision = watch_pause::decision(&self.store, ctx)?;
         if let Some(decision) = &decision {
             self.store
@@ -2085,7 +2086,7 @@ impl ToolExecutor for ScheduleTools {
                 json!({
                     "type": "object",
                     "properties": {
-                        "id": {"type": "string", "description": "Watch id, not the job id."},
+                        "id": {"type": "string", "description": "Watch id, not the job id. Give this or `ids`."},
                         "ids": {"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string"},"description":"Watch ids to pause or resume together, instead of id. All are validated before any changes. Already-paused watches retain their own pause."},
                         "pause_reason": {"type":"string","description":"Why this group is paused, in one line. Required for a group or an agent-wide stop."},
                         "pause_until": {"type":"string","description":"As for tune_habit: a future time with a zone, owner/repo#12, a GitHub URL, or permanent. Nothing resumes automatically; go-ahead reviews watches owned by an agent-wide stop even with permanent."},
@@ -2097,8 +2098,7 @@ impl ToolExecutor for ScheduleTools {
                         "target_conversation_id": {"type": "string"},
                         "portable": {"type": "boolean", "description": "Set true only if the command only reads a durable condition or history, can find changes since this watch was set when restarted from the top, and needs no files, directory or sign-in belonging to this machine. Give each event a stable, distinct matching line so replayed history is not new news. Another answer-capable, unpaused copy can then restart it after this copy has been silent for three minutes. Otherwise no command runs elsewhere: you wake once to decide. repeatable alone does not make a watch portable."},
                         "status": {"type": "string", "enum": ["restart", "paused", "watching"], "description": "`restart` stops the watch's command and runs the same command again from the top, so it loads a changed script. Matching lines the old copy printed that haven't woken you still do, the latest 20 of them. `paused` holds the watch; `watching` resumes it."}
-                    },
-                    "oneOf":[{"required":["id"]},{"required":["ids"]}]
+                    }
                 }),
             )
             .with_effect(Effect::Write, false)
