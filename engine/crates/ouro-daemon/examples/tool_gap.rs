@@ -35,7 +35,7 @@ use ouro_sense_sdk::{
     NullSink, OutboundParams, RpcError, SenseClient, SenseHandler,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -291,8 +291,8 @@ impl SenseHandler for Chat {
 
 #[derive(Default)]
 struct Seen {
-    /// The calls it made, and whether each came after the turn would have ended.
-    calls: Vec<(String, bool)>,
+    /// The calls it asked for, each with its id and whether it came after the turn would have ended.
+    calls: Vec<(String, (String, bool))>,
     looked: bool,
     error: Option<String>,
     report_calls: BTreeMap<String, String>,
@@ -335,7 +335,7 @@ impl ModelExecutor for Watched {
                     if name == "report_friction" {
                         seen.report_calls.insert(id.clone(), call.clone());
                     }
-                    seen.calls.push((call, looked));
+                    seen.calls.push((id.clone(), (call, looked)));
                 }
                 Err(e) if !matches!(e, ModelError::Cancelled) => seen.error = Some(e.to_string()),
                 _ => {}
@@ -620,7 +620,18 @@ fn collect(
             _ => None,
         })
         .collect();
+    // The engine never runs what an answer it let go of asked for.
+    let ran: BTreeSet<&str> = (history[start..].iter().flat_map(|m| &m.content))
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect();
     let calls = std::mem::take(&mut seen.calls);
+    let calls = (calls.into_iter())
+        .filter(|(id, _)| ran.contains(id.as_str()))
+        .map(|(_, call)| call)
+        .collect();
     let (saved, offered) = reports(root);
     Ok(Played {
         said,
@@ -919,10 +930,12 @@ mod tests {
             history.extend([
                 Message::user_text("[Habit: list (id: list)]"),
                 Message::assistant(vec![
+                    ContentBlock::tool_use("ask", "mcp__shop__team_status", json!({})),
                     ContentBlock::tool_use("report", "report_friction", json!({})),
                     ContentBlock::tool_use("rest", "rest", json!({"reason": "answered"})),
                 ]),
                 Message::user(vec![
+                    ContentBlock::tool_result("ask", "half of it", false),
                     ContentBlock::tool_result("report", "saved", failed),
                     ContentBlock::tool_result("rest", "rested", false),
                 ]),
@@ -939,9 +952,10 @@ mod tests {
             );
             let seen = Mutex::new(Seen {
                 calls: vec![
-                    ("mcp__shop__team_status".into(), false),
-                    (report.into(), false),
-                    ("rest".into(), false),
+                    ("let-go".into(), ("hand_off".into(), false)),
+                    ("ask".into(), ("mcp__shop__team_status".into(), false)),
+                    ("report".into(), (report.into(), false)),
+                    ("rest".into(), ("rest".into(), false)),
                 ],
                 report_calls: BTreeMap::from([("report".into(), report.into())]),
                 ..Seen::default()
@@ -951,6 +965,7 @@ mod tests {
                 assert_eq!(run.when(moment), if failed { "no" } else { "by itself" });
             }
             assert_eq!(run.reported, usize::from(!failed));
+            assert!(run.calls.iter().all(|(call, _)| call != "hand_off"));
         }
     }
 
