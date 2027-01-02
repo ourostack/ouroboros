@@ -2737,13 +2737,10 @@ pub(crate) fn partial_line(status: &Value) -> Option<String> {
     ))
 }
 
-pub(crate) fn fill_unread_locally(status: &mut Value, daemon: &Daemon) {
+pub(crate) fn fill_unread_locally(status: &mut Value, daemon: &Daemon, why: &str) {
     match daemon.status() {
         Ok(here) => fill_unread(status, &here),
         Err(error) => {
-            let why = status["state"]["read_error"]
-                .as_str()
-                .expect("partial status has a read error");
             let detail = format!("{why}. This process could not read status: {error}");
             status["state"]["read_error"] = json!(detail);
             status["state"]["retry_error"] = json!(error.to_string());
@@ -6470,8 +6467,10 @@ fn execute_for_bundle(
                     }
                     let live = matches!(reached, Reached::Live(..));
                     // This process may read for longer than the daemon, which has work to do.
-                    if live && data["state"]["read_error"].is_string() {
-                        fill_unread_locally(&mut data, &daemon);
+                    if live
+                        && let Some(why) = data["state"]["read_error"].as_str().map(str::to_owned)
+                    {
+                        fill_unread_locally(&mut data, &daemon, &why);
                     }
                     if let (Reached::Silent(..), Some(obj)) = (&reached, data.as_object_mut()) {
                         leave_live_state_unread(obj);

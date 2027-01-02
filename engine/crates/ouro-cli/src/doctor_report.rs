@@ -186,10 +186,10 @@ pub(super) fn report_with(
     let crate::LiveStatus { mut status, silent } = crate::live_status_for(daemon.bundle().root());
     // A busy daemon may have had no time to read whether it is paused.
     if let Some(status) = &mut status
-        && status["state"]["read_error"].is_string()
+        && let Some(why) = status["state"]["read_error"].as_str().map(str::to_owned)
     {
         let _budget = ouro_arc::ReadBudget::enter(ouro_arc::STATUS_READ_LIMIT, || false);
-        crate::fill_unread_locally(status, daemon);
+        crate::fill_unread_locally(status, daemon, &why);
     }
     let restarting = crate::auto_update::restarting_now(home);
     checking("its bundle, senses and stuck work", &Value::Null);
