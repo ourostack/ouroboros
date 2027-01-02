@@ -1269,6 +1269,7 @@ dependencies = [
  "ouro-mind",
  "ouro-providers",
  "ouro-sandbox",
+ "ouro-sense-host",
  "ouro-sense-sdk",
  "ouro-vault",
  "rusqlite",

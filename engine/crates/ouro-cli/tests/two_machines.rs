@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-struct Machine {
-    home: PathBuf,
-    daemon: Option<Child>,
+pub(crate) struct Machine {
+    pub(crate) home: PathBuf,
+    pub(crate) daemon: Option<Child>,
 }
 
 impl Drop for Machine {
@@ -23,7 +23,7 @@ impl Drop for Machine {
     }
 }
 
-fn wait_for<T>(what: &str, within: Duration, look: impl Fn() -> Option<T>) -> T {
+pub(crate) fn wait_for<T>(what: &str, within: Duration, look: impl Fn() -> Option<T>) -> T {
     let give_up = Instant::now() + within;
     loop {
         if let Some(found) = look() {
@@ -34,14 +34,14 @@ fn wait_for<T>(what: &str, within: Duration, look: impl Fn() -> Option<T>) -> T 
     }
 }
 
-fn git(dir: &Path, args: &[&str]) {
+pub(crate) fn git(dir: &Path, args: &[&str]) {
     let done = Command::new("git").arg("-C").arg(dir).args(args).status();
     assert!(done.unwrap().success(), "git {args:?}");
 }
 
 impl Machine {
     /// A home folder with a machine id and the agent's bundle, its habit belonging to `habits_on`.
-    fn new(world: &Path, name: &str, habits_on: &str) -> Self {
+    pub(crate) fn new(world: &Path, name: &str, habits_on: &str) -> Self {
         let home = world.join(name);
         let machine = Self { home, daemon: None };
         let root = machine.root();
@@ -83,11 +83,11 @@ impl Machine {
         machine
     }
 
-    fn root(&self) -> PathBuf {
+    pub(crate) fn root(&self) -> PathBuf {
         self.home.join("twin.ouro")
     }
 
-    fn start(&mut self) {
+    pub(crate) fn start(&mut self) {
         let daemon = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
             .args(["up", "--foreground", "--synthetic", "--bundle"])
             .arg(self.root())

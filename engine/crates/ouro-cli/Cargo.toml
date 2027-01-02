@@ -23,6 +23,7 @@ ouro-mind.workspace = true
 ouro-providers.workspace = true
 ouro-daemon.workspace = true
 ouro-mcp.workspace = true
+ouro-sense-host.workspace = true
 ouro-vault.workspace = true
 base64.workspace = true
 serde.workspace = true

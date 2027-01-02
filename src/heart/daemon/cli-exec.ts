@@ -1145,6 +1145,7 @@ const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: strin
   "presence.failover": NO_ROSTER,
   "agent.move": NO_ROSTER,
   "mailbox.handle.set": { why: "which takes a person's answer in any chat linked to their friend record. Find the record, then add the handle with ouro friend link.", run: "friend list" },
+  "friend.linkCode": { why: "which takes no link codes. Link the account itself: ouro friend link with the friend's id, a --provider and the --external-id they have there.", run: "friend list" },
   "voice.join": NO_LOCAL_AUDIO,
   "voice.leave": NO_LOCAL_AUDIO,
   "voice.status": { why: "whose voice is phone calls. This checks its number and keys.", run: "connect voice" },
@@ -1160,6 +1161,24 @@ const V1_ONLY: Partial<Record<OuroCliCommand["kind"], { why: string; run?: strin
   "shepherd.mandate.revoke": NO_SHEPHERD,
   "shepherd.reconcile": NO_SHEPHERD,
   "shepherd.maintenance": NO_SHEPHERD,
+}
+
+/** What `ouro-v2 friend` is asked for an agent on ouro-v2; null for what only this program does yet. */
+function friendLineForV2(command: FriendCliCommand): string[] | null {
+  const identity = (command: { friendId: string; provider: string; externalId: string }) => ["--friend", command.friendId, "--provider", command.provider, "--external-id", command.externalId]
+  switch (command.kind) {
+    case "friend.list": return ["friend", "list"]
+    case "friend.show": return ["friend", "show", command.friendId]
+    case "friend.create": return ["friend", "create", "--name", command.name, ...(command.trustLevel ? ["--trust", command.trustLevel] : [])]
+    case "friend.update": return ["friend", "update", command.friendId,
+      ...(command.trustLevel ? ["--trust", command.trustLevel] : []),
+      ...(command.admissionState ? ["--admission", command.admissionState] : []),
+      ...(command.initiativePolicy ? ["--initiative", command.initiativePolicy] : []),
+      ...(command.capabilityProfileId ? ["--profile", command.capabilityProfileId] : [])]
+    case "friend.link": return ["friend", "link", ...identity(command)]
+    case "friend.unlink": return ["friend", "unlink", ...identity(command)]
+    default: return null
+  }
 }
 
 /** Hands an event to an ouro-v2 agent. There an event wakes the agent only when a watch it set matches, so the answer says so. */
@@ -1257,7 +1276,7 @@ async function serveFromV2(command: Extract<ResolvedOuroCliCommand, { kind: "mcp
 
 /** Runs an ouro-v2 command on an agent that runs there, and leaves the output and exit code to ouro-v2. */
 export async function runOnV2(agent: string, name: string, args: string[], withoutIt: string, deps: OuroCliDeps, input?: string): Promise<string> {
-  const line = [name, ...args, "--bundle", agentBundleRoot(agent, deps)]
+  const line = [...name.split(" "), ...args, "--bundle", agentBundleRoot(agent, deps)]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)(name, line, ...(input === undefined ? [] : [{ input }]))
   if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, withoutIt)
@@ -10656,6 +10675,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     // Derive agent-scoped friends dir from --agent flag or link/unlink's agent field
     const agentName = ("agent" in command && command.agent) ? command.agent : undefined
     const bundlesRoot = deps.bundlesRoot ?? /* v8 ignore next -- production default @preserve */ getAgentBundlesRoot()
+    const forV2 = agentName && runsOnV2(agentName, deps) ? friendLineForV2(command) : null
+    if (agentName && forV2) return runOnV2(agentName, forV2.slice(0, 2).join(" "), forV2.slice(2), "its friends can't be read or changed", deps)
     const agentRoot = agentName ? path.join(bundlesRoot, `${agentName}.ouro`) : bundlesRoot
     const friendsDir = path.join(agentRoot, "friends")
     /* v8 ignore next -- production default: requires full identity setup @preserve */

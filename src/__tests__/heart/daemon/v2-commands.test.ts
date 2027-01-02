@@ -264,6 +264,36 @@ describe("commands ouro-v2 does", () => {
     expect(deps.runV2Command).not.toHaveBeenCalled()
   })
 
+  it.each([
+    [["friend", "list"]],
+    [["friend", "show", "f1"]],
+    [["friend", "create", "--name", "Kit"]],
+    [["friend", "create", "--name", "Kit", "--trust", "friend"]],
+    [["friend", "update", "f1", "--trust", "friend"]],
+    [["friend", "update", "f1", "--admission", "active", "--initiative", "proactive", "--profile", "p"]],
+    [["friend", "link", "--friend", "f1", "--provider", "aad", "--external-id", "x"]],
+    [["friend", "unlink", "--friend", "f1", "--provider", "aad", "--external-id", "x"]],
+  ])("has ouro-v2 do `ouro %s` for its own agent, and not for one on v1", async (args) => {
+    const bundlesRoot = home({ butler: "v1", slugger: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+    await run(...args, "--agent", "slugger")
+    const name = args.slice(0, 2).join(" ")
+    expect(deps.runV2Command.mock.calls).toEqual([[name, [...args, "--bundle", path.join(bundlesRoot, "slugger.ouro")]]])
+    expect(deps.writeStdout).not.toHaveBeenCalled()
+    await run(...args, "--agent", "butler")
+    expect(deps.runV2Command).toHaveBeenCalledOnce()
+    expect(deps.writeStdout).toHaveBeenCalledOnce()
+  })
+
+  it("takes the older word for a link, and gives no link code an ouro-v2 agent wouldn't take", async () => {
+    const bundlesRoot = home({ slugger: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+    await run("link", "slugger", "--friend", "f1", "--provider", "aad", "--external-id", "x")
+    expect(deps.runV2Command.mock.calls[0]![0]).toBe("friend link")
+    await expect(run("friend", "link", "--agent", "slugger", "--channel", "teams")).rejects.toMatchObject({ code: "runs-on-v2", message: expect.stringContaining("ouro friend list --agent slugger") })
+    expect(fs.existsSync(path.join(bundlesRoot, "slugger.ouro", "state"))).toBe(false)
+  })
+
   it("times the engine without asking for an agent", async () => {
     const { deps, run } = cli(home({ a: "v2", b: "v2" }))
     await run("time-turns", "--count", "5")

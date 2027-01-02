@@ -21,6 +21,7 @@ Each command is in one row, and the row says one of these:
 | `auth`, `models`, `senses`, `connect-messages`, `flight`, `peer-board` | In ouro-v2 | |
 | `mcp-serve`, `acp-serve`, `mcp list`, `mcp call`, `mcp updates` | In ouro-v2 | |
 | `backup`, `backup list`, `backup verify`, `bundle inspect`, `db compact`, `ax usage`, `friction add` | In ouro-v2 | |
+| `friend list`, `friend show`, `friend create`, `friend update`, `friend link`, `friend unlink`, `link` | In ouro-v2 | `link` is the older word for `friend link`. The one-time code of `friend link --channel` is v1's alone: nothing in ouro-v2 takes one. |
 | `update`, `rollback`, `undo-later`, `undo-later keep` | In ouro-v2 | |
 | `help` | In ouro-v2 | Each program lists its own commands. The Node program's list goes with it. |
 | `approve`, `promises` | In ouro-v2 | Other words for `approvals` and `obligations`. |
@@ -39,7 +40,7 @@ Each command is in one row, and the row says one of these:
 | `logs`, `logs prune` | Becomes `doctor` | Doctor says what is wrong. On a Mac the daemon's own output is in `state/daemon.log` in the agent's folder. |
 | `a2a serve`, `voice status` | Becomes `senses` | ouro-v2 runs a program of its own for each sense. |
 | `poke` | Becomes `run-turn` | ouro-v2 runs its own habits, so nothing outside wakes one. Send the agent a message instead. |
-| `ax`, `bundle`, `db`, `friction`, `memory`, `mcp` | Becomes `help` | Alone, these words list the commands under them. |
+| `ax`, `bundle`, `db`, `friction`, `friend`, `memory`, `mcp` | Becomes `help` | Alone, these words list the commands under them. |
 
 ## Still to build in the Rust program
 
@@ -56,7 +57,7 @@ Each command is in one row, and the row says one of these:
 | `mcp doctor`, `mcp canary` | To build | One command can do both. |
 | `vault`, `vault status`, `vault unlock`, `vault create`, `vault recover`, `vault replace`, `vault escrow`, `vault share` | To build | ouro-v2 already opens the agent's vault itself. What is missing is the commands. |
 | `vault config`, `vault config set`, `vault config status`, `vault item`, `vault item list`, `vault item set`, `vault item get`, `vault item status` | To build | |
-| `friend`, `friend list`, `friend show`, `friend create`, `friend update`, `friend link`, `friend unlink`, `friend merge`, `friend dedupe`, `link` | To build | `link` is the older word for `friend link`. |
+| `friend merge`, `friend dedupe` | To build | They join two records of one person. |
 | `habit`, `habit list`, `habit create` | To build | |
 | `git`, `git status`, `git install` | To build | `ouro-v2 clone` needs git, and sends people on Linux to `ouro git install` when it is missing. |
 | `sync` | To build | The agent syncs its own bundle as it runs. This does it at once, on request. |

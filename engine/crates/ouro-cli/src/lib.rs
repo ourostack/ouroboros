@@ -35,6 +35,7 @@ mod doctor_tools;
 mod early_end;
 mod first_backup;
 mod flight_cli;
+mod friend_cli;
 mod hatch;
 mod launchd_check;
 mod mcp_cli;
@@ -612,6 +613,177 @@ const COMMANDS: &[Command] = &[
             "watch_ended",
         ],
         example: "ouro-v2 flight XY123 2027-03-04 --from JFK --agent me",
+    },
+    Command {
+        name: "friend list",
+        aliases: &[],
+        summary: "List the people and agents the agent knows, each with its id, name and trust level",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+        ],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+        ],
+        example: "ouro-v2 friend list --agent me --json",
+    },
+    Command {
+        name: "friend show",
+        aliases: &[],
+        summary: "Show all the agent keeps about one friend: notes, trust and linked addresses; secrets redacted",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[Arg {
+            name: "friend-id",
+            description: "The friend's id, or a name only one friend has",
+            required: true,
+            rest: false,
+            listed_by: Some("friend list"),
+        }],
+        flags: &[
+            BUNDLE,
+            AGENT,
+        ],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "friend_not_found",
+            "friend_ambiguous",
+            "friend_unreadable",
+        ],
+        example: "ouro-v2 friend show friend-jordan",
+    },
+    Command {
+        name: "friend create",
+        aliases: &[],
+        summary: "Add a friend the agent knows, as an acquaintance unless --trust says otherwise",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_req("name", "The person's name"),
+            Flag::enum_opt("trust", friend_cli::TRUST, "How far to trust them (default: acquaintance)"),
+        ],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "friend_unnamed",
+            "friend_unwritable",
+        ],
+        example: "ouro-v2 friend create --name Jordan --trust friend",
+    },
+    Command {
+        name: "friend update",
+        aliases: &[],
+        summary: "Change how far the agent trusts a friend, whether they are let in, or whether it may write to them first. It holds from their next message, with no restart",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "friend-id",
+            description: "The friend's id, or a name only one friend has",
+            required: true,
+            rest: false,
+            listed_by: Some("friend list"),
+        }],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::enum_opt("trust", friend_cli::TRUST, "How far to trust them"),
+            Flag::enum_opt("admission", friend_cli::ADMISSION, "Whether they are let in: revoked shuts them out"),
+            Flag::enum_opt("initiative", friend_cli::INITIATIVE, "When the agent may write to them first"),
+            Flag::str_opt("profile", "The id of the capability profile they get"),
+        ],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "friend_not_found",
+            "friend_ambiguous",
+            "friend_unreadable",
+            "friend_was_reset",
+            "friend_unwritable",
+            "nothing_to_change",
+        ],
+        example: "ouro-v2 friend update friend-jordan --trust friend",
+    },
+    Command {
+        name: "friend link",
+        aliases: &["link"],
+        summary: "Say that an address on a channel is a friend's, so what comes from it is theirs",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "agent-name",
+            description: "The agent, as --agent takes it",
+            required: false,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_req("friend", "The friend's id, or a name only one friend has").shown_as("friend-id"),
+            Flag {
+                required: true,
+                ..Flag::enum_opt("provider", friend_cli::PROVIDERS, "The kind of address")
+            },
+            Flag::str_req("external-id", "Their number, address or id there"),
+        ],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "friend_not_found",
+            "friend_ambiguous",
+            "friend_unreadable",
+            "friend_unwritable",
+            "linked_to_another",
+            "no_address",
+        ],
+        example: "ouro-v2 friend link --friend friend-jordan --provider email-address --external-id jordan@example.com",
+    },
+    Command {
+        name: "friend unlink",
+        aliases: &[],
+        summary: "Take an address on a channel away from a friend, so what comes from it is no longer theirs",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "agent-name",
+            description: "The agent, as --agent takes it",
+            required: false,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_req("friend", "The friend's id, or a name only one friend has").shown_as("friend-id"),
+            Flag {
+                required: true,
+                ..Flag::enum_opt("provider", friend_cli::PROVIDERS, "The kind of address")
+            },
+            Flag::str_req("external-id", "Their number, address or id there"),
+        ],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "friend_not_found",
+            "friend_ambiguous",
+            "friend_unreadable",
+            "friend_unwritable",
+        ],
+        example: "ouro-v2 friend unlink --friend friend-jordan --provider email-address --external-id jordan@example.com",
     },
     Command {
         name: "peer-board",
@@ -2070,6 +2242,24 @@ fn parse_command(
         if let Some(session) = positional.or(alias) {
             flags.insert("show".into(), Some(session));
         }
+    }
+
+    if matches!(command.name, "friend link" | "friend unlink")
+        && let Some(agent) = args.remove("agent-name")
+    {
+        if flags
+            .get("agent")
+            .is_some_and(|a| a.as_ref() != Some(&agent))
+            || flags.contains_key("bundle")
+        {
+            return Err(Usage {
+                thing: command.name.into(),
+                problem: format!("`{agent}` and a flag both name the agent"),
+                fix: format!("leave out `{agent}`"),
+                valid: vec![command.example.to_string()],
+            });
+        }
+        flags.insert("agent".into(), Some(agent));
     }
 
     // Check required flags declared in the catalog.
@@ -6547,6 +6737,7 @@ fn execute_for_bundle(
         "cancel" => cancel_cli::run(p, &daemon),
         "flight" => flight_cli::run(p, &daemon, stdout),
         "peer-board" => peer_board_cli::run(&daemon, agent),
+        name if name.starts_with("friend ") => friend_cli::run(p, &daemon),
         #[cfg(windows)]
         "doctor" if has(p, "windows-shell") => {
             let root = daemon.bundle().root();
