@@ -377,6 +377,52 @@ fn later_news_goes_back_to_the_thread_it_was_asked_in() {
 }
 
 #[test]
+fn a_taken_over_attachment_notice_is_not_the_persons_request() {
+    use ouro_sense_host::host::Unfinished;
+
+    for caption in [None, Some("Compare the fares. Don't buy.")] {
+        let w = world(hands_off_with(json!({})));
+        let key = "teams:teams:photo";
+        let blocks: Vec<_> = caption
+            .into_iter()
+            .map(|text| json!({"kind":"text","text":text}))
+            .collect();
+        let left = Unfinished {
+            key: key.into(),
+            payload: json!({"sense_id":"teams","key":key,"params":{
+                "idempotency_key":"photo","transport":"teams","conversation_id":"conv-nora",
+                "sender_external_id":"nora-ext","sent_at":1,"transport_meta":{"message_id":"photo"},
+                "content_blocks":blocks,
+                "attachments":[{"handle":"file","mime":"image/png","name":"ticket.png","bytes":5}]
+            }}),
+            so_far: Default::default(),
+        };
+        let host = w.daemon.sense_host().unwrap();
+        assert!(host.finish_for(left, "other", "Other").unwrap());
+        w.teams().idle();
+        let mut req = noras_message("Hand off the comparison.");
+        req.answers = vec![key.into()];
+        w.daemon.run_turn_arc(&req, w.model.clone()).unwrap();
+        let arc = w.arc();
+        let tasks = arc.list_scheduled_tasks().unwrap();
+        let job = tasks
+            .iter()
+            .find(|t| t.title.contains("Compare tram A"))
+            .unwrap();
+        let saved = arc
+            .get_record(ouro_arc::KIND_HAND_OFFS, &job.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.body["words"], json!(caption));
+        assert!(!job.prompt.contains("ticket.png"));
+        assert_eq!(
+            job.prompt.contains("Compare the fares. Don't buy."),
+            caption.is_some()
+        );
+    }
+}
+
+#[test]
 fn a_recovered_voice_request_keeps_its_thread_without_quoting_the_approval() {
     let w = world(hands_off_with(json!({})));
     let arc = w.arc();
