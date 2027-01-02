@@ -1,0 +1,1 @@
+In a one-to-one chat, when your agent still owes you a first word in the middle of its work, it now starts thinking about its next step while that word is written. Before, it could start only once the word was done. When another of its sessions has brought it news, the word still goes first.

@@ -6419,7 +6419,12 @@ fn drive_on<'scope>(
         // Nobody waits for a word on news until they write.
         let owed = wait.as_ref().filter(|_| !deps.cancel.is_unasked());
         let word_due = first_word.due(cfg.waiting.as_ref(), owed, may_ask);
-        let word_step = word_due.is_some_and(|due| Instant::now() >= due);
+        let overdue = word_due.is_some_and(|due| Instant::now() >= due);
+        // The step is asked for before a word that is late, so that it needn't wait for the word to
+        // start. An answer to news is asked for again before it goes out, so that one waits.
+        let word_step =
+            overdue && (kept.is_some() || !first_word.had_request || deps.cancel.read_news());
+        first_word.late |= overdue && !word_step;
 
         let with_choice;
         let goes_on = cfg.goes_on.as_ref();
@@ -6514,6 +6519,8 @@ fn drive_on<'scope>(
         let mut repaired = false;
         // Whether this is the answer that a word said was still to come.
         let mut promised;
+        // Whether this is a word that the step beside it can't cut off.
+        let mut stays = false;
         let mut became;
         let response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
@@ -6525,6 +6532,7 @@ fn drive_on<'scope>(
                 None => deps.cancel.clone(),
             };
             let beside = beside.is_some();
+            stays |= word_step && first_word.late && asking.stay();
             // A panic while the word is read ends its request too.
             let _ends = beside.then(|| EndsWith(asking.clone()));
             let first = kept.take_if(|_| !word_step);
@@ -6734,8 +6742,11 @@ fn drive_on<'scope>(
             }
         };
         let Some(mut response) = response else {
-            // Unless the first request began to answer, a word was asked for and didn't come.
-            if word_step && (kept.as_ref()).is_some_and(|first| first.cancel().leaves_room()) {
+            // Unless the first request began in its place, a word was asked for and didn't come. A
+            // late one counts even when a second try took its place.
+            if stays
+                || word_step && (kept.as_ref()).is_some_and(|first| first.cancel().leaves_room())
+            {
                 first_word.asked(&[]);
             }
             first_word.let_go = true;
@@ -7259,6 +7270,10 @@ struct FirstWord {
     /// Whether a request has had its own time to answer since it became due. A slow tool can use
     /// up the time, and what the model says next is then likely the answer.
     had_request: bool,
+    /// Whether a step was asked for when it was already overdue. The word is then written to its
+    /// end, unless that step is asked a second time. Otherwise quick steps would leave them without
+    /// one for as long as the work goes on.
+    late: bool,
     /// Whether the last request was let go because it became due.
     let_go: bool,
     /// The effort the agent chose for the step that the word went before.
@@ -7305,7 +7320,7 @@ impl FirstWord {
         }
         if self.after != wait.last_word_ms {
             (self.due, self.tries, self.after) = (None, 0, wait.last_word_ms);
-            self.had_request = false;
+            (self.had_request, self.late) = (false, false);
         }
         let now = Instant::now();
         let overdue = self.due.is_some_and(|due| now >= due);
