@@ -80,9 +80,9 @@ class Repeating(unittest.TestCase):
         return passed, said.getvalue()
 
     def test_says_which_test_failed_by_chance_and_with_what(self):
-        # mkdir works once, so one run of the 20 fails.
+        # Only one run can make the file, so one of the 20 fails. mkdir won't do: on Ubuntu 26.04, two at once can both succeed.
         passed, said = self.repeat(
-            'case $2 in *steady) exit 0;; esac\nmkdir once 2>/dev/null || exit 0\n'
+            'case $2 in *steady) exit 0;; esac\n(set -C; : > once) 2>/dev/null || exit 0\n'
             "echo \"thread 'x' panicked at a.rs:1:\"\necho 'no reply yet'\nexit 101\n", "m::steady", "m::shaky")
         self.assertFalse(passed)
         self.assertIn("m::steady: failed 0 of 20\n", said)
