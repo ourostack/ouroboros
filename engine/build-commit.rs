@@ -12,16 +12,6 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
-    if let Some(dir) = git(&["rev-parse", "--git-dir"]) {
-        println!("cargo:rerun-if-changed={dir}/HEAD");
-    }
-    if let (Some(common), Some(branch)) = (
-        git(&["rev-parse", "--git-common-dir"]),
-        git(&["symbolic-ref", "-q", "HEAD"]),
-    ) {
-        println!("cargo:rerun-if-changed={common}/{branch}");
-        println!("cargo:rerun-if-changed={common}/packed-refs");
-    }
     println!("cargo:rerun-if-env-changed=OURO_BUILD_COMMIT");
     let commit = git(&["rev-parse", "HEAD"])
         .or_else(|| std::env::var("OURO_BUILD_COMMIT").ok())
@@ -69,18 +59,33 @@ fn lineage(commit: &str) {
             println!("cargo:rerun-if-changed={}", path.display());
         }
     }
+    let branch = git(&["symbolic-ref", "-q", "HEAD"]);
+    // Cargo builds again every time while a path it watches is missing, as `packed-refs` is in a
+    // new checkout. For a ref without its own file, the folder it would be written to says so.
     for name in [
+        "HEAD",
         "index",
         "config",
         "shallow",
         "packed-refs",
+        "reftable/tables.list",
         "refs/remotes/origin/main",
-    ] {
+    ]
+    .into_iter()
+    .chain(branch.as_deref())
+    {
         if let Some(path) = git(&["rev-parse", "--git-path", name])
             && let Some(existing) = Path::new(&path).ancestors().find(|p| p.exists())
             && (existing == Path::new(&path) || name.starts_with("refs/"))
         {
             println!("cargo:rerun-if-changed={}", existing.display());
+        }
+    }
+    // In a linked worktree the loop finds the worktree's own table, and its branches are in this one.
+    if let Some(common) = git(&["rev-parse", "--git-common-dir"]) {
+        let table = Path::new(&common).join("reftable/tables.list");
+        if table.exists() {
+            println!("cargo:rerun-if-changed={}", table.display());
         }
     }
     println!("cargo:rerun-if-env-changed=OURO_V2_VERSION");

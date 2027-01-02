@@ -6752,49 +6752,55 @@ mod machine_loss {
 }
 
 #[test]
-fn a_cut_off_run_the_notes_no_longer_reach_is_given_up_and_the_next_one_runs() {
-    // It was down for long, or next to a copy with much to do.
-    for (down, others) in [(26 * 60 * MINUTE, 0), (3 * 60 * MINUTE, 300)] {
-        let w = World::with_remote();
-        let (gone, left) = (w.start("mini"), w.start("studio"));
-        w.pass(5 * MINUTE, &[&gone, &left]);
-        let cut = w.clock.now_ms();
-        let run = format!("habit:pulse:{cut}");
-        cut_off_in(&gone.store, "habit:pulse", &run, cut);
-        drop(gone);
+fn a_run_cut_off_long_ago_is_given_up_and_the_next_one_runs() {
+    a_cut_off_run_the_notes_no_longer_reach_is_given_up(26 * 60 * MINUTE, 0);
+}
 
-        w.clock.advance(down);
-        for n in 0..others {
-            let key = format!("chat:{n}");
-            cut_off_in(&left.store, "chat", &key, w.clock.now_ms());
-        }
-        w.pass(5 * MINUTE, &[&left]);
-        let back = w.start("mini");
-        w.pass(5 * MINUTE, &[&back, &left]);
-        drop(left);
-        w.clock.advance(60 * MINUTE);
-        // A copy on its own publishes every 15 minutes.
-        w.pass(20 * MINUTE, &[&back]);
+#[test]
+fn a_run_cut_off_next_to_a_copy_with_much_to_do_is_given_up_and_the_next_one_runs() {
+    a_cut_off_run_the_notes_no_longer_reach_is_given_up(3 * 60 * MINUTE, 300);
+}
 
-        let turn = back.store.turn_attempt(&run).unwrap().unwrap();
-        assert_eq!(turn.status, ouro_arc::TurnStatus::Abandoned, "{others}");
-        assert!(turn.last_error.unwrap().contains("given up"));
-        assert_eq!(
-            back.asked("Take the pulse"),
-            1,
-            "{others}: the next one ran"
-        );
-        let doctor = w.report("mini");
-        let here = doctor
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["name"] == "mini");
-        assert_eq!(
-            here.unwrap()["given_up"],
-            json!([{"what": "habit:pulse", "due": ouro_arc::format_iso8601_utc(cut)}])
-        );
+fn a_cut_off_run_the_notes_no_longer_reach_is_given_up(down: u64, others: usize) {
+    let w = World::with_remote();
+    let (gone, left) = (w.start("mini"), w.start("studio"));
+    w.pass(5 * MINUTE, &[&gone, &left]);
+    let cut = w.clock.now_ms();
+    let run = format!("habit:pulse:{cut}");
+    cut_off_in(&gone.store, "habit:pulse", &run, cut);
+    drop(gone);
+
+    w.clock.advance(down);
+    for n in 0..others {
+        let key = format!("chat:{n}");
+        cut_off_in(&left.store, "chat", &key, w.clock.now_ms());
     }
+    w.pass(5 * MINUTE, &[&left]);
+    let back = w.start("mini");
+    w.pass(5 * MINUTE, &[&back, &left]);
+    drop(left);
+    w.clock.advance(60 * MINUTE);
+    // A copy on its own publishes every 15 minutes.
+    w.pass(20 * MINUTE, &[&back]);
+
+    let turn = back.store.turn_attempt(&run).unwrap().unwrap();
+    assert_eq!(turn.status, ouro_arc::TurnStatus::Abandoned, "{others}");
+    assert!(turn.last_error.unwrap().contains("given up"));
+    assert_eq!(
+        back.asked("Take the pulse"),
+        1,
+        "{others}: the next one ran"
+    );
+    let doctor = w.report("mini");
+    let here = doctor
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "mini");
+    assert_eq!(
+        here.unwrap()["given_up"],
+        json!([{"what": "habit:pulse", "due": ouro_arc::format_iso8601_utc(cut)}])
+    );
 }
 
 #[test]
