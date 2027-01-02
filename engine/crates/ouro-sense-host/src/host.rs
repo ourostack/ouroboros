@@ -2176,7 +2176,7 @@ pub fn looked_at(key: &str) -> Option<&str> {
 const LOOK: &str = "look";
 
 /// The turns a second look is reading, not the relay's own summary of them.
-pub fn looked_at(p: &InboundParams) -> impl Iterator<Item = &str> {
+pub fn reviewed_turns(p: &InboundParams) -> impl Iterator<Item = &str> {
     let relay = &p.transport_meta[relay::RELAY_META];
     let after = relay[LOOK].as_str();
     let also = relay["also_look"].as_array().filter(|_| after.is_some());
@@ -2189,7 +2189,7 @@ pub fn looked_at(p: &InboundParams) -> impl Iterator<Item = &str> {
 /// in the order the chat received it, not the order the review found it.
 pub fn reviewed_keys(store: &ArcStore, p: &InboundParams) -> ouro_arc::Result<Vec<String>> {
     let mut keys = BTreeMap::new();
-    for turn in looked_at(p) {
+    for turn in reviewed_turns(p) {
         if Decisions(store).decided(turn)?.is_none() {
             keys.insert(store.inbound_sequence(turn)?, turn.to_owned());
         }
@@ -6914,7 +6914,7 @@ impl Host {
             && ctx.afresh
         {
             // They may have written more, and had it answered, since this was queued.
-            let mut also: Vec<_> = looked_at(p).skip(1).map(str::to_owned).collect();
+            let mut also: Vec<_> = reviewed_turns(p).skip(1).map(str::to_owned).collect();
             let saved = also.len();
             self.on_conv(&ck, |conv| also.extend_from_slice(&conv.unlooked));
             match self.second_look(ctx, after, &mut also) {

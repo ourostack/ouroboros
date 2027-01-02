@@ -64,7 +64,7 @@ fn requests(rig: &Rig, key: &str) -> Vec<String> {
     let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
     let mut row = rig.store.find_payload(sql, &[key]).unwrap().unwrap();
     let params = serde_json::from_value(row["params"].take()).unwrap();
-    ouro_sense_host::host::looked_at(&params)
+    ouro_sense_host::host::reviewed_turns(&params)
         .map(str::to_owned)
         .collect()
 }

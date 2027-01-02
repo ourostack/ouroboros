@@ -552,7 +552,7 @@ fn a_message_that_joins_an_approved_turn_is_held_against_where_the_question_was_
             .unwrap()
             .unwrap();
         let params = serde_json::from_value(row["params"].take()).unwrap();
-        let reviewed = ouro_sense_host::host::looked_at(&params).collect::<Vec<_>>();
+        let reviewed = ouro_sense_host::host::reviewed_turns(&params).collect::<Vec<_>>();
         assert_eq!(reviewed, ["chat:chat-dm:m1", "chat:chat-dm:m3"]);
         client.shutdown();
     }
