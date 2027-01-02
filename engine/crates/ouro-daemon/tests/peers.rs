@@ -2468,17 +2468,18 @@ fn a_peer_that_keeps_restarting_is_told_of_all_the_same() {
     }
 }
 
-/// A wait began, and the daemon then restarted three times before a read found a line to settle
+/// A wait began, and the daemon then restarted several times before a read found a line to settle
 /// again. Nobody read it while it had been up for long.
 #[test]
 fn a_peer_that_stayed_up_between_two_reads_gets_a_new_wait() {
-    // How long it ran between the first two of those restarts, whether its build says which run
-    // settled, whether the line then clears, and the turns at that read and in the end.
-    for (ran, says, clears, turns) in [
-        (21, true, true, [0, 0]),
-        (21, true, false, [0, 1]),
-        (21, false, true, [1, 1]),
-        (9, true, true, [1, 1]),
+    // How long each run between those restarts was, 23 minutes in all, whether its build says which
+    // run settled, whether the line then clears, and the turns at that read and in the end.
+    let (long, short) = ([21, 2].as_slice(), [9, 9, 5].as_slice());
+    for (runs, says, clears, turns) in [
+        (long, true, true, [0, 0]),
+        (long, true, false, [0, 1]),
+        (long, false, true, [1, 1]),
+        (short, true, true, [1, 1]),
     ] {
         let peer = Restarting::new();
         if !says {
@@ -2488,14 +2489,13 @@ fn a_peer_that_stayed_up_between_two_reads_gets_a_new_wait() {
         peer.restarts();
         peer.says(&[connecting()]);
         peer.next_read();
-        peer.minutes(8);
+        peer.minutes(6);
         peer.restarts();
         peer.says(&[]);
-        peer.next_read();
-        peer.minutes(ran - 2);
-        peer.restarts();
-        peer.minutes(21 - ran + 2);
-        peer.restarts();
+        for run in runs {
+            peer.minutes(*run);
+            peer.restarts();
+        }
         peer.says(&[connecting()]);
         peer.next_read();
         let at_once = peer.told().len();
@@ -2503,7 +2503,7 @@ fn a_peer_that_stayed_up_between_two_reads_gets_a_new_wait() {
             peer.says(&[]);
         }
         peer.minutes(10);
-        let case = format!("ran {ran}, says: {says}, clears: {clears}");
+        let case = format!("runs {runs:?}, says: {says}, clears: {clears}");
         assert_eq!([at_once, peer.told().len()], turns, "{case}");
     }
 }

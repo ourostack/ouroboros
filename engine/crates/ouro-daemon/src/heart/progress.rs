@@ -37,10 +37,26 @@ pub struct Written {
     pub ticked_ms: u64,
     /// When this was written.
     pub written_ms: u64,
-    /// The start of the last run before this one that [`settled_run`] counts, or 0. An older build
-    /// doesn't write it.
+    /// The start of the last run here that reached [`SETTLES`], this one or one before it, or 0. An
+    /// older build doesn't write it.
     #[serde(default)]
     pub settled_run: u64,
+}
+
+impl Written {
+    fn settled(&self) -> bool {
+        let ran = self.written_ms.saturating_sub(self.started_at_ms);
+        ran >= SETTLES.as_millis() as u64
+    }
+}
+
+/// How long after a writing the next one comes, for a daemon up for `up_ms`: at the latest when it
+/// has been up for [`SETTLES`], so that is on disk even if it is killed right after.
+pub(crate) fn next_writing(up_ms: u64) -> Duration {
+    match SETTLES.checked_sub(Duration::from_millis(up_ms)) {
+        Some(left) if !left.is_zero() => left.min(WRITE_EVERY),
+        _ => WRITE_EVERY,
+    }
 }
 
 impl Progress {
@@ -81,14 +97,19 @@ impl Progress {
         started_at_ms: u64,
         now_ms: impl FnOnce() -> u64,
     ) -> std::io::Result<()> {
-        let now = Written {
+        let mut now = Written {
             started_at_ms,
             moves: self.moves.load(Ordering::Relaxed),
             answered_ms: self.answered_ms.load(Ordering::Acquire),
             ticked_ms: self.ticked_ms.load(Ordering::Acquire),
-            settled_run: self.settled_run.load(Ordering::Relaxed),
+            settled_run: 0,
             written_ms: now_ms(),
         };
+        // Kept from then on, so a clock set back later doesn't undo it.
+        if now.settled() {
+            self.settled_run.store(started_at_ms, Ordering::Relaxed);
+        }
+        now.settled_run = self.settled_run.load(Ordering::Relaxed);
         let (path, new) = (bundle.join(FILE), bundle.join("state/progress.json.new"));
         std::fs::write(&new, serde_json::to_vec(&now)?)?;
         std::fs::rename(new, path)
@@ -104,14 +125,12 @@ pub fn read(bundle: &Path, started_at_ms: u64) -> Option<Written> {
 }
 
 /// When the last daemon to run here for [`SETTLES`] had started, by this machine's clock: 0 when none
-/// has since the record began, and `None` when it can't be read. Each writing counts the run so far,
-/// so a daemon killed without warning counts too, to within [`WRITE_EVERY`].
+/// has since the record began, and `None` when it can't be read. An older build's record of a long
+/// run counts that run too.
 pub fn settled_run(bundle: &Path) -> Option<u64> {
     let text = std::fs::read(bundle.join(FILE)).ok()?;
     let last: Written = serde_json::from_slice(&text).ok()?;
-    let ran = last.written_ms.saturating_sub(last.started_at_ms);
-    let settled = ran >= SETTLES.as_millis() as u64;
-    Some(if settled {
+    Some(if last.settled() {
         last.started_at_ms
     } else {
         last.settled_run
@@ -159,7 +178,8 @@ mod tests {
         assert_eq!(read(dir.path(), 7), None);
     }
 
-    /// Each run writes every ten seconds and is then killed, so it says nothing on its way out.
+    /// Each run writes as the daemon does, from just after its start, and is killed on the minute, so
+    /// it says nothing on its way out.
     #[test]
     fn the_last_run_to_settle_is_known_through_the_short_runs_after_it() {
         const MINUTE: u64 = 60_000;
@@ -168,10 +188,15 @@ mod tests {
         let run = |started: u64, minutes: u64| {
             let progress = Progress::default();
             progress.carry_settled_run(dir.path());
-            for at in (0..=minutes * MINUTE).step_by(WRITE_EVERY.as_millis() as usize) {
-                let now = || started + at;
-                progress.write(dir.path(), started, now).unwrap();
+            let mut at = 3;
+            while at <= minutes * MINUTE {
+                progress
+                    .write(dir.path(), started, || started + at)
+                    .unwrap();
+                at += next_writing(at).as_millis() as u64;
             }
+            // The clock is set back, and it writes once more.
+            progress.write(dir.path(), started, || started).unwrap();
             settled_run(dir.path())
         };
         assert_eq!(settled_run(dir.path()), None);
