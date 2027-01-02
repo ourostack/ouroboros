@@ -1,0 +1,1 @@
+After an approval, a handed-off job keeps its finished result or refusal even if the scheduler has not settled yet. A separate turn's approval cannot hold back, replace or repeat that ending, including after a restart.
