@@ -159,7 +159,7 @@ impl RpcError {
             })
     }
 
-    pub fn may_have_arrived(&self) -> bool {
+    pub fn is_arrival_possible(&self) -> bool {
         (self.data.as_ref()).is_some_and(|data| data["may_have_arrived"] == true)
     }
 

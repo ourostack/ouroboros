@@ -631,7 +631,11 @@ fn note_send_check(tx: &Tx<'_>, key: &str, detail: &str, partial: bool) -> Resul
 fn can_reopen(tx: &Tx<'_>, rec: &SideEffectRecord) -> Result<bool> {
     Ok(rec.status == SideEffectStatus::Cleared
         && !rec.is_peer_send()
-        && !flag_in(tx, &format!("refused:{}", rec.idempotency_key))?)
+        && !terminal_refusal(tx, &rec.idempotency_key)?)
+}
+
+fn terminal_refusal(tx: &Tx<'_>, key: &str) -> Result<bool> {
+    flag_in(tx, &format!("refused:{key}"))
 }
 
 fn set_refused(tx: &Tx<'_>, key: &str, now_ms: u64) -> Result<()> {

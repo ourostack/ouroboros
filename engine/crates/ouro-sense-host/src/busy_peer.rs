@@ -434,7 +434,7 @@ impl Host {
                 if matches!(&error, LinkError::BeforeWrite)
                     || matches!(&error, LinkError::Rejected(e) if e.may_go_again()) =>
             {
-                let arrived = matches!(&error, LinkError::Rejected(e) if e.may_have_arrived());
+                let arrived = matches!(&error, LinkError::Rejected(e) if e.is_arrival_possible());
                 self.defer_peer(
                     &params,
                     wait.digest,
