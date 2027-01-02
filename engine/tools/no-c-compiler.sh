@@ -4,6 +4,8 @@
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) : > "$2"; shift ;;
+    -out:*) : > "${1#-out:}" ;;
+    -Fo*) : > "${1#-Fo}" ;;
     *.a) : > "$1" ;;
   esac
   shift
