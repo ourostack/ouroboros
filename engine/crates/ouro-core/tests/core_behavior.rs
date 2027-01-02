@@ -1415,6 +1415,55 @@ fn a_turn_paused_during_its_last_reply_is_not_over_and_writes_it_again_after_new
     }
 }
 
+/// The calls after the approved one run before any model is asked again, and in a turn of their
+/// own, which knows who made their step only from what the approval kept.
+#[test]
+fn an_approved_step_is_still_its_backups() {
+    #[derive(Default)]
+    struct MadeBy(Mutex<Option<String>>);
+    impl OnBackup for MadeBy {
+        fn standing_in(&self, _: &StandIn) -> Option<String> {
+            None
+        }
+        fn answered(&self, _: &str, _: AnsweredBy, _: &str) {}
+        fn step_made_by(&self, backup: Option<&str>) {
+            *self.0.lock().unwrap() = backup.map(str::to_string);
+        }
+        fn answering(&self) -> Option<String> {
+            self.0.lock().unwrap().clone()
+        }
+        fn answer_ended(&self, _: Reached) {}
+    }
+    for backup in [Some("second/small"), None] {
+        let rig = Rig::new(vec![
+            call("c1", "send_money", json!({"amount": 42})),
+            say("sent"),
+        ]);
+        let teller = Arc::new(MadeBy::default());
+        teller.step_made_by(backup);
+        let mut asked = cfg();
+        asked.on_backup = Some(BackupTeller(teller));
+        let mut history = Vec::new();
+        let message = Message::user_text("send money");
+        let TurnOutcome::AwaitingApproval(cp) =
+            run_turn(&rig.deps(), &asked, &mut history, message).unwrap()
+        else {
+            panic!("expected awaiting approval");
+        };
+        let answer = ApprovalAnswer {
+            checkpoint_id: cp.id.clone(),
+            digest: cp.digest.clone(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let teller = Arc::new(MadeBy::default());
+        let mut goes_on = cfg();
+        goes_on.on_backup = Some(BackupTeller(teller.clone()));
+        resume_turn(&rig.deps(), &goes_on, &mut history, &answer).unwrap();
+        assert_eq!(teller.answering().as_deref(), backup);
+    }
+}
+
 /// Has the commands of the turn end, and nothing else, while its first reply is on its way.
 struct EndsCommandsAsItAnswers<'a>(&'a Scripted, Arc<Pause>);
 

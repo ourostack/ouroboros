@@ -48,7 +48,7 @@ pub(crate) struct Notice {
     /// Whether this turn may mention it, settled by its first step on a backup.
     may_mention: Mutex<Option<bool>>,
     stood_in: Mutex<Option<StoodIn>>,
-    /// The backup that answered the newest step.
+    /// The backup that made the newest step.
     answering: Mutex<Option<String>>,
 }
 
@@ -133,7 +133,7 @@ impl OnBackup for Notice {
     }
 
     fn answered(&self, main: &str, by: AnsweredBy, model: &str) {
-        *lock(&self.answering) = (by != AnsweredBy::Main).then(|| model.to_string());
+        self.step_made_by((by != AnsweredBy::Main).then_some(model));
         let mut stood_in = lock(&self.stood_in);
         if by != AnsweredBy::Main {
             let wrote = by == AnsweredBy::BackupText || stood_in.as_ref().is_some_and(|s| s.wrote);
@@ -153,6 +153,10 @@ impl OnBackup for Notice {
             t.over = true;
             self.write(&told);
         }
+    }
+
+    fn step_made_by(&self, backup: Option<&str>) {
+        *lock(&self.answering) = backup.map(str::to_string);
     }
 
     fn answering(&self) -> Option<String> {
