@@ -16,9 +16,9 @@ use ouro_arc::extract_habit_status;
 use ouro_arc::{ArcStore, ScheduledTask};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    CancelToken, Clock, Effect, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
-    Trust,
+    Alive, CancelToken, Clock, Effect, ManualClock, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    ToolOutcome, Trust,
 };
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
@@ -16246,6 +16246,30 @@ mod errands {
         halfway.store(false, SeqCst);
         asked.w.pass_for_chats(5 * MINUTE, &[a, b]);
         asked.each_heard_once();
+    }
+
+    /// As the watch over stuck turns, and the person, would do it.
+    #[test]
+    fn a_turn_that_ends_while_it_waits_for_the_other_copy_tells_nobody() {
+        for closes in [false, true] {
+            let asked = stands_still_after_five();
+            let halfway = asked.taken_over_until_eight();
+            let (a, b) = (&asked.a, &asked.b);
+            let turn = a.model.hung.lock().unwrap().last().unwrap().2.clone();
+            asked.still.store(false, SeqCst);
+            let waits = || turn.alive_inside() == Alive::WaitingFor("your copy on another machine");
+            crate::patience::until("it waited for the other copy", waits);
+            if closes {
+                a.host.shutdown();
+            } else {
+                turn.abandon();
+            }
+            crate::patience::until("it waited no longer", || !waits());
+            assert_eq!(asked.w.heard.all().len(), 8);
+            halfway.store(false, SeqCst);
+            asked.w.pass_for_chats(MINUTE, &[b]);
+            asked.each_heard_once();
+        }
     }
 
     #[test]
