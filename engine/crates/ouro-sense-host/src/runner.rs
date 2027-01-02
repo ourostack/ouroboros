@@ -214,6 +214,22 @@ fn how_long_ago(now_ms: u64, at_ms: u64) -> String {
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
+/// Said after a line about a failed turn that had news of jobs which stopped, handed off at
+/// `asked_ms`: those are over, and only telling of them is tried again. `i` is who started them.
+pub(crate) fn stopped_jobs(i: &str, asked_ms: &[u64], now_ms: u64) -> String {
+    match asked_ms {
+        [] => String::new(),
+        [at] => format!(
+            " The job {i} started {} isn't running any more: it stopped before it was done.",
+            how_long_ago(now_ms, *at)
+        ),
+        many => format!(
+            " {} jobs {i} started aren't running any more: they stopped before they were done.",
+            many.len()
+        ),
+    }
+}
+
 /// What older builds say, which another agent may still run.
 const OLD_REFUSAL_REPLY: &str = "Your message was received, but the model refused the turn. The turn ended before completion. Don’t send it again.";
 
