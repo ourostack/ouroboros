@@ -11938,6 +11938,68 @@ mod approval_durability_tests {
         }
     }
 
+    /// A chat's turn can ask for its answer and for a first word at once, and both are refused.
+    #[test]
+    fn both_requests_of_a_turn_notice_a_new_sign_in() {
+        struct Refuses;
+        impl ModelExecutor for Refuses {
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                _: &CancelToken,
+            ) -> Result<ouro_core::ModelStream, ModelError> {
+                Err(ModelError::SignInRefused {
+                    provider: None,
+                    why: "revoked".into(),
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(make_test_bundle(dir.path())).unwrap();
+        daemon.serves.store(true, Ordering::SeqCst);
+        let lane = LaneName::Outward;
+        let waits = WaitsForSignIn::new(
+            &Refuses as &dyn ModelExecutor,
+            "m",
+            lane,
+            daemon.sign_ins(),
+            None,
+        );
+        let request = ModelRequest::new("outward", "m", vec![Message::user_text("hi")]);
+        let turn = CancelToken::new();
+        let refused = || {
+            let events = daemon.telemetry();
+            events
+                .iter()
+                .filter(|e| e.name == "sign_in_refused")
+                .count()
+        };
+        std::thread::scope(|s| {
+            let asked = [(); 2].map(|()| s.spawn(|| waits.complete(&request, &turn).is_ok()));
+            let patience = std::time::Duration::from_secs(20);
+            let soon = |done: &dyn Fn() -> bool| {
+                let until = std::time::Instant::now() + patience;
+                while !done() && std::time::Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                done()
+            };
+            let both_wait = soon(&|| refused() == 2);
+            {
+                let mut lanes = daemon.live_lanes.lock().unwrap();
+                let works = SuspendThenOutageModel {
+                    outage: AtomicBool::new(false),
+                };
+                *lanes = Arc::new(lanes.on_outward(Arc::new(works)));
+            }
+            let both_answer = soon(&|| asked.iter().all(|request| request.is_finished()));
+            turn.cancel();
+            assert!(both_wait);
+            assert!(both_answer, "one still waits for a sign-in it already has");
+            assert!(asked.into_iter().all(|request| request.join().unwrap()));
+        });
+    }
+
     #[test]
     fn a_later_turn_parses_only_the_cards_that_changed() {
         let dir = tempfile::tempdir().unwrap();

@@ -144,6 +144,20 @@ With 120 useful calls instead of 60, AF was run twice more on Linux at `b089c91a
 
 The final removal runs completed in 6.5 s and 7.0 s, and the restored control in 6.0 s. An earlier restored control took 25.9 s, so AF allows 120 s per turn and cancels on expiry. These are test bounds, not product limits. Both removals were confined to a throwaway source copy; none ships. The full release gate and Rust changed-line coverage remain separate from these focused results, and the rest of #3800's inventory and removal proofs remain open. The scenario was called AE in those runs; it is AF here because main already has an AE.
 
+### AJ and AK removal evidence
+
+Recorded on 2027-01-02 on Linux, from one build of production source `dd2957b75` in which a file chose what was taken out ([run](https://github.com/ourostack/ouroboros/actions/runs/53274958901)). With nothing taken out, both scenarios passed twice. None of the removals ships.
+
+| Taken out | Scenario | What failed |
+| --- | --- | --- |
+| Waiting for a sign-in: a refused one fails the turn. | AJ | All five checks of the second message. The friend got a bare "Noted." in place of the answer. |
+| `ouro-v2 auth` telling the daemon about the new sign-in. | AJ | `answered_once_signed_in`, `answered_exactly_once`, `nothing_waits_any_more`: no answer came within 30 s. |
+| Running a timer that is already late. | AK | `a_missed_timer_runs_once`, and the timer with nobody to tell never ran. |
+| Waking for a command that ended while no daemon ran. | AK | `a_missed_watch_wakes_once` alone. |
+| Ticking off a one-time task after its run. | AK | `a_missed_timer_runs_once` and `a_missed_watch_wakes_once`, because both tasks were still `active`. No second message was seen, so this shows the check on the task's state, not a repeat. |
+| Passing on missed texts oldest first. | AK | `the_texts_arrive_in_order` alone. |
+| Keeping a timer's own words to itself. | AK | `what_a_timer_says_to_itself_stays_out_of_the_chat` alone: the friend saw the note. |
+
 ## Reading the scorecard
 
 An audit of a build from before the v2 iMessage fixes, trimmed:
