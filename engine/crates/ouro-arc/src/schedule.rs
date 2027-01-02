@@ -1112,6 +1112,7 @@ pub const UNANSWERED_WAKE: &str = "unanswered-";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Written {
     pub key: String,
+    /// When they sent it, or else when it came.
     pub at_ms: u64,
     pub transport: String,
     /// Their id on the transport.
@@ -1122,21 +1123,30 @@ pub struct Written {
 }
 
 const WRITTEN_SQL: &str = "\
-SELECT idempotency_key, received_at_ms, transport,
+SELECT idempotency_key,
+       min(coalesce(nullif(CAST(json_extract(payload, '$.params.sent_at') AS INTEGER), 0),
+                    received_at_ms), received_at_ms) AS at_ms, transport,
        CAST(json_extract(payload, '$.params.sender_external_id') AS TEXT) AS sender,
        coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'),
                 json_extract(payload, '$.params.transport_meta.tenantId')),
-       transport || ':' || json_extract(payload, '$.params.conversation_id') AS chat
+       transport || ':' || json_extract(payload, '$.params.conversation_id') AS chat,
+       CAST(coalesce(json_extract(payload, '$.params.transport_meta.message_id'),
+                     json_extract(payload, '$.params.transport_meta.message_guid')) AS TEXT)
 FROM inbound_journal
-WHERE received_at_ms > ?1 AND transport NOT IN ('mcp', 'cli')
+WHERE received_at_ms > ?1 AND at_ms > ?1 AND transport NOT IN ('mcp', 'cli')
   AND sender IS NOT NULL AND chat IS NOT NULL
   AND idempotency_key NOT LIKE 'owed:%'
   AND json_type(payload, '$.params.transport_meta.relay') IS NULL
+  AND json_type(payload, '$.side_turn') IS NULL
+  AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NOT 1
+  AND coalesce(json_extract(payload, '$.params.idempotency_key'), '') NOT GLOB 'late-file:*'
   AND EXISTS (SELECT 1 FROM json_each(payload, '$.params.content_blocks') b
-      WHERE json_extract(b.value, '$.kind') = 'text' AND trim(json_extract(b.value, '$.text')) <> '')
+      WHERE json_extract(b.value, '$.kind') = 'text' AND trim(json_extract(b.value, '$.text')) NOT IN
+          ('', '[attachment]', '[attachment could not be fetched]',
+           '[a file that is still on its way]'))
   AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.value = 1
       AND f.name IN ('turn-refused:' || idempotency_key, 'peer-refused:' || idempotency_key))
-ORDER BY received_at_ms DESC, seq DESC";
+ORDER BY at_ms DESC, seq DESC";
 
 impl ArcStore {
     /// A private one-shot due on this machine now. The caller may save it in the same
@@ -2020,23 +2030,31 @@ impl ArcStore {
     }
 
     /// Each message with words in it that somebody sent the agent after `since_ms`, newest first,
-    /// without the words ([`Self::words_of`] has them). Left out is what a coding session sent over
-    /// MCP or the CLI, what the agent's own sessions handed to a chat, and what a model refused.
+    /// without the words ([`Self::words_of`] has them). One they edited is there once, as edited:
+    /// an edit is journaled again with the first wording's time. Left out is what a coding session
+    /// sent over MCP or the CLI, what the agent's own sessions handed to a chat, a file that came
+    /// after its message, and what a model refused.
     pub fn written_since(&self, since_ms: u64) -> Result<Vec<Written>> {
         let since = crate::util::to_i64(since_ms, "since_ms")?;
         self.read_transaction(|tx| {
             let mut rows = tx.conn().prepare(WRITTEN_SQL)?;
+            let mut seen = std::collections::HashSet::new();
             let written = rows.query_map([since], |r| {
-                Ok(Written {
+                let written = Written {
                     key: r.get(0)?,
                     at_ms: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
                     transport: r.get(2)?,
                     sender: r.get(3)?,
                     tenant: r.get(4)?,
                     chat: r.get(5)?,
-                })
+                };
+                let message: Option<String> = r.get(6)?;
+                let again = message.is_some_and(|id| !seen.insert((written.chat.clone(), id)));
+                Ok((!again).then_some(written))
             })?;
-            Ok(written.collect::<rusqlite::Result<_>>()?)
+            Ok(written
+                .filter_map(rusqlite::Result::transpose)
+                .collect::<rusqlite::Result<_>>()?)
         })
     }
 
@@ -2169,6 +2187,52 @@ mod tests {
         assert_eq!(saved("own"), (json!("friend"), Some(json!(true))));
         assert_eq!(saved("friend"), (json!("friend"), None));
         assert_eq!(saved("family"), (json!("family"), None));
+    }
+
+    #[test]
+    fn a_message_counts_once_from_when_it_was_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let heard = |key: &str, sent: u64, came: u64, text: &str, more: Value| {
+            let mut params = json!({"conversation_id": "c", "sender_external_id": "mum",
+                "sent_at": sent, "transport_meta": {"message_id": key},
+                "content_blocks": [{"kind": "text", "text": text}]});
+            for (name, value) in more.as_object().unwrap() {
+                params[name] = value.clone();
+            }
+            let payload = json!({"sense_id": "imessage", "params": params});
+            let event = crate::InboundEvent {
+                transport: "imessage",
+                idempotency_key: key,
+                payload: &payload,
+            };
+            store.record_inbound(&event, came).unwrap();
+        };
+        let none = json!({});
+        // Both came late, after the limit at 100 in the first of them.
+        heard("limit", 100, 500, "no calls", none.clone());
+        heard("next", 200, 501, "call me", none.clone());
+        let edit = json!({"transport_meta": {"message_id": "next", "edited": true}});
+        heard("next-edit", 200, 600, "call me!", edit);
+        let edit = json!({"transport_meta": {"message_id": "limit", "edited": true}});
+        heard("limit-edit", 100, 601, "no calls!", edit);
+        heard("photo", 300, 602, "[attachment]", none);
+        let late = json!({"idempotency_key": "late-file:limit:0"});
+        heard("late", 301, 603, "what the photo says", late);
+        let late = json!({"transport_meta": {"message_id": "limit", "late_transcript": true}});
+        heard("transcript", 302, 604, "what the voice note says", late);
+        // A sender's clock can run ahead, or say nothing.
+        heard("ahead", 9_000, 700, "soon?", json!({}));
+        heard("timeless", 0, 701, "hm", json!({}));
+
+        let written = store.written_since(100).unwrap();
+        let written: Vec<_> = written.iter().map(|w| (w.key.as_str(), w.at_ms)).collect();
+        assert_eq!(
+            written,
+            [("timeless", 701), ("ahead", 700), ("next-edit", 200)]
+        );
+        let words = store.words_of("next-edit").unwrap();
+        assert_eq!(words.as_deref(), Some("call me!"));
     }
 
     /// A database an older build made has no such index until it is opened.

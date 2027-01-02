@@ -171,7 +171,7 @@ fn a_limit_comes_with_what_the_one_who_set_it_has_written_since() {
         &format!("film was good {}", "x".repeat(400)),
     );
 
-    let seen = home.chat("pat");
+    let seen = home.sees("imessage:chat-pat", Some("owner"));
     assert!(
         seen.contains(&format!(
             "- About Mum, on 2026-12-20T14:30:00Z: \"{quiet}\""
