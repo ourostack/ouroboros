@@ -53,6 +53,19 @@ describe("a command given an agent name nobody here has", () => {
     expect(fs.readdirSync(root).sort()).toEqual(["ada.ouro", "notes", "off.ouro"])
   })
 
+  it.each([
+    ["status", ["status", "--agent", "SerpentGuide"]],
+    ["msg", ["msg", "--to", "SerpentGuide", "hi"]],
+  ])("says SerpentGuide isn't an agent to run here when ouro %s names it beside an ouro-v2 agent", async (_which, args) => {
+    fs.writeFileSync(path.join(root, "ada.ouro", "bundle-meta.json"), JSON.stringify({ engine: "rust-v2" }))
+    const deps = shell()
+    await expect(runOuroCli(args, deps)).rejects.toMatchObject({
+      code: "no-agent",
+      message: "There is no agent named SerpentGuide to run here. Agents here: ada.",
+    })
+    expect(deps.sendCommand).not.toHaveBeenCalled()
+  })
+
   it("still answers for an agent that is turned off", async () => {
     await expect(runOuroCli(["friend", "list", "--agent", "off"], shell())).resolves.toContain("no friends")
   })

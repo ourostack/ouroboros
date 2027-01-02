@@ -8675,9 +8675,6 @@ async function executeA2AClientCommand(command: A2AClientCliCommand, deps: OuroC
 /** Puts an ouro-v2 agent on a relay, or takes it off. The program reads the relay's invite from this terminal. */
 async function a2aRelay(command: Extract<A2ACliCommand, { kind: "a2a.relay" }> & { agent: string }, deps: OuroCliDeps): Promise<string> {
   const { agent, join, keyArgs } = command
-  if (!fs.existsSync(agentBundleRoot(agent, deps))) {
-    throw Object.assign(new Error(`There is no agent named ${agent} here. To see the agents here, run: ouro status`), { code: "no-agent" })
-  }
   if (!runsOnV2(agent, deps)) {
     throw Object.assign(new Error(`\`ouro a2a relay\` works for agents that run on ouro-v2, and ${agent} runs on v1, which uses no relay.`), { code: "needs-v2" })
   }
