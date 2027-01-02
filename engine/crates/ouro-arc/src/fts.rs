@@ -2582,16 +2582,7 @@ impl ArcStore {
     ) -> Result<Candidates> {
         let kinds = normalize_kinds(&options.kinds)?;
         self.read_transaction(|tx| {
-            worded_recall(
-                tx,
-                query,
-                also,
-                message,
-                &kinds,
-                CANDIDATES,
-                options,
-                keep,
-            )
+            worded_recall(tx, query, also, message, &kinds, CANDIDATES, options, keep)
         })
     }
 }
