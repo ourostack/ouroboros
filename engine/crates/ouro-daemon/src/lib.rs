@@ -329,7 +329,7 @@ const HANDS_OFF: &str = "You're the one who talks here, and whatever they write 
 
 /// Told after [`HANDS_OFF`] in a chat that doesn't stream: no call runs until the reply is whole, so
 /// an answer waits for every note and hand-off written before it or behind it (#6584).
-const ANSWER_FIRST: &str = "Nothing you write here reaches them until your whole reply is written, with every call in it. So once you know the answer to what they asked, send it by itself with send_message before you write a note, a card or a hand-off, and say in it what you'll do about the rest. Make those calls in your next reply. If one fails, tell them.";
+const ANSWER_FIRST: &str = "Nothing you write here reaches them until your whole reply is written, with every call in it. So once you know the answer to a question of theirs, send it by itself with send_message before you write a note, a card or a hand-off, and say in it what you'll do about the rest. Make those calls in your next reply. If one fails, tell them. When all you'd say is that you're on it, send that in the same reply as the hand_off, after it.";
 
 /// Told after [`HANDS_OFF`] in a Family turn, whose job can write the psyche. [`HANDS_OFF`] speaks
 /// only of what the person wants done, so agents said they couldn't change it there and left it.
