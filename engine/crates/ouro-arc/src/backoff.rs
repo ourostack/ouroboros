@@ -372,6 +372,27 @@ impl ArcStore {
             .transpose()
     }
 
+    /// The payloads whose key starts with `prefix` and that hold `value` at `path`, by key.
+    pub fn side_effect_payloads_with(
+        &self,
+        prefix: &str,
+        path: &str,
+        value: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let raw: Vec<String> = self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT payload FROM side_effect_payloads \
+                 WHERE idempotency_key >= ?1 AND idempotency_key < ?1 || char(1114111) \
+                 AND json_extract(payload, ?2) = ?3 ORDER BY idempotency_key",
+            )?;
+            let rows = stmt.query_map(params![prefix, path, value], |r| r.get(0))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })?;
+        raw.iter()
+            .map(|s| serde_json::from_str(s).map_err(Into::into))
+            .collect()
+    }
+
     /// Reads both the stored payload and its atomically paired write-once classification
     /// (`Approval`, `NonApproval`, or `LegacyUnknown`) from `side_effect_payloads` in one lookup.
     pub fn side_effect_payload_with_approval(
