@@ -5716,6 +5716,31 @@ fn notes_git_cannot_list_are_not_taken_for_none() {
     assert_eq!(had.unread.as_deref(), Some(why), "{had:?}");
 }
 
+/// `ouro up` is followed at once by commands that look at the notes, while git still makes the place
+/// they are kept in.
+#[test]
+fn a_place_for_notes_git_has_not_finished_is_not_unreadable() {
+    let w = World::with_remote();
+    let b = w.start("studio");
+    let config = w.root("studio").join(".git/config");
+    let whole = std::fs::read(&config).unwrap();
+    // Git stops before it has made anything.
+    std::fs::write(&config, "[damaged").unwrap();
+    b.copies.beat();
+    std::fs::write(&config, whole).unwrap();
+    let place = w.place("studio", "studio", "host-studio");
+    let report = report_at(&place, w.clock.now_ms());
+    assert!(report["unread"].is_null(), "{report}");
+
+    w.clock.advance(MINUTE);
+    b.copies.beat();
+    w.start("mini").copies.beat();
+    let mini = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&mini, w.clock.now_ms());
+    assert!(found.unread.is_none(), "{found:?}");
+    assert!(w.root("studio").join("state/copies.git/HEAD").exists());
+}
+
 /// The network may come up between the first look at the notes and this copy's own.
 #[test]
 fn a_first_note_waits_until_the_last_one_was_read() {

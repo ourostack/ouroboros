@@ -1392,11 +1392,21 @@ impl Copies {
         // The key must never reach git.
         ouro_arc::assert_state_ignored(&self.place.bundle).map_err(|e| e.to_string())?;
         let repo = self.place.repo();
-        if !repo.join("HEAD").exists() {
-            std::fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
-            self.git(&["init", "-q", "--bare"], None)?;
+        if repo.join("HEAD").exists() {
+            return Ok(());
         }
-        Ok(())
+        if repo.exists() {
+            return self.git(&["init", "-q", "--bare"], None).map(drop);
+        }
+        // Made beside its place and moved there whole: to another process that looks meanwhile, a
+        // folder git hasn't finished is notes that can't be read.
+        let making = repo.with_extension("git.new");
+        if making.exists() {
+            std::fs::remove_dir_all(&making).map_err(|e| e.to_string())?;
+        }
+        std::fs::create_dir_all(&making).map_err(|e| e.to_string())?;
+        self.git_at(&making, &["init", "-q", "--bare"], None, &self.stop)?;
+        std::fs::rename(&making, &repo).map_err(|e| e.to_string())
     }
 
     /// The address to commit under, or why git couldn't say. One that was found is kept, so that not
