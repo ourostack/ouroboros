@@ -2098,7 +2098,12 @@ fn check_confirming(
                 if ssh.get() == Some(&None)
                     && !sense_alone
                     && (no_connection(why)
-                        || matches!(peer.host.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
+                        || url::Url::parse(&peer.card_url).is_ok_and(|url| match url.host() {
+                            Some(url::Host::Domain(host)) => host == "localhost",
+                            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                            None => false,
+                        }))
                     && *is_offline.get_or_init(offline)
                 {
                     *seen = previous;
