@@ -1998,7 +1998,8 @@ impl CancelToken {
         self.steering().misses_words
     }
 
-    pub(crate) fn refuse_pictures(&self) {
+    /// Says that the provider didn't take every picture of a request, so none counts as seen.
+    pub fn refuse_pictures(&self) {
         self.steering().pictures_refused = true;
     }
 

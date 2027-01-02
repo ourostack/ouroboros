@@ -1,0 +1,1 @@
+- A yes no longer runs a call past a picture the model never got. When a model provider turned a picture down, or took a request only without it because it was too big, a yes could still count that picture as read. The agent now asks again first.
