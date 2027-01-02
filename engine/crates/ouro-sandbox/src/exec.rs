@@ -386,6 +386,7 @@ pub(crate) fn run_until(
         #[cfg(windows)]
         deadline,
     )?;
+    cancel.acted();
     #[cfg(windows)]
     let mut foreground = foreground;
     let ended = Arc::new(AtomicBool::new(false));

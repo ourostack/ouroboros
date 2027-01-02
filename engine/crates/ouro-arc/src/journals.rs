@@ -722,8 +722,9 @@ impl ArcStore {
             if inserted == 1 {
                 let seq: i64 = c.last_insert_rowid();
                 c.execute(
-                    "INSERT INTO turn_attempts (inbound_key, attempts, status, generation, machine_id) \
-                     VALUES (?1, 0, 'pending', 1, ?2)",
+                    "INSERT INTO turn_attempts \
+                     (inbound_key, attempts, status, generation, machine_id, activity_tracked) \
+                     VALUES (?1, 0, 'pending', 1, ?2, 1)",
                     params![ev.idempotency_key, remembered(tx)?],
                 )?;
                 if let Some((run, send)) = reminder {
@@ -3963,7 +3964,8 @@ fn set_turn(
 ) -> Result<()> {
     tx.conn().execute(
         "UPDATE turn_attempts SET status = ?1, attempts = ?2, \
-         outcome = CASE WHEN ?1 = 'completed' THEN coalesce(outcome, 'rested') ELSE outcome END, \
+         outcome = CASE WHEN ?1 = 'completed' AND activity_tracked \
+                   THEN coalesce(outcome, 'rested') ELSE outcome END, \
          last_started_ms = COALESCE(?3, last_started_ms), \
          last_error = CASE WHEN ?3 IS NULL THEN COALESCE(?4, last_error) END, \
          machine_id = CASE WHEN ?3 IS NULL THEN machine_id ELSE ?6 END, \

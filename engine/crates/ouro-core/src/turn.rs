@@ -8281,7 +8281,7 @@ fn execute_group(
                         ))
                     })
                 };
-                if !out.is_error && writes.contains(&member.call.name) {
+                if !out.activity_tracked && !out.is_error && writes.contains(&member.call.name) {
                     cancel.acted();
                 }
                 cancel.beat();
@@ -8504,6 +8504,7 @@ pub fn after_tool(
         not_run,
         mut media,
         words,
+        activity_tracked,
     } = out;
     let mut from = words.source(None).map(|from| redactor.redact(from));
     let mut content = redactor.redact(&content);
@@ -8532,6 +8533,7 @@ pub fn after_tool(
         not_run,
         media,
         words: crate::outside::Words::Own,
+        activity_tracked,
     }
 }
 
