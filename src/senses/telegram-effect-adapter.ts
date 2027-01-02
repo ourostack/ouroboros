@@ -473,24 +473,40 @@ export async function executeTelegramEffect(
       store.write(artifact)
       throw new Error("Telegram effect has an indeterminate part after an interrupted send and cannot be retried blindly")
     }
-    const authorization = await reauthorize(artifact)
-    if (!authorization.allowed) throw new Error(`Telegram effect authorization denied: ${authorization.reason}`)
-    if (Date.parse(authorization.expiresAt) <= Date.now()) throw new Error("Telegram effect authorization expired")
-    if (!/^[1-9][0-9]*$/u.test(authorization.transport.chatId)) throw new Error("Telegram effect authorization returned an invalid transport route")
-    if (artifact.target.kind === "admission_gate" && authorization.transport.chatId !== artifact.target.chatId) throw new Error("Telegram admission transport route changed")
-    artifact.authorizationReceiptId = authorization.receiptId
-    artifact.authorizationExpiresAt = authorization.expiresAt
+    const authorize = async (): Promise<Extract<TelegramEffectAuthorization, { allowed: true }>> => {
+      const authorization = await reauthorize(artifact)
+      if (!authorization.allowed) throw new Error(`Telegram effect authorization denied: ${authorization.reason}`)
+      if (Date.parse(authorization.expiresAt) <= Date.now()) throw new Error("Telegram effect authorization expired")
+      if (!/^[1-9][0-9]*$/u.test(authorization.transport.chatId)) throw new Error("Telegram effect authorization returned an invalid transport route")
+      if (artifact.target.kind === "admission_gate" && authorization.transport.chatId !== artifact.target.chatId) throw new Error("Telegram admission transport route changed")
+      artifact.authorizationReceiptId = authorization.receiptId
+      artifact.authorizationExpiresAt = authorization.expiresAt
+      return authorization
+    }
     for (const part of artifact.parts) {
       if (part.state === "accepted" || part.state === "session_recorded") continue
       if (signal?.aborted) throw signal.reason
+      const authorization = await authorize()
       const attemptingAt = new Date().toISOString()
       part.state = "attempting"
       part.attempts = (part.attempts ?? 0) + 1
       part.updatedAt = attemptingAt
       artifact.updatedAt = attemptingAt
       store.write(artifact)
+      let firstRequest = true
+      let requestStarted = false
+      const authorizedApi: TelegramBotApi = {
+        stop: () => api.stop(),
+        request: async (method, body, requestSignal) => {
+          requestStarted = false
+          const current = firstRequest ? authorization : await authorize()
+          firstRequest = false
+          requestStarted = true
+          return api.request(method, body.chat_id === undefined ? body : { ...body, chat_id: current.transport.chatId }, requestSignal)
+        },
+      }
       try {
-        const messageId = await executePart(api, artifact, part, authorization.transport.chatId, signal)
+        const messageId = await executePart(authorizedApi, artifact, part, authorization.transport.chatId, signal)
         part.state = "accepted"
         if (messageId !== undefined) part.messageId = messageId
         part.acceptedAt = new Date().toISOString()
@@ -498,7 +514,7 @@ export async function executeTelegramEffect(
         artifact.updatedAt = part.updatedAt
         store.write(artifact)
       } catch (error) {
-        const safelyRetryable = artifact.effect.kind === "edit" || artifact.effect.kind === "callback_ack"
+        const safelyRetryable = !requestStarted || artifact.effect.kind === "edit" || artifact.effect.kind === "callback_ack"
           || (error instanceof TelegramApiError && error.errorCode !== null)
         part.state = safelyRetryable ? "prepared" : "indeterminate"
         part.updatedAt = new Date().toISOString()
