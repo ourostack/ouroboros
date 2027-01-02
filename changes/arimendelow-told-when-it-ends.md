@@ -1,0 +1,1 @@
+When an agent has said in a chat that it will do something and the AI model then blocks the rest of that turn, the person now hears once that it ended and what wasn't done, in the agent's own words. Before, nothing more came and the promise was left standing. If what the agent had already sent was the whole answer, it adds nothing. This works on `ouro-v2`, in every chat app.

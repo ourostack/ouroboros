@@ -9,6 +9,7 @@ use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::*;
 use serde_json::json;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 const OWNER_CHAT: &str = "dm;-;owner";
@@ -697,6 +698,220 @@ fn when_the_telling_turn_fails_for_good_the_fixed_line_goes_out() {
     }
 }
 
+/// Bob's message got `words` with `send_message` before a model refused the rest. What was asked of
+/// the agent then, what the chat got besides, and how many wakes the agent was left.
+fn refused_after_sending(
+    words: &str,
+    telling: impl Fn() -> TurnReply + Send + Sync + 'static,
+) -> (Vec<String>, Vec<String>, usize) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    let runner = FnRunner::new(move |req, _| {
+        kept.lock().unwrap().push(req.text.clone());
+        match req.text.contains("PRIVATE_REQUEST") {
+            true => TurnReply::Refused {
+                reason: "cyber".into(),
+                already_sent: true,
+            },
+            false => telling(),
+        }
+    });
+    runner.wrote.store(true, Ordering::SeqCst);
+    *runner.wrote_as.lock().unwrap() = Some("chat:chat-dm:b1".into());
+    runner.words.lock().unwrap().text = words.into();
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig);
+    let message = inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "PRIVATE_REQUEST");
+    client.send_inbound(&message).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rig.host.replay_owed("chat"), 0);
+    client.shutdown();
+    let wakes = rig.store.list_scheduled_tasks().unwrap().len();
+    let asked = seen.lock().unwrap().clone();
+    (asked, rec.texts(), wakes)
+}
+
+/// They were told something would come, and nothing will (#5592).
+#[test]
+fn a_promise_whose_rest_is_refused_is_followed_by_one_word_that_it_ended() {
+    let promise = "On it.\nI'll send the train times.";
+    let told = || TurnReply::Text("That was blocked, so no train times.".into());
+    let (asked, texts, wakes) = refused_after_sending(promise, told);
+    assert_eq!(texts, ["That was blocked, so no train times."]);
+    assert_eq!(asked.len(), 2, "nothing refused is asked again: {asked:?}");
+    let facts = &asked[1];
+    for part in [
+        "- \"On it. I'll send the train times.\"\n",
+        "its category `cyber`",
+        "call rest",
+    ] {
+        assert!(facts.contains(part), "{part}: {facts}");
+    }
+    for not in ["PRIVATE_REQUEST", "sent them nothing", "isn't answered"] {
+        assert!(!facts.contains(not), "{not}: {facts}");
+    }
+    assert_eq!(wakes, 0, "the turn that tells them is the agent's news too");
+}
+
+/// The turn that tells them reads what they got, so its rest says that nothing was left open.
+#[test]
+fn a_whole_answer_whose_turn_is_refused_afterwards_gets_nothing_more() {
+    let (asked, texts, _) = refused_after_sending("The train leaves at 4.", || TurnReply::Rested);
+    assert_eq!(asked.len(), 2);
+    assert!(
+        asked[1].contains("- \"The train leaves at 4.\"\n"),
+        "{}",
+        asked[1]
+    );
+    assert!(texts.is_empty(), "{texts:?}");
+}
+
+/// Whether anything was left open isn't known then, and the line is true either way.
+#[test]
+fn after_a_send_the_fixed_line_goes_out_once_when_no_model_tells_them() {
+    let endings = [
+        TurnReply::Silent,
+        TurnReply::Refused {
+            reason: "cyber".into(),
+            already_sent: false,
+        },
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: "broken".into(),
+        },
+    ];
+    for ending in endings {
+        let (asked, texts, _) = refused_after_sending("On it.", {
+            let ending = ending.clone();
+            move || ending.clone()
+        });
+        let line = ouro_sense_host::runner::REFUSAL_REPLY;
+        assert_eq!(texts.iter().filter(|t| *t == line).count(), 1, "{texts:?}");
+        let again = asked.iter().filter(|a| a.contains("PRIVATE_REQUEST"));
+        assert_eq!(again.count(), 1, "{ending:?}");
+    }
+}
+
+/// In a chat that streams, what it wrote before a tool call is a message they have.
+#[test]
+fn words_shown_before_a_tool_count_as_sent_when_the_rest_is_refused() {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let kept = seen.clone();
+    let runner = FnRunner::new(move |req, on_delta| {
+        if !req.text.contains("PRIVATE_REQUEST") {
+            *kept.lock().unwrap() = req.text.clone();
+            return TurnReply::Rested;
+        }
+        for step in ["It leaves at 4.", "From track 2."] {
+            on_delta(step);
+            on_delta(ouro_core::turn::STEP_END);
+        }
+        TurnReply::Refused {
+            reason: "cyber".into(),
+            already_sent: false,
+        }
+    });
+    let rig = rig_with(runner, |_| {});
+    let caps = Capabilities {
+        typing: true,
+        streaming_edits: true,
+        ..text_caps()
+    };
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
+    assert!(client.wait_connected(T));
+    let message = inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "PRIVATE_REQUEST");
+    client.send_inbound(&message).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let facts = seen.lock().unwrap();
+    let both = "- \"It leaves at 4.\"\n- \"From track 2.\"\n";
+    assert!(facts.contains(both), "{facts}");
+    assert!(!facts.contains("sent them nothing"), "{facts}");
+    let said = rec.texts();
+    let line = ouro_sense_host::runner::REFUSAL_REPLY;
+    assert!(!said.iter().any(|t| t == line), "{said:?}");
+    client.shutdown();
+}
+
+/// The words sent answer only what came before them, so that turn can't leave the rest at that.
+#[test]
+fn a_question_that_came_after_the_last_word_sent_is_never_left_unanswered_in_silence() {
+    let gate = Arc::<Gate>::default();
+    let seen = Arc::new(Mutex::new(String::new()));
+    let (held, kept) = (gate.clone(), seen.clone());
+    let runner = FnRunner::new(move |req, _| {
+        if !req.text.contains("PRIVATE_REQUEST") {
+            *kept.lock().unwrap() = req.text.clone();
+            return TurnReply::Rested;
+        }
+        held.pass();
+        assert_eq!(req.cancel.take_steering().len(), 1);
+        TurnReply::Refused {
+            reason: "cyber".into(),
+            already_sent: true,
+        }
+    });
+    runner.wrote.store(true, Ordering::SeqCst);
+    *runner.wrote_as.lock().unwrap() = Some("chat:chat-dm:b1".into());
+    runner.words.lock().unwrap().text = "It leaves at 4.".into();
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig);
+    let dm = |key, text| inbound("chat-dm", "dm;-;bob", "bob-ext", key, text);
+    client.send_inbound(&dm("b1", "PRIVATE_REQUEST")).unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&dm("b2", "which platform?")).unwrap();
+    wait_for("the second message", || {
+        let key = "chat:chat-dm:b2";
+        rig.store.turn_attempt(key).unwrap().is_some()
+    });
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    let facts = seen.lock().unwrap();
+    assert!(facts.contains("They wrote once more after that"), "{facts}");
+    assert!(!facts.contains("call rest"), "{facts}");
+    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    client.shutdown();
+}
+
+/// They see part of a message too, and the two ways it wrote keep no order between them.
+#[test]
+fn the_facts_say_what_is_not_known_of_what_they_got() {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let kept = seen.clone();
+    let runner = FnRunner::new(move |req, on_delta| {
+        if !req.text.contains("PRIVATE_REQUEST") {
+            *kept.lock().unwrap() = req.text.clone();
+            return TurnReply::Rested;
+        }
+        on_delta("It leaves at 4.");
+        on_delta(ouro_core::turn::STEP_END);
+        on_delta("It goes from tra");
+        TurnReply::Refused {
+            reason: "cyber".into(),
+            already_sent: true,
+        }
+    });
+    runner.wrote.store(true, Ordering::SeqCst);
+    *runner.wrote_as.lock().unwrap() = Some("chat:chat-dm:b1".into());
+    runner.words.lock().unwrap().text = "On it.".into();
+    let rig = rig_with(runner, |_| {});
+    let caps = Capabilities {
+        typing: true,
+        streaming_edits: true,
+        ..text_caps()
+    };
+    let (client, _) = connect(&rig.host, "chat", "tok-chat", caps);
+    assert!(client.wait_connected(T));
+    let message = inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "PRIVATE_REQUEST");
+    client.send_inbound(&message).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let facts = seen.lock().unwrap();
+    let both = "(perhaps not in this order):\n- \"It leaves at 4.\"\n- \"On it.\"\n\
+                They also see the start of a message that was cut short.\n";
+    assert!(facts.contains(both), "{facts}");
+    client.shutdown();
+}
+
 /// Nobody waits for an answer to group talk that wasn't for the agent, so only the agent hears of it.
 #[test]
 fn a_group_hears_of_a_refusal_only_when_the_message_was_for_the_agent() {
@@ -899,9 +1114,9 @@ fn a_refused_message_is_told_of_and_not_asked_again_after_a_crash() {
 fn a_refused_turn_does_not_double_answer_or_invent_delivery_on_a_broken_link() {
     for already_sent in [true, false] {
         let rig = rig_with(
-            FnRunner::new(move |_, _| TurnReply::Refused {
+            FnRunner::new(move |req, _| TurnReply::Refused {
                 reason: "safety".into(),
-                already_sent,
+                already_sent: already_sent && req.text == "hi",
             }),
             |_| {},
         );
@@ -911,8 +1126,11 @@ fn a_refused_turn_does_not_double_answer_or_invent_delivery_on_a_broken_link() {
             .send_inbound(&inbound("chat-dm", "dm;-;bob", "bob-ext", "b1", "hi"))
             .unwrap();
         assert!(rig.host.wait_idle(T));
-        assert_eq!(rec.texts().is_empty(), already_sent);
-        let outbound = rig.store.get_side_effect("out:chat:chat-dm:b1:1").unwrap();
+        assert_eq!(rec.texts().len(), 1, "one line, and the link was broken");
+        let outbound = rig
+            .store
+            .get_side_effect("out:chat:chat-dm:b1#refused:1")
+            .unwrap();
         assert!(outbound.is_none_or(|r| r.receipt.is_none()));
         assert!(rig.store.turn_refused("chat:chat-dm:b1").unwrap());
         assert!(rig.store.owed_inbound(0).unwrap().is_empty());

@@ -482,6 +482,67 @@ fn news_of_a_stopped_job_that_no_model_tells_is_still_told_once() {
     client.shutdown();
 }
 
+/// It had told them some of it, so the line doesn't say that they weren't told.
+#[test]
+fn news_that_was_partly_told_is_not_called_untold() {
+    let (run, log) = runner(&Arc::default(), |ran| TurnReply::Refused {
+        reason: "cyber".into(),
+        already_sent: ran.asked.contains("The cake"),
+    });
+    run.wrote.store(true, std::sync::atomic::Ordering::SeqCst);
+    let rig = rig_with(run, |_| {});
+    let (client, rec) = open(&rig);
+    let news = "The cake is ordered.";
+    put(&rig, &dm("k0", ""), Trust::Family, "job:1:1", news);
+    idle(&rig);
+    let ran = ran(&log);
+    assert_eq!(ran.len(), 2, "{ran:?}");
+    assert!(ran[1].asked.contains("- \"Let me look.\"\n"), "{ran:?}");
+    let texts = rec.texts();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    let line = "so I couldn’t finish with something I had for this chat.";
+    assert!(texts[0].contains(line), "{texts:?}");
+    client.shutdown();
+}
+
+/// Its own turn answers it, so the one that tells them doesn't call it unanswered and may rest.
+#[test]
+fn a_message_read_again_alone_is_not_called_unanswered_by_the_turn_that_tells_them() {
+    let gate = Arc::<Gate>::default();
+    let (run, log) = runner(&gate, |ran| match &ran.asked {
+        asked if asked.contains("my question") => TurnReply::Refused {
+            reason: "safety".into(),
+            already_sent: true,
+        },
+        asked if asked.contains("refused your turn on") => TurnReply::Rested,
+        _ => ok(ran),
+    });
+    run.wrote.store(true, std::sync::atomic::Ordering::SeqCst);
+    *run.wrote_as.lock().unwrap() = Some("chat:chat-dm:k1".into());
+    let rig = rig_with(run, |_| {});
+    let (client, rec) = open(&rig);
+    client.send_inbound(&dm("k1", "wait: my question")).unwrap();
+    gate.wait_reached(1);
+    put(&rig, &dm("k0", ""), Trust::Family, "job:1:1", "It's done.");
+    client.send_inbound(&dm("k2", "and one more")).unwrap();
+    wait_for("the second text to come in", || {
+        rig.store.turn_attempt("chat:chat-dm:k2").unwrap().is_some()
+    });
+    gate.release();
+    idle(&rig);
+    let ran = ran(&log);
+    assert!(ran.iter().any(|r| r.asked == "and one more"), "{ran:?}");
+    let told = ran
+        .iter()
+        .filter(|r| r.asked.contains("- \"Let me look.\""));
+    let told: Vec<_> = told.map(|r| &r.asked).collect();
+    assert_eq!(told.len(), 1, "{ran:?}");
+    assert!(!told[0].contains("after that"), "{}", told[0]);
+    assert!(told[0].contains("call rest"), "{}", told[0]);
+    assert_eq!(rec.texts(), ["ok", "ok"], "its own answer and the news");
+    client.shutdown();
+}
+
 /// Somebody in the group said stop to what the refused turn was about. The turn that reads the facts
 /// may leave it at that, and a restart adds no line. One that ends with nothing decided nothing.
 #[test]
