@@ -12,7 +12,7 @@ use crate::friend_context::{
 };
 use crate::hands::memory_reader::{Asked, Chosen, MemoryReader, Picked};
 use crate::proprioception::applies::{MESSAGE, last};
-use crate::proprioception::shown::Shown;
+use crate::proprioception::shown::{NO_PLACE, Shown};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, Candidates, DEFAULT_MEMORY_LIMIT, FoundAs, KIND_KEPT_WORDS, KIND_OBLIGATIONS,
@@ -428,8 +428,21 @@ impl MemoryTools {
             filters.insert("until".into(), json!(raw));
         }
 
+        let marked = may.marked_lines(store, root)?;
+        let unplaced = |hit: &MemoryHit| match hit.source.record() {
+            Some(body) => may.marks_record(store, &hit.kind, &hit.id, body),
+            None => marked.iter().any(|line| {
+                let mut shown = hit.snippet.lines().map(str::trim);
+                shown.any(|shown| {
+                    !shown.is_empty() && (shown.contains(line) || line.contains(shown))
+                })
+            }),
+        };
         let show = |hit: &MemoryHit| -> Result<Value, String> {
             let mut shown = self.hit_json(hit, ctx.starting_session())?;
+            if unplaced(hit) {
+                shown["place"] = json!(NO_PLACE);
+            }
             let Some(line) = kept.get(&hit.id).filter(|_| hit.kind == KIND_KEPT_WORDS) else {
                 return Ok(shown);
             };

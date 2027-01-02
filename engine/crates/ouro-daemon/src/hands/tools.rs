@@ -41,7 +41,8 @@ use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::moments;
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part, told_by};
 use crate::proprioception::receipts;
-use crate::proprioception::shown::{READ_BY, Shown};
+use crate::proprioception::seals;
+use crate::proprioception::shown::{NO_PLACE, READ_BY, Shown};
 use crate::proprioception::steering::Steering;
 use crate::resume::Found as Before;
 use crate::sense_bridge::voice_note_transcriber;
@@ -811,6 +812,9 @@ impl DaemonTools {
         if input["on"].is_null() && matches!(&found, Ok((id, _)) if *id == ctx.session_id) {
             return Err("that is this session: act on it here".into());
         }
+        // Before another machine is asked for it.
+        let to = found.as_ref().map_or(session, |(id, _)| id.as_str());
+        seals::may_reach(store, &self.bundle_root, &ctx.session_id, to)?;
         let call = (call_id, input);
         let (session, others) =
             match self.find_session(For::SteerSession, session, found, call, ctx, cancel)? {
@@ -1736,6 +1740,15 @@ impl DaemonTools {
         ctx.needs_friend("send_message")?;
         let to = destination(input)?;
         let (sense, conversation_id) = (to.sense, to.conversation_id);
+        if let Some(store) = &self.store {
+            seals::may_send(
+                store,
+                &self.bundle_root,
+                &ctx.session_id,
+                sense,
+                conversation_id,
+            )?;
+        }
         let text = match &input["text"] {
             Value::Null => "",
             Value::String(text) => text.as_str(),
@@ -3218,8 +3231,8 @@ impl DaemonTools {
     fn search_for(&self, query: &str, may: &Shown) -> Value {
         let needle = query.trim().to_ascii_lowercase();
         let hit = |text: &str| !needle.is_empty() && text.to_ascii_lowercase().contains(&needle);
-        // (day, source, line, text): sorting backwards puts the last line of the last day first.
-        let mut found: Vec<(String, String, usize, String)> = Vec::new();
+        // (day, source, line, text, whether its chat isn't known): sorting backwards puts the last line of the last day first.
+        let mut found: Vec<(String, String, usize, String, bool)> = Vec::new();
         // What can't be read must not look like nothing found.
         let mut unread: Vec<String> = Vec::new();
         let held = self.store.as_deref().map_or_else(
@@ -3231,6 +3244,11 @@ impl DaemonTools {
             unread.extend(desk.drain(..).map(|(_, label)| format!("desk/{label}")));
         }
         let held = held.unwrap_or_default();
+        let marked = self.store.as_deref().map_or_else(
+            || Ok(HashSet::new()),
+            |store| may.marked_lines(store, &self.bundle_root),
+        );
+        let marked = marked.unwrap_or_default();
         for (kind, label) in desk {
             let entries = self.desk.entries(kind).unwrap_or_else(|_| {
                 unread.push(format!("desk/{label}"));
@@ -3244,7 +3262,9 @@ impl DaemonTools {
                         continue;
                     }
                     let source = format!("desk/{label}/{}", entry.name);
-                    found.push((day_from_ms(at_ms), source, idx + 1, line.to_string()));
+                    let unplaced = marked.contains(line.trim());
+                    let day = day_from_ms(at_ms);
+                    found.push((day, source, idx + 1, line.to_string(), unplaced));
                 }
             }
         }
@@ -3271,7 +3291,8 @@ impl DaemonTools {
                 let matches = hit(&r.id) || hit(&body);
                 if matches && store.is_none_or(|s| may.record(s, kind, &r.id, &r.body)) {
                     let day = record_time_ms(&r.body).map_or_else(String::new, day_from_ms);
-                    found.push((day, format!("arc/{kind}/{}", r.id), 0, body));
+                    let unplaced = store.is_some_and(|s| may.marks_record(s, kind, &r.id, &r.body));
+                    found.push((day, format!("arc/{kind}/{}", r.id), 0, body, unplaced));
                 }
             }
         }
@@ -3281,7 +3302,7 @@ impl DaemonTools {
             .into_iter()
             // told: `truncated` in the answer
             .take(MAX_SEARCH_MATCHES)
-            .map(|(day, source, line, text)| {
+            .map(|(day, source, line, text, unplaced)| {
                 // A record can quote what another session said; the desk is the agent's own words.
                 let text = match source.starts_with("arc/") {
                     true => self.redactor.redact_elsewhere(&text),
@@ -3291,6 +3312,9 @@ impl DaemonTools {
                 let mut found = json!({"date": day, "source": source, "snippet": snippet});
                 if line > 0 {
                     found["line"] = json!(line);
+                }
+                if unplaced {
+                    found["place"] = json!(NO_PLACE);
                 }
                 found
             })

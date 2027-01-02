@@ -4,7 +4,7 @@
 //! The owner's own chat is outside them as well. Words nobody can place could be from a sealed
 //! one, so on an agent that has any they are shown only to the owner alone, and said to be so.
 
-use super::shown::{chat_behind, plain};
+use super::shown::{chat_behind, plain, writes_to};
 use crate::sense_bridge::transport_in;
 use ouro_arc::ArcStore;
 use ouro_mind::sealed::{Entry, Sealed};
@@ -73,16 +73,17 @@ impl Seals {
         place_with(&|e| matches!(e, Entry::Sense(s) if s == sense)).unwrap_or(Where::Open)
     }
 
-    /// Why nothing may go from `session` to the chat `to`, if it mayn't.
-    fn refuses(&self, arc: &ArcStore, session: &str, to: &str) -> Option<&'static str> {
+    /// Why nothing may go from `session` to the chat `to`, if it mayn't. `None` is somewhere nobody
+    /// can name.
+    fn refuses(&self, arc: &ArcStore, session: &str, to: Option<&str>) -> Option<&'static str> {
         // What the agent makes by itself was shown nothing sealed.
         let from = chat_behind(arc, session)?;
-        if from == plain(to) {
+        if to.is_some_and(|to| from == plain(to)) {
             return None;
         }
         match self.of_chat(arc, &from) {
             Where::Open => None,
-            place @ Where::Sealed(_) if self.of_chat(arc, to) == place => None,
+            place @ Where::Sealed(_) if to.is_some_and(|to| self.of_chat(arc, to) == place) => None,
             Where::Sealed(_) => Some(
                 "this chat is sealed by your owner: nothing goes from it to a chat outside it. \
                  Answer here instead",
@@ -103,19 +104,30 @@ pub(crate) fn may_send(
     sense: &str,
     conversation: &str,
 ) -> Result<(), String> {
+    let Some(seals) = Seals::read(root) else {
+        return Ok(());
+    };
     let to = format!("{}:{conversation}", transport_in(root, sense));
-    may_reach(arc, root, session, &to)
+    let refused = seals.refuses(arc, session, Some(&to));
+    refused.map_or(Ok(()), |why| Err(why.to_owned()))
 }
 
-/// [`may_send`] for what goes to the session `to`.
+/// [`may_send`] for what goes to the session `to`: everywhere that one writes has to be allowed.
 pub(crate) fn may_reach(
     arc: &ArcStore,
     root: &Path,
     session: &str,
     to: &str,
 ) -> Result<(), String> {
-    let refused = Seals::read(root).and_then(|seals| seals.refuses(arc, session, to));
-    refused.map_or(Ok(()), |why| Err(why.to_owned()))
+    let Some(seals) = Seals::read(root) else {
+        return Ok(());
+    };
+    let goes_to: Vec<Option<String>> = [chat_behind(arc, to)]
+        .into_iter()
+        .chain(writes_to(arc, root, to).into_iter().map(Some))
+        .collect();
+    let mut refused = (goes_to.iter()).filter_map(|to| seals.refuses(arc, session, to.as_deref()));
+    refused.next().map_or(Ok(()), |why| Err(why.to_owned()))
 }
 
 /// What the seals say of one turn.
@@ -160,6 +172,17 @@ impl Seal {
             session: session.to_owned(),
             seals,
             here,
+        })
+    }
+
+    /// For what goes to other agents, in no chat at all.
+    pub(crate) fn for_peers(root: &Path) -> Option<Self> {
+        Some(Self {
+            seals: Seals::read(root)?,
+            here: Where::Open,
+            chat: None,
+            session: String::new(),
+            own: false,
         })
     }
 
