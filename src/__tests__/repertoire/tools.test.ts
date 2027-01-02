@@ -496,6 +496,8 @@ describe("execTool", () => {
   it("reads an ouro command line by its longest declared words, and an unknown word after a group as risky", async () => {
     const { shellRiskProfile } = await import("../../repertoire/tools")
     expect(shellRiskProfile({ command: "ouro vault item list --agent slugger" })).toMatchObject({ risk: "low" })
+    expect(shellRiskProfile({ command: "ouro doctor --all" })).toMatchObject({ risk: "low" })
+    for (const flag of ["--tell ada", "'--tell' ada", "--t\\ell ada", "--in-hand=senses"]) expect(shellRiskProfile({ command: `ouro doctor ${flag}` })).toMatchObject({ risk: "high" })
     expect(shellRiskProfile({ command: "ouro check --agent slugger --lane inner" })).toMatchObject({ risk: "low" })
     expect(shellRiskProfile({ command: "ouro --version" })).toMatchObject({ risk: "low" })
     expect(shellRiskProfile({ command: "ouro mcp call --server x --tool y" })).toMatchObject({ risk: "high" })

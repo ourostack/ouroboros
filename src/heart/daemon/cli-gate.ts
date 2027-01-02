@@ -209,6 +209,8 @@ export function gateCommandArgs(args: string[]): GateResult {
     if (token.startsWith("--secret-stdin=") || (token === "--secret-stdin" && name !== "vault item set")) {
       return refuse(name, "unknown-flag", "Use --secret-stdin only with ouro vault item set. Pipe the value instead of passing it as an argument.");
     }
+    // ouro-v2 takes these of doctor's joined to their value too.
+    if (name === "doctor" && /^--(?:sense|tell|in-hand|owner|until|on)=/.test(token)) continue;
     if (known.includes(token) || (others && whyFlag(token))) continue;
     // A read takes no secret, so it names the flag unless one on the line looks like a secret's. A word after a
     // group, as in `vault itme set`, is a misspelt command that may well write.

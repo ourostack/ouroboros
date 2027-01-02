@@ -48,6 +48,10 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     ["ouro-v2 hatch --answers '/a b/hatch.json'", "ouro hatch --answers '/a b/hatch.json'"],
     ["ouro-v2 auth --bundle /b/ada.ouro --provider minimax --credential-stdin", "ouro auth --agent ada --provider minimax --api-key-file /dev/stdin"],
     ["ouro-v2 auth --provider github-copilot", "ouro auth --agent ada --provider github-copilot"],
+    ["ouro-v2 doctor --probe --all", "ouro doctor --probe --all"],
+    ["ouro-v2 doctor --all --tell bo --json", "ouro doctor --all --tell bo --json"],
+    ["ouro-v2 doctor --tell bo", "ouro doctor --tell bo"],
+    ["ouro-v2 doctor --agent bo --in-hand senses --owner ops/fix --until 2099-01-31T18:00Z", "ouro doctor --agent bo --in-hand senses --owner ops/fix --until 2099-01-31T18:00Z"],
   ])("%s becomes %s, which ouro takes", (v2, instead) => {
     expect(sayOuro(`run \`${v2}\` first`, "ada")).toBe(`run \`${instead}\` first`)
     expect(sayOuro(`To put it back: ${v2}\nDone.`, "ada")).toBe(`To put it back: ${instead}\nDone.`)
@@ -57,7 +61,6 @@ describe("saying ouro-v2's commands as ouro ones", () => {
   })
 
   it.each([
-    "ouro-v2 doctor --probe --all",
     "ouro-v2 doctor --all --tell",
     "ouro-v2 mcp serve",
     "ouro-v2 update --version v2-alpha.80",
@@ -104,6 +107,11 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     expect(sayOuroOfATurn(said, "ada")).toBe("needs a credential. Fix: run `ouro auth --agent ada --provider anthropic --api-key-file /dev/stdin`.")
     // `ouro run-turn` takes both.
     expect(sayOuro(said, "ada")).toContain(", pass `--credential-stdin`, or use `--synthetic`.")
+  })
+
+  it("names each agent here in an answer about several, and leaves what is for another machine", () => {
+    expect(sayOuro("run `ouro-v2 restart --bundle /h/AgentBundles/bo.ouro`", "")).toBe("run `ouro restart --agent bo`")
+    for (const line of ["run `ouro-v2 restart --bundle ~/AgentBundles/bo.ouro` (on mini)", "`ouro-v2 restart --agent bo` starts it (on mini)", "run `ouro-v2 restart --bundle /x/bo.ouro`"]) expect(sayOuro(line, "")).toBe(line)
   })
 
   it("says only what needs no agent when it knows none", () => {

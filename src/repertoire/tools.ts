@@ -407,7 +407,9 @@ function ouroShellRiskReason(command: string): string | null {
 
   const first = tokens[1] ?? ""
   const declared = declaredOuroCommand(tokens.slice(1))
-  if (declared && READ_ONLY_OURO_SHELL_COMMANDS.has(declared)) {
+  // With --tell or --in-hand, doctor messages an agent or writes who has a problem.
+  const doctorActs = declared === "doctor" && tokens.some((token) => /^["'\\]*-["'\\]*-["'\\]*(?:t|i)/.test(token))
+  if (declared && !doctorActs && READ_ONLY_OURO_SHELL_COMMANDS.has(declared)) {
     return null
   }
 

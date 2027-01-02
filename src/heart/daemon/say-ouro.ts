@@ -67,12 +67,20 @@ function asOuroFor(typed: string, agent: string): string | null {
     const example = value === EXAMPLE_AGENT || path.basename(value) === `${EXAMPLE_AGENT}.ouro`
     if (example) continue
     if (flag === "--agent") named = value
-    else if (path.basename(value.replaceAll("'", "")) !== `${agent}.ouro`) return null
+    else {
+      const bundle = value.replaceAll("'", "")
+      // `ouro doctor --all` is about several agents, and names each one here by its folder.
+      const here = agent === "" ? /\/AgentBundles\/([^/]+)\.ouro$/.exec(bundle)?.[1] : undefined
+      if (here) named = shellArg(here)
+      else if (path.basename(bundle) !== `${agent}.ouro`) return null
+    }
   }
   const two = words.slice(0, 2).join(" ")
   const name = SAME.has(two) ? two : words[0] ?? ""
   const rest = words.slice(name.split(" ").length).join(" ")
   if (SAME.has(name)) return `ouro ${name}${rest && ` ${rest}`} --agent ${named}`
+  if (name === "doctor" && /^(?:--probe )?--all(?: --tell [^-]\S*)?(?: --json)?$|^--tell [^-]\S*(?: --json)?$/.test(rest)) return `ouro doctor ${rest}`
+  if (name === "doctor" && /(?:^| )--in-hand [^-]/.test(rest)) return `ouro doctor --agent ${named} ${rest}`
   const renamed = words.includes("--json") ? undefined : RENAMED[name]?.(rest, named)
   if (renamed) return renamed
   if (HANDED_OVER[name]?.test(rest)) return `ouro ${name} --agent ${named} ${rest}`
@@ -85,7 +93,9 @@ function asOuroFor(typed: string, agent: string): string | null {
 /** `text` from ouro-v2 about `agent`, with each command it suggests given as the `ouro` one that does the same. */
 export function sayOuro(text: string, agent: string): string {
   let changed = 0
-  const swap = (whole: string, before: string, typed: string, after: string): string => {
+  const swap = (whole: string, before: string, typed: string, after: string, at: number, all: string): string => {
+    // A line about several agents ends with the machine when it is another one, which may have no `ouro`.
+    if (agent === "" && / \(on [^()\n]+\)[.;]?$/.test(all.slice(at).split("\n")[0]!)) return whole
     const instead = asOuro(typed, agent)
     if (instead === null) return whole
     changed += 1

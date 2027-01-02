@@ -131,8 +131,8 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   doctor: {
     category: "Lifecycle",
-    description: "Check this machine's Ouro and its agents, with the fix for each problem; --agent checks one ouro-v2 agent, --probe also tries its models and senses, --sense checks one sense, and --moved lists what it could do on its other machines and can't do here; ouro repair fixes what it can",
-    usage: "ouro doctor [--agent <name>] [--category <name>] [--strict] [--json] | ouro doctor [--agent <name>] [--probe] [--moved] [--sense <name>] [--json]",
+    description: "Check this machine's Ouro and its agents, with the fix for each problem; --agent checks one ouro-v2 agent, --probe also tries its models and senses, --sense checks one sense, --moved lists what it could do on its other machines and can't do here, --all checks every agent in ~/.ouro-cli/fleet.json wherever it runs, --tell messages an agent about what turns red, and --in-hand says who has a problem and until when; ouro repair fixes what it can",
+    usage: "ouro doctor [--agent <name>] [--category <name>] [--strict] [--json] | ouro doctor [--agent <name>] [--probe] [--moved] [--sense <name>] [--json] | ouro doctor [--all] [--tell <agent>] [--json] | ouro doctor --agent <name> --in-hand <area> --owner <ref> --until <time> [--on <machine>]",
     example: "ouro doctor",
   },
   help: {

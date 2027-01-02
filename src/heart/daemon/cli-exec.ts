@@ -1451,7 +1451,8 @@ async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" | "v2.
   const { name } = command
   const namesBundle = command.args.some((word) => word === "--bundle" || word.startsWith("--bundle="))
   const forMachine = CLI_COMMANDS.find((declared) => declared.name === name)?.v2 === "machine"
-  const agent = namesBundle || forMachine ? undefined : await agentForV2Command(command, deps)
+  const fleet = command.kind === "v2.run" && command.fleet === true
+  const agent = namesBundle || forMachine || fleet ? undefined : await agentForV2Command(command, deps)
   const onV1 = agent !== undefined && !runsOnV2(agent, deps)
   if (onV1 && name === "models") return listV1Models(agent, command.args.slice(1), deps)
   const moving = name === "migrate-arc" ? (onV1 ? agentBundleRoot(agent, deps) : bundleNamed(command.args)) : undefined
@@ -1467,7 +1468,7 @@ async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" | "v2.
   if (fromV1 && await v1Runs(deps)) {
     throw Object.assign(new Error(`${movingName} runs on v1, and v1 is running here. Nothing was changed. Stop it first, which stops every agent on v1 here: ouro stop --v1\nThen run this again. \`ouro up\` starts the agents that belong here afterwards.`), { code: "v1-running" })
   }
-  const args = agent ? [...command.args, "--bundle", agentBundleRoot(agent, deps)] : command.args
+  const args = agent ? [...command.args, "--bundle", agentBundleRoot(agent, deps)] : fleet && command.agent ? [...command.args, "--agent", command.agent] : command.args
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const runV2 = deps.runV2Command ?? runV2Command
   let exitCode = await runV2(name, args)
@@ -1503,7 +1504,7 @@ async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCo
     if (usable.length === 0 && name === "models") throw Object.assign(new Error(noAgentsFoundMessage()), { code: "no-agent" })
     if (usable.length === 0) throw Object.assign(new Error(`\`ouro ${name}\` works for agents that run on ouro-v2. ${choices}${onV1}`), { code: "no-agent" })
     const picked = await resolveMissingAgentName(deps, "throw", usable)
-    if (!picked.ok) throw Object.assign(new Error(picked.message), { code: picked.code })
+    if (!picked.ok) throw Object.assign(new Error(`${picked.message}${FOR_V1_TOO.has(name) ? onV1 : ""}`), { code: picked.code })
     agent = picked.agent
   }
   if (usable.includes(agent) || runsOnV2(agent, deps)) return agent
@@ -8646,6 +8647,9 @@ async function executeA2AClientCommand(command: A2AClientCliCommand, deps: OuroC
 /** Puts an ouro-v2 agent on a relay, or takes it off. The program reads the relay's invite from this terminal. */
 async function a2aRelay(command: Extract<A2ACliCommand, { kind: "a2a.relay" }> & { agent: string }, deps: OuroCliDeps): Promise<string> {
   const { agent, join, keyArgs } = command
+  if (!fs.existsSync(agentBundleRoot(agent, deps))) {
+    throw Object.assign(new Error(`There is no agent named ${agent} here. To see the agents here, run: ouro status`), { code: "no-agent" })
+  }
   if (!runsOnV2(agent, deps)) {
     throw Object.assign(new Error(`\`ouro a2a relay\` works for agents that run on ouro-v2, and ${agent} runs on v1, which uses no relay.`), { code: "needs-v2" })
   }

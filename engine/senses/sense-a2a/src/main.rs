@@ -433,7 +433,7 @@ fn bundle_agent(
     // A key made here would be one the agent doesn't use.
     let seed = store(&id)?.load_seed(&id).map_err(|e| e.to_string())?;
     let me = seed.map(A2AIdentity::from_seed).ok_or_else(|| {
-        format!("no key for `{id}`: name the key this agent uses with --identity-id, or make its first one with sense-a2a identity --identity-id {id}")
+        format!("no key for `{id}`: name the key this agent uses with --identity-id, or, if it has never talked to other agents, set that up first: ouro connect a2a --agent {name}")
     })?;
     let state = bundle.join("state");
     if let Some(did) = published_own_did(&state).filter(|did| *did != me.did) {
