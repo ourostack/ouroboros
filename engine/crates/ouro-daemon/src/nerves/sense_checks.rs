@@ -135,6 +135,10 @@ pub struct SenseActivity {
     pub answered: Option<u64>,
     /// How long people usually waited for one, from the first message it followed: the middle wait.
     pub usual_wait_ms: Option<u64>,
+    /// Why the rest couldn't be read. Its empty values then mean unknown, not none.
+    pub unread: Option<String>,
+    /// Why the answer counts and waits couldn't be read after the earlier activity succeeded.
+    pub answer_waits_unread: Option<String>,
 }
 
 /// How the turn running in one conversation gets on, as the daemon reports it.
@@ -209,6 +213,12 @@ fn turn_progress(turns: &Value, activity: &mut SenseActivity) -> Option<TurnProg
 }
 
 impl SenseActivity {
+    pub fn read_error(&self) -> Option<&str> {
+        self.unread
+            .as_deref()
+            .or(self.answer_waits_unread.as_deref())
+    }
+
     /// The usual wait and the number of answers, when that wait is too long and there were enough
     /// answers to say so.
     fn slow_answers(&self) -> Option<(u64, u64)> {
@@ -236,6 +246,11 @@ pub struct SenseVerdict {
     /// It is off here, and the other machines' notes couldn't be read, so one of them may have it.
     /// Nothing here is to be started then either.
     pub may_run_elsewhere: bool,
+    /// The daemon runs but didn't answer, so nothing says whether the sense works.
+    pub unknown: bool,
+    /// Connected, but whether it is paused couldn't be read. A paused sense answers nobody, so this
+    /// isn't proof that it works.
+    pub pause_unread: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,16 +265,37 @@ impl SenseVerdict {
         self.problem.is_none()
     }
 
+    pub fn known_ok(&self) -> Option<bool> {
+        let ok = self.ok();
+        if self.unknown || self.pause_unread || (ok && self.activity.read_error().is_some()) {
+            None
+        } else {
+            Some(ok)
+        }
+    }
+
+    pub fn unread(&self) -> bool {
+        self.unknown
+            || self.pause_unread
+            || self.activity.read_error().is_some()
+            || self
+                .problem
+                .as_ref()
+                .is_some_and(|p| p.code == codes::DAEMON_NOT_ANSWERING)
+    }
+
     pub fn to_json(&self) -> Value {
         let a = &self.activity;
-        let incoming = (self.ok() && self.runs_on.is_none()).then(|| match a.unusually_quiet() {
-            Some(true) => "quiet",
-            Some(false) => "usual",
-            None => "unproven",
+        let incoming = (self.known_ok() == Some(true) && self.runs_on.is_none()).then(|| {
+            match a.unusually_quiet() {
+                Some(true) => "quiet",
+                Some(false) => "usual",
+                None => "unproven",
+            }
         });
         json!({
             "sense": self.sense,
-            "ok": self.ok(),
+            "ok": self.known_ok(),
             "says": self.says,
             "code": self.problem.as_ref().map(|p| p.code),
             "fix": self.problem.as_ref().map(|p| p.fix.as_str()),
@@ -269,14 +305,15 @@ impl SenseVerdict {
             "usual_gap_ms": a.usual_gap_ms,
             "incoming": incoming,
             "last_reply_ms": a.last_reply_ms,
-            "unconfirmed_sends": a.unconfirmed_sends,
-            "call_ended_replies": a.call_ended_replies,
+            "unconfirmed_sends": a.unread.is_none().then_some(a.unconfirmed_sends),
+            "call_ended_replies": a.unread.is_none().then_some(a.call_ended_replies),
             "latest_turn": a.latest_turn,
             "answered": a.answered,
             "usual_wait_ms": a.usual_wait_ms,
             "runs_on": self.runs_on,
             // An earlier fault has not cleared when nothing could be asked about it.
-            "unread": self.problem.as_ref().is_some_and(|p| p.code == codes::DAEMON_NOT_ANSWERING),
+            "unread": self.unread(),
+            "activity_error": a.read_error(),
         })
     }
 
@@ -376,7 +413,7 @@ pub fn check(
             // One connected here gets the messages that come here, even paused.
             let off_here = live.is_some_and(|live| {
                 let entry = live_entry(live, id).unwrap_or(&Value::Null);
-                live["daemon_silent"] != true && entry["connected"] != true
+                live["daemon_silent"] != true && entry["connected"] != true && !unanswered(entry)
             });
             // Several machines may run these, and their address picks one.
             let one_address = live.is_some() && ["teams", "voice"].contains(&id.as_str());
@@ -575,6 +612,11 @@ fn crowded(refused: &Value, now: u64, redactor: &SecretRedactor) -> Option<(Stri
     Some((says, queued, kept))
 }
 
+/// `ouro-v2 status` marks a sense this way when the daemon that knows about it didn't answer.
+fn unanswered(entry: &Value) -> bool {
+    entry["status"] == "unknown"
+}
+
 fn verdict(
     id: &str,
     live: Option<&Value>,
@@ -591,6 +633,8 @@ fn verdict(
         activity: activity.clone(),
         runs_on: None,
         may_run_elsewhere: false,
+        unknown: false,
+        pause_unread: false,
     };
     let Some(live) = live else {
         return red(
@@ -612,6 +656,19 @@ fn verdict(
         );
     }
     let entry = live_entry(live, id).unwrap_or(&Value::Null);
+    if unanswered(entry) {
+        return SenseVerdict {
+            sense: id.to_string(),
+            says: "the daemon is running but didn't answer, so whether this sense works is unknown"
+                .into(),
+            problem: None,
+            activity,
+            runs_on: None,
+            may_run_elsewhere: false,
+            unknown: true,
+            pause_unread: false,
+        };
+    }
     if entry["connected"] != json!(true) {
         return red(
             format!("sense-{id} isn't connected to the daemon, so nothing arrives or leaves here"),
@@ -834,6 +891,11 @@ fn verdict(
     if let Some(error) = entry["busy_peers"]["error"].as_str() {
         says += &format!("; {}", redactor.redact(error));
     }
+    let pause_unread =
+        live.get("paused") == Some(&Value::Null) || entry.get("paused") == Some(&Value::Null);
+    if pause_unread {
+        says += "; whether it is paused couldn't be read";
+    }
     if let Some(detail) = entry["health"]["detail"].as_str() {
         says += &format!("; {}", redactor.redact(detail));
     }
@@ -844,6 +906,8 @@ fn verdict(
         activity,
         runs_on: None,
         may_run_elsewhere: false,
+        unknown: false,
+        pause_unread,
     }
 }
 
@@ -882,6 +946,9 @@ fn working_says(a: &SenseActivity, late: u64, turn: TurnProgress, now_ms: u64) -
 const TOO_LITTLE_HISTORY: &str = "; too little history to tell how often messages arrive";
 
 fn connected_says(a: &SenseActivity, now_ms: u64) -> String {
+    if let Some(why) = a.read_error() {
+        return format!("connected; its recent messages couldn't be read: {why}");
+    }
     let reply = a.last_reply_ms.map_or_else(
         || "no replies yet".into(),
         |r| format!("last reply {} ago", age(now_ms.saturating_sub(r))),
@@ -923,8 +990,8 @@ pub fn age(ms: u64) -> String {
     }
 }
 
-/// Reads what `db` records about sense `id`. A missing or unreadable database, or a sense id
-/// that isn't a plain name, reads as no activity.
+/// Reads what `db` records about sense `id`. A missing database, or a sense id that isn't a plain
+/// name, reads as no activity; a database that can't be read says why in `unread`.
 pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
     let plain = !id.is_empty()
         && id
@@ -1071,8 +1138,14 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         max_rows: 1,
         max_bytes: 16 * 1024,
     };
-    let Ok(rows) = query_readonly_sql(db, &sql, opts).map(|r| r.rows) else {
-        return SenseActivity::default();
+    let rows = match query_readonly_sql(db, &sql, opts) {
+        Ok(result) => result.rows,
+        Err(why) => {
+            return SenseActivity {
+                unread: Some(why.to_string()),
+                ..SenseActivity::default()
+            };
+        }
     };
     let Some(row) = rows.first() else {
         return SenseActivity::default();
@@ -1158,8 +1231,16 @@ fn waits(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         max_rows: 1,
         max_bytes: 1024,
     };
-    let rows = query_readonly_sql(db, &sql, opts).map(|r| r.rows);
-    let row = rows.ok().and_then(|rows| rows.into_iter().next());
+    let rows = match query_readonly_sql(db, &sql, opts) {
+        Ok(result) => result.rows,
+        Err(why) => {
+            return SenseActivity {
+                answer_waits_unread: Some(format!("answer waits couldn't be read: {why}")),
+                ..SenseActivity::default()
+            };
+        }
+    };
+    let row = rows.into_iter().next();
     let ms = |k: &str| {
         row.as_ref()?[k]
             .as_i64()
@@ -3026,6 +3107,93 @@ mod tests {
             assert_eq!(found[0].ok(), ok);
             assert!(found[0].says.contains("last brought to new-mac"));
         }
+    }
+
+    #[test]
+    fn activity_and_pauses_that_were_not_read_are_named_not_shown_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"mail": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        inbound(&arc, "mail", "mail:known", "text", NOW - MIN);
+        let mut l = live(json!([connected("mail")]), false);
+        l["paused"] = Value::Null;
+        let v = {
+            let _budget = ouro_arc::ReadBudget::enter(std::time::Duration::ZERO, || false);
+            run(&b, &db, Some(&l)).remove(0)
+        };
+        let shown = v.to_json();
+        assert!(shown["ok"].is_null(), "not certified: {shown}");
+        assert!(shown["code"].is_null(), "nor an observed fault: {shown}");
+        assert_eq!(shown["unread"], true, "nor proof that it works: {shown}");
+        assert!(shown["unconfirmed_sends"].is_null(), "{shown}");
+        assert!(
+            shown["activity_error"]
+                .as_str()
+                .unwrap()
+                .contains("deadline")
+        );
+        assert!(
+            v.says.contains("couldn't be read") && v.says.contains("paused"),
+            "{}",
+            v.says
+        );
+        assert!(!v.says.contains("nothing in or out"), "{}", v.says);
+
+        let read = run(&b, &db, Some(&l)).remove(0);
+        assert_eq!(read.activity.last_inbound_ms, Some(NOW - MIN));
+        assert_eq!(read.to_json()["unconfirmed_sends"], 0);
+    }
+
+    #[test]
+    fn unread_answer_waits_keep_prior_activity_and_name_the_failed_measurement() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        inbound(&arc, "imessage", "imessage:known", "text", NOW - MIN);
+        let read = read_activity(&db, "imessage", NOW);
+        assert_eq!(read.last_inbound_ms, Some(NOW - MIN));
+        assert_eq!(read.answered, Some(0));
+        assert!(read.unread.is_none());
+
+        {
+            let _budget = ouro_arc::ReadBudget::enter(std::time::Duration::ZERO, || false);
+            let stopped = waits(&db, "imessage", NOW);
+            assert!(stopped.answered.is_none());
+            assert!(stopped.read_error().unwrap().contains("deadline expired"));
+        }
+
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("ALTER TABLE turn_attempts DROP COLUMN attempts")
+            .unwrap();
+        let unread = read_activity(&db, "imessage", NOW);
+        assert_eq!(unread.last_inbound_ms, read.last_inbound_ms);
+        assert_eq!(unread.unconfirmed_sends, read.unconfirmed_sends);
+        assert!(unread.answered.is_none() && unread.usual_wait_ms.is_none());
+        assert!(
+            unread
+                .read_error()
+                .unwrap()
+                .contains("no such column: t.attempts")
+        );
+        let l = live(json!([connected("imessage")]), false);
+        let v = run(&b, &db, Some(&l)).remove(0);
+        let shown = v.to_json();
+        assert_eq!(shown["unread"], true, "{shown}");
+        assert_eq!(
+            shown["unconfirmed_sends"], read.unconfirmed_sends,
+            "{shown}"
+        );
+        assert_eq!(
+            shown["call_ended_replies"], read.call_ended_replies,
+            "{shown}"
+        );
+        assert!(shown["incoming"].is_null(), "{shown}");
+        assert!(
+            v.says.contains("answer waits couldn't be read"),
+            "{}",
+            v.says
+        );
     }
 
     #[test]

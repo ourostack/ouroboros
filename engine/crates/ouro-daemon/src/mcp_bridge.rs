@@ -52,6 +52,10 @@ impl DaemonMcpDriver {
 }
 
 impl TurnDriver for DaemonMcpDriver {
+    fn status_with_view(&self) -> (Value, Option<Value>) {
+        ouro_mcp::status_from_composed(self.daemon.composed_ui_view("status", None))
+    }
+
     fn status(&self) -> Value {
         self.daemon
             .status()

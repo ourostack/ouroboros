@@ -59,7 +59,7 @@ impl Phones {
         let said = spoken.clone();
         let posts = Arc::new(AtomicUsize::new(0));
         let posted = posts.clone();
-        std::thread::spawn(move || {
+        let http = Http::serve(server, move |server| {
             for mut request in server.incoming_requests() {
                 let mut body = String::new();
                 request.as_reader().read_to_string(&mut body).unwrap();
@@ -136,6 +136,7 @@ impl Phones {
         });
         let mut mac = Mac::new();
         mac.api = at;
+        mac.servers.push(http);
         Self {
             numbers,
             spoken,
@@ -246,7 +247,7 @@ fn asking_again_checks_everything_and_restarts_nothing() {
 
     // A voice of its own does restart it, once nobody is on the phone.
     let server = tiny_http::Server::http(&*listen).unwrap();
-    std::thread::spawn(move || {
+    let _http = Http::serve(server, move |server| {
         for (calls, request) in [1, 0].into_iter().zip(server.incoming_requests()) {
             let answer = json!({"active_calls": calls}).to_string();
             let answer = tiny_http::Response::from_string(answer).with_status_code(503);
@@ -1081,10 +1082,14 @@ fn the_number_stays_as_it_is_until_calls_would_get_in() {
 }
 
 /// Answers each post with what `says` gives for its signature, and calls itself `instance`.
-fn web(instance: &'static str, says: fn(&str) -> (u16, &'static str)) -> String {
+fn web(
+    servers: &mut Vec<Http>,
+    instance: &'static str,
+    says: fn(&str) -> (u16, &'static str),
+) -> String {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let at = format!("http://{}", server.server_addr().to_ip().unwrap());
-    std::thread::spawn(move || {
+    servers.push(Http::serve(server, move |server| {
         for request in server.incoming_requests() {
             let mut headers = request.headers().iter();
             let signature = headers.find(|h| h.field.equiv("X-Twilio-Signature"));
@@ -1097,7 +1102,7 @@ fn web(instance: &'static str, says: fn(&str) -> (u16, &'static str)) -> String 
             let answer = tiny_http::Response::from_string(answer).with_status_code(status);
             let _ = request.respond(answer);
         }
-    });
+    }));
     at
 }
 
@@ -1108,17 +1113,24 @@ fn only_a_sense_with_the_token_proves_an_address() {
         "not Twilio's" => (401, "unauthorized"),
         _ => (200, HANGS_UP),
     };
-    let sense = web("a", checks);
+    let mut servers = vec![];
+    let sense = web(&mut servers, "a", checks);
     let at = sense.strip_prefix("http://").unwrap().parse().unwrap();
     assert_eq!(rings(&sense, at, AUTH), Ok(()));
     for (other, says) in [
-        (web("b", checks), "another agent or another Mac"),
         (
-            web("a", |_| (200, HANGS_UP)),
+            web(&mut servers, "b", checks),
+            "another agent or another Mac",
+        ),
+        (
+            web(&mut servers, "a", |_| (200, HANGS_UP)),
             "something else answers there",
         ),
-        (web("a", |_| (200, "hello")), "HTTP 200"),
-        (web("a", |_| (401, "unauthorized")), "HTTP 401"),
+        (web(&mut servers, "a", |_| (200, "hello")), "HTTP 200"),
+        (
+            web(&mut servers, "a", |_| (401, "unauthorized")),
+            "HTTP 401",
+        ),
         (format!("http://{}", free()), "no connection"),
     ] {
         let why = rings(&other, at, AUTH).unwrap_err();

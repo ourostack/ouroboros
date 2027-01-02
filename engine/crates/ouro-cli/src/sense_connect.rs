@@ -1897,6 +1897,119 @@ mod tests {
 
     const TOKEN: &str = "123456:ABC-def_1";
 
+    struct Http {
+        server: Arc<tiny_http::Server>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Http {
+        fn serve(
+            server: tiny_http::Server,
+            listen: impl FnOnce(Arc<tiny_http::Server>) + Send + 'static,
+        ) -> Self {
+            let server = Arc::new(server);
+            let listening = server.clone();
+            let worker = std::thread::spawn(move || listen(listening));
+            Self {
+                server,
+                worker: Some(worker),
+            }
+        }
+    }
+
+    impl Drop for Http {
+        fn drop(&mut self) {
+            self.server.unblock();
+            if let Some(worker) = self.worker.take()
+                && let Err(failed) = worker.join()
+            {
+                if std::thread::panicking() {
+                    eprintln!("synthetic HTTP worker panicked while its fixture unwound");
+                } else {
+                    std::panic::resume_unwind(failed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_disposable_sense_fixture_closes_its_http_listener() {
+        let mac = Mac::new();
+        let at = mac.api.clone();
+        drop(mac);
+        until_gone(&at);
+
+        let texts = Texts::new(&[]);
+        let at = texts.at.clone();
+        drop(texts);
+        until_gone(&at);
+
+        let phones = voice::Phones::new(vec![]);
+        let at = phones.mac.api.clone();
+        drop(phones);
+        until_gone(&at);
+
+        let service = mail::Service::new();
+        let mac = service.mac();
+        let at = mac.api.clone();
+        drop(mac);
+        drop(service);
+        until_gone(&at);
+
+        let mut mac = Mac::new();
+        microsoft(&mut mac, "botframework.com");
+        let at = mac.api.clone();
+        drop(mac);
+        until_gone(&at);
+    }
+
+    #[test]
+    fn a_sense_fixture_closes_when_its_scope_unwinds() {
+        let mac = Mac::new();
+        let at = mac.api.clone();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _mac = mac;
+            panic!("synthetic fixture teardown");
+        }))
+        .unwrap_err();
+        assert_eq!(
+            failed.downcast_ref::<&str>(),
+            Some(&"synthetic fixture teardown")
+        );
+        until_gone(&at);
+    }
+
+    #[test]
+    fn a_synthetic_http_worker_failure_is_not_discarded() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let http = Http::serve(server, |_| panic!("synthetic worker failure"));
+        let failed =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(http))).unwrap_err();
+        assert_eq!(
+            failed.downcast_ref::<&str>(),
+            Some(&"synthetic worker failure")
+        );
+        until_gone(&at);
+    }
+
+    #[test]
+    fn a_synthetic_worker_failure_does_not_replace_scope_unwinding() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let http = Http::serve(server, |_| panic!("synthetic worker failure"));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _http = http;
+            panic!("synthetic fixture teardown");
+        }))
+        .unwrap_err();
+        assert_eq!(
+            failed.downcast_ref::<&str>(),
+            Some(&"synthetic fixture teardown")
+        );
+        until_gone(&at);
+    }
+
     /// A Mac with one agent, `ada`, Telegram, and the web.
     struct Mac {
         dir: tempfile::TempDir,
@@ -1930,6 +2043,7 @@ mod tests {
         /// v1's tunnel job is loaded.
         v1_tunnel: bool,
         line_unwatched: bool,
+        servers: Vec<Http>,
     }
 
     fn working() -> Value {
@@ -1950,7 +2064,7 @@ mod tests {
         fn with_telegram(webhook: &'static str) -> Self {
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let api = format!("http://{}", server.server_addr().to_ip().unwrap());
-            std::thread::spawn(move || {
+            let http = Http::serve(server, move |server| {
                 for request in server.incoming_requests() {
                     let method = request.url().strip_prefix(&format!("/bot{TOKEN}/"));
                     let (status, answer) = match method {
@@ -2002,6 +2116,7 @@ mod tests {
                 tunnel: true,
                 v1_tunnel: false,
                 line_unwatched: false,
+                servers: vec![http],
             }
         }
 
@@ -2219,6 +2334,7 @@ mod tests {
         hooks: Arc<Mutex<Vec<(u64, String)>>>,
         /// Whether the person says where it is.
         given: bool,
+        _http: Http,
     }
 
     impl Texts {
@@ -2233,7 +2349,7 @@ mod tests {
                 (1..).zip(hooks.iter().cloned()).collect::<Vec<_>>(),
             ));
             let shared = hooks.clone();
-            std::thread::spawn(move || {
+            let http = Http::serve(server, move |server| {
                 for mut request in server.incoming_requests() {
                     let url = request.url().to_string();
                     let mut body = String::new();
@@ -2277,6 +2393,7 @@ mod tests {
                 at,
                 hooks,
                 given: true,
+                _http: http,
             }
         }
 
@@ -2565,10 +2682,10 @@ mod tests {
     const TENANT: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
     /// Microsoft, which gives `APP` a token at `directory` alone for the secret `right~one`.
-    fn microsoft(directory: &'static str) -> String {
+    fn microsoft(mac: &mut Mac, directory: &'static str) {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let at = format!("http://{}", server.server_addr().to_ip().unwrap());
-        std::thread::spawn(move || {
+        let http = Http::serve(server, move |server| {
             for mut request in server.incoming_requests() {
                 let mut body = String::new();
                 request.as_reader().read_to_string(&mut body).unwrap();
@@ -2607,7 +2724,8 @@ mod tests {
                 let _ = request.respond(answer.with_status_code(status));
             }
         });
-        at
+        mac.api = at;
+        mac.servers.push(http);
     }
 
     fn bot(listen: &str) -> Bot<'_> {
@@ -2622,7 +2740,7 @@ mod tests {
     #[test]
     fn a_teams_bot_ends_as_a_job_that_says_what_azure_still_needs() {
         let mut mac = Mac::new();
-        mac.api = microsoft("botframework.com");
+        microsoft(&mut mac, "botframework.com");
         // One address gets every message, so another copy that has Teams is no reason to stop.
         mac.copies = json!([{"name": "mini", "here": false, "seen_s_ago": 3, "senses": ["teams"]}]);
         let at = free();
@@ -2665,7 +2783,7 @@ mod tests {
     #[test]
     fn a_bot_only_its_organisation_knows_signs_in_there() {
         let mut mac = Mac::new();
-        mac.api = microsoft(TENANT);
+        microsoft(&mut mac, TENANT);
         let (state, said) = mac.teams("right~one", &bot(&free()));
         assert_eq!(state, "done", "{said}");
         let url = format!("{}/{TENANT}/oauth2/v2.0/token", mac.api);
@@ -2675,7 +2793,7 @@ mod tests {
     #[test]
     fn a_bot_that_is_set_up_keeps_what_is_not_given_again() {
         let mut mac = Mac::new();
-        mac.api = microsoft("botframework.com");
+        microsoft(&mut mac, "botframework.com");
         let at = free();
         assert_eq!(mac.teams("right~one", &bot(&at)).0, "done");
         let job = mac.job_of("teams");
@@ -2699,7 +2817,7 @@ mod tests {
     #[test]
     fn a_bot_microsoft_does_not_take_changes_nothing() {
         let mut mac = Mac::new();
-        mac.api = microsoft("botframework.com");
+        microsoft(&mut mac, "botframework.com");
         for (secret, why) in [
             ("wrong", "not its Secret ID"),
             ("s-old", "this client secret has expired"),
@@ -2712,7 +2830,7 @@ mod tests {
             assert_eq!(state, "failed", "{said}");
             assert!(said.contains(why), "{why}: {said}");
         }
-        mac.api = microsoft("nowhere");
+        microsoft(&mut mac, "nowhere");
         let (_, said) = mac.teams("right~one", &bot(&free()));
         assert!(said.contains(&format!("no app {APP}")), "{said}");
         let nobody = Bot {
@@ -2730,7 +2848,7 @@ mod tests {
     #[test]
     fn a_bot_that_is_not_all_there_changes_nothing() {
         let mut mac = Mac::new();
-        mac.api = microsoft("botframework.com");
+        microsoft(&mut mac, "botframework.com");
         let at = free();
         let given = |app_id, tenant, listen, public| Bot {
             app_id,
@@ -2770,7 +2888,7 @@ mod tests {
     #[test]
     fn the_address_teams_writes_to_is_proved() {
         let mut mac = Mac::new();
-        mac.api = microsoft("botframework.com");
+        microsoft(&mut mac, "botframework.com");
         let at = free();
         for public in ["https://a.example/", "https://a.example/api/messages"] {
             let bot = Bot {
@@ -2801,7 +2919,7 @@ mod tests {
     #[test]
     fn a_tunnel_from_v1_that_points_the_bot_is_named() {
         let mut mac = Mac::new();
-        mac.api = microsoft("botframework.com");
+        microsoft(&mut mac, "botframework.com");
         mac.v1_tunnel = true;
         let (_, said) = mac.teams("right~one", &bot(&free()));
         assert!(
@@ -2814,7 +2932,7 @@ mod tests {
     fn a_busy_agent_takes_teams_after_its_restart() {
         for public in [None, Some("https://a.example")] {
             let mut mac = Mac::new();
-            mac.api = microsoft("botframework.com");
+            microsoft(&mut mac, "botframework.com");
             mac.by_launchd = true;
             mac.turns.set(Some(1));
             let at = free();
@@ -3147,8 +3265,9 @@ mod tests {
     }
 
     /// A process another test is starting holds a copy of a listener just dropped until it runs its
-    /// program, and the port answers until then.
+    /// program, and the port answers until then. tiny_http also closes its listener asynchronously.
     fn until_gone(at: &str) {
+        let at = at.strip_prefix("http://").unwrap_or(at);
         // 10 s: Claude 2026-12-28, far longer than starting a program takes; guess.
         let deadline = Instant::now() + Duration::from_secs(10);
         while listener(at.parse().unwrap()) != Listener::Gone {

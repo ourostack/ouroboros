@@ -344,6 +344,420 @@ fn fetch_url_is_registered_trust_gated_and_ssrf_hardened() {
     }
 }
 
+fn assert_ready_or_read_deadline(status: &Value) {
+    assert_eq!(status["diagnostics"]["error"], 0, "{status}");
+    if status["status"] == "partial" {
+        assert_eq!(status["ready"], false, "{status}");
+        assert!(
+            status["state"]["read_error"]
+                .as_str()
+                .is_some_and(|why| why.contains("the status read deadline expired")),
+            "{status}"
+        );
+        assert!(
+            status["state"]["unread"]
+                .as_array()
+                .is_some_and(|parts| !parts.is_empty()),
+            "{status}"
+        );
+    } else {
+        assert_eq!(status["status"], "ready", "{status}");
+        assert_eq!(status["ready"], true, "{status}");
+    }
+}
+
+#[test]
+fn composed_status_does_not_migrate_an_uninitialized_daemon_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path());
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    store
+        .put_record(ouro_arc::KIND_OBLIGATIONS, "synthetic", &json!({}))
+        .unwrap();
+    drop(store);
+    let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+    writer
+        .execute_batch("DROP INDEX model_calls_at; BEGIN IMMEDIATE;")
+        .unwrap();
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let mut server = ControlServer::start(
+        daemon,
+        Arc::new(SyntheticModel),
+        None,
+        ControlConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            write_descriptor: false,
+            ..ControlConfig::default()
+        },
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let reply = server.client().composed_ui("status").unwrap();
+    // Origin: implementer, 2027-01-02: reuse the WAL fixture's five-budget HTTP scheduling allowance.
+    assert!(
+        start.elapsed() < ouro_arc::DAEMON_STATUS_READ_LIMIT * 5,
+        "{reply}"
+    );
+    let data = &reply["structuredContent"]["ouro"]["data"];
+    assert_eq!(
+        data["state"]["records"][ouro_arc::KIND_OBLIGATIONS],
+        1,
+        "{reply}"
+    );
+    assert!(data["state"]["read_error"].is_null(), "{reply}");
+    let indexes: u64 = writer
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='model_calls_at'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexes, 0, "observing the store cannot migrate it");
+    writer.execute_batch("ROLLBACK").unwrap();
+    server.shutdown();
+}
+
+fn hide_record_body(writer: &rusqlite::Connection, kind: &str) {
+    writer
+        .execute_batch(&format!(
+            "ALTER TABLE {kind} RENAME TO synthetic_projection_error;"
+        ))
+        .unwrap();
+    let columns = writer
+        .prepare("PRAGMA table_info(synthetic_projection_error)")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .map(|column| column.unwrap())
+        .filter(|column| column != "body")
+        .map(|column| format!("\"{}\"", column.replace('\"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writer
+        .execute_batch(&format!(
+            "CREATE VIEW {kind} AS SELECT {columns} FROM synthetic_projection_error"
+        ))
+        .unwrap();
+}
+
+#[test]
+fn a_genuine_projection_failure_keeps_measured_status_and_its_error() {
+    for kind in [
+        ouro_arc::KIND_OBLIGATIONS,
+        ouro_arc::KIND_HABITS,
+        ouro_arc::KIND_SCHEDULED_TASKS,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = synthetic_bundle(dir.path());
+        let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+        store.put_record(kind, "synthetic", &json!({})).unwrap();
+        drop(store);
+        let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+        hide_record_body(&writer, kind);
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let before = daemon.status().unwrap();
+        let mcp = build_mcp_server(DaemonMcpDriver::new(
+            Arc::clone(&daemon),
+            Arc::new(SyntheticModel),
+            LaneName::Outward,
+            Trust::Own,
+        ));
+        let conn = ouro_mcp::Connection::new();
+        mcp.handle(&conn, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"synthetic-status","version":"1"}
+    }}));
+        let reply = mcp
+            .handle(
+                &conn,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                    "name":"ouro_status","arguments":{}
+                }}),
+            )
+            .unwrap();
+        let mut raw = reply["result"]["structuredContent"].clone();
+        let view = raw.as_object_mut().unwrap().remove("ouro").unwrap();
+        assert_eq!(raw["status"], "partial", "{reply}");
+        assert_eq!(raw["ready"], false, "{reply}");
+        assert_eq!(
+            raw["state"]["records"], before["state"]["records"],
+            "{reply}"
+        );
+        assert_eq!(raw["diagnostics"], before["diagnostics"], "{reply}");
+        assert!(
+            raw["error"].as_str().unwrap().contains("no such column"),
+            "{reply}"
+        );
+        assert!(
+            !raw["state"]["read_error"]
+                .as_str()
+                .unwrap()
+                .contains("deadline expired"),
+            "{reply}"
+        );
+        assert_eq!(raw, view["data"], "{reply}");
+        let text: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(raw, text, "{reply}");
+    }
+}
+
+fn read_with_pinned_wal(
+    writer: &rusqlite::Connection,
+    read: impl FnOnce() -> Value + Send,
+) -> Value {
+    let start = std::time::Instant::now();
+    // Origin: implementer, 2027-01-02: five existing read budgets allow HTTP scheduling, not a runtime relaxation.
+    let patience = ouro_arc::DAEMON_STATUS_READ_LIMIT * 5;
+    let value = std::thread::scope(|scope| {
+        let request = scope.spawn(read);
+        loop {
+            writer
+                .execute(
+                    "UPDATE synthetic_slow_status SET generation=generation+1",
+                    [],
+                )
+                .unwrap();
+            let busy: i64 = writer
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .unwrap();
+            if busy == 1 {
+                break;
+            }
+            assert!(start.elapsed() < patience, "status never pinned WAL");
+            // Origin: implementer, 2027-01-02: reuse the CLI WAL fixture's 10 ms observation interval.
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        request.join().unwrap()
+    });
+    assert!(start.elapsed() < patience, "{value}");
+    let busy: i64 = writer
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy, 0, "the completed call released its reader");
+    value
+}
+
+#[test]
+fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() {
+    for (kind, projection_only, earlier_error) in [
+        (ouro_arc::KIND_CARES, false, false),
+        (ouro_arc::KIND_OBLIGATIONS, false, false),
+        (ouro_arc::KIND_OBLIGATIONS, true, false),
+        ("runtime_blobs", true, false),
+        (ouro_arc::KIND_HABITS, true, false),
+        (ouro_arc::KIND_SCHEDULED_TASKS, true, false),
+        (ouro_arc::KIND_SCHEDULED_TASKS, true, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = synthetic_bundle(dir.path());
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        daemon.migrate_arc().unwrap();
+        let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+        store
+            .put_record(ouro_arc::KIND_OBLIGATIONS, "synthetic-extra", &json!({}))
+            .unwrap();
+        if kind == "runtime_blobs" {
+            store
+                .put_session_history_blob_cas("synthetic-history", "[]", 0)
+                .unwrap()
+                .unwrap();
+        }
+        if kind == ouro_arc::KIND_HABITS {
+            store
+                .put_record(ouro_arc::KIND_HABITS, "synthetic-habit", &json!({}))
+                .unwrap();
+        }
+        if kind == ouro_arc::KIND_SCHEDULED_TASKS {
+            store
+                .put_record(ouro_arc::KIND_SCHEDULED_TASKS, "synthetic-task", &json!({}))
+                .unwrap();
+        }
+        if earlier_error {
+            store
+                .put_record(ouro_arc::KIND_HABITS, "synthetic-habit", &json!({}))
+                .unwrap();
+        }
+        store
+            .put_record(ouro_arc::KIND_CARES, "synthetic", &json!({}))
+            .unwrap();
+        drop(store);
+        let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+        writer.busy_timeout(Duration::ZERO).unwrap();
+        if earlier_error {
+            hide_record_body(&writer, ouro_arc::KIND_HABITS);
+        }
+        writer
+            .execute_batch(&format!(
+                "PRAGMA wal_autocheckpoint=0; ALTER TABLE {kind} RENAME TO synthetic_slow_status;"
+            ))
+            .unwrap();
+        let sql = if projection_only {
+            let columns = writer.prepare("PRAGMA table_info(synthetic_slow_status)").unwrap()
+                .query_map([], |row| row.get::<_, String>(1)).unwrap()
+                .map(|column| {
+                    let column = column.unwrap();
+                    if column == "body" {
+                        "(WITH RECURSIVE slow(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM slow WHERE n<100000000)
+                          SELECT original.body FROM slow WHERE n=100000000) AS body".into()
+                    } else {
+                        format!("original.\"{}\"", column.replace('\"', "\"\""))
+                    }
+                }).collect::<Vec<_>>().join(", ");
+            format!("CREATE VIEW {kind} AS SELECT {columns} FROM synthetic_slow_status original")
+        } else {
+            format!(
+                "CREATE VIEW {kind} AS
+             WITH RECURSIVE slow(n) AS (
+               SELECT 1 UNION ALL SELECT n+1 FROM slow WHERE n<100000000
+             ) SELECT original.* FROM synthetic_slow_status original, slow WHERE n=100000000;"
+            )
+        };
+        writer.execute_batch(&sql).unwrap();
+        let mut server = ControlServer::start(
+            Arc::clone(&daemon),
+            Arc::new(SyntheticModel),
+            None,
+            ControlConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                write_descriptor: false,
+                ..ControlConfig::default()
+            },
+        )
+        .unwrap();
+        let client = server.client();
+        let start = std::time::Instant::now();
+        let view = read_with_pinned_wal(&writer, || client.composed_ui("status").unwrap());
+        let ouro = &view["structuredContent"]["ouro"];
+        let status = &ouro["data"];
+        assert_eq!(status["status"], "partial", "{view}");
+        assert_ready_or_read_deadline(status);
+        let part = if kind == "runtime_blobs" {
+            "composed_ui.conversations".to_string()
+        } else if kind == ouro_arc::KIND_HABITS || kind == ouro_arc::KIND_SCHEDULED_TASKS {
+            "composed_ui.doctor".to_string()
+        } else if projection_only {
+            "composed_ui.obligations".to_string()
+        } else {
+            format!("records.{kind}")
+        };
+        assert!(
+            status["state"]["unread"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(part)),
+            "{view}"
+        );
+        if kind == ouro_arc::KIND_CARES {
+            assert_eq!(
+                status["state"]["records"][ouro_arc::KIND_OBLIGATIONS],
+                2,
+                "{view}"
+            );
+            assert_eq!(
+                status["state"]["records"][ouro_arc::KIND_OBLIGATIONS_INNER],
+                1,
+                "{view}"
+            );
+        }
+        if projection_only {
+            assert_eq!(
+                status["state"]["records"][ouro_arc::KIND_OBLIGATIONS],
+                2,
+                "{view}"
+            );
+            assert_eq!(
+                status["state"]["records"][ouro_arc::KIND_CARES],
+                1,
+                "{view}"
+            );
+        } else {
+            assert!(status["state"]["records"][kind].is_null(), "{view}");
+        }
+        assert_eq!(view["text"], status["message"]);
+        let problems = validate_composed_tree(&ouro["tree"], &view["catalog"]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let busy: i64 = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            busy, 0,
+            "composed status released its reader while the server stayed alive"
+        );
+        assert_eq!(client.health().unwrap()["ok"], true);
+        if projection_only {
+            let action =
+                read_with_pinned_wal(&writer, || client.action("get_status", &json!({})).unwrap());
+            assert_eq!(action["ok"], false, "{action}");
+            assert_eq!(action["data"]["status"], "partial", "{action}");
+            assert_eq!(action["outcome"]["state"], "uncertain", "{action}");
+            assert_eq!(
+                action["outcome"]["postcondition"]["holds"], false,
+                "{action}"
+            );
+            assert_eq!(
+                action["data"], action["structuredContent"]["ouro"]["data"],
+                "{action}"
+            );
+            assert!(
+                action["data"]["state"]["unread"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(part)),
+                "{action}"
+            );
+            let mcp = build_mcp_server(DaemonMcpDriver::new(
+                Arc::clone(&daemon),
+                Arc::new(SyntheticModel),
+                LaneName::Outward,
+                Trust::Own,
+            ));
+            let conn = ouro_mcp::Connection::new();
+            mcp.handle(&conn, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"synthetic-status","version":"1"}
+            }}));
+            let reply = read_with_pinned_wal(&writer, || {
+                mcp.handle(&conn, json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ouro_status","arguments":{}}
+            })).unwrap()
+            });
+            let mut raw = reply["result"]["structuredContent"].clone();
+            let composed = raw.as_object_mut().unwrap().remove("ouro").unwrap();
+            let text: Value =
+                serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(raw["status"], "partial", "{reply}");
+            assert_eq!(raw, text, "{reply}");
+            assert_eq!(raw, composed["data"], "{reply}");
+            assert!(
+                raw["state"]["unread"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(part)),
+                "{reply}"
+            );
+            if earlier_error {
+                for data in [status, &action["data"], &raw] {
+                    let error = data["state"]["read_error"].as_str().unwrap();
+                    assert!(error.contains("no such column"), "{data}");
+                    assert!(error.contains("the status read deadline expired"), "{data}");
+                    assert_eq!(data["state"]["records"][ouro_arc::KIND_HABITS], 1, "{data}");
+                    assert_eq!(
+                        data["state"]["records"][ouro_arc::KIND_SCHEDULED_TASKS],
+                        1,
+                        "{data}"
+                    );
+                }
+            }
+            assert_eq!(client.health().unwrap()["ok"], true);
+        }
+        eprintln!(
+            "synthetic composed status: kind={kind}; projection_only={projection_only}; elapsed={:?}; WAL1->0; partial tree/raw agreement; server still answering",
+            start.elapsed()
+        );
+        server.shutdown();
+    }
+}
+
 #[test]
 fn control_api_enforces_auth_serves_all_routes_composed_ui_and_live_websocket() {
     let dir = tempfile::tempdir().unwrap();
@@ -510,7 +924,7 @@ fn control_api_enforces_auth_serves_all_routes_composed_ui_and_live_websocket() 
     assert_eq!(client.health().unwrap()["ok"], true);
     let status = client.status().unwrap();
     assert_eq!(status["agent"], "companion");
-    assert_eq!(status["ready"], true);
+    assert_ready_or_read_deadline(&status);
 
     let obligations = client.obligations().unwrap();
     assert_eq!(obligations["total"], 2);
@@ -850,7 +1264,7 @@ fn companion_wire_contract_actions_and_responses_work_end_to_end() {
 
     // Companion reads health.status & status.status.
     assert_eq!(client.health().unwrap()["status"], "ok");
-    assert_eq!(client.status().unwrap()["status"], "ready");
+    assert_ready_or_read_deadline(&client.status().unwrap());
 
     // Companion posts {"text": ...} to /v1/conversations/:id/messages and decodes id/role/text.
     let msg = client
@@ -903,10 +1317,9 @@ fn companion_wire_contract_actions_and_responses_work_end_to_end() {
     assert!(senses["senses"][0]["name"].is_string() && senses["senses"][0]["paused"].is_boolean());
 
     // Companion invokes all 6 canonical ouro-v2.actions.mts snake_case actions!
-    assert_eq!(
-        client.action("get_status", &json!({})).unwrap()["status"],
-        "ready"
-    );
+    let status = client.action("get_status", &json!({})).unwrap();
+    assert_eq!(status["status"], status["data"]["status"], "{status}");
+    assert_ready_or_read_deadline(&status["data"]);
     assert_eq!(
         client.action("inspect_obligations", &json!({})).unwrap()["count"],
         2

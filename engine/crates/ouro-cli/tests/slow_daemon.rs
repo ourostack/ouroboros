@@ -5,9 +5,10 @@ use ouro_cli::{run, run_printing};
 use ouro_daemon::read_descriptor;
 use serde_json::{Value, json};
 use std::io::{Cursor, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// A made-up agent.
@@ -144,12 +145,419 @@ fn status_says_it_runs_and_does_not_wait_long() {
     assert_eq!(v["data"]["ready"], false, "{v}");
     assert_eq!(v["data"]["status"], "not_answering", "{v}");
     assert_eq!(v["data"]["can_answer"], Value::Null, "{v}");
+    assert_eq!(v["data"]["active_turns"], Value::Null, "{v}");
+    let unread = v["data"]["state"]["unread"].as_array().unwrap();
+    assert!(unread.contains(&json!("active_turns")), "{v}");
+    assert_eq!(v["data"]["running_habits"], Value::Null, "{v}");
+    assert!(unread.contains(&json!("running_habits")), "{v}");
+    assert!(v["data"]["habits_held_since_ms"].is_null(), "{v}");
+    assert!(unread.contains(&json!("habits_held_since_ms")), "{v}");
     let pid = format!(
         "(daemon running, pid {}, not answering)",
         std::process::id()
     );
     assert!(v["summary"].as_str().unwrap().contains(&pid), "{v}");
     assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+/// Turns the mail sense on.
+fn with_mail(root: &Path) {
+    let path = root.join("agent.json");
+    let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    agent["senses"] = json!({"mail": {"enabled": true}});
+    std::fs::write(path, agent.to_string()).unwrap();
+}
+
+#[test]
+fn status_does_not_call_a_silent_daemons_senses_down() {
+    let (_, v, _) = ask_with(0, &["status"], with_mail, |_, ()| ());
+    let mail = &v["data"]["self_healing"]["senses"]["mail"];
+    assert_eq!(*mail, json!({"ok": null, "code": null}), "{v}");
+    assert!(!v.to_string().contains("daemon_not_running"), "{v}");
+}
+
+/// `status` of an agent whose daemon answers with a status its own time limit cut short, with
+/// `also` named as unread too, and the whole status it should have been.
+fn ask_partial(also: Option<&str>) -> (i32, Value, Value) {
+    ask_partial_with("status", also, |_| (), |_| ())
+}
+
+/// The same for `command`, once `before` has set the agent up and `edit` has changed what the
+/// daemon answers.
+fn ask_partial_with(
+    command: &str,
+    also: Option<&str>,
+    before: impl FnOnce(&ouro_daemon::Daemon),
+    edit: impl FnOnce(&mut Value),
+) -> (i32, Value, Value) {
+    ask_partial_with_call(command, also, before, edit, |args| {
+        run(args, &mut Cursor::new(Vec::new()))
+    })
+}
+
+fn ask_partial_with_call(
+    command: &str,
+    also: Option<&str>,
+    before: impl FnOnce(&ouro_daemon::Daemon),
+    edit: impl FnOnce(&mut Value),
+    read: impl FnOnce(&[String]) -> ouro_cli::Output,
+) -> (i32, Value, Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle_in(dir.path());
+    with_mail(&root);
+    let bundle = root.to_str().unwrap();
+    let turn = [
+        "run-turn",
+        "--synthetic",
+        "--message",
+        "hi",
+        "--bundle",
+        bundle,
+    ];
+    let turn = turn.map(String::from);
+    assert_eq!(run(&turn, &mut Cursor::new(Vec::new())).exit, 0);
+    let daemon = ouro_daemon::Daemon::open(&root).unwrap();
+    before(&daemon);
+    let full = daemon.status().unwrap();
+    let mut partial = {
+        let _budget = ouro_arc::ReadBudget::enter(Duration::ZERO, || false);
+        daemon.status().unwrap()
+    };
+    assert_eq!(partial["status"], "partial", "{partial}");
+    let unread = partial["state"]["unread"].as_array_mut().unwrap();
+    unread.extend(also.map(|part| json!(part)));
+    edit(&mut partial);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    record(&root, std::process::id(), &addr.to_string());
+    let finished = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&finished);
+    let server = std::thread::spawn(move || {
+        while !stop.load(Ordering::Acquire) {
+            let mut asked = match listener.accept() {
+                Ok((asked, _)) => asked,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(error) => panic!("synthetic partial-status listener: {error}"),
+            };
+            asked.set_nonblocking(false).unwrap();
+            asked
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            asked
+                .set_write_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut request = [0; 4096];
+            let n = asked.read(&mut request).unwrap();
+            // One that only looks whether anybody listens says nothing, and has gone.
+            if n == 0 {
+                continue;
+            }
+            let status = request[..n].starts_with(b"GET /v1/status");
+            let body = if status {
+                partial.to_string()
+            } else {
+                "{\"ok\":true}".into()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            asked.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    let args = [command, "--bundle", bundle, "--json"].map(String::from);
+    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&args)));
+    finished.store(true, Ordering::Release);
+    let joined = server.join();
+    let out = match reply {
+        Ok(out) => {
+            joined.unwrap();
+            out
+        }
+        Err(error) => {
+            if let Err(worker_error) = joined {
+                eprintln!("synthetic partial-status worker also panicked: {worker_error:?}");
+            }
+            std::panic::resume_unwind(error)
+        }
+    };
+    assert!(
+        TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err(),
+        "synthetic partial-status listener stayed open after its call"
+    );
+    let v = serde_json::from_str(&format!("{}{}", out.stdout, out.stderr)).unwrap();
+    (out.exit, v, full)
+}
+
+#[test]
+fn a_partial_status_listener_closes_when_its_call_unwinds() {
+    let at = std::cell::RefCell::new(None);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ask_partial_with_call(
+            "status",
+            None,
+            |_| (),
+            |_| (),
+            |args| {
+                let descriptor = read_descriptor(Path::new(&args[2])).unwrap();
+                *at.borrow_mut() = Some(descriptor.addr.parse().unwrap());
+                panic!("synthetic partial-status caller panic");
+            },
+        )
+    }))
+    .unwrap_err();
+    assert_eq!(
+        failed.downcast_ref::<&str>(),
+        Some(&"synthetic partial-status caller panic")
+    );
+    assert!(
+        TcpStream::connect_timeout(at.borrow().as_ref().unwrap(), Duration::from_secs(1)).is_err(),
+        "synthetic partial-status listener survived unwinding"
+    );
+}
+
+#[test]
+fn a_local_retry_keeps_a_genuine_last_inbound_error_beside_measured_status() {
+    let db = std::cell::RefCell::new(None);
+    let (exit, answer, before) = ask_partial_with(
+        "status",
+        None,
+        |daemon| *db.borrow_mut() = Some(ouro_arc::bundle_db_path(daemon.bundle().root())),
+        |_| {
+            rusqlite::Connection::open(db.borrow().as_ref().unwrap())
+                .unwrap()
+                .execute_batch(
+                    "ALTER TABLE inbound_journal RENAME COLUMN seq TO synthetic_unread_seq",
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(exit, 0, "{answer}");
+    let data = &answer["data"];
+    assert_eq!(data["ready"], true, "{answer}");
+    assert_eq!(
+        data["state"]["records"], before["state"]["records"],
+        "{answer}"
+    );
+    assert!(data.get("last_inbound_ms").is_none(), "{answer}");
+    assert!(
+        data["last_inbound_error"].as_str().unwrap().contains("seq"),
+        "{answer}"
+    );
+}
+
+#[test]
+fn a_genuine_local_read_error_is_reported_beside_a_live_partial_status() {
+    for command in ["status", "doctor"] {
+        let db = std::cell::RefCell::new(None);
+        let (exit, answer, _) = ask_partial_with(
+            command,
+            None,
+            |daemon| *db.borrow_mut() = Some(ouro_arc::bundle_db_path(daemon.bundle().root())),
+            |_| {
+                let writer = rusqlite::Connection::open(db.borrow().as_ref().unwrap()).unwrap();
+                writer.execute_batch("DROP TABLE obligations").unwrap();
+            },
+        );
+        assert_eq!(exit, ouro_cli::EXIT_REFUSED, "{answer}");
+        if command == "doctor" {
+            assert!(
+                answer["data"]["status_read_error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no such table: obligations"),
+                "{answer}"
+            );
+            assert!(
+                answer["data"]["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|finding| finding["code"] == "status_read_failed"),
+                "{answer}"
+            );
+            continue;
+        }
+        assert_eq!(answer["data"]["daemon_running"], true, "{answer}");
+        assert_eq!(answer["data"]["status"], "partial", "{answer}");
+        let why = answer["data"]["state"]["read_error"].as_str().unwrap();
+        assert!(
+            why.contains("deadline expired") && why.contains("no such table: obligations"),
+            "{answer}"
+        );
+        assert!(
+            answer["data"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no such table: obligations"),
+            "{answer}"
+        );
+    }
+}
+
+#[test]
+fn doctor_reads_a_pause_a_busy_daemon_had_no_time_to() {
+    let connect = |partial: &mut Value| {
+        for sense in partial["senses"]["senses"].as_array_mut().unwrap() {
+            if sense["id"] == "mail" {
+                sense["connected"] = json!(true);
+                sense["paused"] = Value::Null;
+            }
+        }
+    };
+    let pause = |daemon: &ouro_daemon::Daemon| {
+        daemon.set_sense_paused("mail", true).unwrap();
+    };
+    let (_, v, _) = ask_partial_with("doctor", None, pause, connect);
+    let senses = v["data"]["senses"].as_array().unwrap();
+    let mail = senses.iter().find(|s| s["sense"] == "mail").unwrap();
+    assert_eq!(mail["ok"], false, "{mail}");
+    assert_eq!(mail["code"], "sense_paused", "{mail}");
+}
+
+#[test]
+fn status_keeps_a_late_self_healing_read_failure_in_its_canonical_answer() {
+    let saved = std::cell::RefCell::new(None);
+    let (exit, answer, before) = ask_partial_with(
+        "status",
+        None,
+        |daemon| {
+            let db = ouro_arc::bundle_db_path(daemon.bundle().root());
+            let writer = rusqlite::Connection::open(&db).unwrap();
+            let now: i64 = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+                .try_into()
+                .unwrap();
+            writer
+                .execute(
+                    "INSERT INTO side_effect_journal
+                     (idempotency_key, action, digest, supports_idempotency, can_reconcile,
+                      status, attempts, receipt, attempted_at_ms, resolved_at_ms, generation)
+                     VALUES ('synthetic-send', 'sense.outbound', 'synthetic', 1, 1,
+                             'receipt', 1, '{}', ?1, ?1, 1)",
+                    [now],
+                )
+                .unwrap();
+            writer.execute_batch(
+                "INSERT INTO side_effect_payloads (idempotency_key, payload)
+                 VALUES ('synthetic-send', '{\"transport\":\"mail\",\"conversation_id\":\"synthetic\",\"text\":\"made-up\"}')",
+            ).unwrap();
+            *saved.borrow_mut() = Some((db, daemon.status().unwrap()));
+        },
+        |reply| {
+            let saved = saved.borrow();
+            let (db, full) = saved.as_ref().unwrap();
+            *reply = full.clone();
+            assert!(reply["state"]["read_error"].is_null(), "{reply}");
+            let writer = rusqlite::Connection::open(db).unwrap();
+            writer
+                .execute_batch(
+                    "ALTER TABLE side_effect_payloads RENAME TO synthetic_late_status;
+                 CREATE VIEW side_effect_payloads AS SELECT idempotency_key,
+                 (WITH RECURSIVE slow(n) AS
+                    (SELECT 1 UNION ALL SELECT n+1 FROM slow WHERE n<100000000)
+                  SELECT original.payload FROM slow WHERE n=100000000) AS payload,
+                 approval_checkpoint_id, approval_digest, payload_kind
+                 FROM synthetic_late_status original",
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(exit, ouro_cli::EXIT_REFUSED, "{answer}");
+    let data = &answer["data"];
+    assert_eq!(data["status"], "partial", "{answer}");
+    assert_eq!(data["ready"], false, "{answer}");
+    assert_eq!(
+        data["state"]["records"], before["state"]["records"],
+        "{answer}"
+    );
+    assert_eq!(data["diagnostics"], before["diagnostics"], "{answer}");
+    assert!(
+        data["self_healing"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("deadline expired"),
+        "{answer}"
+    );
+    assert!(
+        data["state"]["read_error"]
+            .as_str()
+            .unwrap()
+            .contains("deadline expired"),
+        "{answer}"
+    );
+    assert!(
+        data["state"]["unread"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("self_healing")),
+        "{answer}"
+    );
+    assert!(
+        data["message"]
+            .as_str()
+            .unwrap()
+            .contains("only partly read"),
+        "{answer}"
+    );
+    assert!(
+        answer["summary"].as_str().unwrap().contains("partly read"),
+        "{answer}"
+    );
+    assert_eq!(answer["state"], "uncertain", "{answer}");
+    assert_eq!(answer["postcondition"]["holds"], false, "{answer}");
+}
+
+#[test]
+fn status_reads_what_a_busy_daemon_had_no_time_to() {
+    let (exit, v, full) = ask_partial(None);
+    assert_eq!(exit, 0, "{v}");
+    let data = &v["data"];
+    assert_eq!(data["daemon_running"], true, "{v}");
+    for key in [
+        "status",
+        "ready",
+        "message",
+        "state",
+        "paused",
+        "senses",
+        "pending_approvals",
+        "running_jobs",
+        "last_inbound_ms",
+        "recent_turn_failures",
+    ] {
+        assert_eq!(data[key], full[key], "{key}: {v}");
+    }
+
+    // Only the daemon knows this one, so it stays unread and everything else is still filled in.
+    let (exit, v, full) = ask_partial(Some("waiting_for_home"));
+    assert_ne!(exit, 0, "{v}");
+    let data = &v["data"];
+    assert_eq!(data["status"], "partial", "{v}");
+    assert_eq!(data["state"]["unread"], json!(["waiting_for_home"]), "{v}");
+    let message = data["message"].as_str().unwrap();
+    assert!(message.ends_with("Not read: waiting_for_home."), "{v}");
+    assert_eq!(data["running_jobs"], full["running_jobs"], "{v}");
+}
+
+#[test]
+fn status_reads_a_healthy_database_after_waiting_longer_than_its_read_limit() {
+    let limit = Duration::from_secs(2);
+    let (_, v, took) = ask_with(
+        0,
+        &["status"],
+        |_| ouro_arc::ReadBudget::enter(limit, || false),
+        |_, budget| drop(budget),
+    );
+    assert!(took > limit, "the daemon was waited for: {took:?}");
+    assert!(v["data"]["state"]["read_error"].is_null(), "{v}");
+    assert_eq!(v["data"]["pending_approvals"], 0, "{v}");
 }
 
 #[test]

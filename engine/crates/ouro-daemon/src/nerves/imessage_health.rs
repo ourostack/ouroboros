@@ -677,6 +677,25 @@ pub struct RuntimeCounters {
     pub failing_habits: Vec<HabitStreak>,
     /// Why the database could not be read, when `state_db` is `Unreadable`.
     pub error: Option<String>,
+    /// Sections not measured before a query failed; earlier sections remain usable.
+    pub unread: Vec<&'static str>,
+}
+
+const RUNTIME_PARTS: &[&str] = &[
+    "incomplete_turns",
+    "failed_turns",
+    "refused_turns",
+    "late_imessages",
+    "imessage_week",
+    "late_imessages.shown_elsewhere",
+    "unresolved_outbound_sends",
+    "repeated_habit_failures",
+];
+
+impl RuntimeCounters {
+    fn mark_read(&mut self, part: &str) {
+        self.unread.retain(|name| *name != part);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -698,11 +717,17 @@ pub fn read_runtime_counters(
     if !db_path.is_file() {
         return RuntimeCounters::default();
     }
-    read_counters(db_path, live, now_ms, thresholds).unwrap_or_else(|e| RuntimeCounters {
-        state_db: StateDb::Unreadable,
-        error: Some(e.to_string()),
+    let mut out = RuntimeCounters {
+        state_db: StateDb::Present,
+        turns_unasked: live.is_some_and(|live| !live["active_turns"].is_array()),
+        unread: RUNTIME_PARTS.to_vec(),
         ..RuntimeCounters::default()
-    })
+    };
+    if let Err(error) = read_counters(db_path, live, now_ms, thresholds, &mut out) {
+        out.state_db = StateDb::Unreadable;
+        out.error = Some(error.to_string());
+    }
+    out
 }
 
 fn read_counters(
@@ -710,7 +735,8 @@ fn read_counters(
     live: Option<&Value>,
     now_ms: u64,
     thresholds: &SelfHealingThresholds,
-) -> ouro_arc::Result<RuntimeCounters> {
+    out: &mut RuntimeCounters,
+) -> ouro_arc::Result<()> {
     let tables = run_query(
         db,
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
@@ -721,12 +747,6 @@ fn read_counters(
             .iter()
             .any(|row| row.get("name").and_then(Value::as_str) == Some(table))
     };
-    let mut out = RuntimeCounters {
-        state_db: StateDb::Present,
-        turns_unasked: live.is_some_and(|live| !live["active_turns"].is_array()),
-        ..RuntimeCounters::default()
-    };
-
     if has("turn_attempts") && has("inbound_journal") {
         let cutoff = now_ms.saturating_sub(thresholds.stuck_turn_after_ms);
         if let Some(row) = run_query(
@@ -745,10 +765,12 @@ fn read_counters(
             };
         }
     }
+    out.mark_read("incomplete_turns");
 
     if has("turn_attempts") {
         let since = now_ms.saturating_sub(thresholds.recent_failure_window_ms);
         out.failed_turns = read_failed_turns(db, since)?;
+        out.mark_read("failed_turns");
         let rows = run_query(
             db,
             &format!(
@@ -760,6 +782,8 @@ fn read_counters(
         )?;
         out.refused_turns = rows.first().map_or(0, |r| count(r, "total"));
     }
+    out.mark_read("failed_turns");
+    out.mark_read("refused_turns");
 
     if has("inbound_journal") {
         let since = now_ms.saturating_sub(thresholds.recent_failure_window_ms);
@@ -779,6 +803,8 @@ fn read_counters(
                 handed_over: count(row, "week_handed_over"),
             });
         }
+        out.mark_read("late_imessages");
+        out.mark_read("imessage_week");
         if out.texts.late > 0 && has("arc_records") {
             let sql = shown_elsewhere_sql(since, now_ms, thresholds.late_text_after_ms);
             out.texts.elsewhere = run_query(db, &sql)?.first().and_then(|row| {
@@ -791,6 +817,9 @@ fn read_counters(
             });
         }
     }
+    out.mark_read("late_imessages");
+    out.mark_read("imessage_week");
+    out.mark_read("late_imessages.shown_elsewhere");
 
     if has("side_effect_journal") {
         let cutoff = now_ms.saturating_sub(thresholds.stuck_send_after_ms);
@@ -811,6 +840,8 @@ fn read_counters(
             };
         }
     }
+
+    out.mark_read("unresolved_outbound_sends");
 
     if has("habits") && has("habit_receipts") {
         out.failing_habits = run_query(db, &habit_streaks_sql(thresholds.habit_failure_streak))?
@@ -834,7 +865,8 @@ fn read_counters(
             })
             .collect();
     }
-    Ok(out)
+    out.mark_read("repeated_habit_failures");
+    Ok(())
 }
 
 /// The chats, each `[transport, conversation_id]`, whose running turn has made progress within the
@@ -929,7 +961,10 @@ fn read_failed_turns(db: &Path, cutoff_ms: u64) -> ouro_arc::Result<FailedTurns>
 pub fn recent_turn_failures(db: &Path, now_ms: u64, redactor: &SecretRedactor) -> Value {
     let window_ms = SelfHealingThresholds::default().recent_failure_window_ms;
     let failed = if db.is_file() {
-        read_failed_turns(db, now_ms.saturating_sub(window_ms)).unwrap_or_default()
+        match read_failed_turns(db, now_ms.saturating_sub(window_ms)) {
+            Ok(failed) => failed,
+            Err(error) => return json!({"error": error.to_string(), "window_ms": window_ms}),
+        }
     } else {
         FailedTurns::default()
     };
@@ -1102,7 +1137,6 @@ pub fn runtime_diagnostics(
                 "check whether another process holds state/ouro.db, the disk is full, or the file is damaged; `ouro-v2 status --bundle {root}` reports the store's own error"
             ),
         ));
-        return out;
     }
 
     let restart = crate::heart::launchd::restart_command(bundle_root);
@@ -1376,7 +1410,7 @@ impl SelfHealingScorecard {
 
     /// No counter is past its threshold and every sense is answering.
     pub fn healthy(&self) -> bool {
-        self.breaches.is_empty()
+        self.breaches.is_empty() && !self.senses.iter().any(SenseVerdict::unread)
     }
 
     /// How late iMessages came in, when any did: `ouro-v2 status` prints it.
@@ -1390,6 +1424,9 @@ impl SelfHealingScorecard {
     pub fn summary(&self) -> String {
         if self.healthy() {
             return "ok".into();
+        }
+        if self.breaches.is_empty() {
+            return "sense checks partly read".into();
         }
         self.breaches
             .iter()
@@ -1421,7 +1458,10 @@ impl SelfHealingScorecard {
                 "{} habit(s) failing repeatedly",
                 self.runtime.failing_habits.len()
             ),
-            codes::RUNTIME_STATE_UNREADABLE => "state/ouro.db unreadable".into(),
+            codes::RUNTIME_STATE_UNREADABLE => self.runtime.error.as_ref().map_or_else(
+                || "state/ouro.db unreadable".into(),
+                |why| format!("state/ouro.db unreadable: {why}"),
+            ),
             codes::IMESSAGE_WEBHOOK_REJECTED => format!(
                 "{} rejected iMessage webhook(s)",
                 imessage.map_or(0, |c| c.rejected_webhooks)
@@ -1459,20 +1499,22 @@ impl SelfHealingScorecard {
     }
 
     /// The scorecard as `ouro.self_healing.v1` JSON: every enabled sense under `senses` with its
-    /// `ok` and finding `code`, and sense-imessage's `/health` under `imessage_probe` (`null`
-    /// when off).
+    /// `ok` and finding `code` (`ok` null and why in `activity_error` when nothing was found but its
+    /// messages couldn't be read, and null too when nobody could read whether it is paused), and
+    /// sense-imessage's `/health` under `imessage_probe` (`null` when off).
     pub fn to_json(&self) -> Value {
         let age = |since: Option<u64>| since.map(|ms| self.checked_at_ms.saturating_sub(ms));
         let runtime = &self.runtime;
         let imessage = self.imessage.live();
         let mut senses = Map::new();
         for v in &self.senses {
-            senses.insert(
-                v.sense.clone(),
-                json!({"ok": v.ok(), "code": v.problem.as_ref().map(|p| p.code)}),
-            );
+            let mut entry = json!({"ok": v.known_ok(), "code": v.problem.as_ref().map(|p| p.code)});
+            if let Some(why) = v.activity.read_error() {
+                entry["activity_error"] = json!(why);
+            }
+            senses.insert(v.sense.clone(), entry);
         }
-        json!({
+        let mut result = json!({
             "schema": SELF_HEALING_SCHEMA,
             "healthy": self.healthy(),
             "checked_at_ms": self.checked_at_ms,
@@ -1536,7 +1578,26 @@ impl SelfHealingScorecard {
                 probe
             }),
             "breaches": self.breaches.iter().map(|b| b.code.as_str()).collect::<Vec<_>>(),
-        })
+        });
+        if runtime.state_db == StateDb::Unreadable {
+            result["error"] = json!(runtime.error);
+            let unread = if runtime.unread.is_empty() {
+                RUNTIME_PARTS
+            } else {
+                &runtime.unread
+            };
+            result["unread"] = json!(unread);
+            for name in unread {
+                if let Some((parent, field)) = name.split_once('.') {
+                    if result[parent].is_object() {
+                        result[parent][field] = Value::Null;
+                    }
+                } else if result.get(*name).is_some() {
+                    result[*name] = Value::Null;
+                }
+            }
+        }
+        result
     }
 }
 
@@ -1679,7 +1740,7 @@ fn merge_into_doctor(doctor: &mut Value, run: &SelfHealingRun) {
     let senses = &run.scorecard.senses;
     let mut checks = vec![json!({
         "check": "senses_answering",
-        "ok": senses.iter().all(SenseVerdict::ok),
+        "ok": senses.iter().all(|sense| sense.known_ok() == Some(true)),
     })];
     obj.insert(
         "senses".into(),
@@ -2793,6 +2854,8 @@ mod tests {
             activity: Default::default(),
             runs_on: None,
             may_run_elsewhere: false,
+            unknown: false,
+            pause_unread: false,
         };
         diagnostics.extend(teams.diagnostic());
         // The same code twice is one breach.
@@ -2874,6 +2937,53 @@ mod tests {
     }
 
     #[test]
+    fn a_later_runtime_query_failure_keeps_measured_turns_and_their_finding() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+        let thresholds = SelfHealingThresholds::default();
+        for key in ["synthetic-one", "synthetic-two", "synthetic-three"] {
+            sense_turn(&arc, key, NOW - thresholds.stuck_turn_after_ms - 1);
+        }
+        let writer = rusqlite::Connection::open(bundle_db_path(dir.path())).unwrap();
+        writer.execute_batch("DROP TABLE side_effect_journal; CREATE TABLE side_effect_journal(incompatible INTEGER);").unwrap();
+        let counters = read_runtime_counters(&bundle_db_path(dir.path()), None, NOW, &thresholds);
+        assert_eq!(counters.state_db, StateDb::Unreadable);
+        assert_eq!(counters.turns.incomplete, 3);
+        assert_eq!(counters.turns.stuck, 3);
+        assert!(counters.unread.contains(&"failed_turns"));
+        let diagnostics = runtime_diagnostics(
+            &counters,
+            dir.path(),
+            NOW,
+            &thresholds,
+            &SecretRedactor::new(),
+        );
+        assert!(diagnostics.iter().any(|d| d.code == codes::TURN_STUCK));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == codes::RUNTIME_STATE_UNREADABLE)
+        );
+        let scorecard = SelfHealingScorecard::new(
+            NOW,
+            thresholds,
+            counters,
+            SenseCheck::Off,
+            Vec::new(),
+            &diagnostics,
+        );
+        let data = scorecard.to_json();
+        assert_eq!(data["incomplete_turns"]["count"], 3);
+        assert!(data["failed_turns"].is_null());
+        assert!(
+            data["unread"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("failed_turns"))
+        );
+    }
+
+    #[test]
     fn an_unreadable_store_is_a_warning_not_a_crash() {
         let dir = tempfile::tempdir().unwrap();
         let db = bundle_db_path(dir.path());
@@ -2905,8 +3015,16 @@ mod tests {
             Vec::new(),
             &diagnostics,
         );
-        assert_eq!(scorecard.summary(), "state/ouro.db unreadable");
+        assert_eq!(
+            scorecard.summary(),
+            "state/ouro.db unreadable: sqlite: file is not a database"
+        );
         assert_eq!(scorecard.to_json()["state_db"], "unreadable");
+        assert_eq!(
+            scorecard.to_json()["error"],
+            "sqlite: file is not a database"
+        );
+        assert_eq!(scorecard.to_json()["incomplete_turns"], Value::Null);
         assert_eq!(scorecard.to_json()["senses"]["imessage"], Value::Null);
         assert_eq!(scorecard.to_json()["rejected_webhooks"], Value::Null);
     }
@@ -3073,6 +3191,48 @@ mod tests {
             none,
             json!({"count": 0, "window_ms": 24 * 60 * MIN, "latest": []})
         );
+    }
+
+    #[test]
+    fn a_sense_whose_messages_were_not_read_is_never_plainly_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        write_bundle(dir.path(), json!({"mail": {"enabled": true}}));
+        let daemon = Daemon::open(dir.path()).unwrap();
+        daemon.arc_store().unwrap();
+        let live = json!({"active_turns": [], "senses": {"paused": false,
+            "senses": [{"id": "mail", "connected": true}]}});
+        let read = || self_healing_scorecard(&daemon, Some(&live)).to_json()["senses"].clone();
+        {
+            let _budget = ouro_arc::ReadBudget::enter(Duration::ZERO, || false);
+            let mail = &read()["mail"];
+            assert!(mail["ok"].is_null(), "{mail}");
+            let why = mail["activity_error"].as_str().unwrap();
+            assert!(why.contains("deadline"), "{mail}");
+        }
+        assert_eq!(read()["mail"], json!({"ok": true, "code": null}));
+
+        let mut unread = live.clone();
+        unread["senses"]["paused"] = Value::Null;
+        let card = self_healing_scorecard(&daemon, Some(&unread)).to_json();
+        assert!(card["senses"]["mail"]["ok"].is_null(), "{card}");
+        assert_eq!(card["healthy"], false, "{card}");
+        assert_eq!(
+            self_healing_scorecard(&daemon, Some(&unread)).summary(),
+            "sense checks partly read"
+        );
+        let mut doctor = json!({"checks": [{"check": "synthetic", "ok": true}],
+            "diagnostics": []});
+        extend_doctor(&daemon, Some(&unread), &mut doctor);
+        let answering = doctor["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["check"] == "senses_answering")
+            .unwrap();
+        assert_eq!(answering["ok"], false, "{doctor}");
+        assert_eq!(doctor["ok"], false, "{doctor}");
+        assert!(doctor["senses"][0]["ok"].is_null(), "{doctor}");
+        assert!(doctor["senses"][0]["incoming"].is_null(), "{doctor}");
     }
 
     #[test]

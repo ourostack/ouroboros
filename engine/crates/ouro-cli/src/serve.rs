@@ -149,6 +149,12 @@ impl LiveMcpDriver {
 }
 
 impl TurnDriver for LiveMcpDriver {
+    fn status_with_view(&self) -> (Value, Option<Value>) {
+        ouro_mcp::status_from_composed(self.call(Resend::OnlyToReplacement, |client| {
+            client.composed_ui("status")
+        }))
+    }
+
     fn status(&self) -> Value {
         self.call(Resend::Safe, ControlClient::status)
             .unwrap_or_else(|e| json!({"ready": false, "error": e}))
@@ -212,6 +218,13 @@ pub enum McpDriver {
 }
 
 impl TurnDriver for McpDriver {
+    fn status_with_view(&self) -> (Value, Option<Value>) {
+        match self {
+            Self::Standalone(driver) => driver.status_with_view(),
+            Self::Live(driver) => driver.status_with_view(),
+        }
+    }
+
     fn status(&self) -> Value {
         match self {
             Self::Standalone(d) => d.status(),

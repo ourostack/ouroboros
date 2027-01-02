@@ -183,10 +183,37 @@ pub(super) fn report_with(
         crate::doctor_fix::add_findings(&mut data, &[lost]);
         return data;
     }
-    let crate::LiveStatus { status, silent } = crate::live_status_for(daemon.bundle().root());
+    let crate::LiveStatus { mut status, silent } = crate::live_status_for(daemon.bundle().root());
+    // A busy daemon may have had no time to read whether it is paused.
+    if let Some(status) = &mut status
+        && let Some(why) = status["state"]["read_error"].as_str().map(str::to_owned)
+    {
+        let _budget = ouro_arc::ReadBudget::enter(ouro_arc::STATUS_READ_LIMIT, || false);
+        crate::fill_unread_locally(status, daemon, &why);
+    }
     let restarting = crate::auto_update::restarting_now(home);
     checking("its bundle, senses and stuck work", &Value::Null);
     let mut data = bundle_report(daemon, status.as_ref(), restarting.as_ref());
+    if let Some(why) = status
+        .as_ref()
+        .and_then(|status| status["state"]["retry_error"].as_str())
+    {
+        data["status_read_error"] = json!(why);
+        data["ok"] = json!(false);
+        crate::doctor_fix::add_findings(
+            &mut data,
+            &[Diagnostic::new(
+                Severity::Error,
+                "status_read_failed",
+                format!("this process could not read the missing status: {why}"),
+                RepairActor::AgentRunnable,
+                format!(
+                    "run `ouro-v2 status --bundle {}` to inspect the database error, repair it, then run doctor again",
+                    path_word(daemon.bundle().root())
+                ),
+            )],
+        );
+    }
     if let Some((pid, _)) = database {
         data["database"] = json!({"pid": pid, "locked": true});
     }
@@ -421,9 +448,11 @@ pub(super) fn report_with(
         checking("our fixes to BlueBubbles", &data);
         add_bluebubbles_fixes(home, app, |log| redactor.redact(log), &mut data);
     }
-    let waiting = status.as_ref().map(|s| s["waiting_for_home"].clone());
-    if let Some(waiting) = waiting.filter(|w| waiting_line(w).is_some()) {
-        data["ok"] = json!(false);
+    let waiting = status.as_ref().map(waiting_in).unwrap_or_default();
+    if let Some(line) = waiting_line(&waiting) {
+        if !line.ok {
+            data["ok"] = json!(false);
+        }
         data["waiting"] = waiting;
     }
     checking("its Desk and tool servers", &data);
@@ -1574,10 +1603,32 @@ pub(crate) const ANSWERING: &str = "answering";
 /// How to give every copy the key the others' notes are written with.
 const COPIES_KEY_FIX: &str = "the copies key is missing here or differs between machines. On each machine, unlock the vault with `ouro vault unlock --agent <name>`: the copy takes the vault's key by itself within 15 minutes, or at its next start. For an agent without a vault, copy `state/copies.key` in the bundle from one machine to the others";
 
+/// The work a status says waits for another machine, or `{"unread": why}` when it couldn't read it.
+fn waiting_in(status: &Value) -> Value {
+    let state = &status["state"];
+    let unread = state["unread"].as_array();
+    if unread.is_some_and(|parts| parts.iter().any(|part| part == "waiting_for_home")) {
+        return json!({"unread": state["read_error"]});
+    }
+    status["waiting_for_home"].clone()
+}
+
 /// The `waiting` line: due work that belongs to another machine, left undone because this copy
-/// can't hear whether that machine is up. `None` when none waits.
+/// can't hear whether that machine is up, or that it couldn't be read. `None` when none waits.
 fn waiting_line(waiting: &Value) -> Option<Line> {
     use ouro_daemon::heart::copies::{COPY_UNREADABLE, NOTES_OUT_OF_REACH};
+    if let Some(why) = waiting.get("unread") {
+        return Some(Line {
+            unread: true,
+            ..Line::green(
+                "waiting",
+                format!(
+                    "whether work waits for another machine couldn't be read: {}",
+                    text(why)
+                ),
+            )
+        });
+    }
     let waiting = waiting.as_array()?;
     let why = text(&waiting.first()?["why"]);
     let work: Vec<String> = waiting
@@ -3205,23 +3256,28 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             });
             continue;
         }
-        out.push(if s["ok"] == json!(true) {
-            Line {
-                incoming_unproven: matches!(s["incoming"].as_str(), Some("quiet" | "unproven")),
-                ..Line::green(&area, text(&s["says"]))
-            }
-        } else {
-            Line {
-                area,
-                ok: false,
-                says: text(&s["says"]),
-                fix: s["fix"].as_str().map(str::to_string),
-                actor: s["actor"].as_str().map(str::to_string),
-                unread: s["unread"] == true,
-                about_messages: about_messages(&s["code"], &text(&s["says"])),
-                ..Line::default()
-            }
-        });
+        out.push(
+            if s["ok"] == json!(true)
+                || (s.get("ok") == Some(&Value::Null) && s["unread"] == true && s["code"].is_null())
+            {
+                Line {
+                    unread: s["unread"] == true,
+                    incoming_unproven: matches!(s["incoming"].as_str(), Some("quiet" | "unproven")),
+                    ..Line::green(&area, text(&s["says"]))
+                }
+            } else {
+                Line {
+                    area,
+                    ok: false,
+                    says: text(&s["says"]),
+                    fix: s["fix"].as_str().map(str::to_string),
+                    actor: s["actor"].as_str().map(str::to_string),
+                    unread: s["unread"] == true,
+                    about_messages: about_messages(&s["code"], &text(&s["says"])),
+                    ..Line::default()
+                }
+            },
+        );
     }
     // The sense is on but its `/health` gave no answer, as while it restarts.
     if data["self_healing"]["imessage_probe"]["reachable"] == false {
@@ -3957,6 +4013,21 @@ mod tests {
         keychain_has: &dyn Fn(&str) -> bool,
     ) -> Option<Diagnostic> {
         UnlockKept::find(vault, home, bundle, keychain_has)?.custody(agent, bundle)
+    }
+
+    #[test]
+    fn waiting_work_that_was_not_read_is_said_and_none_waiting_is_not() {
+        let unread = json!({"waiting_for_home": null,
+            "state": {"read_error": "too slow", "unread": ["waiting_for_home"]}});
+        let line = waiting_line(&waiting_in(&unread)).unwrap();
+        assert!(line.unproven(), "{line:?}");
+        assert!(line.says.contains("couldn't be read: too slow"), "{line:?}");
+
+        let mut read = json!({"waiting_for_home": [], "state": {}});
+        assert!(waiting_line(&waiting_in(&read)).is_none());
+        read["waiting_for_home"] =
+            json!([{"what": "habit", "title": "Synthetic", "home": "studio", "why": "x"}]);
+        assert!(!waiting_line(&waiting_in(&read)).unwrap().ok);
     }
 
     #[cfg(target_os = "macos")]
@@ -6008,6 +6079,28 @@ for line in sys.stdin:
         );
         assert_eq!(d["senses"][5]["fix"], fix);
         assert_eq!(d["ok"], json!(false));
+    }
+
+    #[test]
+    fn a_sense_whose_pause_could_not_be_read_is_unproven() {
+        let mut d = data();
+        d["senses"] = json!([
+            {"sense":"mail","ok":null,"code":null,"unread":true,"incoming":null,"says":"connected; whether it is paused couldn't be read"}
+        ]);
+        d["diagnostics"] = json!([]);
+        let report = lines(&d);
+        assert!(report[0].ok && report[0].unread);
+        let printed = render("sample", &report);
+        assert!(
+            printed[1].contains("unproven  connected; whether it is paused couldn't be read"),
+            "{printed:?}"
+        );
+        assert_eq!(printed[0], "sample: nothing red, 1 unproven");
+
+        d["senses"][0]["ok"] = json!(false);
+        d["senses"][0]["code"] = json!("sense_disconnected");
+        let report = lines(&d);
+        assert!(!report[0].ok && !report[0].unproven(), "{report:?}");
     }
 
     #[test]

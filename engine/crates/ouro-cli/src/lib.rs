@@ -2510,6 +2510,7 @@ pub(crate) fn live_client_for(root: &Path) -> Option<Reach> {
 /// (ourostack/ouroboros#3540), a guess: Slugger asked for an answer straight away, and a health
 /// check takes milliseconds.
 pub(crate) const SOON: Duration = Duration::from_secs(2);
+const _: () = assert!(ouro_arc::DAEMON_STATUS_READ_LIMIT.as_millis() < SOON.as_millis());
 
 /// How long `status` gives a daemon that has just missed [`SOON`] to take the use, and then to say
 /// it counted it. A request it took stays with it, to be counted once it gets there. Copilot chose
@@ -2578,6 +2579,174 @@ pub(crate) fn nobody_listens(addr: &str) -> bool {
     };
     std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3))
         .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+}
+
+/// A status count, or `unknown` where the status couldn't read it: never a zero nobody counted.
+pub(crate) fn count_or_unknown(value: &Value) -> String {
+    value
+        .as_u64()
+        .map_or_else(|| "unknown".into(), |n| n.to_string())
+}
+
+/// Turns, habit runs and sense connections are only in the daemon's memory, so what this process
+/// says about them is unknown while the daemon is silent.
+fn leave_live_state_unread(status: &mut serde_json::Map<String, Value>) {
+    const IN_MEMORY: [&str; 7] = [
+        "active_turns",
+        "running_habits",
+        "running_habits_elsewhere",
+        "habit_workers",
+        "habits_after_person",
+        "habits_held_since_ms",
+        "habit_process_waits",
+    ];
+    for key in IN_MEMORY {
+        status.insert(key.into(), Value::Null);
+    }
+    let senses = status
+        .get_mut("senses")
+        .and_then(|senses| senses["senses"].as_array_mut());
+    for sense in senses.into_iter().flatten() {
+        if sense["enabled"] == json!(true) {
+            sense["connected"] = Value::Null;
+            sense["health"] = Value::Null;
+            sense["status"] = json!("unknown");
+        }
+    }
+    if let Some(state) = status.get_mut("state").and_then(Value::as_object_mut) {
+        let unread = state.entry("unread").or_insert_with(|| json!([]));
+        if let Some(unread) = unread.as_array_mut() {
+            unread.extend(IN_MEMORY.map(Value::from));
+            unread.push(json!("senses"));
+        }
+    }
+}
+
+/// Fills what a live status ran out of time to read with what this process read of the same
+/// database, so only what neither could read stays unknown.
+fn fill_unread(status: &mut Value, here: &Value) {
+    let Some(parts) = status["state"]["unread"].as_array().cloned() else {
+        return;
+    };
+    let unread_here = |part: &str| {
+        let parts = here["state"]["unread"].as_array();
+        parts.is_some_and(|parts| parts.iter().any(|p| p == part))
+    };
+    // Whether one sense is paused also depends on the overall pause, so the two go together.
+    let pauses_read = !unread_here("paused") && !unread_here("senses.paused");
+    let mut left = Vec::new();
+    for part in parts {
+        let key = part.as_str().unwrap_or_default();
+        match key {
+            "paused" | "senses.paused" if pauses_read => {
+                status["paused"] = here["paused"].clone();
+                status["senses"]["paused"] = here["senses"]["paused"].clone();
+                let read = here["senses"]["senses"].as_array();
+                let senses = status["senses"]["senses"].as_array_mut();
+                for sense in senses.into_iter().flatten() {
+                    let same = read.and_then(|all| all.iter().find(|s| s["id"] == sense["id"]));
+                    if let Some(same) = same {
+                        sense["paused"] = same["paused"].clone();
+                    }
+                }
+            }
+            "db_present" if !unread_here(key) => {
+                status["state"][key] = here["state"][key].clone();
+            }
+            "records" => {
+                if let Some(read) = here["state"]["records"].as_object() {
+                    if status["state"]["records"].is_null() {
+                        status["state"]["records"] = json!(read);
+                    } else if let Some(counts) = status["state"]["records"].as_object_mut() {
+                        for (kind, count) in read {
+                            if counts.get(kind).is_none_or(Value::is_null) {
+                                counts.insert(kind.clone(), count.clone());
+                            }
+                        }
+                    }
+                    if unread_here(key) {
+                        left.push(part);
+                    }
+                } else {
+                    left.push(part);
+                }
+            }
+            "pending_approvals" | "running_jobs" | "last_inbound_ms" | "recent_turn_failures"
+                if !unread_here(key) =>
+            {
+                // `last_inbound_ms` is left out when it can't be read: null says nobody wrote.
+                if let Some(read) = here.get(key) {
+                    status[key] = read.clone();
+                }
+                if key == "last_inbound_ms" && here["last_inbound_error"].is_string() {
+                    status["last_inbound_error"] = here["last_inbound_error"].clone();
+                }
+            }
+            _ => {
+                if let Some(kind) = key.strip_prefix("records.")
+                    && !unread_here(key)
+                    && here["state"]["records"][kind].is_number()
+                {
+                    if status["state"]["records"][kind].is_null() {
+                        status["state"]["records"][kind] = here["state"]["records"][kind].clone();
+                    }
+                } else {
+                    left.push(part);
+                }
+            }
+        }
+    }
+    if left.is_empty() {
+        for key in ["status", "ready", "message"] {
+            status[key] = here[key].clone();
+        }
+        if let Some(state) = status["state"].as_object_mut() {
+            state.remove("read_error");
+            state.remove("unread");
+        }
+    } else {
+        let names: Vec<&str> = left.iter().filter_map(Value::as_str).collect();
+        let message = format!(
+            "Agent `{}` was only partly read: {}. Not read: {}.",
+            status["agent"].as_str().unwrap_or_default(),
+            status["state"]["read_error"].as_str().unwrap_or_default(),
+            names.join(", ")
+        );
+        status["message"] = json!(message);
+        status["state"]["unread"] = json!(left);
+    }
+}
+
+/// What a status's work line adds about the pause.
+pub(crate) fn pause_note(status: &Value) -> &'static str {
+    match status.get("paused") {
+        Some(Value::Bool(true)) => "; paused",
+        Some(Value::Null) => "; pause unknown",
+        _ => "",
+    }
+}
+
+/// Why a status is only partly read and which parts it lacks, when it is.
+pub(crate) fn partial_line(status: &Value) -> Option<String> {
+    let why = status["state"]["read_error"].as_str()?;
+    let parts = status["state"]["unread"].as_array().into_iter().flatten();
+    let parts: Vec<&str> = parts.filter_map(Value::as_str).collect();
+    Some(format!(
+        "partial status: {why}; not read: {}",
+        parts.join(", ")
+    ))
+}
+
+pub(crate) fn fill_unread_locally(status: &mut Value, daemon: &Daemon, why: &str) {
+    match daemon.status() {
+        Ok(here) => fill_unread(status, &here),
+        Err(error) => {
+            let detail = format!("{why}. This process could not read status: {error}");
+            status["state"]["read_error"] = json!(detail);
+            status["state"]["retry_error"] = json!(error.to_string());
+            status["message"] = json!(partial_line(status));
+        }
+    }
 }
 
 fn live_status(client: &ControlClient) -> Result<Value, String> {
@@ -6309,15 +6478,25 @@ fn execute_for_bundle(
                     if let Some(status) = owning_status(&daemon, &agent) {
                         return Ok(status);
                     }
+                    let live = matches!(reached, Reached::Live(..));
+                    // This process may read for longer than the daemon, which has work to do.
+                    if live
+                        && let Some(why) = data["state"]["read_error"].as_str().map(str::to_owned)
+                    {
+                        fill_unread_locally(&mut data, &daemon, &why);
+                    }
+                    if let (Reached::Silent(..), Some(obj)) = (&reached, data.as_object_mut()) {
+                        leave_live_state_unread(obj);
+                    }
                     let lanes = [
                         chat::LaneView::of(&daemon, LaneName::Outward),
                         chat::LaneView::of(&daemon, LaneName::Inner),
                     ];
-                    let live = matches!(reached, Reached::Live(..));
                     // Starting it here too would run it twice.
                     let on_v1 = matches!(reached, Reached::Gone) && ouro_update::runs_on_v1(root);
+                    let runs = !matches!(reached, Reached::Gone);
                     let healing =
-                        imessage_health::self_healing_scorecard(&daemon, live.then_some(&data));
+                        imessage_health::self_healing_scorecard(&daemon, runs.then_some(&data));
                     if let Some(obj) = data.as_object_mut() {
                         let running = match &reached {
                             Reached::Live(desc, _) => {
@@ -6335,7 +6514,9 @@ fn execute_for_bundle(
                             }
                             Reached::Gone => {
                                 let status = if on_v1 { "on_v1" } else { "stopped" };
-                                obj.insert("status".into(), json!(status));
+                                if on_v1 || obj["status"] != "partial" {
+                                    obj.insert("status".into(), json!(status));
+                                }
                                 if on_v1 {
                                     obj.insert(
                                         "message".into(),
@@ -6360,6 +6541,45 @@ fn execute_for_bundle(
                             json!({"outward": lanes[0].to_json(), "inner": lanes[1].to_json()}),
                         );
                     }
+                    let failed_reads: Vec<_> = ["self_healing", "recent_turn_failures"]
+                        .into_iter()
+                        .filter_map(|part| {
+                            data[part]["error"]
+                                .as_str()
+                                .map(|error| (part, error.to_owned()))
+                        })
+                        .collect();
+                    if !failed_reads.is_empty() && ouro_arc::ReadBudget::stopped().is_some() {
+                        let mut parts = data["state"]["unread"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut errors = data["state"]["read_error"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .into_iter()
+                            .collect::<Vec<_>>();
+                        for (part, error) in failed_reads {
+                            let name = json!(part);
+                            if !parts.contains(&name) {
+                                parts.push(name);
+                            }
+                            errors.push(format!("{part}: {error}"));
+                        }
+                        data["status"] = json!("partial");
+                        data["ready"] = json!(false);
+                        data["state"]["read_error"] = json!(errors.join("; "));
+                        data["state"]["unread"] = json!(parts);
+                        let names = parts
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        data["message"] = json!(format!(
+                            "Agent `{agent}` was only partly read: {}. Not read: {names}.",
+                            errors.join("; ")
+                        ));
+                    }
                     let ready = data["ready"] == json!(true);
                     let stopped = matches!(reached, Reached::Gone);
                     let headline = format!(
@@ -6367,6 +6587,7 @@ fn execute_for_bundle(
                         data["agent"].as_str().unwrap_or(&agent),
                         match (stopped, ready) {
                             _ if on_v1 => "not running on ouro-v2",
+                            _ if data["status"] == "partial" => "partly read",
                             (true, true) => "stopped",
                             (true, false) => "stopped, and can't start yet",
                             (false, true) => "ready",
@@ -6380,6 +6601,15 @@ fn execute_for_bundle(
                         }
                     );
                     let mut lines = vec![headline.clone()];
+                    if let Some(line) = partial_line(&data) {
+                        lines.push(format!("  {line}"));
+                    }
+                    if let Some(why) = data["recent_turn_failures"]["error"].as_str() {
+                        lines.push(format!("  recent turn failures unreadable: {why}"));
+                    }
+                    if let Some(why) = data["last_inbound_error"].as_str() {
+                        lines.push(format!("  last inbound time unreadable: {why}"));
+                    }
                     if let Some(line) = interruption_line(&data) {
                         lines.push(line);
                     }
@@ -6462,13 +6692,9 @@ fn execute_for_bundle(
                     }
                     lines.push(format!(
                         "  work: {} approval(s) waiting; {} job(s) running{}",
-                        data["pending_approvals"].as_u64().unwrap_or(0),
-                        data["running_jobs"].as_u64().unwrap_or(0),
-                        if data["paused"] == json!(true) {
-                            "; paused"
-                        } else {
-                            ""
-                        }
+                        count_or_unknown(&data["pending_approvals"]),
+                        count_or_unknown(&data["running_jobs"]),
+                        pause_note(&data)
                     ));
                     lines.push(format!("  senses: {}", chat::senses_line(&data)));
                     if let Some(week) = doctor_report::imessage_week(&data) {
@@ -6486,13 +6712,24 @@ fn execute_for_bundle(
                     }
                     let text = lines.join("\n");
                     let mut out = OutcomeBuilder::done("status", &headline);
+                    if data["state"]["read_error"].is_string() {
+                        out.state = OutcomeState::Uncertain;
+                        out.postcondition = Postcondition {
+                            checked: true,
+                            holds: Some(false),
+                            how: "some of the status could not be read; its errors name what is missing".into(),
+                        };
+                        out.next.push(next_step(
+                            format!("{TOOL_NAME} status --json"),
+                            "retry the unread parts of status",
+                        ));
+                    }
                     out.target = Some(AxRef {
                         kind: "agent".into(),
                         id: agent,
                         name: None,
                     });
                     out.data = Some(data);
-                    out.next = Vec::new();
                     if !ready {
                         out.next.push(next_step(
                             format!("{TOOL_NAME} doctor --json"),
@@ -8491,6 +8728,20 @@ pub fn run_printing(
             return out;
         }
     };
+    #[cfg(unix)]
+    let parent = std::os::unix::process::parent_id();
+    let _status_budget = (parsed.command == "status").then(|| {
+        ouro_arc::ReadBudget::enter(ouro_arc::STATUS_READ_LIMIT, move || {
+            #[cfg(unix)]
+            {
+                parent > 1 && std::os::unix::process::parent_id() != parent
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        })
+    });
     let out = match execute(&parsed, stdin, stdout) {
         Ok(ExecResult::ProtocolDone) => Output {
             stdout: String::new(),
@@ -8765,6 +9016,37 @@ fn record_cli_use(p: &Parsed, exit: i32, wait: Duration) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn retrying_unread_record_kinds_keeps_each_already_measured_count() {
+        let mut status = json!({"agent": "synthetic", "status": "partial", "ready": false,
+            "state": {"records": {"obligations": 7, "cares": null, "packets": null},
+                "read_error": "deadline expired", "unread": ["records.cares", "records", "records.packets"]}});
+        let partial = json!({"state": {"records": {"obligations": 9, "cares": 4, "packets": null},
+            "unread": ["records.packets", "records"]}});
+        fill_unread(&mut status, &partial);
+        assert_eq!(status["state"]["records"]["obligations"], 7);
+        assert_eq!(status["state"]["records"]["cares"], 4);
+        assert!(status["state"]["records"]["packets"].is_null());
+        assert_eq!(
+            status["state"]["unread"],
+            json!(["records", "records.packets"])
+        );
+        let whole = json!({"status": "ready", "ready": true, "message": "Read.",
+            "state": {"records": {"obligations": 9, "cares": 5, "packets": 3}}});
+        fill_unread(&mut status, &whole);
+        assert_eq!(
+            status["state"]["records"],
+            json!({"obligations": 7, "cares": 4, "packets": 3})
+        );
+        assert_eq!(status["status"], "ready");
+        assert!(status["state"]["unread"].is_null());
+        let mut older = json!({"agent": "synthetic", "status": "partial",
+            "state": {"records": null, "read_error": "deadline expired", "unread": ["records"]}});
+        fill_unread(&mut older, &partial);
+        assert_eq!(older["state"]["records"]["cares"], 4);
+        assert_eq!(older["state"]["unread"], json!(["records"]));
+    }
 
     #[test]
     fn a_file_limit_startup_failure_keeps_its_reason_for_a_background_reader() {

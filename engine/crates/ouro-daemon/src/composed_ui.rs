@@ -225,6 +225,39 @@ pub fn build_view(view: &str, snap: &ViewSnapshot) -> std::result::Result<Value,
 }
 
 fn build_status_view(snap: &ViewSnapshot, catalog: &Value) -> (Value, Value, String) {
+    if snap.status["status"] == "partial" {
+        let text = snap.status["message"]
+            .as_str()
+            .unwrap_or("Status was partly read.");
+        let tree = node(
+            "root",
+            "Card",
+            json!({}),
+            vec![
+                node(
+                    "title",
+                    "Heading",
+                    json!({"text": format!("{} status", snap.agent), "level": 1}),
+                    vec![],
+                ),
+                node(
+                    "read-state",
+                    "Badge",
+                    json!({"text": "Partly read", "tone": "warning"}),
+                    vec![],
+                ),
+                node("message", "Text", json!({"text": text}), vec![]),
+                action_button(
+                    "refresh-status",
+                    "get_status",
+                    json!({}),
+                    "secondary",
+                    catalog,
+                ),
+            ],
+        );
+        return (tree, snap.status.clone(), text.to_string());
+    }
     let ready = snap.status["ready"].as_bool().unwrap_or(false);
     let paused = snap.senses["paused"].as_bool().unwrap_or(false);
     let pending_approvals = snap.approvals["approvals"].as_array().map_or(0, Vec::len);

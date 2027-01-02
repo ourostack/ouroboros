@@ -491,6 +491,54 @@ public sealed class ClientAndStateTests
     // Overview
 
     [Fact]
+    public async Task Counts_Ouro_could_not_read_are_unknown_not_zero()
+    {
+        var ouro = new FakeOuro(new()
+        {
+            ["/v1/status"] = """{"status":"partial","message":"Partly read.","agent":"companion","ready":false,"paused":null,"pending_approvals":null,"running_jobs":null,"state":{"db_present":null,"records":null,"read_error":"too slow","unread":["records"]}}""",
+            ["/v1/obligations"] = """{"outward":[{"id":"o1","title":"Reply to Ari","status":"open"}],"inner":[],"total":1}""",
+        });
+        var viewModel = new OuroCompanionViewModel(CreateClient(ouro));
+
+        await viewModel.RefreshAsync();
+
+        Assert.Equal("partial", viewModel.Status!.Status);
+        Assert.Equal(1, viewModel.ObligationsCount);
+        Assert.Null(viewModel.HabitsCount);
+        Assert.Null(viewModel.EpisodesCount);
+        Assert.Null(viewModel.ContinuityTotalCount);
+    }
+
+    [Fact]
+    public async Task Partial_record_counts_keep_measured_values_beside_unknown_values()
+    {
+        var ouro = new FakeOuro(new()
+        {
+            ["/v1/status"] = """{"status":"partial","message":"Partly read.","agent":"companion","ready":false,"state":{"db_present":true,"records":{"obligations":7,"cares":null},"read_error":"too slow","unread":["records.cares"]}}""",
+        });
+        var status = await CreateClient(ouro).GetStatusAsync();
+        var state = Assert.IsType<OuroRuntimeState>(status.State);
+        Assert.Equal(7, state.RecordCount("obligations"));
+        Assert.Null(state.RecordCount("cares"));
+    }
+
+    [Fact]
+    public async Task Partial_record_counts_stay_unknown_in_the_overview_totals()
+    {
+        var ouro = new FakeOuro(new()
+        {
+            ["/v1/status"] = """{"status":"partial","agent":"companion","ready":false,"state":{"records":{"habits":null,"obligations":7,"obligations/inner":null}}}""",
+            ["/v1/obligations"] = """{"outward":[],"inner":[],"total":0}""",
+        });
+        var viewModel = new OuroCompanionViewModel(CreateClient(ouro));
+        Assert.Null(viewModel.HabitsCount);
+        await viewModel.RefreshAsync();
+        Assert.Null(viewModel.HabitsCount);
+        Assert.Null(viewModel.ObligationsCount);
+        Assert.Null(viewModel.ContinuityTotalCount);
+    }
+
+    [Fact]
     public async Task Refresh_decodes_live_status_runtime_and_continuity()
     {
         var ouro = new FakeOuro(new()

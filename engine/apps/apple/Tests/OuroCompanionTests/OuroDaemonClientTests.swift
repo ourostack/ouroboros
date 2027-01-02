@@ -314,6 +314,41 @@ final class OuroDaemonClientTests: XCTestCase {
 
     // MARK: - Overview
 
+    func testCountsOuroCouldNotReadAreUnknownNotZero() async throws {
+        let transport = routed([
+            "/v1/status": #"{"status":"partial","message":"Partly read.","agent":"companion","ready":false,"paused":null,"pending_approvals":null,"running_jobs":null,"state":{"db_present":null,"records":null,"read_error":"too slow","unread":["records"]}}"#,
+            "/v1/obligations": #"{"outward":[{"id":"o1","title":"Reply to Ari","status":"open"}],"inner":[],"total":1}"#,
+        ])
+        let state = await MainActor.run { OuroCompanionState(client: try! makeClient(transport)) }
+        await MainActor.run {
+            XCTAssertNil(state.obligationsCount, "nothing has answered yet")
+            XCTAssertNil(state.continuityTotalCount)
+        }
+        await state.refresh()
+
+        await MainActor.run {
+            XCTAssertEqual(state.status?.status, "partial")
+            XCTAssertNil(state.status?.state?.dbPresent)
+            XCTAssertEqual(state.obligationsCount, 1)
+            XCTAssertNil(state.habitsCount)
+            XCTAssertNil(state.episodesCount)
+            XCTAssertNil(state.continuityTotalCount)
+        }
+        let current = await MainActor.run { state.status?.state }
+        let runtime = try XCTUnwrap(current)
+        let encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(runtime)) as? [String: Any])
+        XCTAssertNil(encoded["db_present"])
+    }
+
+    func testPartialRecordCountsKeepMeasuredValuesBesideUnknownValues() async throws {
+        let transport = routed([
+            "/v1/status": #"{"status":"partial","message":"Partly read.","agent":"companion","ready":false,"state":{"db_present":true,"records":{"obligations":7,"cares":null},"read_error":"too slow","unread":["records.cares"]}}"#,
+        ])
+        let status = try await makeClient(transport).status()
+        XCTAssertEqual(status.state?.recordCount("obligations"), 7)
+        XCTAssertNil(status.state?.recordCount("cares"))
+    }
+
     func testRefreshDecodesLiveStatusRuntimeAndContinuity() async throws {
         let transport = routed([
             "/v1/status": #"""

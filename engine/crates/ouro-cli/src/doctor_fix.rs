@@ -1336,6 +1336,8 @@ mod tests {
             activity: Default::default(),
             runs_on: None,
             may_run_elsewhere: false,
+            unknown: false,
+            pause_unread: false,
         };
         let moved = SenseVerdict {
             runs_on: Some("new-mac".into()),
@@ -1417,6 +1419,8 @@ mod tests {
             activity: Default::default(),
             runs_on: None,
             may_run_elsewhere: false,
+            unknown: false,
+            pause_unread: false,
         });
         let restarts = std::cell::Cell::new(0);
         let fix = |result: Result<&str, &str>| {

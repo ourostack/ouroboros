@@ -14,6 +14,10 @@ const CATALOG_ID: &str = "ouroboros.companion/1";
 /// What the agent runtime provides to the MCP surface.
 pub trait TurnDriver: Send + Sync {
     fn status(&self) -> Value;
+    /// One observation and its view. A driver that draws a view supplies both without rereading status.
+    fn status_with_view(&self) -> (Value, Option<Value>) {
+        (self.status(), None)
+    }
     fn search(&self, query: &str) -> Value;
     fn delegate(&self, task: &str) -> Value;
 
@@ -35,6 +39,31 @@ pub trait TurnDriver: Send + Sync {
     /// Optional pre-built Ouro Composed UI payload (`{version, catalogId, tree, data?}`) for a view.
     fn composed_ui(&self, _view: &str) -> Option<Value> {
         None
+    }
+}
+
+/// Keeps raw status and its view tied to one validated daemon reply.
+pub fn status_from_composed(reply: Result<Value, String>) -> (Value, Option<Value>) {
+    match reply.and_then(|reply| {
+        let view = reply
+            .pointer("/structuredContent/ouro")
+            .cloned()
+            .ok_or_else(|| "status reply has no composed view".to_string())?;
+        let status = view
+            .get("data")
+            .filter(|status| status["status"].is_string())
+            .cloned()
+            .ok_or_else(|| "status view has no status observation".to_string())?;
+        if !view["tree"]["component"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+        {
+            return Err("status reply has no composed tree".to_string());
+        }
+        Ok((status, Some(view)))
+    }) {
+        Ok(observation) => observation,
+        Err(error) => (json!({"ready": false, "error": error}), None),
     }
 }
 
@@ -194,11 +223,10 @@ impl<D: TurnDriver> ServerBackend for OuroBackend<D> {
 
     fn call_tool(&self, name: &str, args: Value, _ctx: &super::CallContext) -> ToolCallResult {
         match name {
-            "ouro_status" => json_result_with_view(
-                self.driver.status(),
-                self.driver.composed_ui("status"),
-                "Ouroboros status",
-            ),
+            "ouro_status" => {
+                let (status, view) = self.driver.status_with_view();
+                json_result_with_view(status, view, "Ouroboros status")
+            }
             "ouro_search" => match required_str(&args, "query") {
                 Ok(q) => json_result(self.driver.search(q)),
                 Err(e) => e,

@@ -658,11 +658,12 @@ impl V1Driver for V1Link {
         if health["paused"] == true {
             first.push_str("\tpaused=true");
         }
-        let turns = status["active_turns"].as_array().map_or(0, Vec::len);
+        let turns = status["active_turns"].as_array().map(Vec::len);
         let work = format!(
-            "work: {turns} turn(s) running, {} approval(s) waiting, {} job(s) running",
-            status["pending_approvals"].as_u64().unwrap_or(0),
-            status["running_jobs"].as_u64().unwrap_or(0),
+            "work: {} turn(s) running, {} approval(s) waiting, {} job(s) running",
+            crate::count_or_unknown(&json!(turns)),
+            crate::count_or_unknown(&status["pending_approvals"]),
+            crate::count_or_unknown(&status["running_jobs"]),
         );
         let senses: Vec<String> = status["senses"]["senses"]
             .as_array()
@@ -744,25 +745,28 @@ impl V1Driver for V1Link {
         let running = self.request(&[], false, ControlClient::status);
         let background = match &running {
             Ok(status) => {
-                let turns: Vec<&str> = status["active_turns"]
-                    .as_array()
-                    .map(|all| {
-                        all.iter()
-                            .filter_map(|t| t["session_id"].as_str())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let jobs = status["running_jobs"].as_u64().unwrap_or(0);
-                if turns.is_empty() {
-                    lines.push(format!("Running now: no turns, {jobs} job(s)."));
-                } else {
-                    lines.push(format!(
+                let turns: Option<Vec<&str>> = status["active_turns"].as_array().map(|all| {
+                    all.iter()
+                        .filter_map(|t| t["session_id"].as_str())
+                        .collect()
+                });
+                let jobs = crate::count_or_unknown(&status["running_jobs"]);
+                lines.push(match &turns {
+                    None => format!("Running now: unknown turns, {jobs} job(s)."),
+                    Some(turns) if turns.is_empty() => {
+                        format!("Running now: no turns, {jobs} job(s).")
+                    }
+                    Some(turns) => format!(
                         "Running now: {} turn(s) ({}), {jobs} job(s).",
                         turns.len(),
                         turns.join(", ")
-                    ));
+                    ),
+                });
+                if let Some(line) = crate::partial_line(status) {
+                    lines.push(line);
                 }
-                json!({"daemon": "running", "active_turns": turns, "running_jobs": jobs})
+                json!({"daemon": "running", "active_turns": turns,
+                    "running_jobs": status["running_jobs"].as_u64()})
             }
             Err(LinkError::DaemonDown(_)) => {
                 lines.push(
@@ -1328,6 +1332,127 @@ mod tests {
             "{}",
             catchup.text
         );
+    }
+
+    fn partial_status_fixture<T>(read: impl FnOnce(&V1Link, &str) -> T) -> T {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        ouro_daemon::write_descriptor(
+            &root,
+            &DaemonDescriptor {
+                pid: 1,
+                addr: addr.clone(),
+                token: "t".into(),
+                agent: "keeper".into(),
+                started_at_ms: 1,
+                #[cfg(unix)]
+                process_start_token: None,
+                #[cfg(windows)]
+                windows_process: None,
+                sense_socket: None,
+                sense_socket_id: None,
+            },
+        )
+        .unwrap();
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let link = V1Link::new(daemon, None, "k", LaneName::Outward, None);
+        let finished = Arc::new(AtomicBool::new(false));
+        let server = std::thread::spawn({
+            let finished = finished.clone();
+            move || {
+                use std::io::{Read, Write};
+                let body = json!({"ok": true, "status": "partial", "running_jobs": null,
+                    "state": {"read_error": "too slow", "unread": ["running_jobs"]}})
+                .to_string();
+                while !finished.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(1)))
+                                .unwrap();
+                            let mut buf = [0u8; 4096];
+                            if stream.read(&mut buf).unwrap() == 0 {
+                                continue;
+                            }
+                            write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .unwrap();
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("synthetic status server: {error}"),
+                    }
+                }
+            }
+        });
+        let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&link, &addr)));
+        finished.store(true, Ordering::SeqCst);
+        let joined = server.join();
+        match reply {
+            Ok(out) => {
+                joined.unwrap();
+                out
+            }
+            Err(error) => {
+                if let Err(worker_error) = joined {
+                    eprintln!("synthetic v1 status worker also panicked: {worker_error:?}");
+                }
+                std::panic::resume_unwind(error)
+            }
+        }
+    }
+
+    #[test]
+    fn a_v1_partial_status_listener_closes_when_its_call_unwinds() {
+        let at = std::cell::RefCell::new(None);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            partial_status_fixture(|_, addr| {
+                *at.borrow_mut() = Some(addr.parse().unwrap());
+                panic!("synthetic v1 partial-status caller panic");
+            })
+        }))
+        .unwrap_err();
+        assert_eq!(
+            failed.downcast_ref::<&str>(),
+            Some(&"synthetic v1 partial-status caller panic")
+        );
+        assert!(
+            std::net::TcpStream::connect_timeout(
+                at.borrow().as_ref().unwrap(),
+                Duration::from_secs(1)
+            )
+            .is_err(),
+            "synthetic v1 partial-status listener survived unwinding"
+        );
+    }
+
+    #[test]
+    fn status_that_was_only_partly_read_gives_no_zero_nobody_counted() {
+        let (status, catchup) =
+            partial_status_fixture(|link, _| (link.status().text, link.catchup(&|| true)));
+        assert!(
+            status.contains(
+                "unknown turn(s) running, unknown approval(s) waiting, unknown job(s) running"
+            ),
+            "{status}"
+        );
+        let catchup = catchup.unwrap();
+        assert!(
+            catchup.text.contains("unknown turns, unknown job(s)"),
+            "{}",
+            catchup.text
+        );
+        assert!(catchup.text.contains("too slow"), "{}", catchup.text);
     }
 
     #[test]
