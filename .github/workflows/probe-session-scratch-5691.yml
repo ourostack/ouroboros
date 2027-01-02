@@ -1,0 +1,51 @@
+name: synthetic scratch diagnostic
+
+on:
+  push:
+    branches: [probe/scratch-proof-5691-01021703]
+
+permissions:
+  contents: read
+
+jobs:
+  scratch:
+    runs-on: ubuntu-24.04-arm
+    # #5691, 2027-01-02: reuse the existing repetition workflow's cold-build budget.
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain
+        working-directory: engine
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Repeat only the fictional background and restart proof
+        shell: python
+        run: |
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          # #5691, 2027-01-02: 96 reuses #5727's measured CI crowd, not a new limit.
+          result = subprocess.run(
+              ["python3", "-u", "engine/tools/repeat_tests.py", "--crowd", "96",
+               "two_sessions_publish_their_own_scratch_after_background_work_and_restart"],
+              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+          )
+          output = result.stdout
+          Path(os.environ["RUNNER_TEMP"], "synthetic-scratch-result.txt").write_text(output)
+          print(output)
+          if result.returncode:
+              lines = output.splitlines()
+              first = next((i for i, line in enumerate(lines) if "panicked at" in line), None)
+              if first is None:
+                  message = "Synthetic scratch diagnostic could not complete; see its run output."
+              else:
+                  message = "\n".join(lines[first:first + 12])
+              message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error title=Fictional scratch failure::{message}")
+          sys.exit(result.returncode)
