@@ -611,7 +611,8 @@ fn a_steer_reaches_a_sense_turn_before_its_next_step() {
         rest,
         format!(
             "you have not written to them yet this turn.{} No word yet where they wrote it: \
-             \"find a table for tonight and book it\".]\njust compare prices, don't book",
+             \"find a table for tonight and book it\" (in the main chat, so leave in_reply_to \
+             out).]\njust compare prices, don't book",
             ouro_core::waiting::SIZE
         )
     );
@@ -1337,7 +1338,7 @@ fn a_message_the_turn_missed_is_named_until_the_end_of_the_next_turn() {
     );
     w.gate.release();
     assert!(w.host.wait_idle(WAIT));
-    let van = "\"great, ask Theo if it suits him too\" (message_id van-2)";
+    let van = "\"great, ask Theo if it suits him too\" (in a thread: in_reply_to \"van-2\")";
     let told = w.told();
     assert_eq!(told.len(), 3, "{told:?}");
     assert!(
@@ -1369,6 +1370,33 @@ fn a_message_the_turn_missed_is_named_until_the_end_of_the_next_turn() {
     assert!(!told[5].contains("Theo"), "{told:?}");
 }
 
+/// ouroboros#6545: the line gave only an id, and an answer to a message in the main chat started a
+/// thread under it.
+#[test]
+fn a_named_message_says_whether_it_was_in_the_main_chat_or_a_thread() {
+    let w = scripted_chat(
+        Arc::new(ManualClock::new(NOW)),
+        vec![
+            calls("lookup", json!({"what": "train"})),
+            calls("lookup", json!({"what": "van"})),
+            calls("rest", json!({"reason": "later"})),
+        ],
+    );
+    w.sam_writes_in("train", None, "look up the train");
+    w.gate.wait_reached(1);
+    w.sam_writes_in("van-2", Some("van-1"), "ask Theo about the van");
+    w.gate.release();
+    // A message that joins is in the line from the step after the one that reads it.
+    w.gate.wait_reached(2);
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let both = "\"look up the train\" (in the main chat, so leave in_reply_to out; \
+                message_id train); \"ask Theo about the van\" (in a thread: in_reply_to \"van-2\")";
+    let told = w.told();
+    assert!(told[2].contains(both), "{told:?}");
+    assert!(w.rested("train").contains(both));
+}
+
 #[test]
 fn a_reply_to_the_later_of_two_messages_in_a_thread_answers_both() {
     let send = json!({
@@ -1386,7 +1414,10 @@ fn a_reply_to_the_later_of_two_messages_in_a_thread_answers_both() {
     );
     w.sam_writes_in("van-2", Some("van-1"), "when does the van come?");
     assert!(w.host.wait_idle(WAIT));
-    assert!(w.rested("van-2").contains("(message_id van-2)"));
+    assert!(
+        w.rested("van-2")
+            .contains("(in a thread: in_reply_to \"van-2\")")
+    );
     w.sam_writes_in("van-3", Some("van-1"), "where does it stop?");
     assert!(w.host.wait_idle(WAIT));
     let told = w.told();
