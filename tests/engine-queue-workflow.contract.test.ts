@@ -337,7 +337,7 @@ describe("the slices of the engine's tests", () => {
     ["Concurrent database opening with native locks and no disk syncs", [1], [1], [4]],
   ])("run %s where they should", (step, ...where) => {
     const condition = conditionOf(step).replaceAll("==", "===").replaceAll("!=", "!==")
-    const runs = new Function("matrix", `return ${condition}`) as (matrix: { os: string; slice: number }) => boolean
+    const runs = new Function("matrix", `const github = { ref: "" }; return ${condition}`) as (matrix: { os: string; slice: number }) => boolean
     const found = ["ubuntu-latest", "macos-latest", "windows-latest"].map((os) =>
       Array.from({ length: slicesOf(os) }, (_, at) => at + 1).filter((slice) => runs({ os, slice })))
     expect(found).toEqual(where)

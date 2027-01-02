@@ -416,9 +416,10 @@ jobs:
         if: steps.mine.outputs.engine != 'false' && matrix.slice == (matrix.os == 'windows-latest' && 8 || 1)
         run: cargo fmt --all --check
 
-      # Linux's and Windows's run in a job of their own, below.
+      # Linux's and Windows's run in a job of their own, below. The one that saves Linux's cache runs it too: cargo-off-host.yml
+      # reads what it compiles from there.
       - name: Clippy
-        if: steps.mine.outputs.engine != 'false' && matrix.os == 'macos-latest' && matrix.slice == 1
+        if: steps.mine.outputs.engine != 'false' && matrix.slice == 1 && (matrix.os == 'macos-latest' || github.ref == 'refs/heads/main' && matrix.os == 'ubuntu-latest' && steps.cargo.outputs.cache-hit != 'true')
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # Most of the daemon's tests wait for a clock or another process, so a Mac's 3 processors sat idle at the
