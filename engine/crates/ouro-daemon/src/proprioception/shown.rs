@@ -72,18 +72,28 @@ impl Readers {
     }
 }
 
-/// Who reads `chat`, by the last message there up to `at_ms`. `None` when nobody had written there.
+/// Who reads `chat`, by the last message there up to `at_ms`, or whoever it is named after when
+/// nobody had written there. `None` when neither says.
 fn readers_of(arc: &ArcStore, root: &Path, chat: &str, at_ms: u64) -> Option<Readers> {
-    let (transport, conversation) = without_thread(chat).split_once(':')?;
+    let chat = plain(chat);
+    let (transport, conversation) = chat.split_once(':')?;
+    let friends = BundleFriends::new(root);
     let sql = "SELECT json_extract(payload, '$.params') FROM inbound_journal
-        WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
+        WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id')
+            IN (?2, 'iMessage;-;' || ?2, 'SMS;-;' || ?2, 'RCS;-;' || ?2, 'any;-;' || ?2,
+                'iMessage;+;' || ?2, 'SMS;+;' || ?2, 'RCS;+;' || ?2, 'any;+;' || ?2)
         AND received_at_ms <= CAST(?3 AS INTEGER) ORDER BY seq DESC LIMIT 1";
     let found = arc.find_payload(sql, &[transport, conversation, &at_ms.to_string()]);
-    let params = found.ok()??;
+    let Some(params) = found.ok()? else {
+        let named = friends.lookup_in_tenant(transport, conversation, None)?;
+        return Some(Readers {
+            who: BTreeSet::from([named.id]),
+            and_others: false,
+        });
+    };
     let meta = &params["transport_meta"];
     let tenant = meta.get("tenant_id").or_else(|| meta.get("tenantId"));
     let tenant = tenant.and_then(Value::as_str);
-    let friends = BundleFriends::new(root);
     let handle = params["sender_external_id"].as_str();
     let sender = handle.map(|handle| {
         let known = friends.lookup_in_tenant(transport, handle, tenant);
@@ -104,8 +114,17 @@ fn readers_of(arc: &ArcStore, root: &Path, chat: &str, at_ms: u64) -> Option<Rea
     })
 }
 
-fn without_thread(chat: &str) -> &str {
-    chat.split_once('#').map_or(chat, |(chat, _)| chat)
+/// `chat` without a thread, and as every machine writes it: Messages has one chat as
+/// `iMessage;-;+1555…` here and `any;-;+1555…` there.
+fn plain(chat: &str) -> String {
+    let chat = chat.split_once('#').map_or(chat, |(chat, _)| chat);
+    let Some((transport, conversation)) = chat.split_once(':') else {
+        return chat.to_owned();
+    };
+    let address = [";-;", ";+;"]
+        .iter()
+        .find_map(|mark| Some(conversation.split_once(mark)?.1));
+    format!("{transport}:{}", address.unwrap_or(conversation))
 }
 
 /// The chat `session` works for: its own, or the one a job or a habit was asked for in.
@@ -113,7 +132,7 @@ fn chat_behind(arc: &ArcStore, session: &str) -> Option<String> {
     let session = session.split("/sub-").next().unwrap_or(session);
     let session = session.strip_suffix(BESIDE).unwrap_or(session);
     match arc.source_for_session(session, None).ok()?.place {
-        Place::Chat(chat) => Some(without_thread(&chat).to_owned()),
+        Place::Chat(chat) => Some(plain(&chat)),
         Place::Unknown => None,
     }
 }
@@ -132,7 +151,7 @@ fn writes_to(arc: &ArcStore, root: &Path, session: &str) -> Vec<String> {
     });
     let chats = target.into_iter().chain(answer);
     chats
-        .map(|(sense, chat)| format!("{}:{chat}", transport_in(root, &sense)))
+        .map(|(sense, chat)| plain(&format!("{}:{chat}", transport_in(root, &sense))))
         .collect()
 }
 
@@ -191,7 +210,7 @@ impl Shown {
                 let (sense, conversation) = said["room"].as_str()?.split_once(':')?;
                 let at = parse_iso8601_utc_ms(said["at"].as_str()?).ok()?;
                 let chat = format!("{}:{conversation}", transport_in(root, sense));
-                Some((without_thread(&chat).to_owned(), at))
+                Some((plain(&chat), at))
             });
             let heard = |(chat, at): &(String, u64)| {
                 // Nobody can say who else was there, but they read the same chat.
@@ -250,7 +269,7 @@ impl Shown {
 
     pub(crate) fn place(&self, place: &Place) -> bool {
         match place {
-            Place::Chat(chat) => !self.chats.contains(without_thread(chat)),
+            Place::Chat(chat) => !self.chats.contains(&plain(chat)),
             Place::Unknown => true,
         }
     }

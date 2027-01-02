@@ -295,3 +295,22 @@ fn hearing_of_a_secret_does_not_open_the_chat_it_was_told_in() {
     let seen = home.chat("Pia");
     assert!(!seen.contains(SECRET) && seen.contains(LIMIT), "{seen}");
 }
+
+/// Each machine has its own way to write one chat.
+#[test]
+fn a_chat_written_another_way_is_the_same_chat() {
+    let home = home(|_, _| json!([mums("imessage:any;-;chat-Mum")]));
+    assert!(!home.chat("Pia").contains(SECRET));
+    // The owner's, as another machine writes it, and by an address nobody has written from yet.
+    for (job, chat) in [
+        ("other-way", "iMessage;-;chat-pat"),
+        ("by-address", "any;-;pat@example.com"),
+    ] {
+        job_for(&home, job, Some(chat));
+        let seen = home.sees(&format!("scheduled:{job}"), None);
+        assert!(
+            seen.contains(SECRET) && seen.contains(LIMIT),
+            "{job}: {seen}"
+        );
+    }
+}
