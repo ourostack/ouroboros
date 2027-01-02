@@ -2759,6 +2759,7 @@ fn a_chat_that_streams_is_told_its_text_is_seen_as_written_and_others_are_not() 
         ("telegram", None),
         ("imessage", None),
         ("teams", Some(GroupChat::default())),
+        ("imessage", Some(GroupChat::default())),
     ] {
         let request = SenseTurnRequest {
             session_id: format!("{sense}:chat-{}", group.is_some()),
@@ -2790,9 +2791,14 @@ fn a_chat_that_streams_is_told_its_text_is_seen_as_written_and_others_are_not() 
         runner.run(&request, &mut |_| {});
     }
     let seen = model.seen.lock().unwrap();
-    let told: Vec<bool> = seen
-        .iter()
-        .map(|r| turn_context(r).contains("They see what you write here as you write it."))
-        .collect();
-    assert_eq!(told, [true, true, false, false]);
+    let told = |words: &str| -> Vec<bool> {
+        let contexts = seen.iter().map(turn_context);
+        contexts.map(|context| context.contains(words)).collect()
+    };
+    let as_written = told("They see what you write here as you write it.");
+    assert_eq!(as_written, [true, true, false, false, false]);
+    // Where nothing shows until the reply is whole, what is written behind an answer delays it
+    // (#6584).
+    let answer_first = told("send it by itself with send_message before");
+    assert_eq!(answer_first, [false, false, true, false, true]);
 }

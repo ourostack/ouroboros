@@ -1329,7 +1329,7 @@ fn start(
         "handed_off": ids,
         "next": format!(
             "It works on its own now. You are woken once each when it ends, asks something or goes \
-             quiet, {back}, so don't wait for it or look in on it. Tell the person you're on it.{placed}"
+             quiet, {back}, so don't wait for it or look in on it. Tell the person you're on it, if you haven't.{placed}"
         ),
     });
     if !not_started.is_empty() {
