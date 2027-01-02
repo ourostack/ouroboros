@@ -2277,6 +2277,64 @@ fn a_part_refused_again_does_not_hide_the_one_that_went() {
     assert_eq!(nothing.data, Some(json!({"nothing_sent": true})));
 }
 
+/// The host asks the model again after a refusal, so the reply can say it differently each time.
+#[test]
+fn a_reply_refused_twice_goes_out_in_other_words_under_its_key() {
+    use ouro_sense_sdk::SenseHandler;
+    let chat = "iMessage;-;+15550199";
+    let refused = || {
+        let body = json!({"status": 500, "error": {"message": "Message failed to send!"},
+            "data": {"guid": "g", "error": 22, "chatGuid": chat, "isFromMe": true, "isSent": false,
+                "tempGuid": "ouro:k:0"}});
+        ScriptedReply::Status(500, body.to_string())
+    };
+    let sent = json!({"status": 200, "data": {"guid": "it-went"}});
+    let (bb, asked) = start_scripted_bb(vec![
+        refused(),
+        refused(),
+        ScriptedReply::Status(200, sent.to_string()),
+    ])
+    .unwrap();
+    let handler = sense_imessage::IMessageHandler::new(
+        Arc::new(
+            sense_imessage::BlueBubblesApi::new(sense_imessage::BlueBubblesConfig {
+                base_url: format!("http://{bb}"),
+                password: "pass".into(),
+                allow_loopback_http: true,
+                timeout: Duration::from_secs(5),
+            })
+            .unwrap(),
+        ),
+        sense_imessage::OutboundConfig::default(),
+        Arc::new(NullSink),
+        Arc::new(sense_imessage::ShutdownSignal::default()),
+    );
+    let says = |text: &str| {
+        let mut message = stream_frame(OutboundKind::Message, "k", text);
+        message.stream_id = None;
+        message.conversation_id = chat.into();
+        message
+    };
+    for words in ["The cake is ordered.", "Yes, the cake is ordered."] {
+        let error = handler.outbound(says(words)).unwrap_err();
+        assert_eq!(error.data, Some(json!({"nothing_sent": true})), "{error:?}");
+    }
+    let went = handler.outbound(says("It is ordered.")).unwrap();
+    assert_eq!(went.external_message_id, "it-went");
+    // What went is never replaced, and a check after a restart still wants the same message.
+    for changed in [
+        handler.outbound(says("Ordered!")),
+        handler.recover_outbound(says("Ordered!")),
+    ] {
+        let error = changed.unwrap_err();
+        assert!(
+            error.message.contains("changed under the same key"),
+            "{error:?}"
+        );
+    }
+    drop(asked);
+}
+
 #[test]
 fn a_late_verdict_counts_once_and_only_when_nothing_newer_got_through() {
     let health = sense_imessage::SendHealth::new();

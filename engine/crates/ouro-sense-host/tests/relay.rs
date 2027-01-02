@@ -725,6 +725,27 @@ fn a_hand_off_in_a_reply_that_was_lost_comes_back_as_unsure() {
     }
 }
 
+/// The chat app refused the reply that says it, so the person's message gets another. Only that
+/// one shows whether the line was left out.
+#[test]
+fn a_hand_off_in_a_reply_that_was_refused_waits_for_the_next_reply() {
+    let reply = format!("It works. {LINK}");
+    for next in [&reply[..], "It works."] {
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let says = Mutex::new(vec![next.to_string(), reply.clone()]);
+        let then: Then = Box::new(move |_, _| TurnReply::Text(says.lock().unwrap().pop().unwrap()));
+        let chat = Chat::on(clock.clone(), true, then);
+        let refused = RpcError::new(code::TERMINAL, "offline").nothing_sent();
+        *chat.rec.refusal.lock().unwrap() = Some(refused);
+        assert_eq!(relay(&chat.rig, LINK, "h7"), Relayed::Handed);
+        let (got, woken) = settled(chat, &clock, 11);
+        assert_eq!(got, [&reply[..], next]);
+        let woken: Vec<_> = woken.iter().map(|w| (&w.0[..], w.2)).collect();
+        let left_out = [(LINK, false)];
+        assert_eq!(woken, left_out[usize::from(next == reply)..], "{next}");
+    }
+}
+
 /// The agent, woken about a line in a lost reply, sends it while the chat answers the person
 /// again: that turn is handed it, and they get it once.
 #[test]

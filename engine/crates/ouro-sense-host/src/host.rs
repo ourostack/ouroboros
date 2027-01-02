@@ -3792,11 +3792,13 @@ impl Host {
             return true;
         }
         let tries_again = |turn: &String| {
-            let turn = store.turn_attempt(turn).ok().flatten();
-            turn.is_some_and(|turn| turn.status == TurnStatus::Pending)
+            let attempt = store.turn_attempt(turn).ok().flatten();
+            attempt.is_some_and(|turn| turn.status == TurnStatus::Pending)
+                || self.writes_again(&job.params, turn)
         };
         // A send still being tried may land with the words in it, and a failed turn goes on from
-        // steps that still ask it to say them. Judge once that is over, however long it takes.
+        // steps that still ask it to say them. So may the next try at a message whose reply was
+        // refused. Judge once that is over, however long it takes.
         if elsewhere == Say::Wait
             || says(&sent("j.status = 'attempted'"))
             || turn.as_ref().is_some_and(tries_again)
@@ -3832,7 +3834,10 @@ impl Host {
         }
         // Nothing sends an `unknown` one again, and it may have arrived. The person's message can
         // be owed again for it, but no turn for that is sure to come ([`Self::replay_owed`]).
-        let lost = sent("j.status = 'unknown'");
+        let lost = sent(
+            "j.status = 'unknown' AND NOT EXISTS (SELECT 1 FROM control_flags \
+             WHERE name = 'never-went:' || j.idempotency_key AND value = 1)",
+        );
         let mut unsure = says(&lost);
         // It may have said it in other words, in a message that may not have arrived.
         let wrote = |turn: &String| !landed.is_empty() || !lost.is_empty() || self.answered(turn);
