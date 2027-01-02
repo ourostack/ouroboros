@@ -336,7 +336,8 @@ describe("ouro presence", () => {
     expect(deps.setExitCode).toHaveBeenCalledWith(1)
     fs.writeFileSync(path.join(bundle("broken", {}), "agent.json"), "{")
     expect(await runOuroCli(["presence", "status", "--agent", "broken"], deps)).toContain("cannot read broken's agent.json")
-    expect(deps.setExitCode).toHaveBeenCalledTimes(2)
+    expect(await runOuroCli(["presence", "join", "--agent", "broken"], deps)).toContain("cannot read")
+    expect(deps.setExitCode).toHaveBeenCalledTimes(3)
   })
 
   it("shows status while presence is off on this machine", async () => {
