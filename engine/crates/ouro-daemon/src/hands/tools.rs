@@ -34,7 +34,7 @@ use crate::hands::outbound_record::{
     sent_text,
 };
 use crate::hands::self_facts::{self, LanesNow};
-use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
+use crate::heart::copies::{CHAT_READ_LIMIT, Copies, For, SessionMachine, same_chat};
 use crate::heart::hand_off::{sub_agent_heeds, sub_agent_heeds_again};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
@@ -158,6 +158,10 @@ const PIN: &str = "[shared location: ";
 const LOCATE_WAIT: Duration = Duration::from_secs(80);
 /// The sense that reads and sends the agent's mail.
 const MAIL_SENSE: &str = "mail";
+
+/// How far the clock of the machine a message went from may be ahead of its chat's.
+// 1 min: agent 2027-01-02, #6455, far more than clocks set over the network differ; guess
+const CLOCKS_APART: u64 = 60_000;
 /// How long `mail_sender` waits: the mail service gets up to 15 seconds each for a mailbox read
 /// already under way, the decision, and each part of the sender's waiting mail, and the sense
 /// stops 15 seconds before the action's 60-second deadline to answer. Chosen by the agent fixing
@@ -1571,7 +1575,8 @@ impl DaemonTools {
     /// Refuses, once, a message to a chat where another copy already sent these words, or may
     /// have sent something, and again when there is another such send. Not when this same send is
     /// `left` where it can still be asked about: making it again brings its receipt, whatever else
-    /// went there. `left` is told whether one of them was this very call, by its key.
+    /// went there. `left` is told whether one of them was this very call, by its key. Where one may
+    /// have arrived, the chat itself is asked, and the agent told what it shows (#6455).
     #[allow(clippy::too_many_arguments)]
     fn not_sent_by_a_copy(
         &self,
@@ -1585,22 +1590,34 @@ impl DaemonTools {
     ) -> Result<(), String> {
         let (session, guest) = (&ctx.session_id, ctx.trust.is_guest());
         let (sense, chat) = (to.sense, to.conversation_id);
-        let Some((keys, note)) = copies.sent_elsewhere(session, guest, sense, chat, said) else {
+        let Some(there) = copies.sent_elsewhere(session, guest, sense, chat, said) else {
             return Ok(());
         };
-        if left(keys.iter().any(|key| key == this))? {
+        if left(there.keys.iter().any(|key| key == this))? {
             return Ok(());
         }
         let call = (
             session.to_string(),
             format!("copy\0{}\0{said}", sent_content(to, text)),
         );
-        let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
-        if (told.get(&call)).is_some_and(|known| keys.iter().all(|key| known.contains(key))) {
-            return Ok(());
+        {
+            let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
+            let known = told.get(&call);
+            if known.is_some_and(|known| there.keys.iter().all(|key| known.contains(key))) {
+                return Ok(());
+            }
+            told.insert(call, there.keys.clone());
         }
-        told.insert(call, keys);
-        Err(note)
+        let shown = there.unsure_since.and_then(|since| {
+            let since = since.saturating_sub(CLOCKS_APART);
+            self.host()?
+                .said_in_chat(sense, chat, since, CHAT_READ_LIMIT)
+        });
+        // Before they are written as JSON, whose escapes could hide a secret from the redactor.
+        let shown: Option<Vec<String>> =
+            shown.map(|said| said.iter().map(|s| self.redactor.redact(s)).collect());
+        let said = self.redactor.redact(said);
+        Err(there.instead(&said, shown.as_deref(), guest))
     }
 
     fn send_message(

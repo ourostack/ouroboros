@@ -85,7 +85,7 @@ const QUOTED: [&str; 4] = ["teams", "telegram", "imessage", "a2a"];
 
 /// How long a slow remote may hold up someone's answer. The next beat has the usual limit.
 // 5 s: agent 2026-12-27, #3899, above a usual fetch; guess, not measured
-const CHAT_READ_LIMIT: Duration = Duration::from_secs(5);
+pub(crate) const CHAT_READ_LIMIT: Duration = Duration::from_secs(5);
 
 /// What a copy's note carries of its chats.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -156,7 +156,7 @@ fn thread(p: &InboundParams) -> Option<&str> {
         .filter(|_| !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&p.transport.as_str()))
 }
 
-fn session(p: &InboundParams) -> String {
+pub(crate) fn session(p: &InboundParams) -> String {
     let chat = format!("{}:{}", p.transport, p.conversation_id);
     match thread(p) {
         Some(id) => format!("{chat}#{id}"),

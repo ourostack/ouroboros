@@ -288,6 +288,7 @@ impl Request {
             trust: Some(ctx.trust.as_str().into()),
             machine_id: store.machine(),
             peer_warnings: Default::default(),
+            cut_off_sessions: Default::default(),
         };
         let monitor = JobMonitor {
             job_id: job_id.to_string(),

@@ -545,6 +545,7 @@ fn play(
                     trust: Some("family".into()),
                     machine_id: None,
                     peer_warnings: Default::default(),
+                    cut_off_sessions: Default::default(),
                 })
                 .map_err(|e| e.to_string())?;
             let scheduler =

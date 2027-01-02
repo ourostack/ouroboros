@@ -63,7 +63,7 @@ pub(crate) use calls::{FOR_ANOTHER, abroad, from_abroad, is_abroad};
 pub(crate) mod cancels;
 mod cards;
 mod conversation;
-pub(crate) use conversation::NotesAhead;
+pub(crate) use conversation::{CHAT_READ_LIMIT, NotesAhead, session as chat_session};
 pub(crate) mod loss;
 mod objects;
 mod remote;
@@ -3087,6 +3087,8 @@ impl Copies {
 /// synced.
 pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
     let place = Place::of(daemon.bundle().root())?;
+    // What the other copies say they finished is over here from the first look at their notes.
+    daemon.note_cut_off();
     let senses: Vec<String> = daemon.bundle().agent.senses.keys().cloned().collect();
     let (asked, connected) = (Arc::downgrade(daemon), host.map(Arc::downgrade));
     let bundle = daemon.bundle().root().to_path_buf();

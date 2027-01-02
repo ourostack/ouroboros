@@ -485,6 +485,7 @@ impl ScheduleTools {
             trust: Some(ctx.trust.as_str().into()),
             machine_id: self.store.machine(),
             peer_warnings: Default::default(),
+            cut_off_sessions: Vec::new(),
         };
 
         let source = self.store.tool_source(ctx, now_ms);
