@@ -42,18 +42,20 @@ fn a_chat_note_waits_until_a_turn_that_read_it_has_completed() {
         first.record_inbound(&inbound(turn, &payload), 1).unwrap();
         first.begin_turn(turn, 3, 1).unwrap();
     }
-    first.leave_chat_note("chat-a", "m2", "two").unwrap();
-    first.leave_chat_note("chat-a", "m1", "one").unwrap();
-    first.leave_chat_note("chat-b", "m3", "other").unwrap();
+    first.leave_chat_note("chat-a", None, "m2", "two").unwrap();
+    first.leave_chat_note("chat-a", None, "m1", "one").unwrap();
+    first
+        .leave_chat_note("chat-b", None, "m3", "other")
+        .unwrap();
     drop(first);
     let back = store_in(b.path());
     let take = |chat: &str, turn: &str, again: bool| -> Vec<String> {
-        let read = back.take_chat_notes(chat, turn, again).unwrap();
+        let read = back.take_chat_notes(chat, None, turn, again).unwrap();
         read.into_iter().map(|n| n.note).collect()
     };
     assert_eq!(take("chat-a", "t1", false), ["two", "one"]);
     // Run again, it reads the same notes and leaves a newer one alone.
-    back.leave_chat_note("chat-a", "m4", "newer").unwrap();
+    back.leave_chat_note("chat-a", None, "m4", "newer").unwrap();
     assert_eq!(take("chat-a", "t1", true), ["two", "one"]);
     // It never finished, so the next turn reads them all.
     assert_eq!(take("chat-a", "t2", false), ["two", "one", "newer"]);
@@ -62,7 +64,8 @@ fn a_chat_note_waits_until_a_turn_that_read_it_has_completed() {
     back.complete_turn("t2").unwrap();
     assert_eq!(take("chat-a", "t3", false), ["two", "one", "newer"]);
     // One replaced since it was read is new.
-    back.leave_chat_note("chat-a", "m1", "one again").unwrap();
+    back.leave_chat_note("chat-a", None, "m1", "one again")
+        .unwrap();
     back.complete_turn("t3").unwrap();
     assert_eq!(take("chat-a", "t4", false), ["one again"]);
     assert_eq!(take("chat-b", "t4", false), ["other"]);

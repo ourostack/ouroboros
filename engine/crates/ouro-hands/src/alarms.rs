@@ -1,8 +1,8 @@
 //! What else will wake the agent for the work it just scheduled.
 
 use crate::monitor::JOB_WOKE;
-use ouro_arc::{ArcStore, JobMonitor, ScheduledTask, WakeOn, format_iso8601_utc};
-use ouro_core::{ToolContext, redact::SecretRedactor};
+use ouro_arc::{ArcStore, JobMonitor, MadeFor, ScheduledTask, WakeOn, format_iso8601_utc};
+use ouro_core::{ToolContext, Trust, redact::SecretRedactor};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -164,6 +164,34 @@ impl Names<'_> {
     }
 }
 
+/// The start of a handed-off job's id. The wake that tells of one has `wake-` before it.
+///
+/// The id says so, because another machine has the wake without the record of its job.
+pub const HANDED_OFF: &str = "handoff-";
+
+/// Whether a turn with `trust` may see `task`: a handed-off job and its wake, only with the trust
+/// it was handed off with.
+pub fn trusted_with(task: &ScheduledTask, trust: Trust) -> bool {
+    let id = task.id.strip_prefix("wake-").unwrap_or(&task.id);
+    let needs = task.trust.as_deref().and_then(Trust::parse);
+    needs.unwrap_or(Trust::Family) <= trust || !id.starts_with(HANDED_OFF)
+}
+
+/// Whether the turn in `chat`, `None` when it may see every chat, may see `task`: only what was
+/// scheduled there, and where another agent asks for several people, only what was scheduled for
+/// `mine`. Watches didn't always keep whose they are, so one that doesn't say is the chat's.
+pub fn is_shown(
+    chat: Option<&str>,
+    mine: Option<&MadeFor>,
+    task: &ScheduledTask,
+    watch: bool,
+) -> bool {
+    chat.is_none_or(|chat| {
+        crate::made_in(task) == Some(chat)
+            && (watch && task.made_for.is_none() || MadeFor::same(task.made_for.as_ref(), mine))
+    })
+}
+
 /// The write already succeeded. A failed read must not invite a retry or stop a shell job.
 pub fn add_related(
     store: &ArcStore,
@@ -185,7 +213,13 @@ pub fn add_related(
         let chat = visible_chat(store, ctx);
         let elsewhere = store.elsewhere();
         let mut others = Vec::new();
-        for (other, monitor) in store.local_alarms(&task.id, chat.as_deref())? {
+        for (other, monitor) in store.local_alarms(&task.id)? {
+            let mine = task.made_for.as_ref();
+            if !trusted_with(&other, ctx.trust)
+                || !is_shown(chat.as_deref(), mine, &other, monitor.is_some())
+            {
+                continue;
+            }
             let theirs = names.in_alarm(&other, monitor.as_ref());
             let Some(shared) = work.intersection(&theirs).next() else {
                 continue;

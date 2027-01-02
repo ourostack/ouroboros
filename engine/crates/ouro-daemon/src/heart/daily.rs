@@ -16,6 +16,7 @@
 
 use crate::heart::scheduler::scheduler_lane;
 use crate::proprioception::now_board::Labels;
+use crate::proprioception::receipts;
 use crate::recent_exchange::harness_wrote;
 use crate::{Daemon, LaneExecutorRegistry};
 use ouro_arc::{
@@ -408,6 +409,10 @@ fn writer(friends: &BundleFriends, arc: &ArcStore, moment: &Moment) -> Option<Fr
         return None;
     }
     let (transport, chat) = moment.session.split_once(':')?;
+    // An older record of another agent has no `kind`, but only agents write here.
+    if transport == receipts::PEERS {
+        return None;
+    }
     let tenant = arc.chat_identity(transport, chat).ok()?.2;
     let friend = friends.lookup_past(transport, moment.sender.as_ref()?, tenant.as_deref())?;
     let known = friend.trust_level > Trust::Stranger && !friend.revoked();

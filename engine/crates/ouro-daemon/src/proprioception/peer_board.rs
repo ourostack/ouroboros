@@ -219,6 +219,14 @@ fn kept_off(bundle_root: &Path) -> Option<Vec<String>> {
     }
 }
 
+/// Whether a Family peer may hear `name`: not when `keepOffBoard` lists it, or can't be read.
+pub(crate) fn may_hear(bundle_root: &Path, name: &str) -> bool {
+    kept_off(bundle_root).is_some_and(|list| {
+        let mut rules: Vec<_> = list.iter().map(|e| (Exclusion::new(e), false)).collect();
+        goes(name, &mut rules)
+    })
+}
+
 enum Exclusion {
     Track(String),
     Name {

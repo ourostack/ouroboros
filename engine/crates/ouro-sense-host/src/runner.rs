@@ -587,17 +587,13 @@ pub trait TurnRunner: Send + Sync {
         conversation_id: &str,
         handed: &Handed<'_>,
     ) -> Result<(), String> {
+        let to = handed.to(sense, conversation_id);
         if sense == "a2a" {
-            let delivery = host.send_peer_message(
-                conversation_id,
-                handed.in_reply_to,
-                handed.text,
-                handed.key,
-                Some(crate::host::PeerSender {
-                    session: handed.from,
-                    turn: None,
-                }),
-            )?;
+            let sender = crate::host::PeerSender {
+                session: handed.from,
+                turn: None,
+            };
+            let delivery = host.send_peer_to(&to, handed.text, handed.key, Some(sender), None)?;
             return match delivery {
                 crate::host::PeerDelivery::Delivered { .. } => {
                     host.pass_on(sense, conversation_id, handed);
@@ -608,15 +604,8 @@ pub trait TurnRunner: Send + Sync {
                 }
             };
         }
-        host.send_proactive_with_attachments(
-            sense,
-            conversation_id,
-            handed.in_reply_to,
-            handed.text,
-            &[],
-            handed.key,
-        )
-        .map(|_| host.pass_on(sense, conversation_id, handed))
+        host.send_proactive_to(&to, handed.text, &[], handed.key, None)
+            .map(|_| host.pass_on(sense, conversation_id, handed))
     }
 
     /// Gives a handed message back to the agent to judge: the turn in its chat read it, and the

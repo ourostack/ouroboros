@@ -35,10 +35,11 @@
 use crate::Daemon;
 use crate::hands::carry_on::{self, Behind};
 use crate::proprioception::card_words::CardDesks;
+use crate::proprioception::steering;
 use crate::senses::events::{heard_to_ms, undated};
 use ouro_arc::{
     ArcStore, JobMonitor, JobRecord, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, LeftOut,
-    MonitorEnd, MonitorWake, Record, ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn,
+    MadeFor, MonitorEnd, MonitorWake, Record, ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn,
     WatchPosition, bundle_db_path, format_iso8601_utc,
 };
 use ouro_core::outside::mark;
@@ -859,6 +860,31 @@ enum NotStarted {
     Now(String),
 }
 
+/// Opens the line of a [`ToolContext::action_key`] that says who the watch of a command that is
+/// started again was made for.
+const RELAUNCH: &str = "relaunch:";
+
+/// Who the watch of the command that `ctx`'s call starts again was made for, as its key has it.
+fn relaunched(ctx: &ToolContext) -> Option<&str> {
+    let mut lines = ctx.action_key.as_deref()?.lines();
+    lines.find_map(|line| line.strip_prefix(RELAUNCH))
+}
+
+/// Who `ctx`'s call is made for: a command started again is still its watch's, whoever the chat's
+/// turn runs for now.
+pub(crate) fn runs_for(ctx: &ToolContext) -> Option<MadeFor> {
+    match relaunched(ctx) {
+        Some(made_for) => serde_json::from_str(made_for).ok()?,
+        None => steering::runs_for(&ctx.session_id),
+    }
+}
+
+/// Whether another agent began the turn of `ctx`'s call in its own name. A command started again is
+/// no turn's.
+pub(crate) fn in_own_name(ctx: &ToolContext) -> bool {
+    relaunched(ctx).is_none() && steering::in_own_name()
+}
+
 /// Starts the monitor's command again as a background job through the `shell` tool, with the
 /// task's trust, returning the new job's id, which is the `planned` one.
 fn relaunch(
@@ -878,6 +904,8 @@ fn relaunch(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("scheduled:{}", task.id));
     let trust = crate::heart::scheduler::resolve_task_trust(task);
+    let start = planned.map_or_else(String::new, |id| format!("{START_AS}{id}\n"));
+    let key = format!("{start}{RELAUNCH}{}", json!(task.made_for));
     let now = |e: crate::DaemonError| NotStarted::Now(e.to_string());
     if daemon
         .clears_unattended(trust, &call)
@@ -887,12 +915,7 @@ fn relaunch(
         return Err(NotStarted::ForGood);
     }
     let said = daemon
-        .run_tool_unattended(
-            &session,
-            trust,
-            &call,
-            planned.map(|id| format!("{START_AS}{id}")),
-        )
+        .run_tool_unattended(&session, trust, &call, Some(key))
         .map_err(now)?
         .content;
     serde_json::from_str::<Value>(&said)
@@ -1327,6 +1350,7 @@ fn same_batch(a: &ScheduledTask, b: &ScheduledTask) -> bool {
         && a.created_by_session == b.created_by_session
         && a.trust == b.trust
         && a.machine_id == b.machine_id
+        && MadeFor::same(a.made_for.as_ref(), b.made_for.as_ref())
 }
 
 /// The scan lock serializes choosing a host; its existing task claim survives a restart.
@@ -1825,6 +1849,7 @@ pub(crate) fn watch_look(
         created_at_ms: Some(now_ms),
         trust: Some(ctx.trust.as_str().into()),
         machine_id: arc.machine(),
+        made_for: runs_for(ctx),
         peer_warnings: None,
         cut_off_sessions: Vec::new(),
     };

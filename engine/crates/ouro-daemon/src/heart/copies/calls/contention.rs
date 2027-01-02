@@ -85,6 +85,7 @@ impl Remote {
             trust: Trust::Family,
             input: json!({"sense":"teams","conversation_id":"synthetic","text":"synthetic"}),
             digest: None,
+            words_digest: None,
             key: format!("key-{n}"),
             reminder: None,
             wake: None,

@@ -62,6 +62,9 @@ struct SavedOutput {
     stderr_from: Option<usize>,
 }
 
+/// Ends what a job says of its chat when somebody there asked for it themselves.
+const OWN_JOB: &str = ":own";
+
 /// `4 MiB`, `64 KiB` or `100 bytes`.
 fn size(bytes: usize) -> String {
     if bytes >= 1 << 20 && bytes.is_multiple_of(1 << 20) {
@@ -314,9 +317,7 @@ impl ShellTools {
             let mut spec = self.spec.clone().temp_dir(&temp);
             if ctx.trust.is_guest() {
                 spec.guest = true;
-                // A guest's jobs carry their chat's name, which is its temp folder's.
-                let chat = temp.file_name().unwrap_or_default();
-                spec.profile = chat.to_string_lossy().into();
+                spec.profile = self.guest_jobs(ctx);
             }
             let (reads, lists) = self.place.readable(ctx);
             spec.read_paths.extend(reads);
@@ -324,6 +325,30 @@ impl ShellTools {
             spec.write_paths.extend(self.place.writable(ctx));
             spec
         }
+    }
+
+    /// What a job says of the guest's turn that started it: whose work it is, or only the chat when
+    /// the turn doesn't know, as every job did before jobs kept this.
+    fn guest_jobs(&self, ctx: &ToolContext) -> String {
+        let by = self.place.runs_for(ctx);
+        let name = self.place.guest_name(ctx, by.as_ref());
+        match by {
+            Some(by) if by.agent.is_none() => name + OWN_JOB,
+            // The chat comes along, so that stopping its guests' jobs finds this one too.
+            Some(_) => format!("{name}:{}", self.place.guest_name(ctx, None)),
+            None => name,
+        }
+    }
+
+    /// Whether a guest's turn may see `job`: its chat started it, and not for somebody else there
+    /// whom another agent asks for.
+    fn is_shown(&self, job: &JobRecord, ctx: &ToolContext) -> bool {
+        let (_, started) = job.sandbox_profile.split_once(':').unwrap_or_default();
+        let chat = self.place.guest_name(ctx, None);
+        let by = self.place.runs_for(ctx);
+        let mine = self.place.guest_name(ctx, by.as_ref());
+        // The chat's own people see each other's.
+        started == chat || started.split(':').next() == Some(mine.as_str())
     }
 
     /// Runs a `shell` call. A foreground command that fails, times out or is cancelled through
@@ -376,6 +401,7 @@ impl ShellTools {
                 &id,
                 command,
                 &cwd,
+                self.place.runs_for(ctx),
             ) {
                 Ok(mut body) => {
                     body["sandbox"] = json!(self.sandbox_now(&id));
@@ -390,6 +416,7 @@ impl ShellTools {
         {
             let key = ctx.action_key.as_deref();
             let planned = key.and_then(|key| key.strip_prefix(START_AS));
+            let planned = planned.and_then(|id| id.lines().next());
             let id = self
                 .jobs
                 .start_as(planned, &spec, command, &cwd, ctx)
@@ -469,13 +496,12 @@ impl ShellTools {
         ToolOutcome::ok(self.redactor.redact(&body.to_string()))
     }
 
-    /// The job a call names. A guest's turn finds only those its own chat started.
+    /// The job a call names. A guest's turn finds only those [`Self::is_shown`] lets it see.
     fn job(&self, a: &Value, ctx: &ToolContext) -> Result<JobRecord, String> {
         let id = a.get("job_id").and_then(Value::as_str);
         let id = id.ok_or("`job_id` (string) is required")?;
         let job = self.jobs.status(id).map_err(|e| e.to_string())?;
-        let chat = self.effective_spec(ctx).profile;
-        if ctx.trust.is_guest() && job.sandbox_profile.split(':').nth(1) != Some(&chat) {
+        if ctx.trust.is_guest() && !self.is_shown(&job, ctx) {
             return Err(JobError::Unknown(id.into()).to_string());
         }
         Ok(job)

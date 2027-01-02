@@ -541,6 +541,7 @@ fn stored_task(id: &str, schedule: &str, last_run: Option<&str>, next: &str) -> 
         machine_id: None,
         peer_warnings: Default::default(),
         cut_off_sessions: Default::default(),
+        made_for: None,
     }
 }
 

@@ -801,6 +801,71 @@ mod related_alarms {
         serde_json::from_str(&outcome.content).unwrap()
     }
 
+    /// What went wrong: the note told a friend in a group of the job its owner handed off there,
+    /// which `list_scheduled_tasks` keeps from them.
+    #[test]
+    fn the_note_names_only_what_the_same_turn_can_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, tools) = tools_in(dir.path(), clock());
+        let chat = "imessage:club";
+        let (owner, friend) = (caller(chat, Trust::Family), caller(chat, Trust::Friend));
+        let job = json!({
+            "job": "Price the plums for boats/dock#42.", "done_when": "There is a price.",
+            "words": "What do the plums cost?",
+        });
+        let job = call(&tools, &owner, "hand_off", job);
+        let id = job["handed_off"][0].as_str().unwrap();
+        // Once it is due it is an alarm like any other, which the note can name.
+        let mut due = store.get_record(KIND_SCHEDULED_TASKS, id).unwrap().unwrap();
+        due.body["status"] = json!("active");
+        store
+            .cas_update(KIND_SCHEDULED_TASKS, id, due.generation, &due.body)
+            .unwrap();
+        let alarm = json!({"title": "Dock", "prompt": "Look at boats/dock#42.", "in_minutes": 60});
+        for (ctx, sees) in [(&friend, false), (&owner, true)] {
+            let list = call(&tools, ctx, "list_scheduled_tasks", json!({})).to_string();
+            let set = call(&tools, ctx, "schedule_task", alarm.clone());
+            let note = set["related_alarms"].to_string();
+            assert_eq!(
+                (list.contains(id), note.contains(id)),
+                (sees, sees),
+                "{note}"
+            );
+            assert_eq!(note.contains("plums"), sees, "{note}");
+        }
+        // Their own earlier one is still named to them.
+        let again = call(&tools, &friend, "schedule_task", alarm);
+        assert_eq!(
+            again["related_alarms"][0]["prompt"],
+            "Look at boats/dock#42."
+        );
+    }
+
+    /// A watch saved before watches kept whose they are is everybody's in its chat, and only there.
+    #[test]
+    fn a_watch_that_does_not_say_whose_it_is_belongs_to_its_chat() {
+        let by = |whose: &str| {
+            let by =
+                json!({"asked": {}, "agent": "biscuit", "whose": whose, "chat": "a2a:biscuit"});
+            Some(serde_json::from_value::<ouro_arc::MadeFor>(by).unwrap())
+        };
+        let shown = |chat: Option<&str>, made_for: Option<ouro_arc::MadeFor>, watch: bool| {
+            let task = json!({"id": "w1", "title": "t", "prompt": "p", "schedule": "1h",
+                "enabled": true, "one_shot": true, "status": "watching", "trust": "friend",
+                "created_by_session": "a2a:biscuit", "made_for": made_for});
+            let task = serde_json::from_value(task).unwrap();
+            ouro_hands::alarms::is_shown(chat, by("kit").as_ref(), &task, watch)
+        };
+        let here = Some("a2a:biscuit");
+        assert!(shown(here, None, true), "saved before");
+        assert!(
+            !shown(here, None, false),
+            "a reminder the agent there asked for itself"
+        );
+        assert!(shown(here, by("kit"), true) && !shown(here, by("zoe"), true));
+        assert!(!shown(Some("a2a:crumpet"), None, true) && shown(None, by("zoe"), true));
+    }
+
     fn start(store: &ArcStore, id: &str, at: u64) -> String {
         let key = format!("scheduled:{id}:{at}");
         store
@@ -3641,6 +3706,33 @@ fn watches_without_an_answer_survive_a_restart_and_go_together() {
         assert!(prompts[0].contains(&format!("news-{id}")), "{prompts:?}");
     }
     assert!(scheduler.tick().tasks_ran.is_empty());
+}
+
+#[test]
+fn watches_for_two_people_one_agent_asks_for_are_not_read_in_one_turn() {
+    let w = world();
+    let arc = w.arc();
+    for (id, whose) in [
+        ("for-kit", "kit"),
+        ("also-for-kit", "kit"),
+        ("for-zoe", "zoe"),
+    ] {
+        finished_watch(&w.daemon, id, "a2a:biscuit");
+        let rec = arc.get_scheduled_task(id).unwrap().unwrap();
+        let mut task = serde_json::to_value(rec.body).unwrap();
+        task["made_for"] =
+            json!({"asked": {}, "agent": "biscuit", "whose": whose, "chat": "a2a:biscuit"});
+        arc.cas_update(KIND_SCHEDULED_TASKS, id, rec.generation, &task)
+            .unwrap();
+    }
+    while !w.scheduler.tick().tasks_ran.is_empty() {}
+    let prompts = w.model.all();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    for prompt in &prompts {
+        let kits = prompt.contains("news-for-kit");
+        assert_eq!(kits, prompt.contains("news-also-for-kit"), "{prompts:?}");
+        assert_ne!(kits, prompt.contains("news-for-zoe"), "{prompts:?}");
+    }
 }
 
 struct LateWatch(Arc<Daemon>, Mutex<usize>);

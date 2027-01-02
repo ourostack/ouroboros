@@ -319,6 +319,7 @@ impl Rig {
 
     fn reply(&self, id: u64, conversation: &str, thread: Option<&str>) -> Result<Value, RpcError> {
         let params = OutboundParams {
+            asked_by: None,
             meta: self.host.meta(),
             idempotency_key: format!("out-{id}"),
             transport: "mail".into(),

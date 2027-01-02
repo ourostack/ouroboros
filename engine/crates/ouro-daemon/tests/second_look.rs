@@ -290,6 +290,7 @@ fn a_line_handed_over_during_a_quiet_look_goes_out() {
         text: "The van is back.",
         in_reply_to: None,
         key: "van",
+        asked_by: None,
     };
     let host = w.daemon.sense_host().unwrap();
     let trust = ouro_core::exec::Trust::Friend;

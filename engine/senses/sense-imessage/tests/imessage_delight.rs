@@ -892,6 +892,7 @@ fn typing(state: TypingState) -> TypingParams {
 
 fn message(key: &str, text: &str) -> OutboundParams {
     OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: HostMeta {
             nonce: "n".into(),

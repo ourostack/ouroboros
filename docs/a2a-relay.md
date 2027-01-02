@@ -114,3 +114,21 @@ A vault that opens but has no copy of the old key can't help: the sense says so 
 A peer's turn runs at the trust level in its friend record when the peer's DID is in the A2A sense's peers file (`<state>/senses/a2a/peers.json`, or `--peers-file`). A signed message from any other DID runs at Friend at most, whatever its friend record says.
 
 To hold every peer lower, set a cap in the agent's `agent.json`, for example `"senses": {"a2a": {"enabled": true, "maxPeerTrust": "friend"}}`. A `maxPeerTrust` that can't be read counts as Friend.
+
+When a peer passes on somebody's request, its message says whose it is. The envelope's `askedBy` holds:
+
+- `trust`: how far the sending agent trusts that person.
+- `who`: the sending agent's own reference for that person in that chat. It is random, so the peer can tell two people apart. Someone with a friend record keeps the same one in a chat, on one machine; an agent that runs on several machines gives them one on each, and a turn doesn't see what was passed on for them under another. Someone without a friend record gets a new one with each message. When a message gives neither `who` nor `name`, the agent that gets it counts it as somebody of its own, so two people it knows nothing of never share a turn or a task.
+- For a Family peer, also `name`, `chat` (the kind of chat they asked in, such as `imessage`, and never which one) and `message` (the id of their message). Someone listed under `senses.a2a.keepOffBoard` goes without these.
+
+The turn reads whose request it is, and how far the peer trusts them, in the `from` of the `<outside>` mark around the peer's words. A message with only files has no mark, so a line above the files says it.
+
+The turn then runs at that trust when it is lower than the peer's own, and never higher. When that trust is below Family, the turn sees nothing the peer passed on for anyone else. The peer's own turns do see it, since the peer said it, but never where the person asked.
+
+A reminder, a handed-off job, a sub-agent, or a background command and the watch on it that such a turn makes belongs to that person too. It runs at that trust, what it sends the peer carries the same `askedBy`, and its news goes only to them. Below Family, only turns for the same person list, read, change or cancel it, and each person's commands have a temporary folder of their own. When such a job waits for a yes, its question carries that `askedBy` too, and a turn for anyone else below Family is told that no such request is open. A command or watch saved before the agent kept whose it was still belongs to the whole chat.
+
+A file the peer sends on with somebody's request opens, below Family, only in turns for that person and in the peer's own, for commands and file tools alike. It stays theirs when the peer comes to trust them more or less. A file that came without `askedBy` stays open to everyone in that chat.
+
+An answer carries the same `askedBy` back. The agent that first passed the request on looks `who` up and shows its turn which chat that person asked in, so the answer can be sent there. It doesn't say which thread of that chat.
+
+A message without `askedBy` is the peer's own work, its answer to something the receiving agent itself asked, or comes from a version that doesn't send it. It runs at the peer's trust.

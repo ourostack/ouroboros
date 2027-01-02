@@ -4,7 +4,7 @@
 
 use crate::common::*;
 use ouro_arc::{SideEffectAttempt, SideEffectStatus, TurnStatus};
-use ouro_sense_host::host::PeerSender;
+use ouro_sense_host::host::{Address, PeerSender};
 use ouro_sense_host::runner::{ApprovalPrompt, TurnReply};
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
@@ -233,6 +233,7 @@ fn a_handed_busy_peer_line_waits_until_delivery_or_one_terminal_notice() {
             text: "The van comes at noon.",
             in_reply_to: None,
             key: "handed-send",
+            asked_by: None,
         };
         assert_eq!(
             rig.host
@@ -364,6 +365,7 @@ fn a_handed_line_the_reading_turn_sent_gets_only_its_peer_failure_notice() {
         text: "The van comes at noon.",
         in_reply_to: None,
         key: "handed-send",
+        asked_by: None,
     };
     assert_eq!(
         rig.host
@@ -449,6 +451,7 @@ fn a_reused_peer_answer_binds_the_turn_before_its_different_final_reply() {
         text: "The van comes at noon.",
         in_reply_to: Some("ask"),
         key: "dispatch",
+        asked_by: None,
     };
     assert_eq!(
         rig.host
@@ -697,9 +700,15 @@ fn send_plan(rig: &Rig) {
         session: "a2a:did:key:butler",
         turn: Some("a2a:a2a:reader"),
     };
-    let (butler, key) = ("did:key:butler", "tool:send_message:file");
+    let butler = Address {
+        sense_id: "a2a",
+        conversation_id: "did:key:butler",
+        in_reply_to: None,
+        asked_by: None,
+    };
+    let key = "tool:send_message:file";
     (rig.host)
-        .send_peer_files(butler, None, "the plan", &files, key, sender)
+        .send_peer_files(&butler, "the plan", &files, key, sender)
         .unwrap();
 }
 
@@ -1522,6 +1531,68 @@ fn a_busy_peer_that_then_cannot_be_reached_still_gets_the_message_once() {
         clock.advance(3_600_000);
         let late = (rig.store).claim_due_scheduled_task(clock.now_ms(), "late", true, &[]);
         assert!(late.unwrap().is_none(), "nothing to tell the agent");
+        client.shutdown();
+        rig.host.shutdown();
+    }
+}
+
+/// Every try says whose ask it passes on, and the wake that says it failed is for them.
+#[test]
+fn a_message_kept_for_a_busy_peer_stays_its_askers_to_the_end() {
+    use ouro_core::ManualClock;
+    let kit = AskedBy {
+        name: Some("Kit".into()),
+        trust: Some("friend".into()),
+        who: Some("b2".into()),
+        ..AskedBy::default()
+    };
+    let for_kit = ouro_arc::MadeFor {
+        asked: serde_json::json!(kit),
+        agent: Some("did:key:crumpet".into()),
+        whose: "b2".into(),
+        chat: "a2a:did:key:crumpet".into(),
+        reply: None,
+    };
+    let unclear = RpcError::new(code::UNCONFIRMED, "no answer");
+    for (last, says) in [
+        (peer_busy(), "was not delivered"),
+        (unclear, "may have arrived"),
+    ] {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let rig = rig_on(clock.clone(), echo_runner(), manual_peers);
+        let peer = Scripted::new(move |_, n| Err(if n < 3 { peer_busy() } else { last.clone() }));
+        let client = connect_as(&rig, "a2a", peer.clone());
+        assert!(rig.host.wait_idle(T));
+        let to = Address {
+            sense_id: "a2a",
+            conversation_id: "did:key:butler",
+            in_reply_to: None,
+            asked_by: Some(&kit),
+        };
+        let from = PeerSender {
+            session: "a2a:did:key:crumpet",
+            turn: None,
+        };
+        let made_for = Some(for_kit.clone());
+        (rig.host)
+            .send_peer_to(&to, "Is it dry?", "same-key", Some(from), made_for)
+            .unwrap();
+        let notice = || rig.store.list_scheduled_tasks().unwrap().remove(0);
+        assert_eq!(notice().made_for.as_ref(), Some(&for_kit));
+        for _ in 0..2 {
+            clock.advance(60_000);
+            rig.host.sweep_stuck_outbound();
+        }
+        assert_eq!(peer.kinds().len(), 3);
+        clock.advance(3_600_000);
+        rig.host.sweep_stuck_outbound();
+        assert!(rig.host.busy_peers().unwrap().is_empty());
+        let told = notice();
+        assert!(told.prompt.contains(says), "{}", told.prompt);
+        assert_eq!(told.made_for.as_ref(), Some(&for_kit));
+        let seen = peer.seen.lock().unwrap();
+        assert!(seen.iter().all(|p| p.asked_by.as_ref() == Some(&kit)));
+        drop(seen);
         client.shutdown();
         rig.host.shutdown();
     }
@@ -2897,6 +2968,7 @@ fn stuck_sending(rig: &Rig, transport: &str, key: &str, at_ms: u64, supports_ide
 
 fn stuck_params(transport: &str, key: &str) -> OutboundParams {
     OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: HostMeta {
             nonce: String::new(),
@@ -3010,6 +3082,93 @@ fn recovered_mail_and_a2a_uncertainty_warns_the_originating_turn_against_resendi
         );
         client.shutdown();
     }
+}
+
+#[test]
+fn how_a_send_ended_is_told_only_to_the_person_the_peer_asked_for_it() {
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let seen = turns.clone();
+    let runner = FnRunner::new(move |req, _| {
+        let turn = (req.text.clone(), req.inbound_key.clone());
+        seen.lock().unwrap().push(turn);
+        TurnReply::Text("Done.".into())
+    });
+    let family = ouro_core::exec::Trust::Family;
+    let mut people = friends();
+    people.push(friend("synthetic-peer", family, "a2a", "peer-ext"));
+    let rig = rig_with_friends(
+        runner,
+        |c| {
+            c.senses[0]
+                .transports
+                .push(ouro_sense_host::config::TransportBinding {
+                    transport: "a2a".into(),
+                    trust_ceiling: family,
+                });
+            let mut phone = c.senses[0].transports[0].clone();
+            phone.transport = "phone".into();
+            c.senses[0].transports.push(phone);
+        },
+        people,
+    );
+    let uncertain = Scripted::new(|p, _| match p.text == ANSWER {
+        true => Err(RpcError::new(
+            code::UNCONFIRMED,
+            "delivery may have completed",
+        )),
+        false => Ok(()),
+    });
+    let asks = |client: &SenseClient, id: &str, who: Option<&str>| {
+        let mut p = inbound("a2a", "c1", "peer-ext", id, "Any news?");
+        let asked = who.map(|who| serde_json::json!({"trust": "friend", "who": who}));
+        p.transport_meta = serde_json::json!({"peer": true, "asked_by": asked});
+        client.send_inbound(&p).unwrap();
+        assert!(rig.host.wait_idle(T));
+        turns.lock().unwrap().last().unwrap().clone()
+    };
+    let client = connect_scripted(&rig, uncertain.clone());
+    let (_, kits) = asks(&client, "kit-1", Some("kit"));
+    let (_, yes) = asks(&client, "yes", None);
+    client.shutdown();
+
+    // One went to the peer for Kit, and one went to another chat from Kit's turn. One more went
+    // to the phone when the peer itself had said yes to what Kit asked for.
+    let to_peer = "tool:send_message:chat-dm:home:1:d";
+    let mut for_kit = stuck_params("a2a", to_peer);
+    for_kit.asked_by = Some(AskedBy {
+        trust: Some("friend".into()),
+        who: Some("kit".into()),
+        ..AskedBy::default()
+    });
+    stuck(&rig, &for_kit, now_ms(), true);
+    let elsewhere = "tool:send_message:a2a:c1:1:d";
+    rig.store.bind_send_turn(&kits.unwrap(), elsewhere).unwrap();
+    stuck_sending(&rig, "chat-dm", elsewhere, now_ms(), true);
+    let (yes, allowed) = (yes.unwrap(), "tool:send_message:a2a:c1:2:d");
+    let decided = serde_json::json!({
+        "kind": "approval", "session_id": "a2a:c1", "checkpoint_id": "cp", "digest": "d",
+        "approved": true, "actor_trust": "family", "summary": "Send it?",
+        "origin": {"key": "chat:kit-1", "friend_id": null, "trust": "friend",
+                   "asked_by": {"trust": "friend", "who": "kit"}},
+    });
+    let fact = format!("decisions:turn:{yes}");
+    rig.store.save_side_effect_payload(&fact, &decided).unwrap();
+    rig.store.bind_send_turn(&yes, allowed).unwrap();
+    stuck_sending(&rig, "phone", allowed, now_ms(), true);
+
+    let client = connect_scripted(&rig, uncertain);
+    assert!(rig.host.wait_idle(T));
+    for (id, who) in [("zoe-1", Some("zoe")), ("own-1", None)] {
+        let (read, _) = asks(&client, id, who);
+        assert!(!read.contains("may not have fully arrived"), "{id}: {read}");
+    }
+    let (read, _) = asks(&client, "kit-2", Some("kit"));
+    assert!(read.contains("a message you sent here with"), "{read}");
+    for to in ["chat-dm", "phone"] {
+        let note = format!("a message you sent to {to}:c1 with");
+        assert!(read.contains(&note), "{read}");
+    }
+    client.shutdown();
 }
 
 #[test]
@@ -3228,7 +3387,7 @@ fn an_unconfirmed_imessage_tool_send_is_not_echoed_as_final_text() {
         let host = sender.lock().unwrap().take().unwrap();
         let key = "tool:send_message:imessage:room:call:digest";
         host.store()
-            .bind_imessage_turn(req.inbound_key.as_deref().unwrap(), key)
+            .bind_send_turn(req.inbound_key.as_deref().unwrap(), key)
             .unwrap();
         let result = host.send_proactive("imessage", "room", ANSWER, key);
         assert!(result.unwrap_err().contains("Do not resend"));
@@ -3554,14 +3713,14 @@ fn replay_tool_send(turn: &str, own: bool) {
         clock.advance(100);
         start(author);
     }
-    rig.store.bind_imessage_turn(author, key).unwrap();
+    rig.store.bind_send_turn(author, key).unwrap();
     stuck_on(&rig, "imessage", key, clock.now_ms());
     rig.store
         .unconfirmed_send(key, "no answer", false, clock.now_ms())
         .unwrap();
     if !own {
         rig.store.complete_turn(author).unwrap();
-        rig.store.bind_imessage_turn(turn, key).unwrap();
+        rig.store.bind_send_turn(turn, key).unwrap();
     }
     // A second restart must not move the guard past the original send either.
     clock.advance(1_000);
@@ -4027,6 +4186,7 @@ fn crashed_hand_off(rig: &Rig, (sense, transport): (&str, &str), tries: Tries, m
         text: ANSWER,
         in_reply_to: None,
         key: HANDED,
+        asked_by: None,
     };
     let mut params = inbound(
         transport,

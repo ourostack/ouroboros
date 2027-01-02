@@ -787,6 +787,23 @@ fn a_less_trusted_turn_neither_reads_nor_cancels_the_wake() {
     assert!(!text.contains("Tram A."), "{text}");
     let (text, is_error) = w.tool(Trust::Friend, "cancel_scheduled_task", &wake);
     assert!(is_error, "{text}");
+
+    // Nor what tells of the wake once it is lost.
+    let arc = w.arc();
+    let of = arc.get_scheduled_task(wake["id"].as_str().unwrap());
+    let of = of.unwrap().unwrap().body;
+    for start in ["cut-off-", "cut-off-refused-"] {
+        let mut notice = of.clone();
+        notice.id = format!("{start}wake-{id}-1-9");
+        notice.status = "active".into();
+        notice.created_by_session = Some("cli".into());
+        arc.create_scheduled_task(&notice).unwrap();
+        let notice = json!({"id": notice.id});
+        let (text, is_error) = w.tool(Trust::Friend, "cancel_scheduled_task", &notice);
+        assert!(is_error, "{text}");
+        let (text, is_error) = w.tool(Trust::Family, "cancel_scheduled_task", &notice);
+        assert!(!is_error, "{text}");
+    }
 }
 
 #[test]

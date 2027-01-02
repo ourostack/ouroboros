@@ -1556,7 +1556,7 @@ fn silence_never_settles_a_question_whose_quote_the_chats_notes_made_too_long() 
         store.fail_turn(key, "failed", 1).unwrap();
         let chat = format!("chat-dm:{GROUP}");
         store
-            .leave_chat_note(&chat, "out:earlier:1", &note)
+            .leave_chat_note(&chat, None, "out:earlier:1", &note)
             .unwrap();
         let (client, _) = connected(&d);
         assert!(d.rig.host.wait_idle(T));
@@ -2565,7 +2565,7 @@ fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
     let brief = owed_turns(&seen).remove(0);
     assert!(
         brief.contains(
-            "Since the oldest of them, you sent this chat (newest first); if that already \
+            "Since the oldest of them, you sent this chat (newest first, 3 at most); if that already \
              answered them, reply NO_REPLY:\n- 60 min ago: Yes, Thursday is on."
         ),
         "{brief}"
@@ -4249,5 +4249,303 @@ fn a_streamed_reply_refused_as_too_late_is_not_called_unsent() {
         assert!(!turn.contains("they have none of it"), "{turn}");
     }
     assert!(runner.friction.lock().unwrap().is_empty());
+    stop(d, client);
+}
+
+/// Another agent's own ask and the one it passes on for a friend each get a turn at their own
+/// trust, whether the host catches up after a restart or a later message comes first.
+#[test]
+fn asks_a_peer_passes_on_for_different_people_are_owed_apart() {
+    const PEER: &str = "did:key:butler";
+    let peers = |c: &mut HostConfig| {
+        c.senses.push(SenseBinding::new(
+            "a2a",
+            "tok-a2a",
+            vec![TransportBinding {
+                transport: "a2a".into(),
+                trust_ceiling: Trust::Family,
+            }],
+            true,
+        ));
+    };
+    let ask = |key: &str, text: &str, asked: serde_json::Value| {
+        let mut p = inbound("a2a", PEER, PEER, key, text);
+        p.transport_meta = json!({"peer": true, "asked_by": asked});
+        p
+    };
+    let kit = json!({"name": "Kit", "trust": "friend"});
+    let (broken, seen) = model(|req| {
+        if req.text.contains("the weather") {
+            return TurnReply::Text("Sunny.".into());
+        }
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    let d = start_with(None, "v1", broken, T15, peers);
+    let (client, _) = connect(&d.rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    send(&d, &client, &ask("k1", "Open the safe.", kit));
+    send(&d, &client, &ask("p1", "And the weather?", json!(null)));
+    assert!(
+        owed_turns(&seen).is_empty(),
+        "Kit's ask is not the peer's to have answered"
+    );
+    assert_eq!(owed(&d), [(PEER.to_string(), 1)], "and it is still owed");
+    send(&d, &client, &ask("p2", "Paint the boat.", json!(null)));
+    assert_eq!(owed(&d), [(PEER.to_string(), 2)]);
+
+    let dir = stop(d, client);
+    let (fixed, seen) = model(|_| TurnReply::Text("Done.".into()));
+    let d = start_with(Some(dir), "v2", fixed, T15 + HOUR, peers);
+    let (client, rec) = connect(&d.rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    wait_for("both answered", || sent_to(&rec, PEER).len() == 2);
+    assert!(d.rig.host.wait_idle(T));
+    let turns = seen.lock().unwrap().clone();
+    let told: Vec<_> = turns
+        .iter()
+        .map(|r| {
+            let about = ["safe", "boat"].map(|word| r.text.contains(word));
+            (about, r.sender.effective)
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ([true, false], Trust::Friend),
+            ([false, true], Trust::Family)
+        ]
+    );
+    let sent_since = ["safe", "boat"].map(|word| {
+        let turn = turns.iter().find(|r| r.text.contains(word)).unwrap();
+        turn.text.contains("Sunny.")
+    });
+    assert_eq!(
+        sent_since,
+        [false, true],
+        "what the peer was told doesn't count as Kit's answer"
+    );
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// A second try at one person's ask quotes nothing another is still owed.
+#[test]
+fn a_second_try_for_one_person_quotes_nothing_owed_to_another() {
+    const PEER: &str = "did:key:butler";
+    let peers = |c: &mut HostConfig| {
+        c.senses.push(SenseBinding::new(
+            "a2a",
+            "tok-a2a",
+            vec![TransportBinding {
+                transport: "a2a".into(),
+                trust_ceiling: Trust::Family,
+            }],
+            true,
+        ));
+    };
+    let ask = |key: &str, text: &str, name: &str| {
+        let mut p = inbound("a2a", PEER, PEER, key, text);
+        p.transport_meta = json!({"peer": true, "asked_by": {"name": name, "trust": "friend"}});
+        p
+    };
+    let failed = || TurnReply::Failed {
+        retryable: false,
+        outage: false,
+        detail: POISONED.into(),
+    };
+    let (broken, _) = model(move |_| failed());
+    let d = start_with(None, "v1", broken, T15, peers);
+    let (client, _) = connect(&d.rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    send(&d, &client, &ask("z1", "Move the clinic visit.", "Zoe"));
+    send(&d, &client, &ask("k1", "Paint the boat.", "Kit"));
+    let dir = stop(d, client);
+
+    let (fixed, seen) = model(move |req| match req.text.contains("clinic") {
+        true => failed(),
+        false => TurnReply::Text("Done.".into()),
+    });
+    let d = start_with(Some(dir), "v2", fixed, T15 + HOUR, peers);
+    let (client, rec) = connect(&d.rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    wait_for("Kit is answered", || {
+        sent_to(&rec, PEER)
+            .iter()
+            .any(|text| text.contains("Done."))
+    });
+    assert!(d.rig.host.wait_idle(T));
+    let turns = seen.lock().unwrap();
+    assert!(
+        !turns
+            .iter()
+            .any(|t| t.text.contains("boat") && t.text.contains("clinic"))
+    );
+    drop(turns);
+    assert_eq!(owed(&d), [(PEER.to_string(), 1)], "Zoe's is still owed");
+    stop(d, client);
+}
+
+/// A turn for one person shows nothing owed to another, so it is no reason to leave them waiting.
+#[test]
+fn an_ask_owed_to_one_person_is_queued_behind_a_turn_for_another() {
+    const PEER: &str = "did:key:butler";
+    let peers = |c: &mut HostConfig| {
+        c.senses.push(SenseBinding::new(
+            "a2a",
+            "tok-a2a",
+            vec![TransportBinding {
+                transport: "a2a".into(),
+                trust_ceiling: Trust::Family,
+            }],
+            true,
+        ));
+    };
+    let ask = |key: &str, text: &str, name: &str| {
+        let mut p = inbound("a2a", PEER, PEER, key, text);
+        p.transport_meta = json!({"peer": true, "asked_by": {"name": name, "trust": "friend"}});
+        p
+    };
+    let (broken, _) = model(|_| TurnReply::Failed {
+        retryable: false,
+        outage: false,
+        detail: POISONED.into(),
+    });
+    let d = start_with(None, "v1", broken, T15, peers);
+    let (client, _) = connect(&d.rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    send(&d, &client, &ask("k1", "When is the boat?", "Kit"));
+    d.rig.store.set_flag("paused", true, T15).unwrap();
+    let dir = stop(d, client);
+
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let (fixed, seen) = model(move |req| {
+        if req.text.contains("the weather") {
+            let _ = gate.lock().unwrap().recv_timeout(T);
+        }
+        TurnReply::Text("Done.".into())
+    });
+    let d = start_with(Some(dir), "v2", fixed, T15 + HOUR, peers);
+    let (client, rec) = connect(&d.rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    assert!(d.rig.host.wait_idle(T));
+    d.rig.store.set_flag("paused", false, T15 + HOUR).unwrap();
+    client
+        .send_inbound(&ask("n1", "And the weather?", "Nora"))
+        .unwrap();
+    wait_for("Nora's turn runs", || !seen.lock().unwrap().is_empty());
+    d.rig.host.replay_owed("a2a");
+    let queued = || {
+        d.rig
+            .sink
+            .events()
+            .iter()
+            .filter(|e| e.name == "owed_replay")
+            .count()
+    };
+    assert_eq!(queued(), 1, "Kit's ask waits behind Nora's");
+    d.rig.host.replay_owed("a2a");
+    assert_eq!(queued(), 1, "once");
+    go.send(()).unwrap();
+    wait_for("both answered", || sent_to(&rec, PEER).len() == 2);
+    assert!(d.rig.host.wait_idle(T));
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// What tells one asker from another when messages join a turn also tells them apart when the
+/// journal says what is still owed.
+#[test]
+fn the_journal_and_the_host_agree_on_who_asked() {
+    let kit = json!({"trust": "friend", "name": "Kit", "chat": "imessage", "who": "a1"});
+    let pairs = [
+        (kit.clone(), kit.clone(), true),
+        // The message differs each time, and a reference outweighs a name.
+        (
+            kit.clone(),
+            json!({"trust": "friend", "message": "m-2", "who": "a1"}),
+            true,
+        ),
+        (
+            kit.clone(),
+            json!({"trust": "friend", "name": "Kit", "chat": "imessage"}),
+            false,
+        ),
+        (kit.clone(), json!({"trust": "friend", "who": "b2"}), false),
+        (kit.clone(), json!({"trust": "family", "who": "a1"}), false),
+        // Two people it says nothing of may be anyone.
+        (
+            json!({"trust": "friend"}),
+            json!({"trust": "friend"}),
+            false,
+        ),
+        // No trust, one that names no level, and something unreadable are all a friend's.
+        (
+            json!({"trust": " Friend ", "name": " Kit "}),
+            json!({"name": "Kit"}),
+            true,
+        ),
+        (
+            json!({"trust": "emperor", "name": "Kit"}),
+            json!({"name": "Kit"}),
+            true,
+        ),
+        (
+            json!({"trust": "emperor", "name": " "}),
+            json!("Nora"),
+            false,
+        ),
+        (
+            json!({"trust": "friend", "name": "Kit"}),
+            json!({"trust": "friend", "name": "kit"}),
+            false,
+        ),
+        (json!(null), json!({"trust": "friend"}), false),
+        (json!(null), json!(null), true),
+    ];
+    let (runner, _) = model(|req| match req.text.contains("the weather") {
+        true => TurnReply::Text("Sunny.".into()),
+        false => TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        },
+    });
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.senses.push(SenseBinding::new(
+            "a2a",
+            "tok-a2a",
+            vec![TransportBinding {
+                transport: "a2a".into(),
+                trust_ceiling: Trust::Family,
+            }],
+            true,
+        ));
+    });
+    let (client, _) = connect(&d.rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    for (i, (first, second, same)) in pairs.into_iter().enumerate() {
+        // As the host keeps it: somebody it says nothing of is known by the message.
+        let key = |asked, n: &str| {
+            AskedBy::read(asked)
+                .map(|a| ouro_sense_host::identity::asker_key(&a.known_by(&format!("{n}-{i}"))))
+        };
+        let agree = key(&first, "lost") == key(&second, "told");
+        assert_eq!(agree, same, "{first} {second}");
+        let peer = format!("did:key:peer-{i}");
+        let ask = |n: &str, text: &str, asked: &serde_json::Value| {
+            let mut p = inbound("a2a", &peer, &peer, &format!("{n}-{i}"), text);
+            p.transport_meta = json!({"peer": true, "asked_by": asked});
+            send(&d, &client, &p);
+        };
+        ask("lost", "Open the safe.", &first);
+        ask("told", "And the weather?", &second);
+        let left = owed(&d).into_iter().any(|(chat, _)| chat == peer);
+        assert_eq!(left, !same, "{first} {second}");
+    }
     stop(d, client);
 }

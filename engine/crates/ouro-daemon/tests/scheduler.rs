@@ -497,6 +497,7 @@ fn inner_lane_falls_back_to_outward_when_inner_is_unconfigured() {
             machine_id: None,
             peer_warnings: Default::default(),
             cut_off_sessions: Default::default(),
+            made_for: None,
         })
         .unwrap();
 
@@ -551,6 +552,7 @@ fn paused_flag_suppresses_all_runs_until_unpaused() {
             machine_id: None,
             peer_warnings: Default::default(),
             cut_off_sessions: Default::default(),
+            made_for: None,
         })
         .unwrap();
 
@@ -596,6 +598,7 @@ fn due_task(id: &str, at: u64, one_shot: bool) -> ScheduledTask {
         created_at_ms: Some(at),
         trust: Some("friend".into()),
         machine_id: None,
+        made_for: None,
         peer_warnings: Default::default(),
         cut_off_sessions: Default::default(),
     }
@@ -848,6 +851,7 @@ fn a_recurring_task_runs_while_the_chat_that_made_it_is_busy_and_only_its_own_se
             machine_id: None,
             peer_warnings: Default::default(),
             cut_off_sessions: Default::default(),
+            made_for: None,
         })
         .unwrap();
 
@@ -1836,6 +1840,7 @@ fn control_server_autostarts_background_scheduler_and_stops_cleanly_on_drop() {
             machine_id: None,
             peer_warnings: Default::default(),
             cut_off_sessions: Default::default(),
+            made_for: None,
         })
         .unwrap();
 
@@ -1943,6 +1948,7 @@ fn a_scheduled_task_into_a_chat_sees_the_recent_exchange_there() {
                 machine_id: None,
                 peer_warnings: Default::default(),
                 cut_off_sessions: Default::default(),
+                made_for: None,
             })
             .unwrap();
     }

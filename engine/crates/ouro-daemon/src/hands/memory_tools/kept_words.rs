@@ -15,6 +15,8 @@ use std::collections::{HashMap, HashSet};
 
 /// How the session of a scheduled task or a handed-off job begins.
 const SCHEDULED: &str = "scheduled:";
+/// How the session of a chat with another agent begins.
+const PEER_CHATS: &str = "a2a:";
 
 /// The words in `text`, lowercased.
 fn words(text: &str) -> Vec<String> {
@@ -91,7 +93,8 @@ pub(super) fn fit(hits: &mut Vec<MemoryHit>, limit: usize) -> bool {
 
 impl MemoryTools {
     /// The lines kept from what people said ([`crate::heart::daily`]), by id: in every chat, or
-    /// in `session` alone.
+    /// in `session` alone. A line kept from another agent doesn't say whose ask it was, so a turn
+    /// that may see one chat alone gets none of them.
     pub(super) fn kept_words(
         &self,
         session: Option<&str>,
@@ -100,7 +103,9 @@ impl MemoryTools {
         Ok(lines
             .map_err(|e| e.to_string())?
             .into_iter()
-            .filter(|line| session.is_none_or(|s| line.body["session"] == s))
+            .filter(|line| {
+                session.is_none_or(|s| line.body["session"] == s && !s.starts_with(PEER_CHATS))
+            })
             .map(|line| (line.id, line.body))
             .collect())
     }

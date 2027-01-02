@@ -167,6 +167,7 @@ impl World {
             machine_id: None,
             peer_warnings: Default::default(),
             cut_off_sessions: Default::default(),
+            made_for: None,
         };
         self.store.create_scheduled_task(&task).unwrap();
     }

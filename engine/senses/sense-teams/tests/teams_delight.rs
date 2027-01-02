@@ -548,6 +548,7 @@ impl Chat {
 
 fn params(kind: OutboundKind, key: &str, stream: Option<&str>, text: &str) -> OutboundParams {
     OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: HostMeta {
             nonce: String::new(),

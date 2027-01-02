@@ -67,6 +67,7 @@ use crate::heart::refused_sign_in::{SignIns, Waiter, WaitsForSignIn};
 use crate::heart::schedule_tools::HabitRunnerSlot;
 use crate::heart::scheduler::LiveHabitRunner;
 use crate::proprioception::applies::{Applies, Audience};
+use crate::proprioception::askers;
 use crate::proprioception::open_things::OpenThings;
 use crate::proprioception::peer_board;
 use crate::proprioception::receipts;
@@ -128,7 +129,8 @@ pub use ouro_sense_host::runner::REFUSAL_REPLY;
 use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_host::runner::refusal_notice;
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
-use proprioception::steering::Steering;
+use ouro_sense_sdk::InboundParams;
+use proprioception::steering::{Asker, Steering};
 use resume::Found;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -534,16 +536,22 @@ pub enum TrustSource {
 }
 
 impl TrustSource {
-    fn describe(source: Option<Self>) -> String {
+    fn describe(source: Option<Self>, req: &TurnRequest) -> String {
         match source {
             Some(Self::Default) => "default".into(),
             Some(Self::Caller) => "caller set --trust".into(),
             Some(Self::KnownSender) => "known sender".into(),
             Some(Self::TransportCapped(level)) => {
-                format!(
-                    "known sender: {}; limited by transport",
-                    format_trust(level)
-                )
+                let asker = req
+                    .asked_by
+                    .as_ref()
+                    .map(ouro_sense_host::identity::trust_of);
+                let limit = if asker == Some(req.trust) {
+                    "whose ask it passes on"
+                } else {
+                    "transport"
+                };
+                format!("known sender: {}; limited by {limit}", format_trust(level))
             }
             None => "source unknown".into(),
         }
@@ -604,6 +612,10 @@ pub struct TurnRequest {
     /// Who wrote the messages it answers, when that is several people.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub askers: Vec<String>,
+    /// Whose ask the message passes on, when another agent sent it and says so. `trust` is
+    /// already no more than theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<ouro_sense_sdk::AskedBy>,
 }
 
 impl TurnRequest {
@@ -638,6 +650,7 @@ impl TurnRequest {
             expects_result: false,
             answers: Vec::new(),
             askers: Vec::new(),
+            asked_by: None,
         }
     }
 }
@@ -4174,11 +4187,8 @@ impl Daemon {
             },
             Arc::clone(&self.clock),
         ));
-        let files = ouro_hands::Place::new(
-            &self.workspace_root,
-            self.bundle().root(),
-            Some(Arc::clone(&arc)),
-        );
+        let files =
+            hands::tools::place(&self.workspace_root, self.bundle().root(), Arc::clone(&arc));
         let dirty_exporter = Arc::clone(&exporter);
         let on_write: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             dirty_exporter.mark_dirty();
@@ -6773,7 +6783,9 @@ impl Daemon {
         let clock = self.turn_clock(&req, 0);
         let own = (base.clone(), clock.clone(), None);
         let session = left.session.as_str();
-        let tools = self.tools_with_subagents(asked, shared, &hooks, own, None, (&cancel, None));
+        let asker = asked.made_for.clone().map(Asker::from).map(Arc::new);
+        let cancelled = (&cancel, None);
+        let tools = self.tools_with_subagents(asked, asker, shared, &hooks, own, None, cancelled);
         let stops = self.stops();
         heart::hand_off::sub_agent_stands_still_when_told(&shared.arc, session, &cancel, stops);
         if let Some(model) = model {
@@ -7957,8 +7969,24 @@ impl Daemon {
                 lines.push(format!("participants: {}", who.join(", ")));
             }
         }
+        if let Some(asked) = &req.asked_by {
+            let key = ouro_sense_host::identity::asker_key(asked);
+            lines.push(format!(
+                "{}{}",
+                recent_exchange::ASKER,
+                neutralize_turn_context_tags(&key)
+            ));
+            let arc = self.state.get().map(|s| s.arc.as_ref());
+            let place = arc.and_then(|arc| askers::place(arc, asked, &req.session));
+            if let Some(reply) = place.and_then(|place| place.reply) {
+                lines.push(format!(
+                    "asked_in: {} (where they asked you; what you send there reaches them)",
+                    neutralize_turn_context_tags(&reply.to_string())
+                ));
+            }
+        }
         let source = if req.waited_context.is_empty() {
-            TrustSource::describe(req.trust_source)
+            TrustSource::describe(req.trust_source, req)
         } else {
             "source per message".into()
         };
@@ -7967,6 +7995,41 @@ impl Daemon {
             lines.push("When asked to check a charge, purchase or account, first call `shared_login` with no arguments, even if you can't see transactions. Check before answering or asking for access. Keep the list private: don't name or describe any items unless asked which ones are shared. Say what you could verify and what's missing. A login isn't proof of a charge.".into());
         }
         lines.join("\n")
+    }
+
+    /// Who began `session`'s turn `key`, which goes on after an approval, and whose ask another
+    /// agent passed on with it: a job's own record says, else the message that began the turn.
+    fn who_began(
+        &self,
+        arc: &ArcStore,
+        session: &str,
+        key: Option<&str>,
+    ) -> (Option<Asker>, Option<ouro_sense_sdk::AskedBy>) {
+        let asker = Asker::of_task(arc, session).or_else(|| {
+            let key = ouro_arc::answers(key?);
+            let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+            let row = arc.find_payload(sql, &[key]).ok()??;
+            let params = serde_json::from_value::<InboundParams>(row["params"].clone()).ok()?;
+            let message = (row["sense_id"].as_str()?, &params, key);
+            Some(Asker::of_message(self.bundle().root(), session, message))
+        });
+        let passed_on = asker.as_ref().and_then(|asker| asker.passed_on().cloned());
+        (asker, passed_on)
+    }
+
+    /// Whose ask, passed on by another agent, the turn `req` runs for.
+    /// It answers the message `turn` is the key of.
+    fn for_asker(
+        &self,
+        req: &TurnRequest,
+        turn: Option<&str>,
+    ) -> Option<outbound_record::ForAsker> {
+        let asked = req.asked_by.as_ref()?;
+        let arc = self.state.get().map(|s| s.arc.as_ref());
+        let mut asker = outbound_record::ForAsker::of(arc, asked, turn);
+        // A task's session has no one else's turns in it.
+        asker.known |= req.session.starts_with("scheduled:");
+        Some(asker)
     }
 
     /// Keep the claims separate from the bound sender and scrub them before journaling.
@@ -7984,7 +8047,7 @@ impl Daemon {
                 let mut row = format!(
                     "message {}: {}",
                     index + 1,
-                    TrustSource::describe(item.trust_source)
+                    TrustSource::describe(item.trust_source, req)
                 );
                 self.append_claims(
                     &mut row,
@@ -8154,6 +8217,7 @@ impl Daemon {
                 session,
                 friend.as_deref(),
                 group.as_ref(),
+                req.asked_by.as_ref(),
                 self.clock.now_ms(),
             ),
             hours: self.bundle().agent.context.now_board_hours,
@@ -9374,6 +9438,26 @@ impl Daemon {
         })
     }
 
+    /// Those of `sends`, to the chat of `req`, that its turn may hear of: one that runs for a
+    /// person another agent asked for hears only of theirs.
+    fn sends_heard(
+        req: &TurnRequest,
+        shared: &SharedState,
+        mut sends: Vec<ouro_arc::Moment>,
+    ) -> Result<Vec<ouro_arc::Moment>> {
+        if let Some(asked) = &req.asked_by {
+            let mut theirs = BTreeSet::new();
+            for send in &sends {
+                let (_, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
+                if stored.is_some_and(|s| outbound_record::is_for(asked, &s.payload["asked_by"])) {
+                    theirs.insert(send.key.clone());
+                }
+            }
+            sends.retain(|send| theirs.contains(&send.key));
+        }
+        Ok(sends)
+    }
+
     /// Each of `sends` with whether it is old and a turn here was told how it stands. A cut takes
     /// that turn's opening out of the history, so the first turn to find it there notes it, for
     /// turns that are sent the chat at the same trust.
@@ -9673,7 +9757,7 @@ impl Daemon {
         }
         // Read only now, because word of one can have come since its sense was asked.
         let sends = sends_here
-            .then(|| shared.arc.checked_sends(&req.session))
+            .then(|| Self::sends_heard(req, shared, shared.arc.checked_sends(&req.session)?))
             .transpose()?;
         preparation.next(Phase::Evidence);
         let shown_ms = self.clock.now_ms();
@@ -9748,6 +9832,7 @@ impl Daemon {
             Arc::clone(&self.redactor),
             history_trust,
             req.reply_to.as_ref(),
+            self.for_asker(req, req.inbound_key.as_deref()),
         ));
         // A clean turn runs on nothing stored and is saved after it.
         let kept = if req.clean_context {
@@ -9767,6 +9852,8 @@ impl Daemon {
         preparation.next(Phase::HooksLoad);
         let hooks = Arc::new(self.hooks()?);
         let child_model = child_model.filter(|_| !hands_off(req) && !first_look);
+        let asker = Asker::of_task(&shared.arc, &req.session);
+        let asker = Arc::new(asker.unwrap_or_else(|| Asker::of(req)));
         let mut cfg = self.conversation_turn_config(req, model_name);
         let applies = (!apart && req.transport.as_deref() != Some("subagent"))
             .then(|| self.applies(req, view.whole, req.friend_id.as_deref(), &shared.arc))
@@ -9789,10 +9876,10 @@ impl Daemon {
                 || !also.is_empty()
                 || req.inbound_key.as_deref() != Some(answers));
         // Who asked matters only in a group.
-        let asker = (req.group.as_ref()).map(|_| req.friend_id.clone().unwrap_or_default());
+        let sender = (req.group.as_ref()).map(|_| req.friend_id.clone().unwrap_or_default());
         let answering = answering
             .along_with(also)
-            .sent_by(asker)
+            .sent_by(sender)
             .written_by(&req.askers)
             .owing(owes);
         // A clean turn isn't given what the chat was told.
@@ -9826,7 +9913,9 @@ impl Daemon {
                                     cfg.waiting.as_ref().map(|w| w.wait.since_ms),
                                 ),
                                 friend: req.friend_id.clone(),
+                                made_for: None,
                             },
+                            Some(Arc::clone(&asker)),
                             shared,
                             &hooks,
                             (
@@ -10166,7 +10255,8 @@ impl Daemon {
             (
                 history_trust,
                 answers.as_ref(),
-                outbound_record::TakenSends::of(&history),
+                outbound_record::TakenSends::of(&history)
+                    .read_for(self.for_asker(req, req.inbound_key.as_deref())),
             ),
         );
         looped.imessage = imessage_sends.as_deref().map(|sends| ImessageEvidence {
@@ -10295,6 +10385,7 @@ impl Daemon {
             req.trust,
             req.inbound_key.as_deref(),
             heart::asks::goes_on(req.inbound_key.as_deref()),
+            asker.runs_for(&req.session),
         );
         handed_off.heeds_its_chat(&cancel);
         let own_jobs = OwnJobs::of_turn(
@@ -10308,7 +10399,7 @@ impl Daemon {
             self.bundle().root(),
             &shared.arc,
             &req.session,
-            req.trust,
+            (req.trust, req.asked_by.is_some()),
             &cancel,
         );
         let mut cost = self.own_cost(req, &shared.arc);
@@ -10772,9 +10863,11 @@ impl Daemon {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tools_with_subagents(
         &self,
-        asked: AskedBy,
+        mut asked: AskedBy,
+        asker: Option<Arc<Asker>>,
         shared: &Arc<SharedState>,
         hooks: &Arc<Hooks>,
         (cfg_preview, turn_clock, look): (TurnConfig, ouro_core::TurnClock, Option<TurnConfig>),
@@ -10787,6 +10880,7 @@ impl Daemon {
         let AskedBy {
             habit: origin,
             friend,
+            ..
         } = asked.clone();
         let base = self.live_tools(shared);
         let message = cfg_preview.message.as_deref();
@@ -10806,6 +10900,10 @@ impl Daemon {
             )),
             base,
         ]));
+        asked.made_for = asker
+            .as_ref()
+            .and_then(|asker| asker.runs_for(&cfg_preview.session_id));
+        let base = proprioception::steering::made_for(asker, base);
         let Some(model) = child_model else {
             return base;
         };
@@ -10846,6 +10944,7 @@ impl Daemon {
             rng: Arc::new(OsRng),
             telemetry: Arc::new(self.turn_sink()),
             store: Arc::clone(&shared.arc),
+            made_for: asked.made_for.clone(),
             bundle_root: self.bundle().root().to_path_buf(),
             context: self.bundle().agent.context.clone(),
             context_budget: self.budget(&cfg),
@@ -11079,8 +11178,12 @@ impl Daemon {
             let root = self.bundle().root();
             let unsaved = |history: &[Message]| {
                 let (arc, cancel, chat) = (&shared.arc, mailbox.cancel_token(), &req.session);
-                let since =
-                    outbound_record::since_asked(root, arc, chat, req.trust, cancel, history)?;
+                let asked = resume::asked_at(history, waiting).map(|at| &history[..=at]);
+                let key = asked
+                    .and_then(|asked| asked.get(resume::opened(asked)))
+                    .and_then(resume::turn_key);
+                let reader = (req.trust, self.who_began(arc, chat, key).1.is_some());
+                let since = outbound_record::since_asked(root, arc, chat, reader, cancel, history)?;
                 brought = !since.is_empty();
                 Ok(since)
             };
@@ -11098,6 +11201,14 @@ impl Daemon {
             .get(opened)
             .and_then(resume::turn_key)
             .map(str::to_owned);
+        // `req` names who approved. Who asked is in the message that began the turn; when that
+        // can't be read, a message this sends says only how far they are trusted.
+        let (asker, passed_on) = self.who_began(&shared.arc, &req.session, original_key.as_deref());
+        let asker = asker.map(Arc::new);
+        let req = &TurnRequest {
+            asked_by: passed_on,
+            ..req.clone()
+        };
         // Once the approval is used up, only this keeps the failed messages the turn was shown
         // from being told again while it goes on.
         let _going_on = original_key.as_deref().map(|key| self.goes_on_with(key));
@@ -11189,7 +11300,9 @@ impl Daemon {
             AskedBy {
                 habit: habit_origin,
                 friend,
+                made_for: None,
             },
+            asker.clone(),
             shared,
             &hooks,
             (
@@ -11269,7 +11382,8 @@ impl Daemon {
             (
                 history_trust,
                 answers.as_ref(),
-                outbound_record::TakenSends::of(&history),
+                outbound_record::TakenSends::of(&history)
+                    .read_for(self.for_asker(req, original_key.as_deref())),
             ),
         );
         looped.ledger = Some(self.cost_ledger(&shared.arc, &req.session));
@@ -11450,6 +11564,7 @@ impl Daemon {
             req.trust,
             original_key.as_deref(),
             true,
+            asker.and_then(|asker| asker.runs_for(&req.session)),
         );
         handed_off.heeds_its_chat_again(&history, &cancel);
         let own_jobs = OwnJobs::of_turn(
@@ -11463,7 +11578,7 @@ impl Daemon {
             self.bundle().root(),
             &shared.arc,
             &req.session,
-            req.trust,
+            (req.trust, req.asked_by.is_some()),
             &cancel,
         );
         let picks = applies.filter(|_| sense != "voice");

@@ -29,6 +29,7 @@ use crate::heart::hand_off::{self, InTurn, Went};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::heart::{habit_pause, notes};
+use crate::outbound_record::ForAsker;
 use crate::proprioception::applies::{Applies, Audience};
 use crate::recent_exchange::recent_exchange_elsewhere;
 use crate::{
@@ -53,6 +54,7 @@ use ouro_core::{
 };
 use ouro_mind::{Diagnostic, LaneName, RepairActor, Severity};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+use ouro_sense_sdk::AskedBy;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1097,6 +1099,7 @@ pub(super) fn tell_lost(
     };
     let notice = ScheduledTask {
         created_by_session: hand_off::notice_from(arc, task),
+        made_for: task.made_for.clone(),
         target_sense,
         target_conversation_id,
         ..arc.wake_task(
@@ -2332,13 +2335,20 @@ impl BackgroundScheduler {
         // A guest's task reads only the chat it was made in.
         let shown = task_target_session(&claimed.task).filter(|chat| {
             !resolve_task_trust(&claimed.task).is_guest()
-                || claimed.task.created_by_session.as_ref() == Some(chat)
+                || ouro_hands::made_in(&claimed.task) == Some(chat.as_str())
         });
+        // One made for somebody another agent asked for reads only their part of that chat.
+        let made_for = claimed.task.made_for.as_ref();
+        let asked_by = made_for
+            .filter(|by| by.agent.is_some())
+            .and_then(|by| AskedBy::read(&by.asked));
         let recent = shown.map(|chat| {
+            let asker = asked_by.as_ref();
             let mut recent = recent_exchange_elsewhere(
                 &self.daemon,
                 &chat,
                 resolve_task_trust(&claimed.task),
+                asker.map(|asked| ForAsker::of(Some(arc), asked, None)),
                 now_ms,
             );
             let sense = claimed.task.target_sense.as_deref().unwrap_or_default();
@@ -2384,6 +2394,7 @@ impl BackgroundScheduler {
         req.lane = scheduler_lane(&self.daemon);
         req.trust = resolve_task_trust(&claimed.task);
         req.transport = Some("scheduler".into());
+        req.asked_by = asked_by;
         req.clean_context = claimed.task.id.starts_with(REFUSAL);
         req.expects_result = job.is_some() || fresh_look::is_look(&claimed.task.id);
         let key = occurrence_key(arc, &run_session, occurrence_ms);
@@ -3677,6 +3688,8 @@ impl HabitRunner for LiveHabitRunner {
             Some(files) => writing_for(Some(ouro_arc::HabitOrigin::SelfMade), files, tools),
             None => tools,
         };
+        // A habit runs for nobody, also when somebody's turn has it run.
+        let tools = crate::proprioception::steering::made_for(None, tools);
         let rest = crate::rest::Rest::local(
             self.store.clone(),
             self.clock.clone(),
@@ -3768,6 +3781,7 @@ impl HabitRunner for LiveHabitRunner {
                 &self.store,
                 bundle.root(),
                 &session,
+                None,
                 None,
                 None,
                 now_ms,
@@ -3922,6 +3936,7 @@ impl HabitRunner for LiveHabitRunner {
             trust,
             None,
             false,
+            None,
         );
         let own_jobs = OwnJobs::of_turn(
             &self.store,
@@ -4166,6 +4181,7 @@ mod tests {
                 machine_id: None,
                 peer_warnings: None,
                 cut_off_sessions: Vec::new(),
+                made_for: None,
             })
             .unwrap();
         let model = Arc::new(CountingModel(AtomicUsize::new(0)));
@@ -4229,6 +4245,7 @@ mod tests {
                 machine_id: None,
                 peer_warnings: None,
                 cut_off_sessions: Vec::new(),
+                made_for: None,
             })
             .unwrap();
         let model = Arc::new(CountingModel(AtomicUsize::new(0)));
@@ -4360,6 +4377,7 @@ mod tests {
                 machine_id: None,
                 peer_warnings: None,
                 cut_off_sessions: Vec::new(),
+                made_for: None,
             })
             .unwrap();
         let model = Arc::new(CountingModel(AtomicUsize::new(0)));
@@ -4509,6 +4527,7 @@ mod tests {
                 machine_id: None,
                 peer_warnings: None,
                 cut_off_sessions: Vec::new(),
+                made_for: None,
             })
             .unwrap();
         let store_for_hook = store.clone();
@@ -4684,6 +4703,7 @@ mod tests {
             machine_id: None,
             peer_warnings: None,
             cut_off_sessions: Vec::new(),
+            made_for: None,
         }
     }
 
@@ -5043,6 +5063,31 @@ mod tests {
         let quiet = crate::heart::monitors::scan(&daemon, clock.now_ms());
         assert_eq!(quiet.fired, ["wake-job-1"]);
         assert!(quiet.errors.is_empty(), "{quiet:?}");
+    }
+
+    #[test]
+    fn what_tells_of_a_lost_task_is_for_whoever_the_task_was() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("agent.json"),
+            r#"{"name":"synthetic","outward":{"provider":"synthetic","model":"synthetic-1"},"inner":{"provider":"synthetic","model":"synthetic-1"}}"#,
+        )
+        .unwrap();
+        let daemon = Arc::new(Daemon::open(dir.path()).unwrap());
+        let arc = daemon.arc_store().unwrap();
+        let mut task = arc.wake_task("rem".into(), "Oven".into(), "Say it.".into(), "friend", 1);
+        task.made_for = Some(ouro_arc::MadeFor {
+            asked: json!({"name": "Kit", "trust": "friend"}),
+            agent: Some("did:key:butler".into()),
+            whose: "kit".into(),
+            chat: "a2a:did:key:butler".into(),
+            reply: None,
+        });
+        arc.create_scheduled_task(&task).unwrap();
+        tell_lost(&daemon, &arc, &task, 1, "", Lost::CutOff).unwrap();
+        let tasks = arc.list_scheduled_tasks().unwrap();
+        let notice = tasks.iter().find(|t| t.id.starts_with(LOST)).unwrap();
+        assert_eq!(notice.made_for, task.made_for);
     }
 
     #[test]

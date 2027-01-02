@@ -183,6 +183,7 @@ fn sealed_message(rig: &Rig, text: &str) -> String {
 /// Asks the sense to send `text` to `to` and returns whether it reported the send done.
 fn reply(rig: &Rig, id: u64, to: &str) -> bool {
     let out = OutboundParams {
+        asked_by: None,
         meta: rig.host.meta(),
         idempotency_key: format!("a2a-out-{id}"),
         transport: "a2a".into(),

@@ -3,6 +3,7 @@
 //! what is waiting, failing or due (`inner`).
 
 pub(crate) mod applies;
+pub(crate) mod askers;
 pub(crate) mod card_words;
 pub mod inner;
 pub(crate) mod lessons;

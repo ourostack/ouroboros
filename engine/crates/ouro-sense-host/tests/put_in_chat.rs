@@ -298,6 +298,43 @@ fn what_others_write_reaches_a_turn_with_news_and_gets_its_own_turn() {
     client.shutdown();
 }
 
+/// News for another agent goes on while it passes on Kit's ask, whose words are for Kit's turn
+/// alone.
+#[test]
+fn what_a_peer_passes_on_does_not_reach_its_own_turn_with_news() {
+    let gate = Arc::<Gate>::default();
+    let (run, log) = runner(&gate, ok);
+    let rig = rig_with_friends(
+        run,
+        |c| c.senses[0].transports[0].transport = "a2a".into(),
+        vec![owner_friend("butler", Trust::Family, "a2a", "butler")],
+    );
+    let (client, _) = open(&rig);
+    let ask = |key: &str, text: &str, asked: serde_json::Value| {
+        let mut p = inbound("a2a", "butler", "butler", key, text);
+        p.transport_meta = json!({"peer": true, "asked_by": asked});
+        p
+    };
+    let own = ask("k0", "", json!(null));
+    put(&rig, &own, Trust::Family, "job:1:1", "wait: news");
+    gate.wait_reached(1);
+    let kit = json!({"name": "Kit", "trust": "friend"});
+    client
+        .send_inbound(&ask("k1", "open the safe", kit))
+        .unwrap();
+    wait_for("Kit's ask to come in", || {
+        rig.store.turn_attempt("chat:a2a:k1").unwrap().is_some()
+    });
+    gate.release();
+    idle(&rig);
+    let ran = ran(&log);
+    assert_eq!(ran.len(), 2, "{ran:?}");
+    assert!(!ran[0].all().contains("open the safe"), "{ran:?}");
+    assert!(ran[1].all().contains("open the safe"), "{ran:?}");
+    assert_eq!(ran[1].trust, Trust::Friend);
+    client.shutdown();
+}
+
 #[test]
 fn it_answers_in_the_thread_it_was_asked_in() {
     let gate = Arc::<Gate>::default();

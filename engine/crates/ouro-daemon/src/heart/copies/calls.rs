@@ -76,6 +76,9 @@ pub struct Call {
     /// The digest of the input, in a [`Self::route`], which has no input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<String>,
+    /// The same without whose ask it passes on. Older builds don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    words_digest: Option<String>,
     /// What its first try was sent under here.
     key: String,
     /// The occurrence asking for this text, before its session is named abroad.
@@ -104,6 +107,7 @@ impl Call {
         Self {
             input: Value::Null,
             digest: Some(digest_of(&self.input)),
+            words_digest: Some(digest(&but_asker(&self.input))),
             ..self.clone()
         }
     }
@@ -112,6 +116,15 @@ impl Call {
         match &self.digest {
             Some(digest) => *digest == digest_of(input),
             None => asked(&self.input) == asked(input),
+        }
+    }
+
+    /// [`Self::asks`], whoever it is for.
+    fn says(&self, input: &Value) -> bool {
+        // A route from a build that didn't know whose ask it was has just the one digest.
+        match self.words_digest.as_ref().or(self.digest.as_ref()) {
+            Some(known) => *known == digest(&but_asker(input)),
+            None => but_asker(&self.input) == but_asker(input),
         }
     }
 
@@ -124,7 +137,10 @@ impl Call {
         input: &Value,
         now: u64,
     ) -> Result<bool, String> {
-        let same = self.session == session && self.asks(input);
+        let asks = self.asks(input)
+            // Made again after a restart or an update, a call may name its asker differently.
+            || self.key == key && self.says(input);
+        let same = self.session == session && asks;
         if self.key == key {
             return match same {
                 true => Ok(true),
@@ -1351,6 +1367,8 @@ impl Copies {
 
     /// Has the machine that keeps task `id`, which this one has no record of, cancel it: the one
     /// that lists it as a watch, or else each other in turn, for it may be newer than their notes.
+    /// A guest's cancel is never saved for a machine that can't be heard: only that machine knows
+    /// whose the watch is.
     pub fn cancel_unknown(
         &self,
         id: &str,
@@ -1380,7 +1398,7 @@ impl Copies {
             }
             match self.cancel_watch(watch, id, session, trust, cancel) {
                 Ok(done) => return Ok(done),
-                Err(e) if e.unheard && watch.known => {
+                Err(e) if e.unheard && watch.known && !trust.is_guest() => {
                     let job = self.cancel_unheard(watch, id)?;
                     return Ok(json!({"cancelled": true, "id": id, "job": job}));
                 }
@@ -1513,6 +1531,7 @@ impl Copies {
             trust,
             input: input.clone(),
             digest: None,
+            words_digest: None,
             key: String::new(),
             reminder: None,
             wake: None,
@@ -1867,6 +1886,7 @@ impl Copies {
             {
                 continue;
             }
+            call.words_digest = None;
             if call.digest.take().is_some() {
                 call.input = input.clone();
             }
@@ -2155,6 +2175,7 @@ impl Copies {
             trust,
             input: input.clone(),
             digest: None,
+            words_digest: None,
             key: key.into(),
             reminder,
             wake: self.wake_of(session),
@@ -2832,6 +2853,15 @@ fn asked(input: &Value) -> Value {
     if let Some(asked) = asked.as_object_mut() {
         asked.remove("opening");
         asked.remove("for");
+        let placed = asked.get("asked_in").is_some_and(Value::is_object);
+        // The message that brought it on is left out too: asked again, it is the same call. Each
+        // machine has its own reference for a person who asked, so where they asked stands for it.
+        if let Some(by) = asked.get_mut("asked_by").and_then(Value::as_object_mut) {
+            by.remove("message");
+            if placed {
+                by.remove("who");
+            }
+        }
         if let Ok(to) = destination(input) {
             asked.insert("sense".into(), json!(to.sense));
             asked.insert("conversation_id".into(), json!(to.conversation_id));
@@ -2841,8 +2871,22 @@ fn asked(input: &Value) -> Value {
     asked
 }
 
+/// What `input` asks for, without whose ask it passes on.
+fn but_asker(input: &Value) -> Value {
+    let mut asked = asked(input);
+    if let Some(asked) = asked.as_object_mut() {
+        asked.remove("asked_by");
+        asked.remove("asked_in");
+    }
+    asked
+}
+
 fn digest_of(input: &Value) -> String {
-    let asked = ouro_sense_sdk::canonical_json(&asked(input));
+    digest(&asked(input))
+}
+
+fn digest(asked: &Value) -> String {
+    let asked = ouro_sense_sdk::canonical_json(asked);
     format!("{:x}", Sha256::digest(asked.as_bytes()))
 }
 
@@ -2889,6 +2933,7 @@ mod tests {
             wake: None,
             input,
             digest: None,
+            words_digest: None,
             at_ms: 10,
             left_ms: 10,
         }
@@ -3562,6 +3607,28 @@ mod tests {
         assert_eq!(look(&here, "new", &call.input), Ok(None));
         let before = here.left_before(&call.id, false, &CancelToken::new());
         assert_eq!(before.unwrap().unwrap().0, "there");
+    }
+
+    /// Its turn is made again on a machine that was updated since, or after a restart, and now says
+    /// whose ask it passes on, or says it another way.
+    #[test]
+    fn a_send_that_was_taken_back_is_known_whoever_it_is_now_said_to_be_for() {
+        let mut call = from_studio("there");
+        let mut again = call.input.clone();
+        again["asked_by"] = json!({"trust": "friend", "who": "b2"});
+        let mut old = call.route();
+        old.words_digest = None;
+        call.input["asked_by"] = json!({"trust": "friend", "who": "a1"});
+        for route in [old, call.route()] {
+            let dir = tempfile::tempdir().unwrap();
+            let here = asked_by_studio(dir.path(), &[]);
+            put(&here, &route.route_ref(), &route);
+            let found = look(&here, &call.key, &again).unwrap().unwrap();
+            assert_eq!(found.input, again);
+            let mut other = again.clone();
+            other["text"] = json!("something else");
+            assert!(look(&here, &call.key, &other).is_err());
+        }
     }
 
     #[test]

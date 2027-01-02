@@ -15,7 +15,7 @@ use crate::relay;
 use crate::runner::TurnReply;
 use ouro_arc::{InboundEvent, InboundOutcome};
 use ouro_core::telemetry::Level;
-use ouro_sense_sdk::{ContentBlock, InboundParams, OutboundKind};
+use ouro_sense_sdk::{AskedBy, ContentBlock, InboundParams, OutboundKind};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -64,7 +64,7 @@ pub(super) fn unusable(line: &str, card: Option<&PendingApproval>) -> String {
              higher. It still waits"
         ),
         APPROVAL_NOT_THEIRS => format!(
-            "They answered {what}, but in a group only the person who asked for it can. It still \
+            "They answered {what}, but here only the person who asked for it can. It still \
              waits for that person, or for `ouro-v2 approvals` on your computer"
         ),
         APPROVAL_NOT_SHOWN => format!(
@@ -201,7 +201,7 @@ impl Host {
     fn after_restart(&self, ctx: &mut Ctx<'_>, ck: &str, line: &str) -> bool {
         self.give_back_read(ctx, ck);
         if self.wrote_here(ctx) || self.sent_before(ctx) {
-            self.note_unsure(ck, &ctx.job.key, line);
+            self.note_unsure(ck, ctx.sender.asked_by.as_ref(), &ctx.job.key, line);
             return true;
         }
         self.send_line(ctx, ck, None, line)
@@ -222,7 +222,7 @@ impl Host {
             starts(&format!("notice:{key}:")),
             sql_text(key),
         );
-        !(self.recent_sends(&which, &p.transport, &p.conversation_id, 0, 1)).is_empty()
+        !(self.recent_sends(&which, p, None, 0, 1)).is_empty()
     }
 
     /// Whether the turn is one that tells the owner about another chat and they have paused since.
@@ -381,7 +381,7 @@ impl Host {
                 if !wrote && !self.taken_over(ctx.job) {
                     let place = self.place_to_go_on(ctx);
                     if self.deliver_notice(ctx, final_or_new(&place), place, &line) {
-                        self.note_line(ck, &ctx.job.key, &line);
+                        self.note_line(ck, ctx.sender.asked_by.as_ref(), &ctx.job.key, &line);
                     }
                 }
                 return None;
@@ -389,13 +389,13 @@ impl Host {
             TurnReply::Text(said) if !said.trim().is_empty() => return None,
             // Somebody spoke over it, and their message runs next.
             TurnReply::Silent if ctx.cut_off => {
-                self.note_unsure(ck, &ctx.job.key, &line);
+                self.note_unsure(ck, ctx.sender.asked_by.as_ref(), &ctx.job.key, &line);
                 return None;
             }
             TurnReply::Silent | TurnReply::Rested if wrote => {
                 // What it said before a tool call may have been only that it was looking.
                 if spoke {
-                    self.note_unsure(ck, &ctx.job.key, &line);
+                    self.note_unsure(ck, ctx.sender.asked_by.as_ref(), &ctx.job.key, &line);
                 }
                 return None;
             }
@@ -412,7 +412,7 @@ impl Host {
         );
         if wrote {
             self.leave_off(ctx, ck, reply);
-            self.note_unsure(ck, &ctx.job.key, &line);
+            self.note_unsure(ck, ctx.sender.asked_by.as_ref(), &ctx.job.key, &line);
             if let Some(id) = stream_id.filter(|_| !self.taken_over(ctx.job)) {
                 self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
             }
@@ -512,27 +512,27 @@ impl Host {
         // It is over without the line when another copy of the agent had told them.
         let key = answer_key(&ctx.job.key, ctx.sent);
         if sent && !matches!(self.inner.store.get_side_effect(&key), Ok(None)) {
-            self.note_line(ck, &ctx.job.key, line);
+            self.note_line(ck, ctx.sender.asked_by.as_ref(), &ctx.job.key, line);
         }
         sent
     }
 
     /// Leaves word in the chat `ck` that the fixed `line` went out there in the agent's name.
-    pub(super) fn note_line(&self, ck: &str, key: &str, line: &str) {
+    pub(super) fn note_line(&self, ck: &str, asker: Option<&AskedBy>, key: &str, line: &str) {
         let note = format!(
             "[Ouro: this went out here in your name, in fixed words, because no turn of yours could \
              say it then: {line:?}]"
         );
-        self.leave_note(ck, key, &note);
+        self.leave_note(ck, asker, key, &note);
     }
 
     /// Leaves word in the chat `ck` that the turn which had to say what `line` says broke off after
     /// it had written something there.
-    fn note_unsure(&self, ck: &str, key: &str, line: &str) {
+    fn note_unsure(&self, ck: &str, asker: Option<&AskedBy>, key: &str, line: &str) {
         let note = format!(
             "[Ouro: your turn here broke off, so they may not know this yet: {line:?} If what you \
              wrote before doesn't say it, tell them now.]"
         );
-        self.leave_note(ck, key, &note);
+        self.leave_note(ck, asker, key, &note);
     }
 }

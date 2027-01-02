@@ -113,26 +113,44 @@ impl Host {
         key: &str,
         sender: Option<PeerSender<'_>>,
     ) -> Result<PeerDelivery, String> {
-        let (link, params) = self.prepare_proactive("a2a", peer, in_reply_to, text, &[], key)?;
+        let to = Address {
+            sense_id: "a2a",
+            conversation_id: peer,
+            in_reply_to,
+            asked_by: None,
+        };
+        self.send_peer_to(&to, text, key, sender, None)
+    }
+
+    /// [`Self::send_peer_message`] to `to`, saying whose ask it passes on. `made_for` is whom its
+    /// turn runs for, and so whom what tells of its failure is for.
+    pub fn send_peer_to(
+        &self,
+        to: &Address<'_>,
+        text: &str,
+        key: &str,
+        sender: Option<PeerSender<'_>>,
+        made_for: Option<MadeFor>,
+    ) -> Result<PeerDelivery, String> {
+        let (link, params) = self.prepare_proactive(to, text, &[], key)?;
         if params.transport != "a2a" {
             return Err("the A2A sense is not bound to the peer transport".into());
         }
-        self.send_unprompted(&link, &params, true, sender)
+        self.send_unprompted(&link, &params, true, sender, made_for)
     }
 
     /// A message with files to the peer that `turn` answers. It is never kept for a busy peer.
     /// Returns what [`Host::send_proactive_with_receipt`] does.
     pub fn send_peer_files(
         &self,
-        peer: &str,
-        in_reply_to: Option<&str>,
+        to: &Address<'_>,
         text: &str,
         files: &[OutboundMedia],
         key: &str,
         sender: PeerSender<'_>,
     ) -> Result<(String, bool), String> {
-        let (link, params) = self.prepare_proactive("a2a", peer, in_reply_to, text, files, key)?;
-        sent_now(self.send_unprompted(&link, &params, false, Some(sender))?)
+        let (link, params) = self.prepare_proactive(to, text, files, key)?;
+        sent_now(self.send_unprompted(&link, &params, false, Some(sender), None)?)
     }
 
     /// The best outcome of the messages `turn` sent the peer `target`, or its own chat's.
@@ -285,6 +303,8 @@ impl Host {
         Ok(names)
     }
 
+    /// The notice saved at the first refusal keeps `made_for` for every later one.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn defer_peer(
         &self,
         params: &OutboundParams,
@@ -293,6 +313,7 @@ impl Host {
         until_ms: u64,
         from_session: Option<String>,
         may_have_arrived: bool,
+        made_for: Option<MadeFor>,
     ) -> Result<PeerDelivery, String> {
         let now = self.now();
         let delays = &self.inner.config.outbound_retry_ms;
@@ -316,6 +337,7 @@ impl Host {
         let mut check = self.peer_notice(&wait.digest, params, why, from, until_ms);
         check.title = "Still trying to reach a busy agent (cancelling this stops it)".into();
         check.created_at_ms = Some(now);
+        check.made_for = made_for;
         self.inner
             .store
             .wait_for_peer(&wait, &check, now)
@@ -414,6 +436,7 @@ impl Host {
                 wait.until_ms,
                 wait.from_session,
                 wait.may_have_arrived,
+                None,
             )?;
             return Ok(false);
         }
@@ -442,6 +465,7 @@ impl Host {
                     wait.until_ms,
                     wait.from_session,
                     wait.may_have_arrived || arrived,
+                    None,
                 )?;
                 Ok(false)
             }

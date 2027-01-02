@@ -38,11 +38,12 @@ use crate::{
 use ouro_arc::{ArcStore, Moment, OutboundHistoryCommit};
 use ouro_core::{CancelToken, Clock, ContentBlock, Message, OsRng, Role, Trust, deed, random_hex};
 use ouro_mind::prompt::neutralize_turn_context_tags;
-use ouro_sense_host::host::{Host, PeerDelivery};
+use ouro_sense_host::host::{Address, Host, PeerDelivery, RAN_MARK};
+use ouro_sense_host::identity::asker_key;
 use ouro_sense_host::media::OutboundMedia;
 use ouro_sense_host::relay;
 use ouro_sense_host::runner::ReplyTo;
-use ouro_sense_sdk::A2aSubmission;
+use ouro_sense_sdk::{A2aSubmission, AskedBy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -264,9 +265,12 @@ pub(crate) fn peer_text(text: &str) -> String {
 
 /// What a send said, files named ahead of the text: `[sent attachment: <name>]`, one line each.
 pub fn sent_text(text: &str, attachments: &[OutboundMedia]) -> String {
-    attachments
-        .iter()
-        .map(|m| format!("[sent attachment: {}]", m.name))
+    sent_lines(text, attachments.iter().map(|m| m.name.as_str()))
+}
+
+fn sent_lines<'a>(text: &str, files: impl Iterator<Item = &'a str>) -> String {
+    files
+        .map(|name| format!("[sent attachment: {name}]"))
         .chain(
             Some(text.trim())
                 .filter(|t| !t.is_empty())
@@ -366,15 +370,27 @@ impl OutboundRecorder {
         idempotency_key: &str,
         current_session: Option<&str>,
     ) -> Result<ProactiveSend, String> {
+        let to = Address {
+            sense_id: sense,
+            conversation_id,
+            in_reply_to: None,
+            asked_by: None,
+        };
+        self.send_to(host, &to, text, idempotency_key, current_session)
+    }
+
+    /// [`Self::send`] to `to`, saying whose ask it is about.
+    pub fn send_to(
+        &self,
+        host: &Host,
+        to: &Address<'_>,
+        text: &str,
+        idempotency_key: &str,
+        current_session: Option<&str>,
+    ) -> Result<ProactiveSend, String> {
         self.send_through(host, idempotency_key, current_session, |host| {
-            let (message_id, replayed) = host.send_proactive_with_receipt(
-                sense,
-                conversation_id,
-                None,
-                text,
-                &[],
-                idempotency_key,
-            )?;
+            let (message_id, replayed) =
+                host.send_proactive_to(to, text, &[], idempotency_key, None)?;
             Ok(Sent {
                 message_id,
                 replayed,
@@ -419,12 +435,11 @@ impl OutboundRecorder {
                     // an approval runs nothing, so the steer finds none.
                     steered = record == SessionRecord::Deferred
                         && host
-                            .steer_active_note(
+                            .steer_active_send(
                                 transport,
                                 conversation_id,
                                 &guidance,
                                 Some(&send_id(idempotency_key, &guidance)),
-                                false,
                             )
                             .is_ok();
                     record
@@ -600,7 +615,90 @@ pub(crate) fn sends_from_outside(history: &[Message]) -> impl Iterator<Item = &s
 
 /// The lines about sends to a chat that its running turns were handed, by digest.
 #[derive(Debug, Default)]
-pub(crate) struct TakenSends(HashSet<String>);
+pub(crate) struct TakenSends(HashSet<String>, Option<ForAsker>);
+
+/// Whether a message saved with `sent_for` as its `asked_by` was for the person in `asked`.
+pub(crate) fn is_for(asked: &AskedBy, sent_for: &Value) -> bool {
+    AskedBy::read(sent_for).is_some_and(|by| match &asked.who {
+        Some(who) => by.who.as_ref() == Some(who),
+        None => asker_key(&by) == asker_key(asked),
+    })
+}
+
+/// Whose ask, passed on by another agent, the turn reading a chat runs for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForAsker {
+    /// [`ouro_sense_host::identity::asker_key`].
+    pub key: String,
+    /// Whether that tells them from everyone else: an agent can pass on two people's asks and
+    /// say nothing that does.
+    pub known: bool,
+    /// What the agent sent for them, in any chat.
+    pub sent: HashSet<String>,
+    /// The key of the message the reading turn answers.
+    pub turn: Option<String>,
+}
+
+impl ForAsker {
+    /// Reads what was sent for `asked` from the journal, which says whose ask each message passed
+    /// on. The line a chat keeps of it names only the session that sent it.
+    pub(crate) fn of(store: Option<&ArcStore>, asked: &AskedBy, turn: Option<&str>) -> Self {
+        let sql = "SELECT json_group_array(json_object('text', json_extract(payload, '$.text'), \
+                   'files', json_extract(payload, '$.attachments'), \
+                   'asked_by', json_extract(payload, '$.asked_by'))) \
+                   FROM side_effect_payloads WHERE instr(payload, ?2) \
+                   AND CASE WHEN ?3 = 'who' THEN json_extract(payload, '$.asked_by.who') = ?1 \
+                   ELSE json_extract(payload, '$.asked_by.name') = ?1 END";
+        // An agent that gives no reference may still give a name.
+        let who = asked.who.as_deref();
+        let by = who.map(|who| (who, "who"));
+        let by = by.or_else(|| Some((asked.name.as_deref()?, "name")));
+        let sent = by.and_then(|(is, by)| {
+            let written = json!(is).to_string();
+            let written = written.trim_matches('"');
+            store?.find_payload(sql, &[is, written, by]).ok()?
+        });
+        let key = asker_key(asked);
+        let theirs = |sent: &&Value| is_for(asked, &sent["asked_by"]);
+        let sent = sent
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        // A peer that can't take files gets the text alone, and its chat's line has only that.
+        let lines = |sent: &Value| {
+            let text = sent["text"].as_str().unwrap_or_default();
+            let text = text.split(RAN_MARK).next().unwrap_or_default();
+            let files = sent["files"].as_array().into_iter().flatten();
+            [
+                sent_lines(text, files.filter_map(|file| file["name"].as_str())),
+                sent_lines(text, std::iter::empty()),
+            ]
+        };
+        Self {
+            key: neutralize_turn_context_tags(&key).into_owned(),
+            known: who.is_some() || asked.name.is_some(),
+            sent: sent
+                .filter(theirs)
+                .flat_map(lines)
+                .filter(|line| !line.is_empty())
+                .collect(),
+            turn: turn.map(|key| ouro_arc::answers(key).into()),
+        }
+    }
+
+    /// Whether `key` is the message the reading turn answers.
+    pub(crate) fn began_with(&self, key: &str) -> bool {
+        self.turn.as_deref() == Some(ouro_arc::answers(key))
+    }
+
+    /// Whether `text` is the line about a message the agent sent for them.
+    pub(crate) fn has_sent(&self, text: &str) -> bool {
+        text.strip_prefix(SENT_PREFIX)
+            .and_then(|line| line.split_once("] "))
+            .is_some_and(|(_, words)| self.sent.contains(words.trim()))
+    }
+}
 
 impl TakenSends {
     /// Read from a chat's stored `history`. A model's request no longer holds the ids.
@@ -612,7 +710,17 @@ impl TakenSends {
                 .filter_map(|id| id.strip_prefix(SEND_MARK)?.split_once(':'))
                 .map(|(_, line)| line.to_string())
                 .collect(),
+            None,
         )
+    }
+
+    /// These, read by a turn that runs for `asker`.
+    pub(crate) fn read_for(self, asker: Option<ForAsker>) -> Self {
+        Self(self.0, asker)
+    }
+
+    pub(crate) fn asker(&self) -> Option<&ForAsker> {
+        self.1.as_ref()
     }
 
     pub(crate) fn holds(&self, text: &str) -> bool {
@@ -983,7 +1091,7 @@ pub(crate) fn waiting_guidance(
     bundle_root: &Path,
     arc: &ArcStore,
     session: &str,
-    viewer: Trust,
+    reader: (Trust, bool),
     cancel: &CancelToken,
 ) -> impl FnMut(&[Message]) -> Result<Vec<String>, String> {
     let mut waiting = Some(bundle_root);
@@ -991,7 +1099,7 @@ pub(crate) fn waiting_guidance(
         let Some(root) = waiting.take() else {
             return Ok(Vec::new());
         };
-        let unread = unread(root, arc, session, viewer, cancel, history)?;
+        let unread = unread(root, arc, session, reader, cancel, history)?;
         Ok(unread.into_iter().filter_map(|r| r.guidance).collect())
     }
 }
@@ -1002,21 +1110,22 @@ pub(crate) fn since_asked(
     bundle_root: &Path,
     arc: &ArcStore,
     session: &str,
-    viewer: Trust,
+    reader: (Trust, bool),
     cancel: &CancelToken,
     history: &[Message],
 ) -> Result<Vec<Message>, String> {
-    let unread = unread(bundle_root, arc, session, viewer, cancel, history)?;
+    let unread = unread(bundle_root, arc, session, reader, cancel, history)?;
     Ok(unread.iter().map(PendingRecord::message).collect())
 }
 
 /// The records waiting for `session` that `viewer` may read and `history` doesn't hold, which
-/// nothing else gives to the turn of `cancel` from here on.
+/// nothing else gives to the turn of `cancel` from here on. A turn `for_somebody` another agent
+/// asked for takes only notes left for the chat: the rest may be for others that agent asks for.
 fn unread(
     bundle_root: &Path,
     arc: &ArcStore,
     session: &str,
-    viewer: Trust,
+    (viewer, for_somebody): (Trust, bool),
     cancel: &CancelToken,
     history: &[Message],
 ) -> Result<Vec<PendingRecord>, String> {
@@ -1031,9 +1140,12 @@ fn unread(
             Settlement::Missing | Settlement::Refused(_) => {}
         }
         // Left in the queue: the history keeps it once the turn is over.
+        let id = record.history_id();
+        if for_somebody && !id.starts_with("note:") {
+            continue;
+        }
         if viewer.is_guest()
-            && note_trust(&record.history_id())
-                .is_some_and(|of| of.is_none_or(|trust| trust > viewer))
+            && note_trust(&id).is_some_and(|of| of.is_none_or(|trust| trust > viewer))
         {
             continue;
         }
@@ -1235,7 +1347,7 @@ mod tests {
             .unwrap()
             .messages;
         let cancel = CancelToken::new();
-        let mut waiting = waiting_guidance(root, &arc, session, Trust::Own, &cancel);
+        let mut waiting = waiting_guidance(root, &arc, session, (Trust::Own, false), &cancel);
         assert_eq!(waiting(&history).unwrap(), [words]);
         assert_eq!(cancel.steer_notes().read, [id.as_str()]);
 
@@ -1245,7 +1357,7 @@ mod tests {
         resumed[0].content.push(ContentBlock::text(words));
         let next = CancelToken::new();
         assert!(
-            waiting_guidance(root, &arc, session, Trust::Own, &next)(&resumed)
+            waiting_guidance(root, &arc, session, (Trust::Own, false), &next)(&resumed)
                 .unwrap()
                 .is_empty()
         );
@@ -1290,7 +1402,7 @@ mod tests {
             .unwrap();
         let steer = arc.steers().unwrap().pop().unwrap();
         assert!(!note_read(dir.path(), &arc, "helper", &steer).unwrap());
-        let mut waiting = waiting_guidance(dir.path(), &arc, "s", Trust::Own, &cancel);
+        let mut waiting = waiting_guidance(dir.path(), &arc, "s", (Trust::Own, false), &cancel);
         assert_eq!(waiting(&history).unwrap(), [words]);
         assert_eq!(cancel.steer_notes().read, ["note:helper:new"]);
     }
@@ -1305,7 +1417,7 @@ mod tests {
         }
         let handed = |viewer| {
             let cancel = CancelToken::new();
-            waiting_guidance(dir.path(), &arc, "s", viewer, &cancel)(&[])
+            waiting_guidance(dir.path(), &arc, "s", (viewer, false), &cancel)(&[])
                 .unwrap()
                 .join("\n")
         };
@@ -1318,12 +1430,35 @@ mod tests {
         assert!(handed(Trust::Family).contains("PLUMS"));
     }
 
+    /// A result sent for one person waited behind an approval, and the turn it resumed was
+    /// another's.
+    #[test]
+    fn a_waiting_send_stays_out_of_a_turn_for_somebody_an_agent_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let mut sent = record("s", "a", "The hip is 9,000.", 1);
+        sent.guidance = Some(sent.text.clone());
+        write_pending(dir.path(), &sent).unwrap();
+        let mut note = record("s", "note:helper:1", "a note", 2);
+        note.note = true;
+        note.guidance = Some(note.text.clone());
+        write_pending(dir.path(), &note).unwrap();
+        let handed = |for_somebody| {
+            let cancel = CancelToken::new();
+            let reader = (Trust::Friend, for_somebody);
+            waiting_guidance(dir.path(), &arc, "s", reader, &cancel)(&[]).unwrap()
+        };
+        assert_eq!(handed(true), ["a note"]);
+        assert_eq!(handed(false), ["The hip is 9,000.", "a note"]);
+        assert_eq!(load_pending(dir.path(), "s").unwrap().len(), 2);
+    }
+
     #[test]
     fn guidance_a_turn_already_took_does_not_wait_for_it_again() {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let cancel = CancelToken::new();
-        let mut waiting = waiting_guidance(dir.path(), &arc, "s", Trust::Own, &cancel);
+        let mut waiting = waiting_guidance(dir.path(), &arc, "s", (Trust::Own, false), &cancel);
         for (id, text) in [("a", "taken"), ("b", "still waiting")] {
             let mut pending = record("s", id, text, 1);
             pending.guidance = Some(text.into());
@@ -1475,7 +1610,7 @@ mod tests {
         assert_eq!(pending.sent_at_ms, 12_345);
         let quoted = Message::user_text(&words).with_id(key);
         let cancel = CancelToken::new();
-        let mut waiting = waiting_guidance(root, &store, session, Trust::Own, &cancel);
+        let mut waiting = waiting_guidance(root, &store, session, (Trust::Own, false), &cancel);
         assert_eq!(
             waiting(std::slice::from_ref(&quoted)).unwrap(),
             [words.as_str()]
@@ -1603,7 +1738,7 @@ mod tests {
         let other = Message::user_text("competing").with_id("turn:other");
         for history in [vec![opening.clone()], vec![opening, other]] {
             let cancel = CancelToken::new();
-            let mut news = waiting_guidance(root, &store, session, Trust::Family, &cancel);
+            let mut news = waiting_guidance(root, &store, session, (Trust::Family, false), &cancel);
             assert_eq!(news(&history).unwrap(), std::slice::from_ref(&two));
         }
     }
@@ -1927,5 +2062,58 @@ mod tests {
             "[you sent this to this chat via send_message at 1970-01-01T00:00:00Z] heads up"
         );
         assert!(final_msgs[4].proactive_outbound);
+    }
+}
+
+#[cfg(test)]
+mod for_asker_tests {
+    use super::*;
+
+    #[test]
+    fn a_message_sent_for_someone_is_known_by_its_words_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("arc.db")).unwrap();
+        let kit = AskedBy {
+            who: Some("b2".into()),
+            ..AskedBy::default()
+        };
+        for (key, who, text, files) in [
+            (
+                "one",
+                "b2",
+                "Is this the key?",
+                json!([{"name": "key.jpg"}]),
+            ),
+            ("two", "b2", "", json!([{"name": "map.png"}])),
+            ("three", "a1", "The code is PLUMS.", json!([])),
+        ] {
+            let sent = json!({"text": text, "attachments": files, "asked_by": {"who": who}});
+            store.save_side_effect_payload(key, &sent).unwrap();
+        }
+        let kit = ForAsker::of(Some(&store), &kit, None);
+        let line = |said: &str| live_guidance("send_message", Some("a2a:biscuit"), 1_000, said);
+        for said in [
+            "[sent attachment: key.jpg]\nIs this the key?",
+            "[sent attachment: map.png]",
+            "Is this the key?",
+        ] {
+            assert!(kit.has_sent(&line(said)), "{said}");
+        }
+        for said in ["The code is PLUMS.", ""] {
+            assert!(!kit.has_sent(&line(said)), "{said}");
+        }
+
+        // By name, when the agent gives no reference, and not another of that name.
+        let named = |trust: &str| AskedBy {
+            name: Some("Kit \"Kes\" Ngô".into()),
+            trust: Some(trust.into()),
+            ..AskedBy::default()
+        };
+        let sent = json!({"text": "The mast is cracked.", "asked_by": named("friend")});
+        store.save_side_effect_payload("four", &sent).unwrap();
+        for (trust, sees) in [("friend", true), ("acquaintance", false)] {
+            let kit = ForAsker::of(Some(&store), &named(trust), None);
+            assert_eq!(kit.has_sent(&line("The mast is cracked.")), sees);
+        }
     }
 }

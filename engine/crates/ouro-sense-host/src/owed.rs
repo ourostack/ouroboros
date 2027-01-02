@@ -19,6 +19,7 @@
 
 use super::{APART_META, Ctx, Host, conv_key, lock, outside, reply_target};
 use crate::friends::FriendDirectory;
+use crate::identity::same_asker;
 use crate::runner::Wrote;
 use ouro_arc::{
     InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_NOT_SENT,
@@ -192,8 +193,34 @@ fn clip(text: &str, max: usize) -> String {
     super::clip(text, max)
 }
 
+/// Whether `m` passes on the same person's ask as `p` does, or neither passes one on.
+fn passes_on_for(m: &OwedMessage, p: &InboundParams) -> bool {
+    InboundParams::deserialize(&m.payload["params"]).map_or(true, |m| same_asker(&m, p))
+}
+
+/// `chat` with each person's asks apart, when another agent passes them on.
+fn by_asker(chat: OwedChat) -> Vec<OwedChat> {
+    let mut apart: Vec<OwedChat> = Vec::new();
+    for m in chat.messages {
+        let params = InboundParams::deserialize(&m.payload["params"]).ok();
+        let theirs = apart.iter_mut().find(|c| {
+            (params.as_ref()).is_none_or(|p| c.messages.iter().all(|m| passes_on_for(m, p)))
+        });
+        match theirs {
+            Some(c) => c.messages.push(m),
+            None => apart.push(OwedChat {
+                transport: chat.transport.clone(),
+                conversation_id: chat.conversation_id.clone(),
+                messages: vec![m],
+            }),
+        }
+    }
+    apart
+}
+
 impl Host {
-    /// The owed messages in `p`'s chat, other than `except` (the turn running now).
+    /// The owed messages in `p`'s chat, other than `except` (the turn running now), and from
+    /// another agent, only those that pass on the same person's ask.
     pub(super) fn owed_here(&self, p: &InboundParams, except: &str) -> Vec<OwedMessage> {
         let since = self.now().saturating_sub(OWED_WINDOW_MS);
         match self
@@ -203,7 +230,7 @@ impl Host {
         {
             Ok(owed) => owed
                 .into_iter()
-                .filter(|m| m.inbound_key != except)
+                .filter(|m| m.inbound_key != except && passes_on_for(m, p))
                 .collect(),
             Err(e) => {
                 self.emit(
@@ -382,7 +409,9 @@ impl Host {
 
     /// The words of a reply to `m` that may not have arrived, oldest first.
     fn unconfirmed_reply(&self, m: &OwedMessage) -> Vec<String> {
-        let p = &m.payload["params"];
+        let Ok(p) = InboundParams::deserialize(&m.payload["params"]) else {
+            return Vec::new();
+        };
         let key = "j.idempotency_key";
         let its_own = super::sql_text(&format!("out:{}:", m.inbound_key));
         // Of a turn that answered it later, with a key of its own.
@@ -393,8 +422,8 @@ impl Host {
                 "j.receipt IS NULL AND (instr({key}, {its_own}) = 1 \
                  OR (instr({key}, {later}) = 1 AND instr({key}, {about}) > 0))"
             ),
-            p["transport"].as_str().unwrap_or_default(),
-            p["conversation_id"].as_str().unwrap_or_default(),
+            &p,
+            None,
             0,
             super::DEFAULT_QUERY_MAX_ROWS,
         );
@@ -478,18 +507,19 @@ impl Host {
             )
         };
         // What the agent sent there since, in case it already answered some other way.
-        let sent = owed.first().map_or_else(Vec::new, |oldest| {
-            let p = &oldest.payload["params"];
-            let part = |name: &str| p[name].as_str().unwrap_or_default();
-            let (transport, chat) = (part("transport"), part("conversation_id"));
-            let since = oldest.received_at_ms;
-            self.recent_sends(super::LANDED, transport, chat, since, super::RECENT_SENDS)
-        });
+        let sent = (owed.first())
+            .and_then(|m| Some((m, InboundParams::deserialize(&m.payload["params"]).ok()?)))
+            .map(|(oldest, p)| {
+                let since = oldest.received_at_ms;
+                self.recent_sends(super::LANDED, &p, Some(&p), since, super::RECENT_SENDS)
+            })
+            .unwrap_or_default();
         if !sent.is_empty() {
-            brief.push_str(
-                "Since the oldest of them, you sent this chat (newest first); if that already \
-                 answered them, reply NO_REPLY:\n",
-            );
+            brief.push_str(&format!(
+                "Since the oldest of them, you sent this chat (newest first, {} at most); if that \
+                 already answered them, reply NO_REPLY:\n",
+                super::RECENT_SENDS
+            ));
             for (at, text) in &sent {
                 let text = clip(text, super::RECOVERY_SEND_CHARS);
                 brief.push_str(&format!("- {}: {text}\n", ago(now, *at)));
@@ -595,7 +625,8 @@ impl Host {
     }
 
     /// What the replay `key` in `p`'s chat answers: its message and the owed ones before it, but
-    /// none the agent has left unanswered on this build. Empty once its message isn't owed. An error
+    /// none the agent has left unanswered on this build, and from another agent, only those that
+    /// pass on the same person's ask. Empty once its message isn't owed. An error
     /// is not that: the message may still be owed.
     pub(super) fn owed_to_answer(
         &self,
@@ -610,7 +641,8 @@ impl Host {
         let held = self.held_by_cards(&conv_key(&p.transport, &p.conversation_id));
         owed.retain(|m| {
             m.inbound_key == ouro_arc::answers(key)
-                || !held.contains_key(&m.inbound_key)
+                || passes_on_for(m, p)
+                    && !held.contains_key(&m.inbound_key)
                     && !store
                         .left_unanswered(build, &m.inbound_key)
                         .unwrap_or(false)
@@ -713,7 +745,7 @@ impl Host {
 
     /// Runs one turn per chat that owes messages and came through `sense_id`, on its newest
     /// owed message with the earlier ones as context, now that the sense connected or a pause
-    /// ended. A chat this build already tried waits its time (`next_try_ms`), unless an outage
+    /// ended. A chat with another agent gets one for each person it passes on asks for. One this build already tried waits its time (`next_try_ms`), unless an outage
     /// ended the try. Returns how many it queued. Held while the agent or the sense is paused; a
     /// resume calls it again.
     pub fn replay_owed(&self, sense_id: &str) -> usize {
@@ -760,7 +792,7 @@ impl Host {
         let mut queued = 0;
         let mut next: Option<u64> = None;
         let mut look = |at: u64| next = Some(next.map_or(at, |next| next.min(at)));
-        for chat in chats {
+        for chat in chats.into_iter().flat_map(by_asker) {
             let ck = conv_key(&chat.transport, &chat.conversation_id);
             let held = self.held_by_cards(&ck);
             for m in &chat.messages {
@@ -831,15 +863,25 @@ impl Host {
             if newest.payload["sense_id"].as_str() != Some(sense_id) {
                 continue;
             }
-            // A chat with a turn queued or running answers its owed messages in that turn. That
-            // turn may fail or say nothing, so look again.
+            // A chat with a turn queued or running answers its owed messages in that turn, unless
+            // it is for somebody else's ask: then this one waits its turn behind it. That turn may
+            // fail or say nothing, so look again.
+            let Ok(asks) = InboundParams::deserialize(&newest.payload["params"]) else {
+                continue;
+            };
             let waits = |job: &super::Job| {
                 conv_key(&job.params.transport, &job.params.conversation_id) == ck
+                    && same_asker(&job.params, &asks)
             };
             let key = format!("{OWED_REPLAY_PREFIX}{build}:{}", newest.inbound_key);
             let scheduled = {
                 let convs = lock(&self.inner.convs);
-                convs.running.contains_key(&ck) || convs.waiting.contains_key(&ck)
+                (convs
+                    .running
+                    .get(&ck)
+                    .into_iter()
+                    .chain(convs.waiting.get(&ck)))
+                .any(|conv| conv.answers(&asks))
             };
             if scheduled
                 || lock(&self.inner.held).iter().any(waits)

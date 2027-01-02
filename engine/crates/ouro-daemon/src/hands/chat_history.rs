@@ -7,7 +7,7 @@
 //! reach the store with the turn's own CAS-guarded checkpoints and save ([`ChatHistory::apply`]),
 //! so they never race the turn that made them.
 
-use crate::outbound_record::TakenSends;
+use crate::outbound_record::{ForAsker, TakenSends};
 use crate::recent_exchange::{NOT_FOR_GUESTS, heard_by};
 use ouro_core::outside;
 use ouro_core::redact::SecretRedactor;
@@ -44,13 +44,14 @@ impl ChatHistory {
         redactor: Arc<SecretRedactor>,
         viewer: Trust,
         room: Option<&ReplyTo>,
+        asker: Option<ForAsker>,
     ) -> Self {
         let shown = heard_by(
             viewer,
             room,
             &stored,
             stored.len(),
-            &TakenSends::of(&stored),
+            &TakenSends::of(&stored).read_for(asker),
         )
         .into_owned();
         Self {
@@ -345,7 +346,13 @@ mod tests {
     use super::*;
 
     fn tool(stored: Vec<Message>) -> ChatHistory {
-        ChatHistory::new(stored, Arc::new(SecretRedactor::new()), Trust::Own, None)
+        ChatHistory::new(
+            stored,
+            Arc::new(SecretRedactor::new()),
+            Trust::Own,
+            None,
+            None,
+        )
     }
 
     #[test]
@@ -368,7 +375,7 @@ mod tests {
         stored[2].removed = Some("WHY".into());
         for (viewer, told) in [(Trust::Friend, false), (Trust::Own, true)] {
             let redactor = Arc::new(SecretRedactor::new());
-            let tool = ChatHistory::new(stored.clone(), redactor, viewer, None);
+            let tool = ChatHistory::new(stored.clone(), redactor, viewer, None, None);
             let said = tool.run(&json!({})).unwrap();
             assert!(
                 said.contains("1 user: Apples?") && said.contains("2 user"),

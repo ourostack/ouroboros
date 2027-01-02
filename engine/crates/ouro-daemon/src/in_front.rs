@@ -9,7 +9,9 @@ use ouro_core::{ContentBlock, Message, Role};
 use ouro_mind::context::{SESSION_MEDIA_SCHEME, session_media_path};
 use ouro_mind::prompt::turn_context_of;
 use ouro_sense_host::host::{bears_on_a_yes, session_of_message};
+use ouro_sense_host::identity::{asked_by as whose_ask, asker_key};
 use ouro_sense_host::transcribe::VOICE_NOTE_PREFIX;
+use ouro_sense_sdk::InboundParams;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -35,7 +37,9 @@ pub(crate) struct Said {
 }
 
 /// What was written in any thread of the chat that `session` belongs to since `at_ms`, or read
-/// there only since, or is still to be read, oldest first. The message `asked_by` is left out.
+/// there only since, or is still to be read, oldest first. The message `asked_by` is left out, and
+/// so is what another agent passed on there for somebody else than that one: the turn neither hears
+/// of it nor waits for it.
 pub(crate) fn said_since(
     arc: &ArcStore,
     session: &str,
@@ -78,8 +82,18 @@ pub(crate) fn said_since(
     );
     let said = arc.find_payload(&since, &[&at_ms.to_string(), asked_by, ALONE])?;
     let mut said: Vec<Said> = said.map_or(Ok(Vec::new()), serde_json::from_value)?;
-    said.retain(|said| said.is_in_chat_of(session));
+    let began = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+    let began = arc.find_payload(began, &[asked_by])?;
+    let for_whom = began.as_ref().and_then(asker_of);
+    said.retain(|said| said.is_in_chat_of(session) && asker_of(&said.payload) == for_whom);
     Ok(said)
+}
+
+/// What tells whoever another agent passed the journaled message on for from the rest
+/// ([`asker_key`]).
+fn asker_of(payload: &Value) -> Option<String> {
+    let params = InboundParams::deserialize(&payload["params"]).ok()?;
+    whose_ask(&params).as_ref().map(asker_key)
 }
 
 impl Said {

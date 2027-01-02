@@ -24,7 +24,8 @@
 //! takes it over as it starts and goes on with it under the same id.
 
 use super::{SUBAGENT_ARC_KIND, child_calls};
-use ouro_arc::{ArcStore, Record, Source, Tx};
+use ouro_arc::{ArcStore, MadeFor, Record, Source, Tx};
+
 use ouro_core::{
     CancelToken, OsRng, SubagentResult, SubagentState, SubagentStatus, ToolContext, Usage,
     random_hex,
@@ -552,6 +553,14 @@ impl ChildRegistry {
             child.saved = saved;
         }
         self.reported.notify_all();
+    }
+
+    /// Who child `id` was started for, when its turn knew.
+    pub(crate) fn made_for(&self, id: &str) -> Option<MadeFor> {
+        let held = self.lock().get(id).map(|child| child.record.clone());
+        let saved = || Some(self.store.get_record(SUBAGENT_ARC_KIND, id).ok()??.body);
+        let record = held.or_else(saved)?;
+        serde_json::from_value(record["made_for"].clone()).ok()
     }
 
     /// Where child `id` stands for a caller in `session`. Another conversation's child is

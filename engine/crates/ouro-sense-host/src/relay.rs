@@ -20,10 +20,11 @@
 //! used, so a retry or a restart never says it twice. It is marked `transport_meta.relay`, so it
 //! is never taken for the person's words.
 
+use crate::host::Address;
 use crate::runner::Wrote;
 use ouro_core::ModelError;
 use ouro_core::exec::Trust;
-use ouro_sense_sdk::{ContentBlock, InboundParams};
+use ouro_sense_sdk::{AskedBy, ContentBlock, InboundParams};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -319,6 +320,9 @@ pub struct Handed<'a> {
     /// The message it answers inline.
     pub in_reply_to: Option<&'a str>,
     pub key: &'a str,
+    /// Whose ask it passes on to another agent. One with this goes straight there: said by the
+    /// turn running in that chat, it would go out as that turn's own.
+    pub asked_by: Option<&'a AskedBy>,
 }
 
 /// What the message sent under `key` is journaled as when it is handed over.
@@ -342,7 +346,18 @@ impl<'a> Handed<'a> {
             text: text.split_once('\n')?.1,
             in_reply_to: relay["in_reply_to"].as_str(),
             key: p.idempotency_key.strip_prefix(KEY_PREFIX)?,
+            asked_by: None,
         })
+    }
+
+    /// Where it goes when it is sent on its own.
+    pub fn to(&self, sense_id: &'a str, conversation_id: &'a str) -> Address<'a> {
+        Address {
+            sense_id,
+            conversation_id,
+            in_reply_to: self.in_reply_to,
+            asked_by: self.asked_by,
+        }
     }
 
     pub fn journal_key(&self) -> String {

@@ -4,8 +4,8 @@
 use ouro_sense_sdk::telemetry::TelemetryEvent;
 use ouro_sense_sdk::testing::{MockHost, PATIENCE};
 use ouro_sense_sdk::{
-    Frame, HostMeta, Limits, MemorySink, OutboundKind, OutboundParams, RpcError, SenseHandler,
-    code, method,
+    AskedBy, Frame, HostMeta, Limits, MemorySink, OutboundKind, OutboundParams, RpcError,
+    SenseHandler, code, method,
 };
 use sense_a2a::crypto::message_id;
 use sense_a2a::seen::{FileSeenLedger, MemorySeenLedger, SeenLedger};
@@ -94,6 +94,7 @@ pub(crate) fn endpoint(did: &str, url: Option<&str>) -> PeerEndpoint {
 
 pub(crate) fn message(conversation_id: &str, key: &str) -> OutboundParams {
     OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: HostMeta {
             nonce: "nonce".into(),
@@ -814,6 +815,41 @@ fn a_message_carries_the_board_only_to_a_peer_it_is_for_and_only_a_known_peers_i
     alice.say(&stranger.did(), None, "a-4", "hello stranger");
     assert!(stranger.heard()["transport_meta"]["board"].is_null());
     for agent in [alice, bob, stranger] {
+        agent.sense.stop();
+    }
+}
+
+/// Who asked, and where, is for Family's agents: any other hears how far they are trusted.
+#[test]
+fn a_message_says_whose_ask_it_is_and_names_them_only_to_a_family_peer() {
+    let (alice, bob, other) = (Agent::start(), Agent::start(), Agent::start());
+    let dir = tempfile::tempdir().unwrap();
+    let file = board_file_in(&dir.path().join("peers.json"));
+    alice.sense.handler().set_board_file(file.clone());
+    std::fs::write(&file, json!({"boards": {(bob.did()): {}}}).to_string()).unwrap();
+    let kit = json!({
+        "name": "Kit", "trust": "friend", "chat": "imessage", "message": "m-12", "who": "a1",
+    });
+    let mut key = 0;
+    let mut heard = |to: &Agent, asked: &Value| {
+        key += 1;
+        let mut out = message(&to.did(), &format!("ask-{key}"));
+        // An agent told nothing of who asked knows them by the message, and keeps that to itself.
+        out.asked_by = AskedBy::read(asked).map(|asked| asked.known_by("ask"));
+        alice.sense.handler().outbound(out).unwrap();
+        to.heard()["transport_meta"]["asked_by"].clone()
+    };
+    for to in [&bob, &other] {
+        alice.sense.handler().register_peer(to.contact());
+        assert_eq!(heard(to, &Value::Null), Value::Null);
+    }
+    assert_eq!(heard(&bob, &kit), kit);
+    assert_eq!(heard(&other, &kit), json!({"trust": "friend", "who": "a1"}));
+    let unsaid = json!({"trust": "friend"});
+    for to in [&bob, &other] {
+        assert_eq!(heard(to, &unsaid), unsaid);
+    }
+    for agent in [alice, bob, other] {
         agent.sense.stop();
     }
 }

@@ -13,7 +13,10 @@ use ouro_core::policy::{
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{TurnError, is_execution_owner_live_default};
 use ouro_core::{Message, SteerNotes};
-use ouro_sense_host::host::{Host, answer_in, arrived, ask_send_key, asked_by, asked_in};
+use ouro_sense_host::host::{
+    Address, Ask, Host, answer_in, arrived, ask_send_key, asked_by, asked_in,
+};
+use ouro_sense_sdk::AskedBy;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -183,21 +186,31 @@ pub(super) fn session_behind(arc: &ArcStore, made_by: String) -> Option<(String,
         .then(|| (sense.to_string(), chat.to_string()))
 }
 
-/// The title of the job `cp` belongs to, and the chat its question goes to. The turn that reviews a
+/// The job `cp` belongs to, and the sense and chat its question goes to. The turn that reviews a
 /// request left for Family asks the owner: whoever left the request is trusted less, and may not
 /// see what a Family turn is about to do. Without `host` that one's chat isn't known, and `None`.
 fn question_chat(
     arc: &ArcStore,
     host: Option<&Host>,
     cp: &ApprovalCheckpoint,
-) -> Option<(String, String, String)> {
+) -> Option<(ScheduledTask, String, String)> {
     let id = cp.session_id.strip_prefix(JOB)?;
     let task = arc.get_scheduled_task(id).ok()??.body;
     let (sense, chat) = match arc.reviews_family_request(id) {
         true => host?.owners_own_chat()?,
         false => chat_of(arc, &task)?,
     };
-    Some((task.title, sense, chat))
+    Some((task, sense, chat))
+}
+
+/// Where a message about `ask` goes: its chat, for whomever its job is.
+fn address_of(ask: &Ask) -> Address<'_> {
+    Address {
+        sense_id: &ask.sense,
+        conversation_id: &ask.conversation,
+        in_reply_to: None,
+        asked_by: ask.asked_by.as_ref(),
+    }
 }
 
 /// Whether the turn with this key goes on with a job in place of one that needed a yes.
@@ -619,8 +632,12 @@ fn step(
         return dropped(arc, &cp.id);
     }
     if pending && answer.is_none() {
-        let (title, sense, chat) = question_chat(arc, Some(&host), cp).ok_or("its job is gone")?;
-        let ask = host.put_question(cp, &title, &sense, &chat)?;
+        let (job, sense, chat) = question_chat(arc, Some(&host), cp).ok_or("its job is gone")?;
+        let passed_on = job.made_for.as_ref().filter(|by| by.agent.is_some());
+        let asked_by = passed_on
+            .filter(|_| !arc.reviews_family_request(&job.id))
+            .and_then(|by| AskedBy::read(&by.asked));
+        let ask = host.put_question(cp, &job.title, &sense, &chat, asked_by)?;
         if cp.expires_at_ms > daemon.clock().now_ms() {
             if ask.text.is_empty() {
                 return Err("the arguments of its call can't be read".into());
@@ -631,7 +648,7 @@ fn step(
             for (key, text) in ask.messages() {
                 let sent = to.send_through(&host, &key, None, |host| {
                     let (message_id, replayed) =
-                        host.send_proactive_with_receipt(&sense, &chat, None, text, &[], &key)?;
+                        host.send_proactive_to(&address_of(&ask), text, &[], &key, None)?;
                     Ok(Sent {
                         message_id,
                         replayed,
@@ -848,6 +865,8 @@ fn go_on(
     let mut req = TurnRequest::new(&ask.session, &message);
     req.lane = scheduler_lane(daemon);
     req.trust = ask.asker_trust;
+    // Else its own earlier steps are left out of its history as somebody else's.
+    req.asked_by = ask.asked_by.clone();
     req.transport = Some("scheduler".into());
     // A key runs one turn however often it is tried, and is given up on after three failures.
     for round in 0..ROUNDS {
@@ -1221,7 +1240,7 @@ fn tell_stopped(
         let key = format!("ask_stopped:{checkpoint_id}");
         let told = daemon
             .outbound_recorder("a job of yours that stopped")
-            .send(host, &ask.sense, &ask.conversation, text, &key, None);
+            .send_to(host, &address_of(&ask), text, &key, None);
         // One that was attempted is never sent again, so waiting for it would never end.
         if let Err(why) = told
             && !arc.get_side_effect(&key).is_ok_and(|sent| sent.is_some())

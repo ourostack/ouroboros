@@ -251,6 +251,7 @@ fn a_button_answer_goes_to_the_cards_topic_or_main_chat() {
                 }],
             }),
             attachments: vec![],
+            asked_by: None,
         };
         assert!(host.push(method::OUTBOUND, &card, Some(60 + index)));
         assert!(matches!(
@@ -371,6 +372,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
 
     // Outbound Composed UI renders inline_keyboard with approval digest callback.
     let out = OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: "tg-out-1".into(),
         transport: "telegram".into(),
@@ -449,6 +451,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
 
     // Stream start -> final triggers editMessageText cleanly.
     let s1 = OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: "tg-st-1".into(),
         transport: "telegram".into(),
@@ -496,6 +499,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
     }
     assert!(shown("Drafting it."), "the rest shows without a final");
     let s2 = OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: "tg-st-2".into(),
         transport: "telegram".into(),
@@ -527,6 +531,7 @@ fn telegram_sense_webhook_auth_inline_keyboard_streaming_and_authorized_delete()
     // 64-char SHA-256 digest approval card round-trips WITHOUT truncation and Deny stays Denied.
     let full_sha = "a".repeat(64);
     let big_ui = OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: "tg-sha-1".into(),
         transport: "telegram".into(),
@@ -632,6 +637,7 @@ fn a_long_message_names_every_part_it_went_out_as() {
     );
     let send = |kind, key: &str, text: &str| {
         let sent = handler.outbound(OutboundParams {
+            asked_by: None,
             meta: HostMeta {
                 nonce: "n".into(),
                 seq: 1,
@@ -774,6 +780,7 @@ fn a_file_going_up_holds_up_no_other_message() {
             text: "hello".into(),
             composed_ui: None,
             attachments: file.into_iter().collect(),
+            asked_by: None,
         };
         assert!(host.push(method::OUTBOUND, &out, Some(id)));
     };

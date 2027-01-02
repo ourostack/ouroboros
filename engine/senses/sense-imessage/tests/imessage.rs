@@ -1048,6 +1048,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
 
     // Outbound message, an inline reply the agent asked for, + reaction roundtrip to BlueBubbles.
     let out = OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: "out-1".into(),
         transport: "imessage".into(),
@@ -1133,6 +1134,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
 
     // Stream start -> final edits the message cleanly via BlueBubbles private API.
     let s_start = OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: "st-1".into(),
         transport: "imessage".into(),
@@ -1153,6 +1155,7 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
         }
     ));
     let s_final = OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: "st-2".into(),
         transport: "imessage".into(),
@@ -1274,6 +1277,7 @@ fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_gui
     // Proactive outbound send (no prior inbound webhook) to an existing chatGuid works cleanly.
     let chat_guid = "iMessage;-;+15550100001";
     let out = OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: "pro-imsg-1".into(),
         transport: "imessage".into(),
@@ -1451,6 +1455,7 @@ fn send_outbound(
     text: &str,
 ) -> Result<Result<Value, ouro_sense_sdk::RpcError>, String> {
     let out = OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: key.into(),
         transport: "imessage".into(),
@@ -2179,6 +2184,7 @@ fn a_message_in_parts_says_which_did_not_go_out() {
     );
     let send = || {
         handler.outbound(OutboundParams {
+            asked_by: None,
             meta: ouro_sense_sdk::HostMeta {
                 nonce: "n".into(),
                 seq: 1,
@@ -2690,6 +2696,7 @@ fn imessage_typing_keepalive_cleans_up_on_reply_stream_expiry_and_disconnect() {
     assert_eq!(count_typing("POST"), 2);
     handler
         .outbound(OutboundParams {
+            asked_by: None,
             in_reply_to: None,
             meta: ouro_sense_sdk::HostMeta {
                 nonce: "n".into(),
@@ -2922,6 +2929,7 @@ fn imessage_attachments_stage_with_magic_mime_and_deliver_or_note_outbound() {
     let local_file = staging.path().join("out.png");
     std::fs::write(&local_file, b"\x89PNG\r\n\x1a\nout").unwrap();
     let out = OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: "out-att-1".into(),
         transport: "imessage".into(),
@@ -3248,6 +3256,7 @@ fn stream_handler(addr: std::net::SocketAddr) -> Result<sense_imessage::IMessage
 
 fn stream_frame(kind: OutboundKind, key: &str, text: &str) -> OutboundParams {
     OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: ouro_sense_sdk::HostMeta {
             nonce: "n".into(),

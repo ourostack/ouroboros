@@ -1203,6 +1203,7 @@ mod tests {
 
     fn params(kind: OutboundKind, key: &str, ui: Option<ComposedUi>) -> OutboundParams {
         OutboundParams {
+            asked_by: None,
             in_reply_to: None,
             meta: HostMeta {
                 nonce: "n".into(),

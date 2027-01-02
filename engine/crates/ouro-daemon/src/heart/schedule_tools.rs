@@ -14,7 +14,7 @@ use crate::heart::scheduler::{
 };
 use crate::heart::{asks, monitors};
 use crate::proprioception::shown::{READ_BY, Shown};
-use crate::proprioception::steering::Steering;
+use crate::proprioception::steering::{self, Steering};
 use crate::senses::events::Coverage;
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
@@ -349,7 +349,9 @@ impl ScheduleTools {
             .and_then(|root| std::fs::metadata(ouro_arc::events_log_path(root)).ok())
             .map_or(0, |m| m.len());
         let now_ms = self.clock.now_ms();
-        let payload = watch.register_event(&self.store, ctx, &self.names(), now_ms, offset)?;
+        let made_for = steering::runs_for(&ctx.session_id);
+        let names = self.names();
+        let payload = watch.register_event(&self.store, ctx, &names, now_ms, offset, made_for)?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -376,10 +378,14 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
-    /// Whether `ctx`'s turn may see `task`: a guest's turn, only what its own chat scheduled.
+    /// Whether `ctx`'s turn may see `task`: a guest's turn, only what its own chat scheduled, and
+    /// where another agent asks for several people, only what was scheduled for the same one.
     fn is_shown(&self, task: &ScheduledTask, ctx: &ToolContext) -> bool {
-        alarms::visible_chat(&self.store, ctx)
-            .is_none_or(|chat| task.created_by_session.as_ref() == Some(&chat))
+        let chat = alarms::visible_chat(&self.store, ctx);
+        let watch = task.made_for.is_none() && monitors::of(&self.store, &task.id).is_some();
+        let mine = steering::runs_for(&ctx.session_id);
+        hand_off::is_shown(task, ctx.trust)
+            && alarms::is_shown(chat.as_deref(), mine.as_ref(), task, watch)
     }
 
     /// [`machines`] of this agent.
@@ -513,6 +519,7 @@ impl ScheduleTools {
             machine_id: self.store.machine(),
             peer_warnings: Default::default(),
             cut_off_sessions: Vec::new(),
+            made_for: steering::runs_for(&ctx.session_id),
         };
 
         let source = self.store.tool_source(ctx, now_ms);
@@ -628,6 +635,7 @@ impl ScheduleTools {
             ctx,
             tools.as_ref(),
             cancel,
+            steering::runs_for(&ctx.session_id),
         )
         .map_err(|e| self.redactor.redact(&e))?;
         if let Some(hook) = &self.on_arc_write {
@@ -1057,7 +1065,6 @@ impl ScheduleTools {
             .get_scheduled_task(id)
             .map_err(|e| e.to_string())?
             .filter(|t| self.is_shown(&t.body, ctx))
-            .filter(|t| hand_off::is_shown(&t.body, ctx.trust))
         else {
             if !ctx.trust.is_guest()
                 && let Some(copies) = self.copies.get()
@@ -1227,8 +1234,7 @@ impl ScheduleTools {
             .store
             .get_scheduled_task(id)
             .map_err(|e| e.to_string())?
-            .filter(|task| self.is_shown(&task.body, ctx))
-            .filter(|task| hand_off::is_shown(&task.body, ctx.trust));
+            .filter(|task| self.is_shown(&task.body, ctx));
         // A call made for another machine goes no further.
         let copies = self.copies.get().filter(|_| !made_for_another);
         let Some(task) = task else {
