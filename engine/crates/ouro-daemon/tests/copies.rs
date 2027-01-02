@@ -1449,6 +1449,21 @@ mod sends {
     }
 
     #[test]
+    fn a_held_message_goes_once_it_says_that_it_may_be_a_repeat() {
+        let (w, a, b, heard, _senses) = guests(World::new());
+        send_from(&a, "imessage:requester", "guest-01", "Shuttle at four").unwrap();
+        drop(a);
+        w.pass(5 * MINUTE, &[&b]);
+        let send = |text: &str| send_from(&b, "imessage:requester", "guest-01", text);
+        let said = send("The shuttle is at 4").unwrap_err();
+        assert!(said.contains("The chat can't be read from here"), "{said}");
+        send("Sorry if this is a repeat. The shuttle is at 4").unwrap();
+        assert_eq!(heard.0.lock().unwrap().len(), 2);
+        // Another message there is still told.
+        send("Bring a coat").unwrap_err();
+    }
+
+    #[test]
     fn the_task_that_tells_of_an_interruption_is_shown_what_others_sent_from_the_chats_it_cut_off()
     {
         let (w, a, b, _heard, _senses) = guests(World::new());
