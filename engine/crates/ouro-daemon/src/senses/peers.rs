@@ -43,7 +43,8 @@
 //! into is only not read, which doctor's `peers` line says.
 //!
 //! A card also says whether the peer's model is billed by use, which a turn in a chat with it is
-//! shown ([`billing_line`]). So does each message from a peer, for one with no card to ask.
+//! shown ([`billing_line`]), and any other turn that can write to it, on `send_message`
+//! ([`billing_note`]). So does each message from a peer, for one with no card to ask.
 //!
 //! The agent's own doctor on this machine is run too, peers or none ([`watch_own`]).
 //!
@@ -349,20 +350,83 @@ impl Billing {
 /// What the chat `session` shows of its peer's billing, if it is a chat with another agent.
 pub(crate) fn billing_line(daemon: &Daemon, session: &str) -> Option<&'static str> {
     let did = session.strip_prefix("a2a:")?.split('#').next()?;
-    let cards: BTreeMap<String, Billing> = remembered(daemon.bundle().root(), BILLING);
+    let root = daemon.bundle().root();
+    billing_of(
+        root,
+        &remembered(root, BILLING),
+        daemon.arc_store().ok().as_ref(),
+        did,
+    )
+    .line()
+}
+
+fn billing_of(
+    bundle_root: &Path,
+    cards: &BTreeMap<String, Billing>,
+    arc: Option<&ouro_arc::ArcStore>,
+    did: &str,
+) -> Billing {
     // The watch reads a card every minute, so that is the newer word. A peer that only a relay
     // reaches has none, and says it in each message.
-    let billing = cards.get(did).copied().unwrap_or_else(|| {
-        let said = || {
-            let arc = daemon.arc_store().ok()?;
-            // One that changed its key may not have written with the new one yet.
-            let past = ouro_sense_sdk::past_dids(&daemon.bundle().root().join("friends"), did);
-            let mut dids = std::iter::once(did).chain(past.iter().map(String::as_str));
-            dids.find_map(|did| arc.peer_billing(did).ok()?)
+    cards.get(did).copied().unwrap_or_else(|| {
+        let said = |did: &str| arc?.peer_billing(did).ok()?;
+        // One that changed its key may not have written with the new one yet.
+        let before = || {
+            let past = ouro_sense_sdk::past_dids(&bundle_root.join("friends"), did);
+            past.iter().find_map(|did| said(did))
         };
-        Billing::said(said().as_deref())
-    });
-    billing.line()
+        Billing::said(said(did).or_else(before).as_deref())
+    })
+}
+
+/// What `send_message` says of every listed peer's billing, for a turn outside their chats. Peers
+/// go by DID, which the call takes: a friend's turn reads this too, and a name would tell it who
+/// they are. Empty with no peers, or when a plan covers them all. `here` and `elsewhere` are where A2A
+/// is connected: another machine's peers aren't listed on this one, and the sense keeps the peers
+/// it had when the list can't be read.
+pub(crate) fn billing_note(
+    bundle_root: &Path,
+    arc: Option<&ouro_arc::ArcStore>,
+    here: bool,
+    elsewhere: bool,
+) -> String {
+    let cards: BTreeMap<String, Billing> = remembered(bundle_root, BILLING);
+    let read = read_list(bundle_root);
+    let unlisted = elsewhere || (here && read.is_none());
+    let listed = read.unwrap_or_default();
+    let peers: BTreeMap<&str, Billing> = listed
+        .iter()
+        .filter_map(did_of)
+        .filter(|did| !did.is_empty())
+        .map(|did| (did, billing_of(bundle_root, &cards, arc, did)))
+        .collect();
+    let paid = |billing: Billing| {
+        let of = peers.iter().filter(|(_, b)| **b == billing);
+        of.map(|(did, _)| *did).collect::<Vec<_>>()
+    };
+    let (by_use, plan) = (paid(Billing::ByUse), paid(Billing::Plan));
+    let mut note = String::new();
+    if !by_use.is_empty() {
+        note += &format!(
+            " These peers' models are billed by use, so each message starts a turn there that \
+             somebody pays for: {}.",
+            by_use.join(", ")
+        );
+    }
+    if unlisted || by_use.len() + plan.len() < peers.len() {
+        if !plan.is_empty() {
+            note += &format!(" A plan covers: {}.", plan.join(", "));
+        }
+        let whose = if by_use.is_empty() && plan.is_empty() {
+            "a peer's"
+        } else {
+            "any other peer's"
+        };
+        note += &format!(
+            " It isn't known whether {whose} model is billed by use, so don't take its turns as free."
+        );
+    }
+    note
 }
 
 /// What the watch last saw of one peer.
@@ -1543,17 +1607,28 @@ pub(crate) fn machine_name(host: &str) -> Option<String> {
 
 /// The entries of `<state>/senses/a2a/peers.json`.
 fn listed(bundle_root: &Path) -> Vec<Value> {
+    read_list(bundle_root).unwrap_or_default()
+}
+
+/// [`listed`], or `None` when there is no list or it can't be read.
+fn read_list(bundle_root: &Path) -> Option<Vec<Value>> {
     let path = bundle_root.join("state/senses/a2a/peers.json");
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let value: Value = serde_json::from_str(&text).unwrap_or_default();
-    let list = value.get("peers").unwrap_or(&value).as_array();
-    list.cloned().unwrap_or_default()
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value.get("peers").unwrap_or(&value).as_array().cloned()
 }
 
 fn url_of(peer: &Value) -> Option<&str> {
     ["url", "directUrl", "direct_url"]
         .iter()
         .find_map(|k| peer.get(*k).and_then(Value::as_str))
+}
+
+fn did_of(peer: &Value) -> Option<&str> {
+    ["did", "peerDid", "peer_did"]
+        .iter()
+        .find_map(|k| peer.get(*k).and_then(Value::as_str))
+        .map(str::trim)
 }
 
 /// The peers in `<state>/senses/a2a/peers.json` that have a direct `url`. A peer reached only
@@ -1569,10 +1644,7 @@ pub fn peers(bundle_root: &Path) -> Vec<Peer> {
             url.set_path("/.well-known/agent-card.json");
             url.set_query(None);
             url.set_fragment(None);
-            let did = ["did", "peerDid", "peer_did"]
-                .iter()
-                .find_map(|k| p.get(*k).and_then(Value::as_str))?
-                .trim();
+            let did = did_of(p)?;
             let name = p
                 .get("name")
                 .and_then(Value::as_str)

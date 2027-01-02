@@ -11619,6 +11619,18 @@ fn sent_message_status_follows_the_original_receipt_to_the_copy_that_sent_it() {
             .with_sense_host(Arc::new(Mutex::new(Some(a.host.clone()))))
             .with_copies(Arc::new(std::sync::OnceLock::from(a.copies.clone()))),
     );
+    // Neither machine has a list of peers to say who pays for this one's turns.
+    let says_who_pays = |tools: &DaemonTools| {
+        let listed = tools.descriptors();
+        let send = listed.iter().find(|t| t.name == "send_message").unwrap();
+        let recipient = &send.input_schema["properties"]["conversation_id"]["description"];
+        let recipient = recipient.as_str().unwrap();
+        assert!(
+            recipient.contains("It isn't known whether a peer's model"),
+            "{recipient}"
+        );
+    };
+    says_who_pays(&tools);
     let ctx = sending_chat("cli:receipt-owner");
     let receiving_did = receiver.did.clone();
     let sent = {
@@ -11657,6 +11669,7 @@ fn sent_message_status_follows_the_original_receipt_to_the_copy_that_sent_it() {
     let resumed = DaemonTools::new(b_root.clone(), w.clock.clone())
         .with_store(Arc::new(ArcStore::open_bundle(&b_root).unwrap()))
         .with_sense_host(Arc::new(Mutex::new(Some(b.host.clone()))));
+    says_who_pays(&resumed);
     let before = b.store.list_side_effects(None).unwrap();
     assert_eq!(
         value(call(&resumed, &ctx, "sent_message_status", input.clone())),

@@ -44,6 +44,7 @@ use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
 use crate::resume::Found as Before;
 use crate::sense_bridge::voice_note_transcriber;
+use crate::senses::peers;
 use crate::signed_in::SignedIn;
 use child_calls::ChildCalls;
 use child_registry::{ChildRegistry, Left, ended};
@@ -1591,6 +1592,14 @@ impl DaemonTools {
             .as_ref()
             .map(|s| s.active(self.host().as_ref()))
             .unwrap_or_default()
+    }
+
+    fn peer_billing(&self) -> String {
+        let host = self.host();
+        let here = host.as_ref().is_some_and(|h| h.is_connected("a2a"));
+        let copies = self.copies.get();
+        let elsewhere = copies.is_some_and(|c| c.is_elsewhere(host.as_ref(), "a2a"));
+        peers::billing_note(&self.bundle_root, self.store.as_deref(), here, elsewhere)
     }
 
     fn host(&self) -> Option<Host> {
@@ -3359,7 +3368,7 @@ impl ToolExecutor for DaemonTools {
                     "properties": {
                         AS_SAID: {"type": "string", "description": "One line: how this fits what people here have said about it and want now. Asked how everything is, the whole list first."},
                         "sense": {"type": "string", "description": "Such as `teams`, `imessage`, `mail`, `a2a` or `ahp`."},
-                        "conversation_id": {"type": "string", "description": "The chat, or a session id (`<sense>:<conversation_id>`). For a2a, the peer's did:key; an agent in Family also gets your board."},
+                        "conversation_id": {"type": "string", "description": format!("The chat, or a session id (`<sense>:<conversation_id>`). For a2a, the peer's did:key; an agent in Family also gets your board.{}", self.peer_billing())},
                         "in_reply_to": {"type": "string", "description": "For a message headed `[message <id>, replying to ...]`, that first id. Any other was in the main chat: leave this out, or it starts a thread. When two wait on you, answer each in its own."},
                         "text": {"type": "string", "description": "The message, or the files' caption. Before you say something is ready, reread what they asked and open the finished thing as they will; fix what differs, or say so."},
                         "attachments": {
