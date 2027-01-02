@@ -1939,8 +1939,9 @@ impl CredentialManager {
     }
 
     /// Whether each call to `provider` adds to somebody's bill: an API key does, and GitHub Copilot
-    /// and MiniMax's Token Plan come with an allowance. A plan's key starts with `sk-cp-`; one that
-    /// isn't in memory counts as billed.
+    /// and MiniMax's Token Plan come with an allowance. Copilot can charge for use past it, which
+    /// can't be seen from here. A plan's key starts with `sk-cp-`; one that isn't in memory counts
+    /// as billed.
     pub(crate) fn billed_by_use(&self, provider: &str) -> bool {
         match provider {
             "anthropic" | "openai" | "openai-compat" | "openai-codex" => true,
