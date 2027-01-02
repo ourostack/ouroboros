@@ -157,7 +157,8 @@ fn tools(rang_us: bool) -> Value {
         tool(
             "hang_up",
             "End the call. First say thank you and goodbye out loud, and only that, not that you're wrapping up: without a goodbye, it just goes dead on them.",
-            json!({}),
+            // Asked for this, the model says goodbye far more often, whatever it then answers.
+            json!({"they_heard_goodbye": {"type": "boolean"}}),
         ),
         tool(
             "press_keys",
@@ -796,12 +797,20 @@ impl Talk {
                 self.output(call, &why);
                 self.wanted = Some(now);
             }
-            "hang_up" if !self.wordless && (asks.is_some() || self.has_not_answered()) => {
+            "hang_up"
+                if !self.wordless
+                    && (asks.is_some()
+                        || self.has_not_answered()
+                        || args["they_heard_goodbye"] == false) =>
+            {
                 self.wordless = true;
                 let why = match asks {
                     Some(asks) if !self.has_not_answered() => &format!(
                         "The line is still open: all they've heard about \"{asks}\" is that you're checking. If they still want to know, wait for it: it comes by itself. If they want to go, tell them it's been asked and say goodbye, and then call hang_up."
                     ),
+                    _ if !self.has_not_answered() => {
+                        "The line is still open, and they haven't heard goodbye. Say it now, and then call hang_up."
+                    }
                     _ => {
                         "The line is still open: you've said nothing since they last spoke. If this is voicemail, they have no message from you yet, so say it all now: what you're asking of them, and the number to ring back. If it's a person, say something before you go: what came of what they asked, if they haven't heard it, and goodbye. Then call hang_up. Only if they've heard goodbye from you before, call it again without a word."
                     }
@@ -2037,6 +2046,28 @@ mod tests {
         talk.restored(start + 53 * SECOND);
         talk.they_start("well", 0, start + 54 * SECOND);
         assert_eq!(gone(&all(&mut talk, start + 54 * SECOND)).len(), 0);
+    }
+
+    #[test]
+    fn whoever_has_not_heard_goodbye_hears_it_first() {
+        for heard in [true, false] {
+            let (mut talk, now) = talking();
+            talk.they_start("eleven", 0, now);
+            talk.they_stop(now);
+            replies(&mut talk, "r1", now);
+            let heard_it = json!({ "they_heard_goodbye": heard }).to_string();
+            let mut goes = || {
+                begins(&mut talk, "r2", now);
+                calls(&mut talk, "hang_up", &heard_it, now);
+                talk.model(&json!({"type": "response.done"}), now);
+                let acts = all(&mut talk, now);
+                let told = format!("{acts:?}").contains("haven't heard goodbye");
+                (acts.contains(&Act::HangUp), told)
+            };
+            assert_eq!(goes(), (heard, !heard));
+            // It is held to that once.
+            assert!(heard || goes() == (true, false));
+        }
     }
 
     #[test]
