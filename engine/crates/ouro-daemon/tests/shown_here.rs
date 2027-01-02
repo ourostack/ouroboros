@@ -2,11 +2,14 @@
 //! and neither is that they asked.
 
 use crate::one_being::{
-    CallsFirst, Recording, bundle, delivered, impressions, inbound, limit, turn_context, write,
+    CallsFirst, Recording, bundle, delivered, impressions, inbound, limit, tool_result,
+    turn_context, write,
 };
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{ContentBlock, ManualClock, Trust};
+use ouro_core::{ModelEvent, StopReason};
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use ouro_mind::testing::ScriptedModel;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -505,6 +508,70 @@ fn the_tools_that_read_other_chats_leave_a_held_one_out() {
     let input = json!({"limit": 1, "until": "2026-12-20T14:30:01.500Z"});
     let seen = answer(&home, "Pia", "peek_session", input);
     assert!(seen.contains("hello"), "{seen}");
+}
+
+/// What had no room in a turn's opening can be read later in it. By then Mum may have asked to keep
+/// it, somebody else may read along, or a chat whose file has the same name may have left its own.
+#[test]
+fn what_an_opening_left_out_is_given_back_only_to_whom_it_was_for() {
+    let peeked = |meanwhile: &'static str| {
+        let home = home(|_, _| json!([]));
+        let root = home.d.bundle().root().to_path_buf();
+        home.chat("Pia");
+        // No room for anything that can wait.
+        let saved = root.join("state/opening.json");
+        let text = std::fs::read_to_string(&saved).unwrap();
+        let mut opening: Value = serde_json::from_str(&text).unwrap();
+        opening["scale"] = json!(50.0);
+        std::fs::write(&saved, opening.to_string()).unwrap();
+        // News for Pia's chat, so that it can be left out.
+        home.clock.advance(1000);
+        let key = "tool:send_message:imessage:chat-Mum:toolu_2:abcd";
+        delivered(&home.d, key, "chat-Kit", SECRET);
+        let model = ScriptedModel::new(Box::new(move |_, step| {
+            if step > 0 {
+                let said = ModelEvent::TextDelta("Nothing new.".into());
+                return Ok(vec![said, ModelEvent::Stop(StopReason::EndTurn)]);
+            }
+            let files = std::fs::read_dir(root.join("state/left-out")).unwrap();
+            let file = files.last().unwrap().unwrap().path();
+            let kept = std::fs::read_to_string(&file).unwrap();
+            let (from, to) = match meanwhile {
+                "joined" => ("friend-Pia", "friend-Kit"),
+                "same name" => ("imessage:chat-Pia", "imessage:chat-pia"),
+                _ => ("", ""),
+            };
+            assert!(kept.contains(from), "{kept}");
+            std::fs::write(&file, kept.replacen(from, to, 1)).unwrap();
+            if meanwhile == "asked" {
+                impressions(&root, "a", json!([mums("imessage:chat-Mum")]));
+            }
+            let peek = ContentBlock::tool_use("look", "peek_session", json!({}));
+            Ok(vec![
+                ModelEvent::Block(peek),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        }));
+        let mut req = TurnRequest::new("imessage:chat-Pia", "anything new?");
+        req.trust = Trust::Family;
+        req.friend_id = Some("friend-Pia".into());
+        home.d.run_turn(&req, &model).unwrap();
+        let asked = model.requests();
+        let opened = turn_context(&asked[0]);
+        assert!(!opened.contains(SECRET), "{opened}");
+        let peeked = tool_result(&asked[1]);
+        let left_out = peeked["left_out_of_this_turn"].as_str().unwrap().to_owned();
+        (left_out, peeked.to_string())
+    };
+    let (left_out, _) = peeked("nothing");
+    assert!(left_out.contains(SECRET), "{left_out}");
+    let (_, whole) = peeked("asked");
+    assert!(!whole.contains(SECRET), "{whole}");
+    for meanwhile in ["asked", "joined", "same name"] {
+        let (left_out, _) = peeked(meanwhile);
+        assert!(!left_out.contains(SECRET), "{meanwhile}: {left_out}");
+        assert!(left_out.contains("can't be given back"), "{left_out}");
+    }
 }
 
 #[test]

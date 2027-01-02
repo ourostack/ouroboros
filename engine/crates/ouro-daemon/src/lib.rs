@@ -10080,7 +10080,11 @@ impl Daemon {
         }
         can_wait.show(What::Sent..=What::Promises, fits, whole);
         let left_out = room_left::path(self.bundle().root(), &req.session);
-        if !self.save_left_out(&left_out, &can_wait.left_out_of(&evidence)) {
+        let waiting_lines = room_left::kept(
+            &can_wait.left_out_of(&evidence),
+            &view.shown.audience(&req.session),
+        );
+        if !self.save_left_out(&left_out, &waiting_lines) {
             can_wait.read.clear();
         }
         let board_bytes = can_wait.apply(&mut evidence, before_cards);

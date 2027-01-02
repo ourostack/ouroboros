@@ -1559,8 +1559,10 @@ impl DaemonTools {
         let mut out = json!({});
         let fields = ["session", "message", "since", "until", "on"];
         if fields.iter().all(|field| blank_field(&input[*field]))
-            && let Ok(text) =
-                std::fs::read_to_string(room_left::path(&self.bundle_root, &ctx.session_id))
+            && let Some(text) = room_left::given_back(
+                &room_left::path(&self.bundle_root, &ctx.session_id),
+                &may.audience(&ctx.session_id),
+            )
         {
             // First, as a result cut short loses its end.
             out["left_out_of_this_turn"] = json!(text);

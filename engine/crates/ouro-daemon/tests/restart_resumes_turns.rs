@@ -3580,7 +3580,11 @@ fn a_turn_with_no_room_keeps_what_friends_says_cannot_wait_and_counts_the_rest()
         "9 more promises: call now",
         "79 more norms and 3 more impressions: call impressions",
     ];
-    assert_eq!(kept(), [gone.join("\n")]);
+    let [lines] = &kept()[..] else {
+        panic!("one chat's lines");
+    };
+    // After whom they were for.
+    assert_eq!(lines.split_once('\n').unwrap().1, gone.join("\n"));
 
     // The next turn has room again, so nothing stays behind from this one.
     opening["scale"] = json!(1.0);

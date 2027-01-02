@@ -1519,7 +1519,7 @@ fn call_as(
 }
 
 /// The newest tool result that `req` carries.
-fn tool_result(req: &ModelRequest) -> serde_json::Value {
+pub fn tool_result(req: &ModelRequest) -> serde_json::Value {
     let content = req
         .messages
         .iter()
@@ -4610,7 +4610,9 @@ fn a_turn_that_goes_on_after_a_yes_reads_its_own_lines_that_were_left_out() {
     let [own] = &files.filter(|f| f.is_file()).collect::<Vec<_>>()[..] else {
         panic!("one chat's lines");
     };
-    std::fs::write(own, "- of another turn").unwrap();
+    let whose = std::fs::read_to_string(own).unwrap();
+    let whose = whose.lines().next().unwrap();
+    std::fs::write(own, format!("{whose}\n- of another turn")).unwrap();
     let approvals = d.approvals_snapshot().unwrap();
     let approval = &approvals["approvals"][0];
     let yes = ouro_core::policy::ApprovalAnswer {

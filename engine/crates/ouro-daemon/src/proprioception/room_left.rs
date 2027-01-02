@@ -2,6 +2,7 @@
 //! a chat over `OPENING_TOKENS_LIMIT`. Whatever is left out is counted on one line, with one call
 //! that reads all of it. Lines that can't wait never come here as such.
 
+use super::shown::Audience;
 use ouro_mind::now::{Piece, Waits, What};
 use std::collections::BTreeMap;
 use std::ops::{Range, RangeInclusive};
@@ -179,6 +180,30 @@ pub(crate) fn save(path: &Path, text: &str) -> std::io::Result<()> {
     }
     private_files::write(path, text).inspect_err(|_| {
         let _ = std::fs::remove_file(path);
+    })
+}
+
+/// `text` as it is kept, after a line that says whom it was for.
+pub(crate) fn kept(text: &str, audience: &Audience) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    format!("{}\n{text}", serde_json::json!(audience))
+}
+
+/// What is kept at `path`, for `now`. While a turn waits, somebody can join the chat or ask for
+/// more to be held back, and nothing says which line came from where. The reason isn't said: it
+/// could tell that there is a secret.
+pub(crate) fn given_back(path: &Path, now: &Audience) -> Option<String> {
+    let kept = std::fs::read_to_string(path).ok()?;
+    let (audience, text) = kept.split_once('\n')?;
+    let audience: Audience = serde_json::from_str(audience).ok()?;
+    Some(if audience.covers(now) {
+        text.to_owned()
+    } else {
+        "These can't be given back any more. `newest_first` has what was said lately, and your \
+         next turn here opens with a new count."
+            .to_owned()
     })
 }
 
