@@ -809,3 +809,33 @@ fn identical_diary_corrections_for_two_mistakes_on_one_day_both_count() {
     }
     assert!(pip.page().contains("Not working:"));
 }
+
+#[test]
+fn a_previously_counted_diary_line_is_not_counted_again() {
+    let pip = Pip::new(&LESSONS[4..5]);
+    pip.model.needs.lock().unwrap().insert(LESSONS[4]);
+    pip.try_all();
+    pip.daemon.hear_of_mistakes().unwrap();
+    *pip.model.again.lock().unwrap() = LESSONS[4];
+    let line = "- Corrected Maren's spelling.";
+    DeskRecord::new(pip.root())
+        .append(DeskKind::Diary, "2026-12-27", line)
+        .unwrap();
+    let old_id = format!("diary 2026-12-27 {}", id_of(line));
+    let mut news: News = read(&News::path(pip.root())).unwrap();
+    news.seen.insert(old_id.clone());
+    save(&News::path(pip.root()), &news).unwrap();
+    let id = id_of(&format!("- {}", LESSONS[4]));
+    let mut record = records(pip.root(), From::Tacit).remove(&id).unwrap();
+    record.came_back.push(NOON);
+    record.recurrence_ids.insert(old_id);
+    record.stays = true;
+    put(pip.root(), From::Tacit, &id, &record).unwrap();
+    assert_eq!(pip.daemon.hear_of_mistakes().unwrap().failed, 0);
+    assert!(!pip.page().contains("Not working:"));
+    DeskRecord::new(pip.root())
+        .append(DeskKind::Diary, "2026-12-27", line)
+        .unwrap();
+    assert_eq!(pip.daemon.hear_of_mistakes().unwrap().failed, 1);
+    assert!(pip.page().contains("Not working:"));
+}
