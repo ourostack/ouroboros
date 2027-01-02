@@ -115,7 +115,7 @@ impl OpenThings {
     }
 
     /// The list, once. Waits for it only when they are known to have asked how everything is.
-    fn take(&self, cancel: &CancelToken) -> Option<Listed> {
+    fn wait_for_it(&self, cancel: &CancelToken) -> Option<Listed> {
         if !self.asked.load(Ordering::SeqCst) {
             return None;
         }
@@ -143,7 +143,7 @@ impl Brings for OpenThings {
         let Ok(Value::Object(mut receipt)) = serde_json::from_str(result) else {
             return None;
         };
-        let list = self.take(cancel)?;
+        let list = self.wait_for_it(cancel)?;
         receipt.insert("open_things".into(), json!(list.things));
         // What the receipt says already, such as not to send it again, still counts.
         let said = receipt.get("note").and_then(Value::as_str);
