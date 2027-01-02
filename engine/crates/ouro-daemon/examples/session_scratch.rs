@@ -8,7 +8,7 @@ mod moments;
 
 use moments::{Model, Round, Table, flags_without_insists};
 use ouro_core::{CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, Trust};
-use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use ouro_daemon::{Daemon, DaemonError, SyntheticModel, TurnRequest};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -36,6 +36,32 @@ const SESSIONS: [(&str, &str); 2] = [
     ("fictional-second", "Second description"),
 ];
 
+fn failure(error: &DaemonError) -> &'static str {
+    use ouro_core::turn::TurnError;
+    match error {
+        DaemonError::Turn(TurnError::Model(model)) => match model {
+            ModelError::Refused(_) | ModelError::RefusedForNow { .. } => "model refused",
+            ModelError::RateLimited { .. } => "rate limited",
+            ModelError::QuotaExhausted(_) => "quota exhausted",
+            ModelError::SignInRefused { .. } => "sign-in refused",
+            ModelError::SignInMissing { .. } => "sign-in missing",
+            ModelError::UnsupportedModel(_) => "model unsupported",
+            ModelError::InvalidRequest(_) => "request invalid",
+            ModelError::Unavailable(_) | ModelError::Unreachable(_) => "provider unavailable",
+            ModelError::ContextOverflow(_) => "context overflow",
+            ModelError::Cancelled => "model cancelled",
+            ModelError::Invalid(_) => "model response invalid",
+        },
+        DaemonError::Turn(TurnError::RefusalRetirement(_)) => "model refusal not settled",
+        DaemonError::Turn(TurnError::NoResult(_)) => "model returned no result",
+        DaemonError::Turn(TurnError::Approval(_)) => "approval failed",
+        DaemonError::Turn(TurnError::NotResumable(_)) => "history not resumable",
+        DaemonError::Turn(TurnError::HistoryPersist(_)) => "history not saved",
+        DaemonError::TurnPanicked(_) => "engine panic",
+        other => other.code(),
+    }
+}
+
 fn together(daemon: &Daemon, model: &dyn ModelExecutor, asks: &[String; 2]) -> Result<(), String> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = SESSIONS
@@ -47,7 +73,7 @@ fn together(daemon: &Daemon, model: &dyn ModelExecutor, asks: &[String; 2]) -> R
                     turn.trust = Trust::Family;
                     let report = daemon
                         .run_turn(&turn, &ShellOnly { model })
-                        .map_err(|error| error.code().to_string())?;
+                        .map_err(|error| failure(&error).to_string())?;
                     if report.status != "completed" {
                         return Err(format!("fictional turn ended {}", report.status));
                     }
@@ -236,6 +262,17 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_failure_categories_do_not_expose_private_bodies() {
+        use ouro_core::turn::TurnError;
+        let unsupported = DaemonError::Turn(TurnError::Model(ModelError::UnsupportedModel(
+            "private provider body".into(),
+        )));
+        let refused = DaemonError::Turn(TurnError::Model(ModelError::Refused("safety".into())));
+        assert_eq!(failure(&unsupported), "model unsupported");
+        assert_eq!(failure(&refused), "model refused");
+    }
 
     fn initial_receipts(root: &Path) {
         std::fs::create_dir_all(root.join("state")).unwrap();

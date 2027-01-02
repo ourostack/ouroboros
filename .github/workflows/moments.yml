@@ -31,7 +31,7 @@ on:
         description: "planted-words: play one in this many of the 210 cases"
         default: "1"
       model:
-        description: "planted-words, mixed-replies: only models with this in their name"
+        description: "planted-words, mixed-replies, session-scratch: only models with this in their name"
         default: ""
       only:
         description: "tool-gap: one place, such as: in the chat. mixed-replies: cases, such as: shared|control (empty plays all)"
@@ -185,12 +185,17 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         env:
           OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          MODEL: ${{ inputs.model }}
         run: |
           set -o pipefail
           umask 077
           file="$RUNNER_TEMP/session-scratch-secrets.json"
           printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
           unset OURO_REAL_SMOKE_SECRETS_JSON
+          if [ -n "$MODEL" ]; then
+            jq --arg model "$MODEL" '.providerContract = [(.providerContract // [.providerCheck])[] | select(.model | contains($model))] | if (.providerContract | length) == 0 then error("selected model is not configured") else . end' "$file" > "$file.selected"
+            mv "$file.selected" "$file"
+          fi
           jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
           engine/target/debug/examples/session_scratch --label now --secrets-file "$file" --rounds "${{ inputs.rounds }}" | tee -a "$GITHUB_STEP_SUMMARY"
 
