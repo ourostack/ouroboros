@@ -296,9 +296,9 @@ const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It 
 
 /// How long someone on a chat goes without a word before the turn is made to write one. Chosen by
 /// the agent on #6564, 2027-01-02, so that the first words go out within 10 s: a turn took 3.5 s to
-/// be ready and a word 4 s to write, both in the middle. Timed at 6, 4, 2 and 0 s, the answer came
-/// at the same moment at all but 0, where it waited for the word. Sure of that, less so that 2 s
-/// is better than 3.
+/// be ready and a word 4 s to write, both in the middle. Timed at 6, 4, 2 and 0 s on a made-up
+/// model and turns of one request, the answer came at the same moment at all but 0, where it waited
+/// for the word. Sure of that, less so that 2 s is better than 3.
 const WORD_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
