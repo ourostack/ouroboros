@@ -124,6 +124,10 @@ a2a relay
 a2a relay join ${a[*]}
 a2a relay leave ${a[*]}
 a2a relay leave --agent nobody-here
+a2a identity --help
+a2a identity --change-key ${a[*]}
+a2a identity --copy-key-to /tmp/k.json ${a[*]}
+a2a identity --replace-lost-key --change-key ${a[*]}
 doctor --all
 doctor --all --json
 doctor --tell Ada
