@@ -576,6 +576,23 @@ export function createExitOnToolCallExecTool(
   }
 }
 
+/**
+ * Shows what a turn ended with, a failover message in place of the error it handles. The terminal app draws over whatever is
+ * written straight to the terminal, so there it goes through the app's own callbacks.
+ */
+export function showTurnEnding(
+  callbacks: ChannelCallbacks,
+  ending: { failoverMessage?: string; error: Error | null; autoReply?: string },
+): void {
+  const say = (text: string, plain: string): void => {
+    if (callbacks.settleOutputMode === "retractable_buffer") callbacks.onTextChunk(`\n\n${text}`)
+    else process.stdout.write(plain)
+  }
+  if (ending.failoverMessage) say(ending.failoverMessage, `\x1b[33m${ending.failoverMessage}\x1b[0m\n`)
+  else if (ending.error) callbacks.onError(ending.error, "terminal")
+  if (ending.autoReply) say(ending.autoReply, `${ending.autoReply}\n`)
+}
+
 export async function runCliSession(options: RunCliSessionOptions): Promise<RunCliSessionResult> {
   /* v8 ignore start -- integration: runCliSession is interactive, tested via E2E @preserve */
   const registry = createCommandRegistry()
@@ -757,7 +774,7 @@ export async function runCliSession(options: RunCliSessionOptions): Promise<RunC
       else process.stderr.write(`\x1b[31m${msg}\x1b[0m\n`)
     },
     warn: (msg: string) => {
-      if (tuiStore) tuiStore.setError(msg) // TUI shows warnings as errors (amber color handled in component)
+      if (tuiStore) tuiStore.setError(msg, true) // TUI shows warnings as errors (amber color handled in component)
       else process.stderr.write(`\x1b[33m${msg}\x1b[0m\n`)
     },
     text: (msg: string) => {
@@ -1224,22 +1241,11 @@ export async function main(agentName?: string, options?: {
           failoverState,
         })
 
-        /* v8 ignore start -- failover display: tested via pipeline integration tests @preserve */
-        if (result.failoverMessage) {
-          // Failover handled it — show the actionable message instead of the raw error
-          process.stdout.write(`\x1b[33m${result.failoverMessage}\x1b[0m\n`)
-        } else if (capturedTerminalError) {
-          // Failover didn't trigger (no failoverState, or sequence failed) — show the raw error
-          process.stderr.write(`\x1b[31m${formatError(capturedTerminalError)}\x1b[0m\n`)
-        }
-        /* v8 ignore stop */
-
-        // Handle gate rejection: display auto-reply if present
-        if (!result.gateResult.allowed) {
-          if ("autoReply" in result.gateResult && result.gateResult.autoReply) {
-            process.stdout.write(`${result.gateResult.autoReply}\n`)
-          }
-        }
+        showTurnEnding(callbacks, {
+          failoverMessage: result.failoverMessage,
+          error: capturedTerminalError,
+          autoReply: result.gateResult.allowed || !("autoReply" in result.gateResult) ? undefined : result.gateResult.autoReply,
+        })
 
         return { usage: result.usage, turnOutcome: result.turnOutcome, commandAction: result.commandAction }
       },
