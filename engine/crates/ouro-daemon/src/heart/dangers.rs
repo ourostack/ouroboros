@@ -54,6 +54,9 @@ const SECOND_HOP: usize = 10;
 /// one turn.
 const SAME_FOR_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
+/// How long a danger counts as being seen to while its turns record nothing.
+const SEEN_TO_MS: u64 = 30 * 60 * 1000;
+
 const CHECK: &str = include_str!("danger_check.md");
 const TURN: &str = include_str!("danger_turn.md");
 
@@ -114,8 +117,10 @@ pub(crate) struct Watch(Mutex<Watched>);
 struct Watched {
     /// The messages that are done, by key, with their time.
     done: BTreeMap<String, u64>,
-    /// The chats to leave alone for now, and the useless answers they got.
-    later: BTreeMap<String, (u64, u32)>,
+    /// The chats to leave alone, and until when.
+    later: BTreeMap<String, u64>,
+    /// The useless answers each message got, by key.
+    tries: BTreeMap<String, u32>,
 }
 
 fn load_mark(arc: &ArcStore) -> ouro_arc::Result<Option<u64>> {
@@ -312,8 +317,7 @@ impl Daemon {
         // The oldest message that still has to be looked at.
         let mut left = u64::MAX;
         for (chat, said) in &chats {
-            let (until, tries) = watched.later.get(chat).copied().unwrap_or_default();
-            if until > now_ms {
+            if watched.later.get(chat).is_some_and(|until| *until > now_ms) {
                 left = left.min(said[0].at_ms);
                 continue;
             }
@@ -321,22 +325,30 @@ impl Daemon {
                 match self.check_chat(&arc, lanes, &mut reader, &people, chat, part) {
                     Ok(Some(found)) => {
                         started |= found;
-                        watched.later.remove(chat);
                     }
                     Ok(None) => {
                         left = left.min(part[0].at_ms);
                         break;
                     }
                     Err(e) => {
-                        let tries = tries + u32::from(!matches!(e, Failed::Outside(_)));
-                        if tries < TRIES {
-                            (watched.later).insert(chat.clone(), (now_ms + RETRY_MS, tries));
-                            self.danger_problem("danger_check_failed", Level::Warn, chat, &e);
-                            left = left.min(part[0].at_ms);
-                            break;
+                        let (mut given_up, mut level) = ("danger_check_failed", Level::Warn);
+                        for m in part {
+                            let tries = watched.tries.entry(m.key.clone()).or_default();
+                            *tries += u32::from(!matches!(e, Failed::Outside(_)));
+                            if *tries < TRIES {
+                                left = left.min(m.at_ms);
+                                continue;
+                            }
+                            (given_up, level) = ("danger_check_given_up", Level::Error);
+                            watched.done.insert(m.key.clone(), m.at_ms);
                         }
-                        watched.later.remove(chat);
-                        self.danger_problem("danger_check_given_up", Level::Error, chat, &e);
+                        self.danger_problem(given_up, level, chat, &e);
+                        watched.later.insert(chat.clone(), now_ms + RETRY_MS);
+                        // The parts after this one wait with it.
+                        let after = said.iter().skip_while(|m| m.key != part[0].key);
+                        let after = after.skip(part.len()).map(|m| m.at_ms);
+                        left = after.fold(left, u64::min);
+                        break;
                     }
                 }
                 let done = part.iter().map(|m| (m.key.clone(), m.at_ms));
@@ -348,7 +360,9 @@ impl Daemon {
             save_mark(&arc, looked)?;
         }
         let kept = looked.saturating_sub(LATE_MS);
-        watched.done.retain(|_, at_ms| *at_ms >= kept);
+        let Watched { done, tries, .. } = &mut *watched;
+        tries.retain(|key, _| !done.contains_key(key));
+        done.retain(|_, at_ms| *at_ms >= kept);
         Ok(started)
     }
 
@@ -367,7 +381,8 @@ impl Daemon {
             writer.is_some_and(|w| !w.revoked() && w.trust_level == Trust::Family)
         };
         let alone = match only_family_reads(arc, chat)? {
-            Some(alone) => alone,
+            // That is as of its last saved turn, and somebody new may have written since.
+            Some(alone) => alone && new.iter().all(family),
             // No turn there is saved yet, as for the first message.
             None => {
                 let (transport, id) = chat.split_once(':').unwrap_or((chat, ""));
@@ -446,6 +461,10 @@ impl Daemon {
         };
         let started: Vec<_> = (arc.dangers_since(now_ms.saturating_sub(SAME_FOR_MS))?)
             .into_iter()
+            .filter(|found| {
+                let open = found.decision.is_none() && found.waiting.is_none();
+                !open || found.request.at_ms.saturating_add(SEEN_TO_MS) >= now_ms
+            })
             .map(|found| {
                 let state = match (&found.decision, &found.waiting) {
                     (Some(FamilyDecision::Done), _) => "dealt with",

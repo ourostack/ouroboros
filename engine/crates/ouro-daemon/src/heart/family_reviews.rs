@@ -109,11 +109,11 @@ impl crate::Daemon {
     /// Runs on every scheduler tick, so a request left while the engine was down, or by a build
     /// that started nothing, gets its turn too.
     pub(super) fn start_family_reviews(&self, arc: &ArcStore, now_ms: u64) -> ouro_arc::Result<()> {
-        let started = arc.start_family_reviews(now_ms, |id| {
+        let started = arc.start_family_reviews(now_ms, |id, danger| {
             arc.wake_task(
                 family_review_task(id),
                 "Review a request left for Family".into(),
-                match arc.is_about_danger(&family_review_task(id)) {
+                match danger {
                     true => super::dangers::prompt(id),
                     false => prompt(id),
                 },

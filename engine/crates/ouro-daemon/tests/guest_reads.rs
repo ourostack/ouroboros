@@ -1027,7 +1027,7 @@ fn a_request_settled_or_held_before_its_turn_begins_starts_none() {
     let settled = leave_for_family(&w, "Check the first alert");
     let held = leave_for_family(&w, "Check the second alert");
     // A paused agent, or one whose turn failed and is to be tried again, has the task but no turn.
-    arc.start_family_reviews(w.clock.now_ms(), |id| {
+    arc.start_family_reviews(w.clock.now_ms(), |id, _| {
         let task = ouro_arc::family_review_task(id);
         arc.wake_task(task, "Review".into(), "Review".into(), "family", 1)
     })
@@ -1152,7 +1152,7 @@ fn a_request_whose_turn_never_ran_here_says_why() {
     let w = world();
     let id = leave_for_family(&w, "Check the repeating alert");
     let arc = w.daemon.arc_store().unwrap();
-    arc.start_family_reviews(w.clock.now_ms(), |id| {
+    arc.start_family_reviews(w.clock.now_ms(), |id, _| {
         let task = ouro_arc::family_review_task(id);
         arc.wake_task(task, "Review".into(), "Review".into(), "family", 1)
     })

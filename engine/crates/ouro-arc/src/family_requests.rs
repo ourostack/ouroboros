@@ -10,6 +10,7 @@ use ouro_core::family_review::ReviewTurn;
 use ouro_core::policy::{ApprovalCheckpoint, ApprovalDisposition};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 #[derive(Serialize, Deserialize)]
 pub struct FamilyRequest {
@@ -150,6 +151,12 @@ fn cancel_unstarted_review(tx: &Tx<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 
+// Both limits: the author of #6567, 2027-01-02. A guess, not measured.
+/// How many turns a danger gets while none of them records anything.
+const DANGER_TURNS: u32 = 3;
+/// How long after a turn was started the next one may be.
+const DANGER_AGAIN_MS: u64 = 2 * 60 * 1000;
+
 impl ArcStore {
     /// Whether scheduled task `id` is the review of a request left on this machine.
     pub fn reviews_family_request(&self, id: &str) -> bool {
@@ -240,20 +247,34 @@ impl ArcStore {
     }
 
     /// Saves the task `make` builds for each request that never had one, with the mark that it has,
-    /// so a crash or a retry can't give a request a second turn. A copy of this database on another
+    /// so a crash or a retry can't give a request a second turn. `make` is told whether it is about
+    /// a danger, and a danger gets up to [`DANGER_TURNS`] when they end with nothing recorded. A copy of this database on another
     /// machine starts none for what was left here. A turn that failed after its request was settled
     /// or given a reason to wait isn't tried again. Answers how many it saved.
     pub fn start_family_reviews(
         &self,
         now_ms: u64,
-        make: impl Fn(&str) -> ScheduledTask,
+        make: impl Fn(&str, bool) -> ScheduledTask,
     ) -> Result<usize> {
         const UNSTARTED: &str = "SELECT substr(key, length('family_request:') + 1),
-                 json_extract(body, '$.machine')
+                 json_extract(body, '$.machine'), json_extract(body, '$.request.danger') IS 1
              FROM runtime_blobs WHERE key GLOB 'family_request:*'
                  AND json_type(body, '$.decision') IS NULL AND json_type(body, '$.waiting') IS NULL
                  AND json_type(body, '$.review_started_at_ms') IS NULL
              ORDER BY json_extract(body, '$.request.at_ms'), key";
+        // A turn that ended with nothing recorded told nobody, as far as anybody knows.
+        const AGAIN: &str = "UPDATE runtime_blobs AS b
+             SET body = json_set(json_remove(body, '$.review_started_at_ms'),
+                     '$.review_turns', coalesce(json_extract(body, '$.review_turns'), 1) + 1),
+                 generation = generation + 1
+             WHERE key GLOB 'family_request:*' AND json_extract(body, '$.request.danger') = 1
+                 AND json_type(body, '$.decision') IS NULL AND json_type(body, '$.waiting') IS NULL
+                 AND json_extract(body, '$.review_started_at_ms') <= ?2
+                 AND coalesce(json_extract(body, '$.review_turns'), 1) < ?3
+                 AND EXISTS (SELECT 1 FROM scheduled_tasks t
+                     WHERE t.id = ?1 || substr(b.key, length('family_request:') + 1)
+                         AND json_extract(t.body, '$.status')
+                             NOT IN ('active', 'running', 'cancelled'))";
         const OVER: &str = "SELECT substr(b.key, length('family_request:') + 1)
              FROM scheduled_tasks t JOIN runtime_blobs b
                  ON b.key = 'family_request:' || substr(t.id, length(?1) + 1)
@@ -268,17 +289,27 @@ impl ArcStore {
         for id in over {
             self.transaction(|tx| cancel_unstarted_review(tx, &id))?;
         }
+        self.lock_conn().execute(
+            AGAIN,
+            params![
+                TASK_PREFIX,
+                now_ms.saturating_sub(DANGER_AGAIN_MS),
+                DANGER_TURNS
+            ],
+        )?;
         let elsewhere = self.elsewhere();
-        let unstarted = |tx: &Tx<'_>| -> Result<Vec<String>> {
+        let unstarted = |tx: &Tx<'_>| -> Result<Vec<(String, bool)>> {
             let mut stmt = tx.conn().prepare(UNSTARTED)?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            let rows = rows.collect::<rusqlite::Result<Vec<(String, Option<String>)>>>()?;
-            let here = rows.into_iter().filter(|(_, m)| !elsewhere(m.as_deref()));
-            Ok(here.map(|(id, _)| id).collect())
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let rows = rows.collect::<rusqlite::Result<Vec<(String, Option<String>, bool)>>>()?;
+            let here = rows
+                .into_iter()
+                .filter(|(_, m, _)| !elsewhere(m.as_deref()));
+            Ok(here.map(|(id, _, danger)| (id, danger)).collect())
         };
         let mut started = 0;
-        for id in self.read_transaction(unstarted)? {
-            let task = make(&id);
+        for (id, danger) in self.read_transaction(unstarted)? {
+            let task = make(&id, danger);
             started += self.transaction(|tx| {
                 let marked = tx.conn().execute(
                     "UPDATE runtime_blobs SET body = json_set(body, '$.review_started_at_ms', ?2),
@@ -290,7 +321,20 @@ impl ArcStore {
                     params![id, now_ms],
                 )?;
                 if marked == 1 {
-                    tx.put_local_task(&task, None)?;
+                    match tx.get_record(KIND_SCHEDULED_TASKS, &task.id)? {
+                        None => tx.put_local_task(&task, None)?,
+                        Some(mut ended) => {
+                            ended.body["status"] = json!("active");
+                            ended.body["enabled"] = json!(true);
+                            ended.body["next_run_ms"] = json!(now_ms);
+                            tx.cas_update(
+                                KIND_SCHEDULED_TASKS,
+                                &task.id,
+                                ended.generation,
+                                &ended.body,
+                            )?
+                        }
+                    };
                 }
                 Ok(marked)
             })?;
@@ -403,7 +447,7 @@ mod tests {
     }
 
     fn start(arc: &ArcStore) -> usize {
-        arc.start_family_reviews(2, |id| {
+        arc.start_family_reviews(2, |id, _| {
             let task = family_review_task(id);
             arc.wake_task(task, "Review".into(), "Review".into(), "family", 2)
         })

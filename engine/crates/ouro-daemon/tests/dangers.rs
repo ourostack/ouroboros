@@ -304,3 +304,28 @@ fn what_was_said_while_the_model_was_down_is_looked_at_later() {
     assert_eq!(w.found().len(), 1);
     assert_eq!(w.found()[0].0, "imessage:dov");
 }
+
+#[test]
+fn a_newcomer_in_a_family_chat_is_looked_at_too() {
+    let w = world();
+    let mut turn = TurnRequest::new("imessage:dov", "Who is coming on Sunday?");
+    turn.trust = Trust::Family;
+    w.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    w.hears("dov", DISH);
+    w.ticks(&finds("satay"));
+    assert_eq!(w.found().len(), 1);
+}
+
+#[test]
+fn a_turn_that_records_nothing_is_followed_by_another_twice() {
+    let w = world();
+    let model = finds("satay");
+    w.hears("dov", DISH);
+    w.ticks(&model);
+    assert_eq!(rescues(&model), 1);
+    for turns in [2, 3, 3] {
+        w.clock.advance(3 * MINUTE);
+        w.ticks(&model);
+        assert_eq!(rescues(&model), turns);
+    }
+}
