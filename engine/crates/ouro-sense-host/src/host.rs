@@ -3961,7 +3961,16 @@ impl Host {
     /// The last message someone wrote in a chat (not one the agent relayed into it): its
     /// sender is who the chat's turns answer.
     fn chat_person(&self, transport: &str, conversation_id: &str) -> Option<InboundParams> {
-        Some(self.last_written(transport, conversation_id, None)?.1)
+        let sql = format!(
+            "SELECT payload FROM inbound_journal WHERE transport = ?1 \
+             AND json_extract(payload, '$.params.conversation_id') = ?2 \
+             AND json_extract(payload, '$.params.transport_meta.{meta}') IS NULL \
+             AND idempotency_key NOT LIKE '%{ALONE}' \
+             ORDER BY seq DESC LIMIT 1",
+            meta = relay::RELAY_META,
+        );
+        let payload = self.recall_payload(&sql, &[transport, conversation_id])?;
+        serde_json::from_value(payload.get("params")?.clone()).ok()
     }
 
     /// The last message someone wrote in a chat, or in one `thread` of it, and its sense.
@@ -7187,7 +7196,7 @@ impl Host {
                 }
                 let answers = lock(&self.inner.direct_answers)
                     .iter()
-                    .filter(|answer| answer.chat == ck && answer.owns_answer())
+                    .filter(|answer| !ctx.recovering && answer.chat == ck && answer.owns_answer())
                     .cloned()
                     .collect::<Vec<_>>();
                 for answer in answers {
