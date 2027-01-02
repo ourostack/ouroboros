@@ -60,8 +60,10 @@ Talk, don't hand over a form. Use what you already know, and ask for the rest:
      the sign-in when it returns, and the code they type does nothing. Without
      `--no-expiring` the token can run out and the agent goes silent; a `gh`
      that doesn't know the flag is old and doesn't need it. `gh auth token`
-     then prints the token. If `gh` already had an account there, go back to it
-     with `gh auth switch` once you have it. On a computer you can't reach,
+     then gives the token, but `shell` hides it from you, so don't copy what
+     you see: write it into the answers file with one command that doesn't
+     print it. If `gh` already had an account there, go back to it with
+     `gh auth switch` once the token is in the file. On a computer you can't reach,
      they do this in a terminal, so say that before they choose Copilot.
    - MiniMax: an API key from platform.minimax.io.
 
@@ -103,13 +105,18 @@ can't, such as typing a code on their phone or making an account.
 If you can't reach that computer, say so. An agent or a person who can use it
 can run the same two steps there.
 
-If they'd rather you didn't see a key, or your person asked you not to, you
-still run everything. Make an empty text file on that computer that only they
-can read, and have them paste the key into it and save. Then put it in the
-answers file with a command that doesn't print it, and delete the text file.
-`hatch` reads the key and you don't. Setting up their agent when they ask is
-what the key is for, so it isn't you using it. Tell them that you could read
-it, and that you won't.
+If a key's owner agreed to this but would rather you didn't see the key, you
+can still run everything. They need to be at that computer, in the login you
+run under. Make an empty text file there that only that login can read, and
+have them paste the key into it and save. Put it in the answers file with a
+command that doesn't print it, and delete the text file. After that, don't open
+the answers file, and change it only with commands that don't print it. Tell
+them that you could read the key, and that you won't. If they can't get to that
+computer, wait until they can, and don't ask for the key in the chat.
+
+If your person told you not to use somebody's keys, this doesn't get round it.
+Ask your person, in their own chat with you, whether you may run the setup with
+a key you don't look at. If they say no, don't.
 
 Write the answers to a file on that computer that only they can read:
 
