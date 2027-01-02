@@ -8015,6 +8015,14 @@ impl Daemon {
         )))
     }
 
+    /// What the running turn `req` hears of its own cost.
+    fn own_cost<'a>(&'a self, req: &'a TurnRequest, arc: &'a ArcStore) -> costs::OwnCost<'a> {
+        let for_owner = !req.trust.is_guest()
+            && !heart::fresh_look::looks_in(&req.session)
+            && req.group.as_ref().is_none_or(|g| self.all_family(g));
+        costs::OwnCost::of_turn(arc, self.clock.as_ref(), &req.session, for_owner)
+    }
+
     /// Whether `group` names who is in it and all of them are Family.
     fn all_family(&self, group: &ouro_sense_host::identity::GroupChat) -> bool {
         use ouro_sense_host::friends::FriendDirectory;
@@ -10055,10 +10063,12 @@ impl Daemon {
             req.trust,
             &cancel,
         );
-        let mut cost =
-            costs::OwnCost::of_turn(&shared.arc, self.clock.as_ref(), &req.session, req.trust);
+        let mut cost = self.own_cost(req, &shared.arc);
         let mut opening = true;
         let mut news = |history: &[Message], step: &mut NewsStep| {
+            if first_look {
+                return Ok(cost.news().into_iter().collect());
+            }
             if apart {
                 return Ok(Vec::new());
             }
@@ -11167,11 +11177,10 @@ impl Daemon {
         let offered_names: Vec<String> = (offered_tools(active_tools.as_ref(), cfg.trust).iter())
             .map(|tool| tool.name.clone())
             .collect();
-        let mut cost =
-            costs::OwnCost::of_turn(&shared.arc, self.clock.as_ref(), &req.session, req.trust);
+        let mut cost = self.own_cost(req, &shared.arc);
         let mut news = |history: &[Message], step: &mut NewsStep| {
             if first_look {
-                return Ok(Vec::new());
+                return Ok(cost.news().into_iter().collect());
             }
             let mut news = waiting(history)?;
             let said = view.news(self.clock.now_ms());
