@@ -3,7 +3,7 @@
 use crate::Daemon;
 use ouro_core::CancelToken;
 pub(crate) use ouro_core::telemetry::PreparationPhase as Phase;
-use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{Level, NotesRead, TelemetryEvent, TelemetrySink};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -13,12 +13,21 @@ pub(crate) struct Preparation<'a> {
     phase: Phase,
     since: Instant,
     elapsed: BTreeMap<&'static str, u64>,
+    notes_read: NotesRead,
     finished: bool,
     discarded: bool,
 }
 
 fn millis(time: Duration) -> u64 {
     u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Does `work`, and adds how long it took to `spent_ms`.
+pub(crate) fn timed<T>(spent_ms: &mut u64, work: impl FnOnce() -> T) -> T {
+    let began = Instant::now();
+    let done = work();
+    *spent_ms = spent_ms.saturating_add(millis(began.elapsed()));
+    done
 }
 
 impl<'a> Preparation<'a> {
@@ -47,6 +56,7 @@ impl<'a> Preparation<'a> {
             phase: Phase::Refresh,
             since: now,
             elapsed,
+            notes_read: NotesRead::default(),
             finished: false,
             discarded: false,
         }
@@ -58,6 +68,11 @@ impl<'a> Preparation<'a> {
         *total = total.saturating_add(elapsed);
         self.phase = phase;
         self.since = Instant::now();
+    }
+
+    /// For the read of the other copies' notes to say where its time went.
+    pub(crate) fn notes_read(&mut self) -> &mut NotesRead {
+        &mut self.notes_read
     }
 
     pub(crate) fn finish(mut self) {
@@ -75,17 +90,18 @@ impl Drop for Preparation<'_> {
             return;
         }
         self.next(self.phase);
-        self.daemon.sink.emit(
-            TelemetryEvent::new(
-                "daemon",
-                "turn_preparation",
-                Level::Info,
-                self.daemon.clock.now_ms(),
-            )
-            .attr("finished", self.finished)
-            .attr("elapsed_ms", millis(self.began.elapsed()))
-            .attr("phases_ms", serde_json::json!(self.elapsed))
-            .in_turn(),
-        );
+        let mut event = TelemetryEvent::new(
+            "daemon",
+            "turn_preparation",
+            Level::Info,
+            self.daemon.clock.now_ms(),
+        )
+        .attr("finished", self.finished)
+        .attr("elapsed_ms", millis(self.began.elapsed()))
+        .attr("phases_ms", serde_json::json!(self.elapsed));
+        if self.notes_read != NotesRead::default() {
+            event = event.attr("notes_read", serde_json::json!(self.notes_read));
+        }
+        self.daemon.sink.emit(event.in_turn());
     }
 }

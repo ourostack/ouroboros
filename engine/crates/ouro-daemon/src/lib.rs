@@ -81,7 +81,7 @@ use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::NarrowedTools;
 use ouro_core::telemetry::{
-    EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink, Turn, TurnScope,
+    EchoSink, Level, NotesRead, RedactingSink, TelemetryEvent, TelemetrySink, Turn, TurnScope,
 };
 use ouro_core::turn::{
     ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, NewsStep, Remind, TurnConfig,
@@ -8474,11 +8474,17 @@ impl Daemon {
     /// What was said in the chat of `req` on the agent's other copies, and whether any of it may
     /// be missing.
     /// With `whole`, when only Family reads the chat, also which cards changed there.
-    fn quotes(&self, req: &TurnRequest, history: &[Message], whole: bool) -> Option<String> {
+    fn quotes(
+        &self,
+        req: &TurnRequest,
+        history: &[Message],
+        whole: bool,
+        spent: &mut NotesRead,
+    ) -> Option<String> {
         let copies = self.copies()?;
         // The chat first: it reads the newest notes.
         let mut missed = false;
-        let words = copies.conversation(req, history, whole, &mut missed);
+        let words = copies.conversation(req, history, whole, &mut missed, spent);
         let cards = whole.then(|| copies.cards_elsewhere(missed)).flatten();
         let words: Vec<_> = words.into_iter().chain(cards).collect();
         (!words.is_empty()).then(|| self.redactor.redact(&words.join("\n")))
@@ -8787,7 +8793,7 @@ impl Daemon {
         {
             let _ = told.recv();
         }
-        preparation.next(Phase::Evidence);
+        preparation.next(Phase::Notes);
         // Asked first, so most of its wait passes while the turn is made ready.
         let asked = (cut_off.is_none())
             .then(|| self.ask_the_room(&history, req))
@@ -8799,9 +8805,10 @@ impl Daemon {
             .for_board(req)
             .whole;
         let quotes = (!first_look)
-            .then(|| self.quotes(req, &history, whole))
+            .then(|| self.quotes(req, &history, whole, preparation.notes_read()))
             .flatten();
         mailbox.beat();
+        preparation.next(Phase::Evidence);
         let shown_ms = self.clock.now_ms();
         let mut evidence = if apart {
             self.volatile_context(req, shown_ms)
@@ -8814,6 +8821,7 @@ impl Daemon {
             .view(req, &shared.arc, &req.session)
             .for_board(req)
             .history_trust(req.trust);
+        preparation.next(Phase::UnconfirmedSends);
         // A send the caller couldn't confirm has no "you sent" record. Read its
         // one journal entry here, including a receipt found after that call ended.
         let imessage_sends =
@@ -8827,6 +8835,7 @@ impl Daemon {
             } else {
                 None
             };
+        preparation.next(Phase::Evidence);
         let view = self.view(req, &shared.arc, &req.session);
         let now_ms = self.clock.now_ms();
         // The board and the topic lookup share one reading of the desk for the whole turn.
@@ -10264,7 +10273,10 @@ impl Daemon {
                 .or_else(|| Some(req.session.split_once(':')?.0.into())),
             ..req.clone()
         };
-        if !first_look && let Some(quotes) = self.quotes(&asked, &history, only_family) {
+        // A resumed turn has no row that says how long this took.
+        let mut untold = NotesRead::default();
+        if !first_look && let Some(quotes) = self.quotes(&asked, &history, only_family, &mut untold)
+        {
             looped.only_in_requests(opened, quotes);
         }
         let rng = OsRng;

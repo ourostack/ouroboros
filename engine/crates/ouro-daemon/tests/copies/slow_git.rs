@@ -1,6 +1,6 @@
 //! Git that takes long to start, whatever it is asked, as on a busy machine (#6436).
 
-use super::slow_remote::{SILENT_S, heard_s_ago, met, note_on_the_remote, other_copy};
+use super::slow_remote::{SILENT_S, got_ready, heard_s_ago, met, note_on_the_remote, other_copy};
 use super::*;
 use crate::slow_git::{SlowGit, with_slow_git};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,6 +76,42 @@ fn a_message_while_git_lists_slowly_is_answered_meanwhile_from_all_that_was_said
                 assert!(asked.contains("the spare is blue"), "{asked}");
                 assert!(!asked.contains("history may be missing"), "{asked}");
             });
+        }
+    );
+}
+
+#[test]
+fn a_turn_says_that_it_waited_for_other_git_in_vain() {
+    with_slow_git!(a_turn_says_that_it_waited_for_other_git_in_vain, |git| {
+        let (w, [_a, b], [_, there]) = met_in_teams();
+        std::thread::scope(|s| {
+            let hold = git.hold(&w.root("studio"), "update-ref");
+            s.spawn(|| b.copies.beat());
+            hold.until_entered();
+            next_in_chat(&w, &b, &there, "which spare?", personal());
+            let row = got_ready(&b);
+            let read = &row["notes_read"];
+            assert_eq!(read["ended"], "gave_up", "{row:?}");
+            assert!(
+                read["git_ms"].as_u64() > read["fetch_ms"].as_u64(),
+                "{row:?}"
+            );
+        });
+    });
+}
+
+#[test]
+fn a_turn_says_how_long_it_went_through_what_the_fetch_brought() {
+    with_slow_git!(
+        a_turn_says_how_long_it_went_through_what_the_fetch_brought,
+        |git| {
+            let (w, [_a, b], [_, there]) = met_in_teams();
+            let slow = r#"case " $* " in *" for-each-ref "*) sleep 0.2 ;; esac"#;
+            git.before_each(&w.root("studio"), slow);
+            next_in_chat(&w, &b, &there, "which spare?", personal());
+            let row = got_ready(&b);
+            let took_in = &row["notes_read"]["take_in_ms"];
+            assert!(took_in.as_u64().unwrap() >= 200, "{row:?}");
         }
     );
 }

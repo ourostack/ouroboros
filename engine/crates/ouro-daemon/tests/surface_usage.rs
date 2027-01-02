@@ -265,11 +265,20 @@ fn preparation_persists_only_fixed_numeric_phases_and_flags() {
                 "phases_ms",
                 json!({"desk": 5, "board": 10, "session_start_hooks": 235,
                     "turn_start_hooks": "private-content", "private-phase": 99}),
+            )
+            .attr(
+                "notes_read",
+                json!({"git_ms": 1, "fetch_ms": 2, "take_in_ms": 3, "chat_ms": 4,
+                    "ended": "gave_up", "private-part": "private-content"}),
             ),
     );
     let events = sink.events();
     let safe = &events[0];
-    assert_eq!(safe.attrs.len(), 4);
+    assert_eq!(safe.attrs.len(), 5);
+    assert_eq!(
+        safe.attrs["notes_read"],
+        json!({"git_ms": 1, "fetch_ms": 2, "take_in_ms": 3, "chat_ms": 4, "ended": "gave_up"})
+    );
     assert_eq!(safe.attrs["turn_id"], 17);
     assert_eq!(
         safe.attrs["phases_ms"],
