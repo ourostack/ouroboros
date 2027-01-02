@@ -6388,7 +6388,7 @@ fn the_owners_yes_in_the_room_settles_it_once() {
     let told: Value = serde_json::from_str(&world.last_result("imessage:trip")).unwrap();
     assert_eq!(
         told["sent_here_already"],
-        json!(["Kim, 555 0144"]),
+        json!([{"text": "Kim, 555 0144"}]),
         "{told}"
     );
 }
@@ -6429,6 +6429,35 @@ fn an_unanswered_ask_is_brought_up_once_more() {
     world.ari_says("And tomorrow?");
     let told = world.context_of("And tomorrow?");
     assert!(!told.contains("nothing says they answered"), "{told}");
+}
+
+#[test]
+fn the_owner_was_asked_only_once_something_was_sent_to_them() {
+    let world = a_world_with_an_owner();
+    world.ari_says("Morning");
+    world.inbound("guest", "Who's the plumber?");
+    let ask = ask_for_the_plumber();
+    let left = world.family_request("imessage:guest", Trust::Acquaintance, ask);
+    let id = left["id"].as_str().unwrap();
+    let session = format!("scheduled:family-request-{id}");
+    let review = |call: String| {
+        let mut review = TurnRequest::new(&session, &call);
+        review.trust = Trust::Family;
+        world.daemon.run_turn(&review, &SyntheticModel).unwrap();
+        world.last_result(&session)
+    };
+    let sends = |chat: &str, text: &str| {
+        let sent = json!({"sense": "imessage", "conversation_id": chat, "text": text});
+        let sent = review(format!("/tool send_message {sent}"));
+        assert!(sent.contains("delivered"), "{sent}");
+    };
+    let asked = json!({"id": id, "status": "asked", "reason": "The plumber, ok?"});
+    let records = || review(format!("/tool family_request {asked}"));
+    assert!(records().contains("you haven't asked the owner"));
+    sends("guest", "I'm checking with Ari");
+    assert!(records().contains("you haven't asked the owner"));
+    sends("ari", "Guest asked for the plumber. ok?");
+    assert!(records().contains("pending"));
 }
 
 #[test]
