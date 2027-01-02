@@ -1887,6 +1887,19 @@ fn a_slow_send_in_the_chat_is_settled_only_once_messages_says_it_was_delivered()
             );
         }
 
+        #[test]
+        fn a_delivery_flag_without_a_time_does_not_settle_a_later_unanswered_send() {
+            let health = Arc::new(sense_imessage::SendHealth::new());
+            let (handler, rows) = unanswered_sends(Arc::clone(&health));
+            let mut row = send_unanswered(&handler, "first", "Dinner is at seven");
+            send_unanswered(&handler, "later", "Bring the map");
+            row["isDelivered"] = json!(true);
+            rows.lock().unwrap().push(row);
+            handler.tick(ouro_sense_sdk::now_ms() + 61_000);
+            assert_eq!(health.snapshot().unanswered_sends, 1);
+            assert!(health.snapshot().ok);
+        }
+
         let mut delivered = row;
         delivered[evidence] = if evidence == "isDelivered" {
             json!(true)

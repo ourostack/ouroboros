@@ -708,12 +708,25 @@ impl Chat {
 
     fn history(&mut self, view: &History) -> (u16, Value) {
         self.reads_after.push(self.posts.len());
+        if matches!(
+            view,
+            History::DeliveredFlag | History::DeliveredFlagWithError
+        ) {
+            let row = self.rows.last_mut().unwrap();
+            row["dateDelivered"] = Value::Null;
+            row["isDelivered"] = json!(true);
+            if matches!(view, History::DeliveredFlagWithError) {
+                row["error"] = json!(22);
+            }
+        }
         let mut rows = self.rows.clone();
         match view {
             History::Actual
             | History::Sweep
             | History::Competing
             | History::OtherFile
+            | History::DeliveredFlag
+            | History::DeliveredFlagWithError
             | History::Pagination(_) => {}
             History::Legacy => return (200, json!([])),
             History::Stalled => unreachable!("held before the read is answered"),
@@ -726,14 +739,6 @@ impl Chat {
                 }
             }
             History::Changed(field, value) => rows.last_mut().unwrap()[*field] = value.clone(),
-            History::DeliveredFlag | History::DeliveredFlagWithError => {
-                let row = rows.last_mut().unwrap();
-                row["dateDelivered"] = Value::Null;
-                row["isDelivered"] = json!(true);
-                if matches!(view, History::DeliveredFlagWithError) {
-                    row["error"] = json!(22);
-                }
-            }
             History::TwoMatches | History::MalformedPeer => {
                 let mut other = rows.last().unwrap().clone();
                 other["guid"] = json!("another-device");
@@ -1732,6 +1737,7 @@ impl Recovery {
             serde_json::from_value(self.row.receipt.clone().unwrap()).unwrap();
         assert_eq!(receipt.external_message_id, primary);
         assert_eq!(receipt.other_message_ids, others);
+        assert_ne!(receipt.delivered_at, ouro_sense_sdk::DELIVERY_UNCONFIRMED);
     }
 
     fn uncertain(&self) {

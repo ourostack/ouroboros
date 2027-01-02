@@ -556,11 +556,10 @@ impl BlueBubblesApi {
         let Ok(row) = send.sought().find(self, Instant::now() + self.timeout) else {
             return;
         };
-        let verdict = verdict_of(&row);
         if let Some(guid) = row["guid"].as_str()
-            && (verdict.as_ref().is_some_and(Result::is_err) || has_delivery_evidence(&row))
+            && let Some(verdict) = delivery_verdict(&row)
         {
-            self.send_health.record_found(send, guid, verdict.as_ref());
+            self.send_health.record_found(send, guid, Some(&verdict));
         }
     }
 
@@ -1232,7 +1231,7 @@ impl BlueBubblesApi {
                 "the verdict is for another message",
             ));
         }
-        let verdict = verdict_of(&body["data"]);
+        let verdict = delivery_verdict(&body["data"]);
         if let Some(verdict) = &verdict {
             self.send_health.record_verdict(guid, verdict);
         }
@@ -1342,6 +1341,19 @@ pub(crate) fn has_delivery_evidence(message: &Value) -> bool {
     message["error"] == 0
         && (message["dateDelivered"].as_u64().is_some_and(|at| at > 0)
             || message["isDelivered"] == true)
+}
+
+/// A complete message must show clear delivery evidence. A flag without a time uses zero, so
+/// finding it cannot date the delivery or prove that a newer unanswered send got through.
+fn delivery_verdict(message: &Value) -> Option<Verdict> {
+    match verdict_of(message) {
+        Some(Err(error)) => Some(Err(error)),
+        _ if has_delivery_evidence(message) => Some(Ok(message["dateDelivered"]
+            .as_u64()
+            .filter(|at| *at > 0)
+            .unwrap_or(0))),
+        _ => None,
+    }
 }
 
 /// Messages' verdict in a BlueBubbles message: its error, or when it was delivered.
