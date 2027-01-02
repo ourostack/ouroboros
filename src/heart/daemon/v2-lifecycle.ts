@@ -247,9 +247,9 @@ export function jsonData(stdout: string): Record<string, unknown> | null {
   }
 }
 
-/** What a failed `--json` answer says went wrong. ouro-v2 prints a failure's JSON on stderr. */
+/** What a failed `--json` answer says went wrong. */
 export function problemOf(answer: V2Answer): string {
-  for (const text of [answer.stderr, answer.stdout]) {
+  for (const text of [answer.stdout, answer.stderr]) {
     try {
       const { error } = JSON.parse(text) as { error?: { problem?: string; message?: string } | null }
       const said = error?.problem ?? error?.message

@@ -2,9 +2,11 @@
 
 use crate::ax::{AxRef, OutcomeBuilder, Postcondition};
 use crate::backup_cli::reply;
-use crate::sync::{Pass, pass, settings, size, warnings_now};
+use crate::sync::{Tried, settings, size, sync_once, warnings_now};
 use crate::{ExecResult, TOOL_NAME, failure};
+use ouro_core::ouro_cli::agent_word;
 use ouro_daemon::Daemon;
+use ouro_daemon::heart::sync_now;
 use serde_json::json;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -27,27 +29,32 @@ fn run_for(daemon: &Daemon, patience: Duration) -> ExecResult {
         );
     };
     let place = format!("{}/{}", to.remote, to.branch);
-    let pushed = match pass(root, &to, &AtomicBool::new(false), Some(patience)) {
-        Pass::Ran {
+    let pushed = match sync_once(root, &to, &AtomicBool::new(false), Some(patience)) {
+        Tried::Ran {
+            problem: None,
+            pushed,
+        } => pushed,
+        Tried::Ran {
             problem: Some(why), ..
         } => {
             return failed(
                 "sync_failed",
-                format!("the bundle did not reach {place}: {why}"),
+                format!("the bundle isn't level with {place}: {why}"),
                 "fix what it says in the bundle's git repository, then run this again; a running daemon also tries again within 3 minutes".into(),
             );
         }
-        Pass::Ran { pushed, .. } => pushed,
-        Pass::Busy | Pass::Stopped => {
+        Tried::Busy | Tried::Stopped => {
+            let now = sync_now::says(root).map(|now| format!(": {now}"));
             return failed(
                 "sync_busy",
                 format!(
-                    "another sync of this bundle was still going after {} s, so this one did nothing",
-                    patience.as_secs()
+                    "another sync of this bundle was still going after {} s, so this one did nothing{}",
+                    patience.as_secs(),
+                    now.unwrap_or_default()
                 ),
                 format!(
-                    "let it finish; `{TOOL_NAME} doctor --bundle {}` says how it went",
-                    root.display()
+                    "let it finish, then run this again for what changed since; `{TOOL_NAME} doctor --agent {}` says how it goes",
+                    agent_word(root)
                 ),
             );
         }

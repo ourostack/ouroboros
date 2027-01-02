@@ -22,6 +22,7 @@ Each command is in one row, and the row says one of these:
 | `mcp-serve`, `acp-serve`, `mcp list`, `mcp call`, `mcp updates` | In ouro-v2 | |
 | `backup`, `backup list`, `backup verify`, `bundle inspect`, `db compact`, `ax usage`, `friction add` | In ouro-v2 | |
 | `update`, `rollback`, `undo-later`, `undo-later keep` | In ouro-v2 | |
+| `sync` | In ouro-v2 | The agent syncs its own bundle as it runs. This does it at once, on request. `ouro` hands over to it for an agent on ouro-v2, also after a change. |
 | `help` | In ouro-v2 | Each program lists its own commands. The Node program's list goes with it. |
 | `approve`, `promises` | In ouro-v2 | Other words for `approvals` and `obligations`. |
 
@@ -59,7 +60,6 @@ Each command is in one row, and the row says one of these:
 | `friend`, `friend list`, `friend show`, `friend create`, `friend update`, `friend link`, `friend unlink`, `friend merge`, `friend dedupe`, `link` | To build | `link` is the older word for `friend link`. |
 | `habit`, `habit list`, `habit create` | To build | |
 | `git`, `git status`, `git install` | To build | `ouro-v2 clone` needs git, and sends people on Linux to `ouro git install` when it is missing. |
-| `sync` | To build | The agent syncs its own bundle as it runs. This does it at once, on request. |
 | `a2a`, `a2a message`, `a2a card`, `a2a identity`, `a2a onboard`, `a2a outbox`, `a2a outbox list`, `a2a outbox ack`, `a2a outbox resolve`, `a2a relay`, `a2a relay join`, `a2a relay leave` | To build | |
 | `desk`, `desk task`, `desk task list`, `desk task new`, `desk task done`, `desk task archive`, `desk task show`, `desk track`, `desk track new`, `desk track show` | To build | `ouro` already sends these to the Desk server of an agent on ouro-v2. |
 | `desk friction`, `desk friction add`, `desk lesson`, `desk lesson add`, `desk search`, `desk recall`, `desk status`, `desk doctor`, `desk reindex` | To build | As above. |

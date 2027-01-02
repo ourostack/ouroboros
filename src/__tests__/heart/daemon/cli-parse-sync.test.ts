@@ -324,11 +324,12 @@ describe("an agent on ouro-v2", () => {
   })
 
   const failed = (text: string) => ({ exitCode: 1, stdout: "", stderr: text })
+  const answered = (error: Record<string, string>) => ({ exitCode: 1, stdout: `${JSON.stringify({ error })}\n`, stderr: "a note\n" })
   const later = "; a running daemon tries again by itself"
   it.each([
     [{ exitCode: 0, stdout: "{}", stderr: "" }, { ok: true }],
-    [failed(JSON.stringify({ error: { problem: "a.md changed on both sides" } })), { ok: false, error: `a.md changed on both sides${later}` }],
-    [failed(JSON.stringify({ error: { message: "sync: no." } })), { ok: false, error: `sync: no.${later}` }],
+    [answered({ problem: "a.md changed on both sides" }), { ok: false, error: `a.md changed on both sides${later}` }],
+    [answered({ message: "sync: no." }), { ok: false, error: `sync: no.${later}` }],
     [failed("unknown command `sync`\n"), { ok: false, error: `unknown command \`sync\`${later}` }],
     [failed(""), { ok: false, error: `ouro-v2 stopped with exit code 1 and said nothing${later}` }],
     [{ exitCode: null, stdout: "", stderr: "" }, { ok: false, error: `it is still going; see how it went: ouro doctor --agent ${AGENT}` }],

@@ -2341,6 +2341,12 @@ pub(crate) fn sync_once(
     Tried::Ran { pushed, problem }
 }
 
+/// Whether the daemon syncs again, `past` after its last try, which went `ok`. A sync somebody asked
+/// for can have failed meanwhile, and is tried again as soon as one of its own.
+fn due(root: &Path, ok: bool, past: Duration) -> bool {
+    past >= EVERY || past >= RETRY && (!ok || !last(root)["problem"].is_null())
+}
+
 /// Keeps the bundle synced until it is told to stop.
 pub(crate) fn start(root: &Path) -> Syncing {
     let stopped = Arc::new(AtomicBool::new(false));
@@ -2350,13 +2356,7 @@ pub(crate) fn start(root: &Path) -> Syncing {
             // Read each time: sync can be turned on or off while the daemon runs.
             let ok = settings(&root).is_none_or(|to| sync(&root, &to, &stop));
             let since = Instant::now();
-            thread::park_timeout(RETRY);
-            // A sync somebody asked for can fail meanwhile, and is then due again as soon.
-            while ok
-                && since.elapsed() < EVERY
-                && !stop.load(Ordering::SeqCst)
-                && last(&root)["problem"].is_null()
-            {
+            while !stop.load(Ordering::SeqCst) && !due(&root, ok, since.elapsed()) {
                 thread::park_timeout(RETRY.min(EVERY.saturating_sub(since.elapsed())));
             }
         }
@@ -5907,6 +5907,50 @@ esac"#
         assert!(!w.sync());
         assert!(w.line().1.contains("index.lock"), "{:?}", w.line());
         assert!(w.bundle().join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn a_sync_somebody_asks_for_waits_its_turn_and_gives_up_untouched() {
+        let w = World::new();
+        w.sh("echo today > twin.ouro/diary.md");
+        let to = settings(&w.bundle()).unwrap();
+        let go = AtomicBool::new(false);
+        let other = lock(&w.bundle(), &go, None).unwrap().unwrap();
+        let head = w.sh("git -C twin.ouro rev-parse HEAD");
+        let none = Some(Duration::ZERO);
+        assert!(matches!(
+            sync_once(&w.bundle(), &to, &go, none),
+            Tried::Busy
+        ));
+        assert_eq!(w.sh("git -C twin.ouro rev-parse HEAD"), head);
+        assert!(!record_path(&w.bundle()).exists());
+
+        drop(other);
+        let Tried::Ran { pushed, problem } = sync_once(&w.bundle(), &to, &go, none) else {
+            panic!("the bundle was free");
+        };
+        assert_eq!((&pushed["commits"], problem), (&json!(1), None));
+        assert_eq!(w.sh("git -C remote.git show main:diary.md"), "today");
+    }
+
+    #[test]
+    fn a_sync_somebody_asked_for_that_failed_is_tried_again_soon() {
+        let w = World::new();
+        assert!(w.sync());
+        let due = |ok, past| due(&w.bundle(), ok, past);
+        assert!(!due(true, RETRY) && due(true, EVERY));
+        assert!(due(false, RETRY) && !due(false, Duration::ZERO));
+        w.sh("git -C twin.ouro remote set-url origin ../gone.git");
+        let to = settings(&w.bundle()).unwrap();
+        let asked = sync_once(&w.bundle(), &to, &AtomicBool::new(false), Some(EVERY));
+        assert!(matches!(
+            asked,
+            Tried::Ran {
+                problem: Some(_),
+                ..
+            }
+        ));
+        assert!(due(true, RETRY) && !due(true, Duration::ZERO));
     }
 
     #[test]
