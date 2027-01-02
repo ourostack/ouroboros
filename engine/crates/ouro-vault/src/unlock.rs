@@ -4,7 +4,9 @@
 use crate::client::Client;
 use crate::crypto::sha256_hex;
 use crate::error::{VaultError, VaultErrorKind};
-use crate::local::{LocalStore, Secret, Slot, StoreKind, write_private};
+use crate::local::{
+    LocalStore, Secret, Slot, StoreKind, can_seal, secret_service_answers, write_private,
+};
 use std::path::{Path, PathBuf};
 
 const DEFAULT_SERVER: &str = "https://vault.ouro.bot";
@@ -102,18 +104,11 @@ impl Unlocks {
     pub fn of_this_machine(home: PathBuf) -> Self {
         let mut unknown = None;
         let chosen = std::env::var("OURO_VAULT_UNLOCK_STORE").unwrap_or_default();
-        let kind = match chosen.trim() {
-            "" | "auto" => None,
-            "macos-keychain" => Some(StoreKind::MacosKeychain),
-            "windows-dpapi" => Some(StoreKind::WindowsDpapi),
-            "linux-secret-service" => Some(StoreKind::LinuxSecretService),
-            "plaintext-file" => Some(StoreKind::PlaintextFile),
-            "sealed-file" => Some(StoreKind::SealedFile),
-            other => {
-                unknown = Some(other.into());
-                None
-            }
-        };
+        let chosen = chosen.trim();
+        let kind = StoreKind::named(chosen);
+        if kind.is_none() && !matches!(chosen, "" | "auto") {
+            unknown = Some(chosen.into());
+        }
         Self {
             home,
             kind,
@@ -127,6 +122,52 @@ impl Unlocks {
             home,
             kind: Some(kind),
             unknown: None,
+        }
+    }
+
+    /// The same home, with the store a person names for one command, or the machine's own choice.
+    pub(crate) fn choosing(self, kind: Option<StoreKind>) -> Self {
+        Self {
+            kind,
+            unknown: None,
+            ..self
+        }
+    }
+
+    /// The store that holds the vault's unlock.
+    pub(crate) fn saved_in(&self, at: &Address) -> Result<StoreKind, VaultError> {
+        self.saved(at).map(|saved| saved.store.kind)
+    }
+
+    /// The store a new unlock goes in, as `ouro` picks it.
+    pub(crate) fn place(&self, at: &Address) -> Result<StoreKind, VaultError> {
+        self.known()?;
+        if let Some(kind) = self.kind {
+            return kind.here();
+        }
+        if cfg!(target_os = "macos") {
+            return Ok(StoreKind::MacosKeychain);
+        }
+        if cfg!(windows) {
+            return Ok(StoreKind::WindowsDpapi);
+        }
+        if secret_service_answers(&at.slot(&at.server)) {
+            return Ok(StoreKind::LinuxSecretService);
+        }
+        if can_seal() {
+            return Ok(StoreKind::SealedFile);
+        }
+        Err(VaultError::failed(
+            "this machine has nowhere safe to keep an unlock: no Secret Service answers, and it has no readable /etc/machine-id to seal a file to. On a machine you trust, `--store plaintext-file` keeps it in a file only this user can read",
+        ))
+    }
+
+    fn known(&self) -> Result<(), VaultError> {
+        match &self.unknown {
+            Some(name) => Err(VaultError::failed(format!(
+                "OURO_VAULT_UNLOCK_STORE names no store ouro-v2 knows: {name}"
+            ))),
+            None => Ok(()),
         }
     }
 
@@ -173,11 +214,7 @@ impl Unlocks {
     }
 
     fn saved(&self, at: &Address) -> Result<Saved, VaultError> {
-        if let Some(name) = &self.unknown {
-            return Err(VaultError::failed(format!(
-                "OURO_VAULT_UNLOCK_STORE names no store ouro-v2 knows: {name}"
-            )));
-        }
+        self.known()?;
         // On Linux a sealed copy is there only until another store takes the unlock, so it is the
         // newest. macOS keeps one beside its keychain for good.
         if self.kind.is_none()
