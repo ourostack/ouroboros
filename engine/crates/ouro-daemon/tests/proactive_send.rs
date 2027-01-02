@@ -5323,6 +5323,61 @@ fn a_job_for_somebody_goes_on_knowing_what_it_did() {
     assert!(kept.iter().any(|id| id == "look-1"), "{kept:?}");
 }
 
+/// Refuses whatever it is asked.
+struct Refuses;
+
+impl ModelExecutor for Refuses {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        Err(ModelError::Refused("safety".into()))
+    }
+}
+
+/// What a refused job for somebody else leaves is told by one wake that runs for them, whether or
+/// not it repeats, and whether it was refused at once or after its question.
+#[test]
+fn a_refused_job_for_somebody_is_told_of_as_theirs() {
+    for (repeats, asks) in [(false, true), (true, true), (true, false)] {
+        let case = format!("repeats: {repeats}, asks: {asks}");
+        let (world, clock) = World::at_send_time();
+        world.pauses_heartbeat();
+        let [_, kit, _] = upstream();
+        let store = world.daemon.arc_store().unwrap();
+        let due = ouro_core::Clock::now_ms(clock.as_ref()) - 1_000;
+        let mut task = dinner_for(&kit, &format!("a2a:{PEER}"), due);
+        if repeats {
+            task.one_shot = false;
+            task.schedule = "24h".into();
+        }
+        if !asks {
+            task.target_sense = Some("a2a".into());
+            task.target_conversation_id = Some(PEER.into());
+        }
+        store.create_scheduled_task(&task).unwrap();
+        let model: Arc<dyn ModelExecutor> = match asks {
+            true => Recorder::that_fails(ModelError::Refused("safety".into())),
+            false => Arc::new(Refuses),
+        };
+        let scheduler = ouro_daemon::BackgroundScheduler::new(
+            Arc::clone(&world.daemon),
+            model,
+            ouro_daemon::SchedulerConfig::default(),
+        );
+        scheduler.tick();
+        if asks {
+            assert_eq!(world.waiting(), 1, "{case}");
+            clock.advance(16 * 60 * 1000);
+            scheduler.tick();
+        }
+        let tasks = store.list_scheduled_tasks().unwrap();
+        let wakes: Vec<_> = tasks.iter().filter(|t| t.id != "dinner").collect();
+        assert_eq!(wakes.len(), 1, "{case}: {wakes:?}");
+        assert!(wakes[0].made_for.is_some(), "{case}");
+        assert_eq!(wakes[0].made_for, task.made_for, "{case}");
+        let this_run = wakes[0].prompt.contains("this run of it won't");
+        assert_eq!(this_run, repeats && asks, "{case}: {}", wakes[0].prompt);
+    }
+}
+
 #[test]
 fn two_jobs_can_each_wait_for_a_yes() {
     let (world, _, scheduler) = waiting_jobs(&["lunch", "supper"]);

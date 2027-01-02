@@ -1050,6 +1050,10 @@ pub(super) fn tell_lost(
         )
     });
     let what_for = format!("\nWhat it was for:\n\n{found}{}", task.prompt.trim());
+    let again = match task.one_shot {
+        true => "it won't be tried again",
+        false => "this run of it won't be tried again",
+    };
     let (told, prompt) = match how {
         Lost::CutOff => (
             format!("Cut off: {title}"),
@@ -1081,7 +1085,7 @@ pub(super) fn tell_lost(
         Lost::Refused => (
             format!("Not done: {id}"),
             format!(
-                "Scheduled task `{id}` didn't get done, and it won't be tried again by itself. A \
+                "Scheduled task `{id}` didn't get done, and {again} by itself. A \
                  model refused it, or refused to read what became of it. It may have done part of \
                  its work first. What it was for is left out here, because a model may \
                  refuse that again. If you know from elsewhere what is still \
@@ -1122,6 +1126,7 @@ struct Blocked<'a> {
     what: (&'a str, &'a str),
     trust: Trust,
     created_by_session: Option<String>,
+    made_for: Option<ouro_arc::MadeFor>,
     next_ms: Option<u64>,
     /// See [`ArcStore::refused_in_a_row`].
     row: (usize, u64),
@@ -1152,6 +1157,7 @@ fn tell_blocked(daemon: &Daemon, arc: &ArcStore, blocked: Blocked<'_>) -> ouro_a
     );
     let notice = ScheduledTask {
         created_by_session: blocked.created_by_session,
+        made_for: blocked.made_for,
         ..arc.wake_task(
             format!("{LOST}{REFUSED}{id}-{first_ms}"),
             format!("Blocked: {id}"),
@@ -2814,6 +2820,7 @@ impl BackgroundScheduler {
                     what: ("repeating task", id),
                     trust: resolve_task_trust(&claimed.task),
                     created_by_session: hand_off::notice_from(arc, &claimed.task),
+                    made_for: claimed.task.made_for.clone(),
                     next_ms: next_run(&claimed.task),
                     row,
                 };
@@ -3412,6 +3419,7 @@ impl BackgroundScheduler {
             what: ("habit", &rec.id),
             trust,
             created_by_session: None,
+            made_for: None,
             next_ms: arc.habit_due(rec, now_ms).next_ms,
             row,
         };

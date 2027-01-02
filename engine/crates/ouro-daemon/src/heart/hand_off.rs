@@ -1489,7 +1489,7 @@ fn start(
 
 /// Whether another agent passed on the ask. Its chat says who wrote there last, not for whom, so a
 /// job's news goes there by a turn that runs for that person.
-fn is_passed_on(by: Option<&MadeFor>) -> bool {
+pub(super) fn is_passed_on(by: Option<&MadeFor>) -> bool {
     by.is_some_and(|by| by.agent.is_some())
 }
 

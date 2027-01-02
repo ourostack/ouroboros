@@ -762,7 +762,9 @@ fn tell_if_refused(
         emit(daemon, "refused_job_not_told", checkpoint_id, &e);
         Again::Slower(e)
     })?;
-    if !told && task.one_shot && !tells_of_lost(job) {
+    // The chat of a job that another agent passed on can't be told here, even if the job repeats.
+    let owed = task.one_shot || hand_off::is_passed_on(task.made_for.as_ref());
+    if !told && owed && !tells_of_lost(job) {
         tell_lost(daemon, arc, &task, ask.number, "", Lost::Refused).map_err(|e| e.to_string())?;
     }
     Ok(())
