@@ -16,8 +16,8 @@ jobs:
           - {name: pause without the fix, ref: bb94cd136c2b28c9c355b11281beddf6b4602ec7, pause: yes, cmd: "cargo test -p ouro-core a_delayed_picture"}
           - {name: pause with the fix, ref: c87deaca9a7ecb36dc9a1cd31e9644dd71f235eb, pause: yes, cmd: "cargo test -p ouro-core a_delayed_picture"}
           - {name: repeats with the fix, ref: c87deaca9a7ecb36dc9a1cd31e9644dd71f235eb, pause: no, cmd: "python3 -u tools/repeat_tests.py --base bb94cd136c2b28c9c355b11281beddf6b4602ec7~1 --crowd 96"}
-          - {name: many repeats without the fix, ref: bb94cd136c2b28c9c355b11281beddf6b4602ec7, pause: no, cmd: "python3 -u tools/repeat_tests.py a_delayed_picture_refusal_does_not_remember_a_failed_omission --crowd 96 --runs 3000"}
-          - {name: many repeats with the fix, ref: c87deaca9a7ecb36dc9a1cd31e9644dd71f235eb, pause: no, cmd: "python3 -u tools/repeat_tests.py a_delayed_picture_refusal_does_not_remember_a_failed_omission --crowd 96 --runs 3000"}
+          - {name: many repeats without the fix, ref: bb94cd136c2b28c9c355b11281beddf6b4602ec7, pause: no, cmd: "sed -i 's/^RUNS = .*/RUNS = 3000/; s/^BUDGET = .*/BUDGET = 1200/' tools/repeat_tests.py && python3 -u tools/repeat_tests.py a_delayed_picture_refusal_does_not_remember_a_failed_omission --crowd 96"}
+          - {name: many repeats with the fix, ref: c87deaca9a7ecb36dc9a1cd31e9644dd71f235eb, pause: no, cmd: "sed -i 's/^RUNS = .*/RUNS = 3000/; s/^BUDGET = .*/BUDGET = 1200/' tools/repeat_tests.py && python3 -u tools/repeat_tests.py a_delayed_picture_refusal_does_not_remember_a_failed_omission --crowd 96"}
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
