@@ -1,0 +1,3 @@
+On a Mac whose keychain is locked, `ouro a2a identity` answers from its sealed copy straight away, and macOS no longer asks for the keychain password. Where there is no copy, macOS asks once for each command, and on v1 once for the daemon and once for each agent's own process: one that keeps retrying doesn't bring the password dialog back while the keychain stays locked. Cancel and a wrong password count as answers. If nobody answers within 30 seconds, macOS keeps its dialog on screen, which `ouro` can't close, and the error says what to do with it: the password typed there still unlocks the keychain, and Cancel closes it.
+
+When someone chooses Cancel or Deny, Ouro keeps macOS's own error alongside the explanation and next step, including for reads, saves and removals.
