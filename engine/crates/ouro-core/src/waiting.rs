@@ -207,16 +207,25 @@ impl Waiting {
     /// after, unless waiting could hurt somebody. A `rest` then only means no word.
     /// It asks for the voice because, in trials on 2027-01-01, a word written with little thought
     /// often came out formal without that.
+    ///
+    /// The word comes before the thinking, so it is asked to settle nothing (#6575). Asked for "the
+    /// whole answer if you have it", claude-opus-5.6 at low effort settled 7 of 20 made-up
+    /// questions that wanted a decision, and leaned on 8 more; asked like this, none (2027-01-02).
     pub fn ask(&self, now_ms: u64, wait: &Wait, news: bool) -> String {
         let who = self.who.as_deref().unwrap_or("The person");
         let waited = span(now_ms.saturating_sub(wait.since_ms));
+        let open = "You haven't thought it through yet and may come out either way, so that line has no yes or no in it, no leaning, and nothing you will do, are doing or have done beyond looking";
         let (word, then) = match news {
             true => (
-                "one short line of your own about what they wrote, and end there. What another of your sessions handed you stays out of it, even that it came: you are asked for that straight after. Only if somebody could be hurt by reading it a few seconds later, this line is that warning instead, saying what is wrong and what to do now; anything merely urgent can wait",
+                format!(
+                    "one short line of your own about what they wrote, and end there. {open}. What another of your sessions handed you stays out of it, even that it came: you are asked for that straight after. Only if somebody could be hurt by reading it a few seconds later, this line is that warning instead, saying what is wrong and what to do now; anything merely urgent can wait"
+                ),
                 ", so start nothing else first. If they asked for no answer, call rest instead, unless somebody is in danger and doesn't know it.",
             ),
             false => (
-                "the whole answer if you have it, otherwise MORE: and then one short line of your own about what they asked and what you're doing about it",
+                format!(
+                    "the whole answer if nothing is left to weigh up, do or check, as with thanks or a fact you have. Anything else, above all what they want you to decide, agree to, do or change, gets {MORE} and then one short line of your own about what you're looking at first. {open}"
+                ),
                 ", without the MORE:, which only says that the answer is still to come. You go on right after, so start nothing else first. If it needs no reply, call rest.",
             ),
         };
