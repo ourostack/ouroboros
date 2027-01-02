@@ -9700,6 +9700,7 @@ impl Daemon {
             .transpose()?;
         let view = self.view(req, &shared.arc, &req.session);
         let now_ms = self.clock.now_ms();
+        let view = view.for_board(req);
         // The board and the topic lookup share one reading of the desk for the whole turn.
         preparation.next(Phase::Desk);
         let desk = (!apart && req.transport.as_deref() != Some("subagent"))
@@ -9707,7 +9708,6 @@ impl Daemon {
             .flatten();
         mailbox.beat();
         preparation.next(Phase::Board);
-        let view = view.for_board(req);
         if !private_notice {
             for line in still_waiting(&shared.arc, &req.session, history_trust, None, now_ms)? {
                 push_line(&mut evidence, &line);
@@ -10028,6 +10028,14 @@ impl Daemon {
             let cards = desk.cards(&topic, &history, Some(&message), room, &self.redactor);
             push_line(&mut evidence, &cards.related.unwrap_or_default());
             push_line(&mut evidence, &cards.changed.unwrap_or_default());
+            let gos = desk.gos(
+                &topic,
+                &history,
+                Some(&message),
+                &shared.arc,
+                &self.redactor,
+            );
+            push_line(&mut evidence, &gos.unwrap_or_default());
             cancel.beat();
             preparation.next(Phase::Context);
         }
@@ -10330,7 +10338,9 @@ impl Daemon {
                 let from_peer = !news.is_empty() || !jobs.is_empty();
                 news.extend(self.news_clock(step, from_peer));
             }
-            let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
+            let related = desk
+                .as_ref()
+                .map(|desk| desk.news(history, &shared.arc, &self.redactor));
             news.extend(jobs);
             news.extend(related.into_iter().flatten());
             news.extend(own_jobs.news(history));
@@ -11504,7 +11514,7 @@ impl Daemon {
             news.extend(self.news_clock(step, from_peer));
             news.extend(
                 desk.as_ref()
-                    .map(|desk| desk.news(history, &self.redactor))
+                    .map(|desk| desk.news(history, &shared.arc, &self.redactor))
                     .into_iter()
                     .flatten(),
             );

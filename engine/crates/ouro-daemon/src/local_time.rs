@@ -491,11 +491,11 @@ pub(crate) fn first_since(
 /// What `found` makes of the newest message from `person` that it makes anything of, given when it
 /// arrived and when they sent it, which can be long before. Another agent speaking for them over
 /// MCP isn't them.
-fn newest_from<T>(
+pub(crate) fn newest_from<T>(
     arc: &ArcStore,
     person: &FriendRecord,
     before_key: Option<&str>,
-    found: impl Fn(u64, u64, &Value) -> Option<T>,
+    mut found: impl FnMut(u64, u64, &Value) -> Option<T>,
 ) -> ouro_arc::Result<Option<T>> {
     arc.find_message(
         &person.id,
