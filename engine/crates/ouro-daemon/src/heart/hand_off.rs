@@ -629,6 +629,34 @@ fn owner(arc: &ArcStore, task: &ScheduledTask) -> ouro_arc::Result<Option<(Strin
     }))
 }
 
+/// Who is woken when `task` is due, as the turn that sets it reads it: [`woke`] and the scheduler
+/// go by the same [`owner`].
+pub(crate) fn wakes(arc: &ArcStore, task: &ScheduledTask) -> String {
+    let own_turn = format!("a turn of its own, in session `scheduled:{}`", task.id);
+    match (
+        owner(arc, task),
+        &task.target_sense,
+        &task.target_conversation_id,
+    ) {
+        (Err(error), ..) => format!(
+            "unknown: the scheduled task was saved, but its wake recipient could not be looked \
+             up: {error}. Check `list_scheduled_tasks` before counting this as separate work."
+        ),
+        (Ok(Some((id, _))), ..) => format!(
+            "this handed-off job (`{id}`), which goes on with the prompt as a message. It starts \
+             no separate work, and this job normally isn't over until then. If this job has \
+             ended by then, it is {own_turn}. If this job was cancelled, nobody is woken."
+        ),
+        (_, Some(sense), Some(chat)) => {
+            format!("{own_turn}, not this one. It reports to `{chat}` on `{sense}`.")
+        }
+        _ => format!(
+            "{own_turn}, not this one. Its reply reaches nobody, so the prompt has to say whom to \
+             `send_message`, if anyone."
+        ),
+    }
+}
+
 /// Which of `tasks` a job here set up to go on by.
 pub(crate) fn owned(arc: &ArcStore, tasks: &[ScheduledTask]) -> ouro_arc::Result<HashSet<String>> {
     let mut owned = HashSet::new();
@@ -1141,8 +1169,10 @@ fn start(
 ) -> Result<Value, String> {
     if of_job(store, &ctx.session_id) {
         return Err(
-            "you are in a job that was handed off, and nothing would come back to it from another; \
-             use a sub-agent for a part of it"
+            "nothing was started: you are in a job that was handed off, and a job can't hand off \
+             another. Use a sub-agent for a part of this job. List separate work in your result as \
+             not started, for the conversation this job came from to hand off. A one-time \
+             `schedule_task` with no target chat is no way round this: it only wakes this job"
                 .into(),
         );
     }
@@ -1234,7 +1264,7 @@ fn start(
             None => {
                 "To wait for something such as CI, don't sit in a call: run `shell` with \
                      `wake_on`, or `schedule_task` once with no chat to send to, and end your turn; \
-                     that starts you again here. Your result goes back only when none of those \
+                     that starts you again here and nobody else. Your result goes back only when none of those \
                      is left. "
             }
             Some(_) => "",
@@ -1242,7 +1272,9 @@ fn start(
         prompt.push_str(&format!(
             "\nYour final text goes back to that conversation, which tells the person, so don't \
              write to them yourself. Make it the whole result. {let_down} When you can't go on \
-             without an answer, {ask}. {wait}If you have to stop early, end with why, what is done and \
+             without an answer, {ask}. {wait}You can't hand work off from this job, so list separate \
+             work in your result as not started, for that conversation to hand off. \
+             If you have to stop early, end with why, what is done and \
              which parts are left."
         ));
         if words.is_some() {
