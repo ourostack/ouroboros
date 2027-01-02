@@ -300,7 +300,10 @@ mod tests {
             Box::new(Rejects(calls.clone())),
             false,
         );
-        assert_eq!(result.err().as_deref(), Some("model refused"));
+        assert_eq!(
+            result.err().as_deref(),
+            Some("fictional turn ended refused")
+        );
         assert_eq!(calls.load(Ordering::SeqCst), SESSIONS.len());
     }
 
