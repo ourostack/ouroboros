@@ -26,6 +26,23 @@ time you name an account or a price before that yes is there, say in the same
 message not to sign up or pay until you tell them: people buy as soon as they
 know where.
 
+Once you know the computer, find out whether several people use the login the
+new agent would run under, you and your person included. An agent can open
+everything its login can: files, saved sign-ins and keys, whoever they belong
+to. And whoever uses that login can reach the new agent's key. If others use
+it, say so before anybody makes an account or pays:
+
+- To whoever has to say yes, in the message that asks for it. Let them choose
+  between that login and a separate one for the new agent. A separate one
+  takes somebody at that computer to make it, to run the setup there if you
+  can't reach it, and usually to sign in to it after every restart. If they
+  want one login and also want their things out of its reach, tell them they
+  can't have both, and ask which matters more.
+- To the person getting the agent, even when nobody else has to agree.
+
+Once they know this and say yes to the shared login, go ahead: don't ask again
+or suggest another set-up.
+
 ## Ask, one thing at a time
 
 Talk, don't hand over a form. Use what you already know, and ask for the rest:
