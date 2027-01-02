@@ -200,7 +200,9 @@ def after_all(commit):
     or a newer push's, whose release has it too. A push that failed counts as well: main has its change, and would fail again. None when
     nothing does. What was started builds everything itself, so it never gets here."""
     has_it = lambda r: subprocess.run(["git", "merge-base", "--is-ancestor", commit, r["head_sha"]], capture_output=True).returncode == 0
-    started = next((r for r in runs_on_main("workflow_dispatch") if has_it(r)), None)
+    # A trial of only the Windows startup runs on main too. It skips its Mac and publishes nothing, so it carries no release.
+    releases = lambda r: not any(j["name"] == MAC and j["conclusion"] == "skipped" for j in jobs(r["id"]))
+    started = next((r for r in runs_on_main("workflow_dispatch") if has_it(r) and releases(r)), None)
     return started or next((p for p in runs_on_main("push") if p["head_sha"] != commit and p.get("conclusion") != "cancelled" and has_it(p)), None)
 
 
@@ -209,18 +211,18 @@ def again(commit):
     the run is there before it asks again. Two that ask in the same seconds can both start one. Those go one after the other, and the
     second stops when the first has released the commit."""
     for pause in (15, 30, 60, None):
-        fetch_main()
-        if tag := released(commit):
-            return f"{commit[:9]} is in {tag} already."
-        if its := after_all(commit):
-            return f"{commit[:9]} is left to run {its['id']}."
         try:
+            fetch_main()
+            if tag := released(commit):
+                return f"{commit[:9]} is in {tag} already."
+            if its := after_all(commit):
+                return f"{commit[:9]} is left to run {its['id']}."
             run("gh", "workflow", "run", WORKFLOW, "--repo", os.environ["GITHUB_REPOSITORY"], "--ref", "main")
             return f"{commit[:9]} is built again, with what else is on main now."
-        except subprocess.CalledProcessError as error:
+        except (subprocess.CalledProcessError, ValueError) as error:
             if pause is None:
                 raise
-            print(f"{error.stderr or error}; asking again in {pause} s", file=sys.stderr)
+            print(f"{getattr(error, 'stderr', None) or error}; asking again in {pause} s", file=sys.stderr)
             time.sleep(pause)
 
 
