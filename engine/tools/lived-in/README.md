@@ -158,6 +158,8 @@ Recorded on 2027-01-02 on Linux, from one build of production source `dd2957b75`
 | Passing on missed texts oldest first. | AK | `the_texts_arrive_in_order` alone. |
 | Keeping a timer's own words to itself. | AK | `what_a_timer_says_to_itself_stays_out_of_the_chat` alone: the friend saw the note. |
 
+AJ also found a fault. A silent turn asks for a first word beside its answer, and once one of those two took up the new sign-in, the other could wait out its full minute. AJ was run with the new sign-in stored at five moments ([run](https://github.com/ourostack/ouroboros/actions/runs/53278334801)): with the fix it passed at all five, and without it the answer was missing after 30 s at two of them. `both_requests_of_a_turn_notice_a_new_sign_in` in `ouro-daemon` failed without the fix too.
+
 ## Reading the scorecard
 
 An audit of a build from before the v2 iMessage fixes, trimmed:
