@@ -1,0 +1,1 @@
+The mixed-reply moment checks a published engine archive in disposable profiles with fictional people and isolated delivery stand-ins. It reports where each answer actually arrived, with model misses and failed calls counted separately; it does not change prompts or message delivery.
