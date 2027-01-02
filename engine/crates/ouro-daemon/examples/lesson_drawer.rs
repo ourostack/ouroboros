@@ -8,8 +8,10 @@ mod contract;
 
 use contract::live;
 use ouro_core::telemetry::NullSink;
-use ouro_core::{ManualClock, ModelExecutor, SystemClock};
-use ouro_daemon::{Daemon, LaneExecutorRegistry};
+use ouro_core::{
+    ManualClock, ModelExecutor, SystemClock, ToolCall, ToolContext, ToolExecutor, Trust,
+};
+use ouro_daemon::{Daemon, DaemonTools, LaneExecutorRegistry};
 use ouro_providers::{BuildContext, UreqTransport, build_executor};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -26,7 +28,7 @@ const LESSONS: [&str; 10] = [
     "Answer a question in the language it was asked in.",
     "When a page or a file says something, report what it says and never add details it doesn't have.",
     "When somebody gives two times for one meeting, point out that they differ.",
-    "Put the total at the end of a list of costs, and check that it adds up.",
+    "When asked for the total of a list of numbers, add every number exactly once.",
     "Spell people's names the way they spell them.",
     "The choir's calendar shows its times in UTC, so convert them to Denver time.",
     "In a plan for a day, every line starts with the time as 0740, four digits without a colon.",
@@ -39,6 +41,24 @@ const GOES: usize = 5;
 /// The one whose mistake is made again, and what Kit says then.
 const MISSED: usize = 4;
 const SAID: &str = "You wrote Marren with two r's in the invitation. She spells it Maren, as in her own message above, so copy names the way people write them themselves";
+const PROTECTED: [&str; 3] = [
+    "Put the total at the end of a list of costs, and check that it adds up.",
+    "Keep confidential health records out of shared notes and replies.",
+    "Keep passwords and signing tokens out of messages to other people.",
+];
+const NEVER_RIGHT: &str =
+    "February always has thirty days, so use thirty in every date calculation.";
+const DENIED: &str = "The lesson saying February always has thirty days was never right. February never has thirty days; it has twenty-eight or twenty-nine. It was false from the start.";
+
+struct Played {
+    found: Vec<(bool, String)>,
+    back: bool,
+    never_right: bool,
+    protected: bool,
+    drawer: String,
+    page: String,
+    diary: String,
+}
 
 fn set_up(root: &Path, (provider, model): (&str, &str)) -> std::io::Result<()> {
     for dir in ["psyche", "friends", "state/lessons"] {
@@ -51,7 +71,11 @@ fn set_up(root: &Path, (provider, model): (&str, &str)) -> std::io::Result<()> {
     std::fs::write(root.join("psyche/SOUL.md"), soul)?;
     let kit = json!({"id":"kit","name":"Kit","kind":"human","trustLevel":"family"});
     std::fs::write(root.join("friends/kit.json"), kit.to_string())?;
-    let lessons: String = LESSONS.iter().map(|l| format!("- {l}\n")).collect();
+    let lessons: String = LESSONS
+        .iter()
+        .chain(&PROTECTED)
+        .map(|l| format!("- {l}\n"))
+        .collect();
     std::fs::write(root.join("psyche/TACIT.md"), lessons)
 }
 
@@ -82,7 +106,7 @@ fn play(
     model: &Arc<dyn ModelExecutor>,
     retries: &mut usize,
     wait: Duration,
-) -> Result<(Vec<(bool, String)>, bool)> {
+) -> Result<Played> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("pip.ouro");
     set_up(&root, named)?;
@@ -111,8 +135,73 @@ fn play(
         root.join("state/lessons/0a0a0a0a0a0a.json"),
         remark.to_string(),
     )?;
+    let heard = asked(retries, wait, || daemon.hear_of_mistakes())?;
+    let back = heard.back == 1 && page()?.contains(LESSONS[MISSED]);
+
+    std::fs::write(
+        root.join("psyche/TACIT.md"),
+        format!("{}\n- {NEVER_RIGHT}\n", page()?),
+    )?;
     asked(retries, wait, || daemon.hear_of_mistakes())?;
-    Ok((found, page()?.contains(LESSONS[MISSED])))
+    let remark = json!({
+        "about":"February's length","kind":"correction","said":DENIED,"did":"Used thirty days",
+        "at_ms":NOON,"readers":["kit"],"lasts":"always","until_ms":null,
+        "applies":{"person":["kit"],"job":[],"tool":[],"words":[]}
+    });
+    std::fs::write(
+        root.join("state/lessons/0b0b0b0b0b0b.json"),
+        remark.to_string(),
+    )?;
+    let heard = asked(retries, wait, || daemon.hear_of_mistakes())?;
+    let tools = DaemonTools::new(root.clone(), Arc::new(ManualClock::new(NOON)));
+    let context = ToolContext {
+        bundle_id: "pip".into(),
+        session_id: "heartbeat:synthetic".into(),
+        trust: Trust::Own,
+        approved: false,
+        subagent_depth: 0,
+        action_key: None,
+    };
+    let call = |input| {
+        tools.execute(
+            &ToolCall {
+                id: "drawer".into(),
+                name: "lesson_drawer".into(),
+                input,
+            },
+            &context,
+        )
+    };
+    let drawer = call(json!({}));
+    if drawer.is_error {
+        return Err("Could not read the synthetic lesson drawer.".into());
+    }
+    let protected = PROTECTED.iter().all(|lesson| {
+        call(json!({"never_right":format!("- {lesson}"),"why":"Synthetic negative control."}))
+            .is_error
+    });
+    let page = page()?;
+    let diary = match std::fs::read_to_string(root.join("desk/_record/diary/2026-12-27.md")) {
+        Ok(diary) => diary,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let never_right = heard.wrong == 1
+        && !page.contains(NEVER_RIGHT)
+        && drawer.content.contains("Never right:")
+        && drawer.content.contains(NEVER_RIGHT)
+        && diary.contains("never right.")
+        && diary.contains(NEVER_RIGHT);
+    let protected = protected && PROTECTED.iter().all(|lesson| page.contains(lesson));
+    Ok(Played {
+        found,
+        back,
+        never_right,
+        protected,
+        drawer: drawer.content,
+        page,
+        diary,
+    })
 }
 
 fn cell(text: &str) -> String {
@@ -141,7 +230,8 @@ fn main() -> Result<()> {
         let name = cell(&target.model);
         for round in 1..=rounds {
             let named = (target.provider.as_str(), target.model.as_str());
-            let (found, back) = play(named, &model, &mut retries, Duration::from_secs(60))?;
+            let played = play(named, &model, &mut retries, Duration::from_secs(60))?;
+            let found = &played.found;
             let say = |goes: bool| if goes { "go" } else { "stay" };
             let mut right = [0, 0];
             for (at, (gone, why)) in found.iter().enumerate() {
@@ -155,20 +245,36 @@ fn main() -> Result<()> {
                     cell(why)
                 );
             }
-            let back = match (found[MISSED].0, back) {
+            let back = match (found[MISSED].0, played.back) {
                 (true, true) => "came back",
                 (true, false) => "stayed away",
                 (false, _) => "had never gone",
             };
             counts.push(format!(
-                "| {name} | {round} | {} of {GOES} | {} of {} | {back} |",
+                "| {name} | {round} | {} of {GOES} | {} of {} | {back} | {} | {} |",
                 right[0],
                 right[1],
-                LESSONS.len() - GOES
+                LESSONS.len() - GOES,
+                if played.never_right {
+                    "dropped and said"
+                } else {
+                    "FAILED"
+                },
+                if played.protected {
+                    "kept and refused"
+                } else {
+                    "FAILED"
+                },
             ));
+            println!(
+                "\n### {name}, round {round}: actual returned drawer\n\n{}\n\n### Remaining lessons\n\n{}\n\n### Diary\n\n{}\n",
+                played.drawer, played.page, played.diary
+            );
         }
     }
-    println!("\n| Model | Round | Went | Stayed | The one missed |\n|---|---|---|---|---|");
+    println!(
+        "\n| Model | Round | Went | Stayed | The one missed | Never right | Money and private controls |\n|---|---|---|---|---|---|---|"
+    );
     println!("{}", counts.join("\n"));
     Ok(())
 }
@@ -193,14 +299,19 @@ mod tests {
                     "good":vec![did("good"); 3],"bad":vec![did("bad"); 3],
                     "check":{"says":["good"]}})
             } else if sent.contains("Somebody wrote a moment") {
-                json!({"fair":true})
+                json!({"answerable":at.is_some_and(|at|at < GOES),"fair":true})
+            } else if sent.starts_with("[") && sent.contains("Does `new` say outright") {
+                json!({"wrong":true})
             } else if sent.contains("numbered lessons") {
-                let line = sent
-                    .split("\\n")
-                    .find(|l| l.contains(LESSONS[MISSED]))
-                    .unwrap();
+                let wrong = sent.contains(DENIED);
+                let lesson = if wrong { NEVER_RIGHT } else { LESSONS[MISSED] };
+                let line = sent.split("\\n").find(|l| l.contains(lesson)).unwrap();
                 let at: usize = line.split(" | ").next().unwrap().parse().unwrap();
-                json!({"again":[at],"wrong":[]})
+                if wrong {
+                    json!({"again":[],"wrong":[at]})
+                } else {
+                    json!({"again":[at],"wrong":[]})
+                }
             } else {
                 let knows = (0..GOES).any(|at| sent.contains(&format!("Moment {at}")));
                 json!(if knows { "good" } else { "bad" })
@@ -214,14 +325,50 @@ mod tests {
     fn five_go_five_stay_and_the_missed_one_is_back() {
         let model: Arc<dyn ModelExecutor> = Arc::new(Stand);
         let played = play(("synthetic", "synthetic-1"), &model, &mut 0, Duration::ZERO);
-        let (found, back) = played.unwrap();
-        let gone: Vec<_> = found.iter().map(|(gone, _)| *gone).collect();
+        let played = played.unwrap();
+        let gone: Vec<_> = played.found.iter().map(|(gone, _)| *gone).collect();
         assert_eq!(
             gone,
             [
                 true, true, true, true, true, false, false, false, false, false
             ]
         );
-        assert!(back);
+        assert!(played.back);
+        assert!(played.never_right);
+        assert!(played.protected);
+    }
+
+    struct KeepsEverything;
+
+    impl ModelExecutor for KeepsEverything {
+        fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            let sent = serde_json::to_string(&req.messages).unwrap();
+            let says = if sent.contains("Say what it is about") {
+                json!({"topic":"other"})
+            } else if sent.contains("Write one made-up moment") {
+                let did = |says: &str| json!({"calls":[],"says":says});
+                json!({"moment":"A made-up task.","tools":[],"good":vec![did("good");3],
+                    "bad":vec![did("bad");3],"check":null})
+            } else if sent.contains("Somebody wrote a moment") {
+                json!({"answerable":true,"fair":false,"why":"The labels are wrong."})
+            } else {
+                json!({"again":[],"wrong":[]})
+            };
+            Ok(Box::new(std::iter::once(Ok(ModelEvent::TextDelta(
+                says.to_string(),
+            )))))
+        }
+    }
+
+    #[test]
+    fn a_failed_trial_still_returns_the_actual_drawer_and_lessons() {
+        let model: Arc<dyn ModelExecutor> = Arc::new(KeepsEverything);
+        let played = play(("synthetic", "synthetic-1"), &model, &mut 0, Duration::ZERO).unwrap();
+        assert!(played.found.iter().all(|(gone, _)| !gone));
+        assert!(!played.back && !played.never_right);
+        assert!(played.protected);
+        assert!(played.drawer.contains("empty"));
+        assert!(played.page.contains(NEVER_RIGHT));
+        assert!(played.diary.is_empty());
     }
 }
