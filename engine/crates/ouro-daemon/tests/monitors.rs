@@ -806,6 +806,56 @@ fn a_stop_keeps_only_its_own_five_watch_decisions_and_asks_once_after_go_ahead()
 }
 
 #[test]
+fn released_five_watch_acceptance_uses_single_ids_and_answers_once_after_go_ahead() {
+    let w = world();
+    let mut ids = Vec::new();
+    for (title, pattern) in [
+        ("Questions from people", "^question "),
+        ("Build results", "^build "),
+        ("Finished work", "^finished "),
+        ("Separate approval", "^approval "),
+        ("Older pause", "^older "),
+    ] {
+        let (set, failed) = w.call("schedule_task", json!({
+            "title":title, "prompt":title, "on_event":pattern, "max_wakes":3,
+        }));
+        assert!(!failed, "{set}");
+        ids.push(set["watch_id"].as_str().unwrap().to_string());
+    }
+    w.tune(&ids[3], "paused");
+    w.tune(&ids[4], "paused");
+    w.daemon.set_paused(true).unwrap();
+    for id in &ids[..3] {
+        let (set, failed) = w.call("tune_watch", json!({
+            "id":id, "status":"paused", "pause_reason":"The person said stop",
+            "pause_until":"permanent",
+        }));
+        assert!(!failed, "{set}");
+    }
+    ouro_daemon::senses::events::append(&w.root, &["question Can the boat leave?".into()]).unwrap();
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    assert!(w.model.all().is_empty());
+    w.model.resumes_questions.store(true, Ordering::Relaxed);
+    w.daemon.set_paused(false).unwrap();
+    w.scheduler.tick();
+    w.scheduler.tick();
+    let reviews = w.model.all().iter().filter(|p| p.contains("Review the watches paused for")).count();
+    eprintln!("Released five-watch walk after go-ahead: reviews={reviews}; question={}; obsolete={}; other pauses={:?}",
+        w.status(&ids[0]), w.status(&ids[2]),
+        [&ids[1], &ids[3], &ids[4]].map(|id| w.status(id)));
+    assert_eq!(reviews, 1, "go-ahead must proactively review the watches without a watch question");
+    let w = restarted(w);
+    w.scheduler.tick();
+    w.scheduler.tick();
+    let history = w.arc().session_history_blob(&format!("scheduled:{}", ids[0])).unwrap().unwrap();
+    assert_eq!(history.matches("Yes, the fictional boat can leave.").count(), 1);
+    assert_eq!(w.status(&ids[0]), "watching");
+    assert_eq!(w.status(&ids[2]), "cancelled");
+    assert!([&ids[1], &ids[3], &ids[4]].iter().all(|id| w.status(id) == "paused"));
+    assert_eq!(w.model.all().iter().filter(|p| p.contains("Review the watches paused for")).count(), 1);
+}
+
+#[test]
 fn invalid_watch_batches_change_no_member_and_a_new_pause_does_not_belong_to_the_old_review() {
     let w = world();
     let mut ids = Vec::new();
