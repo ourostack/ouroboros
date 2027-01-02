@@ -2799,7 +2799,7 @@ fn a_chat_that_streams_is_told_its_text_is_seen_as_written_and_others_are_not() 
     assert_eq!(as_written, [true, true, false, false, false]);
     // There an answer is held up only by the calls written before it (#6658).
     for words in [
-        "As soon as you know the answer to a question of theirs, open your reply with it, even if that reply only calls find_tools or record_feedback",
+        "As soon as you know the answer to a question of theirs, open your reply with it, even if that reply only calls find_tools or record_feedback; notes, cards and hand-offs go after it. Until then, or when they asked no question, write a word or an update there.",
         "End with any answer they don't have yet",
         "write only what's new, such as something you said you'd do that failed, or call rest",
     ] {
