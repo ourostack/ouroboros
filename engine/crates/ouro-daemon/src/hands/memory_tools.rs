@@ -510,9 +510,8 @@ impl MemoryTools {
                     .to_string(),
             );
         }
-        // A model would have had nothing to choose if all that matched is here. When nothing is, what
-        // it was to read matched the message alone.
-        if let Some(why) = unread.filter(|_| more || hits.is_empty()) {
+        // A model would have had nothing to choose if all that matched is here.
+        if let Some(why) = unread.filter(|_| more) {
             lesser.push(format!(
                 "by matching words alone, since the model that reads the closest memories and \
                  picks what matters didn't answer ({}); what was written in other words may be \
@@ -599,12 +598,20 @@ impl MemoryTools {
             Some(masked) => self.redactor.marked(&last(&masked, MESSAGE)),
             None => last(&said, MESSAGE),
         });
+        let gather = |message| {
+            let found = self
+                .store
+                .recall_candidates(query, also, message, options, keep);
+            let mut found = found.map_err(|e| e.to_string())?;
+            public.join(&mut found);
+            Ok::<_, String>(found)
+        };
+        let mut found = gather(None)?;
         // The message often names what the search doesn't, and a note nobody finds can't be picked.
-        let mut found = self
-            .store
-            .recall_candidates(query, also, message.as_deref(), options, keep)
-            .map_err(|e| e.to_string())?;
-        public.join(&mut found);
+        // Only a model can tell which of those matter, so none is added when all that matched fits.
+        if message.is_some() && found.hits.len() > options.limit {
+            found = gather(message.as_deref())?;
+        }
         Ok(reader.pick(
             &Asked {
                 query: &self.redactor.redact(query),
