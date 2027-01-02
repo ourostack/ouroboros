@@ -12,6 +12,7 @@ use super::{ServerState, lock};
 use crate::Daemon;
 use crate::hands::tools::child_registry::{ChildRegistry, IdleMeter};
 use crate::imessage_health::{STOOD_STILL, STOPPED_ON_REQUEST};
+use crate::proprioception::steering::Holder;
 use ouro_core::CancelToken;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_sense_sdk::polled;
@@ -61,19 +62,31 @@ impl ApiTurns {
         ApiTurn { turns: self, run }
     }
 
-    /// Stops the turns listed in `session`: whether one was running, and how many waited behind
-    /// the turn that holds it. `holder` is the transport of the daemon's own turn there, which
-    /// is how a listed turn that has made no model step yet is known to be running.
-    pub(super) fn cancel(&self, session: &str, holder: Option<&str>, now_ms: u64) -> (bool, usize) {
+    /// Stops one turn listed in `session`, and no other. Says whether `which` is listed.
+    pub(super) fn stop(&self, session: &str, which: Which<'_>, now_ms: u64) -> bool {
         let mut runs = self.running();
-        runs.retain(|r| r.session == session);
-        let held = holds(&runs, holder);
-        for (i, run) in runs.iter().enumerate() {
-            // Whoever cancelled knows about the running turn; one waiting may be someone else's.
-            let dropped = if held == Some(i) { None } else { run.dropped() };
-            run.stop(STOPPED_ON_REQUEST.into(), dropped, now_ms);
-        }
-        (held.is_some(), runs.len() - usize::from(held.is_some()))
+        runs.retain(|run| run.session == session);
+        let Some(at) = which.among(&runs) else {
+            return false;
+        };
+        runs[at].stop(STOPPED_ON_REQUEST.into(), None, now_ms);
+        true
+    }
+
+    /// How many turns listed in `session` wait for it: all but the one that holds it, as `holder`
+    /// names it, and those told to stop.
+    pub(super) fn waiting(&self, session: &str, holder: Option<&Holder>) -> usize {
+        let mut runs = self.running();
+        runs.retain(|run| run.session == session && lock(&run.state).stopped.is_none());
+        let held = holder.and_then(|holder| Which::holding(holder)?.among(&runs));
+        runs.len() - usize::from(held.is_some())
+    }
+
+    /// When the turn listed first in `session` came.
+    pub(super) fn first(&self, session: &str) -> Option<u64> {
+        let runs = self.running();
+        let first = runs.iter().find(|run| run.session == session)?;
+        Some(first.started_ms)
     }
 
     fn running(&self) -> Vec<Arc<Running>> {
@@ -97,14 +110,6 @@ impl ApiTurns {
     pub(super) fn listed(&self, session: &str) -> usize {
         let running = self.running();
         running.iter().filter(|r| r.session == session).count()
-    }
-
-    /// What the agent will be told about the turns stopped so far.
-    #[cfg(test)]
-    pub(super) fn notes(&self) -> Vec<String> {
-        let running = self.running();
-        let note = |r: &Arc<Running>| lock(&r.state).stopped.as_ref()?.note.clone();
-        running.iter().filter_map(note).collect()
     }
 
     #[cfg(test)]
@@ -159,6 +164,37 @@ impl ApiTurns {
                 said
             })
             .collect()
+    }
+}
+
+/// Which turn to stop among those listed in one session.
+#[derive(Clone, Copy)]
+pub(super) enum Which<'a> {
+    /// The one that holds the session, by its key and transport.
+    Holding(Option<&'a str>, &'a str),
+    /// The one its client sent under this key.
+    Sent(&'a str),
+    /// The one that came first.
+    First,
+}
+
+impl<'a> Which<'a> {
+    /// `holder`'s listing. A turn on its caller's token has none.
+    pub(super) fn holding(holder: &'a Holder) -> Option<Self> {
+        Some(Self::Holding(holder.key.as_deref(), holder.own.as_deref()?))
+    }
+
+    fn among(self, runs: &[Arc<Running>]) -> Option<usize> {
+        let (key, transport) = match self {
+            Self::Holding(key, transport) => (key, transport),
+            Self::Sent(key) => return runs.iter().position(|run| run.key.as_deref() == Some(key)),
+            Self::First => return (!runs.is_empty()).then_some(0),
+        };
+        let asked = |run: &Running| run.key.as_deref() == key && run.transport == transport;
+        // Two approvals may have no key to tell them apart, and the one that waits has made no step.
+        (runs.iter())
+            .position(|run| asked(run) && lock(&run.state).steps > 0)
+            .or_else(|| runs.iter().position(|run| asked(run)))
     }
 }
 
@@ -225,7 +261,7 @@ struct Running {
     session: String,
     transport: String,
     started_ms: u64,
-    /// Its key in the inbound journal; an approval's resumed turn has none.
+    /// Its key in the inbound journal, or the one its client sent an approval's answer under.
     key: Option<String>,
     state: Mutex<Progress>,
 }
@@ -301,18 +337,6 @@ impl Running {
         for token in &state.tokens {
             token.cancel();
         }
-    }
-
-    /// What the agent is told when a cancel drops the turn before it began. An approval's
-    /// resumed turn carries no message.
-    fn dropped(&self) -> Option<String> {
-        let key = self.key.as_deref()?;
-        Some(format!(
-            "A message from {} waiting for session `{}` was dropped, unanswered, when the turn ahead \
-             of it was cancelled. Whoever sent it may not be the one who cancelled. It is in \
-             `inbound_journal` under `{key}`: read it with `arc_query` and do what still matters.",
-            self.transport, self.session
-        ))
     }
 
     /// What the agent is told when the backstop stops the turn.

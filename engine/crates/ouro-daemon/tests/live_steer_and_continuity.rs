@@ -34,6 +34,7 @@ use ouro_sense_sdk::{
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -392,6 +393,12 @@ impl SenseWorld {
             plugin: Some(plugin),
             outbox,
         }
+    }
+
+    /// Its Control API.
+    fn served(&self) -> ControlServer {
+        let (daemon, host) = (Arc::clone(&self.daemon), self.host.clone());
+        ControlServer::start(daemon, self.model.clone(), Some(host), control_config()).unwrap()
     }
 
     fn plugin(&self) -> &SenseClient {
@@ -847,6 +854,108 @@ fn a_barge_in_stops_a_sense_turn_and_the_next_message_starts_fresh() {
             "re-planned with: actually, sushi".to_string()
         )]
     );
+}
+
+/// Looks twice. Every later step answers with the last words it was given.
+fn looks_twice() -> Arc<ScriptedModel> {
+    let steps = AtomicUsize::new(0);
+    Arc::new(ScriptedModel::new(Box::new(move |req, _| {
+        // Not a step of the turn: the daemon reads a chat's new message on its own first.
+        if req.tools.is_empty() {
+            return Ok(says(""));
+        }
+        let step = steps.fetch_add(1, Ordering::SeqCst);
+        if step < 2 {
+            return Ok(calls("lookup", json!({"page": step})));
+        }
+        let heard = req.messages.last().map(own_words).unwrap_or_default();
+        Ok(says(&format!("re: {heard}")))
+    })))
+}
+
+/// What each step of a turn asked the model.
+fn steps(model: &ScriptedModel) -> Vec<Value> {
+    let asked = model.requests().into_iter();
+    let steps = asked.filter(|req| !req.tools.is_empty());
+    steps.map(|req| json!(req.messages)).collect()
+}
+
+#[test]
+fn cancel_stops_a_turn_a_sense_started() {
+    let w = SenseWorld::with(looks_twice(), Arc::new(SystemClock));
+    let server = w.served();
+    w.sam_writes("k1", "find us a table");
+    w.gate.wait_reached(1);
+    w.gate.release();
+    w.gate.wait_reached(2);
+    let said = server.client().cancel_turn(SAM_SESSION).unwrap();
+    assert_eq!(said["cancelled"], true, "{said}");
+    assert_eq!(said["stopped"]["transport"], "imessage", "{said}");
+    assert_eq!(said["waiting"], 0, "{said}");
+
+    // It ends with its second lookup still parked, and asks the model nothing more.
+    assert!(w.host.wait_idle(WAIT));
+    assert_eq!(w.tools.ran(), ["lookup"]);
+    assert_eq!(steps(&w.model).len(), 2);
+    assert!(w.outbox.sent().is_empty(), "{:?}", w.outbox.sent());
+    let again = server.client().cancel_turn(SAM_SESSION).unwrap();
+    assert_eq!(again["cancelled"], false, "{again}");
+
+    // The chat's next turn is told what this one had done.
+    w.sam_writes("k2", "what did you find?");
+    assert_eq!(w.outbox.wait_for(1)[0].1, "re: what did you find?");
+    let told = steps(&w.model)[2].to_string();
+    assert!(told.contains("lookup done"), "{told}");
+    w.gate.release();
+}
+
+#[test]
+fn a_message_waiting_behind_a_stopped_turn_is_answered() {
+    for a_senses in [true, false] {
+        let w = SenseWorld::with(looks_twice(), Arc::new(SystemClock));
+        let server = w.served();
+        let posts = |message: &'static str| {
+            let client = server.client();
+            std::thread::spawn(move || {
+                let body = json!({"message": message, "trust": "family"});
+                client.post_message(SAM_SESSION, &body)
+            })
+        };
+        let first = if a_senses {
+            w.sam_writes("k1", "find us a table");
+            None
+        } else {
+            Some(posts("find us a table"))
+        };
+        w.gate.wait_reached(1);
+        w.gate.release();
+        w.gate.wait_reached(2);
+        w.sam_writes("k2", "and a taxi");
+        let waits = posts("and a babysitter");
+        // `status` tells how many wait before anyone stops the turn.
+        wait_for("both to wait", || {
+            let status = server.client().status().unwrap();
+            let turns = status["active_turns"].as_array().unwrap();
+            turns.iter().any(|turn| turn["queued_count"] == 2)
+        });
+
+        let said = server.client().cancel_turn(SAM_SESSION).unwrap();
+        assert_eq!(said["cancelled"], true, "{said}");
+        let by = if a_senses { "imessage" } else { "cli" };
+        assert_eq!(said["stopped"]["transport"], by, "{said}");
+        assert_eq!(said["waiting"], 2, "{said}");
+        // A tool that can't be interrupted holds a turn of the daemon's own until it returns.
+        w.gate.release();
+
+        assert_eq!(waits.join().unwrap().unwrap()["status"], "completed");
+        assert_eq!(
+            w.outbox.wait_for(1),
+            [(SAM_CHAT.to_string(), "re: and a taxi".to_string())]
+        );
+        if let Some(first) = first {
+            assert_eq!(first.join().unwrap().unwrap()["status"], "cancelled");
+        }
+    }
 }
 
 #[test]

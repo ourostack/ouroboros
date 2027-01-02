@@ -1202,7 +1202,10 @@ fn status_beside_a_daemon_shows_cache_use_and_the_work_running() {
     let sent = mock.posts_to("/v1/conversations/desk/messages");
     assert_eq!(
         sent[0].body,
-        json!({"message": "hello", "lane": "outward", "trust": "family"})
+        json!({
+            "message": "hello", "lane": "outward", "trust": "family",
+            "inbound_key": sent[0].body["inbound_key"],
+        })
     );
     let status = summary
         .transcript

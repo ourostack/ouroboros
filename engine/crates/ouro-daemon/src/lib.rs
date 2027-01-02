@@ -8710,6 +8710,8 @@ impl Daemon {
             session_lock = self.session_lock(&req.session);
         };
         drop(waits);
+        let mailbox = TurnMailbox::Caller(cancel);
+        let _held = (self.steering).hold(&req.session, req.inbound_key.as_deref(), &mailbox);
         let key = req.inbound_key.clone().unwrap_or_else(|| {
             format!(
                 "sense:{}:{}",
@@ -8725,7 +8727,7 @@ impl Daemon {
                 model,
                 child_model,
                 &key,
-                TurnMailbox::Caller(cancel),
+                mailbox,
                 on_delta,
                 preparation,
                 false,
@@ -8903,15 +8905,26 @@ impl Daemon {
         // Another process may have recorded it first.
         arc.set_turn_owner(&key, &owner)?;
         let mut session_lock = self.session_lock(&req.session);
-        let _guard = match held {
-            Some(guard) => guard,
+        let guard = match held {
+            Some(guard) => Some(guard),
             None => loop {
+                // Whoever asked for it took it back while it waited.
+                if model.stopped() {
+                    break None;
+                }
                 if let Some(guard) = self.take_session(&session_lock, &req.session) {
-                    break guard;
+                    break Some(guard);
                 }
                 session_lock = self.session_lock(&req.session);
             },
         };
+        let Some(_guard) = guard else {
+            preparation.discard();
+            arc.fail_turn(&key, imessage_health::STOPPED_ON_REQUEST, MAX_TURN_ATTEMPTS)?;
+            return Err(TurnError::Model(ModelError::Cancelled).into());
+        };
+        let mailbox = TurnMailbox::own(req, by, Some(attempt));
+        let _held = (self.steering).hold(&req.session, req.inbound_key.as_deref(), &mailbox);
         // The turn it waited behind may have answered it, when it said the same.
         if arc.joined_turn(&key)?.is_some() {
             preparation.discard();
@@ -8928,7 +8941,7 @@ impl Daemon {
                 model,
                 child_model,
                 &key,
-                TurnMailbox::own(req, by, Some(attempt)),
+                mailbox,
                 on_delta,
                 preparation,
                 true,
@@ -11015,12 +11028,20 @@ impl Daemon {
         };
         let mut session_lock = self.session_lock(&req.session);
         let _guard = loop {
+            if model.stopped() {
+                return early_err(TurnError::Model(ModelError::Cancelled).into());
+            }
             if let Some(guard) = self.take_session(&session_lock, &req.session) {
                 break guard;
             }
             session_lock = self.session_lock(&req.session);
         };
         drop(on_hold);
+        let _held = (self.steering).hold(&req.session, req.inbound_key.as_deref(), &mailbox);
+        // Taken back just as the session came free: the tool it allows runs before any model is asked.
+        if model.stopped() {
+            return early_err(TurnError::Model(ModelError::Cancelled).into());
+        }
         let loaded = match self.load_history_with_generation(&req.session) {
             Ok(loaded) => loaded,
             Err(err) => return early_err(err),
@@ -11728,19 +11749,21 @@ impl Daemon {
         model: Arc<dyn ModelExecutor>,
     ) -> Result<TurnReport> {
         let session = self.resolve_approval_session(answer, session_override)?;
-        self.resume_approval(answer, &session, lane, model, |_| {})
+        self.resume_approval(answer, &session, None, lane, model, |_| {})
     }
 
     fn resume_approval(
         &self,
         answer: &ApprovalAnswer,
         session: &str,
+        key: Option<&str>,
         lane: LaneName,
         model: Arc<dyn ModelExecutor>,
         listed: impl FnOnce(&TurnMailbox),
     ) -> Result<TurnReport> {
         let _unsettled = Unsettled::one_more(&self.unsettled);
         let mut req = TurnRequest::new(session, "");
+        req.inbound_key = key.map(str::to_owned);
         req.lane = lane;
         req.trust = answer.actor_trust;
         let m_ref = Arc::clone(&model);
@@ -11785,7 +11808,7 @@ mod approval_durability_tests {
     use ouro_core::policy::ApprovalStage;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    struct DeployOnceTool(Arc<AtomicUsize>);
+    pub(crate) struct DeployOnceTool(pub(crate) Arc<AtomicUsize>);
 
     impl ToolExecutor for DeployOnceTool {
         fn descriptors(&self) -> Vec<ToolDescriptor> {
@@ -12164,7 +12187,8 @@ mod approval_durability_tests {
                 ..answer.clone()
             };
             let outward = LaneName::Outward;
-            let said = daemon.resume_approval(&answer, "sess-late", outward, model.clone(), |_| {});
+            let said =
+                daemon.resume_approval(&answer, "sess-late", None, outward, model.clone(), |_| {});
             assert!(matches!(said, Err(DaemonError::ApprovalStillWaits)));
         }
         assert_eq!(runs.load(Ordering::SeqCst), 0);

@@ -97,11 +97,21 @@ pub struct ActiveTurn {
     /// Journal keys explicitly given to the recovery model loop. Empty on an ordinary turn;
     /// the journal's failed status alone cannot say whether a recovery is still working on it.
     pub recovery_reads: Vec<String>,
-    /// Messages waiting behind the turn in progress.
+    /// Messages waiting behind the turn in progress, with those it was given and hasn't read. They
+    /// are answered next if it is stopped.
     pub queued_count: usize,
     /// Whether guidance reaches the turn now: true while its model loop runs and it has not
     /// been cancelled.
     pub steerable: bool,
+}
+
+/// What [`crate::host::Host::stop_turn`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppedTurn {
+    /// The turn, with what waits behind it now.
+    pub turn: ActiveTurn,
+    /// It ends at its current step. `false` when it has its answer and only hands it over.
+    pub cancelled: bool,
 }
 
 /// What [`crate::host::Host::steer_active_turn`] did with the guidance.

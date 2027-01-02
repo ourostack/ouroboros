@@ -384,7 +384,7 @@ fn a_follow_up_reaches_the_running_turn_before_its_next_step() {
     assert_eq!(model.call_count(), 1, "the turn is still on its first step");
     assert_eq!(
         snapshot(&rig),
-        vec![turn("chat-dm", "c1", "chat-dm:c1", Some(1), 0, true)]
+        vec![turn("chat-dm", "c1", "chat-dm:c1", Some(1), 1, true)]
     );
 
     gate.release();
@@ -614,7 +614,7 @@ fn a_plain_follow_up_steers_by_default_and_one_marked_queue_waits_its_turn() {
         .unwrap();
     assert_eq!(
         snapshot(&rig),
-        vec![turn("chat-dm", "c1", "chat-dm:c1", Some(1), 1, true)]
+        vec![turn("chat-dm", "c1", "chat-dm:c1", Some(1), 2, true)]
     );
 
     gate.release();
@@ -762,7 +762,7 @@ fn messages_that_waited_out_a_restart_are_not_answered_one_turn_at_a_time() {
     let (client, rec) = connected(&rig, text_caps());
     gate.wait_reached(1);
     wait_for("both to join", || {
-        snapshot(&rig).first().is_some_and(|t| t.queued_count == 0)
+        snapshot(&rig).first().is_some_and(|t| t.queued_count == 2)
             && counts(&host_events(&rig, "turn_steered"))
                 .iter()
                 .filter_map(Value::as_u64)
@@ -837,6 +837,28 @@ fn a_threaded_message_that_waited_out_a_restart_says_its_answer_goes_elsewhere()
         assert!(texts[0].contains("\n[Sent "), "{texts:?}");
         client.shutdown();
     }
+}
+
+#[test]
+fn a_turn_still_stopping_is_stopped_again_and_never_called_finished() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let rig = rig_with(
+        Scripted::new(move |_, _| {
+            g.pass();
+            TurnReply::Text("too late".into())
+        }),
+        |_| {},
+    );
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("m1", "book a table")).unwrap();
+    gate.wait_reached(1);
+    for _ in 0..2 {
+        assert!(rig.host.stop_turn("chat-dm:c1", None).unwrap().cancelled);
+    }
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert!(rec.texts().is_empty(), "{:?}", rec.texts());
 }
 
 #[test]
@@ -1201,7 +1223,7 @@ fn only_the_same_person_in_the_same_session_steers_and_never_out_of_order() {
         .unwrap();
     assert_eq!(
         snapshot(&rig),
-        vec![turn("chat-dm", "c1", "chat-dm:c1", Some(1), 4, true)]
+        vec![turn("chat-dm", "c1", "chat-dm:c1", Some(1), 5, true)]
     );
 
     gate.release();
