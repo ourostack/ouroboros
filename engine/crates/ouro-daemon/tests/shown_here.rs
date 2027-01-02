@@ -331,7 +331,9 @@ fn called(home: &Home, session: &str, who: &str, tool: &str, input: Value) -> St
         ContentBlock::ToolResult { content, .. } => Some(content.clone()),
         _ => None,
     });
-    result.unwrap()
+    let result: String = result.unwrap();
+    assert!(!result.contains("unknown tool"), "{result}");
+    result
 }
 
 fn answer(home: &Home, who: &str, tool: &str, input: Value) -> String {
@@ -341,7 +343,7 @@ fn answer(home: &Home, who: &str, tool: &str, input: Value) -> String {
 /// What both searches find in `friend`'s chat.
 fn found(home: &Home, friend: &str, query: &str) -> String {
     let query = json!({"query": query});
-    ["look_up", "search"]
+    ["look_up", "desk_search"]
         .map(|tool| answer(home, friend, tool, query.clone()))
         .concat()
 }

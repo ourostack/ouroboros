@@ -143,7 +143,7 @@ fn bundle(dir: &Path) -> std::path::PathBuf {
     );
     write(
         "friends/friend-pat.json",
-        br#"{"id":"friend-pat","name":"Pat","trustLevel":"family","kind":"human","externalIds":[{"provider":"imessage","externalId":"pat@example.test"}]}"#,
+        br#"{"id":"friend-pat","name":"Pat","trustLevel":"family","kind":"human","externalIds":[{"provider":"imessage","externalId":"pat@example.test"},{"provider":"local","externalId":"pat"}]}"#,
     );
     root
 }
