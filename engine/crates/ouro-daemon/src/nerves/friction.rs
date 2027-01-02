@@ -500,6 +500,7 @@ pub(crate) fn respond(
     id: &str,
     take_as: Option<&str>,
     now_ms: u64,
+    on_accepted: impl FnOnce(),
 ) -> Result<Value, String> {
     let _writer = writer(root)?;
     let backlog = Backlog::scan(root);
@@ -530,6 +531,7 @@ pub(crate) fn respond(
             .as_str()
             .ok_or("missing friction fingerprint")?;
         write_entry(&friction_dir(root), &format!("{fp}.json"), &entry)?;
+        on_accepted();
     }
     let mut out = receipt(&entry, Some(machine));
     if accepted_by(&entry).is_none() {
@@ -556,6 +558,7 @@ pub(crate) fn close(
     status: &str,
     resolution: &str,
     now_ms: u64,
+    mut on_closed: impl FnMut(),
 ) -> Result<Value, String> {
     if !CLOSED_STATUSES.contains(&status) {
         return Err(
@@ -588,6 +591,7 @@ pub(crate) fn close(
         entry["resolution"] = json!(resolution);
         entry["resolved_ms"] = json!(now_ms);
         write_entry(&dir, &file_name, &entry)?;
+        on_closed();
         closed.push(fp.clone());
     }
     let backlog = Backlog::scan(bundle_root);
@@ -841,7 +845,15 @@ mod tests {
         assert_eq!(ev[0], "e1");
 
         // Closed, then reported again: open, with how it was closed kept.
-        close(root, &["fp1".into()], "resolved", "fixed in #1", 4_000).unwrap();
+        close(
+            root,
+            &["fp1".into()],
+            "resolved",
+            "fixed in #1",
+            4_000,
+            || {},
+        )
+        .unwrap();
         let out = record(
             root,
             with_fp(report("sense:x", "low", "broke"), "fp1"),
@@ -904,14 +916,14 @@ mod tests {
             &read(root, fp).to_string(),
         );
         assert!(
-            respond(copy.path(), "there", id, Some("other"), 2)
+            respond(copy.path(), "there", id, Some("other"), 2, || {})
                 .unwrap_err()
                 .contains("another machine")
         );
         assert!(accepted_by(&read(copy.path(), fp)).is_none());
         let winner = std::thread::scope(|scope| {
-            let one = scope.spawn(|| respond(root, "here", id, Some("one"), 2).unwrap());
-            let two = scope.spawn(|| respond(root, "here", id, Some("two"), 2).unwrap());
+            let one = scope.spawn(|| respond(root, "here", id, Some("one"), 2, || {}).unwrap());
+            let two = scope.spawn(|| respond(root, "here", id, Some("two"), 2, || {}).unwrap());
             let repeat = record(root, job(), "reporter", 2).unwrap();
             let (one, two) = (one.join().unwrap(), two.join().unwrap());
             assert_eq!(one["owner"], two["owner"]);
@@ -921,7 +933,7 @@ mod tests {
             one["owner"].as_str().unwrap().to_owned()
         });
         link_issue(root, &first, "https://github.com/test/harness/issues/17").unwrap();
-        let retried = respond(root, "here", id, Some(&winner), 3).unwrap();
+        let retried = respond(root, "here", id, Some(&winner), 3, || {}).unwrap();
         assert_eq!(
             retried["issue_url"],
             "https://github.com/test/harness/issues/17"
@@ -930,8 +942,16 @@ mod tests {
         assert_eq!(retried["accepted_ms"], 2);
         assert_eq!(retried["occurrences"], 2);
 
-        close(root, &[fp.into()], "drained", "tracked by an issue", 4).unwrap();
-        assert!(respond(root, "here", id, Some("late"), 5).is_err());
+        close(
+            root,
+            &[fp.into()],
+            "drained",
+            "tracked by an issue",
+            4,
+            || {},
+        )
+        .unwrap();
+        assert!(respond(root, "here", id, Some("late"), 5, || {}).is_err());
         let mut unoffered = job();
         unoffered.board = None;
         record(root, unoffered, "reporter", 5).unwrap();
@@ -945,7 +965,7 @@ mod tests {
         assert_eq!(read(root, fp)["offer"]["issue_url"], earlier);
         assert!(read(root, fp)["linked_issue"].is_null());
         assert_ne!(reopened["offer"], id);
-        assert!(respond(root, "here", id, Some("late"), 7).is_err());
+        assert!(respond(root, "here", id, Some("late"), 7, || {}).is_err());
         assert_eq!(
             read(root, fp)["previous_resolution"]["resolution"],
             "tracked by an issue"
@@ -959,20 +979,20 @@ mod tests {
         let id = "0123456789abcdef";
         write_raw(root, "bad.json", "{");
         assert!(
-            respond(root, "here", id, Some("worker"), 1)
+            respond(root, "here", id, Some("worker"), 1, || {})
                 .unwrap_err()
                 .contains("unreadable")
         );
         let mut entry = json!({"fingerprint":"one","offer":{"id":id,"machine":"here"},
             "owner":"queued","issue":"existing","status":"open"});
         write_raw(root, "one.json", &entry.to_string());
-        let checked = respond(root, "here", id, None, 1).unwrap();
+        let checked = respond(root, "here", id, None, 1, || {}).unwrap();
         assert_eq!(checked["ownership"], "unclaimed");
         assert!(checked["owner"].is_null());
         entry["fingerprint"] = json!("two");
         write_raw(root, "two.json", &entry.to_string());
         assert!(
-            respond(root, "here", id, Some("worker"), 2)
+            respond(root, "here", id, Some("worker"), 2, || {})
                 .unwrap_err()
                 .contains("More than one")
         );
@@ -1007,7 +1027,7 @@ mod tests {
         record(root, with_fp(report("c", "low", "a"), "a"), "s", 1).unwrap();
         record(root, with_fp(report("c", "low", "b"), "b"), "s", 1).unwrap();
         write_raw(root, "corrupt.json", "[]");
-        let err = close(root, &["a".into()], "done", "x", 2).unwrap_err();
+        let err = close(root, &["a".into()], "done", "x", 2, || {}).unwrap_err();
         assert!(err.contains("`resolved`"), "{err}");
 
         let out = close(
@@ -1024,6 +1044,7 @@ mod tests {
             "drained",
             "https://github.com/o/r/issues/1",
             3,
+            || {},
         )
         .unwrap();
         assert_eq!(out["closed"], json!(["a", "b"]));
@@ -1050,7 +1071,7 @@ mod tests {
         // A read-only queue directory makes the write fail.
         let fdir = friction_dir(root);
         std::fs::set_permissions(&fdir, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let result = close(root, &["a".into()], "resolved", "fixed", 2);
+        let result = close(root, &["a".into()], "resolved", "fixed", 2, || {});
         std::fs::set_permissions(&fdir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(result.unwrap_err().contains("failed writing"));
     }
@@ -1066,7 +1087,7 @@ mod tests {
         record(root, with_fp(report("a", "low", "x"), "late"), "s", 20).unwrap();
         record(root, with_fp(report("b", "high", "y"), "early"), "s", 10).unwrap();
         record(root, with_fp(report("c", "low", "z"), "done"), "s", 5).unwrap();
-        close(root, &["done".into()], "resolved", "fixed", 30).unwrap();
+        close(root, &["done".into()], "resolved", "fixed", 30, || {}).unwrap();
         write_raw(root, "junk.json", "not json");
         let backlog = Backlog::scan(root);
         let order: Vec<_> = backlog
