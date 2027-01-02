@@ -10,6 +10,7 @@
 use crate::error::{ArcError, Result};
 use crate::jobs::{JobMonitor, KIND_JOB_MONITORS, TASK_WATCHING};
 use crate::machine::remembered;
+use crate::schema::WRITTEN;
 use crate::store::{ArcStore, KIND_HABIT_RECEIPTS, KIND_HABITS, KIND_SCHEDULED_TASKS, Record};
 use crate::util::{day_from_ms, validate_id};
 use rusqlite::OptionalExtension;
@@ -1122,31 +1123,26 @@ pub struct Written {
     pub chat: String,
 }
 
-const WRITTEN_SQL: &str = "\
-SELECT idempotency_key,
-       min(coalesce(nullif(CAST(json_extract(payload, '$.params.sent_at') AS INTEGER), 0),
-                    received_at_ms), received_at_ms) AS at_ms, transport,
-       CAST(json_extract(payload, '$.params.sender_external_id') AS TEXT) AS sender,
-       coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'),
-                json_extract(payload, '$.params.transport_meta.tenantId')),
-       transport || ':' || json_extract(payload, '$.params.conversation_id') AS chat,
-       CAST(coalesce(json_extract(payload, '$.params.transport_meta.message_id'),
-                     json_extract(payload, '$.params.transport_meta.message_guid')) AS TEXT)
-FROM inbound_journal
-WHERE received_at_ms > ?1 AND at_ms > ?1 AND transport NOT IN ('mcp', 'cli')
-  AND sender IS NOT NULL AND chat IS NOT NULL
-  AND idempotency_key NOT LIKE 'owed:%'
-  AND json_type(payload, '$.params.transport_meta.relay') IS NULL
-  AND json_type(payload, '$.side_turn') IS NULL
-  AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NOT 1
-  AND coalesce(json_extract(payload, '$.params.idempotency_key'), '') NOT GLOB 'late-file:*'
-  AND EXISTS (SELECT 1 FROM json_each(payload, '$.params.content_blocks') b
-      WHERE json_extract(b.value, '$.kind') = 'text' AND trim(json_extract(b.value, '$.text')) NOT IN
-          ('', '[attachment]', '[attachment could not be fetched]',
-           '[a file that is still on its way]'))
-  AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.value = 1
-      AND f.name IN ('turn-refused:' || idempotency_key, 'peer-refused:' || idempotency_key))
-ORDER BY at_ms DESC, seq DESC";
+/// The index `inbound_written` has all it asks for.
+fn written_sql() -> String {
+    format!(
+        "SELECT idempotency_key,
+            min(coalesce(nullif(CAST(json_extract(payload, '$.params.sent_at') AS INTEGER), 0),
+                         received_at_ms), received_at_ms) AS at_ms,
+            transport, CAST(json_extract(payload, '$.params.sender_external_id') AS TEXT),
+            coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'),
+                     json_extract(payload, '$.params.transport_meta.tenantId')),
+            transport || ':' || json_extract(payload, '$.params.conversation_id'),
+            CAST(coalesce(json_extract(payload, '$.params.transport_meta.message_id'),
+                          json_extract(payload, '$.params.transport_meta.message_guid')) AS TEXT)
+         FROM inbound_journal INDEXED BY inbound_written
+         WHERE received_at_ms > ?1 AND at_ms > ?1 AND {WRITTEN}
+           AND transport NOT IN ('mcp', 'cli') AND idempotency_key NOT LIKE 'owed:%'
+           AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.value = 1
+               AND f.name IN ('turn-refused:' || idempotency_key, 'peer-refused:' || idempotency_key))
+         ORDER BY at_ms DESC, seq DESC"
+    )
+}
 
 impl ArcStore {
     /// A private one-shot due on this machine now. The caller may save it in the same
@@ -2037,7 +2033,7 @@ impl ArcStore {
     pub fn written_since(&self, since_ms: u64) -> Result<Vec<Written>> {
         let since = crate::util::to_i64(since_ms, "since_ms")?;
         self.read_transaction(|tx| {
-            let mut rows = tx.conn().prepare(WRITTEN_SQL)?;
+            let mut rows = tx.conn().prepare(&written_sql())?;
             let mut seen = std::collections::HashSet::new();
             let written = rows.query_map([since], |r| {
                 let written = Written {
@@ -2233,6 +2229,27 @@ mod tests {
         );
         let words = store.words_of("next-edit").unwrap();
         assert_eq!(words.as_deref(), Some("call me!"));
+    }
+
+    /// Every turn counts them, so none may be opened, however many there are.
+    #[test]
+    fn messages_are_counted_from_the_index_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let reads: Vec<String> = store
+            .read_transaction(|tx| {
+                let sql = format!("EXPLAIN {}", written_sql());
+                let mut steps = tx.conn().prepare(&sql)?;
+                let called = steps.query_map([1], |r| r.get::<_, Option<String>>(5))?;
+                Ok(called
+                    .filter_map(rusqlite::Result::transpose)
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        assert!(
+            !reads.iter().any(|step| step.starts_with("json_")),
+            "{reads:?}"
+        );
     }
 
     /// A database an older build made has no such index until it is opened.

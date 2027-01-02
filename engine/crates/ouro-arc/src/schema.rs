@@ -261,6 +261,35 @@ CREATE INDEX IF NOT EXISTS inbound_peer_board ON inbound_journal
  json_type(payload, '$.params.transport_meta.relay'), seq, received_at_ms, transport)
 WHERE json_extract(payload, '$.params.transport_meta.peer') = 1;";
 
+/// A message somebody sent, with words in it, and not one handed on, back or late: a file's words
+/// that come after its message have a row of their own.
+pub(crate) const WRITTEN: &str = "\
+json_extract(payload, '$.params.sender_external_id') IS NOT NULL
+  AND json_extract(payload, '$.params.conversation_id') IS NOT NULL
+  AND json_type(payload, '$.params.transport_meta.relay') IS NULL
+  AND json_type(payload, '$.side_turn') IS NULL
+  AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NOT 1
+  AND coalesce(json_extract(payload, '$.params.idempotency_key'), '') NOT GLOB 'late-file:*'
+  AND trim(coalesce(json_extract(payload, '$.params.content_blocks[0].text'), '')) NOT IN
+      ('', '[attachment]', '[attachment could not be fetched]', '[a file that is still on its way]')";
+
+/// Counts what people have written since a time without opening any of it
+/// ([`crate::ArcStore::written_since`]): each turn asks, and a limit can stand for years. It came
+/// without a new schema version too.
+fn inbound_written() -> String {
+    format!(
+        "CREATE INDEX IF NOT EXISTS inbound_written ON inbound_journal
+         (received_at_ms, json_extract(payload, '$.params.sent_at'), transport,
+          json_extract(payload, '$.params.sender_external_id'),
+          json_extract(payload, '$.params.transport_meta.tenant_id'),
+          json_extract(payload, '$.params.transport_meta.tenantId'),
+          json_extract(payload, '$.params.conversation_id'),
+          json_extract(payload, '$.params.transport_meta.message_id'),
+          json_extract(payload, '$.params.transport_meta.message_guid'), seq, idempotency_key)
+         WHERE {WRITTEN};"
+    )
+}
+
 /// Finds what was sent and why turns rested since a time without opening the older ones
 /// ([`crate::ArcStore::timeline`]). It came without a new schema version too.
 const SIDE_EFFECT_AT: &str = "\
@@ -312,9 +341,9 @@ fn has_unversioned(conn: &Connection) -> Result<bool> {
          AND EXISTS (SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'start_unix_us') \
          AND 4 = (SELECT count(*) FROM pragma_table_info('daemon_events') \
                   WHERE name IN ('preparation', 'session_id', 'turn_ms', 'request')) \
-         AND 7 = (SELECT count(*) FROM sqlite_master \
+         AND 8 = (SELECT count(*) FROM sqlite_master \
                   WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_activity', 'inbound_received', \
-                                                 'inbound_peer_board', 'side_effect_at', 'daemon_event_slot', \
+                                                 'inbound_peer_board', 'inbound_written', 'side_effect_at', 'daemon_event_slot', \
                                                  'model_calls_at'))",
         [],
         |r| r.get(0),
@@ -467,6 +496,7 @@ fn migrate_locked(
     tx.execute_batch(INBOUND_RECEIVED)?;
     step(OpenPhase::InboundPeerBoardIndex);
     tx.execute_batch(INBOUND_PEER_BOARD)?;
+    tx.execute_batch(&inbound_written())?;
     step(OpenPhase::SideEffectAtIndex);
     tx.execute_batch(SIDE_EFFECT_AT)?;
     step(OpenPhase::DaemonEvents);
