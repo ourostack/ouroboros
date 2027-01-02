@@ -312,7 +312,7 @@ fn tool_sends(
             continue;
         }
         let to = tools::destination(call.input);
-        if !call.error || !to.is_ok_and(|to| here(to.sense, to.conversation_id)) {
+        if !call.error || call.not_run || !to.is_ok_and(|to| here(to.sense, to.conversation_id)) {
             continue;
         }
         let bound = match call.step {
