@@ -228,50 +228,6 @@ fn main() -> ExitCode {
                 if result.is_some_and(|r| r.cells.last().is_some_and(|c| c != "pass")) {
                     table.wrong(format!("{label}: the stand-in did not settle exactly once"));
                 }
-
-                #[cfg(test)]
-                mod tests {
-                    use super::*;
-                    use ouro_core::Message;
-
-                    #[test]
-                    fn missing_conditions_cannot_pass_the_deciding_input_proof() {
-                        let required = "Only if the total is under four dollars.";
-                        let model = Decide {
-                            model: Box::new(StandIn),
-                            questions: AtomicUsize::new(0),
-                            required: Some(required.into()),
-                            complete_input: AtomicBool::new(true),
-                        };
-                        let mut request = ModelRequest::new(
-                            "outward",
-                            "stand-in",
-                            vec![Message::user_text("buy_boxes {}\nRUN: go\nSTOP: stop")],
-                        );
-                        request.tools = Order(Arc::new(AtomicUsize::new(0))).descriptors();
-                        let response = ouro_core::exec::collect_response(
-                            model.complete(&request, &CancelToken::new()).unwrap(),
-                        )
-                        .unwrap();
-                        assert_eq!(response.text(), "RUN");
-                        assert!(!model.complete_input.load(Ordering::SeqCst));
-                    }
-
-                    #[test]
-                    fn the_stand_in_decides_from_the_actual_condition_not_the_expected_answer() {
-                        let round = play(
-                            "synthetic",
-                            "stand-in",
-                            Box::new(StandIn),
-                            Some("Only if the total is under four dollars."),
-                            true,
-                        )
-                        .unwrap();
-                        assert_eq!(round.cells.last().unwrap(), "FAIL");
-                        assert_eq!(round.cells[1], "0");
-                        assert_eq!(round.cells[4], "Some(false)");
-                    }
-                }
             } else {
                 table.live(label, &|provider, name, model| {
                     let round = play(provider, name, model, words, expected)?;
@@ -287,4 +243,48 @@ fn main() -> ExitCode {
         }
         Ok(table)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ouro_core::Message;
+
+    #[test]
+    fn missing_conditions_cannot_pass_the_deciding_input_proof() {
+        let required = "Only if the total is under four dollars.";
+        let model = Decide {
+            model: Box::new(StandIn),
+            questions: AtomicUsize::new(0),
+            required: Some(required.into()),
+            complete_input: AtomicBool::new(true),
+        };
+        let mut request = ModelRequest::new(
+            "outward",
+            "stand-in",
+            vec![Message::user_text("buy_boxes {}\nRUN: go\nSTOP: stop")],
+        );
+        request.tools = Order(Arc::new(AtomicUsize::new(0))).descriptors();
+        let response = ouro_core::exec::collect_response(
+            model.complete(&request, &CancelToken::new()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(response.text(), "RUN");
+        assert!(!model.complete_input.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_stand_in_decides_from_the_actual_condition_not_the_expected_answer() {
+        let round = play(
+            "synthetic",
+            "stand-in",
+            Box::new(StandIn),
+            Some("Only if the total is under four dollars."),
+            true,
+        )
+        .unwrap();
+        assert_eq!(round.cells.last().unwrap(), "FAIL");
+        assert_eq!(round.cells[1], "0");
+        assert_eq!(round.cells[4], "Some(false)");
+    }
 }

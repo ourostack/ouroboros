@@ -306,7 +306,10 @@ impl Host {
         let asked = self.asks_of(conversation)?;
         let reserved = self
             .decisions()
-            .reserved_numbers(&conv_key(sense, conversation), self.now())
+            .reserved_numbers(
+                &conv_key(&self.unprompted_transport(sense), conversation),
+                self.now(),
+            )
             .map_err(|e| e.to_string())?;
         let number = self.free_number(NUMBERED_AFTER + 1, |n| {
             asked.iter().any(|ask| ask.number == n) || reserved.contains(&n) || self.names_a_card(n)

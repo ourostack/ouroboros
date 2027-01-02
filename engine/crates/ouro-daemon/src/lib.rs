@@ -10780,7 +10780,8 @@ impl Daemon {
             let since = in_front::said_since(arc, chat, asked_ms, asked_by);
             let mut since = since.map_err(|e| e.to_string())?;
             let clean = in_front::as_shown(|words| self.redactor.redact(words));
-            let sent = asked_over.get(looped.dropped()..).unwrap_or_default();
+            let kept = looped.saved(&asked_over);
+            let sent = &*kept;
             // What joined the turn before it asked has no answer yet either.
             since.retain(|said| {
                 let one = std::slice::from_ref(said);

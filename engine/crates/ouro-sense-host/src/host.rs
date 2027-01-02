@@ -4921,7 +4921,7 @@ impl Host {
             let at = Hears {
                 in_group: identity::is_group(&p.transport, &p.transport_meta),
                 to_me: p.transport_meta["bot_mentioned"] == true,
-                answers: ask.is_some() || bound_approval.is_some(),
+                answers: ask.is_some() || !bound_approval.cards().is_empty(),
                 seq,
             };
             let session = session_of(&conv_key(&p.transport, &p.conversation_id), &p);
@@ -4978,9 +4978,8 @@ impl Host {
         self.settle_cards(&[id], reason);
     }
 
-    /// The cards a message arriving now could be answering: none until one is known to have
-    /// reached the chat, then every one that waits, and those whose answer is still being acted
-    /// on: an "approve" sent again because nothing has come back must not grant another card.
+    /// The cards present when a message arrives, including unconfirmed ones a number can prove
+    /// were seen, and answers still being acted on. Delivery still gates a bare answer.
     fn capture_approval_bindings(
         &self,
         transport: &str,
@@ -4999,7 +4998,7 @@ impl Host {
             }
             !done
         });
-        if !cards.iter().any(|p| p.delivered) {
+        if cards.is_empty() {
             return IngressApprovalContext::NoneOpen;
         }
         let Some(answered) = self.unheard_answers(transport, conversation) else {

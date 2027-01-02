@@ -1414,6 +1414,66 @@ fn an_approved_call_never_runs_past_words_that_left_as_it_was_asked() {
     }
 }
 
+#[test]
+fn an_approved_call_requires_file_contents_in_the_actual_trimmed_request() {
+    const CONTENT: &str = "GENUINE-SYNTHETIC-TERMS: the illustrative contract is complete";
+    for overflow in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = synthetic_bundle(
+            dir.path(),
+            &agent(json!({
+                "context": {"maxTokens": 20_000, "contextMargin": 20}
+            })),
+        );
+        let contents = format!("{}\n", CONTENT).repeat(100);
+        let file = root.join("terms.txt");
+        std::fs::write(&file, &contents).unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_clock(clock.clone())
+            .with_extra_tools(Arc::new(Danger(ran.clone())));
+        let mut request = TurnRequest::new("s3", r#"/tool wire_money {"amount":5}"#);
+        request.trust = Trust::Family;
+        let card = daemon
+            .run_turn(&request, &SyntheticModel)
+            .unwrap()
+            .approval
+            .unwrap();
+        clock.advance(1_000);
+        let mut read =
+            TurnRequest::new("s3", &format!("/tool read_file {}", json!({"path": file})));
+        read.trust = Trust::Family;
+        read.inbound_key = Some("file-terms".into());
+        read.media = vec![ouro_sense_host::media::StagedMedia {
+            handle: "attachment:cli:terms".into(),
+            mime: "text/plain".into(),
+            bytes: contents.len() as u64,
+            name: Some("terms.txt".into()),
+            original: file,
+            vlm_safe: false,
+        }];
+        let read_report = daemon.run_turn(&read, &SyntheticModel).unwrap();
+        assert!(read_report.text.contains(CONTENT), "{}", read_report.text);
+        let model = Asked::with("RUN");
+        *model.too_long.lock().unwrap() = overflow;
+        let report = daemon
+            .resume(&request, &answer_to(&card, true), &model)
+            .unwrap();
+        let questions = model.questions.lock().unwrap();
+        assert!(questions.first().unwrap().contains(CONTENT));
+        if overflow {
+            assert!(questions.len() > 1);
+            assert!(!questions.last().unwrap().contains(CONTENT));
+            assert!(questions.last().unwrap().contains("terms.txt"));
+            assert_eq!(report.overflow_retries, 1);
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), usize::from(!overflow));
+        assert_eq!(report.call_ran, Some(!overflow));
+    }
+}
+
 /// Writes `words` in the chat of [`asked_to_wire`], whose turn hasn't started.
 fn waits_in(store: &ouro_arc::ArcStore, key: &str, words: &str) {
     let mut since = TurnRequest::new("s3", words);

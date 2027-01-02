@@ -1467,6 +1467,34 @@ fn job_approved(rig: &Rig, id: &str) -> Option<bool> {
 }
 
 #[test]
+fn a_jobs_number_respects_a_settled_card_on_an_aliased_transport_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let mut card = seeded_approval("chat-dm:c1", "old-card", START_MS + 15 * 60 * 1000);
+    card["first"] = json!(101);
+    seed_card(&store, 1, card);
+    store.incr_counter("decisions:opened", 1).unwrap();
+    store.incr_counter("decisions:settled", 1).unwrap();
+    drop(store);
+    let rig = host_on(dir.path(), &clock, echo_and_resume());
+    let (client, _) = connected(&rig);
+    let id = job_asks(&rig, &clock, "publish");
+    assert_eq!(rig.host.asked(&id).unwrap().unwrap().number, 103);
+    client
+        .send_inbound(&dm("old-number", "approve 101"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(job_approved(&rig, &id), None);
+    client
+        .send_inbound(&dm("new-number", "approve 103"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(job_approved(&rig, &id), Some(true));
+    stop(rig, client);
+}
+
+#[test]
 fn a_job_and_two_cards_waiting_in_one_chat_are_each_answered_by_their_own_numbers() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(START_MS));

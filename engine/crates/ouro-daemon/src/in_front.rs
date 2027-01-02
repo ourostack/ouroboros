@@ -314,29 +314,32 @@ fn is_opened(key: &str, file: &Value, shown: &[Shown<'_>]) -> bool {
         paths.extend(path.and_then(|(_, path)| path.strip_suffix(']')));
     }
     paths.retain(|path| !path.is_empty());
-    let calls = shown.iter().flat_map(|m| &m.calls);
-    let ids: HashSet<_> = calls
-        .filter(|(_, name, input)| {
-            *name == "read_file"
-                && input["path"]
-                    .as_str()
-                    .is_some_and(|path| paths.contains(&path))
-        })
-        .map(|(id, _, _)| *id)
-        .collect();
     let mut total = None;
     let mut read = HashSet::new();
-    for (_, content) in shown
-        .iter()
-        .flat_map(|m| &m.answered)
-        .filter(|(id, _)| ids.contains(id))
-    {
-        if let Some((start, end, lines)) = file_range(content) {
-            if total.is_some_and(|total| total != lines) {
-                return false;
+    for (at, message) in shown.iter().enumerate() {
+        for (id, content) in &message.answered {
+            let call = shown[..at]
+                .iter()
+                .rev()
+                .flat_map(|message| message.calls.iter().rev())
+                .find(|(call, _, _)| call == id);
+            let Some((_, name, input)) = call else {
+                continue;
+            };
+            if *name != "read_file"
+                || !input["path"]
+                    .as_str()
+                    .is_some_and(|path| paths.contains(&path))
+            {
+                continue;
             }
-            total = Some(lines);
-            read.extend(start..=end);
+            if let Some((start, end, lines)) = file_range(content) {
+                if total.is_some_and(|total| total != lines) {
+                    return false;
+                }
+                total = Some(lines);
+                read.extend(start..=end);
+            }
         }
     }
     total.is_some_and(|total| (1..=total).all(|line| read.contains(&line)))
@@ -523,6 +526,33 @@ mod tests {
                 first_part,
                 second,
                 second_part
+            ]
+        ));
+        let wrong = Message::assistant(vec![ContentBlock::tool_use(
+            "c",
+            "read_file",
+            json!({"path": "/kept/2.pdf"}),
+        )]);
+        let wrong_result = done(false);
+        let failed = done(true);
+        assert!(!holds(
+            &sent,
+            &[
+                only(&text),
+                wrong.clone(),
+                wrong_result.clone(),
+                opens("/kept/1.pdf"),
+                failed
+            ]
+        ));
+        assert!(holds(
+            &sent,
+            &[
+                only(&text),
+                wrong,
+                wrong_result,
+                opens("/kept/1.pdf"),
+                done(false)
             ]
         ));
         let heard = "voice note (machine transcript; may mishear words): four";
