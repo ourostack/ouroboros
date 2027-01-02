@@ -277,6 +277,7 @@ pub fn paused_mid_write(rig: &Rig, at_ms: u64, work: impl FnOnce() + Send) {
 
 pub fn config(dir: &std::path::Path) -> HostConfig {
     let mut c = HostConfig::new("testagent", MediaPolicy::new(&dir.join("staging")));
+    c.numbers_in_order = true;
     c.senses = vec![
         SenseBinding::new(
             "chat",

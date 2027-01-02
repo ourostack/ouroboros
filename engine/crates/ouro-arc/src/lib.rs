@@ -87,11 +87,11 @@ pub use journals::{
 pub use machine::UNKNOWN_MACHINE;
 pub use machine_work::{LEFT_ELSEWHERE, MachineWork, WatchWork};
 pub use now::{
-    Answer, Mark, Moment, MomentKind, RunningInbound, Span, UNIFIED_THREAD_TRANSPORTS,
-    UnconfirmedSend,
+    Answer, Mark, Moment, MomentKind, RunningInbound, SAID_SQL, Span, UNIFIED_THREAD_TRANSPORTS,
+    UnconfirmedSend, hide_numbers, without_number,
 };
 pub use owed::{
-    HEARD_BY_EVERY_COPY, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
+    ALONE, HEARD_BY_EVERY_COPY, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
     SIDE_TURN_PREFIX, answered_sql, answers,
 };
 pub use pause::{pause_beside_db, save_pause_beside_db};

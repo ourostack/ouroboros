@@ -2799,11 +2799,20 @@ fn live_turn(
 
 /// What a turn's outcome prints: its status and reply, or why it ended early.
 fn turn_text(out: &OutcomeBuilder, r: &Value) -> String {
-    let status = r["status"].as_str().unwrap_or("completed");
-    let reply = || format!("{status}: {}", r["text"].as_str().unwrap_or(""));
     out.error
         .as_ref()
-        .map_or_else(reply, |e| error_line(TOOL_NAME, e))
+        .map_or_else(|| turn_summary(r), |e| error_line(TOOL_NAME, e))
+}
+
+/// How a turn ended and what it said, and after a decision what became of the call it was about.
+fn turn_summary(r: &Value) -> String {
+    let status = r["status"].as_str().unwrap_or("completed");
+    let call = match r["call_ran"].as_bool() {
+        Some(true) => " (the call ran)",
+        Some(false) => " (the call didn't run)",
+        None => "",
+    };
+    format!("{status}{call}: {}", r["text"].as_str().unwrap_or(""))
 }
 
 /// A turn's outcome, a failure when it ended early. Its follow-up commands name the bundle, so
@@ -2841,7 +2850,7 @@ fn turn_outcome(action: &str, root: &Path, session: &str, r: &Value) -> OutcomeB
         out.data = Some(r.clone());
         return out;
     }
-    let mut out = OutcomeBuilder::done(action, format!("{status}: {text}"));
+    let mut out = OutcomeBuilder::done(action, turn_summary(r));
     out.target = Some(AxRef {
         kind: "conversation".into(),
         id: session.into(),
@@ -9999,6 +10008,19 @@ pub(crate) mod tests {
             let out = turn_outcome("run-turn", Path::new("/a.ouro"), "desk", &ended);
             assert_eq!(out.error.as_ref().unwrap().problem, says);
             assert!(turn_text(&out, &ended).contains(says));
+        }
+    }
+
+    #[test]
+    fn a_decision_says_whether_the_call_ran() {
+        for (ran, says) in [
+            (json!(true), "completed (the call ran): hi"),
+            (json!(false), "completed (the call didn't run): hi"),
+            (json!(null), "completed: hi"),
+        ] {
+            let done = json!({"status": "completed", "text": "hi", "call_ran": ran});
+            let out = turn_outcome("approvals", Path::new("/a.ouro"), "desk", &done);
+            assert_eq!(turn_text(&out, &done), says);
         }
     }
 

@@ -277,6 +277,8 @@ struct Steering {
     read_news: bool,
     /// Whether the turn has read nothing that a person wrote for it to answer.
     unasked: bool,
+    /// Whether words that bear on what the turn resumes with can't be shown to it.
+    misses_words: bool,
 }
 
 impl Steering {
@@ -1767,6 +1769,16 @@ impl CancelToken {
         );
     }
 
+    /// Says that something written since the request this turn resumes with can't be shown to it,
+    /// so a yes to that request isn't used.
+    pub fn miss_words(&self) {
+        self.steering().misses_words = true;
+    }
+
+    pub fn misses_words(&self) -> bool {
+        self.steering().misses_words
+    }
+
     /// Says that the turn opened with something another of the agent's sessions brought.
     pub fn opens_with_news(&self) {
         self.steering().read_news = true;
@@ -1955,7 +1967,7 @@ impl CancelToken {
 
     /// The step must show live guidance to its news reader before it knows
     /// whether that read will succeed. Keep the original queue for recovery.
-    pub(crate) fn preview_guidance(&self) -> (usize, usize, Vec<ContentBlock>) {
+    pub fn preview_guidance(&self) -> (usize, usize, Vec<ContentBlock>) {
         let steering = self.steering();
         let mut blocks = Vec::new();
         for piece in &steering.queued {

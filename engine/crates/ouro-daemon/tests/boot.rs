@@ -768,6 +768,107 @@ fn check_approval_clock(cut_off: bool, overflow: bool) {
     assert_eq!(step.matches("local_time:").count(), 1);
 }
 
+fn answer_to(approval: &Value, approved: bool) -> ApprovalAnswer {
+    ApprovalAnswer {
+        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+        digest: approval["digest"].as_str().unwrap().into(),
+        approved,
+        actor_trust: Trust::Family,
+    }
+}
+
+/// A guest reads what people said in the chat, but not the call it led to or that it waits.
+fn assert_not_told_of_the_call(heard: &str) {
+    for private in ["Waiting for approval", "called `wire_money`", "tool_use"] {
+        assert!(!heard.contains(private), "{heard}");
+    }
+}
+
+#[test]
+fn an_approval_answered_after_another_message_still_settles_its_call_once() {
+    for approved in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = synthetic_bundle(dir.path(), &agent(json!({})));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let d = Daemon::open(&root)
+            .unwrap()
+            .with_tools(Box::new(Danger(ran.clone())));
+        let mut req = TurnRequest::new("s3", r#"/tool wire_money {"amount":5}"#);
+        req.trust = Trust::Family;
+        let approval = d.run_turn(&req, &SyntheticModel).unwrap().approval.unwrap();
+
+        let model = Heard(Mutex::new(String::new()));
+        let mut meanwhile = TurnRequest::new("s3", "is it raining?");
+        meanwhile.trust = Trust::Family;
+        let reply = d.run_turn(&meanwhile, &model).unwrap();
+        assert_eq!(reply.status, "completed");
+        let heard = model.0.lock().unwrap().clone();
+        assert!(
+            heard.contains("Waiting for approval: the `wire_money` call"),
+            "{heard}"
+        );
+        let mut guest = TurnRequest::new("s3", "anything new?");
+        guest.trust = Trust::Acquaintance;
+        d.run_turn(&guest, &model).unwrap();
+        let heard = model.0.lock().unwrap().clone();
+        assert_not_told_of_the_call(&heard);
+
+        let answer = answer_to(&approval, approved);
+        assert!(d.resume(&req, &answer, &Stopped).is_err());
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "a stopped turn runs nothing");
+        let done = d.resume(&req, &answer, &model).unwrap();
+        assert_eq!(done.status, "completed");
+        assert_eq!(ran.load(Ordering::SeqCst), usize::from(approved));
+        let heard = model.0.lock().unwrap().clone();
+        assert!(heard.contains("is it raining?"), "{heard}");
+        assert!(d.resume(&req, &answer, &model).is_err(), "single use");
+        assert_eq!(ran.load(Ordering::SeqCst), usize::from(approved));
+
+        // The moved step still belongs to the trust that asked for it.
+        d.run_turn(&guest, &model).unwrap();
+        let heard = model.0.lock().unwrap().clone();
+        assert_not_told_of_the_call(&heard);
+        d.run_turn(&meanwhile, &model).unwrap();
+        let heard: Vec<Value> = serde_json::from_str(&model.0.lock().unwrap()).unwrap();
+        let last = heard.last().unwrap().to_string();
+        assert!(!last.contains("Waiting for approval"), "{last}");
+    }
+}
+
+#[test]
+fn two_calls_waiting_in_one_session_are_answered_in_either_order() {
+    for order in [[0, 1], [1, 0]] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = synthetic_bundle(dir.path(), &agent(json!({})));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let d = Daemon::open(&root)
+            .unwrap()
+            .with_tools(Box::new(Danger(ran.clone())));
+        let asks = [5, 7].map(|amount| {
+            let text = format!(r#"/tool wire_money {{"amount":{amount}}}"#);
+            let req = TurnRequest::new("s3", &text);
+            let approval = d.run_turn(&req, &SyntheticModel).unwrap().approval.unwrap();
+            (req, answer_to(&approval, true))
+        });
+        for (done, i) in order.into_iter().enumerate() {
+            let (req, answer) = &asks[i];
+            let model = Heard(Mutex::new(String::new()));
+            let report = d.resume(req, answer, &model).unwrap();
+            assert_eq!(report.status, "completed", "{order:?}");
+            // It goes on knowing whether the other call still waits.
+            let heard: Vec<Value> = serde_json::from_str(&model.0.lock().unwrap()).unwrap();
+            let last = heard.last().unwrap().to_string();
+            assert_eq!(last.contains("Waiting for approval"), done == 0, "{last}");
+            let mut guest = TurnRequest::new("s3", "anything new?");
+            guest.trust = Trust::Acquaintance;
+            d.run_turn(&guest, &model).unwrap();
+            let heard = model.0.lock().unwrap().clone();
+            assert_not_told_of_the_call(&heard);
+            assert_eq!(ran.load(Ordering::SeqCst), done + 1, "{order:?}");
+        }
+    }
+}
+
 /// The model of a turn stopped while it waited to start.
 struct Stopped;
 
@@ -780,7 +881,21 @@ impl ModelExecutor for Stopped {
     }
 }
 
-/// Keeps the messages of the last request.
+/// What an approved turn is asked when the conversation went on before the yes.
+pub(crate) fn is_still_asked(req: &ModelRequest) -> bool {
+    let last = req.messages.last().map(Message::text).unwrap_or_default();
+    last.contains("RUN: ") && last.contains("STOP: ")
+}
+
+fn says(text: &str, stop: StopReason) -> Result<ModelStream, ModelError> {
+    let events = vec![
+        Ok(ModelEvent::TextDelta(text.into())),
+        Ok(ModelEvent::Stop(stop)),
+    ];
+    Ok(Box::new(events.into_iter()))
+}
+
+/// Keeps the messages of the last request, and lets every approved call still go.
 struct Heard(Mutex<String>);
 
 impl ModelExecutor for Heard {
@@ -790,8 +905,588 @@ impl ModelExecutor for Heard {
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         *self.0.lock().unwrap() = serde_json::to_string(&req.messages).unwrap();
+        if is_still_asked(req) {
+            return says("RUN", StopReason::EndTurn);
+        }
         SyntheticModel.complete(req, cancel)
     }
+}
+
+/// Answers whether an approved call still goes with `says`, and keeps every request.
+struct Asked {
+    says: &'static str,
+    stop: StopReason,
+    /// Somebody writes this in the chat while it is asked the first time.
+    meanwhile: Mutex<Option<(CancelToken, &'static str)>>,
+    /// Happens while it is asked the first time.
+    then: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Whether the first question has more in it than the model takes.
+    too_long: Mutex<bool>,
+    questions: Mutex<Vec<String>>,
+    last: Mutex<String>,
+}
+
+impl Asked {
+    fn with(says: &'static str) -> Self {
+        Self {
+            says,
+            stop: StopReason::EndTurn,
+            meanwhile: Mutex::new(None),
+            then: Mutex::new(None),
+            too_long: Mutex::new(false),
+            questions: Mutex::default(),
+            last: Mutex::default(),
+        }
+    }
+}
+
+impl ModelExecutor for Asked {
+    fn complete(
+        &self,
+        req: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let sent = serde_json::to_string(&req.messages).unwrap();
+        if is_still_asked(req) {
+            self.questions.lock().unwrap().push(sent);
+            if std::mem::take(&mut *self.too_long.lock().unwrap()) {
+                return Err(ModelError::ContextOverflow("too long".into()));
+            }
+            if let Some((chat, words)) = self.meanwhile.lock().unwrap().take() {
+                chat.steer(words);
+            }
+            if let Some(then) = self.then.lock().unwrap().take() {
+                then();
+            }
+            return match self.says {
+                "" => Err(ModelError::Refused("policy".to_string().into())),
+                "outage" => Err(ModelError::Unavailable("the line is down".into())),
+                text => says(text, self.stop.clone()),
+            };
+        }
+        *self.last.lock().unwrap() = sent;
+        SyntheticModel.complete(req, cancel)
+    }
+}
+
+/// An agent asked to wire 5, and then told something else in the same chat.
+fn asked_to_wire(
+    dir: &Path,
+    since: Option<&str>,
+) -> (Daemon, TurnRequest, ApprovalAnswer, Arc<AtomicUsize>) {
+    let root = synthetic_bundle(
+        dir,
+        &agent(json!({"context": {"maxTokens": 20_000, "contextMargin": 20}})),
+    );
+    let ran = Arc::new(AtomicUsize::new(0));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_tools(Box::new(Danger(ran.clone())));
+    let mut req = TurnRequest::new("s3", r#"/tool wire_money {"amount":5}"#);
+    req.trust = Trust::Family;
+    let approval = d.run_turn(&req, &SyntheticModel).unwrap().approval.unwrap();
+    if let Some(since) = since {
+        let mut since = TurnRequest::new("s3", since);
+        since.trust = Trust::Family;
+        d.run_turn(&since, &SyntheticModel).unwrap();
+    }
+    (d, req, answer_to(&approval, true), ran)
+}
+
+#[test]
+fn an_approved_call_runs_after_other_talk_only_when_the_turn_says_exactly_that_it_still_goes() {
+    for (says, runs) in [
+        ("RUN", true),
+        ("\nRUN\n", true),
+        ("STOP", false),
+        ("RUN.", false),
+        ("run", false),
+        ("RUN, they only changed the subject", false),
+        // The model refuses the question.
+        ("", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, req, yes, ran) = asked_to_wire(dir.path(), Some("only if it is under 4"));
+        let model = Asked::with(says);
+        let done = d.resume(&req, &yes, &model).unwrap();
+        assert_eq!(done.status, "completed", "{says:?}");
+        assert_eq!(ran.load(Ordering::SeqCst), usize::from(runs), "{says:?}");
+        let questions = model.questions.lock().unwrap();
+        let [question] = &questions[..] else {
+            panic!("asked {} times", questions.len());
+        };
+        for told in ["only if it is under 4", "wire_money", "amount"] {
+            assert!(question.contains(told), "{question}");
+        }
+        // The turn goes on with what became of it, and isn't shown the question again.
+        let last = model.last.lock().unwrap();
+        assert!(!last.contains("STOP: "), "{last}");
+        assert_eq!(last.contains("they approved it"), !runs, "{last}");
+        assert!(!last.contains("denied"), "{last}");
+        drop(last);
+        assert!(d.resume(&req, &yes, &model).is_err(), "single use");
+        assert_eq!(ran.load(Ordering::SeqCst), usize::from(runs));
+    }
+}
+
+#[test]
+fn a_cut_off_answer_never_lets_an_approved_call_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, req, yes, ran) = asked_to_wire(dir.path(), Some("only if it is under 4"));
+    let model = Asked {
+        stop: StopReason::MaxTokens,
+        ..Asked::with("RUN")
+    };
+    d.resume(&req, &yes, &model).unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_approved_call_runs_at_once_when_nothing_was_said_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, req, yes, ran) = asked_to_wire(dir.path(), None);
+    let model = Asked::with("STOP");
+    d.resume(&req, &yes, &model).unwrap();
+    assert!(model.questions.lock().unwrap().is_empty());
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+/// The chat's history takes no note while a call waits there.
+#[test]
+fn what_another_session_told_the_chat_is_read_before_an_approved_call_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, req, yes, ran) = asked_to_wire(dir.path(), None);
+    let recorder = d.outbound_recorder("steer_session");
+    recorder.note("s3", "cli:helper", "1", "The shop has closed.", 1_000);
+    assert!(d.resume(&req, &yes, &Asked::with("outage")).is_err());
+    let model = Asked::with("STOP");
+    d.resume(&req, &yes, &model).unwrap();
+    let questions = model.questions.lock().unwrap();
+    assert_eq!(questions.len(), 1);
+    assert!(questions[0].contains("The shop has closed."));
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    let last = model.last.lock().unwrap();
+    assert_eq!(last.matches("The shop has closed.").count(), 1, "{last}");
+    drop(last);
+
+    let next = Asked::with("");
+    let mut later = TurnRequest::new("s3", "hello again");
+    later.trust = Trust::Family;
+    d.run_turn(&later, &next).unwrap();
+    let last = next.last.lock().unwrap();
+    assert_eq!(last.matches("The shop has closed.").count(), 1, "{last}");
+}
+
+#[test]
+fn an_outage_while_it_is_asked_leaves_the_approval_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, req, yes, ran) = asked_to_wire(dir.path(), Some("nice weather"));
+    assert!(d.resume(&req, &yes, &Asked::with("outage")).is_err());
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    d.resume(&req, &yes, &Asked::with("RUN")).unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+/// Refuses, or fails on, whatever is said to it.
+struct Cannot(bool);
+
+impl ModelExecutor for Cannot {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        Err(match self.0 {
+            true => ModelError::Refused("policy".to_string().into()),
+            false => ModelError::InvalidRequest("HTTP 400".into()),
+        })
+    }
+}
+
+fn says_to(d: &Daemon, key: &str, words: &str, model: &dyn ModelExecutor) {
+    let mut since = TurnRequest::new("s3", words);
+    since.trust = Trust::Family;
+    since.inbound_key = Some(key.into());
+    let _ = d.run_turn(&since, model);
+}
+
+#[test]
+fn an_approved_call_never_runs_past_words_that_a_model_refused() {
+    for harmless_too in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, req, yes, ran) = asked_to_wire(dir.path(), None);
+        says_to(&d, "terms", "only if it is under 4", &Cannot(true));
+        if harmless_too {
+            says_to(&d, "weather", "nice weather", &SyntheticModel);
+        }
+        let model = Asked::with("RUN");
+        let done = d.resume(&req, &yes, &model).unwrap();
+        assert_eq!((&*done.status, done.call_ran), ("completed", Some(false)));
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        assert!(model.questions.lock().unwrap().is_empty(), "nothing to ask");
+        let last = model.last.lock().unwrap();
+        assert!(last.contains("can't be read"), "{last}");
+        assert!(!last.contains("only if it is under 4"), "{last}");
+        drop(last);
+        assert!(d.resume(&req, &yes, &model).is_err(), "single use");
+    }
+}
+
+#[test]
+fn words_refused_before_the_request_hold_nothing_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, mut req, yes, ran) = asked_to_wire(dir.path(), None);
+    let no = ApprovalAnswer {
+        approved: false,
+        ..yes
+    };
+    d.resume(&req, &no, &SyntheticModel).unwrap();
+    says_to(&d, "terms", "something else", &Cannot(true));
+    req.inbound_key = Some("again".into());
+    let approval = d.run_turn(&req, &SyntheticModel).unwrap().approval.unwrap();
+    says_to(&d, "weather", "nice weather", &SyntheticModel);
+    d.resume(&req, &answer_to(&approval, true), &Asked::with("RUN"))
+        .unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+/// Asks for the same call once more when it goes on, and then says that it's done.
+struct AsksAgain(AtomicUsize);
+
+impl ModelExecutor for AsksAgain {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+            return says("It's done.", StopReason::EndTurn);
+        }
+        let call = ContentBlock::tool_use("again", "wire_money", json!({"amount": 5}));
+        let events = vec![
+            Ok(ModelEvent::Block(call)),
+            Ok(ModelEvent::Stop(StopReason::ToolUse)),
+        ];
+        Ok(Box::new(events.into_iter()))
+    }
+}
+
+#[test]
+fn a_yes_to_a_later_request_of_the_same_turn_counts_only_what_was_refused_since_that_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, req, yes, ran) = asked_to_wire(dir.path(), None);
+    says_to(&d, "terms", "only if it is under 4", &Cannot(true));
+    let model = AsksAgain(AtomicUsize::new(0));
+    let asked = d.resume(&req, &yes, &model).unwrap().approval.unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    d.resume(&req, &answer_to(&asked, true), &model).unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+/// A yes that is given on the machine itself doesn't pass through the chat's own turn.
+#[test]
+fn a_yes_given_elsewhere_never_runs_past_what_the_chat_could_not_read() {
+    const AT: u64 = 1_800_000_000_000;
+    for (became, chat, asked_about, runs) in [
+        ("answered", "room", true, true),
+        ("answered, then trimmed", "room", false, false),
+        ("answered with a number", "room", false, true),
+        ("answered another request", "room", false, true),
+        ("answered by somebody else", "room", false, false),
+        ("answered by somebody else's button", "room", false, false),
+        ("answered", "other-room", false, true),
+        ("answered in a thread", "room", true, true),
+        ("refused", "room", false, false),
+        ("refused", "other-room", false, true),
+        ("read again", "room", true, true),
+        ("refused by another copy", "room", false, false),
+        ("failed", "room", true, true),
+        ("failed with a file", "room", false, false),
+        ("waiting", "room", true, true),
+        ("failed news", "room", false, true),
+        ("failed, then answered", "room", true, true),
+        ("answered for its first words", "room", true, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = synthetic_bundle(dir.path(), &agent(json!({})));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let clock = Arc::new(ManualClock::new(AT));
+        let d = Daemon::open(&root)
+            .unwrap()
+            .with_clock(clock.clone())
+            .with_tools(Box::new(Danger(ran.clone())));
+        // Only here is a thread a session of its own.
+        let sense = match became {
+            "answered in a thread" => "teams",
+            _ => "imessage",
+        };
+        let room = format!("{sense}:room");
+        let mut req = TurnRequest::new(&room, r#"/tool wire_money {"amount":5}"#);
+        req.trust = Trust::Family;
+        req.transport = Some(sense.into());
+        let arc = d.arc_store().unwrap();
+        if became.starts_with("answered by somebody else") {
+            let asks = json!({"sense_id": sense, "params": {"transport": sense,
+                "conversation_id": "room", "sender_external_id": "sam@example.com"}});
+            let event = ouro_arc::InboundEvent {
+                transport: sense,
+                idempotency_key: "asks",
+                payload: &asks,
+            };
+            arc.record_inbound(&event, AT).unwrap();
+            req.inbound_key = Some("asks".into());
+        }
+        let asked = d.run_turn(&req, &SyntheticModel).unwrap().approval.unwrap();
+        clock.advance(1_000);
+        let writes = |key: &str| {
+            let words = match became {
+                "answered with a number" => "no 1234",
+                "answered another request" => "3000",
+                "answered by somebody else" => "deny 3001",
+                _ => "nice weather",
+            };
+            let files = match became {
+                "failed with a file" => json!([{"handle": "attachment:imessage:1",
+                    "mime": "image/png", "bytes": 3, "name": "terms.png"}]),
+                _ => json!([]),
+            };
+            let thread = (became == "answered in a thread").then_some("t1");
+            let meta = match became {
+                "failed news" => json!({ouro_sense_host::relay::RELAY_META: {}}),
+                _ => json!({}),
+            };
+            let block = match became {
+                "answered by somebody else's button" => json!({"kind": "approval_answer",
+                    "request_id": "r", "digest": "d", "decision": "denied"}),
+                _ => json!({"kind": "text", "text": words}),
+            };
+            let payload = json!({"sense_id": sense, "params": {"transport": sense,
+                "conversation_id": chat, "sender_external_id": "robin@example.com",
+                "idempotency_key": key, "sent_at": AT + 1_000, "thread_id": thread,
+                "content_blocks": [block], "attachments": files,
+                "transport_meta": meta}});
+            let event = ouro_arc::InboundEvent {
+                transport: sense,
+                idempotency_key: key,
+                payload: &payload,
+            };
+            arc.record_inbound(&event, AT + 1_000).unwrap();
+            arc.begin_turn(key, 3, AT + 1_000).unwrap();
+        };
+        writes("terms");
+        match became {
+            "waiting" => {}
+            _ if became.starts_with("answered") && !became.ends_with("words") => {
+                arc.complete_turn("terms").unwrap();
+            }
+            "refused by another copy" => {
+                arc.complete_turn("terms").unwrap();
+                let refusal = ouro_arc::Refusal {
+                    key: "terms".into(),
+                    chat: room.clone(),
+                    ids: Vec::new(),
+                    at_ms: AT + 1_000,
+                };
+                arc.learn_refusals(&[refusal]).unwrap();
+            }
+            "failed" | "failed with a file" | "failed news" => {
+                arc.fail_turn("terms", "away", 0).unwrap();
+            }
+            "answered for its first words" => {
+                arc.note_cut("terms", &["terms".into()], AT + 1_000)
+                    .unwrap();
+                arc.complete_turn("terms").unwrap();
+                arc.settle_owed("terms", AT + 2_000).unwrap();
+            }
+            "failed, then answered" => {
+                arc.fail_turn("terms", "away", 0).unwrap();
+                arc.settle_owed("terms", AT + 2_000).unwrap();
+            }
+            _ => arc
+                .refuse_turn(
+                    "terms",
+                    "policy",
+                    None,
+                    &[],
+                    &Default::default(),
+                    AT + 1_000,
+                )
+                .unwrap(),
+        }
+        if became == "answered another request" {
+            arc.save_side_effect_payload("decisions:turn:terms", &json!({}))
+                .unwrap();
+        }
+        if became == "read again" {
+            writes("terms#alone");
+            arc.complete_turn("terms#alone").unwrap();
+        }
+        // What the chat's own turn read of it, as it is kept.
+        let opening = match became {
+            "answered" if chat == "room" => Some(("terms", "nice weather")),
+            "read again" => Some(("terms#alone", "nice weather")),
+            "failed, then answered" => Some(("owed:1", "They wrote:\n  > nice weather")),
+            _ => None,
+        };
+        if let Some((key, text)) = opening {
+            let said = json!({"id": format!("{}{key}", ouro_core::effort::TURN_MARK),
+                "role": "user", "content": [{"type": "text", "text": text}]});
+            let store = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+            let add = "UPDATE runtime_blobs SET body = json_insert(body, '$[#]', json(?1)) \
+                       WHERE key LIKE '%:imessage:room'";
+            assert_eq!(store.execute(add, [said.to_string()]).unwrap(), 1);
+        }
+        let model = Asked::with("RUN");
+        d.resume(&req, &answer_to(&asked, true), &model).unwrap();
+        let case = format!("{became} in {chat}");
+        let questions = model.questions.lock().unwrap();
+        assert_eq!(questions.len(), usize::from(asked_about), "{case}");
+        assert_eq!(ran.load(Ordering::SeqCst), usize::from(runs), "{case}");
+    }
+}
+
+#[test]
+fn words_that_only_failed_are_shown_whole_before_an_approved_call_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, req, yes, ran) = asked_to_wire(dir.path(), None);
+    let words = format!("{} only if it is under 4", "a long story ".repeat(60));
+    says_to(&d, "terms", &words, &Cannot(false));
+    let model = Asked::with("STOP");
+    d.resume(&req, &yes, &model).unwrap();
+    let questions = model.questions.lock().unwrap();
+    assert_eq!(questions.len(), 1);
+    assert!(questions[0].contains(&words), "{}", questions[0]);
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+}
+
+/// A long chat loses its oldest messages, and what was said since the request goes only after it.
+#[test]
+fn an_approved_call_never_runs_past_words_that_left_a_long_chat() {
+    for (since, asked, runs) in [(1, 1, 1), (40, 0, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, req, yes, ran) = asked_to_wire(dir.path(), Some("only if it is under 4"));
+        for n in 0..since {
+            let talk = format!("{n} {}", "the harbour was lovely ".repeat(200));
+            says_to(&d, &format!("talk-{n}"), &talk, &SyntheticModel);
+        }
+        let store = d.arc_store().unwrap();
+        let kept = store.session_history_blob("s3").unwrap().unwrap();
+        assert_eq!(kept.contains("under 4"), runs == 1, "{since}");
+        let model = Asked::with("RUN");
+        let done = d.resume(&req, &yes, &model).unwrap();
+        assert_eq!(done.status, "completed");
+        assert_eq!(model.questions.lock().unwrap().len(), asked, "{since}");
+        assert_eq!(ran.load(Ordering::SeqCst), runs, "{since}");
+        if runs == 0 {
+            let last = model.last.lock().unwrap();
+            assert!(last.contains("can't be read"), "{last}");
+        }
+    }
+}
+
+/// The driver's case: the request and the limit left, and a short exchange came after them.
+#[test]
+fn an_approved_call_never_runs_on_a_short_exchange_after_words_that_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, req, yes, ran) = asked_to_wire(dir.path(), Some("only if it is under 4"));
+    for n in 0..40 {
+        let talk = format!("{n} {}", "the harbour was lovely ".repeat(200));
+        says_to(&d, &format!("talk-{n}"), &talk, &SyntheticModel);
+    }
+    says_to(&d, "short", "how was lunch?", &SyntheticModel);
+    d.resume(&req, &yes, &Asked::with("RUN")).unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+}
+
+/// The question itself can be too long for the model, which then is sent less of the chat. Only the
+/// start of the turn that asked would keep the rest, and here that left before.
+#[test]
+fn an_approved_call_never_runs_past_words_that_left_as_it_was_asked() {
+    for too_long in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, req, yes, ran) = asked_to_wire(dir.path(), Some("only if it is under 4"));
+        let talk = "the harbour was lovely ".repeat(200);
+        says_to(&d, "talk", &talk, &SyntheticModel);
+        let store = rusqlite::Connection::open(ouro_arc::bundle_db_path(
+            &dir.path().join("synthetic.ouro"),
+        ));
+        let cut = "UPDATE runtime_blobs SET body = json_remove(body, '$[0]') \
+                   WHERE key LIKE '%:s3' AND json_extract(body, '$[1].role') = 'assistant'";
+        assert_eq!(store.unwrap().execute(cut, []).unwrap(), 1);
+        let model = Asked::with("RUN");
+        *model.too_long.lock().unwrap() = too_long;
+        d.resume(&req, &yes, &model).unwrap();
+        let questions = model.questions.lock().unwrap();
+        assert_eq!(questions.last().unwrap().contains("under 4"), !too_long);
+        assert_eq!(ran.load(Ordering::SeqCst), usize::from(!too_long));
+    }
+}
+
+/// Writes `words` in the chat of [`asked_to_wire`], whose turn hasn't started.
+fn waits_in(store: &ouro_arc::ArcStore, key: &str, words: &str) {
+    let mut since = TurnRequest::new("s3", words);
+    since.inbound_key = Some(key.into());
+    let event = ouro_arc::InboundEvent {
+        transport: "cli",
+        idempotency_key: key,
+        payload: &serde_json::to_value(&since).unwrap(),
+    };
+    let now = ouro_core::Clock::now_ms(&ouro_core::SystemClock);
+    store.record_inbound(&event, now).unwrap();
+}
+
+/// The yes and the words can both wait for the chat, and the yes can get it first.
+#[test]
+fn words_whose_turn_still_waits_are_shown_before_an_approved_call_goes() {
+    for while_asked in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let first = while_asked.then_some("how was lunch?");
+        let (d, req, yes, ran) = asked_to_wire(dir.path(), first);
+        let model = Asked::with("RUN");
+        let store = d.arc_store().unwrap();
+        let write = move || waits_in(&store, "terms", "only if it is under 4");
+        if while_asked {
+            *model.then.lock().unwrap() = Some(Box::new(write));
+        } else {
+            write();
+        }
+        d.resume(&req, &yes, &model).unwrap();
+        let questions = model.questions.lock().unwrap();
+        assert_eq!(questions.len(), 1 + usize::from(while_asked));
+        let last = questions.last().unwrap();
+        assert_eq!(last.matches("under 4").count(), 1, "{last}");
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn what_is_said_while_it_is_asked_is_read_before_an_approved_call_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, req, yes, ran) = asked_to_wire(dir.path(), None);
+    let chat = CancelToken::new();
+    chat.steer("how was lunch?");
+    let model = Asked::with("RUN");
+    *model.meanwhile.lock().unwrap() = Some((chat.clone(), "only if it is under 4"));
+    d.resume_with_cancel(&req, &yes, &model, chat).unwrap();
+    let questions = model.questions.lock().unwrap();
+    let [first, second] = &questions[..] else {
+        panic!("asked {} times", questions.len());
+    };
+    assert!(
+        first.contains("lunch") && !first.contains("under 4"),
+        "{first}"
+    );
+    assert!(
+        second.contains("lunch") && second.contains("under 4"),
+        "{second}"
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    // The turn itself still hears both.
+    let last = model.last.lock().unwrap();
+    assert!(last.contains("lunch") && last.contains("under 4"), "{last}");
+}
+
+#[test]
+fn a_no_after_other_talk_is_never_asked_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, req, mut answer, ran) = asked_to_wire(dir.path(), Some("leave it"));
+    answer.approved = false;
+    let model = Asked::with("RUN");
+    d.resume(&req, &answer, &model).unwrap();
+    assert!(model.questions.lock().unwrap().is_empty());
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -1063,13 +1758,10 @@ fn check_approval_guidance(requester: Trust) {
     d.run_turn(&next, &model).unwrap();
     let heard = model.0.lock().unwrap();
     let tail = heard.find("tool_result").unwrap();
-    assert_eq!(
-        heard[tail..]
-            .matches("the invoice was already paid")
-            .count(),
-        1,
-        "{heard}"
-    );
+    let paid: Vec<_> = heard
+        .match_indices("the invoice was already paid")
+        .collect();
+    assert!(paid.len() == 1 && paid[0].0 < tail, "{heard}");
 }
 
 #[test]

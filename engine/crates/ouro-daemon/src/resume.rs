@@ -10,13 +10,13 @@ use crate::recent_exchange::evidence_of;
 use crate::{Delivered, TurnRequest, declined, deliveries, hands::tools};
 use ouro_arc::ArcStore;
 use ouro_core::message::cut_off_call;
-use ouro_core::policy::ApprovalCheckpoint;
+use ouro_core::policy::{ApprovalCheckpoint, ApprovalStage};
 use ouro_core::turn::{
     EXPIRED_TOOL_RESULT_PREFIX, GO_ON, HOOK_BLOCKED_TOOL_RESULT_PREFIX,
     INTERRUPTED_TOOL_RESULT_PREFIX, LET_GO, SKIPPED_TOOL_RESULT_PREFIX,
 };
-use ouro_core::{ContentBlock, Message, Role};
-use ouro_mind::prompt::turn_context_of;
+use ouro_core::{ContentBlock, Message, Role, Trust};
+use ouro_mind::prompt::{attach_turn_context, render_turn_context, turn_context_of};
 use ouro_sense_host::relay;
 
 /// The result of a call that was running when its turn was cut off, with no receipt to say how
@@ -61,6 +61,7 @@ const NOTE_MARK: &str = "note:";
 pub(crate) const REFUSED: &str = "model refused the turn";
 const CLOSED: &str = "You opened this message by its id earlier. What it said isn't kept \
      here, in case a model refuses it. Make the same call to read it again.";
+pub(crate) use ouro_core::effort::ANSWERED_LATER;
 
 /// A refusal can hide a whole span, including messages with no id. Use the full projection
 /// for affected histories and for notes, which have independent receipt rules.
@@ -615,6 +616,126 @@ fn moved(ran_on: Option<&str>, now_on: &str) -> Option<String> {
     ))
 }
 
+/// Where in `history` the step that `waiting` stopped is.
+pub(crate) fn asked_at(history: &[Message], waiting: &ApprovalCheckpoint) -> Option<usize> {
+    let id = waiting.assistant_message_id.as_deref()?;
+    history
+        .iter()
+        .rposition(|m| m.role == Role::Assistant && m.id.as_deref() == Some(id))
+}
+
+/// Other turns can run while a call waits for approval, and a turn only goes on from the end of
+/// its history. So the step that asked moves there once it is answered, behind a note that opens
+/// its turn again, and the turn reads what was said meanwhile. Only the copy in memory changes:
+/// the turn saves it when it takes the answer up, and a crash before that starts over from here.
+/// `trust` is for a turn whose opening is no longer on record. `unsaved` gives what was said in the
+/// chat meanwhile that its history couldn't take yet.
+pub(crate) fn bring_back(
+    history: &mut Vec<Message>,
+    waiting: &ApprovalCheckpoint,
+    trust: Trust,
+    now_ms: u64,
+    unsaved: impl FnOnce(&[Message]) -> Result<Vec<Message>, String>,
+) -> Result<(), String> {
+    let expires = matches!(
+        waiting.stage,
+        ApprovalStage::Pending | ApprovalStage::Expiring { .. }
+    );
+    if expires && now_ms >= waiting.expires_at_ms {
+        // An expired call is settled where it is.
+        return Ok(());
+    }
+    let at = asked_at(history, waiting);
+    let step = match at {
+        Some(at) => {
+            let answered = |m: &Message| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::ToolResult { tool_use_id, .. }
+                        if *tool_use_id == waiting.tool_call.id)
+                })
+            };
+            if history.get(at + 1).is_some_and(answered) {
+                return Ok(());
+            }
+            let unsaved = unsaved(history)?;
+            history.extend(unsaved);
+            if history.len() == at + 1 {
+                return Ok(());
+            }
+            Some(at)
+        }
+        // The checkpoint still holds a step that was never saved, and the turn adds it itself.
+        None if waiting.assistant_message_id.is_some()
+            && waiting.assistant_message.is_some()
+            && matches!(
+                waiting.stage,
+                ApprovalStage::Pending | ApprovalStage::Executing { .. }
+            )
+            && history.last().is_some_and(|m| m.role == Role::Assistant) =>
+        {
+            None
+        }
+        None => return Ok(()),
+    };
+    let opening = step.and_then(|at| {
+        let asked = &history[..=at];
+        asked.get(opened(asked))
+    });
+    let who = opening
+        .and_then(turn_context_of)
+        .and_then(crate::recent_exchange::routing);
+    // The note opens the turn now, so it has to say who reads the reply. A group that a guest has
+    // joined since, or whose opening isn't on record, counts as one with a guest in it.
+    let guest_since = (history.iter().skip(step.map_or(0, |at| at + 1))).any(|m| {
+        crate::recent_exchange::opened_in_group(m)
+            && (opening.is_none() || m.group_all_family != Some(true))
+    });
+    let audience = if guest_since {
+        Some(false)
+    } else {
+        opening.and_then(|m| m.group_all_family)
+    };
+    let note = Message::user_text(format!(
+        "{ANSWERED_LATER} It waits no longer: your step that called `{}` \
+         follows, with what came of it. Go on from there, and mind what was said since you asked.]",
+        waiting.tool_call.name
+    ));
+    let mut note = attach_turn_context(&note, "");
+    let who =
+        who.or_else(|| render_turn_context(&format!("trust: {}", crate::format_trust(trust))));
+    if let Some(who) = who {
+        note.content.insert(0, ContentBlock::text(who));
+    }
+    // Without its own opening it still can't pass for part of the turn that came before the note.
+    note = match opening.and_then(turn_key) {
+        Some(key) => mark(note, key),
+        None => mark(note, &format!("approval:{}", waiting.id)),
+    };
+    note.group_all_family = audience;
+    let step = step.map(|at| history.remove(at));
+    history.push(note);
+    history.extend(step.map(|step| Message {
+        removed: None,
+        ..step
+    }));
+    Ok(())
+}
+
+/// The messages of turn `key` in `history`, wherever it stopped and went on.
+pub(crate) fn own_steps(history: &[Message], key: &str) -> Vec<Message> {
+    let mut own = false;
+    let mut steps = Vec::new();
+    for message in history {
+        if let Some(turn) = turn_key(message) {
+            own = turn == key;
+        }
+        if own {
+            steps.push(message.clone());
+        }
+    }
+    steps
+}
+
 /// Where the turn that `history` ends in opened.
 pub(crate) fn opened(history: &[Message]) -> usize {
     let opening = |m: &Message| turn_key(m).is_some();
@@ -1095,6 +1216,10 @@ mod tests {
         (dir, store)
     }
 
+    fn back(history: &mut Vec<Message>, waiting: &ApprovalCheckpoint, trust: Trust, now: u64) {
+        bring_back(history, waiting, trust, now, |_| Ok(Vec::new())).unwrap();
+    }
+
     #[test]
     fn a_call_that_had_ended_keeps_its_result_when_a_later_one_is_cut_off() {
         let (_dir, store) = store();
@@ -1149,6 +1274,67 @@ mod tests {
             cancel.steer_notes().read,
             ["send:one:line", "send:two:line"]
         );
+    }
+
+    #[test]
+    fn an_answered_step_moves_behind_what_was_said_since_and_keeps_its_turn() {
+        let waiting: ApprovalCheckpoint = serde_json::from_value(json!({
+            "id": "cp", "bundle_id": "b", "session_id": "desk", "nonce": "n", "digest": "d",
+            "tool_call": {"id": "pay", "name": "wire_money", "input": {}},
+            "expires_at_ms": 100, "min_approver_trust": "family", "call_index": 0,
+            "completed": [], "assistant_message_id": "step",
+        }))
+        .unwrap();
+        let sent = json!({"sense": "chat", "conversation_id": "c", "text": "On it"});
+        let asked = vec![
+            opening("pay the invoice", "asked"),
+            call("say", "send_message", sent),
+            Message::user(vec![ContentBlock::tool_result("say", "sent", false)]),
+            call("pay", "wire_money", json!({})).with_id("step"),
+        ];
+
+        let mut last = asked.clone();
+        back(&mut last, &waiting, Trust::Friend, 1);
+        assert_eq!(last, asked, "a step still at the end stays where it is");
+
+        let mut history = asked.clone();
+        history.push(opening("what's the weather", "later"));
+        history.push(Message::assistant_text("Dry."));
+        let mut late = history.clone();
+        back(&mut late, &waiting, Trust::Friend, 100);
+        assert_eq!(late, history, "an expired call is settled where it is");
+
+        back(&mut history, &waiting, Trust::Friend, 1);
+        let ids: Vec<_> = history.iter().map(|m| m.id.as_deref()).collect();
+        assert_eq!(ids.last(), Some(&Some("step")));
+        assert_eq!(ids.iter().filter(|id| **id == Some("step")).count(), 1);
+        let note = &history[history.len() - 2];
+        assert!(note.text().contains(ANSWERED_LATER), "{}", note.text());
+        assert!(note.text().contains("trust: Friend"), "{}", note.text());
+        assert_eq!(turn_key(note), Some("asked"));
+        // What the turn did before it waited is still its own; the later turn's reply isn't.
+        let own = own_steps(&history, "asked");
+        assert_eq!(own.len(), 5);
+        assert_eq!(own[1], asked[1]);
+        assert!(own.iter().all(|m| m.text() != "Dry."));
+
+        // A step whose own opening is gone never passes for the turn that came after it.
+        let mut cut = vec![asked[3].clone(), opening("what's the weather", "later")];
+        back(&mut cut, &waiting, Trust::Family, 1);
+        let note = &cut[cut.len() - 2];
+        assert_eq!(turn_key(note), Some("approval:cp"));
+        assert_eq!(opened(&cut), cut.len() - 2);
+        assert!(note.text().contains("trust: Family"), "{}", note.text());
+        assert_eq!(note.group_all_family, None);
+
+        // In a group it can't be known that everyone there may hear what Family may.
+        let mut later = opening("what's the weather", "later");
+        let context = "time_utc: t\nchat: group (Orchard)\ntrust: Family (saved)";
+        let context = render_turn_context(context).unwrap();
+        later.content.insert(0, ContentBlock::text(context));
+        let mut cut = vec![asked[3].clone(), later];
+        back(&mut cut, &waiting, Trust::Family, 1);
+        assert_eq!(cut[cut.len() - 2].group_all_family, Some(false));
     }
 
     #[test]

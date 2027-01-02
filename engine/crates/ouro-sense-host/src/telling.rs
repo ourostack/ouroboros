@@ -165,7 +165,9 @@ impl Host {
     /// (ourostack/ouroboros#4405), so while one does, the fixed line tells them.
     fn card_waits(&self, ck: &str) -> bool {
         let approvals = lock(&self.inner.approvals);
-        (approvals.get(ck)).is_some_and(|card| card.prompt.expires_at_ms > self.now())
+        approvals
+            .get(ck)
+            .is_some_and(|cards| cards.iter().any(|card| !card.expired(self.now())))
     }
 
     /// Has the agent say why an answer to an approval, given in `text` or on the card itself, can't
