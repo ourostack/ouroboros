@@ -57,6 +57,11 @@ pub enum PreparationPhase {
     History,
     /// Waiting for word of what became of a text an earlier attempt sent.
     EarlierSend,
+    /// Reading the other copies' notes, and what they say of this chat ([`NotesRead`]).
+    Notes,
+    /// Asking what became of sends nobody confirmed.
+    UnconfirmedSends,
+    /// The rest of what the turn is told of.
     Evidence,
     Desk,
     Board,
@@ -73,7 +78,7 @@ pub enum PreparationPhase {
 }
 
 impl PreparationPhase {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 23] = [
         Self::Host,
         Self::Friends,
         Self::Refresh,
@@ -84,6 +89,8 @@ impl PreparationPhase {
         Self::SessionAdmission,
         Self::History,
         Self::EarlierSend,
+        Self::Notes,
+        Self::UnconfirmedSends,
         Self::Evidence,
         Self::Desk,
         Self::Board,
@@ -109,6 +116,8 @@ impl PreparationPhase {
             Self::SessionAdmission => "session_admission",
             Self::History => "history",
             Self::EarlierSend => "earlier_send",
+            Self::Notes => "notes",
+            Self::UnconfirmedSends => "unconfirmed_sends",
             Self::Evidence => "evidence",
             Self::Desk => "desk",
             Self::Board => "board",
@@ -122,6 +131,32 @@ impl PreparationPhase {
             Self::Quiet => "quiet",
         }
     }
+}
+
+/// Where a turn's read of the other copies' notes spent its time. Only times and how it ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotesRead {
+    /// Waiting for other git on the same repository.
+    pub git_ms: u64,
+    pub fetch_ms: u64,
+    /// Going through what the fetch brought.
+    pub take_in_ms: u64,
+    /// Asking the chat itself what another copy may have said there.
+    pub chat_ms: u64,
+    /// `None` when the turn didn't need to read them.
+    pub ended: Option<NotesReadEnd>,
+}
+
+/// After any but `Read`, the turn went on without being sure of the newest notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotesReadEnd {
+    Read,
+    Failed,
+    /// Its time was over.
+    GaveUp,
+    /// Not tried, because a beat had just found the remote out of reach.
+    RemoteAway,
 }
 
 const MODEL_BLOCKED: &str = "model_blocked";
@@ -225,6 +260,12 @@ impl TelemetryEvent {
             {
                 phases.insert(phase.name(), value);
             }
+        }
+        // Read as its type, so nothing else gets through.
+        let notes_read = (self.attrs.get("notes_read"))
+            .and_then(|read| serde_json::from_value::<NotesRead>(read.clone()).ok());
+        if let Some(read) = notes_read {
+            safe = safe.attr("notes_read", json!(read));
         }
         Some(safe.attr("phases_ms", json!(phases)))
     }

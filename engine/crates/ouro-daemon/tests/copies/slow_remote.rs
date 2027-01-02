@@ -3,6 +3,7 @@
 
 use super::*;
 use ouro_sense_host::host::Say;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 /// Longer than one git command could take when every slow one was ended.
@@ -159,6 +160,56 @@ fn a_message_during_a_slow_read_is_answered_meanwhile_from_all_that_was_said() {
     let asked = asked_while_held(FETCH);
     assert!(asked.contains("the spare is blue"), "{asked}");
     assert!(!asked.contains("history may be missing"), "{asked}");
+}
+
+/// How `copy`'s last turn got ready, as its `turn_preparation` row says.
+pub(super) fn got_ready(copy: &Copy) -> BTreeMap<String, Value> {
+    let rows = copy.daemon.telemetry().into_iter();
+    let mut rows = rows.filter(|e| e.name == "turn_preparation");
+    rows.next_back().unwrap().attrs
+}
+
+#[test]
+fn a_turn_says_how_long_it_read_the_notes_and_that_it_has_them() {
+    let (w, a, b) = met();
+    let there = w.teams_on(&b);
+    before(&w, "studio", FETCH, "sleep 0.2");
+    a.copies.beat();
+    w.clock.advance(SECOND);
+    next_in_chat(&w, &b, &there, "which spare?", json!({}));
+    let row = got_ready(&b);
+    let read = &row["notes_read"];
+    assert_eq!(read["ended"], "read", "{row:?}");
+    assert!(read["fetch_ms"].as_u64().unwrap() >= 200, "{row:?}");
+    let parts = ["git_ms", "fetch_ms", "take_in_ms", "chat_ms"];
+    let parts: u64 = parts.iter().map(|p| read[p].as_u64().unwrap()).sum();
+    let phases = &row["phases_ms"];
+    assert!(phases["notes"].as_u64().unwrap() >= parts, "{row:?}");
+    assert!(phases["unconfirmed_sends"].is_u64(), "{row:?}");
+}
+
+#[test]
+fn a_turn_says_why_it_went_on_without_the_newest_notes() {
+    let (w, _a, b) = met();
+    let there = w.teams_on(&b);
+    let hold = Hold::new(&w, FETCH);
+    before(&w, "studio", FETCH, &hold.first());
+    next_in_chat(&w, &b, &there, "which spare?", json!({}));
+    let row = got_ready(&b);
+    let read = &row["notes_read"];
+    assert_eq!(read["ended"], "gave_up", "{row:?}");
+    assert!(
+        read["fetch_ms"].as_u64() > read["git_ms"].as_u64(),
+        "{row:?}"
+    );
+    hold.release();
+    w.lose_remote();
+    next_in_chat(&w, &b, &there, "and now?", json!({}));
+    assert_eq!(got_ready(&b)["notes_read"]["ended"], "failed");
+    b.copies.beat();
+    w.clock.advance(SECOND);
+    next_in_chat(&w, &b, &there, "still there?", json!({}));
+    assert_eq!(got_ready(&b)["notes_read"]["ended"], "remote_away");
 }
 
 /// A message that another copy may take up is first claimed: this copy's note has to go out and
