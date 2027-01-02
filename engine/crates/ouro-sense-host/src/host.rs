@@ -3744,6 +3744,7 @@ impl Host {
             let (since, all) = (job.params.sent_at, DEFAULT_QUERY_MAX_ROWS);
             self.try_recent_sends(which, &job.params.transport, conversation_id, since, all)
         };
+        let says = |sends: &[(u64, String)]| sends.iter().any(|(_, t)| handed.is_said_in(t));
         // Its own send is read by key: the texts below are cut when they are very long.
         let read = (store.get_side_effect(handed.key))
             .map_err(|e| e.to_string())
@@ -3752,9 +3753,15 @@ impl Host {
                 let (lost, landed) = (sent("j.status = 'unknown'")?, sent(LANDED)?);
                 // The turn that wrote something after reading it.
                 let turn = store.joined_turn(&job.key).map_err(|e| e.to_string())?;
-                Ok((own, trying, lost, landed, turn))
+                let submitted = own.as_ref().is_none_or(|own| own.receipt.is_none())
+                    && turn.is_some()
+                    && says(&landed)
+                    && job.params.transport == "a2a"
+                    && handed.from.starts_with("scheduled:")
+                    && !says(&sent(LANDED_WITHOUT_RELAY)?);
+                Ok((own, trying, lost, landed, turn, submitted))
             });
-        let (own, trying, lost, landed, turn) = match read {
+        let (own, trying, lost, landed, turn, submitted) = match read {
             Ok(read) => read,
             Err(error) => {
                 self.fail_handed(
@@ -3770,19 +3777,11 @@ impl Host {
             return true;
         }
         let own_is = |status| own.as_ref().is_some_and(|own| own.status == status);
-        let says = |sends: &[(u64, String)]| sends.iter().any(|(_, t)| handed.is_said_in(t));
         // Whoever hadn't read it can't have meant to say it, so only the same message counts,
         // answering the same one. A lost send is matched on its words all the same: that can't
         // settle it as said, only keep the host from sending a second copy.
         let (said, submitted) = match turn {
-            Some(_) => {
-                let said = says(&landed);
-                let submitted = said
-                    && job.params.transport == "a2a"
-                    && handed.from.starts_with("scheduled:")
-                    && !says(&sent(LANDED_WITHOUT_RELAY));
-                (said, submitted)
-            }
+            Some(_) => (says(&landed), submitted),
             None => match self.sent_since(
                 &format!(
                     "(SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = {})",
