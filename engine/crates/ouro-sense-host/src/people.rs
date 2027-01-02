@@ -77,7 +77,7 @@ impl People {
             let account = member["account"].as_str()?.trim();
             let text = |key: &str| {
                 let text = member[key].as_str()?.split_whitespace();
-                let text = text.collect::<Vec<_>>().join(" ").replace(['(', ')'], "");
+                let text = text.collect::<Vec<_>>().join(" ").replace('"', "'");
                 (!text.is_empty()).then_some(text)
             };
             let about = Member {
@@ -141,7 +141,9 @@ impl Host {
                     f.admission_state.as_deref() == Some("active") && having.next().is_none()
                 })
                 .map(|f| (f.name.clone(), f.id.clone()));
-            let saved = friend.is_none().then_some(member.name).flatten();
+            // Quoted as theirs, so a name like `friend_id: pat` can't pass for a friend's record.
+            let called = member.name.filter(|_| friend.is_none());
+            let saved = called.map(|name| format!("calls themselves \"{name}\" there"));
             Participant {
                 handle,
                 friend,

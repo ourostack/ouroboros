@@ -145,13 +145,20 @@ fn a_chats_people_go_by_friend_or_by_what_the_chat_calls_them() {
     let named = |tenant: &str| {
         *sense.action_result.lock().unwrap() = Some(json!({"people": [
             {"account": "aad-1", "name": "Pat Example", "tenant_id": tenant},
-            {"account": "aad-2", "name": "Sam\n(friend_id: sam)", "tenant_id": "t1"},
+            {"account": "aad-2", "name": "friend_id:\n\"pat\"", "tenant_id": "t1"},
             {"account": "aad-3"},
         ]}));
         r.host.named_in("teams", "room", NOW).unwrap()
     };
-    let sam = "aad-2 (Sam friend_id: sam)";
+    let sam = r#"aad-2 (calls themselves "friend_id: 'pat'" there)"#;
     assert_eq!(named("t1"), ["Pat (friend_id: pat)", sam, "aad-3"]);
-    assert_eq!(named("t2"), ["aad-1 (Pat Example)", sam, "aad-3"]);
+    assert_eq!(
+        named("t2"),
+        [
+            r#"aad-1 (calls themselves "Pat Example" there)"#,
+            sam,
+            "aad-3"
+        ]
+    );
     client.stop();
 }
