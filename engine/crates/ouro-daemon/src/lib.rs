@@ -295,11 +295,12 @@ const REMARK: &str = "Before you answer, look anything up or redo any work, go t
 const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It goes where the message that opened this turn was written, in its thread or the main chat; answer one from anywhere else in the chat with send_message. For the message that opened it, write a word or an update as plain text just before the tool calls it goes with (it is sent as its own message), end with the answer as plain text, and use send_message only to send a file. Once you use send_message here, plain text no longer reaches them this turn: send the rest with it too.";
 
 /// How long someone on a chat goes without a word before the turn is made to write one. Chosen by
-/// the agent on #6564, 2027-01-02, so that the first words go out within 10 s: a turn takes about
-/// 3.5 s to be ready. On claude-opus-5.6 in a chat of 428,000 tokens, 28 turns each at 2, 4 and
-/// 6 s: with the answer some 30 s off, the first words took 6, 13 and 15 s in the middle, and with
-/// it under 10 s off nearly nobody got a line at any of them. The answer came no later that single
-/// turns could show. Sure that 2 beats 4 and 6 there, not that it beats 3 or suits other models.
+/// the agent on #6564, 2027-01-02, so that in the middle the first words go out within 10 s, about
+/// 3.5 s of which pass before the model is asked. Timed on claude-opus-5.6 in a chat of 428,000
+/// tokens. With the answer about 30 s off, 7 turns at each wait, the first words took 6, 13 and 15 s
+/// in the middle at 2, 4 and 6 s. With a near answer, 21 turns at each, hardly anyone got a line.
+/// Sure that 2 is sooner than 4 or 6 when the answer is far off. Not sure that it beats 3, suits
+/// other models or never costs the answer a second: the middles differed by 2 s both ways.
 const WORD_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
