@@ -1787,15 +1787,17 @@ impl DaemonTools {
             }
         }
         let host = self.connected_host(sense)?;
-        // What a handed-off job has for a person's chat goes in that chat, for its turn to say.
+        // What a handed-off job, or a turn the daemon began by itself, has for a person's chat goes
+        // in that chat, for its turn to say.
         // One an older version sent or handed over goes on as it began.
         let unsent = || -> ouro_arc::Result<bool> {
             Ok(host.store().get_side_effect(&idempotency_key)?.is_none()
                 && !host.was_handed(sense, &idempotency_key)?)
         };
-        let to_job = if attachments.is_empty()
+        let of_job = crate::heart::hand_off::of_job(host.store(), &ctx.session_id);
+        let to_chat = if attachments.is_empty()
             && sense != receipts::PEERS
-            && crate::heart::hand_off::of_job(host.store(), &ctx.session_id)
+            && (of_job || crate::heart::began_by_itself(&ctx.session_id))
             && unsent().map_err(|e| e.to_string())?
         {
             let asked = crate::heart::hand_off::asked_in(
@@ -1804,17 +1806,18 @@ impl DaemonTools {
                 sense,
                 conversation_id,
             );
-            let mut asked = asked
-                .or_else(|| host.person_in(sense, conversation_id))
-                .ok_or_else(|| nobody_to_tell(sense, conversation_id))?;
-            if let Some(id) = to.in_reply_to {
+            let mut asked = asked.or_else(|| host.person_in(sense, conversation_id));
+            if of_job && asked.is_none() {
+                return Err(nobody_to_tell(sense, conversation_id));
+            }
+            if let Some((asked, id)) = asked.as_mut().zip(to.in_reply_to) {
                 asked.transport_meta["reply_to"] = json!({"message_id": id});
             }
-            Some(asked)
+            asked
         } else {
             None
         };
-        if to_job.is_none()
+        if to_chat.is_none()
             && sense == IMESSAGE_SENSE
             && made_here
             && ctx.subagent_depth == 0
@@ -1921,12 +1924,14 @@ impl DaemonTools {
             // Only now, so a warning doesn't have the same send pointed out twice.
             self.no_longer_held(&ctx.session_id, &to, text, &said);
         }
-        if let Some(asked) = to_job {
+        if let Some(asked) = to_chat {
             let handed = host.put_in_chat(
                 sense,
                 &asked,
                 (&ctx.session_id, ctx.trust),
-                crate::heart::hand_off::about_job_in(host.store(), &ctx.session_id),
+                of_job
+                    .then(|| crate::heart::hand_off::about_job_in(host.store(), &ctx.session_id))
+                    .flatten(),
                 &idempotency_key,
                 text,
             );

@@ -3662,6 +3662,168 @@ fn a_lost_reminder_of_an_asker_with_no_chat_is_on_the_board() {
     assert!(!w.board().contains(&row));
 }
 
+/// The turns the daemon begins by itself for a card's step nobody is on, for cards nobody was told
+/// of, and for a job's news.
+const BY_ITSELF: [&str; 3] = [
+    "left-0123456789abcdef-1",
+    "tell-0123456789ab-1",
+    "wake-handoff-0123456789ab-1",
+];
+
+/// A world in which [`World::runs_by_itself`] has a turn write "Pay the fare." to `to`, and that
+/// chat's turn answers it with `tell`. Nora's question gets `answer`.
+fn fare_for(
+    to: &'static str,
+    tell: impl Fn() -> Reply + Send + Sync + 'static,
+    answer: impl Fn() -> Reply + Send + Sync + 'static,
+) -> World {
+    nora_asked_with(
+        |_, _| Ok(say("Tram A is 2 euros cheaper.")),
+        move |request| {
+            let prompt = newest_prompt(request);
+            if prompt.contains("Say the fare is due") {
+                let fare =
+                    json!({"sense": "teams", "conversation_id": to, "text": "Pay the fare."});
+                return Some(Ok(match has_result(request) {
+                    true => say("Seen to."),
+                    false => call("write", "send_message", fare),
+                }));
+            }
+            if prompt.contains("2 euros cheaper") {
+                return Some(Ok(say("Tram A it is.")));
+            }
+            if prompt.contains("Pay the fare.") {
+                return Some(tell());
+            }
+            prompt.contains("Is it raining?").then(&answer)
+        },
+    )
+}
+
+impl World {
+    fn runs_by_itself(&self, id: &str, to: Option<&str>) {
+        let (arc, words) = (self.arc(), "Say the fare is due.".to_string());
+        let now = self.clock.now_ms();
+        let mut task = arc.wake_task(id.into(), "Fare".into(), words, "family", now);
+        if let Some(to) = to {
+            task.target_sense = Some("teams".into());
+            task.target_conversation_id = Some(to.into());
+        }
+        arc.create_scheduled_task(&task).unwrap();
+    }
+
+    fn turns_about(&self, words: &str) -> usize {
+        let requests = self.model.requests();
+        let opened = requests.iter().filter(|r| !has_result(r));
+        opened.filter(|r| newest_prompt(r).contains(words)).count()
+    }
+}
+
+/// One of these texted somebody in the night, from outside their chat.
+#[test]
+fn what_a_turn_the_daemon_began_by_itself_writes_is_said_by_the_chats_own_turn() {
+    for id in BY_ITSELF {
+        let w = fare_for(
+            "conv-nora",
+            || Ok(say("The fare is due today.")),
+            || panic!("nobody asked"),
+        );
+        w.run_on();
+        w.runs_by_itself(id, None);
+        w.run_on();
+        assert_eq!(
+            w.texts(),
+            ["On it.", "Tram A it is.", "The fare is due today."],
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn what_the_daemon_began_by_itself_has_for_a_busy_chat_is_said_there_once() {
+    for id in BY_ITSELF {
+        let (writing, written) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let (gone, held) = (Mutex::new(gone), AtomicBool::new(false));
+        let w = fare_for(
+            "conv-nora",
+            || Ok(say("No, it's dry. The fare is due today.")),
+            move || {
+                if !held.swap(true, Ordering::SeqCst) {
+                    writing.send(()).unwrap();
+                    gone.lock().unwrap().recv().unwrap();
+                }
+                Ok(say("No, it's dry."))
+            },
+        );
+        w.run_on();
+        w.teams().nora_sends("msg-8", "Is it raining?");
+        written.recv_timeout(Duration::from_secs(30)).unwrap();
+        w.runs_by_itself(id, None);
+        for _ in 0..3 {
+            w.clock.advance(MINUTE);
+            w.scheduler.tick();
+        }
+        go.send(()).unwrap();
+        w.run_on();
+        let texts = w.texts();
+        let fares = texts.iter().filter(|t| t.contains("fare is due")).count();
+        assert_eq!(fares, 1, "{id}: {texts:?}");
+        assert!(!texts.iter().any(|t| t == "Pay the fare."), "{id}");
+        assert!(texts.iter().any(|t| t.contains("it's dry")), "{id}");
+    }
+}
+
+/// A wake made for the chat it writes to isn't run again because that chat said nothing.
+#[test]
+fn a_chat_may_keep_to_itself_what_the_daemon_began_by_itself_had_for_it() {
+    let turns = BY_ITSELF.map(|id| (id, None)).into_iter();
+    for (id, to) in turns.chain([
+        (BY_ITSELF[2], Some("conv-nora")),
+        (BY_ITSELF[2], Some("oli-ext")),
+    ]) {
+        let quiet = || {
+            Ok(call(
+                "rest",
+                "rest",
+                json!({"reason": "It can wait until morning."}),
+            ))
+        };
+        let w = fare_for(to.unwrap_or("conv-nora"), quiet, || panic!("nobody asked"));
+        w.run_on();
+        w.runs_by_itself(id, to);
+        for _ in 0..3 {
+            w.run_on();
+            w.clock.advance(60 * MINUTE);
+        }
+        assert_eq!(w.texts(), ["On it.", "Tram A it is."], "{id} {to:?}");
+        assert_eq!(w.status(id), "completed");
+        assert_eq!(w.turns_about("Say the fare is due"), 1, "{id} {to:?}");
+        assert_eq!(w.turns_about("Pay the fare."), 1, "{id} {to:?}");
+    }
+}
+
+/// These are for somebody whose chat's own turn failed or left something out, and a person's own
+/// task isn't the daemon's.
+#[test]
+fn a_turn_for_a_chat_that_said_nothing_still_writes_there_itself() {
+    for id in [
+        "left-out-0123456789abcdef",
+        "in-doubt-0123456789abcdef",
+        "task-0123456789ab",
+    ] {
+        let w = fare_for(
+            "conv-nora",
+            || panic!("the chat's turn isn't asked"),
+            || panic!("nobody asked"),
+        );
+        w.run_on();
+        w.runs_by_itself(id, None);
+        w.run_on();
+        assert_eq!(w.texts()[2..], ["Pay the fare."], "{id}");
+    }
+}
+
 /// A reminder for Nora's chat, or for nobody's, that the model refuses. `tell` answers the chat's
 /// turn about it.
 fn refused_reminder(
@@ -5262,6 +5424,63 @@ fn a_wake_refused_by_the_next_question_tells_it_unless_that_turn_fails() {
         kit.w.clock.advance(10 * MINUTE);
         kit.sent_only(1);
         assert!(!kit.file(&id, "said").exists());
+    }
+}
+
+/// What a wake put in the chat is in it though the wake then fails. Words that don't hold the
+/// question don't stand in for it.
+#[cfg(unix)]
+#[test]
+fn a_question_a_failed_wake_put_in_the_chat_is_there_once() {
+    for (wrote, times) in [
+        ("Which\nline?", 1),
+        ("One moment.", 2),
+        ("NotWhich line?", 2),
+    ] {
+        let running = Arc::new(OnceLock::<(String, PathBuf)>::new());
+        let (seen, steps) = (Arc::clone(&running), AtomicUsize::new(0));
+        let mut kit = Kit::with(ScriptedModel::new(move |_, _| {
+            let (id, status) = seen.get().unwrap();
+            let to_oli = |text: &str| {
+                let to = json!({"sense": "teams", "conversation_id": "oli-ext", "text": text});
+                Ok(call("send", "send_message", to))
+            };
+            match steps.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    let asks = json!({"state": "asking", "text": "Which line?"});
+                    std::fs::write(status, asks.to_string()).unwrap();
+                    Ok(call("year", "hand_off", json!({"id": id, "say": "2024"})))
+                }
+                1 => to_oli(wrote),
+                2 => Err(ModelError::Invalid("the tram site is down".into())),
+                3 => to_oli("Which line?"),
+                _ => Ok(say("Told them.")),
+            }
+        }));
+        nora_and_oli(
+            &mut kit.w,
+            ScriptedModel::new(|_, request| Ok(say(&format!("Oli, {}", newest_prompt(request))))),
+        );
+        let mut job = kit.job();
+        job["answer_to"] = json!({"sense": "teams", "conversation_id": "oli-ext"});
+        let id = kit.w.hand_off(&job).remove(0);
+        running.set((id.clone(), kit.file(&id, "status"))).unwrap();
+        kit.shows(&id, &json!({"state": "asking", "text": "Which year?"}));
+        for _ in 0..600 {
+            if kit.w.texts().len() >= times {
+                break;
+            }
+            kit.w.settle();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for _ in 0..10 {
+            kit.w.settle();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let sent = kit.w.texts();
+        assert_eq!(sent.len(), times, "{wrote}: {sent:#?}");
+        assert!(sent[0].contains(wrote), "{wrote}: {sent:#?}");
+        assert!(sent[0].starts_with("Oli, "), "{sent:#?}");
     }
 }
 

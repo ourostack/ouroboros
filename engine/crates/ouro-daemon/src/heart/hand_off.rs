@@ -3401,9 +3401,29 @@ fn sent_since_refused(arc: &ArcStore, session: &str, id: &str, job: &HandOff) ->
                 if content.starts_with(&refusal))
         })
     });
+    // What was only put in the chat counts when it holds this very question, and nothing else waits
+    // to be told with it.
+    let question = job
+        .question
+        .as_ref()
+        .filter(|q| (job.news.as_ref()).is_some_and(|news| news.text == format!("It asks: {q}")));
+    let question: Vec<_> = question.map_or(Vec::new(), |q| q.split_whitespace().collect());
+    let asks = |text: &str| {
+        let words: Vec<_> = text.split_whitespace().collect();
+        !question.is_empty() && words.windows(question.len()).any(|said| said == question)
+    };
+    let put_there = |input: &Value, result: &str| {
+        let receipt: Value = serde_json::from_str(result).unwrap_or_default();
+        receipt["handed"] == true
+            && receipt["sense"] == sense
+            && receipt["conversation_id"] == conversation
+            && input["text"].as_str().is_some_and(asks)
+    };
     refused.is_some_and(|at| {
-        let sent = crate::deliveries(&history[at + 1..]);
-        sent.iter().any(|sent| sent.is_to(sense, conversation))
+        let since = &history[at + 1..];
+        (crate::deliveries(since).iter()).any(|sent| sent.is_to(sense, conversation))
+            || crate::send_results(since)
+                .any(|(input, result, error)| !error && put_there(input, result))
     })
 }
 

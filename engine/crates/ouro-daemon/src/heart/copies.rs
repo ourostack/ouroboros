@@ -1775,6 +1775,10 @@ impl Copies {
                 .map_err(err)?;
             let outcome = match relays.outcome {
                 Some(outcome) => outcome,
+                // The chat has it, and decides what to say.
+                None if store.put_in_a_chat(&send).map_err(err)? => {
+                    ouro_arc::ReminderRelay::Delivered
+                }
                 // A caller that stopped before receiving its answer can ask about a
                 // direct send as well. A reaction or a queued tool result proves nothing.
                 None => match store.get_side_effect(&send).map_err(err)? {
