@@ -1094,3 +1094,86 @@ describe("runReleaseVersionCli", () => {
     expect(failed.err[0]).toBe("release version: FAIL")
   })
 })
+
+describe("a push that a newer landing carries", () => {
+  // `main` has every landing. The push under test is checked out detached, as the publish job has it.
+  function landings(...files: string[]): { root: string; shas: string[] } {
+    const root = makeRepo()
+    const shas = [head(root)]
+    for (const [index, file] of files.entries()) {
+      write(root, file, `landing ${index}\n`)
+      commit(root, `landing ${index} (#${index + 3})`)
+      shas.push(head(root))
+    }
+    return { root, shas }
+  }
+
+  function push(root: string, shas: string[], at: number, published: Published = { [BASE]: { commit: shas[0] } }, mostWaiting?: number): { out: string; said: string } {
+    git(root, "checkout", "-q", "--detach", shas[at])
+    const out: string[] = []
+    const said: string[] = []
+    const status = runReleaseVersionCli(["push", shas[at - 1], "--main", "main"], {
+      root, registry: registry(published), mostWaiting, log: (line: string) => out.push(line), error: (line: string) => said.push(line),
+    })
+    expect(status).toBe(0)
+    return { out: out.join("\n"), said: said.join("\n") }
+  }
+
+  it("leaves publishing to it, and the newest publishes with everybody's notes", () => {
+    const { root, shas } = landings("changes/one.md", "changes/two.md", "changes/three.md")
+    for (const at of [1, 2]) {
+      const { out, said } = push(root, shas, at)
+      expect(out).toBe(`version=0.1.0-alpha.${10 + at}\nrelease=false`)
+      expect(said).toContain(shas[3].slice(0, 12))
+    }
+    expect(push(root, shas, 3).out).toBe("version=0.1.0-alpha.13\nrelease=true")
+    const plan = planRelease({ root, before: shas[2], registry: registry({ [BASE]: { commit: shas[0] } }) })
+    expect(entryPairs(plan)).toEqual([["0.1.0-alpha.13", ["landing 0", "landing 1", "landing 2"]]])
+  })
+
+  it("publishes when what landed after it publishes nothing", () => {
+    const { root, shas } = landings("changes/one.md", "docs/a.md", "src/__tests__/a.test.ts")
+    expect(push(root, shas, 1).out).toContain("release=true")
+  })
+
+  it("publishes however fast changes land, once too many commits wait", () => {
+    const { root, shas } = landings("changes/a.md", "changes/b.md", "changes/c.md", "changes/d.md", "changes/e.md")
+    expect(push(root, shas, 2, undefined, 3).out).toContain("release=false")
+    expect(push(root, shas, 3, undefined, 3).out).toContain("release=true")
+    // One that came out starts the count again.
+    expect(push(root, shas, 3, { [BASE]: { commit: shas[0] }, "0.1.0-alpha.11": { commit: shas[1] } }, 3).out).toContain("release=false")
+  })
+
+  it("takes --main only with a ref, for a push", () => {
+    const root = makeRepo()
+    for (const argv of [["version", "--main", "main"], ["push", head(root), "--main"]]) {
+      expect(runReleaseVersionCli(argv, { root, registry: registry({}), log: () => {}, error: () => {} })).toBe(2)
+    }
+  })
+
+  it("goes on with what npm already has from this very commit", () => {
+    const { root, shas } = landings("changes/one.md", "changes/two.md")
+    expect(push(root, shas, 1, { [BASE]: { commit: shas[0] }, "0.1.0-alpha.11": { commit: shas[1] } }).out).toContain("release=true")
+  })
+
+  it("publishes when main can't be read, or isn't ahead of it", () => {
+    const { root, shas } = landings("changes/one.md", "changes/two.md")
+    git(root, "checkout", "-q", "--detach", shas[1])
+    git(root, "branch", "-f", "main", shas[1])
+    expect(push(root, shas, 1).out).toContain("release=true")
+    git(root, "branch", "-D", "main")
+    const { out, said } = push(root, shas, 1)
+    expect(out).toContain("release=true")
+    expect(said).toContain("couldn't see what landed after this push")
+  })
+
+  it("is asked about by the publish job, on main as it is when its turn comes", () => {
+    const workflow = fs.readFileSync(path.resolve(__dirname, "../../../.github/workflows/coverage.yml"), "utf8")
+    const publish = workflow.split("\n  publish:\n")[1].split(/\n {2}[a-z]/)[0]
+    const step = publish.split("id: release-version\n")[1].split("\n      - ")[0]
+    expect(step).toContain('git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main')
+    expect(step).toContain('node scripts/release-version.cjs push "$BEFORE" --main origin/main')
+    // Every pending one still gets its turn: a dropped job would end a commit's whole run as cancelled.
+    expect(publish).toContain("      queue: max\n")
+  })
+})

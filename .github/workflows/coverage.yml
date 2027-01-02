@@ -687,7 +687,10 @@ jobs:
         env:
           BEFORE: ${{ github.event.before }}
         run: |
-          PLAN=$(node scripts/release-version.cjs push "$BEFORE")
+          # In a burst each push waits here for the publishes before it. One that landed since carries this push's changes and notes,
+          # so this leaves it to that one. On 2 January 2027 eleven in a row waited 22 to 67 minutes for a turn.
+          git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main || echo "::warning::Couldn't fetch main, so this asks the copy from checkout."
+          PLAN=$(node scripts/release-version.cjs push "$BEFORE" --main origin/main)
           printf '%s\n' "$PLAN" | tee -a "$GITHUB_OUTPUT"
           if printf '%s\n' "$PLAN" | grep -qx 'release=false'; then
             echo "This push releases nothing, so it publishes nothing." | tee -a "$GITHUB_STEP_SUMMARY"
