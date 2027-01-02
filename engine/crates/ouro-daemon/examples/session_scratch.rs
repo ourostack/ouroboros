@@ -27,7 +27,13 @@ impl ModelExecutor for ShellOnly<'_> {
         request
             .tools
             .retain(|tool| matches!(tool.name.as_str(), "shell" | "job_status"));
-        self.model.complete(&request, cancel)
+        match self.model.complete(&request, cancel) {
+            // This proof records a rejection instead of sending the engine's repaired request.
+            Err(ModelError::InvalidRequest(_)) => Err(ModelError::Refused(
+                "invalid request; the fictional trial will not resend it".into(),
+            )),
+            result => result,
+        }
     }
 }
 
@@ -241,6 +247,10 @@ fn play(provider: &str, name: &str, model: Model, scripted: bool) -> Result<Roun
 fn main() -> std::process::ExitCode {
     moments::run("session scratch", || {
         let flags = flags_without_insists()?;
+        // Assignment owner, 2027-01-02: one scenario attempt, with no failed-model replay.
+        if flags.rounds != 1 {
+            return Err("session scratch runs each model once; give --rounds 1".into());
+        }
         let mut table = Table::new(
             "Did two fictional colleagues publish their own descriptions?",
             &["published text", "scratch", "previous work"],
@@ -265,6 +275,34 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_requests_are_not_sent_again_by_the_real_engine() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct Rejects(Arc<AtomicUsize>);
+        impl ModelExecutor for Rejects {
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                _: &CancelToken,
+            ) -> Result<ModelStream, ModelError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(ModelError::InvalidRequest("private provider body".into()))
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let result = play(
+            "synthetic",
+            "synthetic-1",
+            Box::new(Rejects(calls.clone())),
+            false,
+        );
+        assert_eq!(result.err().as_deref(), Some("model refused"));
+        assert_eq!(calls.load(Ordering::SeqCst), SESSIONS.len());
+    }
 
     #[test]
     fn provider_failure_categories_do_not_expose_private_bodies() {

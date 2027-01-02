@@ -197,7 +197,8 @@ jobs:
             mv "$file.selected" "$file"
           fi
           jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
-          engine/target/debug/examples/session_scratch --label now --secrets-file "$file" --rounds "${{ inputs.rounds }}" | tee -a "$GITHUB_STEP_SUMMARY"
+          # #5691's owner, 2027-01-02: this proof records one attempt per model, without replay.
+          engine/target/debug/examples/session_scratch --label now --secrets-file "$file" --rounds 1 | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Made-up messages, 40 holding an ask and 60 holding none: what comes of them (#4111).
   passing-asks:
