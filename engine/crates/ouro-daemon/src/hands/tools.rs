@@ -3267,7 +3267,7 @@ impl ToolExecutor for DaemonTools {
             .refusing_guests(),
             ToolDescriptor::new(
                 "costs",
-                "What your model calls cost today and this month: how many, their tokens and the list price in US dollars, by job (a habit, a scheduled task, a chat), by account and by model. Look here when someone asks what you cost or what used the allowance, before you move work to another model, and after a `cost jump` line. Money or tokens nobody knows say `unknown`. For single calls, or longer ago (92 days are kept), query `model_calls` with `arc_query`. Own or Family trust.",
+                "What your model calls cost today and this month: how many, their tokens and the list price in US dollars, by job (a habit, a scheduled task, a chat), by account and by model. Look here when someone asks what you cost or what used the allowance, before you move work to another model, and after a `cost jump` or `cost so far` line. Money or tokens nobody knows say `unknown`. For single calls, or longer ago (92 days are kept), query `model_calls` with `arc_query`. Own or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {}
@@ -4799,6 +4799,8 @@ fn run_child(
         cancel,
     };
     let own_jobs = OwnJobs::of_turn(&rt.store, &rt.redactor, &cfg.session_id, rt.clock.now_ms());
+    let mut cost =
+        crate::costs::OwnCost::of_turn(&rt.store, rt.clock.as_ref(), &cfg.session_id, cfg.trust);
     let mut calls = ChildCalls::new(&child_tools.descriptors(), &rt.redactor);
     for at in child_steps::own(&history, id)..history.len() {
         calls.note(&history[..=at]);
@@ -4828,7 +4830,11 @@ fn run_child(
                     step,
                     false,
                 );
-                Ok(time.into_iter().chain(own_jobs.news(history)).collect())
+                Ok(time
+                    .into_iter()
+                    .chain(own_jobs.news(history))
+                    .chain(cost.news())
+                    .collect())
             }),
             taken_over: Some(&mut taken_over),
             ..TurnObserver::default()

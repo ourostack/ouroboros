@@ -109,15 +109,26 @@ impl ArcStore {
 
     /// What calls since `since_ms` add up to, for each job, account and model.
     pub fn spent_since(&self, since_ms: u64) -> Result<Vec<Spent>> {
+        self.spent(since_ms, None)
+    }
+
+    /// [`Self::spent_since`] for the calls of `session` and its sub-agents alone.
+    pub fn spent_by_session_since(&self, session: &str, since_ms: u64) -> Result<Vec<Spent>> {
+        self.spent(since_ms, Some(session))
+    }
+
+    fn spent(&self, since_ms: u64, session: Option<&str>) -> Result<Vec<Spent>> {
         self.read_transaction(|tx| {
             let mut rows = tx.conn().prepare_cached(
                 "SELECT job, account, model, count(*), count(output_tokens), \
                  coalesce(sum(input_tokens), 0), coalesce(sum(cached_tokens), 0), \
                  coalesce(sum(cache_write_tokens), 0), coalesce(sum(output_tokens), 0), \
                  count(usd), total(usd) \
-                 FROM model_calls WHERE started_ms >= ?1 GROUP BY job, account, model",
+                 FROM model_calls WHERE started_ms >= ?1 AND (?2 IS NULL OR session = ?2 \
+                 OR substr(session, 1, length(?2) + 5) = ?2 || '/sub-') \
+                 GROUP BY job, account, model",
             )?;
-            let rows = rows.query_map([to_i64(since_ms, "since_ms")?], |r| {
+            let rows = rows.query_map(params![to_i64(since_ms, "since_ms")?, session], |r| {
                 Ok(Spent {
                     job: r.get(0)?,
                     account: r.get(1)?,
