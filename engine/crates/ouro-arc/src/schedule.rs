@@ -1422,6 +1422,19 @@ impl ArcStore {
         one_shot_only: bool,
         skip_ids: &[String],
     ) -> Result<Option<ClaimedScheduledTask>> {
+        self.claim_due_scheduled_task_where(now_ms, claim_token, |t| {
+            (!one_shot_only || t.one_shot) && !skip_ids.contains(&t.id)
+        })
+    }
+
+    /// Like [`Self::claim_due_scheduled_task`], but check eligibility against the row
+    /// being claimed, in the same transaction. The predicate must not call the store.
+    pub fn claim_due_scheduled_task_where(
+        &self,
+        now_ms: u64,
+        claim_token: &str,
+        eligible: impl Fn(&ScheduledTask) -> bool,
+    ) -> Result<Option<ClaimedScheduledTask>> {
         self.transaction(|tx| {
             let here = remembered(tx)?;
             // A monitor's wake is for the machine whose job or events it watches, and a handed-off
@@ -1444,9 +1457,8 @@ impl ArcStore {
                 .filter(|(t, _)| {
                     t.enabled
                         && t.status == "active"
-                        && (!one_shot_only || t.one_shot)
-                        && !skip_ids.iter().any(|s| s == &t.id)
                         && t.next_run_ms.is_some_and(|next| next <= now_ms)
+                        && eligible(t)
                         && !watched_elsewhere(t)
                 })
                 .collect();

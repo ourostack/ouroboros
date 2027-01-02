@@ -66,8 +66,13 @@ fn make_bundle(dir: &Path) -> PathBuf {
 
 /// A habit file: due every `cadence`, last run at 08:00 UTC on the 10th.
 fn habit(status: &str, cadence: &str, body: &str) -> String {
+    let pause = if status == "paused" {
+        "pause_reason: Replaced\npause_until: permanent\n"
+    } else {
+        ""
+    };
     format!(
-        "---\ncadence: {cadence}\nstatus: {status}\nlastRun: 2026-12-10T08:00:00Z\n---\n{body}\n"
+        "---\ncadence: {cadence}\nstatus: {status}\n{pause}lastRun: 2026-12-10T08:00:00Z\n---\n{body}\n"
     )
 }
 

@@ -50,7 +50,7 @@ fn make_bundle(dir: &Path, name: &str, extra_agent: Value) -> PathBuf {
     write_file(
         &root,
         "habits/heartbeat.md",
-        "---\ncadence: 30m\nstatus: paused\n---\nBeat.\n",
+        "---\ncadence: 30m\nstatus: paused\npause_reason: Testing other habits\npause_until: permanent\n---\nBeat.\n",
     );
     root
 }
@@ -263,7 +263,7 @@ fn cron_and_interval_habits_fire_deterministically_with_manual_clock() {
     write_file(
         &root,
         "habits/muted.md",
-        "---\ntitle: Muted\ninterval: 5m\nstatus: paused\n---\nDo not run.\n",
+        "---\ntitle: Muted\ninterval: 5m\nstatus: paused\npause_reason: Replaced\npause_until: permanent\n---\nDo not run.\n",
     );
 
     let t0815 = parse_iso8601_utc_ms("2026-12-10T08:15:00Z").unwrap();
@@ -2095,7 +2095,10 @@ fn the_agent_tunes_its_own_habits_rhythm() {
         Trust::Family,
     );
     assert!(err && raw.contains("isn't a rhythm"), "{raw}");
-    let (raw, err) = tune(json!({"id": "dream", "status": "paused"}), Trust::Family);
+    let (raw, err) = tune(
+        json!({"id": "dream", "status": "paused", "pause_reason":"Replaced", "pause_until":"permanent"}),
+        Trust::Family,
+    );
     // main also gives every agent the built-in `ax-review` habit, so match the list loosely.
     assert!(
         err && raw.contains("your habits: ") && raw.contains("heartbeat"),
@@ -2103,7 +2106,7 @@ fn the_agent_tunes_its_own_habits_rhythm() {
     );
 
     let (raw, _) = tune(
-        json!({"id": "heartbeat", "status": "paused"}),
+        json!({"id": "heartbeat", "status": "paused", "pause_reason": "Testing", "pause_until": "permanent"}),
         Trust::Family,
     );
     assert!(raw.contains("\"next_run\":\"paused"), "{raw}");
@@ -3584,7 +3587,12 @@ fn setting_a_repeat_says_it_is_the_soonest() {
     };
     assert!(tuned(r#""cadence":"10m""#).contains("starts when a run ends"));
     assert!(tuned(r#""cadence":"0 4 * * *""#).contains("during a run is skipped"));
-    assert_eq!(tuned(r#""cadence":"5m","status":"paused""#), "null");
+    assert_eq!(
+        tuned(
+            r#""cadence":"5m","status":"paused","pause_reason":"Replaced","pause_until":"permanent""#
+        ),
+        "null"
+    );
     // With this one too, the cadence isn't the soonest it runs.
     assert_eq!(
         tuned(r#""cadence":"6h","status":"active","after_activity":"10m""#),
