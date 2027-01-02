@@ -195,6 +195,97 @@ fn from_peer(key: &str, text: &str) -> InboundParams {
 }
 
 #[test]
+fn a_reused_peer_answer_binds_the_turn_before_its_different_final_reply() {
+    use ouro_core::{ManualClock, Trust};
+    use ouro_sense_host::relay::{Handed, Relayed};
+    let gate = Arc::new(Gate::default());
+    let held = gate.clone();
+    let (arrived, running) = std::sync::mpsc::channel();
+    let runner = FnRunner::new(move |req, _| {
+        arrived
+            .send((req.session_id.clone(), req.cancel.clone()))
+            .unwrap();
+        held.pass();
+        TurnReply::Text("A differently worded final answer.".into())
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner, manual_peers);
+    let peer = Scripted::new(|_, _| Ok(()));
+    let client = connect_with(
+        &rig,
+        "a2a",
+        Capabilities {
+            typing: true,
+            ..Capabilities::default()
+        },
+        peer.clone(),
+    );
+    client
+        .send_inbound(&from_peer("ask", "what time is the van?"))
+        .unwrap();
+    let (session, cancel) = running.recv_timeout(T).unwrap();
+    clock.advance(31_000);
+    let answer = Handed {
+        from: "cli:dispatch",
+        text: "The van comes at noon.",
+        in_reply_to: Some("ask"),
+        key: "dispatch",
+    };
+    assert_eq!(
+        rig.host
+            .relay("a2a", "did:key:butler", &answer, Trust::Family),
+        Ok(Relayed::NoRunningTurn)
+    );
+    rig.host
+        .send_proactive_with_receipt(
+            "a2a",
+            "did:key:butler",
+            answer.in_reply_to,
+            answer.text,
+            &[],
+            answer.key,
+        )
+        .unwrap();
+    rig.host
+        .finish_direct_answer("a2a", "did:key:butler", answer.key);
+    let own = Handed {
+        from: &session,
+        in_reply_to: None,
+        key: "tool:send_message:original",
+        ..answer
+    };
+    rig.host
+        .reserve_turn_answer("a2a", "did:key:butler", &own, &cancel)
+        .unwrap();
+    rig.host
+        .send_peer_message(
+            "did:key:butler",
+            None,
+            own.text,
+            own.key,
+            Some(PeerSender {
+                session: &session,
+                turn: Some("a2a:a2a:ask"),
+            }),
+        )
+        .unwrap();
+    rig.host
+        .finish_direct_answer("a2a", "did:key:butler", own.key);
+    assert_eq!(
+        rig.store
+            .peer_submission("a2a:a2a:ask", Some("did:key:butler"), &[])
+            .unwrap(),
+        Some(SideEffectStatus::Receipt)
+    );
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(peer.kinds().len(), 1);
+    assert_eq!(peer.kinds()[0].1, answer.text);
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
 fn boundary_progress_covers_what_was_read_then_not_a_later_saved_question() {
     use ouro_core::ManualClock;
     let clock = Arc::new(ManualClock::new(100_000));

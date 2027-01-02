@@ -10845,7 +10845,10 @@ impl Host {
             && record.digest == digest
             && let Some(receipt) = record.receipt
         {
-            return Ok((receipt_message_id(&receipt, idempotency_key), true));
+            return Ok(PeerDelivery::Delivered {
+                message_id: receipt_message_id(&receipt, idempotency_key),
+                replayed: true,
+            });
         }
         let imessage = sense_id == "imessage" && params.transport == "imessage";
         let mut delivery = None;
@@ -11047,14 +11050,6 @@ impl Host {
             }
             SideEffectWithPayloadOutcome::Started { attempt, .. } => attempt,
         };
-        if let Some(delivery) = delivery {
-            return self
-                .save_known_delivery(idempotency_key, delivery)
-                .map(|message_id| PeerDelivery::Delivered {
-                    message_id,
-                    replayed: true,
-                });
-        }
         let turn = sender.as_ref().and_then(|s| s.turn);
         if let Some(turn) = turn {
             let covered = self
@@ -11071,6 +11066,14 @@ impl Host {
             if let Err(e) = store.bind_peer_send(turn, idempotency_key, &covered) {
                 self.alert("peer_send_unbound", idempotency_key, &e.to_string());
             }
+        }
+        if let Some(delivery) = delivery {
+            return self
+                .save_known_delivery(idempotency_key, delivery)
+                .map(|message_id| PeerDelivery::Delivered {
+                    message_id,
+                    replayed: true,
+                });
         }
         self.inner.runner.sending(sense_id);
         if sense_id == "a2a" {
