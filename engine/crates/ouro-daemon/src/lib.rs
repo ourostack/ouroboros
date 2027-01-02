@@ -6779,7 +6779,8 @@ impl Daemon {
         let clock = self.turn_clock(&req, 0);
         let own = (base.clone(), clock.clone(), None);
         let session = left.session.as_str();
-        let tools = self.tools_with_subagents(asked, None, shared, &hooks, own, None, (&cancel, None));
+        let tools =
+            self.tools_with_subagents((asked, None), shared, &hooks, own, None, (&cancel, None));
         let stops = self.stops();
         heart::hand_off::sub_agent_stands_still_when_told(&shared.arc, session, &cancel, stops);
         if let Some(model) = model {
@@ -9855,20 +9856,22 @@ impl Daemon {
                     rest.watch(lets_go(chat_tools(
                         req,
                         self.tools_with_subagents(
-                            AskedBy {
-                                habit: self.new_habit_origin(
-                                    req,
-                                    cfg.waiting.as_ref().map(|w| w.wait.since_ms),
-                                ),
-                                friend: req.friend_id.clone(),
-                            },
-                            HANDS_OFF_IN.contains(&turn_sense(req)).then(|| {
-                                heart::hand_off::Opening {
-                                    to: req.reply_to.clone(),
-                                    key: answers.into(),
-                                    continued: (key != answers).then(|| key.into()),
-                                }
-                            }),
+                            (
+                                AskedBy {
+                                    habit: self.new_habit_origin(
+                                        req,
+                                        cfg.waiting.as_ref().map(|w| w.wait.since_ms),
+                                    ),
+                                    friend: req.friend_id.clone(),
+                                },
+                                HANDS_OFF_IN.contains(&turn_sense(req)).then(|| {
+                                    heart::hand_off::Opening {
+                                        to: req.reply_to.clone(),
+                                        key: answers.into(),
+                                        continued: (key != answers).then(|| key.into()),
+                                    }
+                                }),
+                            ),
                             shared,
                             &hooks,
                             (
@@ -10818,8 +10821,7 @@ impl Daemon {
 
     fn tools_with_subagents(
         &self,
-        asked: AskedBy,
-        opening: Option<heart::hand_off::Opening>,
+        (asked, opening): (AskedBy, Option<heart::hand_off::Opening>),
         shared: &Arc<SharedState>,
         hooks: &Arc<Hooks>,
         (cfg_preview, turn_clock, look): (TurnConfig, ouro_core::TurnClock, Option<TurnConfig>),
@@ -11240,18 +11242,20 @@ impl Daemon {
             TurnMailbox::Own { .. } => None,
         };
         let mut tools = self.tools_with_subagents(
-            AskedBy {
-                habit: habit_origin,
-                friend,
-            },
-            original_key
-                .as_ref()
-                .filter(|_| in_chat)
-                .map(|key| heart::hand_off::Opening {
-                    to: opening_reply_to.clone(),
-                    key: key.clone(),
-                    continued: answering.as_ref().map(|(_, key)| key.clone()),
-                }),
+            (
+                AskedBy {
+                    habit: habit_origin,
+                    friend,
+                },
+                original_key
+                    .as_ref()
+                    .filter(|_| in_chat)
+                    .map(|key| heart::hand_off::Opening {
+                        to: opening_reply_to.clone(),
+                        key: key.clone(),
+                        continued: answering.as_ref().map(|(_, key)| key.clone()),
+                    }),
+            ),
             shared,
             &hooks,
             (
