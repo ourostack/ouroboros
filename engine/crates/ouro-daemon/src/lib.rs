@@ -7887,7 +7887,8 @@ impl Daemon {
 
     /// The config sub-agents start from. A sub-agent's first message is its task, with no
     /// evidence on it, so the turn's `evidence` goes in an uncached second system block. Its
-    /// conversation is new, so its instructions list every skill there is now. It counts its calls
+    /// conversation is new, so its instructions list every skill there is now. [`REMARK`] is left
+    /// out: it is about a message only the parent sees. It counts its calls
     /// together with `turn`, its parent's: the same call from both is meant twice.
     fn subagent_turn_config(
         &self,
@@ -7901,9 +7902,11 @@ impl Daemon {
         cfg.remind.clone_from(&turn.remind);
         let instructions = instructions_for(&self.instructions, cfg.trust);
         let now = with_skills(&instructions, &self.extensions().skills);
+        let evidence: Vec<&str> = evidence.lines().filter(|line| *line != REMARK).collect();
+        let evidence = evidence.join("\n");
         let mut input = self.prompt_input(&cfg);
         input.static_instructions = &now;
-        input.volatile_context = Some(evidence);
+        input.volatile_context = Some(&evidence);
         cfg.system = ouro_mind::assemble(&input).system;
         cfg
     }
@@ -11877,6 +11880,27 @@ mod approval_durability_tests {
         let lamp = json!({"item": "lamp"});
         let key = |cfg: &TurnConfig| cfg.cause.as_ref().unwrap().action_key("order", &lamp);
         assert_ne!(key(&parent), key(&child));
+    }
+
+    #[test]
+    fn a_subagent_is_not_asked_whether_to_save_its_parents_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(make_test_bundle(dir.path())).unwrap();
+        let mut req = TurnRequest::new("imessage:kit", "grams please");
+        req.trust = Trust::Family;
+        req.reply_to = Some(ouro_sense_host::runner::ReplyTo {
+            sense: "imessage".into(),
+            conversation_id: "kit".into(),
+            message_id: Some("m1".into()),
+            in_reply_to: None,
+        });
+        let mut evidence = daemon.turn_evidence_at(&req, 0);
+        assert!(evidence.contains(REMARK));
+        push_line(&mut evidence, "Kit likes tea.");
+        let parent = daemon.conversation_turn_config(&req, "m");
+        let child = daemon.subagent_turn_config(&req, &parent, &evidence);
+        let told = |words: &str| child.system.iter().any(|block| block.text.contains(words));
+        assert!(told("Kit likes tea.") && !told(REMARK));
     }
 
     #[test]

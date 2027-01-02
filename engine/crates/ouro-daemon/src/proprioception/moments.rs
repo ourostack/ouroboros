@@ -324,7 +324,8 @@ pub(crate) fn record(
     let mut receipt = json!({"about":f.about, "saved":null, "issue":null});
     let id = format!("{:x}", Sha256::digest(event.key.as_bytes()));
     let fp = friction::canonical_fingerprint(None, "feedback", &id);
-    let issue = (f.kind != "praise").then(|| format!("desk/_friction/{fp}.json"));
+    let issue = matches!(f.kind.as_str(), "tool" | "default" | "check")
+        .then(|| format!("desk/_friction/{fp}.json"));
     let lesson = format!("state/lessons/{id}.json");
     let repair = format!("state/feedback-repairs/{id}.json");
     let (path, other, body) = match action(&f.kind, &f.lasts, source.sent_ms)? {
