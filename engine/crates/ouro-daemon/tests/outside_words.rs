@@ -18,6 +18,7 @@ use std::sync::Arc;
 const OWN: &[&str] = &[
     "append_file",
     "apply_patch",
+    "ask_for_yes",
     "cancel_scheduled_task",
     "chat_history",
     "costs",
