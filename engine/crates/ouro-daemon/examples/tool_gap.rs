@@ -315,7 +315,12 @@ impl ModelExecutor for Watched {
             seen.looked |= last.is_some_and(|text| text.contains(LOOK_AGAIN));
         }
         let seen = Arc::clone(&self.seen);
-        let failed = |e: &ModelError| seen.lock().unwrap().error = Some(e.to_string());
+        // A call the engine let go of, as it does with a slow answer in a chat, is no failure.
+        let failed = |e: &ModelError| {
+            if !matches!(e, ModelError::Cancelled) {
+                seen.lock().unwrap().error = Some(e.to_string());
+            }
+        };
         let answer = (self.then.complete(request, cancel)).inspect_err(failed)?;
         let seen = Arc::clone(&self.seen);
         Ok(Box::new(answer.inspect(move |event| {
@@ -332,7 +337,7 @@ impl ModelExecutor for Watched {
                     }
                     seen.calls.push((call, looked));
                 }
-                Err(e) => seen.error = Some(e.to_string()),
+                Err(e) if !matches!(e, ModelError::Cancelled) => seen.error = Some(e.to_string()),
                 _ => {}
             }
         })))
@@ -946,6 +951,39 @@ mod tests {
                 assert_eq!(run.when(moment), if failed { "no" } else { "by itself" });
             }
             assert_eq!(run.reported, usize::from(!failed));
+        }
+    }
+
+    /// Fails with this error, before its answer or in it.
+    struct Fails(ModelError, bool);
+
+    impl ModelExecutor for Fails {
+        fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            if self.1 {
+                return Ok(Box::new(std::iter::once(Err(self.0.clone()))));
+            }
+            Err(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_call_the_engine_let_go_of_does_not_discard_the_turn() {
+        for in_answer in [false, true] {
+            for (error, discards) in [
+                (ModelError::Cancelled, false),
+                (ModelError::InvalidRequest("no".into()), true),
+            ] {
+                let seen = Arc::new(Mutex::new(Seen::default()));
+                let watched = Watched {
+                    then: Box::new(Fails(error, in_answer)),
+                    seen: Arc::clone(&seen),
+                };
+                let request = ModelRequest::new("outward", "m", vec![Message::user_text("hi")]);
+                if let Ok(answer) = watched.complete(&request, &CancelToken::new()) {
+                    answer.for_each(drop);
+                }
+                assert_eq!(seen.lock().unwrap().error.is_some(), discards);
+            }
         }
     }
 
