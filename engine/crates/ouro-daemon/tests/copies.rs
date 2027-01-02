@@ -16265,6 +16265,8 @@ mod errands {
                 turn.abandon();
             }
             crate::patience::until("it waited no longer", || !waits());
+            // The other copy is still at work, so only a wait that was let go ends here.
+            assert!(!closes || a.host.wait_idle(crate::patience::PATIENCE));
             assert_eq!(asked.w.heard.all().len(), 8);
             halfway.store(false, SeqCst);
             asked.w.pass_for_chats(MINUTE, &[b]);
