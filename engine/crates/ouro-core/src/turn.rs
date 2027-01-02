@@ -6787,6 +6787,8 @@ fn drive_on<'scope>(
     // Whether they may have seen the start of an answer that a block or an error cut off.
     let mut cut_start = false;
     let mut kept_picture_repair: Option<PendingPictureRepair> = None;
+    // Whether a request of this turn had to be repaired. One to a stand-in never is.
+    let mut repaired = false;
     // A resumed reply is streamed again from its start.
     if let (false, Some(so_far), Some(cb)) = (
         wrote || kept_back,
@@ -7048,9 +7050,28 @@ fn drive_on<'scope>(
         let mut promised;
         // Whether this is a word that the step beside it can't cut off.
         let mut stays = false;
-        let mut became;
+        let mut became = None;
         let mut hung = false;
+        let word_owed = may_speak && owed.is_some_and(|wait| !wait.replied);
+        let (mut again, mut taken_over) = (false, false);
         let response = loop {
+            // Another model takes over. If a word was asked for meanwhile and they still have none,
+            // that one starts on the answer, with a word of its own beside it.
+            if std::mem::replace(&mut again, true) && (word_step || became.is_some() && word_owed) {
+                let repair = kept_picture_repair.take();
+                if let Some(mut first) = kept.take() {
+                    if let Some(repair) = repair.filter(|_| !first.was_invalid()) {
+                        dctx.refused_picture_ids.extend(repair.omitted);
+                    }
+                    first.let_go("first_request_let_go_turn_handed_over");
+                }
+                first_word.held = cfg.effort;
+                taken_over = true;
+                break None;
+            }
+            if repaired && request.is_handed_over() {
+                request = request.without_thinking();
+            }
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             // A tool's own model, such as a memory search, may have left its list there.
             deps.cancel.set_models_tried(Vec::new());
@@ -7161,6 +7182,7 @@ fn drive_on<'scope>(
                             .attr("step", breaker.steps())
                             .attr("error", why.as_str()),
                     );
+                    repaired = true;
                     deps.cancel.refuse_pictures();
                     if resumed_repair {
                         failed_picture_requests.push(request.clone());
@@ -7267,9 +7289,6 @@ fn drive_on<'scope>(
                     fallback: to,
                 })) => {
                     take_over(deps, cfg, fallback, category, *to, before(cut_start))?;
-                    if let Some(mut first) = kept.take() {
-                        first.let_go("first_request_let_go_turn_handed_over");
-                    }
                     hand_over(&mut request, &system, fallback);
                     continue;
                 }
@@ -7415,9 +7434,6 @@ fn drive_on<'scope>(
                     fallback: to,
                 }) => {
                     take_over(deps, cfg, fallback, category, *to, before(cut_start))?;
-                    if let Some(mut first) = kept.take() {
-                        first.let_go("first_request_let_go_turn_handed_over");
-                    }
                     hand_over(&mut request, &system, fallback);
                     continue;
                 }
@@ -7439,15 +7455,14 @@ fn drive_on<'scope>(
                 let silent = event(deps, cfg, "hung_request_let_go", Level::Info);
                 deps.telemetry.emit(silent.attr("times", gave_up));
             }
-            // Unless the first request began in its place, a word was asked for and didn't come. A
-            // late one counts even when a second try took its place.
-            if stays
-                || word_step && (kept.as_ref()).is_some_and(|first| first.cancel().leaves_room())
-            {
+            // Unless the first request began in its place or another model takes over, a word was
+            // asked for and didn't come. A late one counts even when a second try took its place.
+            let first = kept.as_ref().filter(|_| word_step).map(Running::cancel);
+            if first.is_some_and(|first| first.leaves_room() || stays && !first.needs_no_word()) {
                 first_word.asked(&[]);
             }
             first_word.let_go = true;
-            first_word.had_request = word_due.is_some();
+            first_word.had_request = word_due.is_some() || taken_over;
             continue;
         };
         if let Some(fence) = dctx.ownership_fence {

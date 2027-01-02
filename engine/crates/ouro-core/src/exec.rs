@@ -892,7 +892,8 @@ const ASKED_TWICE: u8 = 4;
 const FIRST_ENDED: u8 = 8;
 /// The word goes on even once the first request begins.
 const WORD_STAYS: u8 = 16;
-/// The first request wrote a whole answer that goes out, so nobody needs the word.
+/// Nobody needs the word: the first request wrote a whole answer that goes out, or was blocked and
+/// its turn goes to another model.
 const FIRST_ANSWERED: u8 = 32;
 /// There was something to read before the first request answered, so it is asked again with that.
 const GAVE_WAY: u8 = 64;
@@ -1443,6 +1444,19 @@ impl CancelToken {
         if let Some(beside) = self.beside().filter(|beside| !beside.is_word) {
             beside.mark(FIRST_ANSWERED, 0);
         }
+    }
+
+    /// Says that another model takes over from this first request, and is asked for a word of its
+    /// own. One that hasn't begun beside this request ends, also if it [stays](Self::stay).
+    pub(crate) fn handed_over(&self) {
+        if let Some(beside) = self.beside().filter(|beside| !beside.is_word) {
+            beside.mark(FIRST_BEGAN | FIRST_ANSWERED, 0);
+        }
+    }
+
+    /// Whether this first request ended every word beside it that hadn't begun.
+    pub(crate) fn needs_no_word(&self) -> bool {
+        (self.beside()).is_some_and(|b| !b.is_word && b.stands() & FIRST_ANSWERED != 0)
     }
 
     /// The turn goes on without this word, even if it begins just now, and the first request may be

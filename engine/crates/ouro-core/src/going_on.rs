@@ -181,6 +181,14 @@ impl Running {
                 if let Some(how) = how_it_ends(&event).filter(|_| wanted()) {
                     knows.instead(how);
                 }
+                // Nor does a word wait for the turn to find that another model takes over.
+                let blocked = |error: &ModelError| {
+                    matches!(error, ModelError::RefusedForNow { .. })
+                        || asks.is_handed_over() && error.passes_over_a_stand_in()
+                };
+                if event.as_ref().is_err_and(blocked) {
+                    token.handed_over();
+                }
                 let _ = out.send(event);
             };
             let ran = crate::panics::catch(|| match model.complete(&asks, &token) {
@@ -227,6 +235,13 @@ impl Running {
     /// The turn goes on without it, and `why`, once it is dropped.
     pub(crate) fn let_go(&mut self, why: &'static str) {
         self.rest.let_go = why;
+    }
+
+    /// Whether its provider has refused it as invalid. Only for one that is let go: that takes
+    /// what it said.
+    pub(crate) fn was_invalid(&self) -> bool {
+        let refused = |event| matches!(event, Ok(Err(ModelError::InvalidRequest(_))));
+        self.held.is_empty() && refused(self.rest.events.try_recv())
     }
 
     pub(crate) fn cancel(&self) -> &CancelToken {
