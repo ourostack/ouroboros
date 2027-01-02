@@ -1,0 +1,1 @@
+When you ask your agent to decide, agree to or change something and it needs a moment, its quick first message now says only what it is looking at. It no longer gives a hasty yes or no that the real answer then takes back. Thanks and simple questions still get their whole answer at once.

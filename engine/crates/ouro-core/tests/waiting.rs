@@ -1241,12 +1241,22 @@ fn a_word_that_is_the_warning_goes_out_once_and_the_rest_of_the_news_follows() {
 fn a_word_beside_news_is_asked_to_leave_the_news_unless_it_is_a_warning() {
     let (waiting, wait) = (ari(false), Wait::since(0));
     let plain = waiting.ask(6_000, &wait, false);
-    assert!(plain.contains("the whole answer if you have it") && plain.contains("call rest"));
+    assert!(plain.contains("the whole answer if nothing is left") && plain.contains("call rest"));
     let beside = waiting.ask(6_000, &wait, true);
     assert!(beside.contains(ASKED) && beside.contains("handed you stays out of it"));
     assert!(beside.contains("could be hurt by reading it a few seconds later"));
     assert!(beside.contains("asked for no answer") && beside.contains("call rest"));
     assert!(!beside.contains("whole answer"));
+}
+
+/// It is written before the question is thought through, so it can't be what settles it (#6575).
+#[test]
+fn a_word_is_asked_to_settle_nothing() {
+    for news in [false, true] {
+        let ask = ari(false).ask(6_000, &Wait::since(0), news);
+        assert!(ask.contains("has no yes or no in it, no leaning"), "{ask}");
+        assert!(ask.contains("beyond looking"), "{ask}");
+    }
 }
 
 fn stops() -> Vec<ModelEvent> {
