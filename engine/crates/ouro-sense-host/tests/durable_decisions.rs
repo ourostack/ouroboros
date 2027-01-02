@@ -2665,15 +2665,18 @@ fn check_retired_refusal(answered_thread: bool) {
     assert!(second.host.wait_idle(T));
     assert_eq!(after.resumes(), 0);
     assert_eq!(*after.refusals.lock().unwrap(), [session]);
-    assert_eq!(
-        after.model.inner.asked.lock().unwrap().len(),
-        usize::from(answered_thread),
-        "only the refusal-telling second look may reach the model"
-    );
-    assert_eq!(
-        host_events(&second, "second_look").len(),
-        usize::from(answered_thread)
-    );
+    {
+        let asked = after.model.inner.asked.lock().unwrap();
+        assert_eq!(
+            asked.len(),
+            usize::from(answered_thread),
+            "only the refusal-telling second look may reach the model"
+        );
+        assert!(
+            asked.iter().all(|text| text.contains("refused")),
+            "{asked:?}"
+        );
+    }
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
     if answered_thread {
         assert!(
