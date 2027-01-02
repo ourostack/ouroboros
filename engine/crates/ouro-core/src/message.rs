@@ -1035,6 +1035,10 @@ pub struct ToolDescriptor {
     /// can use. Nothing reads it from the arguments, so it sets no approver.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs_for: Vec<(String, Trust)>,
+    /// What a turn at [`Trust::Family`] is told instead of `description`, which also says what less
+    /// trust can't do: every turn pays for what it is told. [`crate::exec::offered_tools`] picks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_family: Option<String>,
     /// It changes something and is still quick enough for the turn that talks with a person.
     #[serde(default)]
     pub in_chat: bool,
@@ -1133,6 +1137,7 @@ impl ToolDescriptor {
             needs: None,
             needs_with: Vec::new(),
             needs_for: Vec::new(),
+            at_family: None,
             in_chat: false,
             checks_trust: false,
             outside: None,
@@ -1213,6 +1218,12 @@ impl ToolDescriptor {
     /// Says that `what`, which no argument's presence shows, needs at least `trust`.
     pub fn needing_for(mut self, what: impl Into<String>, trust: Trust) -> Self {
         self.needs_for.push((what.into(), trust));
+        self
+    }
+
+    /// Tells a turn at Family trust `text` in place of the description.
+    pub fn told_at_family(mut self, text: impl Into<String>) -> Self {
+        self.at_family = Some(text.into());
         self
     }
 
