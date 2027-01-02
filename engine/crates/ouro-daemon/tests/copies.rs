@@ -1596,8 +1596,12 @@ mod sends {
         let again = send_from(&b, "imessage:requester", "guest-01", "Shuttle at four");
         assert!(again.unwrap_err().contains("already sent this"));
         assert_eq!(heard.0.lock().unwrap().len(), 2);
-        send_from(&b, "imessage:requester", "guest-01", "Shuttle at four").unwrap();
+        let amended = "Shuttle at four, in case this is a repeat";
+        send_from(&b, "imessage:requester", "guest-01", amended).unwrap();
         assert_eq!(heard.0.lock().unwrap().len(), 3);
+        // That one is out, so the next is told of again.
+        let again = send_from(&b, "imessage:requester", "guest-01", "Shuttle at four");
+        assert!(again.unwrap_err().contains("already sent this"));
     }
 
     /// Takes every message and can't say whether it arrived.
@@ -1814,14 +1818,16 @@ mod sends {
         exchange(&w, &a, &b);
         send_from(&a, "imessage:requester", "guest-01", "Shuttle at four").unwrap_err();
         exchange(&w, &a, &b);
-        let send = |held: &str| {
+        let send_with = |held: &str, text: &str| {
             let path = w.dir.path().join("image.txt");
             std::fs::write(&path, held).unwrap();
             let input = json!({
                 "sense": "teams", "conversation_id": "guest-01", "attachments": [{"path": path}],
+                "text": text,
             });
             send_input(&b, "imessage:requester", &input)
         };
+        let send = |held: &str| send_with(held, "");
         for held in ["the map", "the menu"] {
             let said = send(held).unwrap_err();
             assert!(said.contains("may already have sent"), "{held}: {said}");
@@ -1830,6 +1836,9 @@ mod sends {
         for held in ["the map", "the menu"] {
             send(held).unwrap();
         }
+        // Words may be added to one with a file too.
+        send_with("the plan", "Here it is ").unwrap_err();
+        send_with("the plan", "Here it is, maybe again").unwrap();
     }
 
     #[test]

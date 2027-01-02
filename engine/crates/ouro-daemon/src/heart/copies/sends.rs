@@ -533,8 +533,9 @@ impl SentElsewhere {
                                     make the same call again."
                 .to_string(),
             (Some(_), Some(shown)) if shown.iter().any(|s| s.trim() == said) => {
-                "The chat was just read: this same message is there, so it arrived. Don't send it \
-                 again."
+                "The chat was just read: this same message is there, so most likely it arrived, \
+                 and there is nothing left to send. Only if you mean to say it once more, make the \
+                 same call again."
                     .to_string()
             }
             (Some(_), Some(_)) if guest => "The chat was just read: it shows messages from you \

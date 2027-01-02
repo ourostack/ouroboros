@@ -1433,6 +1433,37 @@ mod tests {
         assert!(said(50).is_empty());
     }
 
+    #[test]
+    fn a_busy_chat_still_says_what_was_sent_first_or_that_it_cant() {
+        for (after_it, seen) in [(450, true), (5_000, false)] {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+            std::thread::spawn(move || {
+                let row = |n: usize| {
+                    json!({"guid": format!("m{n}"), "isFromMe": n == 0, "dateCreated": 100 + n,
+                           "text": if n == 0 { "the van is at four" } else { "ok" }})
+                };
+                for req in server.incoming_requests() {
+                    let ask = |name: &str| -> usize {
+                        let query = req.url().split(['?', '&']);
+                        let value = query.filter_map(|q| q.split_once('='));
+                        let mut value = value.filter(|(key, _)| *key == name);
+                        value.next().map_or(0, |(_, v)| v.parse().unwrap())
+                    };
+                    let rows = (0..=after_it).rev().skip(ask("offset")).take(ask("limit"));
+                    let rows: Vec<_> = rows.map(row).collect();
+                    let reply = json!({"status": 200, "data": rows}).to_string();
+                    let _ = req.respond(tiny_http::Response::from_string(reply));
+                }
+            });
+            let said = SenseHandler::said_after(&handler(&url), CHAT, 50);
+            match seen {
+                true => assert_eq!(said.unwrap(), ["the van is at four"]),
+                false => assert!(said.is_err(), "{said:?}"),
+            }
+        }
+    }
+
     fn message(key: &str, text: &str, ui: Option<ComposedUi>) -> OutboundParams {
         OutboundParams {
             in_reply_to: None,
