@@ -2797,6 +2797,11 @@ fn a_chat_that_streams_is_told_its_text_is_seen_as_written_and_others_are_not() 
     };
     let as_written = told("They see what you write here as you write it.");
     assert_eq!(as_written, [true, true, false, false, false]);
+    // There an answer is held up by the calls before it, and is sent once they start (#6658).
+    let before_calls = told("write it, before any call that isn't needed to answer it");
+    assert_eq!(before_calls, as_written);
+    let once = told("after the calls don't say it again");
+    assert_eq!(once, as_written);
     // Where nothing shows until the reply is whole, what is written behind an answer delays it
     // (#6584).
     let answer_first = told("send it by itself with send_message before");
