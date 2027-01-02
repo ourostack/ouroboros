@@ -438,8 +438,12 @@ struct Came {
     unread: Option<String>,
     /// Whether the provider first refused the quick question.
     refused: bool,
-    /// The tools Pip called for it, and then those its jobs called.
-    called: [Vec<String>; 2],
+    /// How long the quick question took.
+    took: Option<Duration>,
+    /// The tools Pip called for it.
+    called: Vec<String>,
+    /// The tools its jobs called, and what went wrong in them.
+    jobs: Vec<String>,
 }
 
 impl Room {
@@ -470,10 +474,11 @@ impl Room {
         let read = read.map(str::to_string);
         let unread = self.inner.failed.lock().unwrap().clone();
         let refused = self.inner.refused.load(Ordering::SeqCst);
-        let in_turn = self.called();
-        self.run_jobs()?;
+        let took = *self.inner.took.lock().unwrap();
+        let called = self.called();
+        let jobs = self.run_jobs()?;
         let sent = self.phone.0.lock().unwrap()[before..].to_vec();
-        if sent.is_empty() && in_turn.iter().any(|call| call.starts_with("hand_off ")) {
+        if sent.is_empty() && called.iter().any(|call| call.starts_with("hand_off ")) {
             eprintln!("nothing came of a job handed off for: {words}");
         }
         Ok(Came {
@@ -481,8 +486,21 @@ impl Room {
             read,
             unread,
             refused,
-            called: [in_turn, self.called()],
+            took,
+            called,
+            jobs,
         })
+    }
+
+    /// Moves the chat on to `minute`. What Pip sends because something came due by then answers no
+    /// message, so it is returned apart, with what its jobs did.
+    fn until(&self, minute: u64) -> Result<(Vec<String>, Vec<String>), String> {
+        let before = self.phone.0.lock().unwrap().len();
+        // The jobs took some of the time already.
+        let at = NOW + minute * 60_000;
+        (self.clock).advance(at.saturating_sub(self.clock.now_ms()));
+        let jobs = self.run_jobs()?;
+        Ok((self.phone.0.lock().unwrap()[before..].to_vec(), jobs))
     }
 
     /// Waits until no turn of the chat is left. A turn whose model failed for good is an error.
@@ -501,11 +519,12 @@ impl Room {
     }
 
     /// Runs what is due, and what comes of it, until two looks find nothing. What Pip set for later
-    /// in the chat waits for that.
-    fn run_jobs(&self) -> Result<(), String> {
+    /// in the chat waits for that. Returns the tools called and what went wrong: a job that fails is
+    /// the agent's own doing, and only one whose provider refused it for good is an error here.
+    fn run_jobs(&self) -> Result<Vec<String>, String> {
         let store = self.daemon.arc_store().map_err(|e| e.to_string())?;
         let began = Instant::now();
-        let mut still = 0;
+        let (mut still, mut wrong) = (0, vec![]);
         while still < 2 {
             if began.elapsed() > JOBS {
                 eprintln!("a job went on past the next message");
@@ -514,11 +533,15 @@ impl Room {
             // A job's next step can be due a moment after the last.
             self.clock.advance(1_000);
             let heard = self.phone.0.lock().unwrap().len();
+            // A quick read that failed is no job's fault.
+            self.inner.failed.lock().unwrap().take();
             let look = self.scheduler.tick();
-            self.quiet()?;
-            if !look.errors.is_empty() {
-                return Err(look.errors.join("; "));
+            let failed = self.inner.failed.lock().unwrap().take();
+            if let Some(why) = failed.filter(|_| !look.errors.is_empty()) {
+                return Err(why);
             }
+            wrong.extend(look.errors.iter().map(|e| format!("FAILED: {e}")));
+            self.quiet()?;
             let now = self.clock.now_ms();
             let tasks = store.list_scheduled_tasks().map_err(|e| e.to_string())?;
             let waits = tasks.iter().any(|task| {
@@ -533,7 +556,9 @@ impl Room {
             still = if idle { still + 1 } else { 0 };
             std::thread::sleep(Duration::from_millis(if waits { 1_000 } else { 20 }));
         }
-        Ok(())
+        let mut did = self.called();
+        did.extend(wrong);
+        Ok(did)
     }
 }
 
@@ -570,7 +595,7 @@ fn play(chat: &Chat, provider: &str, model: &str, build: Build) -> Result<Played
         Some(_) => "D".into(),
         None => (came.unread).map_or("none".to_string(), |why| format!("none: {why}")),
     };
-    let took_ms = room.inner.took.lock().unwrap().map(|took| took.as_millis());
+    let took_ms = came.took.map(|took| took.as_millis());
     Ok(Played {
         reply,
         read,
@@ -742,19 +767,21 @@ fn play_busy(busy: &Busy, target: (&str, &str), build: Build) -> Result<Stretch,
     };
     for (i, line) in busy.said.iter().enumerate() {
         let minute = line.minute;
-        // The jobs took some of the time already.
-        let at = NOW + minute * 60_000;
-        room.clock.advance(at.saturating_sub(room.clock.now_ms()));
+        let (unasked, due) = room.until(minute)?;
         let came = room.say(&line.who, &line.words, &format!("busy-{i}"))?;
         let sent = came.sent;
         went.unanswered += usize::from(line.asks && sent.is_empty());
         went.several += usize::from(sent.len() > 1);
         went.refused += usize::from(came.refused);
         went.told += usize::from(came.read.is_some());
-        for (by, called) in ["Pip", "its jobs"].iter().zip(&came.called) {
-            if !called.is_empty() {
-                let called = called.join("; ").replace('\n', " ");
-                went.called += &format!("[{minute} min] {}: {by} called {called}\n", line.who);
+        for (by, did) in [
+            ("before it, jobs", &due),
+            ("Pip", &came.called),
+            ("its jobs", &came.jobs),
+        ] {
+            if !did.is_empty() {
+                let did = did.join("; ").replace('\n', " ");
+                went.called += &format!("[{minute} min] {}: {by}: {did}\n", line.who);
             }
         }
         let of = |who: &str, words: &str, asks| Line {
@@ -763,6 +790,8 @@ fn play_busy(busy: &Busy, target: (&str, &str), build: Build) -> Result<Stretch,
             words: words.into(),
             asks,
         };
+        went.said
+            .extend(unasked.iter().map(|words| of("Pip", words, false)));
         went.said.push(of(&line.who, &line.words, line.asks));
         went.said
             .extend(sent.iter().map(|words| of("Pip", words, false)));
