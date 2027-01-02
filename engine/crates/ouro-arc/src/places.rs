@@ -19,7 +19,8 @@ use ouro_core::ToolContext;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
 pub(crate) const SOURCES: &str = "record_sources";
 
@@ -233,6 +234,26 @@ impl ArcStore {
                 };
             }
             Ok(())
+        })
+    }
+
+    /// The lines of the diary and the notes in `bundle_root` that this machine wrote from a place
+    /// that `is_held`, each trimmed. One whose place can't be read counts as held.
+    pub fn lines_from(
+        &self,
+        bundle_root: &Path,
+        is_held: impl Fn(&Place) -> bool,
+    ) -> Result<HashSet<String>> {
+        self.read_transaction(|tx| {
+            let Some(machine) = remembered(tx)? else {
+                return Ok(HashSet::new());
+            };
+            let mut held = crate::fts::desk_lines(bundle_root);
+            held.retain(|line| {
+                let source = tx.source_at(&line_key(&machine, line));
+                source.map_or(true, |source| is_held(&source.place))
+            });
+            Ok(held)
         })
     }
 

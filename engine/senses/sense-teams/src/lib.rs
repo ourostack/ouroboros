@@ -115,7 +115,7 @@ pub mod webhook;
 
 use ouro_sense_sdk::telemetry::TelemetrySink;
 use ouro_sense_sdk::transport::Connector;
-use ouro_sense_sdk::{Capabilities, ClientConfig, HealthStatus, SenseClient};
+use ouro_sense_sdk::{ActionName, Capabilities, ClientConfig, HealthStatus, SenseClient};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -148,7 +148,9 @@ pub fn capabilities() -> Capabilities {
         media_upload: true,
         voice_realtime: false,
         composed_ui: true,
-        actions: vec![ouro_sense_sdk::ActionName::PersonVouch.as_str().into()],
+        actions: [ActionName::PersonVouch, ActionName::PlacePeople]
+            .map(|action| action.as_str().into())
+            .to_vec(),
     }
 }
 

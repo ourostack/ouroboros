@@ -192,7 +192,7 @@ pub struct GroupChat {
     pub participants: Vec<Participant>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Participant {
     pub handle: String,
     /// `(name, friend_id)` when a friend record claims the handle.

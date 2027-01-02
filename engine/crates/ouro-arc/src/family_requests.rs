@@ -46,6 +46,15 @@ pub struct FamilyReview {
     pub decision: Option<FamilyDecision>,
     /// Why Family left it pending: who has it, or what it waits for.
     pub waiting: Option<String>,
+    /// When `waiting` is a question the owner was asked.
+    pub owner_asked_at_ms: Option<u64>,
+}
+
+/// A question the owner was asked about a request and hasn't answered.
+pub struct Unanswered {
+    pub id: String,
+    pub question: String,
+    pub asked_at_ms: u64,
 }
 
 /// An undecided request, without its lower-trust words.
@@ -53,6 +62,8 @@ pub struct PendingFamilyRequest {
     pub id: String,
     pub at_ms: u64,
     pub waiting: Option<String>,
+    /// Whether `waiting` is a question the owner was asked.
+    pub owner_asked: bool,
     /// Where the turn started for it stands, as far as its task shows.
     pub turn: ReviewTurn,
 }
@@ -155,6 +166,12 @@ impl ArcStore {
                 .unwrap_or(true)
     }
 
+    /// Whether `session` reviews a request that another session settled or gave a reason to wait, or
+    /// that is another machine's, so nothing more of it should go out.
+    pub fn family_review_is_over(&self, session: &str) -> Result<bool> {
+        self.read_transaction(|tx| review_is_over(tx, session))
+    }
+
     /// Whether `session` reviews a request that needs no further turn of it: something was
     /// recorded for it, by any session, or it is another machine's.
     pub fn family_review_is_settled(&self, session: &str) -> Result<bool> {
@@ -200,7 +217,8 @@ impl ArcStore {
                      json_extract(b.body, '$.review_started_at_ms'),
                      json_extract(t.body, '$.status'), json_extract(t.body, '$.machine_id'),
                      json_extract(b.body, '$.machine'), json_extract(t.body, '$.last_run_ms'),
-                     json_extract(b.body, '$.waiting_machine')
+                     json_extract(b.body, '$.waiting_machine'),
+                     json_extract(b.body, '$.owner_asked_at_ms')
                  FROM runtime_blobs b LEFT JOIN scheduled_tasks t
                      ON t.id = ?1 || substr(b.key, length('family_request:') + 1)
                  WHERE b.key GLOB 'family_request:*' AND json_type(b.body, '$.decision') IS NULL
@@ -228,6 +246,7 @@ impl ArcStore {
                     id: r.get(0)?,
                     at_ms: r.get(1)?,
                     waiting,
+                    owner_asked: r.get::<_, Option<u64>>(9)?.is_some(),
                     turn,
                 })
             })?;
@@ -295,23 +314,60 @@ impl ArcStore {
     }
 
     /// Says in `session` why an undecided request stays pending. `false` when it is already
-    /// decided.
-    pub fn hold_family_request(&self, id: &str, reason: &str, session: &str) -> Result<bool> {
+    /// decided. `owner_asked_at_ms` is given when the reason is a question the owner was asked.
+    pub fn hold_family_request(
+        &self,
+        id: &str,
+        reason: &str,
+        owner_asked_at_ms: Option<u64>,
+        session: &str,
+    ) -> Result<bool> {
         let overtaken = reviewed_in(session) != Some(id);
         self.transaction(|tx| {
             let held = tx.conn().execute(
                 "UPDATE runtime_blobs SET body = json_set(body, '$.waiting', ?2,
-                     '$.waiting_machine',
+                     '$.owner_asked_at_ms', ?4, '$.waiting_machine',
                      (SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = 'machine'),
                      '$.review_over', ?3 OR coalesce(json_extract(body, '$.review_over'), 0)),
                      generation = generation + 1
                  WHERE key = 'family_request:' || ?1 AND json_type(body, '$.decision') IS NULL",
-                params![id, reason, overtaken],
+                params![id, reason, overtaken, owner_asked_at_ms],
             )? == 1;
             if held {
                 end_review(tx, id)?;
             }
             Ok(held)
+        })
+    }
+
+    /// The questions from this machine the owner hasn't answered, each brought up with one of their
+    /// messages only. `messages` are the keys of those the turn answers, its own first, so that a
+    /// turn that starts over, or answers later what an earlier one couldn't, is given the same ones.
+    pub fn bring_up_unanswered(&self, messages: &[&str]) -> Result<Vec<Unanswered>> {
+        let all = serde_json::to_string(messages)?;
+        self.transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "UPDATE runtime_blobs SET body = json_set(body, '$.brought_up_in', ?1),
+                     generation = generation + 1
+                 WHERE key GLOB 'family_request:*' AND json_type(body, '$.decision') IS NULL
+                     AND json_extract(body, '$.owner_asked_at_ms') IS NOT NULL
+                     AND coalesce(json_extract(body, '$.brought_up_in'), ?1) IN
+                         (SELECT value FROM json_each(?2))
+                     AND json_extract(body, '$.waiting_machine') IS
+                         (SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = 'machine')
+                 RETURNING substr(key, length('family_request:') + 1),
+                     json_extract(body, '$.waiting'), json_extract(body, '$.owner_asked_at_ms')",
+            )?;
+            let rows = stmt.query_map(params![messages.first(), all], |r| {
+                Ok(Unanswered {
+                    id: r.get(0)?,
+                    question: r.get(1)?,
+                    asked_at_ms: r.get(2)?,
+                })
+            })?;
+            let mut asked = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            asked.sort_by(|a, b| (a.asked_at_ms, &a.id).cmp(&(b.asked_at_ms, &b.id)));
+            Ok(asked)
         })
     }
 
@@ -419,7 +475,7 @@ mod tests {
             let own = cp.session_id.as_str();
             let session = if by == "own" { own } else { by };
             let ended = match holds {
-                true => arc.hold_family_request(&id, "Robin has it", session),
+                true => arc.hold_family_request(&id, "Robin has it", None, session),
                 false => arc.decide_family_request(&id, &FamilyDecision::Done, session, 3),
             };
             assert!(ended.unwrap());
@@ -432,7 +488,7 @@ mod tests {
                 let how = arc.approval_disposition(&cp.id).unwrap();
                 assert_eq!(how, Some(ApprovalDisposition::Cancelled));
                 // The review saying the same afterwards doesn't bring its question back.
-                arc.hold_family_request(&id, "Mine", own).unwrap();
+                arc.hold_family_request(&id, "Mine", None, own).unwrap();
                 assert!(arc.put(&question(&id)).is_err());
             }
         }
@@ -460,7 +516,7 @@ mod tests {
             }
             if stage == "held" {
                 first
-                    .hold_family_request(&id, "Robin has it", "cli")
+                    .hold_family_request(&id, "Robin has it", None, "cli")
                     .unwrap();
             }
             let second = copy(&first, &dir.path().join(format!("{stage}.db")));
@@ -474,7 +530,7 @@ mod tests {
                     .unwrap()
             );
             second
-                .hold_family_request(&id, "Asking there", "cli")
+                .hold_family_request(&id, "Asking there", None, "cli")
                 .unwrap();
             assert_ne!(turn(&second), ReviewTurn::Elsewhere, "its own reason shows");
             let done = second.decide_family_request(&id, &FamilyDecision::Done, "cli", 4);

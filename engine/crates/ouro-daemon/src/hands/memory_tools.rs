@@ -12,6 +12,7 @@ use crate::friend_context::{
 };
 use crate::hands::memory_reader::{Asked, Chosen, MemoryReader, Picked};
 use crate::proprioception::applies::{MESSAGE, last};
+use crate::proprioception::shown::Shown;
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, Candidates, DEFAULT_MEMORY_LIMIT, FoundAs, KIND_KEPT_WORDS, KIND_OBLIGATIONS,
@@ -316,7 +317,10 @@ impl MemoryTools {
             kinds = vec![KIND_KEPT_WORDS.into()];
         }
         let only_chat = self.only_chat(ctx)?;
-        let kept = self.kept_words(only_chat.as_deref())?;
+        let (store, root, now_ms) = (&self.store, &self.bundle_root, self.clock.now_ms());
+        let may = Shown::to_call(store, root, self.steering.as_deref(), ctx, now_ms);
+        let mut kept = self.kept_words(only_chat.as_deref())?;
+        kept.retain(|id, line| may.record(store, KIND_KEPT_WORDS, id, line));
         let limit = parse_limit(input, self.most_hits)?;
         let status_raw = optional_str(input, "status")?;
         let status = status_raw.map(StatusFilter::parse);
@@ -338,7 +342,6 @@ impl MemoryTools {
             return Err("`since` is after `until`".into());
         }
 
-        let now_ms = self.clock.now_ms();
         self.store
             .sync_memory_index(Some(&self.bundle_root), now_ms)
             .map_err(|e| e.to_string())?;
@@ -347,11 +350,14 @@ impl MemoryTools {
                 && friend.as_ref().is_none_or(|f| roster.links(f, hit))
                 && since.is_none_or(|from| hit.updated_at_ms >= from)
                 && until.is_none_or(|to| hit.updated_at_ms > 0 && hit.updated_at_ms <= to)
+                && (hit.source.record())
+                    .is_none_or(|body| may.record(store, &hit.kind, &hit.id, body))
         };
         let options = MemorySearchOptions {
             kinds: kinds.clone(),
             limit,
             now_ms,
+            held: may.held_lines(store, root)?,
         };
         // A restricted turn matches only what its chat saw, never the private note in the index.
         let public = if only_chat.is_some()
@@ -699,7 +705,7 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "look_up",
-                "Search what I remember: records, diary, friend notes, profiles and `kept_words` (people's own lines, kept daily). Search before I do, draft, book, pay for or advise on anything to do with a person, animal, thing or plan I may have notes on, even when the message seems complete: a note may say why not. It's history, not how things stand now. Can take a minute. Own or Family trust; a turn below Own trust finds only its own chat's `kept_words`.",
+                "Search what I remember: records, diary, friend notes, profiles and `kept_words` (people's own lines, kept daily). Search before I do, draft, book, pay for or advise on anything to do with a person, animal, thing or plan I may have notes on, even when the message seems complete: a note may say why not. It's history, not how things stand now, and mostly lacks today: read that chat with `peek_session` before saying nobody told me. Can take a minute. Own or Family trust; a turn below Own trust finds only its own chat's `kept_words`.",
                 json!({
                     "type": "object",
                     "properties": {

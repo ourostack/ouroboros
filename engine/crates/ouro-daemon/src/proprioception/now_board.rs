@@ -188,7 +188,7 @@ impl Lately {
 
 impl Lately {
     /// Leaves out what comes from a chat that `may` not be shown.
-    fn keep(&mut self, may: impl Fn(&str) -> bool) {
+    pub(crate) fn keep(&mut self, may: impl Fn(&str) -> bool) {
         self.running.retain(|r| may(&r.chat.id));
         self.chats
             .retain(|c| may(&c.chat.id) && c.newest.iter().all(|said| may(&said.by.id)));
@@ -427,6 +427,7 @@ impl View<'_> {
                             ago_ms: now_ms.saturating_sub(r.at_ms),
                             id: r.id,
                             waiting: r.waiting,
+                            owner_asked: r.owner_asked,
                             turn: r.turn,
                         })
                         .collect();
@@ -642,10 +643,7 @@ impl View<'_> {
         tasks.retain(|t| {
             let ours = |m: &JobMonitor| self.keeps(t, m);
             let watch = watches.get(&t.id);
-            if t.status == TASK_PAUSED
-                && watch.is_some_and(ours)
-                && self.shown.task(self.arc, &t.id)
-            {
+            if t.status == TASK_PAUSED && watch.is_some_and(ours) && self.shown.task(self.arc, t) {
                 board.paused_watches.push((t.id.clone(), t.prompt.clone()));
             }
             self.is_live(t, watch, paused, now_ms) && !besides(t)
@@ -1285,22 +1283,28 @@ impl<'a> Labels<'a> {
     /// The session `asked` names to `asker`: by its id, its name, both as the board writes them, or
     /// the one id with that part (`doctor` for `mcp:local:doctor`). A name several share is the
     /// one `asker`'s board shows newest, returned with the others; one that fits none is refused
-    /// with the closest.
+    /// with the closest. One that isn't `shown` to the asker is as good as not there.
     pub(crate) fn resolve(
         &self,
         asked: &str,
         asker: &str,
         running: &[ActiveTurn],
+        shown: &Shown,
     ) -> Result<(String, Vec<String>), String> {
-        if let Some(id) = crate::recorded_session_id(self.bundle_root, asked) {
+        let may = |id: &str| shown.session(self.arc, id);
+        if let Some(id) = crate::recorded_session_id(self.bundle_root, asked).filter(|id| may(id)) {
             return Ok((id, Vec::new()));
         }
         // Listing every session reads every message, so an id that has a history goes first.
-        if self.arc.has_session_history(asked).unwrap_or(false) {
+        if self.arc.has_session_history(asked).unwrap_or(false) && may(asked) {
             return Ok((asked.to_string(), Vec::new()));
         }
-        if let Some(id) = self.waiting_task(asked) {
-            return Ok((format!("scheduled:{id}"), Vec::new()));
+        let waiting = self.waiting_task(asked);
+        if let Some(id) = waiting
+            .map(|id| format!("scheduled:{id}"))
+            .filter(|id| may(id))
+        {
+            return Ok((id, Vec::new()));
         }
         let mut ids = self.arc.sessions().map_err(|e| e.to_string())?;
         for turn in running {
@@ -1308,6 +1312,7 @@ impl<'a> Labels<'a> {
                 ids.insert(0, turn.session_id.clone());
             }
         }
+        ids.retain(|id| may(id));
         if ids.iter().any(|id| id == asked) {
             return Ok((asked.to_string(), Vec::new()));
         }
@@ -1326,7 +1331,10 @@ impl<'a> Labels<'a> {
         let mut all: Vec<Named> = ids.iter().map(|id| self.session(id)).collect();
         let mut fit: Vec<&Named> = all.iter().filter(|n| goes_by(n, asked)).collect();
         // A history from before the store kept them.
-        if fit.is_empty() && crate::session_history_path(self.bundle_root, asked).is_file() {
+        if fit.is_empty()
+            && crate::session_history_path(self.bundle_root, asked).is_file()
+            && may(asked)
+        {
             return Ok((asked.to_string(), Vec::new()));
         }
         if fit.is_empty() && wanted.contains(char::is_alphanumeric) {

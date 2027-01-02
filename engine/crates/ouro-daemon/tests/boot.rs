@@ -483,7 +483,7 @@ impl ModelExecutor for CountingModel {
     }
 }
 
-struct Danger(Arc<AtomicUsize>);
+pub(crate) struct Danger(pub(crate) Arc<AtomicUsize>);
 
 impl ToolExecutor for Danger {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
@@ -3589,6 +3589,14 @@ fn a_chat_that_streams_is_told_its_text_is_seen_as_written_and_others_are_not() 
     };
     let as_written = told("They see what you write here as you write it.");
     assert_eq!(as_written, [true, true, false, false, false]);
+    // There an answer is held up only by the calls written before it (#6658).
+    for words in [
+        "As soon as you know the answer to a question of theirs, open your reply with it, even if that reply only calls find_tools or record_feedback; notes, cards and hand-offs go after it. Until then, or when they asked no question, write a word or an update there.",
+        "End with any answer they don't have yet",
+        "write only what's new, such as something you said you'd do that failed, or call rest",
+    ] {
+        assert_eq!(told(words), as_written, "{words}");
+    }
     // Where nothing shows until the reply is whole, what is written behind an answer delays it
     // (#6584).
     let answer_first = told("send it by itself with send_message before");

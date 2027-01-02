@@ -4,6 +4,7 @@
 use crate::common::*;
 use ouro_arc::TurnStatus;
 use ouro_core::exec::{ManualClock, Trust};
+use ouro_sense_host::host::Host;
 use ouro_sense_host::relay::About;
 use ouro_sense_host::runner::{TurnReply, TurnRequest};
 use ouro_sense_sdk::{Capabilities, InboundParams, SenseClient};
@@ -231,6 +232,36 @@ fn a_persons_text_joins_the_turn_that_news_started() {
     let ran = ran(&log);
     assert_eq!(ran.len(), 1, "{ran:?}");
     assert!(ran[0].read.join("\n").contains("and my question"));
+    client.shutdown();
+}
+
+/// Alice owns the agent, and the news comes in under her name.
+#[test]
+fn news_is_the_owners_word_only_once_the_owner_wrote_too() {
+    let gate = Arc::<Gate>::default();
+    let host = Arc::new(std::sync::OnceLock::<Host>::new());
+    let counts = Arc::new(Mutex::new(Vec::new()));
+    let (held, asks, kept) = (gate.clone(), host.clone(), counts.clone());
+    let run = FnRunner::new(move |req: &TurnRequest, _| {
+        let answers_owner = || asks.get().unwrap().answers_owner("chat-dm:c1");
+        let before = answers_owner();
+        held.pass();
+        req.cancel.take_steering();
+        kept.lock().unwrap().push((before, answers_owner()));
+        TurnReply::Silent
+    });
+    let rig = rig_with(run, |_| {});
+    assert!(host.set(rig.host.clone()).is_ok());
+    let (client, _) = open(&rig);
+    put(&rig, &dm("k0", ""), Trust::Family, "job:1:1", "news");
+    gate.wait_reached(1);
+    client.send_inbound(&dm("k1", "yes, tell them")).unwrap();
+    wait_for("the yes to come in", || {
+        rig.store.turn_attempt("chat:chat-dm:k1").unwrap().is_some()
+    });
+    gate.release();
+    idle(&rig);
+    assert_eq!(*counts.lock().unwrap(), [(false, true)]);
     client.shutdown();
 }
 
