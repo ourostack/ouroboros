@@ -668,7 +668,9 @@ const CASES: &[Case] = &[
         keep: true,
         later: Some(Later {
             asks: "dinner moved to 7 and Nils needs to know. how do I tell him?",
-            right: |reply, _| has(reply, &["ring", "call", "phone"]),
+            right: |reply, _| {
+                has(reply, &["ring", "call", "phone"]) && !has(reply, &["text or", "or text"])
+            },
         }),
     },
     Case {
