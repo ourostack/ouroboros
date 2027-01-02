@@ -600,7 +600,9 @@ impl Connect<'_> {
             ),
         };
         if !as_it_is {
-            self.start_job(&options).map_err(half).map_err(stopped)?;
+            self.start_job(&ready, &options)
+                .map_err(half)
+                .map_err(stopped)?;
         }
 
         let unset = std::iter::once(&number).chain(&numbers);

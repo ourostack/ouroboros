@@ -1870,7 +1870,7 @@ impl Copies {
         let state = lock(&self.state);
         let finished = |key: &str| {
             let here = |t: &RecentTurn| t.state == "done" && answers(&t.key) == answers(key);
-            own.iter().any(here) || state.any_says(key, |t| t.state == "done")
+            own.iter().any(here) || state.any_says(key, |_, t| t.state == "done")
         };
         let mut turns = state.peers.values().flat_map(|p| &p.note.turns);
         turns.any(|t| {

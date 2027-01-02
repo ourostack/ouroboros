@@ -4368,3 +4368,32 @@ fn only_a_persons_message_counts_as_one() {
     said("imessage", 400, json!({"is_group": true}));
     assert_eq!(s.last_person_inbound_ms().unwrap(), Some(400));
 }
+
+/// Another computer goes by this to tell whether a message still needs an answer.
+#[test]
+fn a_message_that_joined_a_turn_shares_whether_its_answer_went_out() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let payload = json!({"params": {"conversation_id": "c1"}});
+    for key in ["first", "joined"] {
+        let ev = InboundEvent {
+            transport: "chat",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        store.record_inbound(&ev, 100).unwrap();
+    }
+    store.join_turn("first", "joined", 100).unwrap();
+    let went_out = || {
+        let turns = store.recent_turns(0, 9).unwrap();
+        ["first", "joined"].map(|key| turns.iter().find(|t| t.key == key).unwrap().went_out)
+    };
+    assert_eq!(went_out(), [None, None]);
+    let answer = attempt("out:first:1", false, false);
+    store.begin_side_effect(&answer, 101).unwrap();
+    assert_eq!(went_out(), [Some(true); 2]);
+    store.mark_unsent("out:first:1", 102).unwrap();
+    assert_eq!(went_out(), [Some(false); 2]);
+    store.mark_wrote("first", 103).unwrap();
+    assert_eq!(went_out(), [Some(true); 2]);
+}

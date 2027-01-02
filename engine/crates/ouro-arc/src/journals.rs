@@ -230,9 +230,10 @@ pub struct RecentTurn {
     /// That call's own limit, from its start.
     #[serde(default)]
     pub limit_ms: u64,
-    /// Whether an answer of its may have reached the chat: `false` when each certainly never left
-    /// ([`ArcStore::mark_unsent`]), `None` when it gave none or its build doesn't say. For a line
-    /// handed to the chat, `true` once the person has it ([`ArcStore::confirm_relay`]).
+    /// Whether an answer of its, or of the turn it joined, may have reached the chat: `false` when
+    /// each certainly never left ([`ArcStore::mark_unsent`]), `None` when there was none or its
+    /// build doesn't say. One written with `send_message` counts ([`ArcStore::mark_wrote`]). For a
+    /// line handed to the chat, `true` once the person has it ([`ArcStore::confirm_relay`]).
     #[serde(default)]
     pub went_out: Option<bool>,
 }
@@ -240,6 +241,8 @@ pub struct RecentTurn {
 /// `which` picks the messages, by the journal row `i`.
 fn recent_turns_sql(which: &str) -> String {
     let answered = crate::owed::answered_sql("i.idempotency_key");
+    let wrote =
+        "EXISTS (SELECT 1 FROM control_flags w WHERE w.name = 'wrote:' || a.key AND w.value = 1)";
     format!(
         "\
 SELECT i.idempotency_key,
@@ -258,12 +261,20 @@ SELECT i.idempotency_key,
                  'session_history:' || json_extract(i.payload, '$.session')), 0),
        coalesce((SELECT 1 FROM control_flags
                  WHERE name = 'relay-sent:' || i.idempotency_key AND value = 1),
-       (SELECT max(NOT (j.receipt IS NULL AND j.attempts = 1
-                        AND EXISTS (SELECT 1 FROM control_flags f
-                                    WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1)))
-        FROM side_effect_journal j
-        WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
-        AND j.idempotency_key < 'out:' || i.idempotency_key || ';'))
+       (SELECT max({wrote}
+                   OR NOT (j.receipt IS NULL AND j.attempts = 1
+                           AND EXISTS (SELECT 1 FROM control_flags f
+                                       WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1)))
+        FROM (SELECT i.idempotency_key AS key
+              UNION SELECT substr(name, instr(name, char(10)) + 1) FROM control_flags
+                WHERE name > 'joined:' || i.idempotency_key || char(10)
+                AND name < 'joined:' || i.idempotency_key || char(11)
+              UNION SELECT substr(name, instr(name, char(10)) + 1) FROM control_flags
+                WHERE name > 'waited:' || i.idempotency_key || char(10)
+                AND name < 'waited:' || i.idempotency_key || char(11)) a
+        LEFT JOIN side_effect_journal j ON j.idempotency_key > 'out:' || a.key || ':'
+        AND j.idempotency_key < 'out:' || a.key || ';'
+        WHERE j.idempotency_key IS NOT NULL OR {wrote}))
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE {which}
 ORDER BY i.seq DESC LIMIT ?1"
@@ -2777,6 +2788,12 @@ impl ArcStore {
     /// attempt.
     pub fn mark_unsent(&self, key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&format!("unsent:{key}"), true, now_ms)
+    }
+
+    /// Records that the turn `inbound_key` answered its chat with `send_message`, which leaves no
+    /// answer of its own in the journal.
+    pub fn mark_wrote(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&format!("wrote:{inbound_key}"), true, now_ms)
     }
 
     /// Re-attempts a record left `attempted` using the identical key. Only targets that

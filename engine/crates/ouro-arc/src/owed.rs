@@ -794,7 +794,8 @@ impl ArcStore {
                  OR (name > 'owed-failed-on:' AND name < 'owed-failed-on;') \
                  OR (name > 'owed-left:' AND name < 'owed-left;') \
                  OR (name > 'unanswered:' AND name < 'unanswered;') \
-                 OR (name > 'unsent:' AND name < 'unsent;'))",
+                 OR (name > 'unsent:' AND name < 'unsent;') \
+                 OR (name > 'wrote:' AND name < 'wrote;'))",
                 params![before],
             )?)
         })
