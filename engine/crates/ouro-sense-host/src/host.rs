@@ -1045,6 +1045,16 @@ impl Turn {
         (later.filter(|job| job.is_their_words() && !own(job))).count()
     }
 
+    /// Whether it only says what another session brought: nothing its sender wrote joined it.
+    fn only_brought(&mut self) -> bool {
+        let brought = &self.opening.params;
+        let sender = brought.sender_external_id.clone();
+        relay::is_relay(&brought.transport_meta)
+            && !self
+                .read()
+                .any(|job| job.is_their_words() && job.params.sender_external_id == sender)
+    }
+
     /// Whether it is a second look that no message of theirs joined.
     fn only_looks(&self) -> bool {
         self.opening.is_look() && !self.absorbed.iter().any(Job::is_their_words)

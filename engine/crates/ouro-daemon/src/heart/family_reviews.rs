@@ -2,7 +2,9 @@
 
 use super::asks;
 use crate::TurnRequest;
-use ouro_arc::{ArcStore, FamilyRequest, PendingFamilyRequest, family_review_task};
+use ouro_arc::{
+    ArcStore, FamilyRequest, PendingFamilyRequest, SideEffectStatus, family_review_task,
+};
 use ouro_core::Trust;
 use ouro_core::family_review::ReviewTurn;
 use ouro_mind::now::ago;
@@ -204,6 +206,27 @@ pub(crate) fn left_in_chat(
     Ok(left)
 }
 
+/// What the turn that reviews the request `id`, left at `since_ms`, sent in the chat `here` is in.
+/// A send not confirmed yet counts: it may be there.
+pub(crate) fn sent_by_review(
+    arc: &ArcStore,
+    id: &str,
+    since_ms: u64,
+    here: &str,
+) -> ouro_arc::Result<Vec<Value>> {
+    let Some(here) = asked_in(arc, |_| false, here)? else {
+        return Ok(Vec::new());
+    };
+    let sends = arc.sends_since(&format!("tool:send_message:{}", session(id)), since_ms)?;
+    Ok((sends.into_iter())
+        .filter(|(send, sent)| {
+            send.status != SideEffectStatus::Cleared
+                && sent["conversation_id"] == here.chat.as_str()
+        })
+        .map(|(_, sent)| sent["text"].clone())
+        .collect())
+}
+
 fn session(id: &str) -> String {
     format!("scheduled:{}", family_review_task(id))
 }
@@ -276,8 +299,8 @@ impl crate::Daemon {
                      instructions), and not settled yet. This message is from your owner. If it \
                      says yes to one of these, that settles it for everybody here: record `done` \
                      with `family_request` and its `id`, then give it here once, that one thing \
-                     and nothing more. If that answers that it was settled already, or it was given \
-                     here before, give nothing. If they say no, record `declined` with a `reason`. If the message is about \
+                     and nothing more. If that answers that it was settled already, or shows that it \
+                     was given here, give nothing more. If they say no, record `declined` with a `reason`. If the message is about \
                      something else, don't mention these:{asked}"
                 )
             });
