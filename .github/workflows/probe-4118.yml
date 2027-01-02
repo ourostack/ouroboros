@@ -1,0 +1,60 @@
+name: probe 4118 released search
+on:
+  push:
+    branches: [probe/4118-released]
+permissions:
+  contents: read
+jobs:
+  turns:
+    name: ${{ matrix.label }} ${{ matrix.model }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - { label: with, tag: v2-2.0.1200, model: sonnet, count: 3, no_reader: "1" }
+          - { label: without, tag: v2-2.0.523, model: sonnet, count: 3 }
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Get the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ matrix.tag }}" -p '*x86_64-unknown-linux-gnu.tar.gz*' -D "$RUNNER_TEMP/get"
+          cd "$RUNNER_TEMP/get" && ls && tar xzf ./*.tar.gz
+          echo "BIN=$(find "$PWD" -name ouro-v2 -type f | head -1)" >> "$GITHUB_ENV"
+          sudo apt-get install -y -q faketime > /dev/null
+          echo "FAKE_LIB=$(find /usr/lib -name libfaketimeMT.so.1 | head -1)" >> "$GITHUB_ENV"
+      - name: The issue's own example, by words
+        run: |
+          mkdir -p "$RUNNER_TEMP/pip/p.ouro/"{psyche,desk/_record/diary} && cd "$RUNNER_TEMP/pip"
+          echo '{"name":"p","outward":{"provider":"synthetic","model":"synthetic-1"},"inner":{"provider":"synthetic","model":"synthetic-1"}}' > p.ouro/agent.json
+          echo "You are Pia." > p.ouro/psyche/SOUL.md
+          echo "Pip's exam is on the 14th, she told me over breakfast." > p.ouro/desk/_record/diary/2026-06-02.md
+          export HOME=$PWD
+          "$BIN" run-turn --bundle "$PWD/p.ouro" --local --synthetic --message hello --json > /dev/null
+          echo "Search for \`14 June\`: $("$BIN" memory search 14 June --bundle "$PWD/p.ouro" --json | jq -c '[.data.hits[].snippet]')" | tee -a "$GITHUB_STEP_SUMMARY"
+      # Same secret and pattern as moments.yml. The file is deleted once it has been read.
+      - name: Live turns
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          NO_READER: ${{ matrix.no_reader }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/trial-secrets.json"
+          trap 'rm -f "$file"' EXIT
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          python3 probe/4118/trial.py "$BIN" "${{ matrix.label }}" "${{ matrix.model }}" "${{ matrix.count }}" "$file" | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: turns-${{ matrix.label }}-${{ matrix.model }}
+          path: ${{ runner.temp }}/turns.json
+          if-no-files-found: ignore
