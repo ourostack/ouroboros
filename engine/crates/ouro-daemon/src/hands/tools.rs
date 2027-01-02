@@ -35,7 +35,9 @@ use crate::hands::outbound_record::{
     report_a2a_submission, say_unconfirmed, sent_text,
 };
 use crate::hands::self_facts::{self, LanesNow};
-use crate::heart::copies::{CHAT_READ_LIMIT, Copies, For, SessionMachine, There, at_home, same_chat};
+use crate::heart::copies::{
+    CHAT_READ_LIMIT, Copies, For, SessionMachine, There, at_home, same_chat,
+};
 use crate::heart::hand_off::{sub_agent_heeds, sub_agent_heeds_again};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
