@@ -10838,7 +10838,10 @@ impl Host {
             && record.digest == digest
             && let Some(receipt) = record.receipt
         {
-            return Ok((receipt_message_id(&receipt, idempotency_key), true));
+            return Ok(PeerDelivery::Delivered {
+                message_id: receipt_message_id(&receipt, idempotency_key),
+                replayed: true,
+            });
         }
         let imessage = sense_id == "imessage" && params.transport == "imessage";
         let mut delivery = None;
