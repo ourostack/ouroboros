@@ -13348,10 +13348,26 @@ fn two_refused_pictures_stay_out_across_approval() {
         approved: true,
         actor_trust: Trust::Family,
     };
+    let cancel = CancelToken::new();
+    let deps = TurnDeps {
+        cancel: &cancel,
+        ..deps
+    };
+    let known = std::cell::Cell::new(false);
+    let mut unheard = || {
+        known.set(deps.cancel.pictures_refused());
+        Ok(())
+    };
+    let observer = TurnObserver {
+        unheard: Some(&mut unheard),
+        ..TurnObserver::default()
+    };
+    let gone_on = resume_turn_durable(&deps, &cfg(), &mut history, &answer, observer, None);
     assert!(matches!(
-        resume_turn(&deps, &cfg(), &mut history, &answer).unwrap(),
+        gone_on.result.unwrap(),
         TurnOutcome::Completed { .. }
     ));
+    assert!(known.get(), "known before the call is decided");
 }
 
 #[test]
