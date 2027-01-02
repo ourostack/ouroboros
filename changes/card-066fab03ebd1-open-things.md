@@ -1,0 +1,1 @@
+When you ask your agent in a private iMessage chat how everything is going, its answer now covers all you have open with it, not only what it worked on last. While it writes its first word to you, it goes through what you asked for on its desk's cards, and then names each thing that is still open. It does none of this in a group, and not yet in Teams or Telegram.

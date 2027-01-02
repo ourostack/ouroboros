@@ -9311,25 +9311,27 @@ impl Daemon {
             push_line(&mut evidence, &text);
         }
         let fresh = !apart && !goes_on && !cancel.is_unasked();
-        let friend = alone_with(req).filter(|_| fresh).map(str::to_owned);
-        let open_things = friend.and_then(|friend| {
-            OpenThings::start(
+        // A chat that streams shows the first word without a call, so nothing brings the list there.
+        let chat = (cfg.waiting.clone()).filter(|chat| fresh && !chat.streams);
+        let open_things = alone_with(req).zip(chat).and_then(|(friend, chat)| {
+            let open = OpenThings::start(
                 Arc::clone(&shared.lister),
                 Arc::clone(&self.redactor),
                 self.bundle().root().to_path_buf(),
-                friend,
+                friend.to_owned(),
                 spoken_text(&user_message),
                 TelemetryEvent::new("daemon", "open_things", Level::Info, self.clock.now_ms())
                     .attr("session_id", req.session.as_str()),
-            )
+            )?;
+            Some((open, chat))
         });
-        let active_tools = match (open_things, cfg.waiting.clone()) {
-            (Some(open), Some(chat)) => Arc::new(WithOpenThings {
+        let active_tools = match open_things {
+            Some((open, chat)) => Arc::new(WithOpenThings {
                 tools: active_tools,
                 open,
                 chat,
             }),
-            _ => active_tools,
+            None => active_tools,
         };
         if let Some(applies) = picks.as_ref().filter(|_| !goes_on) {
             preparation.next(Phase::SaidBefore);
