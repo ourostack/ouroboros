@@ -19,10 +19,10 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, heard-once]
+        options: [moments, approvals, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, heard-once]
         default: moments
       release:
-        description: "follow-up-read: published v2 tag to test; empty tests this branch"
+        description: "follow-up-read or approvals: published v2 tag to test; empty tests this branch"
         default: ""
       every:
         description: "planted-words: play one in this many of the 210 cases"
@@ -50,12 +50,56 @@ on:
       - engine/crates/ouro-daemon/examples/followup_read.rs
       - engine/crates/ouro-daemon/examples/room.*
       - engine/crates/ouro-daemon/examples/passing_asks.rs
+      - engine/crates/ouro-daemon/examples/approvals.rs
       - engine/crates/ouro-daemon/examples/asks/**
 
 permissions:
   contents: read
 
 jobs:
+  approvals:
+    name: Approval after later talk
+    if: github.event_name == 'pull_request' || inputs.play == 'approvals'
+    runs-on: ubuntu-latest
+    # 40 min: approval integration 01-02, six synthetic cases per model and a cold build;
+    # guess, following the other bounded moments jobs.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          path: proof
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.release || github.sha }}
+          path: subject
+      - name: Build and identify the engine
+        working-directory: subject/engine
+        run: |
+          cp "$GITHUB_WORKSPACE/proof/engine/crates/ouro-daemon/examples/approvals.rs" crates/ouro-daemon/examples/
+          cp -R "$GITHUB_WORKSPACE/proof/engine/crates/ouro-daemon/examples/moments" crates/ouro-daemon/examples/
+          cargo build --locked -p ouro-daemon --example approvals
+          echo "Engine: \`$(git rev-parse HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Reproduce with a stand-in and the real store
+        run: |
+          set -o pipefail
+          subject/engine/target/debug/examples/approvals --label "${{ inputs.release || 'branch' }}" --rounds 1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Decide fictional approvals with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/approval-moments-secrets.json"
+          trap 'rm -f "$file"' EXIT
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          subject/engine/target/debug/examples/approvals --label "${{ inputs.release || 'branch' }}" --rounds "$ROUNDS" --secrets-file "$file" | tee -a "$GITHUB_STEP_SUMMARY"
+
   # Made-up messages, 40 holding an ask and 60 holding none: what comes of them (#4111).
   passing-asks:
     name: passing asks
