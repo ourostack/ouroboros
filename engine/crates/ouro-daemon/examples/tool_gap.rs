@@ -19,7 +19,7 @@
 mod moments;
 
 use moments::{Model, Round, Table, cell, flags, stream};
-use ouro_arc::{ScheduledTask, format_iso8601_utc};
+use ouro_arc::ScheduledTask;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, ModelStream, Role, Trust,
@@ -524,28 +524,18 @@ fn play(
             let store = daemon.arc_store().map_err(|e| e.to_string())?;
             store
                 .create_scheduled_task(&ScheduledTask {
-                    id: "list".into(),
-                    title: "Nora's list".into(),
-                    prompt: format!(
-                        "Find this out with the shop tools and put it in today's diary: {}",
-                        moment.asks
-                    ),
-                    schedule: format_iso8601_utc(now),
-                    next_run_ms: Some(now),
-                    last_run_ms: None,
-                    enabled: true,
-                    one_shot: true,
-                    target_sense: None,
-                    target_conversation_id: None,
-                    created_by_session: None,
-                    status: "active".into(),
-                    claim_token: None,
-                    claimed_at_ms: None,
-                    created_at_ms: Some(now),
-                    trust: Some("family".into()),
                     machine_id: None,
-                    peer_warnings: Default::default(),
-                    cut_off_sessions: Default::default(),
+                    // An older engine, which this is also built against, has fewer fields.
+                    ..store.wake_task(
+                        "list".into(),
+                        "Nora's list".into(),
+                        format!(
+                            "Find this out with the shop tools and put it in today's diary: {}",
+                            moment.asks
+                        ),
+                        "family",
+                        now,
+                    )
                 })
                 .map_err(|e| e.to_string())?;
             let scheduler =
