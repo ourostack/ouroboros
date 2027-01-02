@@ -237,6 +237,7 @@ impl ToolExecutor for ExperimentTools {
                 }
                 if let Some(description) = &arm.description {
                     d.description.clone_from(description);
+                    d.at_family = None;
                 }
                 if let Some(schema) = &arm.input_schema {
                     d.input_schema.clone_from(schema);

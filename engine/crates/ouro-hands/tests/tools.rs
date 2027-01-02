@@ -38,6 +38,35 @@ fn run(tools: &dyn ToolExecutor, name: &str, input: Value) -> ToolOutcome {
     )
 }
 
+/// The limits hold below Family only, and every chat carries what its tools say.
+#[test]
+fn only_a_turn_below_family_is_told_what_less_trust_cannot_do() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("state")).unwrap();
+    let sandbox = Arc::new(Sandbox::for_bundle(dir.path()));
+    let jobs = manager(dir.path(), sandbox.clone());
+    let shell = ShellTools::new(dir.path(), spec(), sandbox, jobs);
+    let files = FsTools::new(dir.path());
+    let said = |tools: &dyn ToolExecutor, name: &str, trust| {
+        let offered = offered_tools(tools, trust);
+        let tool = offered.into_iter().find(|t| t.name == name).unwrap();
+        tool.description
+    };
+    for (tools, name, limit) in [
+        (&shell as &dyn ToolExecutor, "shell", "Below Family trust"),
+        (&files, "read_file", "With Friend trust or lower"),
+    ] {
+        for trust in [Trust::Friend, Trust::Own] {
+            let told = said(tools, name, trust);
+            assert!(told.contains(limit), "{name} {trust:?}: {told}");
+        }
+        let told = said(tools, name, Trust::Family);
+        assert!(!told.contains("trust"), "{name}: {told}");
+    }
+    assert!(said(&shell, "shell", Trust::Family).contains("characters per stream"));
+    assert!(said(&files, "read_file", Trust::Family).contains("end_line -1"));
+}
+
 #[test]
 fn fs_tools_read_write_edit_glob_grep() {
     let dir = tempfile::tempdir().unwrap();

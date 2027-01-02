@@ -1,7 +1,14 @@
 use ouro_arc::ArcStore;
-use ouro_daemon::nerves::experiments::{CONTROL, Experiment, MIN_USES, load};
-use ouro_daemon::nerves::surface_usage::{Surface, UsageLedger, usage_report};
+use ouro_core::{
+    SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    offered_tools,
+};
+use ouro_daemon::nerves::experiments::{
+    CONTROL, Experiment, ExperimentTools, MIN_USES, Variant, load,
+};
+use ouro_daemon::nerves::surface_usage::{LedgerSink, Surface, UsageLedger, usage_report};
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -130,4 +137,39 @@ fn a_turn_sees_its_arm_and_a_renamed_call_reaches_the_real_tool() {
         "{report:?}"
     );
     assert_eq!(used("tool", "skills_index"), Some((1, 0)), "{report:?}");
+}
+
+/// A tool can have words of its own for Family turns, and the arm's count there too.
+#[test]
+fn an_arms_description_reaches_a_family_turn() {
+    struct Reads;
+    impl ToolExecutor for Reads {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            let all = "Read a file. Guests read less.";
+            vec![ToolDescriptor::new("read", all, json!({})).told_at_family("Read a file.")]
+        }
+
+        fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+            unreachable!()
+        }
+    }
+    let arm = |label: &str, description: Option<&str>| Variant {
+        label: label.into(),
+        description: description.map(Into::into),
+        ..Variant::default()
+    };
+    let experiment = Experiment {
+        id: "reading".into(),
+        tool: "read".into(),
+        arms: vec![arm(CONTROL, None), arm("terse", Some("Read."))],
+    };
+    for (picked, told) in [(0, "Read a file."), (1, "Read.")] {
+        let tools = ExperimentTools {
+            inner: Arc::new(Reads),
+            picks: vec![(experiment.clone(), picked)],
+            sink: Arc::new(LedgerSink::default()),
+            clock: Arc::new(SystemClock),
+        };
+        assert_eq!(offered_tools(&tools, Trust::Family)[0].description, told);
+    }
 }

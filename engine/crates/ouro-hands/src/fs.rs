@@ -1321,10 +1321,11 @@ impl ToolExecutor for FsTools {
                 "description": format!("Lines to show {side} each match in content mode; overrides context_lines on that side, unless both sides are 0.")
             })
         };
+        let read_file = "Read a text file as numbered lines: the first 2000 lines or 64 KiB by default. With end_line or limit, returns the requested range if the chat has room, or says how much fits; end_line -1 asks for the whole file.";
         vec![
             ToolDescriptor::new(
                 "read_file",
-                "Read a text file as numbered lines: the first 2000 lines or 64 KiB by default. With end_line or limit, returns the requested range if the chat has room, or says how much fits; end_line -1 asks for the whole file. With Friend trust or lower, the agent's own folder opens only `skills`, folders the owner opened to this chat and files sent here.",
+                format!("{read_file} With Friend trust or lower, the agent's own folder opens only `skills`, folders the owner opened to this chat and files sent here."),
                 schema(
                     &["path"],
                     json!({
@@ -1335,6 +1336,7 @@ impl ToolExecutor for FsTools {
                     }),
                 ),
             )
+            .told_at_family(read_file)
             .with_outside("a file"),
             changes_files(ToolDescriptor::new(
                 "write_file",

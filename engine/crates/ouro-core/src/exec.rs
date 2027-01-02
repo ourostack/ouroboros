@@ -3957,6 +3957,13 @@ pub fn offered_tools(tools: &dyn ToolExecutor, trust: Trust) -> Vec<ToolDescript
             trust >= Trust::Friend && d.effect == Effect::Consequential && d.confirm;
         !refused || owner_can_approve
     });
+    if trust >= Trust::Family {
+        for tool in &mut offered {
+            if let Some(text) = tool.at_family.take() {
+                tool.description = text;
+            }
+        }
+    }
     tools.describe_offered(&mut offered, trust);
     offered
 }

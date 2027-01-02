@@ -758,10 +758,13 @@ impl ToolExecutor for ShellTools {
         } else {
             "it reaches only the workspace (read-only in editor sessions) and $TMPDIR, with no network. With Friend trust it reads only `skills`, open folders and their chat's files and, on a Mac, only everyday commands (no Python or Git)."
         };
-        let shell_description = format!(
-            "Run a shell command{in_shell}. Below Family trust {confinement} Shows {} characters per stream; the `full_output` file has up to {} (Own or Family trust only).",
+        let shows = format!(
+            "Shows {} characters per stream; the `full_output` file has up to {}",
             self.spec.limits.max_output_chars,
             size(self.spec.limits.max_capture_bytes)
+        );
+        let shell_description = format!(
+            "Run a shell command{in_shell}. Below Family trust {confinement} {shows} (Own or Family trust only)."
         );
         vec![
             ToolDescriptor::new(
@@ -790,6 +793,7 @@ impl ToolExecutor for ShellTools {
                 Trust::Family,
             )
             .needing_for("a private `cwd` other than this chat's own folder", Trust::Own)
+            .told_at_family(format!("Run a shell command{in_shell}. {shows}."))
             .with_repeatable()
             .with_outside(COMMAND_OUTPUT),
             ToolDescriptor::new(
