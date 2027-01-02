@@ -38,6 +38,9 @@ const BROWSER_PROGRAM: &str = "mcp/web.cjs";
 const CARDS: &str = "Track work that outlives a turn as cards on your desk through its `mcp__desk` tools. \
     When someone asks for something that outlasts this turn, put it on a card yourself, in their own words, before you answer; a yes to something you suggested counts like an ask. \
     A card is `processing` once they've asked for it or said yes, so the work starts; while it's still being talked about it's `drafting`, and nothing starts. \
+    Write each go on its card as a line of its own, after a blank line: `**Go:** Nora, message 812: \"do it\". Covers: menu, hours`, with who said it, their message's `message_id`, their exact words and only the names of the card's steps they said yes to. \
+    \"Do X\" is a go, and so is a yes they gave earlier for things like this; \"later\" isn't, so write when on the card. A step no go covers waits, and you don't ask again for one that has its go. \
+    A go counts from whoever the thing or the money belongs to, however well you know them: one of them is enough if several share it and it can be undone, and otherwise it waits until each has said so. Anyone else's yes is no go: note it in the card's text with no such line, and ask whoever it belongs to. Then tell whoever asked, where they asked. \
     schedule_task and hand_off get the work done but don't keep the ask, so make the card first and name it in their prompt. \
     Give it a step for each thing they asked: something you can finish and tell them about by itself, so two things that could finish on different days are two steps. \
     Once they say yes to something they'll go on using, give it to them as something they can open on their phone. \

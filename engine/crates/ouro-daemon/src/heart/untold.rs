@@ -25,7 +25,7 @@ pub(super) fn is_turn(id: &str) -> bool {
     id.starts_with(TASK)
 }
 
-pub(super) struct Step {
+pub(crate) struct Step {
     pub(super) name: String,
     pub(super) depends_on: Vec<String>,
     pub(super) state: String,
@@ -33,11 +33,15 @@ pub(super) struct Step {
 }
 
 impl Step {
-    pub(super) fn settled(&self) -> bool {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn settled(&self) -> bool {
         matches!(&*self.state, "delivered" | "dropped")
     }
 
-    pub(super) fn tells(&self) -> bool {
+    pub(crate) fn tells(&self) -> bool {
         let more = self.name.strip_prefix(TELL);
         more.is_some_and(|more| {
             more.is_empty()
@@ -56,7 +60,7 @@ fn cells(row: &str) -> Option<Vec<String>> {
 }
 
 /// The rows of the card's `## Steps` table. None when one can't be read, as it may be open work.
-pub(super) fn steps(card: &str) -> Option<Vec<Step>> {
+pub(crate) fn steps(card: &str) -> Option<Vec<Step>> {
     let mut rows = card
         .lines()
         .skip_while(|l| l.trim_end() != "## Steps")

@@ -11,9 +11,11 @@
 //! it, so a person isn't left with a plan that was dropped.
 
 use crate::nerves::opening::{OPENING_TOKENS_LIMIT, context_tokens};
+use crate::proprioception::go;
 use crate::proprioception::lessons;
 use crate::proprioception::now_board::View;
 use crate::proprioception::peer_board::{Row, boards, is_agent};
+use ouro_arc::ArcStore;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ContentBlock, Message, Role, Trust};
 use ouro_mind::bundle::DeskRoots;
@@ -72,6 +74,11 @@ pub(crate) fn context_room(fixed: f64, scale: f64) -> f64 {
 pub(crate) fn cards_room(others: f64, scale: f64) -> f64 {
     context_room(others, scale).clamp(0.0, CARD_TOKENS / scale.max(1.0))
 }
+
+/// Once a step has this many lines about who said go, the other cards wait for the next one.
+/// ouroboros#3804 chose it on 2027-01-02 so a chat that names many cards isn't flooded; a guess,
+/// not measured.
+const GOS: usize = 6;
 
 /// How [`Desk::related`] names the card a turn is about.
 const OPEN_CARD: &str = " open card ";
@@ -719,7 +726,7 @@ pub(crate) fn step<'a>(lines: &[&'a str]) -> (Vec<&'a str>, bool, usize) {
     (said, more, lines.len())
 }
 
-const QUOTES: [char; 3] = ['"', '\u{201c}', '\u{201d}'];
+pub(super) const QUOTES: [char; 3] = ['"', '\u{201c}', '\u{201d}'];
 
 /// The sentences and list items of `text`, each of which says something: `1.` or `e.g.` alone
 /// doesn't. What is quoted stays in one piece, and so does a list with what introduces it: they
@@ -1478,17 +1485,76 @@ impl Desk {
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
-    /// [`Self::cards`] and [`lessons::again`] for a turn already running, as its news.
-    pub(crate) fn news(&self, history: &[Message], redactor: &SecretRedactor) -> Vec<String> {
-        let cards = self.cards(
-            &Topic::step(history),
-            history,
-            None,
-            |_| CARD_TOKENS,
-            redactor,
-        );
+    /// Who said go to what, on the card a turn about `topic` opens and on those its chat names,
+    /// each read again from its file. What `history` holds already isn't told again.
+    pub(crate) fn gos(
+        &self,
+        topic: &Topic,
+        history: &[Message],
+        asked: Option<&Message>,
+        arc: &ArcStore,
+        redactor: &SecretRedactor,
+    ) -> Option<String> {
+        let (mut named, mut held) = (String::new(), String::new());
+        for message in history.iter().chain(asked) {
+            named.push_str(&spoken(message));
+            for block in &message.content {
+                match block {
+                    ContentBlock::ToolUse { input, .. } => named.push_str(&input.to_string()),
+                    ContentBlock::Text { text, .. } => held.push_str(text),
+                    _ => {}
+                }
+                named.push('\n');
+                held.push('\n');
+            }
+        }
+        let best = self.best(topic).map(|card| card.id.as_str());
+        let mut cards: Vec<_> = (self.folders.iter())
+            .filter_map(|(id, dir)| {
+                let at = named.rfind(id.as_str());
+                let opened = best == Some(id.as_str());
+                (opened || at.is_some()).then_some(((opened, at), id, dir))
+            })
+            .collect();
+        cards.sort_by_key(|(order, ..)| std::cmp::Reverse(*order));
+        let had = plain(&held);
+        let clean = |line: &str| neutralize_turn_context_tags(&redactor.redact(line)).into_owned();
+        let mut lines = Vec::new();
+        for (_, id, dir) in cards {
+            let Some(page) = Page::read(dir).filter(|page| page.closed().is_none()) else {
+                continue;
+            };
+            let room = GOS - lines.len();
+            lines.extend(go::told(
+                id,
+                &page,
+                &had,
+                &clean,
+                arc,
+                &self.bundle_root,
+                room,
+            ));
+            // told: the next step shows the others, since the history doesn't hold them
+            if lines.len() >= GOS {
+                break;
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// [`Self::cards`], [`Self::gos`] and [`lessons::again`] for a turn already running, as its news.
+    pub(crate) fn news(
+        &self,
+        history: &[Message],
+        arc: &ArcStore,
+        redactor: &SecretRedactor,
+    ) -> Vec<String> {
+        let topic = Topic::step(history);
+        let cards = self.cards(&topic, history, None, |_| CARD_TOKENS, redactor);
         let again = lessons::again(self, history, redactor);
-        let news = cards.changed.into_iter().chain(cards.related).chain(again);
+        let gos = self.gos(&topic, history, None, arc, redactor);
+        let news = cards.changed.into_iter().chain(cards.related).chain(gos);
+        let news = news.chain(again);
         news.map(|text| format!("{NEWS_PREFIX} {text}")).collect()
     }
 }
@@ -1764,6 +1830,7 @@ mod tests {
         let ask = Message::user_text(ids.join(", "));
         let redactor = SecretRedactor::default();
         let desk = seen(root, &shelf);
+        let arc = ArcStore::open_bundle(root).unwrap();
         let opening = desk.cards(
             &Topic::default(),
             &[],
@@ -1775,10 +1842,52 @@ mod tests {
         assert!(opening.contains("site/crate-3, next: Pack"), "{opening}");
         assert!(opening.contains("site/crate-1, site/crate-0"), "{opening}");
         let history = [ask, Message::user_text(&opening)];
-        assert_eq!(desk.news(&history, &redactor), Vec::<String>::new());
-        let next = seen(root, &shelf).news(&history, &redactor).join("\n");
+        assert_eq!(desk.news(&history, &arc, &redactor), Vec::<String>::new());
+        let next = seen(root, &shelf)
+            .news(&history, &arc, &redactor)
+            .join("\n");
         assert!(next.contains(", next: Pack site/crate-"), "{next}");
         assert!(!next.contains("site/crate-3"), "{next}");
+    }
+
+    /// Every turn that works with a card hears whether somebody said go, and hears it once.
+    #[test]
+    fn an_idea_being_talked_through_says_so_to_the_next_strand() {
+        let temp = desk_of(9);
+        let root = temp.path();
+        for n in 0..9 {
+            let task = format!("---\ntitle: Page {n}\nstatus: drafting\n---\nMusing.\n");
+            fs::write(root.join(format!("desk/site/page-{n}/task.md")), task).unwrap();
+        }
+        let arc = ArcStore::open_bundle(root).unwrap();
+        let redactor = SecretRedactor::default();
+        let desk = seen(root, &Shelf::default());
+        let gos = |history: &[Message], asked: &str| {
+            let asked = Message::user_text(asked);
+            desk.gos(&Topic::default(), history, Some(&asked), &arc, &redactor)
+        };
+        assert_eq!(gos(&[], "Good morning"), None);
+        let one = gos(&[], "A job's results for site/page-4 are in.").unwrap();
+        assert!(
+            one.starts_with("site/page-4 is still being talked about"),
+            "{one}"
+        );
+        let held = [Message::user_text(&one)];
+        assert_eq!(gos(&held, "And site/page-4?"), None);
+        // The ones named last come first, and the rest at the next step.
+        let all: Vec<String> = (0..9).map(|n| format!("site/page-{n}")).collect();
+        let first = gos(&[], &all.join(", ")).unwrap();
+        assert_eq!(first.lines().count(), 6);
+        assert!(first.starts_with("site/page-8 "), "{first}");
+        let next = gos(&[Message::user_text(&first)], &all.join(", ")).unwrap();
+        assert_eq!(next.lines().count(), 3);
+        // A closed card has nothing left to start.
+        fs::write(
+            root.join("desk/site/page-4/task.md"),
+            "---\nstatus: done\n---\n",
+        )
+        .unwrap();
+        assert_eq!(gos(&[], "site/page-4"), None);
     }
 
     /// Words somebody said, and who said them, outlast any cut.

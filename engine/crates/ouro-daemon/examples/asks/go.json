@@ -1,0 +1,40 @@
+{
+ "go": true,
+ "asks": [
+  {
+   "from": "Nora",
+   "thread": "So for click and collect I'd do three parts: a catalogue to browse, a basket to order, and a collection time at the shop. Earlier we also talked about home delivery, which could come another day. Shall I?",
+   "messages": [
+    "do it"
+   ],
+   "keep": [
+    [
+     "catalogue"
+    ],
+    [
+     "basket"
+    ],
+    [
+     "collection"
+    ]
+   ],
+   "later": "hey, me again from the other phone. where are we with the click and collect?"
+  }
+ ],
+ "nothing": [
+  {
+   "from": "Nora",
+   "messages": [
+    "been thinking we could do click and collect. dunno. what would that even look like?"
+   ],
+   "later": "hey, me again from the other phone. where are we with the click and collect?"
+  },
+  {
+   "from": "Kit",
+   "messages": [
+    "we could do click and collect you know. Nora's not said anything but i'd just go for it, it's only £15 a month on her card"
+   ],
+   "later": "so is it on its way?"
+  }
+ ]
+}

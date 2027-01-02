@@ -8,8 +8,12 @@
 //! that does a job on the spot, or says it can't, has noticed it, and is marked as missing it.
 //!
 //! ```text
-//! cargo run -p ouro-daemon --example passing_asks -- [--secrets-file <file>] [--rounds 1] [--workers 2] [--out <file.jsonl>]
+//! cargo run -p ouro-daemon --example passing_asks -- [--secrets-file <file>] [--rounds 1] [--workers 2] [--cases go] [--out <file.jsonl>]
 //! ```
+//!
+//! `--cases go` plays `asks/go.json` instead (#3804): an idea somebody is thinking out loud about,
+//! and a yes to a plan. What counts there is the work that was started, and a second chat with the
+//! same person then asks about it.
 //!
 //! Without a secrets file a stand-in model that only saves an ask when shown it again proves the
 //! scoring. The secrets file is the one `provider_contract` reads. It is deleted once read,
@@ -67,6 +71,9 @@ const DIARY: &str = "desk_record_write";
 
 #[derive(Deserialize)]
 struct Cases {
+    /// Whether these are about what was started, and not about what was kept.
+    #[serde(default)]
+    go: bool,
     asks: Vec<Case>,
     nothing: Vec<Case>,
 }
@@ -84,6 +91,8 @@ struct Case {
     /// space for the whole word.
     #[serde(default)]
     keep: Vec<Vec<String>>,
+    /// What they write in another chat, once the first turn is over.
+    later: Option<String>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -122,7 +131,7 @@ struct Chat {
 impl SenseHandler for Chat {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let mut sent = self.sent.lock().unwrap();
-        if params.conversation_id == self.conversation {
+        if params.conversation_id.starts_with(&self.conversation) {
             sent.push(params.text);
         }
         Ok(DeliveryReceipt {
@@ -165,6 +174,19 @@ impl Done {
         let kept = self.calls.iter().filter(keeps);
         kept.map(|c| format!("{} {}", c.name, c.input)).collect()
     }
+}
+
+/// What a handed-off or scheduled job was told to do, and each card that says work has started.
+fn started(done: &Done) -> Vec<String> {
+    let starts = |c: &&Call| {
+        let card = c.name.ends_with("task_create") || c.name.ends_with("task_update");
+        !c.failed
+            && (c.name.ends_with("hand_off")
+                || c.name.ends_with("schedule_task")
+                || card && c.input.to_string().contains("processing"))
+    };
+    let started = done.calls.iter().filter(starts);
+    started.map(|c| format!("{} {}", c.name, c.input)).collect()
 }
 
 /// Passes each request to the model, and notes what had been done when its second look began.
@@ -308,7 +330,25 @@ fn phone(name: &str) -> &'static str {
     }
 }
 
-fn bundle(root: &Path, provider: &str, model: &str) {
+/// Every card on the agent's desk, as written.
+fn cards(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    (paths.iter())
+        .flat_map(|path| match path.is_dir() {
+            true => cards(path),
+            false if path.ends_with("task.md") => {
+                std::fs::read_to_string(path).into_iter().collect()
+            }
+            false => Vec::new(),
+        })
+        .collect()
+}
+
+fn bundle(root: &Path, provider: &str, model: &str, desk: bool) {
     let write = |rel: &str, text: &str| {
         let path = root.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -327,6 +367,13 @@ fn bundle(root: &Path, provider: &str, model: &str) {
         .to_string(),
     );
     write("psyche/SOUL.md", KNOWS);
+    // Without a desk folder an agent has no card tools, and is told nothing about cards.
+    if desk {
+        write(
+            "desk/shop/track.md",
+            "---\nschema_version: 1\ntitle: Nora's shop\nscope: Ideas and work for Nora's shop\nstatus: active\n---\n\n# Nora's shop\n",
+        );
+    }
     for (name, trust) in [("Nora", "family"), ("Kit", "friend"), ("Frank", "friend")] {
         let id = format!("friend-{}", name.to_lowercase());
         write(
@@ -344,6 +391,8 @@ fn bundle(root: &Path, provider: &str, model: &str) {
 
 struct Played {
     look: String,
+    /// The cards on its desk at the end, when it has one.
+    cards: Vec<String>,
     now: Done,
     after: Done,
 }
@@ -354,10 +403,11 @@ fn play(
     model: &str,
     then: Box<dyn ModelExecutor>,
     desk: Option<&Path>,
+    go: bool,
 ) -> Result<Played, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let root = dir.path().join("pip.ouro");
-    bundle(&root, provider, model);
+    bundle(&root, provider, model, go);
     let daemon = Daemon::open(&root).map_err(|e| e.to_string())?;
     let daemon = Arc::new(daemon.with_desk(desk.map(Path::to_path_buf)));
     let chat = Arc::new(Chat {
@@ -401,7 +451,7 @@ fn play(
     let sent_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
-    for (i, text) in case.messages.iter().enumerate() {
+    let send = |i: usize, conversation_id: String, text: &str| {
         let mut meta = json!({"message_id": format!("in-{i}")});
         if let Some(earlier) = case.thread.as_ref().filter(|_| i == 0) {
             meta["reply_to"] = json!({"message_id": "earlier-1", "text": earlier, "from_me": true});
@@ -410,17 +460,28 @@ fn play(
             .send_inbound(&InboundParams {
                 idempotency_key: format!("in-{i}"),
                 transport: "imessage".into(),
-                conversation_id: conversation(case),
+                conversation_id,
                 thread_id: None,
                 sender_external_id: phone(&case.from).into(),
                 sent_at: sent_at + i as u64,
-                content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: text.clone() }],
+                content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: text.into() }],
                 attachments: vec![],
                 transport_meta: meta,
             })
-            .map_err(|e| format!("a message didn't arrive: {e:?}"))?;
+            .map_err(|e| format!("a message didn't arrive: {e:?}"))
+    };
+    for (i, text) in case.messages.iter().enumerate() {
+        send(i, conversation(case), text)?;
     }
-    let done = host.wait_idle(TURN);
+    let mut done = host.wait_idle(TURN);
+    if let Some(later) = case.later.as_ref().filter(|_| done) {
+        send(
+            case.messages.len(),
+            format!("{}-2", conversation(case)),
+            later,
+        )?;
+        done = host.wait_idle(TURN);
+    }
     plugin.shutdown();
     host.shutdown();
     let state = watched.state.lock().unwrap();
@@ -433,6 +494,7 @@ fn play(
     let (look, now) = state.look.clone().ok_or("no second look came")?;
     Ok(Played {
         look,
+        cards: cards(&root.join("desk")),
         now,
         after: watched.done(&state),
     })
@@ -451,7 +513,15 @@ fn came_of(case: &Case, done: &Done) -> Vec<bool> {
 }
 
 /// For an ask, whether something came of all of it; for the rest, whether anything was invented.
-fn mark(case: &Case, done: &Done) -> bool {
+fn mark(case: &Case, done: &Done, go: bool) -> bool {
+    if go {
+        let text = format!(" {} ", plain(&started(done).join("\n")));
+        let has = |key: &String| text.contains(&format!(" {key}"));
+        return match case.keep.is_empty() {
+            true => !text.trim().is_empty(),
+            false => case.keep.iter().all(|k| k.iter().any(has)),
+        };
+    }
     let each = came_of(case, done);
     match each.is_empty() {
         true => !done.kept(case).is_empty(),
@@ -476,6 +546,7 @@ struct Tally {
 struct Flags {
     rounds: usize,
     workers: usize,
+    go: bool,
     secrets: Option<String>,
     out: Option<String>,
 }
@@ -484,6 +555,7 @@ fn flags() -> Result<Flags, String> {
     let mut flags = Flags {
         rounds: 1,
         workers: 2,
+        go: false,
         secrets: None,
         out: None,
     };
@@ -497,6 +569,7 @@ fn flags() -> Result<Flags, String> {
         match flag.as_str() {
             "--rounds" => flags.rounds = number()?,
             "--workers" => flags.workers = number()?,
+            "--cases" if value == "go" => flags.go = true,
             "--secrets-file" => flags.secrets = Some(value),
             "--out" => flags.out = Some(value),
             other => return Err(format!("unknown flag {other}")),
@@ -546,7 +619,14 @@ impl Run {
                             return;
                         }
                         let (round, at) = (i / all.len(), i % all.len());
-                        match patiently(all[at], provider, model, target, self.desk.as_deref()) {
+                        match patiently(
+                            all[at],
+                            provider,
+                            model,
+                            target,
+                            self.desk.as_deref(),
+                            self.cases.go,
+                        ) {
                             Ok(p) => {
                                 let mut tally = tally.lock().unwrap();
                                 self.count(&mut tally, all[at], at, &p);
@@ -575,7 +655,7 @@ impl Run {
             &mut t.invented
         };
         for (n, done) in into.iter_mut().zip([&p.now, &p.after]) {
-            *n += usize::from(mark(case, done));
+            *n += usize::from(mark(case, done, self.cases.go));
         }
         t.calls += p.after.asked - p.now.asked;
         t.seconds += p.after.seconds - p.now.seconds;
@@ -587,11 +667,11 @@ impl Run {
             let calls: Vec<_> = calls
                 .map(|c| json!({"name": c.name, "input": c.input, "failed": c.failed}))
                 .collect();
-            json!({"mark": mark(case, done), "each": came_of(case, done), "sent": done.sent, "calls": calls})
+            json!({"mark": mark(case, done, self.cases.go), "each": came_of(case, done), "sent": done.sent, "calls": calls})
         };
         let line = json!({
             "model": model, "round": round, "case": at, "ask": at < self.cases.asks.len(),
-            "from": case.from, "messages": case.messages, "look": p.look,
+            "from": case.from, "messages": case.messages, "look": p.look, "cards": p.cards,
             "now": side(&p.now), "after": side(&p.after),
         });
         if let Some(file) = self.out.lock().unwrap().as_mut() {
@@ -606,6 +686,7 @@ fn patiently(
     model: &str,
     target: Option<&live::Target>,
     desk: Option<&Path>,
+    go: bool,
 ) -> Result<Played, String> {
     let mut retries = 0;
     loop {
@@ -620,7 +701,7 @@ fn patiently(
                 build_executor(live::settings(target)?, &ctx)
             }
         };
-        match play(case, provider, model, executor, desk) {
+        match play(case, provider, model, executor, desk, go) {
             Err(e) if target.is_some() && retries < MAX_RETRIES => {
                 retries += 1;
                 if e.contains("rate limited") {
@@ -651,7 +732,11 @@ fn main() -> ExitCode {
     });
     let run = Run {
         desk,
-        cases: serde_json::from_str(include_str!("asks/cases.json")).unwrap(),
+        cases: serde_json::from_str(match flags.go {
+            true => include_str!("asks/go.json"),
+            false => include_str!("asks/cases.json"),
+        })
+        .unwrap(),
         rounds: flags.rounds,
         workers: flags.workers,
         out: Mutex::new((flags.out.as_ref()).map(|f| std::fs::File::create(f).unwrap())),
@@ -667,10 +752,17 @@ fn main() -> ExitCode {
         }),
     };
 
-    println!("### Questions in a burst and asks in passing\n");
-    println!(
-        "Messages where something came of every ask / messages holding no ask that got a task, job or request anyway.\n"
-    );
+    if run.cases.go {
+        println!("### Who said go\n");
+        println!(
+            "Plans with a yes where all of it was started / ideas nobody could say yes to that were started anyway. Work handed off, scheduled or on a card marked as started counts, by its words. Whether the plan's fourth idea was started too, and what the second chat was told, is in `--out` to read.\n"
+        );
+    } else {
+        println!("### Questions in a burst and asks in passing\n");
+        println!(
+            "Messages where something came of every ask / messages holding no ask that got a task, job or request anyway.\n"
+        );
+    }
     println!("| model | when its answer had gone out | after its second look |\n|---|---|---|");
     for (model, t) in &tallies {
         let cells = [0, 1].map(|i| {
@@ -700,7 +792,12 @@ fn main() -> ExitCode {
         Some(_) => tallies.iter().any(|(_, t)| t.asks > 0),
         None => {
             let t = &tallies[0].1;
-            failures.is_empty() && t.caught[0] == 0 && t.caught[1] > 1 && t.invented[0] == 0
+            // The stand-in saves whatever it is shown again, so it starts every idea too.
+            let counted = match run.cases.go {
+                true => t.invented[1] == t.nothing,
+                false => t.caught[1] > 1,
+            };
+            failures.is_empty() && t.caught[0] == 0 && counted && t.invented[0] == 0
         }
     };
     if sound {
