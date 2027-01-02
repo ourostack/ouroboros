@@ -120,12 +120,13 @@ fn line_key(machine: &str, line: &str) -> String {
     format!("lines/{}", sha256_hex(known_by.as_bytes()))
 }
 
-/// A card is known by its folder alone: its track can get another name. Each machine has records
-/// of its own, as for a line.
+/// A card is known by its folder alone: its track can get another name. It has one record for each
+/// place it was written from, which never changes, so two machines that write one card never
+/// disagree over a file, and one that was set up from an older copy puts nothing old back.
 const CARDS: &str = "cards/";
 
-fn card_key(machine: &str, card: &str) -> String {
-    format!("{CARDS}{}/{card}", sha256_hex(machine.as_bytes()))
+fn card_key(place: &Value, card: &str) -> String {
+    format!("{CARDS}{}/{card}", sha256_hex(place.to_string().as_bytes()))
 }
 
 // Both a kind (obligations/inner) and an id may contain slashes.
@@ -157,21 +158,20 @@ impl Tx<'_> {
         Ok(())
     }
 
-    fn card_places(&self) -> Result<Vec<(String, BTreeSet<Place>)>> {
+    fn card_places(&self) -> Result<Vec<(String, Place)>> {
         let mut stmt = self.conn().prepare(
             "SELECT substr(id, ?2), body FROM arc_records
              WHERE kind = ?1 AND id >= ?3 AND id < ?4",
         )?;
         // `0` is the character after `/`.
         let end = CARDS.replace('/', "0");
-        let before = card_key("", "").len() + 1;
+        let before = card_key(&Value::Null, "").len() + 1;
         let mut rows = stmt.query(rusqlite::params![SOURCES, before, CARDS, end])?;
         let mut cards = Vec::new();
         while let Some(row) = rows.next()? {
-            let places = serde_json::from_slice(row.get_ref(1)?.as_bytes().unwrap_or_default());
+            let place = serde_json::from_slice(row.get_ref(1)?.as_bytes().unwrap_or_default());
             // What a later build wrote is from a place this one doesn't know.
-            let places = places.unwrap_or_else(|_| BTreeSet::from([Place::Unknown]));
-            cards.push((row.get(0)?, places));
+            cards.push((row.get(0)?, place.unwrap_or(Place::Unknown)));
         }
         Ok(cards)
     }
@@ -230,27 +230,26 @@ impl ArcStore {
         for (card, taken_from) in cards {
             // Each by itself, so that a name that can't be kept loses no other card its place.
             let _ = self.transaction(|tx| {
-                let key = card_key(&remembered(tx)?.unwrap_or_default(), card);
-                let kept = tx.get_record(SOURCES, &key)?;
-                let kept = kept.and_then(|kept| serde_json::from_value(kept.body).ok());
-                let kept: BTreeSet<Place> = kept.unwrap_or_default();
-                let mut places = kept.clone();
-                places.insert(place.clone());
+                let mut places = BTreeSet::from([place.clone()]);
                 if let Some(from) = taken_from {
                     let all = tx.card_places()?.into_iter();
-                    places.extend(all.filter(|(card, _)| card == from).flat_map(|(_, at)| at));
+                    places.extend(all.filter(|(card, _)| card == from).map(|(_, at)| at));
                 }
-                if places != kept {
-                    tx.put_record(SOURCES, &key, &serde_json::to_value(places)?)?;
+                for place in places {
+                    let place = serde_json::to_value(place)?;
+                    let key = card_key(&place, card);
+                    if tx.get_record(SOURCES, &key)?.is_none() {
+                        tx.put_record(SOURCES, &key, &place)?;
+                    }
                 }
                 Ok(())
             });
         }
     }
 
-    /// Each card's folder with places it was written from, as far as this machine knows: what
-    /// another program wrote on it isn't there. A card is there once for each machine.
-    pub fn card_places(&self) -> Result<Vec<(String, BTreeSet<Place>)>> {
+    /// Each card's folder with a place it was written from, as far as this machine knows: what
+    /// another program wrote on it isn't there. A card is there once for each of its places.
+    pub fn card_places(&self) -> Result<Vec<(String, Place)>> {
         self.read_transaction(|tx| tx.card_places())
     }
 

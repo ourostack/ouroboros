@@ -1041,3 +1041,53 @@ fn two_machines_that_write_the_same_line_never_write_the_same_file() {
     mini.keep_line_sources("Done.", &room).unwrap();
     assert_eq!(from(&mini, "Done."), ouro_arc::Source::default());
 }
+
+#[test]
+fn what_is_kept_of_a_cards_places_never_changes_and_survives_the_folder() {
+    let (a, b) = (bundle(), bundle());
+    let (mini, studio) = (store_in(a.path()), store_in(b.path()));
+    let wrote = |s: &ArcStore, session: &str| {
+        let ctx = ouro_core::ToolContext {
+            bundle_id: "test".into(),
+            session_id: session.into(),
+            trust: ouro_core::Trust::Family,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        };
+        s.keep_card_places(&[("picnic".into(), None)], &ctx);
+    };
+    let files = |s: &ArcStore, dir: &std::path::Path| {
+        ouro_arc::export_snapshots(s, dir).unwrap();
+        let places = std::fs::read_dir(dir.join("arc/record_sources/cards")).unwrap();
+        let card = |place: std::fs::DirEntry| place.path().join("picnic.json");
+        let read = |path: std::path::PathBuf| (path.clone(), std::fs::read(path).unwrap());
+        let files = places.map(|place| read(card(place.unwrap())));
+        let name = |(path, text): (std::path::PathBuf, Vec<u8>)| {
+            (path.strip_prefix(dir).unwrap().to_owned(), text)
+        };
+        files
+            .map(name)
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    wrote(&mini, "teams:room");
+    wrote(&studio, "teams:room");
+    let first = files(&mini, a.path());
+    assert_eq!(first, files(&studio, b.path()));
+    wrote(&mini, "habit:own");
+    wrote(&mini, "teams:other");
+    let all = files(&mini, a.path());
+    assert_eq!(all.len(), 3);
+    assert!(first.iter().all(|(path, text)| all.get(path) == Some(text)));
+
+    let again = tempfile::tempdir().unwrap();
+    let again = store_in(again.path());
+    ouro_arc::import_v1_arc(a.path(), &again).unwrap();
+    let sorted = |s: &ArcStore| {
+        let mut places = s.card_places().unwrap();
+        places.sort();
+        places
+    };
+    assert_eq!(sorted(&mini).len(), 3);
+    assert_eq!(sorted(&again), sorted(&mini));
+}

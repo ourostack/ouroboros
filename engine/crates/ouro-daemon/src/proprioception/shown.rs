@@ -559,11 +559,9 @@ impl Shown {
         let cards = arc
             .card_places()
             .map_err(|e| format!("couldn't read which chats your cards are from: {e}"))?;
-        let held = cards.into_iter().filter(|(_, places)| {
-            !places.iter().all(|place| match place {
-                Place::Chat(chat) => self.chat(arc, Some(&plain(chat))),
-                Place::Unknown => self.unplaced(),
-            })
+        let held = cards.into_iter().filter(|(_, place)| match place {
+            Place::Chat(chat) => !self.chat(arc, Some(&plain(chat))),
+            Place::Unknown => !self.unplaced(),
         });
         Ok(held.map(|(card, _)| card).collect())
     }
