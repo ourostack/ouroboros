@@ -2658,7 +2658,8 @@ fn look_ups_beside_a_line_get_the_room_the_chat_has_left() {
     ] {
         let mut asks = calls("", &asked);
         let thinking = ContentBlock::Thinking {
-            thinking: "x".repeat(thought),
+            provider: "synthetic".into(),
+            thinking: "y".repeat(thought),
             signature: None,
         };
         asks.insert(0, ModelEvent::Block(thinking));
