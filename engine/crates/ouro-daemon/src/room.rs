@@ -4,6 +4,7 @@
 
 use crate::recent_exchange::{self, Said, one_line, spoken};
 use crate::{Daemon, LaneName, TurnRequest};
+use ouro_core::exec::ModelCallLog;
 use ouro_core::telemetry::{Level, TelemetryEvent, Turn};
 use ouro_core::{
     CancelToken, ContentBlock, Effort, Message, ModelExecutor, ModelRequest, SystemBlock,
@@ -333,9 +334,14 @@ pub(crate) struct Asked {
 }
 
 impl Asked {
-    fn of(model: Arc<dyn ModelExecutor>, request: ModelRequest, group: bool) -> Self {
+    fn of(
+        model: Arc<dyn ModelExecutor>,
+        request: ModelRequest,
+        group: bool,
+        ledger: Option<&Arc<dyn ModelCallLog>>,
+    ) -> Self {
         let (tell, reply) = channel();
-        let cancel = CancelToken::new();
+        let cancel = crate::costs::counted(&CancelToken::new(), ledger);
         let stop = cancel.clone();
         let began = Instant::now();
         let turn = Turn::current();
@@ -383,7 +389,14 @@ impl Daemon {
                 *text = self.redactor.redact(text);
             }
         }
-        Some(Asked::of(model, request, req.group.is_some()))
+        let state = self.ensure_state().ok();
+        let ledger = state.map(|state| self.cost_ledger(&state.arc, &req.session));
+        Some(Asked::of(
+            model,
+            request,
+            req.group.is_some(),
+            ledger.as_ref(),
+        ))
     }
 
     /// The line the turn is shown, or none when the answer is late or unusable.
@@ -644,7 +657,7 @@ mod tests {
         let turn = Turn::new("cli:robin", 0);
         let _turn = Turn::enter(Some(turn.clone()));
         let request = ModelRequest::new("inner", "m", Vec::new());
-        let _asked = Asked::of(Arc::new(Tells(tell)), request, false);
+        let _asked = Asked::of(Arc::new(Tells(tell)), request, false, None);
         assert_eq!(asked_in.recv().unwrap(), Some(turn));
     }
 

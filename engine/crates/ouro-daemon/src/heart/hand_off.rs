@@ -3195,7 +3195,7 @@ pub(crate) fn goes_on_board(arc: &ArcStore, id: &str) -> bool {
 }
 
 /// The reminder `id` is or tells of, and the job it is about.
-fn job_of_wake(id: &str) -> Option<(&str, &str)> {
+pub(crate) fn job_of_wake(id: &str) -> Option<(&str, &str)> {
     // What tells of a lost reminder has its id, and when that was.
     let wake = id
         .strip_prefix(super::scheduler::LOST)

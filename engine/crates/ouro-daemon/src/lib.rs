@@ -49,7 +49,7 @@ use control_api::patience;
 use hands::{chat_history, outbound_record};
 use heart::hand_off::{self, InTurn};
 use heart::monitors::OwnJobs;
-use nerves::{experiments, imessage_health, surface_usage};
+use nerves::{costs, experiments, imessage_health, surface_usage};
 
 use crate::composed_ui::{ViewSnapshot, build_view};
 use crate::credentials::{CredentialLookup, CredentialManager};
@@ -75,7 +75,7 @@ use ouro_arc::{
     KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart, bundle_db_path, export_snapshots_with_options,
     import_v1_arc,
 };
-use ouro_core::exec::Answering;
+use ouro_core::exec::{Answering, ModelCallLog};
 use ouro_core::hooks::Hooks;
 use ouro_core::message::{PendingTrim, media_note};
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
@@ -1523,6 +1523,7 @@ pub struct Daemon {
     policy: PolicyEngine,
     /// Lazily opened so pure read operations (`inspect`, `status`, `doctor`) never create `state/`.
     state: OnceLock<Arc<SharedState>>,
+    background: BackgroundLedger,
     /// This machine's id; asked for once the state opens unless given.
     machine: Option<String>,
     on_trial: Option<ouro_arc::OnTrial>,
@@ -2585,6 +2586,8 @@ struct TrimmingExecutor<'a> {
     imessage: Option<ImessageEvidence<'a>>,
     /// Where the turn opens, and the lines only its requests add to its evidence.
     request_lines: Option<(usize, String)>,
+    /// Saves what its model calls cost.
+    ledger: Option<Arc<dyn ModelCallLog>>,
     state: Mutex<TrimState>,
 }
 
@@ -2767,6 +2770,7 @@ impl<'a> TrimmingExecutor<'a> {
             viewer,
             imessage: None,
             request_lines: None,
+            ledger: None,
             state: Mutex::new(TrimState::default()),
         }
     }
@@ -2894,6 +2898,7 @@ impl<'a> TrimmingExecutor<'a> {
         cancel: &CancelToken,
         state: &mut TrimState,
     ) -> std::result::Result<ModelStream, ModelError> {
+        let cancel = &costs::counted(cancel, self.ledger.as_ref());
         // An overflow retry can cut the opening whose record made a verdict alone enough, so this
         // turn's notice is made again from what this request keeps.
         let refreshed = match &self.imessage {
@@ -3178,13 +3183,18 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
     }
 }
 
+/// Where the calls of no one session are saved, once the daemon's state is open.
+type BackgroundLedger = Arc<OnceLock<Arc<dyn ModelCallLog>>>;
+
 /// Answers sampling for bundle MCP servers configured with `"sampling": true`, and reads memories
 /// for a search, on the model the inner lane has now (the outward lane's when it names none).
 fn lane_sampler(
     live: &Arc<Mutex<Arc<providers::LiveLanes>>>,
     lanes: &Arc<Mutex<Option<LaneExecutorRegistry>>>,
+    background: &BackgroundLedger,
     sink: Arc<dyn TelemetrySink>,
 ) -> Arc<sampling::LaneSampler> {
+    let background = Arc::clone(background);
     let live_for_list = Arc::clone(live);
     let live = Arc::clone(live);
     let model = move || {
@@ -3202,6 +3212,7 @@ fn lane_sampler(
     Arc::new(
         sampling::LaneSampler::following(Arc::clone(lanes), model)
             .with_telemetry(sink)
+            .counting(move || background.get().cloned())
             .never_asking(never),
     )
 }
@@ -3220,6 +3231,7 @@ impl Daemon {
         };
         let credentials = Arc::new(credentials);
         let lanes = Arc::new(Mutex::new(None));
+        let background = BackgroundLedger::default();
         let live_lanes = providers::LiveLanes::new(bundle.agent.clone());
         let live_lanes = Arc::new(Mutex::new(Arc::new(live_lanes)));
         let sink = Arc::new(surface_usage::LedgerSink::new(Arc::clone(&redactor)));
@@ -3229,7 +3241,7 @@ impl Daemon {
                 Arc::clone(&credentials),
                 Arc::clone(&redactor),
             )
-            .with_sampler(lane_sampler(&live_lanes, &lanes, sink.clone()))
+            .with_sampler(lane_sampler(&live_lanes, &lanes, &background, sink.clone()))
             .with_startup_log(Arc::new(EchoSink::stderr(sink.clone(), Level::Info))),
         );
         let sense_host = Arc::new(Mutex::new(None));
@@ -3257,6 +3269,7 @@ impl Daemon {
             wakes: Arc::default(),
             policy: PolicyEngine::default(),
             state: OnceLock::new(),
+            background,
             machine: None,
             on_trial: None,
             copies: Arc::default(),
@@ -3540,6 +3553,7 @@ impl Daemon {
         .with_sampler(lane_sampler(
             &self.live_lanes,
             &lanes,
+            &self.background,
             self.telemetry_sink(),
         ))
         .with_before_start(self.desk_restorer())
@@ -3586,6 +3600,7 @@ impl Daemon {
             .with_sampler(lane_sampler(
                 &self.live_lanes,
                 &self.lanes,
+                &self.background,
                 self.telemetry_sink(),
             ))
             .with_before_start(self.desk_restorer())
@@ -3715,6 +3730,7 @@ impl Daemon {
         // Before any sense connects and asks what may be sent again.
         arc.restore_given_up()?;
         self.mcp_tools.set_store(&arc);
+        let _ = (self.background).set(self.cost_ledger(&arc, costs::BACKGROUND));
         self.sink
             .attach(surface_usage::UsageLedger::new(Arc::clone(&arc)));
         if let Err(error) = arc.observe_runtime_version(
@@ -3772,7 +3788,12 @@ impl Daemon {
                 mcp_tools: Arc::clone(&self.mcp_tools),
                 event_relay: senses::events::Relay::of(self),
                 reader: Some(Arc::new(hands::memory_reader::MemoryReader::new(
-                    lane_sampler(&self.live_lanes, &self.lanes, self.telemetry_sink()),
+                    lane_sampler(
+                        &self.live_lanes,
+                        &self.lanes,
+                        &self.background,
+                        self.telemetry_sink(),
+                    ),
                     self.telemetry_sink(),
                 ))),
                 runtime_info: self.runtime_introspection(),
@@ -3794,7 +3815,12 @@ impl Daemon {
         let _ = DaemonSubagentSpawner::reconcile_interrupted(&arc);
         let base_tools = self.custom_tools.clone().unwrap_or(built_tools);
         let picker = Arc::new(hands::memory_reader::MemoryReader::new(
-            lane_sampler(&self.live_lanes, &self.lanes, self.telemetry_sink()),
+            lane_sampler(
+                &self.live_lanes,
+                &self.lanes,
+                &self.background,
+                self.telemetry_sink(),
+            ),
             self.telemetry_sink(),
         ));
         let runner = Arc::new(LiveHabitRunner {
@@ -4836,6 +4862,11 @@ impl Daemon {
             drop(d);
             std::thread::sleep(every);
         }
+    }
+
+    /// Saves the model calls of `session` and what they cost.
+    fn cost_ledger(&self, arc: &Arc<ArcStore>, session: &str) -> Arc<dyn ModelCallLog> {
+        costs::ledger(arc, &self.clock, self.sink.clone(), session)
     }
 
     /// For a Family turn: a later release of a lane's model that the agent hasn't been told
@@ -6726,7 +6757,10 @@ impl Daemon {
             sink: Arc::clone(&self.sink),
             clock: Arc::clone(&self.clock),
             redactor: self.redactor(),
-            cancel: self.stopping.child(),
+            cancel: costs::counted(
+                &self.stopping.child(),
+                Some(&self.cost_ledger(&shared.arc, session)),
+            ),
             session: session.into(),
             key: key.into(),
             ended_ms: self.clock.now_ms(),
@@ -7472,6 +7506,16 @@ impl Daemon {
         }
         if let Some(text) = self.newer_model_notice(req) {
             push_line(&mut evidence, &text);
+        }
+        // A job is named by the chat it is in, which is only Family's to read.
+        let told = req.trust == Trust::Family
+            && req.transport.as_deref() != Some("subagent")
+            && req.group.as_ref().is_none_or(|g| self.all_family(g));
+        if let Some(text) = arc_ref
+            .filter(|_| told)
+            .and_then(|arc| costs::jumps_untold(arc, &req.session, self.clock.now_ms()))
+        {
+            push_line(&mut evidence, &self.redactor.redact(&text));
         }
         // Part of the agent's own turns.
         let picture = (!req.trust.is_guest()).then(|| self.social_picture(req));
@@ -9383,6 +9427,7 @@ impl Daemon {
         // A retry adds a new opening, and the steps of its earlier attempts are still its own: a
         // refusal covers every attempt of this key.
         looped.keep_from = mine;
+        looped.ledger = Some(self.cost_ledger(&shared.arc, &req.session));
         looped.earlier_measure = self.saved_measure(&req.session);
         if let Some(quotes) = quotes {
             looped.only_in_requests(turn_start, quotes);
@@ -10393,6 +10438,7 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
+        looped.ledger = Some(self.cost_ledger(&shared.arc, &req.session));
         looped.earlier_measure = self.saved_measure(&req.session);
         looped.keep_from = original_key
             .as_deref()
@@ -13238,6 +13284,7 @@ mod lane_sampler_tests {
         let sampler = lane_sampler(
             &lanes,
             &Arc::new(Mutex::new(None)),
+            &BackgroundLedger::default(),
             Arc::new(ouro_core::telemetry::NullSink),
         );
         assert_eq!(sampler.model(), "inner-1");

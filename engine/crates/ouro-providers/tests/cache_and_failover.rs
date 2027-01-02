@@ -280,6 +280,23 @@ fn responses_reports_cached_input_tokens_on_completed_and_incomplete_responses()
 }
 
 #[test]
+fn what_openai_writes_to_its_cache_is_charged_as_a_write() {
+    let p = responses_provider(responses_stream(json!({
+        "type": "response.completed",
+        "response": {"usage": {
+            "input_tokens": 210_000,
+            "input_tokens_details": {"cached_tokens": 4_000, "cache_write_tokens": 200_000},
+            "output_tokens": 0
+        }}
+    })));
+    let used = usage_of(&events(&p, &req("gpt-6.2-sol")));
+    assert_eq!(used, usage(6_000, 0, 4_000, 200_000));
+    let written = usage(0, 0, 0, 200_000);
+    let usd = ouro_providers::prices::list_price("openai", "gpt-6.2-sol", &written).unwrap();
+    assert!((usd - 0.50).abs() < 1e-9, "{usd}");
+}
+
+#[test]
 fn responses_counts_cached_tokens_when_a_gateway_relays_the_chat_names() {
     let p = responses_provider(responses_stream(json!({
         "type": "response.completed",
