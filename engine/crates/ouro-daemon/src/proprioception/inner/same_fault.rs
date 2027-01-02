@@ -613,7 +613,7 @@ mod tests {
         let root = w.daemon.bundle().root().to_path_buf();
         let close = |report: &String, how| {
             let now = w.clock.now_ms();
-            friction::close(&root, std::slice::from_ref(report), how, "x", now).unwrap();
+            friction::close(&root, std::slice::from_ref(report), how, "x", now, || {}).unwrap();
         };
         close(&slow, "drained");
         let joined = w.report("task_update hung", 2);

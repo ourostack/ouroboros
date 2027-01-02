@@ -157,6 +157,9 @@ pub struct TurnConfig {
     pub expects_result: bool,
     /// What the turn answers, which its calls' [`ToolContext::action_key`]s come from.
     pub cause: Option<Arc<Cause>>,
+    /// The turn its model calls and activity are recorded under. Unlike `cause`, every turn has one,
+    /// also one whose sender gave no key, and it never decides whether an action is a repeat.
+    pub turn_id: Option<String>,
     /// The message the turn answers, for [`CancelToken::message`].
     pub message: Option<Arc<crate::exec::Answering>>,
     /// What was said before about a tool, asked just before each call. Sub-agents have it too.
@@ -245,6 +248,7 @@ impl TurnConfig {
             rest_enabled: false,
             expects_result: false,
             cause: None,
+            turn_id: None,
             message: None,
             remind: None,
             brings: None,
@@ -8669,6 +8673,12 @@ fn execute_group(
 ) -> Result<Vec<Ran>, TurnError> {
     let tools = deps.tools;
     let cancel = deps.cancel;
+    let writes: HashSet<_> = tools
+        .descriptors()
+        .into_iter()
+        .filter(|d| d.effect != Effect::Read && d.name != "rest")
+        .map(|d| d.name)
+        .collect();
     cancel.asked_by(cfg.trust);
     let runnable = group.iter().filter(|m| m.action.is_ok()).count();
     let base = ToolContext {
@@ -8717,6 +8727,9 @@ fn execute_group(
                         ))
                     })
                 };
+                if !out.activity_tracked && !out.is_error && writes.contains(&member.call.name) {
+                    cancel.acted();
+                }
                 cancel.beat();
                 Ok((Some(out), began.elapsed()))
             }
@@ -8936,6 +8949,7 @@ pub fn after_tool(
         not_run,
         mut media,
         words,
+        activity_tracked,
     } = out;
     let mut from = words.source(None).map(|from| redactor.redact(from));
     let mut content = redactor.redact(&content);
@@ -8964,6 +8978,7 @@ pub fn after_tool(
         not_run,
         media,
         words: crate::outside::Words::Own,
+        activity_tracked,
     }
 }
 

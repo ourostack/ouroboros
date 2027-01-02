@@ -31,6 +31,9 @@ pub(crate) struct Steps {
     /// How often its message's calls had been made before those of its last step, so that one of
     /// these tried again has the same key and nothing is ordered twice.
     cause: Option<Cause>,
+    /// The turn its model calls and activity are recorded under.
+    #[serde(default)]
+    turn_id: Option<String>,
     answers: Option<Answers>,
     /// How much of what its job was told the job had read when it started it.
     pub heeds: Option<u64>,
@@ -65,6 +68,7 @@ impl Steps {
             depth: cfg.subagent_depth,
             deadline_ms: cfg.deadline_ms,
             cause: cfg.cause.as_deref().and_then(copy),
+            turn_id: cfg.turn_id.clone(),
             answers: cfg.message.as_ref().map(|m| m.who().clone()),
             heeds,
             asked,
@@ -86,6 +90,7 @@ impl Steps {
             step_budget: (self.spec.max_steps).map(|n| n.saturating_sub(self.used.steps)),
             token_budget: self.spec.max_tokens.map(|n| n.saturating_sub(spent)),
             cause: self.cause.as_ref().and_then(copy).map(Arc::new),
+            turn_id: self.turn_id.clone(),
             message: (self.answers.clone()).map(|who| Arc::new(Answering::going_on(who))),
             ..base.clone()
         }

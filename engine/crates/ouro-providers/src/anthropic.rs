@@ -582,7 +582,7 @@ pub struct AnthropicDecoder {
     /// A tool call has started: what the message sends from here on is held with it.
     holding: bool,
     last_index: Option<u64>,
-    usage: Option<Usage>,
+    usage: Option<ouro_core::exec::ReportedUsage>,
     stop: Option<StopReason>,
     done: bool,
 }
@@ -638,7 +638,7 @@ impl AnthropicDecoder {
             }));
         }
         if let Some(usage) = self.usage {
-            out.push(ModelEvent::Usage(usage));
+            out.push(ModelEvent::Usage(usage.budget_usage()));
         }
         out.push(ModelEvent::Stop(stop));
         Ok(out)
@@ -650,7 +650,7 @@ impl AnthropicDecoder {
 /// leaves it out keeps what `message_start` reported. Cache writes come from
 /// `cache_creation_input_tokens`, or from the per-TTL `cache_creation` breakdown when only that
 /// is sent.
-fn merge_usage(usage: &mut Option<Usage>, u: &Value) {
+fn merge_usage(usage: &mut Option<ouro_core::exec::ReportedUsage>, u: &Value) {
     let field = |p: &str| u.pointer(p).and_then(Value::as_u64);
     let input = field("/input_tokens");
     let output = field("/output_tokens");
@@ -676,9 +676,14 @@ fn merge_usage(usage: &mut Option<Usage>, u: &Value) {
         (&mut usage.cache_write_tokens, cache_write),
     ] {
         if let Some(n) = value {
-            *slot = (*slot).max(n);
+            *slot = Some(slot.unwrap_or(0).max(n));
         }
     }
+    usage.total_input_tokens = usage
+        .input_tokens
+        .zip(usage.cache_read_tokens)
+        .zip(usage.cache_write_tokens)
+        .and_then(|((input, cached), written)| input.checked_add(cached)?.checked_add(written));
 }
 
 fn map_stop(reason: &str) -> StopReason {
@@ -849,6 +854,9 @@ impl Decoder for AnthropicDecoder {
     }
 
     fn interrupted_usage(&mut self) -> Usage {
-        self.usage.take().unwrap_or_default()
+        self.usage
+            .take()
+            .map(|usage| usage.budget_usage())
+            .unwrap_or_default()
     }
 }

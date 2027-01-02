@@ -152,6 +152,7 @@ impl ToolExecutor for McpToolExecutor {
                 not_run: false,
                 media: result.images(),
                 words: Words::Unsaid,
+                activity_tracked: false,
             },
             Err(e) => ToolOutcome::error(format!("MCP call failed: {e}")),
         }

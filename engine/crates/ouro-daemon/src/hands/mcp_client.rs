@@ -3694,6 +3694,7 @@ impl McpClientTools {
             not_run: false,
             media: result.images(),
             words: Words::Unsaid,
+            activity_tracked: false,
         }
     }
 }

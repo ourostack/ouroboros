@@ -16,6 +16,202 @@ fn item(t: &str) -> Item {
     Item { title: t.into() }
 }
 
+#[test]
+fn older_call_rows_stay_unknown_and_turn_activity_survives_call_updates() {
+    use ouro_arc::{InboundEvent, ModelCallRow, query_readonly_sql};
+
+    let b = bundle();
+    let store = store_in(b.path());
+    let path = store.path().to_path_buf();
+    drop(store);
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(
+        "ALTER TABLE model_calls DROP COLUMN turn_id;
+         ALTER TABLE model_calls DROP COLUMN requested_model;
+         ALTER TABLE model_calls DROP COLUMN actual_model;
+         ALTER TABLE model_calls DROP COLUMN total_input_tokens;
+         ALTER TABLE turn_attempts DROP COLUMN outcome;
+         ALTER TABLE turn_attempts DROP COLUMN activity_tracked;
+         INSERT INTO model_calls (id, started_ms, job, session, model)
+         VALUES ('old', 100, 'scheduled:monitor', 'scheduled:monitor', 'old-model');",
+    )
+    .unwrap();
+    drop(old);
+    let store = store_in(b.path());
+    store
+        .record_inbound(
+            &InboundEvent {
+                transport: "scheduler",
+                idempotency_key: "wake",
+                payload: &json!({"session":"scheduled:monitor"}),
+            },
+            101,
+        )
+        .unwrap();
+    let mut call = ModelCallRow {
+        id: "call".into(),
+        started_ms: 102,
+        turn_id: Some("wake".into()),
+        requested_model: Some("requested".into()),
+        model: "tried".into(),
+        actual_model: Some("answered".into()),
+        job: "scheduled:monitor".into(),
+        session: "scheduled:monitor".into(),
+        ..ModelCallRow::default()
+    };
+    store.record_model_call(&call).unwrap();
+    assert!(
+        store
+            .spent_since(0)
+            .unwrap()
+            .iter()
+            .any(|spent| spent.model == "answered")
+    );
+    store.note_turn_activity("wake", true).unwrap();
+    call.ended_ms = Some(103);
+    store.record_model_call(&call).unwrap();
+    store.note_turn_activity("wake", false).unwrap();
+    drop(store);
+    let store = store_in(b.path());
+    let rows = query_readonly_sql(
+        store.path(),
+        "SELECT c.id, c.turn_id, c.requested_model, c.actual_model, c.total_input_tokens, t.outcome \
+         FROM model_calls c LEFT JOIN turn_attempts t ON t.inbound_key = c.turn_id ORDER BY c.id",
+        QueryOptions::default(),
+    )
+    .unwrap()
+    .rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["outcome"], "acted");
+    assert!(
+        [
+            "turn_id",
+            "requested_model",
+            "actual_model",
+            "total_input_tokens",
+            "outcome"
+        ]
+        .iter()
+        .all(|field| rows[1][field].is_null()),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn usage_without_cache_counts_is_totalled_and_usage_without_output_is_not() {
+    use ouro_arc::{ModelCallRow, query_readonly_sql};
+    use ouro_core::exec::{ReportedUsage, Usage};
+
+    let b = bundle();
+    let store = store_in(b.path());
+    for (id, tokens) in [
+        ("unknown", None),
+        (
+            "no-output",
+            Some(ReportedUsage {
+                total_input_tokens: Some(50),
+                ..ReportedUsage::default()
+            }),
+        ),
+        (
+            "partial",
+            Some(ReportedUsage {
+                output_tokens: Some(3),
+                total_input_tokens: Some(9),
+                ..ReportedUsage::default()
+            }),
+        ),
+        (
+            "complete",
+            Some(
+                Usage {
+                    input_tokens: 6,
+                    cache_read_tokens: 3,
+                    output_tokens: 2,
+                    ..Usage::default()
+                }
+                .into(),
+            ),
+        ),
+    ] {
+        store
+            .record_model_call(&ModelCallRow {
+                id: id.into(),
+                started_ms: 100,
+                job: "scheduled:fictional-monitor".into(),
+                model: "fictional".into(),
+                tokens,
+                ..ModelCallRow::default()
+            })
+            .unwrap();
+    }
+    let spent = store.spent_since(0).unwrap().remove(0);
+    assert_eq!((spent.calls, spent.counted), (4, 2));
+    assert_eq!(
+        (spent.tokens.input, spent.tokens.cached, spent.tokens.output),
+        (15, 3, 5)
+    );
+    let hours = store.job_hours_since(0).unwrap().remove(0);
+    assert_eq!((hours.calls, hours.counted, hours.tokens), (4, 2, 23));
+    drop(store);
+    let store = store_in(b.path());
+    let rows = query_readonly_sql(
+        store.path(),
+        "SELECT input_tokens,cached_tokens,output_tokens,total_input_tokens \
+         FROM model_calls WHERE id='partial'",
+        QueryOptions::default(),
+    )
+    .unwrap()
+    .rows;
+    assert!(rows[0]["input_tokens"].is_null() && rows[0]["cached_tokens"].is_null());
+    assert_eq!(rows[0]["output_tokens"], 3);
+    assert_eq!(rows[0]["total_input_tokens"], 9);
+}
+
+#[test]
+fn completing_a_legacy_turn_does_not_invent_its_earlier_activity() {
+    use ouro_arc::{InboundEvent, query_readonly_sql};
+
+    let b = bundle();
+    let store = store_in(b.path());
+    for key in ["legacy", "legacy-acted"] {
+        store
+            .record_inbound(
+                &InboundEvent {
+                    transport: "scheduler",
+                    idempotency_key: key,
+                    payload: &json!({"session": "scheduled:fictional-monitor"}),
+                },
+                100,
+            )
+            .unwrap();
+        store.begin_turn(key, 1, 101).unwrap();
+    }
+    let path = store.path().to_path_buf();
+    drop(store);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE turn_attempts DROP COLUMN outcome;
+             ALTER TABLE turn_attempts DROP COLUMN activity_tracked;",
+        )
+        .unwrap();
+    let store = store_in(b.path());
+    store.note_turn_activity("legacy", false).unwrap();
+    store.complete_turn("legacy").unwrap();
+    store.note_turn_activity("legacy-acted", true).unwrap();
+    store.complete_turn("legacy-acted").unwrap();
+    let rows = query_readonly_sql(
+        store.path(),
+        "SELECT inbound_key,outcome FROM turn_attempts ORDER BY inbound_key",
+        QueryOptions::default(),
+    )
+    .unwrap()
+    .rows;
+    assert!(rows[0]["outcome"].is_null(), "{rows:?}");
+    assert_eq!(rows[1]["outcome"], "acted");
+}
+
 /// `body` read back as a record from before sources, whatever it hints at.
 fn unknown_place(store: &ArcStore, kind: &str, id: &str, body: &Value) {
     store.put_record(kind, id, body).unwrap();

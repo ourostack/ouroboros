@@ -758,13 +758,16 @@ pub(crate) fn woke(
     arc: &ArcStore,
     task: &ScheduledTask,
     words: &str,
-) -> Result<Option<&'static str>, String> {
+) -> Result<Option<(bool, &'static str)>, String> {
     let Some((id, job)) = owner(arc, task).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
     let task = arc.get_scheduled_task(&id).map_err(|e| e.to_string())?;
     if task.as_ref().is_some_and(|t| t.body.status == "cancelled") {
-        return Ok(Some("The handed-off job that set it up was cancelled."));
+        return Ok(Some((
+            false,
+            "The handed-off job that set it up was cancelled.",
+        )));
     }
     if job.is_over() || task.is_none_or(|t| arc.elsewhere()(t.body.machine_id.as_deref())) {
         return Ok(None);
@@ -778,7 +781,10 @@ pub(crate) fn woke(
             woke: true,
             held: false,
         });
-        Ok(Some("Given to the handed-off job that waits for it."))
+        Ok(Some((
+            true,
+            "Given to the handed-off job that waits for it.",
+        )))
     })
 }
 

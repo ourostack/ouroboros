@@ -100,7 +100,7 @@ fn a_cancelled_stream_keeps_usage_already_received_without_double_counting_compl
         assert_eq!(stream.next(), None);
         let calls = attempts.0.lock().unwrap();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].usage, Some(expected));
+        assert_eq!(calls[0].usage, Some(expected.into()));
     }
     let t = Arc::new(FakeTransport::new());
     t.push(FakeResponse::sse(&format!(

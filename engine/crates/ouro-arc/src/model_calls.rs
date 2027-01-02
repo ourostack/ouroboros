@@ -4,6 +4,7 @@
 use crate::error::Result;
 use crate::store::ArcStore;
 use crate::util::to_i64;
+use ouro_core::exec::ReportedUsage;
 use rusqlite::params;
 
 /// How long a call is kept: 92 days. Copilot agent, 2027-01-01: this month and the two before it,
@@ -20,10 +21,13 @@ pub struct ModelCallRow {
     pub ended_ms: Option<u64>,
     pub job: String,
     pub session: String,
+    pub turn_id: Option<String>,
     pub account: Option<String>,
+    pub requested_model: Option<String>,
     pub model: String,
+    pub actual_model: Option<String>,
     pub response_id: Option<String>,
-    pub tokens: Option<CallTokens>,
+    pub tokens: Option<ReportedUsage>,
     pub usd: Option<f64>,
 }
 
@@ -43,7 +47,7 @@ pub struct Spent {
     pub account: Option<String>,
     pub model: String,
     pub calls: u64,
-    /// Calls whose tokens the provider reported, which are all that `tokens` adds up.
+    /// Calls whose input and output the provider reported, which are all that `tokens` adds up.
     pub counted: u64,
     pub tokens: CallTokens,
     /// Calls with a known price, which are all that `usd` adds up.
@@ -69,8 +73,8 @@ impl ArcStore {
     pub fn record_model_call(&self, call: &ModelCallRow) -> Result<()> {
         let started = to_i64(call.started_ms, "started_ms")?;
         let ended = call.ended_ms.map(|at| to_i64(at, "ended_ms")).transpose()?;
-        let count = |of: fn(&CallTokens) -> u64| {
-            let n = call.tokens.as_ref().map(of);
+        let count = |of: fn(&ReportedUsage) -> Option<u64>| {
+            let n = call.tokens.as_ref().and_then(of);
             n.map(|n| to_i64(n, "tokens")).transpose()
         };
         self.transaction(|tx| {
@@ -78,8 +82,9 @@ impl ArcStore {
                 .prepare_cached(
                     "INSERT OR REPLACE INTO model_calls (id, started_ms, ended_ms, job, session, \
                      account, model, response_id, input_tokens, cached_tokens, \
-                     cache_write_tokens, output_tokens, usd) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                     cache_write_tokens, output_tokens, usd, turn_id, requested_model, actual_model, \
+                     total_input_tokens) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 )?
                 .execute(params![
                     call.id,
@@ -90,11 +95,15 @@ impl ArcStore {
                     call.account,
                     call.model,
                     call.response_id,
-                    count(|t| t.input)?,
-                    count(|t| t.cached)?,
-                    count(|t| t.cache_write)?,
-                    count(|t| t.output)?,
-                    call.usd
+                    count(|t| t.input_tokens)?,
+                    count(|t| t.cache_read_tokens)?,
+                    count(|t| t.cache_write_tokens)?,
+                    count(|t| t.output_tokens)?,
+                    call.usd,
+                    call.turn_id,
+                    call.requested_model,
+                    call.actual_model,
+                    count(|t| t.total_input_tokens)?,
                 ])?;
             // told: the `costs` tool and `arc_query` say how far back calls go.
             tx.conn()
@@ -103,6 +112,21 @@ impl ArcStore {
                     call.started_ms.saturating_sub(KEPT_MS),
                     "started_ms",
                 )?])?;
+            Ok(())
+        })
+    }
+
+    /// One canonical activity fact per turn, also for wakes without model calls.
+    /// A later rest, retry or approval cannot undo a successful side effect.
+    pub fn note_turn_activity(&self, turn_id: &str, acted: bool) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "UPDATE turn_attempts SET outcome = CASE \
+                 WHEN outcome = 'acted' OR ?2 THEN 'acted' \
+                 WHEN activity_tracked THEN 'rested' ELSE outcome END \
+                 WHERE inbound_key = ?1",
+                params![turn_id, acted],
+            )?;
             Ok(())
         })
     }
@@ -120,13 +144,18 @@ impl ArcStore {
     fn spent(&self, since_ms: u64, session: Option<&str>) -> Result<Vec<Spent>> {
         self.read_transaction(|tx| {
             let mut rows = tx.conn().prepare_cached(
-                "SELECT job, account, model, count(*), count(output_tokens), \
-                 coalesce(sum(input_tokens), 0), coalesce(sum(cached_tokens), 0), \
-                 coalesce(sum(cache_write_tokens), 0), coalesce(sum(output_tokens), 0), \
+                "WITH calls AS (SELECT *, fresh IS NOT NULL AND output_tokens IS NOT NULL AS counted \
+                 FROM (SELECT *, coalesce(input_tokens, max(0, total_input_tokens \
+                 - coalesce(cached_tokens, 0) - coalesce(cache_write_tokens, 0))) AS fresh \
+                 FROM model_calls) WHERE started_ms >= ?1 AND (?2 IS NULL OR session = ?2 \
+                 OR substr(session, 1, length(?2) + 5) = ?2 || '/sub-')) \
+                 SELECT job, account, coalesce(actual_model, model), count(*), sum(counted), \
+                 coalesce(sum(CASE WHEN counted THEN fresh END), 0), \
+                 coalesce(sum(CASE WHEN counted THEN cached_tokens END), 0), \
+                 coalesce(sum(CASE WHEN counted THEN cache_write_tokens END), 0), \
+                 coalesce(sum(CASE WHEN counted THEN output_tokens END), 0), \
                  count(usd), total(usd) \
-                 FROM model_calls WHERE started_ms >= ?1 AND (?2 IS NULL OR session = ?2 \
-                 OR substr(session, 1, length(?2) + 5) = ?2 || '/sub-') \
-                 GROUP BY job, account, model",
+                 FROM calls GROUP BY 1, 2, 3",
             )?;
             let rows = rows.query_map(params![to_i64(since_ms, "since_ms")?, session], |r| {
                 Ok(Spent {
@@ -153,10 +182,15 @@ impl ArcStore {
     pub fn job_hours_since(&self, since_ms: u64) -> Result<Vec<JobHour>> {
         self.read_transaction(|tx| {
             let mut rows = tx.conn().prepare_cached(
-                "SELECT job, started_ms / ?2, count(*), count(output_tokens), \
-                 coalesce(sum(input_tokens + cached_tokens + cache_write_tokens + output_tokens), 0), \
+                "WITH calls AS (SELECT *, fresh IS NOT NULL AND output_tokens IS NOT NULL AS counted \
+                 FROM (SELECT *, coalesce(input_tokens, max(0, total_input_tokens \
+                 - coalesce(cached_tokens, 0) - coalesce(cache_write_tokens, 0))) AS fresh \
+                 FROM model_calls) WHERE started_ms >= ?1) \
+                 SELECT job, started_ms / ?2, count(*), sum(counted), \
+                 coalesce(sum(CASE WHEN counted THEN \
+                 fresh + coalesce(cached_tokens, 0) + coalesce(cache_write_tokens, 0) + output_tokens END), 0), \
                  count(usd), total(usd) \
-                 FROM model_calls WHERE started_ms >= ?1 GROUP BY 1, 2 ORDER BY 1, 2",
+                 FROM calls GROUP BY 1, 2 ORDER BY 1, 2",
             )?;
             let bound = [to_i64(since_ms, "since_ms")?, to_i64(HOUR_MS, "hour")?];
             let rows = rows.query_map(bound, |r| {

@@ -1204,7 +1204,12 @@ impl DaemonTools {
 
     /// `open_folder`: opens a folder of the bundle to one chat's guests, closes it, or says which
     /// are open.
-    fn open_folder(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn open_folder(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         if ctx.trust < Trust::Family {
             return Err(format!(
                 "`open_folder` decides what a chat may see, which needs Family trust; effective trust is {:?}. Fix: have the owner ask in their own chat.",
@@ -1282,6 +1287,7 @@ impl DaemonTools {
             }
         }
         let (folder, now) = place.open(folder, &chat, open, self.clock.now_ms())?;
+        cancel.acted();
         let mut ended = String::new();
         if let Some(jobs) = self.jobs.as_ref().filter(|_| !open) {
             let (stopped, left) = jobs.stop_guests(&chat).map_err(|e| {
@@ -3113,7 +3119,12 @@ impl DaemonTools {
                 .is_some_and(|s| s.whole(&ctx.session_id))
     }
 
-    fn report_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn report_friction(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         ctx.needs_friend("report_friction")?;
         let machine = self
             .store
@@ -3145,11 +3156,14 @@ impl DaemonTools {
                 id,
                 taking.then_some(ctx.session_id.as_str()),
                 now,
+                || cancel.acted(),
             )?;
             if let Some(url) = result["issue_url"].as_str() {
                 result["issue"] = friction_issue::check(desk().as_deref(), url);
             } else if let Some(issue) =
-                friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref())
+                friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref(), || {
+                    cancel.acted()
+                })
             {
                 result["issue"] = issue;
             } else if let Some(issue) = friction_issue::pending(&self.bundle_root, &result) {
@@ -3189,6 +3203,7 @@ impl DaemonTools {
         };
         let mut result =
             crate::nerves::friction::record(&self.bundle_root, report, &ctx.session_id, now)?;
+        cancel.acted();
         let mut issue = match (text("public_title"), text("public_body")) {
             (Some(title), Some(body)) if result["offer"].is_string() => {
                 if self.redactor.redact(title) != title || self.redactor.redact(body) != body {
@@ -3213,7 +3228,9 @@ impl DaemonTools {
         if issue["url"].is_string() {
             result.as_object_mut().map(|r| r.remove("linked_issue"));
         } else if let Some(earlier) =
-            friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref())
+            friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref(), || {
+                cancel.acted()
+            })
         {
             if earlier["url"].is_string() {
                 issue = earlier;
@@ -3235,7 +3252,12 @@ impl DaemonTools {
         Ok(self.friction_receipt(result))
     }
 
-    fn resolve_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn resolve_friction(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         ctx.needs_friend("resolve_friction")?;
         let fingerprints: Vec<String> = input
             .get("fingerprints")
@@ -3269,6 +3291,7 @@ impl DaemonTools {
             status,
             &resolution,
             self.clock.now_ms(),
+            || cancel.acted(),
         )
         .map(|v| v.to_string())
     }
@@ -3495,7 +3518,7 @@ impl ToolExecutor for DaemonTools {
                 json!({
                     "type": "object",
                     "properties": {
-                        "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. Background commands: `SELECT command, status, exit_code FROM jobs`. Mutually exclusive with `table`."},
+                        "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. Background commands: `SELECT command, status, exit_code FROM jobs`. A monitor's individual wakes: start from inbound_journal, filter its payload.session = 'scheduled:<id>' and received_at_ms window, join turn_attempts on inbound_key = idempotency_key, and LEFT JOIN model_calls on turn_id = inbound_key so zero-call wakes remain. Calls keep requested_model, model (tried), actual_model, total_input_tokens (including cache), input_tokens (excluding cache), cached_tokens, output_tokens and account. turn_attempts.outcome is acted after an actual effect or rested after completion without one; null means unrecorded, not rested. Each missing token count and pre-upgrade provenance stays null; 92 days of calls are kept. Mutually exclusive with `table`."},
                         "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings, turn boundaries and how long chat, scheduled and command turns took to get ready (`preparation`; its `host` step is waiting for a model, checking the sender, reading attachments and, on Windows, a foreground command in the session; `friends` is telling the friends server, and starting the MCP servers for it; `command` is waiting for the turn's own command that went on through a restart, and ending those of turns that are over; `notes` is what was left to wait for your other machines' notes, read beside the steps before it, and `notes_read` splits the whole read: when it `ended` as `failed`, `gave_up` or `remote_away`, you may have lacked the newest; `evidence` is finding out who wrote, what you owe and what limits people set, and `evidence_parts` splits that: its `picture_ms` and, in a group, `roster_ms` are waiting for the friends server; without a roster to tell, that goes on beside the steps before it, so `picture_ms` can be longer than `evidence`), read `daemon_events` (newest first, matched by `turn_id`). What happened in a turn says which, in which chat (`session_id`) and how many milliseconds in (`turn_ms`). It also says whether a chat had to wait so long that a short word was asked for (`first_word_due`), and whose words reached them first: `first_word_from_word_step`, `first_word_from_turn` (any other step's) or `first_word_none`. Its `word_request` says in `request` how long that request waited for its first byte and how much of the chat it read from the prompt cache. An answer that ends the turn counts once it is written; its delivery isn't checked. `first_request_asked` is when the request that was running when that word fell due was asked, and the other `first_request_` row written with it what became of it: `answered` (it began to, wanted or not), `rested` (`rest` or NO_REPLY was all the turn read of it), `stopped` (the model's service blocked it, even after its first words), `failed` (likewise), `said_nothing`, or `let_go_` and why (`let_go_turn_went_on` is also a stop by the person). For when a safety check blocked a model, read `arc_records` with kind `model_blocks`. Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
                         "id": {"type": "string", "description": "With `table`: only the row with this id."},
                         "lane": {"type": "string", "enum": ["outward", "inner"], "description": "With `table`: only rows in this lane (`obligations`)."},
@@ -3789,8 +3812,8 @@ impl ToolExecutor for DaemonTools {
                 Ok(self.redactor.redact(&costs.to_string()))
             }),
             "sense_status" => self.sense_status(ctx),
-            "report_friction" => self.report_friction(&call.input, ctx),
-            "resolve_friction" => self.resolve_friction(&call.input, ctx),
+            "report_friction" => self.report_friction(&call.input, ctx, cancel),
+            "resolve_friction" => self.resolve_friction(&call.input, ctx, cancel),
             "send_message" => self.send_message(&call.input, &call.id, ctx, cancel),
             "sent_message_status" => ctx.needs_friend("sent_message_status").and_then(|()| {
                 self.sent_message_status(&call.input, ctx, cancel)
@@ -3800,7 +3823,7 @@ impl ToolExecutor for DaemonTools {
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "family_request" => self.family_request(&call.input, ctx),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
-            "open_folder" => self.open_folder(&call.input, ctx),
+            "open_folder" => self.open_folder(&call.input, ctx, cancel),
             "peek_session" => self.peek_session(&call.input, &call.id, ctx, cancel),
             "whereabouts" => self.whereabouts(call, ctx, cancel),
             "mail_sender" => self.mail_sender(&call.input, ctx),
@@ -3821,9 +3844,17 @@ impl ToolExecutor for DaemonTools {
                 ctx.session_id
             )),
         };
-        match result {
+        let outcome = match result {
             Ok(text) => ToolOutcome::ok(text),
             Err(text) => ToolOutcome::error(text),
+        };
+        if matches!(
+            call.name.as_str(),
+            "open_folder" | "report_friction" | "resolve_friction"
+        ) {
+            outcome.with_tracked_activity()
+        } else {
+            outcome
         }
     }
 }
@@ -4618,7 +4649,16 @@ impl HostedSearch for DaemonCopilotSearch {
         query: &str,
         max_results: usize,
     ) -> std::result::Result<Vec<SearchHit>, String> {
-        let cancel = crate::costs::counted(&CancelToken::new(), Some(&self.ledger));
+        self.search_in_turn(query, max_results, &CancelToken::new())
+    }
+
+    fn search_in_turn(
+        &self,
+        query: &str,
+        max_results: usize,
+        cancel: &CancelToken,
+    ) -> std::result::Result<Vec<SearchHit>, String> {
+        let cancel = cancel.clone().with_default_model_calls(self.ledger.clone());
         let hits = self
             .provider()?
             .ask_named(|account, copilot| {
@@ -5030,12 +5070,16 @@ fn run_child(
             crate::outbound_record::TakenSends::of(&history),
         ),
     );
-    trimmed.ledger = Some(crate::costs::ledger(
+    let ledger = crate::costs::turn_ledger(
         &rt.store,
         &rt.clock,
         Arc::clone(&rt.telemetry),
         &cfg.session_id,
-    ));
+        cfg.turn_id.as_deref(),
+    );
+    let counted = crate::costs::counted(cancel, Some(&ledger));
+    let cancel = &counted;
+    trimmed.ledger = Some(ledger);
     let used = Arc::new(Mutex::new(steps.used));
     let let_go = || saves.children.let_go_of(id);
     let model = Counted {
