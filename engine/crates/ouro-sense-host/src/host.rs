@@ -4740,7 +4740,8 @@ impl Host {
         if self.owes_a_word(&job, &ck) {
             self.note_asked(&ck, job.clone());
         }
-        let owed = self.owes_a_word(&job, &ck).then(|| job.clone());
+        // Relay targets the chat and carries the thread separately, not its session suffix.
+        let owed = self.owes_a_word_at(&job, &ck).then(|| job.clone());
         let (start, joined, follow_up) = {
             let mut convs = lock(&self.inner.convs);
             let Conversations {
