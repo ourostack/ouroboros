@@ -51,3 +51,50 @@ or the inspected parser history; that is not proof that none exists elsewhere.
 No upstream change, submission, fork, helper installation or Apple-service
 execution was performed. The fixture models the stock parser, not a running
 Objective-C helper.
+
+## Fictional log comparison, reviewed 2027-01-02
+
+The custom framing work has since shipped separately in
+`ourostack/bluebubbles-helper`; #4788 has merged. Neither is rebuilt here.
+The remaining comparison starts at
+[#4773, comment 8239953847](https://github.com/ourostack/ouroboros/issues/4773#issuecomment-8239953847).
+
+At the immutable stock helper revision
+`2163c5aa39e56077d2f3e510808ac20b0703843b`,
+[`NetworkController.m:97-104`](https://github.com/BlueBubblesApp/bluebubbles-helper/blob/2163c5aa39e56077d2f3e510808ac20b0703843b/Messages/MacOS-11%2B/BlueBubblesHelper/NetworkController.m#L97-L104)
+logs the decoded read before dispatch.
+[`BlueBubblesHelper.m:166-185`](https://github.com/BlueBubblesApp/bluebubbles-helper/blob/2163c5aa39e56077d2f3e510808ac20b0703843b/Messages/MacOS-11%2B/BlueBubblesHelper/BlueBubblesHelper.m#L166-L185)
+cuts at the first `}\n{`, logs the retained prefix, and then parses it.
+The second log is **not** an execution or delivery acknowledgement.
+
+The test-only `stock_helper::captured_reads` comparison models these two
+operations with fictional bytes and a recording-only sink. With complete,
+correctly paired captures of the known source, a unique exact transaction and
+payload after the retained command is distinguishable from a standalone send
+that is parsed but whose completion is held. Only the first command in a combined
+read reaches the sink. The standalone send completes once when explicitly
+released; comparison never executes a command.
+
+Missing records, truncation, unknown capture completeness or source, unpaired
+parser records, repeated captures, duplicate/conflicting transactions, text-only
+matches and incomplete/split UTF-8 reads all remain unknown. These are independent
+controls with undamaged positive twins, not evidence from real logs. The existing
+REST comparison still proves that timeout, later success and empty history alone
+cannot distinguish the two executions.
+
+**Boundary:** this is a Rust source model, not execution of the Objective-C
+receive path or an installed helper. Completeness, source identity and record
+pairing are supplied by the fictional harness, not certified by stock log lines.
+There is no live capture or attribution mechanism here. A drop in one captured
+read does not prove that the exact intent was never written on another connection
+or executed elsewhere; parsed input does not prove acceptance or delivery.
+No production behavior, automatic resend or recipient trial is added.
+
+**Separate hold, reviewed 2027-01-02; look again by 2027-01-03T12:30Z:**
+the installed stock-helper and authorized test-recipient comparison remains
+unstarted. The issue identifies `v2-2.0.50` and `v2-2.0.51` as the release pair;
+neither was installed or tried in this comparison. Next, establish a trustworthy
+complete capture with exact per-send attribution across all writes/connections,
+or final non-acceptance/durable deduplication, before proposing any retry. The
+separate installed trial still requires its authorized disposable setup and
+recipient; it is not staged by this work. #4773 remains open.
