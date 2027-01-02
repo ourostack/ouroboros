@@ -2134,6 +2134,72 @@ fn a_refused_job_reports_its_real_end_after_the_wait_was_reported() {
 }
 
 #[test]
+fn an_approval_finished_before_the_scheduler_settles_keeps_its_result() {
+    for refused in [false, true] {
+        let replies = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&replies);
+        let mut w = approval_world(model(move |_, request| {
+            if has_result(request) {
+                counted.fetch_add(1, Ordering::SeqCst);
+                match refused {
+                    true => Err(ModelError::Refused("cyber".into())),
+                    false => Ok(say("The table is booked.")),
+                }
+            } else {
+                Ok(call("reserve", "reserve", json!({})))
+            }
+        }));
+        let id = w.hand_off(&comparison()).remove(0);
+        w.settle();
+        let store = w.arc();
+        let task = store.get_scheduled_task(&id).unwrap().unwrap();
+        let settled = serde_json::to_value(&task.body).unwrap();
+        let mut running = settled.clone();
+        running["status"] = json!("running");
+        store
+            .cas_update(KIND_SCHEDULED_TASKS, &id, task.generation, &running)
+            .unwrap();
+        let result = decide(&w, &id, true);
+        let job = store.get_record(KIND_HAND_OFFS, &id).unwrap().unwrap();
+        let end = match refused {
+            true => {
+                assert_eq!(result.status, "refused");
+                assert_eq!(job.body["ended"]["refused"], true);
+                "the model refused its turn"
+            }
+            false => {
+                assert_eq!(result.text, "The table is booked.");
+                assert_eq!(job.body["ended"]["text"], "The table is booked.");
+                "It finished, and says:\nThe table is booked."
+            }
+        };
+        let task = store.get_scheduled_task(&id).unwrap().unwrap();
+        store
+            .cas_update(KIND_SCHEDULED_TASKS, &id, task.generation, &settled)
+            .unwrap();
+        w.teams.take().unwrap().close(&w.daemon);
+        (w.daemon, w.scheduler) =
+            open_with_tool(&w.root, &w.clock, &w.model, Some(Arc::new(Reserve)));
+        w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+        w.settle();
+        w.settle();
+        let sent = w.sent();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(sent[0].contains(end), "{sent:#?}");
+        assert_eq!(
+            replies.load(Ordering::SeqCst),
+            1,
+            "the finished turn was run again"
+        );
+        let history = store
+            .session_history_blob(&format!("scheduled:{id}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(history.matches("\"reserved\"").count(), 1, "{history}");
+    }
+}
+
+#[test]
 fn a_job_refused_after_a_yes_is_not_put_to_a_model_again() {
     let refusals = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&refusals);

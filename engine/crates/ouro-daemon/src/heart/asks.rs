@@ -179,11 +179,67 @@ pub(crate) fn goes_on(key: Option<&str>) -> bool {
     key.is_some_and(|key| key.starts_with(OWED))
 }
 
-/// Whether a question of job `id` is still open or its answer still to be used, by a turn other than
-/// one that has just finished. One that can't be read counts.
-pub(super) fn is_open(arc: &ArcStore, id: &str, now: u64) -> bool {
-    let asked = arc.list_session_approvals(&format!("{JOB}{id}"));
-    asked.map_or(true, |all| all.iter().any(|cp| keeps_waiting(arc, cp, now)))
+/// The original turn behind a follow-up, including after its approval was retired.
+pub(super) fn started_by(arc: &ArcStore, key: &str) -> Result<Option<String>, String> {
+    let Some(id) = key
+        .strip_prefix(OWED)
+        .and_then(|rest| rest.rsplit_once(':').map(|(id, _)| id))
+    else {
+        return Ok(None);
+    };
+    let Some(ask) = asked_in(arc, id)? else {
+        return Ok(None);
+    };
+    if ask.turn_key.is_some() {
+        return Ok(ask.turn_key);
+    }
+    // Older questions had no turn key. Only an unambiguous saved opening establishes it.
+    let history = arc
+        .session_history_blob(&ask.session)
+        .map_err(|e| e.to_string())?;
+    let Some(history) = history else {
+        return Ok(None);
+    };
+    let history: Vec<ouro_core::Message> =
+        serde_json::from_str(&history).map_err(|e| e.to_string())?;
+    let mut original = None;
+    let mut ambiguous = false;
+    for found in history.iter().filter_map(crate::resume::turn_key) {
+        if found == key {
+            break;
+        }
+        if found.starts_with(&format!("{}:", ask.session)) {
+            original = Some(found.to_string());
+            ambiguous = false;
+        } else if !goes_on(Some(found)) {
+            match &original {
+                Some(first) if first != found => ambiguous = true,
+                None => original = Some(found.to_string()),
+                _ => {}
+            }
+        }
+    }
+    if ambiguous {
+        return Err(
+            "the older approval has no saved originating turn, and another turn intervened".into(),
+        );
+    }
+    Ok(original)
+}
+
+pub(super) fn original_turn(arc: &ArcStore, key: &str) -> Result<Option<String>, String> {
+    let mut key = key.to_string();
+    let mut seen = HashSet::new();
+    while seen.insert(key.clone()) {
+        if !goes_on(Some(&key)) {
+            return Ok(Some(key));
+        }
+        match started_by(arc, &key)? {
+            Some(original) => key = original,
+            None => return Ok(None),
+        }
+    }
+    Err("an approval's originating turns form a cycle".into())
 }
 
 /// Whether the job behind `cp` waits for its answer, or runs the call it was about.
@@ -644,16 +700,33 @@ fn go_on(
     // It asked again since, so this answer was used: only the note of it outlived a crash.
     let open = arc.list_approvals(None).map_err(|e| e.to_string())?;
     let now = daemon.clock().now_ms();
-    if (open.iter()).any(|other| {
-        other.session_id == ask.session
+    let original = original_turn(arc, &round_key(checkpoint_id, 0))?;
+    let mut asked_again = false;
+    for other in &open {
+        let other_turn = other
+            .answers
+            .clone()
+            .map(ouro_core::exec::Answering::going_on);
+        let other_turn = other_turn
+            .as_ref()
+            .map(|who| original_turn(arc, who.key()))
+            .transpose()?
+            .flatten();
+        if other.session_id == ask.session
             && other.id != checkpoint_id
             // One that ran out long ago, never asked, stays listed but came before this one.
             && now < other.expires_at_ms.saturating_add(STILL_WANTED_MS)
-    }) {
+            && original.is_some() && other_turn == original
+        {
+            asked_again = true;
+            break;
+        }
+    }
+    if asked_again {
         return settled(arc, checkpoint_id);
     }
     let what = format!("request {} ({})", ask.number, ask.summary);
-    let job = ask.session.strip_prefix(JOB).unwrap_or_default();
+    let job = handed_off_job(arc, &ask, original.as_deref()).unwrap_or_default();
     let answer = host.ask_answer(checkpoint_id)?;
     let message = match answer {
         Some(answer) if !never_ran(arc, checkpoint_id)? => {
@@ -716,13 +789,27 @@ fn go_on(
     give_up(daemon, arc, host, checkpoint_id)
 }
 
+/// A question belongs to the handed-off job only when its originating turn did.
+fn handed_off_job<'a>(
+    arc: &ArcStore,
+    ask: &'a ouro_sense_host::host::Ask,
+    original: Option<&str>,
+) -> Option<&'a str> {
+    let id = ask.session.strip_prefix(JOB)?;
+    let job = hand_off::of(arc, id)?;
+    original
+        .filter(|key| hand_off::is_own_turn(arc, key, id, job.began_ms))
+        .map(|_| id)
+}
+
 /// Tells the chat that its job stopped, and leaves the job.
 fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) -> Result<(), Again> {
     emit(daemon, "ask_given_up", checkpoint_id, "every try failed");
     if let Some(ask) = host.asked(checkpoint_id)? {
         let approved = host.ask_answer(checkpoint_id)?.is_some_and(|a| a.approved);
         let may_have_run = approved && !never_ran(arc, checkpoint_id)?;
-        let job = ask.session.strip_prefix(JOB).unwrap_or_default();
+        let original = original_turn(arc, &round_key(checkpoint_id, 0))?;
+        let job = handed_off_job(arc, &ask, original.as_deref()).unwrap_or_default();
         let ran = match may_have_run {
             true => ", though what they approved may already have run",
             false => "",
