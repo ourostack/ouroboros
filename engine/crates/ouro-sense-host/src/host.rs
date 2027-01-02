@@ -8362,6 +8362,7 @@ impl Host {
             evidence: format!("chat {failing}; last error: {detail}"),
         });
         let reason = short_reason(detail, false);
+        let (stopped, now) = (self.stopped_jobs_told_by(ctx.job), self.now());
         ctx.flagged = self.have_owner_told(ctx, owner, detail, |own_chat, label| {
             let whose = if own_chat {
                 "My turns in our chat have".to_string()
@@ -8372,14 +8373,16 @@ impl Host {
                 format!("failure-streak:{failing}"),
                 format!(
                     "{whose} failed {streak} times in a row (last: {reason}); something in its \
-                     history may keep breaking them."
+                     history may keep breaking them.{}",
+                    crate::runner::stopped_jobs("I", &stopped, now),
                 ),
                 format!(
                     "Your last {streak} turns in {} failed, one after the other. The last error, \
                      as reported: {}. Something in that chat's stored history may keep breaking \
-                     them. You will keep trying there.",
+                     them. You will keep trying there.{}",
                     telling::named(label),
                     telling::named(&reason),
+                    crate::runner::stopped_jobs("you", &stopped, now),
                 ),
             )
         });
@@ -8437,6 +8440,23 @@ impl Host {
             .collect()
     }
 
+    /// When each job was handed off that stopped, by the news the turn of `job` had to tell.
+    fn stopped_jobs_told_by(&self, job: &Job) -> Vec<u64> {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        let convs = lock(&self.inner.convs);
+        let turn = convs.running.get(&ck).map(|conv| &conv.turn);
+        let joined = turn.into_iter().flat_map(|turn| &turn.absorbed);
+        let stopped = std::iter::once(job)
+            .chain(joined)
+            .filter(|job| job.is_news() && !job.tells_refused())
+            .filter_map(|job| relay::About::kept(&job.params.transport_meta))
+            .filter(|about| about.stopped && !about.reminder)
+            .map(|about| about.asked_ms);
+        // One job can have several pieces of news.
+        let stopped: std::collections::BTreeSet<_> = stopped.collect();
+        stopped.into_iter().collect()
+    }
+
     /// Tells the owner, once and briefly in their own 1:1 on the same sense, that a turn went
     /// unanswered: `will_retry` while its replay waits out an outage, otherwise because the
     /// recovery turn could not run or failed too. Repeats for the same chat collapse on the
@@ -8479,6 +8499,8 @@ impl Host {
             self.told_beside(&failing, &key, &ctx.job.sense_id, &p.conversation_id)
                 .map(|(arrived, _)| arrived)
         };
+        let stopped = self.stopped_jobs_told_by(ctx.job);
+        let now = self.now();
         let notice = |own_chat: bool, label: &str| {
             // In the owner's own chat the notice speaks of "my answer"; elsewhere it names the chat.
             let (what, there) = if own_chat {
@@ -8512,30 +8534,37 @@ impl Host {
             };
             let fact = format!(
                 "Your turn in {} failed, and so did the turn that was to recover it. The error, as \
-                 reported: {}. {since}",
+                 reported: {}. {since}{}",
                 telling::named(label),
                 telling::named(&reason),
+                crate::runner::stopped_jobs("you", &stopped, now),
             );
+            let over = crate::runner::stopped_jobs("I", &stopped, now);
             // One outage notice covers every chat it holds up; giving up is told once per turn;
             // a failed recovery once per chat while the ladder holds.
             if will_retry {
                 (
                     "provider-outage".to_string(),
                     format!(
-                        "{what} couldn't reach my model ({reason}){yet}; I'll retry when it's back."
+                        "{what} couldn't reach my model ({reason}){yet}; I'll retry when it's back.{over}"
                     ),
                     fact,
                 )
             } else if outage && !recovering {
                 (
                     format!("turn-abandoned:{key}"),
-                    format!("{what} still couldn't reach my model ({reason}){yet}."),
+                    format!("{what} still couldn't reach my model ({reason}){yet}.{over}"),
                     fact,
                 )
             } else {
+                // That a job stopped is news of its own, so an earlier failure there doesn't hide it.
+                let dedupe = match stopped.is_empty() {
+                    true => format!("away-failure:{failing}"),
+                    false => format!("away-failure:{failing}:{}", ouro_arc::answers(&key)),
+                };
                 (
-                    format!("away-failure:{failing}"),
-                    format!("{what} failed ({reason}) and I couldn't recover{yet}."),
+                    dedupe,
+                    format!("{what} failed ({reason}) and I couldn't recover{yet}.{over}"),
                     fact,
                 )
             }
@@ -8561,6 +8590,7 @@ impl Host {
         detail: &str,
     ) {
         let key = format!("turn-stalled:{}", ctx.job.key);
+        let (stopped, now) = (self.stopped_jobs_told_by(ctx.job), self.now());
         self.have_owner_told(ctx, owner, detail, |own_chat, label| {
             let (what, it) = if own_chat {
                 ("My answer".to_string(), "it")
@@ -8569,12 +8599,14 @@ impl Host {
             };
             let text = format!(
                 "{what} has got stuck {stalls} times, so I haven't finished {it} yet. I'm still \
-                 trying, with a wait between tries."
+                 trying, with a wait between tries.{}",
+                crate::runner::stopped_jobs("I", &stopped, now),
             );
             let fact = format!(
                 "Your turn in {} has got stuck {stalls} times, so what was asked there isn't \
-                 finished. You are still trying, with a wait between tries.",
+                 finished. You are still trying, with a wait between tries.{}",
                 telling::named(label),
+                crate::runner::stopped_jobs("you", &stopped, now),
             );
             (key, text, fact)
         });

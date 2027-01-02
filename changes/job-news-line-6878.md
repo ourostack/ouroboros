@@ -1,0 +1,1 @@
+- When a job has stopped and your agent's model fails as it tries to tell you, the line you get now also says that the job isn't running any more. Before, it only said that your agent would keep trying, which read as if the job were still going.

@@ -6,6 +6,7 @@
 use crate::common::*;
 use ouro_core::exec::Trust;
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
+use ouro_sense_host::relay::About;
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::*;
 use serde_json::json;
@@ -1566,5 +1567,112 @@ fn a_group_turn_that_keeps_stalling_is_told_to_the_owner_alone() {
         told.contains("\"Test Group\" has got stuck 2 times"),
         "{told}"
     );
+    client.shutdown();
+}
+
+/// A job that stopped is over, so "I'll keep trying" alone would read as if it were still going.
+#[test]
+fn a_turn_that_fails_with_news_of_a_stopped_job_says_the_job_stopped() {
+    let over = "The job I started just now isn't running any more: it stopped before it was done.";
+    let failed = "failed (HTTP 400 from the model) and I couldn't recover, so I haven't answered";
+    for (chat, outage, stopped, line) in [
+        (
+            OWNER_CHAT,
+            false,
+            true,
+            format!("My answer {failed} yet. I'll keep trying. {over}"),
+        ),
+        (
+            OWNER_CHAT,
+            false,
+            false,
+            format!("My answer {failed} yet. I'll keep trying."),
+        ),
+        (
+            OWNER_CHAT,
+            true,
+            true,
+            format!(
+                "My answer couldn't reach my model (model unreachable), so I haven't answered yet; \
+                 I'll retry when it's back. {over}"
+            ),
+        ),
+        // The turn that is to tell the owner of another chat fails here too, so the line goes out.
+        (
+            GROUP,
+            false,
+            true,
+            format!("{failed} there yet. I'll keep trying. {over}"),
+        ),
+    ] {
+        let runner = FnRunner::new(move |req, _| {
+            let fails = ["PRIVATE_BRIEF", "stopped before it was done"];
+            match fails.iter().any(|words| req.text.contains(words)) {
+                true => TurnReply::Failed {
+                    retryable: outage,
+                    outage,
+                    detail: if outage {
+                        "no route"
+                    } else {
+                        "HTTP 400: made up"
+                    }
+                    .into(),
+                },
+                false => TurnReply::Text(format!("echo: {}", req.text)),
+            }
+        });
+        let rig = rig_with(runner, |_| {});
+        let (client, rec) = connected(&rig);
+        owner_writes_first(&rig, &client, &rec);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let about = About {
+            asked_ms: now.unwrap().as_millis() as u64,
+            stopped,
+            reminder: false,
+            repeats: false,
+        };
+        let asked = match chat {
+            GROUP => group_message("g1", "hi", None),
+            _ => inbound("chat-dm", OWNER_CHAT, "alice-ext", "o1", "hi"),
+        };
+        let from = ("scheduled:job-1", Trust::Family);
+        let text = "PRIVATE_BRIEF has news";
+        (rig.host
+            .put_in_chat("chat", &asked, from, Some(about), "job:1:1", text))
+        .unwrap();
+        wait_for("told", || sent_to(&rec, OWNER_CHAT).len() == 2);
+        let told = sent_to(&rec, OWNER_CHAT)[1].clone();
+        assert!(told.ends_with(&line), "{told}");
+        client.shutdown();
+    }
+}
+
+/// A failure told of a moment ago holds back the next one in the same chat, but not that a job
+/// stopped: nobody has said that yet.
+#[test]
+fn a_stopped_job_is_told_of_right_after_another_failure_in_the_chat() {
+    let rig = rig_with(failing_on_fail(), |_| {});
+    let (client, rec) = connected(&rig);
+    owner_writes_first(&rig, &client, &rec);
+    client
+        .send_inbound(&inbound("chat-dm", OWNER_CHAT, "alice-ext", "o2", "fail"))
+        .unwrap();
+    wait_for("the first told", || rec.texts().len() == 2);
+    assert!(rig.host.wait_idle(T));
+    let about = About {
+        asked_ms: 1,
+        stopped: true,
+        reminder: false,
+        repeats: false,
+    };
+    let asked = inbound("chat-dm", OWNER_CHAT, "alice-ext", "o1", "hi");
+    let from = ("scheduled:job-1", Trust::Family);
+    (rig.host
+        .put_in_chat("chat", &asked, from, Some(about), "job:1:1", "fail"))
+    .unwrap();
+    wait_for("the job told", || rec.texts().len() == 3);
+    let told = rec.texts()[2].clone();
+    assert!(told.contains("The job I started "), "{told}");
+    assert!(told.ends_with("it stopped before it was done."), "{told}");
     client.shutdown();
 }
