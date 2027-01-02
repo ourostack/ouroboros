@@ -872,7 +872,7 @@ pub(crate) enum Standing {
 }
 
 /// The brief of job `id` and what it is doing. `None` when another machine has it or there is none.
-pub(crate) fn standing(arc: &ArcStore, id: &str) -> Option<(String, Standing)> {
+pub(crate) fn standing(arc: &ArcStore, id: &str, now_ms: u64) -> Option<(String, Standing)> {
     let rec = arc.get_record(KIND_HAND_OFFS, id).ok()??;
     let job: HandOff = serde_json::from_value(rec.body).ok()?;
     let task = arc.get_scheduled_task(id).ok()?;
@@ -888,12 +888,19 @@ pub(crate) fn standing(arc: &ArcStore, id: &str) -> Option<(String, Standing)> {
         task,
         awaits_yes: false,
     };
-    let job = &row.job;
-    let standing = if row.is_over() {
+    let (job, session) = (&row.job, format!("scheduled:{id}"));
+    // Its turn is over a moment before its task says that it waits.
+    let waits = !job.done && row.status() != "cancelled" && waits(arc, id, job).ok()?;
+    // One that was answered goes on, or is about to, which its task doesn't show.
+    let asked = asks::waits_for(arc, id, now_ms).ok()?;
+    let goes_on = goes_on(arc, &session) || asked.is_some_and(|w| w < WaitsFor::Question);
+    let standing = if row.is_over() && !waits && asked.is_none() && !goes_on {
         Standing::Ended
-    } else if job.question.is_some() || job.held.is_some() {
+    } else if goes_on {
+        Standing::Works(job.moved_ms)
+    } else if job.question.is_some() || job.held.is_some() || asked.is_some() {
         Standing::Asks
-    } else if row.status() == TASK_WATCHING {
+    } else if waits || row.status() == TASK_WATCHING {
         let tasks = arc.list_scheduled_tasks().ok()?;
         let own = tasks.into_iter().filter(|task| is_own(id, job, task));
         let own = own.filter(|task| !matches!(task.status.as_str(), "completed" | "cancelled"));
@@ -3093,6 +3100,11 @@ fn step(
             }
         }
         _ if asks => {
+            // A turn that goes on after an answer finishes steps too.
+            let seen = arc.session_history_generation(&session)?;
+            if goes_on && seen != job.seen {
+                (job.seen, job.moved_ms) = (seen, now_ms);
+            }
             let open = asks::unasked(arc, &row.id, now_ms)?;
             if open.is_none() {
                 // They answered before the asker heard of it.

@@ -48,6 +48,16 @@ const LONGEST_WAIT: u64 = 24 * HOUR;
 /// A job due to wake at a time has this long to finish its first step before its claim runs out.
 /// 30 min: the agent on #6897, 2027-01-02, a guess
 const WAKES_WITHIN: u64 = 30 * MINUTE;
+/// A claim's wait is moved on while it still has this long, because nothing said later counts.
+/// 55 min: the agent on #6897, 2027-01-02, the same margin as for a renewal
+const MOVE_ON: u64 = 55 * MINUTE;
+/// How long a job has to have been over before its claim is released: whoever asked for it may have
+/// it go on once they have read its result.
+/// 10 min: the agent on #6897, 2027-01-02, a guess
+const OVER_FOR: u64 = 10 * MINUTE;
+/// How many claims are looked up at once.
+/// 4: the agent on #6897, 2027-01-02, so that one slow answer doesn't hold up the others; a guess
+const AT_ONCE: usize = 4;
 /// How often the claims are looked at. Most looks read only local files.
 /// 1 min: the agent on #6897, 2027-01-02, a guess
 const EVERY: u64 = MINUTE;
@@ -63,7 +73,9 @@ const MOST_OUTPUT: u64 = 4_000_000;
 const KEEP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Runs `gh ouro-pr` with these arguments for the job whose notes are in this file.
-type Gh<'a> = &'a dyn Fn(&[&str], &Path) -> Result<String, String>;
+type Gh<'a> = &'a (dyn Fn(&[&str], &Path) -> Result<String, String> + Sync);
+/// The time now, also once a slow look has taken minutes.
+type Now<'a> = &'a (dyn Fn() -> u64 + Sync);
 
 /// A claim of the job's that stands by its own notes.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -74,8 +86,10 @@ struct Claim {
     at_ms: u64,
     /// When the job itself last did anything with it.
     by_job_ms: u64,
-    /// How often the job did.
+    /// How often the job claimed or renewed it under this name.
     uses: usize,
+    /// How many notes the job has made about the issue.
+    notes: usize,
     /// The commits that made and renewed it.
     links: HashSet<String>,
     /// When the daemon renewed it.
@@ -96,10 +110,17 @@ struct Kept {
     read: BTreeMap<String, u64>,
     /// The daemon has the claim say that it waits, until then.
     waits_ms: u64,
-    /// Nothing more is done with it unless the job claims it again after this.
-    over_ms: u64,
+    /// It doesn't count what the claim was last made to say, so that isn't tried again before the
+    /// job goes on.
+    unheard: bool,
+    /// How many notes the job had made when this was done with. Another one begins it again.
+    over_at: Option<usize>,
+    /// When the job was first seen to be over.
+    ended_ms: u64,
     /// The job was told that it isn't renewed any more.
     told: bool,
+    /// What the job had shown before this claim is known.
+    known: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -114,6 +135,8 @@ struct Book {
 enum Do {
     Nothing,
     Renew,
+    /// Ask the job whether the name on it is its own.
+    Ask,
     /// Say what it waits for, and until when.
     Wait(String, u64),
     Release,
@@ -162,11 +185,14 @@ fn unescape(text: &str) -> String {
 }
 
 /// The claims that stand by `notes`. A line is, parted by tabs: the time in seconds, what was done
-/// (`claimed`, `renewed`, `says`, `released`), the issue's link, the name on the claim, the commit's
-/// link, who did it (`job` or `daemon`) and what the claim says, with `\n` for a new line.
+/// (`claimed`, `held` when it was this name's already, `renewed`, `says`, `released`), the issue's
+/// link, the name on the claim, the commit's link, who did it (`job` or `daemon`) and what the claim
+/// says, with `\n` for a new line. A last line that is still being written is left for later.
 fn claims(notes: &str) -> Vec<Claim> {
     let mut all: Vec<Claim> = Vec::new();
-    for line in notes.lines() {
+    let mut made: HashMap<String, usize> = HashMap::new();
+    let whole = notes.rfind('\n').map_or("", |end| &notes[..end]);
+    for line in whole.lines() {
         let part: Vec<&str> = line.split('\t').collect();
         let [at, did, issue, name, link, by, rest @ ..] = &part[..] else {
             continue;
@@ -178,6 +204,9 @@ fn claims(notes: &str) -> Vec<Claim> {
             continue;
         }
         let by_job = *by != "daemon";
+        if by_job {
+            *made.entry((*issue).into()).or_default() += 1;
+        }
         let at = all.iter().position(|c| c.issue == *issue);
         match *did {
             "released" => {
@@ -186,7 +215,7 @@ fn claims(notes: &str) -> Vec<Claim> {
                 }
                 continue;
             }
-            "claimed" | "renewed" => {
+            "claimed" | "held" | "renewed" => {
                 let at = at.filter(|at| all[*at].name == *name).unwrap_or_else(|| {
                     all.retain(|c| c.issue != *issue);
                     all.push(Claim {
@@ -197,7 +226,8 @@ fn claims(notes: &str) -> Vec<Claim> {
                     all.len() - 1
                 });
                 let claim = &mut all[at];
-                claim.at_ms = at_ms;
+                claim.at_ms = claim.at_ms.max(at_ms);
+                claim.uses += usize::from(by_job);
                 claim.links.insert((*link).into());
                 if !by_job {
                     claim.renewed.push(at_ms);
@@ -213,20 +243,25 @@ fn claims(notes: &str) -> Vec<Claim> {
             _ => continue,
         }
         if by_job && let Some(claim) = all.iter_mut().find(|c| c.issue == *issue) {
-            claim.by_job_ms = at_ms;
-            claim.uses += 1;
+            claim.by_job_ms = claim.by_job_ms.max(at_ms);
         }
+    }
+    for claim in &mut all {
+        claim.notes = made.get(&claim.issue).copied().unwrap_or(0);
     }
     all
 }
 
 impl Claim {
-    /// Whether the name on it is the job's: its brief gives it, or the job went on using it. A job
-    /// can also claim an issue for the worker it then starts.
+    /// Whether the name on it is the job's: its brief says so, or the job claimed or renewed it under
+    /// that name again. A job can also claim an issue for the worker it then starts.
     fn is_own(&self, brief: &str) -> bool {
-        let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-        let mut words = brief.split(|c| !part(c)).map(|w| w.trim_matches('.'));
-        self.uses > 1 || words.any(|w| w == self.name)
+        static NAMES: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?i)\b(?:refs?:?|as)\s+[`"']?([a-z0-9][a-z0-9._-]*)"#)
+                .expect("a valid pattern")
+        });
+        let mut names = NAMES.captures_iter(brief).map(|c| c[1].to_string());
+        self.uses > 1 || names.any(|name| name.trim_end_matches('.') == self.name)
     }
 
     /// Whether the job has it say what it waits for.
@@ -244,33 +279,32 @@ impl Claim {
 /// What to do with `claim` now. Whether somebody else has it is looked up before it is done.
 fn decide(claim: &Claim, kept: &Kept, own: bool, state: &State, now_ms: u64) -> Do {
     let old = now_ms >= claim.at_ms.saturating_add(DUE);
-    let waiting = kept.waits_ms > now_ms;
     let say = |what: &str, until_ms: u64| {
-        // What the job has it say about a wait is the job's. A name that may be a worker's is too.
-        if !own || waiting || claim.waits_by_itself() {
-            return Do::Nothing;
+        let until_ms = until_ms.min(now_ms.saturating_add(LONGEST_WAIT));
+        // What the job has it say about a wait is the job's.
+        let stands = kept.waits_ms > now_ms.saturating_add(MOVE_ON) || until_ms <= kept.waits_ms;
+        match stands || kept.unheard || claim.waits_by_itself() {
+            true => Do::Nothing,
+            false => Do::Wait(what.into(), until_ms),
         }
-        Do::Wait(
-            what.into(),
-            until_ms.min(now_ms.saturating_add(LONGEST_WAIT)),
-        )
     };
     match state {
         // One that says what it waits for ends by itself, and the work may go on after.
-        State::Ended if own && !claim.waits_by_itself() => Do::Release,
-        State::Ended => Do::Leave,
+        State::Ended if !own || claim.waits_by_itself() => Do::Leave,
+        State::Ended if now_ms < kept.ended_ms.saturating_add(OVER_FOR) => Do::Nothing,
+        State::Ended => Do::Release,
         // A claim that waited ends with its wait, so it is renewed as soon as the job has gone on.
         State::Works(moved_ms) if (old || kept.waits_ms > 0) && *moved_ms > claim.at_ms => {
-            Do::Renew
+            match own {
+                true => Do::Renew,
+                false => Do::Ask,
+            }
         }
         State::Works(_) => Do::Nothing,
-        _ if !old => Do::Nothing,
+        _ if !old || !own => Do::Nothing,
         // Asked once. Nobody may ever answer, and then the issue is free again.
         State::Asks if kept.waits_ms > 0 => Do::Nothing,
-        State::Asks => say(
-            "a person: whoever asked for this work",
-            now_ms.saturating_add(LONGEST_WAIT),
-        ),
+        State::Asks => say("a person: whoever asked for this work", u64::MAX),
         State::Sleeps(sleep) => match sleep {
             Sleep {
                 thing: Some((thing, until_ms)),
@@ -365,24 +399,33 @@ fn output_of(path: &Path) -> (u64, String) {
 /// The issue, pull request or run on GitHub that `command` waits for: it names one and does nothing
 /// else but look again and again.
 fn waits_for(command: &str) -> Option<String> {
-    static LOOKS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:sleep\s+[0-9$]|gh\s+ouro-pr\s+watch\b|gh\s+run\s+watch\b)")
-            .expect("a valid pattern")
+    static LOOKS: LazyLock<[Regex; 5]> = LazyLock::new(|| {
+        [
+            r"\b(?:sleep\s+[0-9$]|gh\s+ouro-pr\s+watch\b|gh\s+run\s+watch\b)",
+            r"\b(?:cargo|npm|npx|pnpm|make|xcodebuild|pytest|vitest)\b",
+            r"https://github\.com/([\w.-]+/[\w.-]+)/(issues|pull|actions/runs)/([0-9]+)",
+            r"\brepos/([\w.-]+/[\w.-]+)/(issues|pulls|actions/runs)/([0-9]+)",
+            r"\bgh\s+(issue|pr|run)\s+(?:view|watch|checks)\s+([0-9]+)\b[^\n;|&]*\s(?:-R|--repo)[\s=]+([\w.-]+/[\w.-]+)",
+        ]
+        .map(|p| Regex::new(p).expect("a valid pattern"))
     });
-    static THING: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull|actions/runs)/[0-9]+",
-        )
-        .expect("a valid pattern")
-    });
-    static BUILDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:cargo|npm|npx|pnpm|make|xcodebuild|pytest|vitest)\b")
-            .expect("a valid pattern")
-    });
-    if !LOOKS.is_match(command) || BUILDS.is_match(command) {
+    let [looks, builds, link, path, view] = &*LOOKS;
+    if !looks.is_match(command) || builds.is_match(command) {
         return None;
     }
-    THING.find(command).map(|thing| thing.as_str().to_string())
+    let (repo, kind, number) =
+        if let Some(c) = link.captures(command).or_else(|| path.captures(command)) {
+            (c[1].to_string(), c[2].to_string(), c[3].to_string())
+        } else {
+            let c = view.captures(command)?;
+            (c[3].to_string(), c[1].to_string(), c[2].to_string())
+        };
+    let kind = match kind.as_str() {
+        "issue" | "issues" => "issues",
+        "pr" | "pull" | "pulls" => "pull",
+        _ => "actions/runs",
+    };
+    Some(format!("https://github.com/{repo}/{kind}/{number}"))
 }
 
 /// Two links, or a link and the same one with more after it, for the same issue or pull request.
@@ -529,89 +572,178 @@ pub(crate) fn news(arc: &ArcStore, id: &str, history: &[Message]) -> Vec<String>
     left
 }
 
+fn notes_in(path: &Path) -> Vec<Claim> {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    claims(&String::from_utf8_lossy(&bytes))
+}
+
 /// Looks at every claim the handed-off jobs of this machine have, and does what is due.
-fn pass(arc: &ArcStore, root: &Path, now_ms: u64, gh: Gh<'_>) -> Vec<String> {
-    let mut errors = Vec::new();
+fn pass(arc: &ArcStore, root: &Path, now: Now<'_>, gh: Gh<'_>) -> Vec<String> {
     let Ok(files) = std::fs::read_dir(folder(root)) else {
-        return errors;
+        return Vec::new();
     };
-    for file in files.flatten() {
-        let path = file.path();
+    let mut todo: Vec<(String, PathBuf, Claim)> = Vec::new();
+    for path in files.flatten().map(|f| f.path()) {
         let id = path.file_stem().and_then(|s| s.to_str());
         let (Some(id), true) = (id, path.extension().is_some_and(|e| e == "tsv")) else {
             continue;
         };
-        let notes = std::fs::read_to_string(&path).unwrap_or_default();
-        let Some((brief, standing)) = hand_off::standing(arc, id) else {
-            continue;
-        };
-        let old = || {
-            let age = path.metadata().ok()?.modified().ok()?.elapsed().ok()?;
-            Some(age > KEEP)
-        };
-        if matches!(standing, Standing::Ended) && old() == Some(true) {
+        let age = || path.metadata().ok()?.modified().ok()?.elapsed().ok();
+        let ended = |(_, standing): (_, Standing)| matches!(standing, Standing::Ended);
+        if age().is_some_and(|age| age > KEEP)
+            && hand_off::standing(arc, id, now()).is_none_or(ended)
+        {
             let _ = std::fs::remove_file(path.with_extension("json"));
             let _ = std::fs::remove_file(&path);
             continue;
         }
-        for claim in claims(&notes) {
-            let mut kept = open_book(root, id)
-                .claims
-                .remove(&claim.issue)
-                .unwrap_or_default();
-            if kept.over_ms > 0 && claim.by_job_ms > kept.over_ms {
-                // The job has claimed it again.
-                kept = Kept::default();
-            }
-            if now_ms < kept.next_ms || kept.over_ms > 0 {
-                continue;
-            }
-            let was = kept.clone();
-            let mut tell = Vec::new();
-            let job = Job {
-                arc,
-                id,
-                brief: &brief,
-                standing: &standing,
-                notes: &path,
-                gh,
-            };
-            if let Err(e) = job.look(&claim, &mut kept, &mut tell, now_ms) {
-                errors.push(format!("the claim on {} of job `{id}`: {e}", claim.issue));
-                kept.next_ms = now_ms.saturating_add(AGAIN);
-            }
-            if kept != was || !tell.is_empty() {
-                let saved = save_book(root, id, |book| {
-                    book.claims.insert(claim.issue.clone(), kept);
-                    book.tell.extend(tell);
-                });
-                errors.extend(saved.err());
-            }
-        }
+        todo.extend(
+            notes_in(&path)
+                .into_iter()
+                .map(|c| (id.to_string(), path.clone(), c)),
+        );
     }
-    errors
+    // The one that runs out first goes first.
+    todo.sort_by_key(|(.., claim)| std::cmp::Reverse(claim.at_ms));
+    let (todo, errors) = (Mutex::new(todo), Mutex::new(Vec::new()));
+    std::thread::scope(|scope| {
+        let work = || {
+            loop {
+                let next = todo.lock().unwrap_or_else(PoisonError::into_inner).pop();
+                let Some((id, notes, claim)) = next else {
+                    return;
+                };
+                if let Err(e) = look_at(arc, root, &id, &notes, &claim, now, gh) {
+                    let e = format!("the claim on {} of job `{id}`: {e}", claim.issue);
+                    errors
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(e);
+                }
+            }
+        };
+        for _ in 1..AT_ONCE {
+            // Without another thread the one here does them all.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+        }
+        work();
+    });
+    errors.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn look_at(
+    arc: &ArcStore,
+    root: &Path,
+    id: &str,
+    notes: &Path,
+    claim: &Claim,
+    now: Now<'_>,
+    gh: Gh<'_>,
+) -> Result<(), String> {
+    let now_ms = now();
+    let was = open_book(root, id)
+        .claims
+        .remove(&claim.issue)
+        .unwrap_or_default();
+    let mut kept = match was.over_at {
+        Some(at) if at == claim.notes => return Ok(()),
+        // The job has claimed it again.
+        Some(_) => Kept::default(),
+        None => was.clone(),
+    };
+    if now_ms < kept.next_ms {
+        return Ok(());
+    }
+    let Some((brief, standing)) = hand_off::standing(arc, id, now()) else {
+        return Ok(());
+    };
+    let (mut tell, job) = (
+        Vec::new(),
+        Job {
+            arc,
+            id,
+            brief: &brief,
+            notes,
+            now,
+            gh,
+        },
+    );
+    let looked = job.look(claim, &mut kept, &standing, &mut tell);
+    if looked.is_err() {
+        kept.next_ms = now().saturating_add(AGAIN);
+    }
+    if kept != was || !tell.is_empty() {
+        save_book(root, id, |book| {
+            book.claims.insert(claim.issue.clone(), kept);
+            book.tell.extend(tell);
+        })?;
+    }
+    looked
 }
 
 struct Job<'a> {
     arc: &'a ArcStore,
     id: &'a str,
     brief: &'a str,
-    standing: &'a Standing,
     notes: &'a Path,
+    now: Now<'a>,
     gh: Gh<'a>,
 }
 
 impl Job<'_> {
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        (self.gh)(args, self.notes)
+    }
+
+    fn held(&self, issue: &str) -> Result<Held, String> {
+        held(&self.run(&["status", issue, "--claim"])?)
+    }
+
+    /// The newest thing the job's history shows that others can see.
+    fn shown(&self) -> String {
+        let session = format!("scheduled:{}", self.id);
+        shown(&hand_off::saved_history(self.arc, &session)).unwrap_or_default()
+    }
+
+    /// Whether another job that hasn't ended has this claim too, as the next one on the same work.
+    fn is_shared(&self, claim: &Claim) -> bool {
+        let files = self.notes.parent().map(std::fs::read_dir);
+        let Some(Ok(files)) = files else { return false };
+        let mut others = files
+            .flatten()
+            .map(|f| f.path())
+            .filter(|path| path != self.notes && path.extension().is_some_and(|e| e == "tsv"));
+        others.any(|path| {
+            let has = |c: &Claim| c.issue == claim.issue && c.name == claim.name;
+            let id = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            notes_in(&path).iter().any(has)
+                && hand_off::standing(self.arc, id, (self.now)())
+                    .is_some_and(|(_, standing)| !matches!(standing, Standing::Ended))
+        })
+    }
+
     fn look(
         &self,
         claim: &Claim,
         kept: &mut Kept,
+        standing: &Standing,
         tell: &mut Vec<String>,
-        now_ms: u64,
     ) -> Result<(), String> {
-        let own = claim.is_own(self.brief);
+        let now_ms = (self.now)();
+        let over = Some(claim.notes);
+        if !kept.known {
+            (kept.known, kept.shown) = (true, self.shown());
+        }
         let old = now_ms >= claim.at_ms.saturating_add(DUE);
-        let state = match self.standing {
+        match standing {
+            Standing::Ended if kept.ended_ms == 0 => kept.ended_ms = now_ms,
+            Standing::Ended => {}
+            _ => kept.ended_ms = 0,
+        }
+        let state = match standing {
             Standing::Works(moved_ms) => State::Works(*moved_ms),
             Standing::Asks => State::Asks,
             Standing::Ended => State::Ended,
@@ -621,31 +753,33 @@ impl Job<'_> {
                 State::Sleeps(sleep_of(self.arc, tasks, &claim.issue, kept, now_ms))
             }
         };
-        let todo = decide(claim, kept, own, &state, now_ms);
+        let todo = decide(claim, kept, claim.is_own(self.brief), &state, now_ms);
         match &todo {
             Do::Nothing => return Ok(()),
             Do::Leave => {
-                kept.over_ms = claim.by_job_ms.max(1);
+                kept.over_at = over;
+                return Ok(());
+            }
+            Do::Release if self.is_shared(claim) => {
+                kept.over_at = over;
                 return Ok(());
             }
             _ => {}
         }
         let (issue, name) = (claim.issue.as_str(), claim.name.as_str());
-        let run = |args: &[&str]| (self.gh)(args, self.notes);
-        let now = held(&run(&["status", issue, "--claim"])?)?;
         let Held::By {
             name: holder,
             since,
             link,
             active_ms,
-        } = now
+        } = self.held(issue)?
         else {
             // Closed, or released by somebody who could.
-            kept.over_ms = claim.by_job_ms.max(1);
+            kept.over_at = over;
             return Ok(());
         };
         if holder != name {
-            kept.over_ms = claim.by_job_ms.max(1);
+            kept.over_at = over;
             if todo != Do::Release {
                 tell.push(lost(issue, &holder, &since));
             }
@@ -653,72 +787,126 @@ impl Job<'_> {
         }
         if !claim.links.contains(&link) {
             // Another session renewed it under this name, so it looks after it from here.
-            kept.over_ms = claim.by_job_ms.max(1);
+            kept.over_at = over;
             return Ok(());
         }
         match todo {
             Do::Release => {
-                run(&["release", issue, LEFT, "--as", name])?;
-                kept.over_ms = claim.by_job_ms.max(1);
+                // It may have been told to go on while that was looked up.
+                let now = hand_off::standing(self.arc, self.id, (self.now)());
+                if now.is_some_and(|(_, standing)| matches!(standing, Standing::Ended)) {
+                    self.run(&["release", issue, LEFT, "--as", name])?;
+                    kept.over_at = over;
+                    tell.push(let_go(claim));
+                }
+                Ok(())
             }
-            Do::Wait(what, until_ms) => {
-                let (mut what, mut until_ms) = (what, until_ms);
-                if let Some(repo) =
-                    repo_of(&what).filter(|repo| repo_of(issue).as_ref() != Some(repo))
-                {
-                    // A private repository's name isn't put on an issue others can read.
-                    let private = run(&["api", &format!("repos/{repo}"), "--jq", ".private"])?;
-                    if private.trim() != "false" {
-                        what = "a date: its worker looks again by then".into();
-                        until_ms = until_ms.min(now_ms.saturating_add(2 * SILENT));
-                    }
-                }
-                let until = format_iso8601_utc(until_ms);
-                let mut wait = format!("Waiting for {what}\nLook again by: {until}");
-                if kept.waits_ms > 0 {
-                    // A later time counts only with a new word on what was looked at.
-                    let now = format_iso8601_utc(now_ms);
-                    wait += &format!("\nChecked: at {now} its worker was still waiting for it");
-                }
-                run(&["claim", issue, "--as", name, "--says", &claim.saying(&wait)])?;
+            Do::Ask => {
+                kept.over_at = over;
+                tell.push(whose(claim));
+                Ok(())
+            }
+            Do::Wait(what, until_ms) => self.wait(claim, kept, what, until_ms),
+            _ => self.renew(claim, kept, tell, active_ms),
+        }
+    }
+
+    /// Has the claim say what the job waits for, and until when.
+    fn wait(
+        &self,
+        claim: &Claim,
+        kept: &mut Kept,
+        mut what: String,
+        mut until_ms: u64,
+    ) -> Result<(), String> {
+        let (issue, now_ms) = (claim.issue.as_str(), (self.now)());
+        if let Some(repo) = repo_of(&what).filter(|repo| repo_of(issue).as_ref() != Some(repo)) {
+            // A private repository's name isn't put on an issue others can read.
+            let private = self.run(&["api", &format!("repos/{repo}"), "--jq", ".private"])?;
+            if private.trim() != "false" {
+                what = "a date: its worker looks again by then".into();
+                until_ms = until_ms.min(now_ms.saturating_add(2 * SILENT));
+            }
+        }
+        let until_ms = until_ms / MINUTE * MINUTE;
+        // A later time than an earlier wait's counts only with a new word on what was looked at.
+        let wait = format!(
+            "Waiting for {what}\nLook again by: {}\nChecked: at {} its worker was waiting for it",
+            to_the_minute(until_ms),
+            to_the_minute(now_ms)
+        );
+        self.run(&[
+            "claim",
+            issue,
+            "--as",
+            &claim.name,
+            "--says",
+            &claim.saying(&wait),
+        ])?;
+        kept.next_ms = (self.now)().saturating_add(AGAIN);
+        // The rules for what counts as a wait are the tool's, so it is asked whether this one does.
+        match self.held(issue)? {
+            Held::By { active_ms, .. } if active_ms.abs_diff(until_ms) < MINUTE => {
                 kept.waits_ms = until_ms;
-                kept.next_ms = now_ms.saturating_add(AGAIN);
+                Ok(())
             }
             _ => {
-                let session = format!("scheduled:{}", self.id);
-                let newest = shown(&hand_off::saved_history(self.arc, &session));
-                if let Some(newest) = newest.filter(|id| *id != kept.shown) {
-                    (kept.shown, kept.shown_ms) = (newest, now_ms);
-                }
-                // A push counts also when a script of the job's made it.
-                if active_ms > claim.at_ms.saturating_add(MINUTE) {
-                    kept.shown_ms = kept.shown_ms.max(active_ms);
-                }
-                if claim.unshown(kept) >= MOST_UNSHOWN {
-                    if !kept.told {
-                        kept.told = true;
-                        tell.push(not_renewed(claim));
-                    }
-                    kept.next_ms = now_ms.saturating_add(AGAIN);
-                    return Ok(());
-                }
-                kept.told = false;
-                if kept.waits_ms == 0 && now_ms < active_ms.saturating_add(DUE) {
-                    // A push has made it last longer.
-                    kept.next_ms = active_ms.saturating_add(DUE);
-                    return Ok(());
-                }
-                run(&["claim", issue, "--as", name, "--renew"])?;
-                if kept.waits_ms > 0 {
-                    run(&["claim", issue, "--as", name, "--says", &claim.says])?;
-                    kept.waits_ms = 0;
-                }
-                // Until the note of it is read, it isn't renewed again.
-                kept.next_ms = now_ms.saturating_add(AGAIN);
+                kept.unheard = true;
+                Err("the claim doesn't count what it was made to say it waits for".into())
             }
+        }
+    }
+
+    /// Renews the claim, unless the job has shown nothing for too long.
+    fn renew(
+        &self,
+        claim: &Claim,
+        kept: &mut Kept,
+        tell: &mut Vec<String>,
+        active_ms: u64,
+    ) -> Result<(), String> {
+        let now_ms = (self.now)();
+        let newest = self.shown();
+        if !newest.is_empty() && newest != kept.shown {
+            (kept.shown, kept.shown_ms) = (newest, now_ms);
+        }
+        // A push counts also when a script of the job's made it. For a claim that waits the time is
+        // the one it waits until, which shows nothing.
+        let waits = kept.waits_ms > 0 || claim.waits_by_itself() || active_ms > now_ms;
+        let pushed = !waits && active_ms > claim.at_ms.saturating_add(MINUTE);
+        if pushed {
+            kept.shown_ms = kept.shown_ms.max(active_ms);
+        }
+        if claim.unshown(kept) >= MOST_UNSHOWN {
+            if !kept.told {
+                kept.told = true;
+                tell.push(not_renewed(claim));
+            }
+            kept.next_ms = now_ms.saturating_add(AGAIN);
+            return Ok(());
+        }
+        kept.told = false;
+        if pushed && now_ms < active_ms.saturating_add(DUE) {
+            // The push has made it last longer.
+            kept.next_ms = active_ms.saturating_add(DUE);
+            return Ok(());
+        }
+        let (issue, name) = (claim.issue.as_str(), claim.name.as_str());
+        self.run(&["claim", issue, "--as", name, "--renew"])?;
+        // Until the note of it is read, it isn't renewed again.
+        kept.next_ms = (self.now)().saturating_add(AGAIN);
+        if kept.waits_ms > 0 || kept.unheard {
+            self.run(&["claim", issue, "--as", name, "--says", &claim.says])?;
+            (kept.waits_ms, kept.unheard) = (0, false);
         }
         Ok(())
     }
+}
+
+/// A time as the claim's own lines have it: `gh ouro-pr` reads no seconds there.
+fn to_the_minute(ms: u64) -> String {
+    let whole = format_iso8601_utc(ms);
+    format!("{}Z", whole.get(..16).unwrap_or(&whole))
 }
 
 impl Claim {
@@ -735,6 +923,24 @@ impl Claim {
 const LEFT: &str = "its worker has ended. If it pushed anything, that is on the branches and pull \
     requests linked on this issue";
 
+fn let_go(claim: &Claim) -> String {
+    let (issue, name) = (&claim.issue, &claim.name);
+    format!(
+        "{NEWS_PREFIX} your claim on {issue} was released when you had finished. If you go on with \
+         it, run `gh ouro-pr claim {issue} --as {name}` first, and stop if somebody else has it."
+    )
+}
+
+fn whose(claim: &Claim) -> String {
+    let (issue, name) = (&claim.issue, &claim.name);
+    format!(
+        "{NEWS_PREFIX} your claim on {issue} is in the name {name}, and this job's brief doesn't say \
+         that is you, so it runs out two hours after it was made. If you build it yourself, run \
+         `gh ouro-pr claim {issue} --as {name} --renew` once: from then on it is kept for you while \
+         you work. If it is another worker's, leave it to them."
+    )
+}
+
 fn lost(issue: &str, holder: &str, since: &str) -> String {
     format!(
         "{NEWS_PREFIX} {issue} isn't yours any more: {holder} has it since {since}. Don't take it \
@@ -747,11 +953,11 @@ fn not_renewed(claim: &Claim) -> String {
     let (issue, name) = (&claim.issue, &claim.name);
     let ends = format_iso8601_utc(claim.at_ms.saturating_add(2 * HOUR));
     format!(
-        "{NEWS_PREFIX} your claim on {issue} isn't renewed for you any more, because nothing was \
-         committed, pushed or noted for about four hours. It runs out at {ends}, and somebody else \
+        "{NEWS_PREFIX} your claim on {issue} isn't renewed for you any more, because no commit, \
+         push or note for it has been seen since you claimed it or last showed one. It runs out at {ends}, and somebody else \
          can take the issue then. If you are getting somewhere, push what you have or say on the \
          issue where you are, and run `gh ouro-pr claim {issue} --as {name} --renew`. If you're \
-         stuck, say there what on and release it."
+         stuck, say there what is in the way and release it."
     )
 }
 
@@ -791,7 +997,7 @@ pub(crate) fn look(arc: &Arc<ArcStore>, root: &Path, now_ms: u64) -> Vec<String>
     if !folder(root).is_dir() {
         return Vec::new();
     }
-    let errors = {
+    let mut errors = {
         let mut looks = looks();
         let look = looks.entry(root.into()).or_default();
         if look.busy || now_ms.saturating_sub(look.at_ms) < EVERY {
@@ -800,16 +1006,29 @@ pub(crate) fn look(arc: &Arc<ArcStore>, root: &Path, now_ms: u64) -> Vec<String>
         (look.busy, look.at_ms) = (true, now_ms);
         std::mem::take(&mut look.errors)
     };
-    let (arc, root) = (Arc::clone(arc), root.to_path_buf());
-    std::thread::spawn(move || {
+    let (arc, of) = (Arc::clone(arc), root.to_path_buf());
+    let began = std::time::Instant::now();
+    let now = move || {
+        let since = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        now_ms.saturating_add(since)
+    };
+    let started = std::thread::Builder::new().spawn(move || {
+        let root = of;
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pass(&arc, &root, now_ms, &real_gh)
+            pass(&arc, &root, &now, &real_gh)
         }));
         if let Some(look) = looks().get_mut(&root) {
             look.busy = false;
             look.errors = done.unwrap_or_else(|_| vec!["a look at the jobs' claims failed".into()]);
         }
     });
+    if let Err(e) = started {
+        // A Mac that is out of threads is tried again with the next look.
+        if let Some(look) = looks().get_mut(root) {
+            look.busy = false;
+        }
+        errors.push(format!("the jobs' claims couldn't be looked at: {e}"));
+    }
     errors
 }
 
