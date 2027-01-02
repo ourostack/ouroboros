@@ -354,7 +354,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          # Not ubuntu-latest, which is the same image: pull requests wait for that name, and each name has a line of its own. Between
+          # 05:00 and 07:00 UTC on 2 January 2027 a queue build waited a median of 31 minutes for it, over the 20 that `ahead` waits
+          # for the build, and about 1 for this one. So nothing was released for two hours.
+          - { runner: ubuntu-26.04, target: x86_64-unknown-linux-gnu }
           - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
           # Each program is optimized as a whole at the end, and on one Windows machine the senses held up ouro-v2, which takes the
           # longest. No dependency is built differently in a half: #6172.
@@ -486,7 +489,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-latest
+          - runner: ubuntu-26.04 # the queue's own line: see `build-binaries`
             target: x86_64-unknown-linux-gnu
             format: tar.gz
             ext: ""
@@ -890,7 +893,7 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-latest
+            runner: ubuntu-26.04 # the queue's own line: see `build-binaries`
           - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
@@ -1225,7 +1228,7 @@ jobs:
       matrix:
         include:
           # The machines `build-binaries` has, because what one compiles may not run on an older system.
-          - { runner: ubuntu-latest, key: x86_64-unknown-linux-gnu, targets: x86_64-unknown-linux-gnu }
+          - { runner: ubuntu-26.04, key: x86_64-unknown-linux-gnu, targets: x86_64-unknown-linux-gnu }
           - { runner: ubuntu-24.04-arm, key: aarch64-unknown-linux-gnu, targets: aarch64-unknown-linux-gnu }
           - { runner: windows-latest, key: x86_64-pc-windows-msvc, targets: x86_64-pc-windows-msvc }
           - { runner: macos-15, key: apple-darwin, targets: aarch64-apple-darwin x86_64-apple-darwin }
