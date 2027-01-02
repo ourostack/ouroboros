@@ -11,3 +11,5 @@ An exhausted later projection also keeps its already measured status. A local re
 MCP uses that one observation for its text, raw fields and view. Viewing a store before runtime initialization does not migrate it, and session-history interruption keeps its typed reason. Doctor names genuine local-retry failures too, and the Apple companion keeps unread database presence unknown.
 
 The status action keeps the same partial observation and uncertain outcome when its projection stops. Genuine projection errors remain visible alongside the already measured status instead of discarding those values.
+
+The final doctor projection and CLI self-healing reads also retain a partial canonical answer when a later read fails, so the headline, measured values, view and action outcome agree. Doctor names unread habits instead of treating them as checked.

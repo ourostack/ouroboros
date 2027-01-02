@@ -6526,6 +6526,45 @@ fn execute_for_bundle(
                             json!({"outward": lanes[0].to_json(), "inner": lanes[1].to_json()}),
                         );
                     }
+                    let failed_reads: Vec<_> = ["self_healing", "recent_turn_failures"]
+                        .into_iter()
+                        .filter_map(|part| {
+                            data[part]["error"]
+                                .as_str()
+                                .map(|error| (part, error.to_owned()))
+                        })
+                        .collect();
+                    if !failed_reads.is_empty() {
+                        let mut parts = data["state"]["unread"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut errors = data["state"]["read_error"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .into_iter()
+                            .collect::<Vec<_>>();
+                        for (part, error) in failed_reads {
+                            let name = json!(part);
+                            if !parts.contains(&name) {
+                                parts.push(name);
+                            }
+                            errors.push(format!("{part}: {error}"));
+                        }
+                        data["status"] = json!("partial");
+                        data["ready"] = json!(false);
+                        data["state"]["read_error"] = json!(errors.join("; "));
+                        data["state"]["unread"] = json!(parts);
+                        let names = parts
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        data["message"] = json!(format!(
+                            "Agent `{agent}` was only partly read: {}. Not read: {names}.",
+                            errors.join("; ")
+                        ));
+                    }
                     let ready = data["ready"] == json!(true);
                     let stopped = matches!(reached, Reached::Gone);
                     let headline = format!(
@@ -6655,11 +6694,7 @@ fn execute_for_bundle(
                     }
                     let text = lines.join("\n");
                     let mut out = OutcomeBuilder::done("status", &headline);
-                    let failed_read = data["self_healing"]["error"].is_string()
-                        || data["recent_turn_failures"]["error"].is_string();
-                    if data["state"]["read_error"].is_string()
-                        || (failed_read && ouro_arc::ReadBudget::stopped().is_some())
-                    {
+                    if data["state"]["read_error"].is_string() {
                         out.state = OutcomeState::Uncertain;
                         out.postcondition = Postcondition {
                             checked: true,

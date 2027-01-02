@@ -339,6 +339,101 @@ fn doctor_reads_a_pause_a_busy_daemon_had_no_time_to() {
 }
 
 #[test]
+fn status_keeps_a_late_self_healing_read_failure_in_its_canonical_answer() {
+    let saved = std::cell::RefCell::new(None);
+    let (exit, answer, before) = ask_partial_with(
+        "status",
+        None,
+        |daemon| {
+            let db = ouro_arc::bundle_db_path(daemon.bundle().root());
+            let writer = rusqlite::Connection::open(&db).unwrap();
+            let now: i64 = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+                .try_into()
+                .unwrap();
+            writer
+                .execute(
+                    "INSERT INTO side_effect_journal
+                     (idempotency_key, action, digest, supports_idempotency, can_reconcile,
+                      status, attempts, receipt, attempted_at_ms, resolved_at_ms, generation)
+                     VALUES ('synthetic-send', 'sense.outbound', 'synthetic', 1, 1,
+                             'receipt', 1, '{}', ?1, ?1, 1)",
+                    [now],
+                )
+                .unwrap();
+            writer.execute_batch(
+                "INSERT INTO side_effect_payloads (idempotency_key, payload)
+                 VALUES ('synthetic-send', '{\"transport\":\"mail\",\"conversation_id\":\"synthetic\",\"text\":\"made-up\"}')",
+            ).unwrap();
+            *saved.borrow_mut() = Some((db, daemon.status().unwrap()));
+        },
+        |reply| {
+            let saved = saved.borrow();
+            let (db, full) = saved.as_ref().unwrap();
+            *reply = full.clone();
+            assert!(reply["state"]["read_error"].is_null(), "{reply}");
+            let writer = rusqlite::Connection::open(db).unwrap();
+            writer
+                .execute_batch(
+                    "ALTER TABLE side_effect_payloads RENAME TO synthetic_late_status;
+                 CREATE VIEW side_effect_payloads AS SELECT idempotency_key,
+                 (WITH RECURSIVE slow(n) AS
+                    (SELECT 1 UNION ALL SELECT n+1 FROM slow WHERE n<100000000)
+                  SELECT original.payload FROM slow WHERE n=100000000) AS payload,
+                 approval_checkpoint_id, approval_digest, payload_kind
+                 FROM synthetic_late_status original",
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(exit, ouro_cli::EXIT_REFUSED, "{answer}");
+    let data = &answer["data"];
+    assert_eq!(data["status"], "partial", "{answer}");
+    assert_eq!(data["ready"], false, "{answer}");
+    assert_eq!(
+        data["state"]["records"], before["state"]["records"],
+        "{answer}"
+    );
+    assert_eq!(data["diagnostics"], before["diagnostics"], "{answer}");
+    assert!(
+        data["self_healing"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("deadline expired"),
+        "{answer}"
+    );
+    assert!(
+        data["state"]["read_error"]
+            .as_str()
+            .unwrap()
+            .contains("deadline expired"),
+        "{answer}"
+    );
+    assert!(
+        data["state"]["unread"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("self_healing")),
+        "{answer}"
+    );
+    assert!(
+        data["message"]
+            .as_str()
+            .unwrap()
+            .contains("only partly read"),
+        "{answer}"
+    );
+    assert!(
+        answer["summary"].as_str().unwrap().contains("partly read"),
+        "{answer}"
+    );
+    assert_eq!(answer["state"], "uncertain", "{answer}");
+    assert_eq!(answer["postcondition"]["holds"], false, "{answer}");
+}
+
+#[test]
 fn status_reads_what_a_busy_daemon_had_no_time_to() {
     let (exit, v, full) = ask_partial(None);
     assert_eq!(exit, 0, "{v}");

@@ -419,76 +419,78 @@ fn composed_status_does_not_migrate_an_uninitialized_daemon_store() {
 
 #[test]
 fn a_genuine_projection_failure_keeps_measured_status_and_its_error() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = synthetic_bundle(dir.path());
-    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
-    store
-        .put_record(ouro_arc::KIND_OBLIGATIONS, "synthetic", &json!({}))
-        .unwrap();
-    drop(store);
-    let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
-    writer
-        .execute_batch("ALTER TABLE obligations RENAME TO synthetic_projection_error;")
-        .unwrap();
-    let columns = writer
-        .prepare("PRAGMA table_info(synthetic_projection_error)")
-        .unwrap()
-        .query_map([], |row| row.get::<_, String>(1))
-        .unwrap()
-        .map(|column| column.unwrap())
-        .filter(|column| column != "body")
-        .map(|column| format!("\"{}\"", column.replace('\"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(", ");
-    writer
-        .execute_batch(&format!(
-            "CREATE VIEW obligations AS SELECT {columns} FROM synthetic_projection_error"
-        ))
-        .unwrap();
-    let daemon = Arc::new(Daemon::open(&root).unwrap());
-    let before = daemon.status().unwrap();
-    let mcp = build_mcp_server(DaemonMcpDriver::new(
-        Arc::clone(&daemon),
-        Arc::new(SyntheticModel),
-        LaneName::Outward,
-        Trust::Own,
-    ));
-    let conn = ouro_mcp::Connection::new();
-    mcp.handle(&conn, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+    for kind in [ouro_arc::KIND_OBLIGATIONS, ouro_arc::KIND_HABITS] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = synthetic_bundle(dir.path());
+        let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+        store.put_record(kind, "synthetic", &json!({})).unwrap();
+        drop(store);
+        let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+        writer
+            .execute_batch(&format!(
+                "ALTER TABLE {kind} RENAME TO synthetic_projection_error;"
+            ))
+            .unwrap();
+        let columns = writer
+            .prepare("PRAGMA table_info(synthetic_projection_error)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|column| column.unwrap())
+            .filter(|column| column != "body")
+            .map(|column| format!("\"{}\"", column.replace('\"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writer
+            .execute_batch(&format!(
+                "CREATE VIEW {kind} AS SELECT {columns} FROM synthetic_projection_error"
+            ))
+            .unwrap();
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let before = daemon.status().unwrap();
+        let mcp = build_mcp_server(DaemonMcpDriver::new(
+            Arc::clone(&daemon),
+            Arc::new(SyntheticModel),
+            LaneName::Outward,
+            Trust::Own,
+        ));
+        let conn = ouro_mcp::Connection::new();
+        mcp.handle(&conn, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
         "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"synthetic-status","version":"1"}
     }}));
-    let reply = mcp
-        .handle(
-            &conn,
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-                "name":"ouro_status","arguments":{}
-            }}),
-        )
-        .unwrap();
-    let mut raw = reply["result"]["structuredContent"].clone();
-    let view = raw.as_object_mut().unwrap().remove("ouro").unwrap();
-    assert_eq!(raw["status"], "partial", "{reply}");
-    assert_eq!(raw["ready"], false, "{reply}");
-    assert_eq!(
-        raw["state"]["records"], before["state"]["records"],
-        "{reply}"
-    );
-    assert_eq!(raw["diagnostics"], before["diagnostics"], "{reply}");
-    assert!(
-        raw["error"].as_str().unwrap().contains("no such column"),
-        "{reply}"
-    );
-    assert!(
-        !raw["state"]["read_error"]
-            .as_str()
-            .unwrap()
-            .contains("deadline expired"),
-        "{reply}"
-    );
-    assert_eq!(raw, view["data"], "{reply}");
-    let text: Value =
-        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(raw, text, "{reply}");
+        let reply = mcp
+            .handle(
+                &conn,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                    "name":"ouro_status","arguments":{}
+                }}),
+            )
+            .unwrap();
+        let mut raw = reply["result"]["structuredContent"].clone();
+        let view = raw.as_object_mut().unwrap().remove("ouro").unwrap();
+        assert_eq!(raw["status"], "partial", "{reply}");
+        assert_eq!(raw["ready"], false, "{reply}");
+        assert_eq!(
+            raw["state"]["records"], before["state"]["records"],
+            "{reply}"
+        );
+        assert_eq!(raw["diagnostics"], before["diagnostics"], "{reply}");
+        assert!(
+            raw["error"].as_str().unwrap().contains("no such column"),
+            "{reply}"
+        );
+        assert!(
+            !raw["state"]["read_error"]
+                .as_str()
+                .unwrap()
+                .contains("deadline expired"),
+            "{reply}"
+        );
+        assert_eq!(raw, view["data"], "{reply}");
+        let text: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(raw, text, "{reply}");
+    }
 }
 
 fn read_with_pinned_wal(
@@ -534,6 +536,7 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
         (ouro_arc::KIND_OBLIGATIONS, false),
         (ouro_arc::KIND_OBLIGATIONS, true),
         ("runtime_blobs", true),
+        (ouro_arc::KIND_HABITS, true),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = synthetic_bundle(dir.path());
@@ -547,6 +550,11 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
             store
                 .put_session_history_blob_cas("synthetic-history", "[]", 0)
                 .unwrap()
+                .unwrap();
+        }
+        if kind == ouro_arc::KIND_HABITS {
+            store
+                .put_record(ouro_arc::KIND_HABITS, "synthetic-habit", &json!({}))
                 .unwrap();
         }
         store
@@ -602,6 +610,8 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
         assert_ready_or_read_deadline(status);
         let part = if kind == "runtime_blobs" {
             "composed_ui.conversations".to_string()
+        } else if kind == ouro_arc::KIND_HABITS {
+            "composed_ui.doctor".to_string()
         } else if projection_only {
             "composed_ui.obligations".to_string()
         } else {

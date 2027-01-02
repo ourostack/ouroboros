@@ -5006,13 +5006,33 @@ impl Daemon {
             None
         };
 
-        let store = self.report_store().ok().flatten();
-        let (cannot_run, heartbeat) = store
-            .as_ref()
-            .and_then(|arc| {
-                heart::scheduler::check_habits(self, arc, status, self.clock.now_ms()).ok()
-            })
-            .unwrap_or_default();
+        let habits = self.report_store().and_then(|store| match store {
+            Some(arc) => Ok(Some(heart::scheduler::check_habits(
+                self,
+                &arc,
+                status,
+                self.clock.now_ms(),
+            )?)),
+            None => Ok(None),
+        });
+        let mut read_error = None;
+        let (cannot_run, heartbeat) = match habits {
+            Ok(Some(found)) => found,
+            Ok(None) => (Vec::new(), None),
+            Err(error) => {
+                read_error = Some(error.to_string());
+                (
+                    vec![Diagnostic::new(
+                        Severity::Error,
+                        "habits_unreadable",
+                        format!("Could not read the habits: {error}"),
+                        RepairActor::AgentRunnable,
+                        "Check the bundle database and run doctor again",
+                    )],
+                    None,
+                )
+            }
+        };
         let fault = cannot_run.iter().any(|d| d.severity == Severity::Error);
         checks.push(json!({"check": "habits_can_run", "ok": !fault}));
         diagnostics.extend(cannot_run);
@@ -5047,6 +5067,9 @@ impl Daemon {
             "summary": counts(&diagnostics),
             "hooks": hooks,
         });
+        if let Some(error) = read_error {
+            out["read_error"] = json!(error);
+        }
         #[cfg(windows)]
         {
             out["sandbox"]["windows"] =
@@ -6123,6 +6146,14 @@ impl Daemon {
             }
             part = "composed_ui.approvals";
             let approvals = self.approvals_snapshot()?;
+            part = "composed_ui.doctor";
+            let doctor = self.doctor_with_status(Some(&status));
+            if let Some(stopped) = ouro_arc::ReadBudget::stopped() {
+                return Err(stopped.into());
+            }
+            if let Some(error) = doctor["read_error"].as_str() {
+                return Err(DaemonError::ControlApi(error.into()));
+            }
             Ok(ViewSnapshot {
                 agent: self.bundle().agent.name.clone(),
                 status: status.clone(),
@@ -6130,7 +6161,7 @@ impl Daemon {
                 obligations,
                 senses,
                 approvals,
-                doctor: self.doctor(),
+                doctor,
             })
         })();
         match snap {
