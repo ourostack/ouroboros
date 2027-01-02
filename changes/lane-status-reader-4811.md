@@ -9,3 +9,5 @@ When a later count times out, earlier record counts stay visible beside the unre
 An exhausted later projection also keeps its already measured status. A local retry reports genuine database faults alongside the live partial answer, and runtime diagnostics retain earlier measured counts and findings when a subsequent query fails.
 
 MCP uses that one observation for its text, raw fields and view. Viewing a store before runtime initialization does not migrate it, and session-history interruption keeps its typed reason. Doctor names genuine local-retry failures too, and the Apple companion keeps unread database presence unknown.
+
+The status action keeps the same partial observation and uncertain outcome when its projection stops. Genuine projection errors remain visible alongside the already measured status instead of discarding those values.

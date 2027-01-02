@@ -1241,7 +1241,14 @@ fn a_running_agent_gives_a_partial_status_instead_of_reading_on() {
     assert_eq!(answer["ok"], false, "{answer}");
     assert_eq!(answer["outcome"]["state"], "uncertain", "{answer}");
     assert_eq!(answer["outcome"]["postcondition"]["holds"], false);
-    assert!(answer["structuredContent"].is_null(), "{answer}");
+    assert_eq!(
+        answer["data"], answer["structuredContent"]["ouro"]["data"],
+        "{answer}"
+    );
+    assert_eq!(
+        answer["structuredContent"]["ouro"]["tree"]["component"], "Card",
+        "{answer}"
+    );
 }
 
 #[test]

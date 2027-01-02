@@ -6135,19 +6135,24 @@ impl Daemon {
         })();
         match snap {
             Ok(snap) => build_view(view, &snap),
-            Err(DaemonError::Arc(stopped @ ouro_arc::ArcError::ReadStopped { .. })) => {
+            Err(error) => {
                 let mut partial = status;
+                if !matches!(
+                    error,
+                    DaemonError::Arc(ouro_arc::ArcError::ReadStopped { .. })
+                ) {
+                    partial["error"] = json!(error.to_string());
+                }
                 partial["status"] = json!("partial");
                 partial["ready"] = json!(false);
-                partial["state"]["read_error"] = json!(stopped.to_string());
+                partial["state"]["read_error"] = json!(error.to_string());
                 partial["state"]["unread"] = json!([part]);
                 partial["message"] = json!(format!(
-                    "Agent `{}` was only partly read: {stopped}. Not read: {part}.",
+                    "Agent `{}` was only partly read: {error}. Not read: {part}.",
                     self.bundle().agent.name
                 ));
                 self.composed_ui_view_of(view, sense_host, partial)
             }
-            Err(error) => Err(error.to_string()),
         }
     }
 
@@ -6482,13 +6487,17 @@ impl Daemon {
             "status" | "get_status" => {
                 let _budget =
                     ouro_arc::ReadBudget::enter(ouro_arc::DAEMON_STATUS_READ_LIMIT, || false);
-                let data = self.status_with_host(sense_host)?;
+                let measured = self.status_with_host(sense_host)?;
+                let view = self
+                    .composed_ui_view_of("status", sense_host, measured)
+                    .map_err(DaemonError::ControlApi)?;
+                let data = view
+                    .pointer("/structuredContent/ouro/data")
+                    .cloned()
+                    .ok_or_else(|| {
+                        DaemonError::ControlApi("composed status has no observation".into())
+                    })?;
                 let whole = data["state"]["read_error"].is_null();
-                // The view has no words for a count that wasn't read, so there is none without them all.
-                let view = whole
-                    .then(|| self.composed_ui_view_of("status", sense_host, data.clone()))
-                    .and_then(std::result::Result::ok)
-                    .filter(|_| ouro_arc::ReadBudget::stopped().is_none());
                 Ok(json!({
                     "ok": whole,
                     "action": action,
@@ -6506,7 +6515,7 @@ impl Daemon {
                         "receipt": null,
                         "next": [],
                     },
-                    "structuredContent": view.and_then(|v| v.get("structuredContent").cloned()),
+                    "structuredContent": view.get("structuredContent").cloned(),
                 }))
             }
             "inspect_obligations" => {

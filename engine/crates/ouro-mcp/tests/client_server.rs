@@ -484,19 +484,6 @@ fn ouro_status_keeps_one_observation_instead_of_reading_a_separate_projection() 
         view_calls: Arc<AtomicUsize>,
     }
 
-    #[test]
-    fn invalid_composed_status_is_not_a_successful_observation() {
-        for reply in [
-            Err("synthetic connection failure".to_string()),
-            Ok(json!({})),
-            Ok(json!({"structuredContent": {"ouro": {"data": {}}}})),
-        ] {
-            let (status, view) = ouro_mcp::status_from_composed(reply);
-            assert_eq!(status["ready"], false);
-            assert!(status["error"].is_string(), "{status}");
-            assert!(view.is_none());
-        }
-    }
     impl TurnDriver for D {
         fn status(&self) -> Value {
             self.status_calls.fetch_add(1, Ordering::SeqCst);
@@ -550,6 +537,20 @@ fn ouro_status_keeps_one_observation_instead_of_reading_a_separate_projection() 
         assert_eq!(structured, status);
         assert_eq!(view["data"], status);
         assert_eq!(view["tree"]["component"], "Card");
+    }
+}
+
+#[test]
+fn invalid_composed_status_is_not_a_successful_observation() {
+    for reply in [
+        Err("synthetic connection failure".to_string()),
+        Ok(json!({})),
+        Ok(json!({"structuredContent": {"ouro": {"data": {}}}})),
+    ] {
+        let (status, view) = ouro_mcp::status_from_composed(reply);
+        assert_eq!(status["ready"], false);
+        assert!(status["error"].is_string(), "{status}");
+        assert!(view.is_none());
     }
 }
 
