@@ -4061,6 +4061,107 @@ fn a_turn_beside_an_open_question_does_not_end_the_job() {
     }
 }
 
+#[test]
+fn another_sessions_ambiguous_older_approval_does_not_block_a_jobs_end() {
+    let job = HandedOff::asked();
+    let mut req = TurnRequest::new(&format!("scheduled:{}", job.id), "How far are you?");
+    req.inbound_key = Some("asked-beside".into());
+    req.trust = Trust::Family;
+    job.world.daemon.run_turn(&req, &SyntheticModel).unwrap();
+    let mut other = TurnRequest::new("another-session", "How far are you?");
+    other.inbound_key = Some("older-opening".into());
+    other.trust = Trust::Family;
+    job.world.daemon.run_turn(&other, &SyntheticModel).unwrap();
+    other.message = "/tool book {\"for\":\"three\"}".into();
+    other.inbound_key = Some("older-question".into());
+    assert_eq!(
+        job.world
+            .daemon
+            .run_turn(&other, &SyntheticModel)
+            .unwrap()
+            .status,
+        "awaiting_approval"
+    );
+    let store = job.world.daemon.arc_store().unwrap();
+    let checkpoint = store
+        .list_approvals(None)
+        .unwrap()
+        .into_iter()
+        .find(|cp| cp.session_id == other.session)
+        .unwrap();
+    job.world
+        .daemon
+        .sense_host()
+        .unwrap()
+        .put_question(&checkpoint, "Another job", "imessage", "club")
+        .unwrap();
+    job.world.in_store(&format!(
+        "UPDATE side_effect_payloads SET payload = json_remove(payload, '$.turn_key') \
+         WHERE idempotency_key = 'decisions:ask:{}'",
+        checkpoint.id
+    ));
+    other.inbound_key = Some(format!("asks_owed:{}:0", checkpoint.id));
+    assert_eq!(
+        job.world
+            .daemon
+            .run_turn(&other, &SyntheticModel)
+            .unwrap()
+            .status,
+        "awaiting_approval"
+    );
+    job.world.ari_says("approve 101");
+    job.look(6);
+    assert_eq!(job.told_of("It finished"), 1, "{}", job.job_said());
+}
+
+#[test]
+fn another_turns_approval_cannot_hold_back_or_replace_the_jobs_end() {
+    for (refused, other_first) in [(false, false), (true, false), (false, true), (true, true)] {
+        let job = HandedOff::new(match refused {
+            true => "Book the refused table.",
+            false => "Book the table.",
+        });
+        job.look(3);
+        assert_eq!(job.questions(), 1);
+        let session = format!("scheduled:{}", job.id);
+        let mut req = TurnRequest::new(&session, "/tool book {\"for\":\"three\"}");
+        req.inbound_key = Some("unrelated-question".into());
+        req.trust = Trust::Family;
+        let ran = job.world.daemon.run_turn(&req, &SyntheticModel).unwrap();
+        assert_eq!(ran.status, "awaiting_approval");
+        job.look(2);
+        assert_eq!(job.world.waiting(), 2);
+        if other_first {
+            job.world.ari_says("approve 102");
+            job.look(6);
+            assert_eq!(
+                job.told_of("is over"),
+                0,
+                "the unrelated turn ended the job"
+            );
+        }
+        job.world.ari_says("approve 101");
+        job.look(6);
+        let end = match refused {
+            true => "the model refused its turn",
+            false => "It finished",
+        };
+        assert_eq!(job.told_of(end), 1, "{}", job.job_said());
+        assert_eq!(
+            job.world.waiting(),
+            usize::from(!other_first),
+            "{}",
+            job.job_said()
+        );
+        if !other_first {
+            job.world.ari_says("approve 102");
+        }
+        job.look(6);
+        assert_eq!(job.told_of(end), 1, "{}", job.job_said());
+        assert_eq!(job.told_of("is over"), 1);
+    }
+}
+
 /// His chat gets the question itself, so it is woken only for how the job ends.
 #[test]
 fn a_job_asked_about_in_its_chat_is_told_of_once_when_it_ends() {
@@ -4150,33 +4251,70 @@ fn a_job_whose_approved_call_a_restart_cut_off_is_told_of_once() {
 /// The daemon stopped after the job's last turn was kept and before its answer was settled.
 #[test]
 fn a_job_that_finished_just_before_a_restart_is_not_started_again() {
-    let job = HandedOff::asked();
-    let store = job.world.daemon.arc_store().unwrap();
-    let id = store.list_approvals(None).unwrap()[0].id.clone();
-    job.world.ari_says("approve 101");
-    job.look(4);
-    let before = job.job_said();
-    store.incr_counter(&format!("asks_owed:{id}"), 1).unwrap();
-    for _ in 0..3 {
-        job.clock.advance(2 * 60 * 1000);
-        job.look(2);
+    for legacy in [false, true] {
+        let job = HandedOff::asked();
+        let store = job.world.daemon.arc_store().unwrap();
+        let id = store.list_approvals(None).unwrap()[0].id.clone();
+        if legacy {
+            job.world.in_store(
+                "UPDATE side_effect_payloads SET payload = json_remove(payload, '$.turn_key') \
+                 WHERE idempotency_key LIKE 'decisions:ask:%'",
+            );
+        }
+        job.world.ari_says("approve 101");
+        job.look(4);
+        let before = job.job_said();
+        store.incr_counter(&format!("asks_owed:{id}"), 1).unwrap();
+        for _ in 0..3 {
+            job.clock.advance(2 * 60 * 1000);
+            job.look(2);
+        }
+        assert_eq!(job.job_said(), before);
+        assert_eq!(job.told_of("It finished"), 1, "{before}");
+        assert_eq!(job.told_of("is over"), 1);
     }
-    assert_eq!(job.job_said(), before);
-    assert_eq!(job.told_of("It finished"), 1, "{before}");
-    assert_eq!(job.told_of("is over"), 1);
 }
 
 #[test]
 fn a_job_refused_after_a_yes_is_not_started_again_by_a_restart() {
     let refused = Arc::new(AtomicUsize::new(0));
-    let job = HandedOff::failing("Book the refused table.", Arc::clone(&refused));
+    let mut job = HandedOff::failing("Book the refused table.", Arc::clone(&refused));
     job.look(3);
     let store = job.world.daemon.arc_store().unwrap();
     let id = store.list_approvals(None).unwrap()[0].id.clone();
     job.world.ari_says("approve 101");
     job.look(4);
     assert_eq!(refused.load(Ordering::SeqCst), 1);
+    let mut req = TurnRequest::new(&format!("scheduled:{}", job.id), "How far are you?");
+    req.inbound_key = Some("unrelated-after-refusal".into());
+    req.trust = Trust::Family;
+    job.world.daemon.run_turn(&req, &SyntheticModel).unwrap();
     store.incr_counter(&format!("asks_owed:{id}"), 1).unwrap();
+    job.world.plugin.take().unwrap().shutdown();
+    job.world.daemon.sense_host().unwrap().shutdown();
+    job.world.daemon.detach_sense_host();
+    let daemon = Arc::new(
+        Daemon::open(&job.world.root)
+            .unwrap()
+            .with_clock(job.clock.clone())
+            .with_extra_tools(Arc::new(Book)),
+    );
+    let host = build_sense_host(
+        daemon.clone(),
+        job.world.model.clone(),
+        LaneName::Outward,
+        vec![],
+    )
+    .unwrap();
+    daemon.attach_sense_host(host.clone());
+    let (_, token) = ensure_sense_token(&job.world.root, "imessage").unwrap();
+    job.world.plugin = Some(connect(&host, "imessage", &token, job.world.outbox.clone()));
+    job.scheduler = ouro_daemon::BackgroundScheduler::new(
+        daemon.clone(),
+        Arc::new(Booker(refused.clone())),
+        ouro_daemon::SchedulerConfig::default(),
+    );
+    job.world.daemon = daemon;
     for _ in 0..3 {
         job.clock.advance(2 * 60 * 1000);
         job.look(2);
