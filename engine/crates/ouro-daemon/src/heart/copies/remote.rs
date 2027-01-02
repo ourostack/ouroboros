@@ -151,10 +151,11 @@ impl Copies {
         args: &[&str],
         env: &[(&str, &str)],
         time: Time,
+        stop: &AtomicBool,
         meanwhile: &dyn Fn(Duration),
     ) -> Result<String, String> {
         let left = time.left();
-        if self.stop.load(Ordering::SeqCst) {
+        if stop.load(Ordering::SeqCst) {
             return Err("git: stopped".into());
         }
         if left.is_zero() {
@@ -165,7 +166,7 @@ impl Copies {
         // `send` looks for a word that git would otherwise translate.
         c.env("LC_ALL", "C");
         c.args(args);
-        run_with_all_it_starts(c, None, left, &self.stop, meanwhile)
+        run_with_all_it_starts(c, None, left, stop, meanwhile)
     }
 
     /// Begins a read. The caller holds the repository.
@@ -187,6 +188,7 @@ impl Copies {
         &self,
         read: &Reading,
         time: Time,
+        stop: &AtomicBool,
         meanwhile: &dyn Fn(Duration),
     ) -> Result<(), String> {
         if self.handed.is_some() {
@@ -207,7 +209,8 @@ impl Copies {
             &refs,
             &words,
         ];
-        self.git_to_remote(&args, &[], time, meanwhile).map(|_| ())
+        self.git_to_remote(&args, &[], time, stop, meanwhile)
+            .map(|_| ())
     }
 
     /// Lists what `read` brought. It needs no lock on the repository: nobody else changes that, and
@@ -321,7 +324,7 @@ impl Copies {
             let _git = self.git_for_note(stopped);
             self.begin_read()
         };
-        self.fetch_notes(&read, time, &|_| {})?;
+        self.fetch_notes(&read, time, &self.stop, &|_| {})?;
         let Some(came) = self.look_over(&read)? else {
             return Ok(());
         };
@@ -405,7 +408,8 @@ impl Copies {
         let mut push = vec!["-c", &hooks, "push", "-q", &self.place.remote, &to];
         push.extend(words.as_deref());
         let env = [("OURO_NOTE_AT", at.as_str()), ("OURO_OLDER_NOTES", older)];
-        self.git_to_remote(&push, &env, time, &|_| {}).map(|_| ())
+        self.git_to_remote(&push, &env, time, &self.stop, &|_| {})
+            .map(|_| ())
     }
 
     /// The folder with [`ONLY_OVER_OLDER`]. Git passes over a hook that it may not run, so a copy

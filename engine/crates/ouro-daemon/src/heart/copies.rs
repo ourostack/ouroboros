@@ -62,6 +62,7 @@ pub(crate) use calls::{FOR_ANOTHER, abroad, is_abroad};
 pub(crate) mod cancels;
 mod cards;
 mod conversation;
+pub(crate) use conversation::NotesAhead;
 pub(crate) mod loss;
 mod objects;
 mod remote;
@@ -2007,7 +2008,7 @@ impl Copies {
         };
         // Until it is back, one this slow is no better than one that failed.
         let time = remote::Time::new(limit, limit);
-        let fetched = self.fetch_notes(&read, time, &|ran| {
+        let fetched = self.fetch_notes(&read, time, &self.stop, &|ran| {
             if ran >= self.git_limit && !read.slow.replace(true) {
                 let now = self.clock.now_ms();
                 lock(&self.state).lose_remote(&read, connected, now);

@@ -57,7 +57,8 @@ pub enum PreparationPhase {
     History,
     /// Waiting for word of what became of a text an earlier attempt sent.
     EarlierSend,
-    /// Reading the other copies' notes, and what they say of this chat ([`NotesRead`]).
+    /// What was left to wait for the other copies' notes, which are read beside the steps before
+    /// it ([`NotesRead`]), and what they say of this chat.
     Notes,
     /// Asking what became of sends nobody confirmed.
     UnconfirmedSends,
