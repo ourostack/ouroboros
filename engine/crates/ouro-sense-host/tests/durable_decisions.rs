@@ -2665,13 +2665,24 @@ fn check_retired_refusal(answered_thread: bool) {
     assert!(second.host.wait_idle(T));
     assert_eq!(after.resumes(), 0);
     assert_eq!(*after.refusals.lock().unwrap(), [session]);
-    assert!(
-        after.model.inner.asked.lock().unwrap().is_empty(),
-        "retired refusal reached the model again"
+    assert_eq!(
+        after.model.inner.asked.lock().unwrap().len(),
+        usize::from(answered_thread),
+        "only the refusal-telling second look may reach the model"
+    );
+    assert_eq!(
+        host_events(&second, "second_look").len(),
+        usize::from(answered_thread)
     );
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
     if answered_thread {
-        assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+        assert!(
+            rec.texts()
+                .iter()
+                .all(|text| text != ouro_sense_host::runner::REFUSAL_REPLY),
+            "{:?}",
+            rec.texts()
+        );
     } else {
         assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
     }
