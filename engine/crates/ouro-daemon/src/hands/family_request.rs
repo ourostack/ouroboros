@@ -200,7 +200,14 @@ impl DaemonTools {
             let by = ctx.starting_session();
             let Some(decision) = decision else {
                 let reason = clean("reason")?;
-                if !store.hold_family_request(&id, &reason, by).map_err(error)? {
+                let now = self.clock.now_ms();
+                let again = family_reviews::look_again_at(&reason).filter(|at| *at > now);
+                if review.request.danger && again.is_none() {
+                    return Err("Nothing was recorded. This is about harm to somebody, and nobody has said yet that they know, so say in `reason` when to look again: `Look again by:` and a UTC time still to come, such as 2027-01-05T10:00Z.".into());
+                }
+                let again = again.filter(|_| review.request.danger);
+                let held = store.hold_family_request(&id, &reason, again, by);
+                if !held.map_err(error)? {
                     return Err("Already decided. Give only `id` to read the receipt.".into());
                 }
                 return Ok(receipt_text(
@@ -282,6 +289,9 @@ impl DaemonTools {
             let owners = self.host().and_then(|h| h.owners_own_chat());
             receipt["owners_chat"] =
                 json!(owners.map(|(sense, chat)| json!({"sense": sense, "conversation_id": chat})));
+            if let Some(reason) = &review.last_wait {
+                receipt["last_turn_waited_for"] = json!(reason);
+            }
             receipt["review"] = if review.request.danger {
                 json!(
                     "The engine left this one: it saw these words and these saved lines itself. Check them, and help first."

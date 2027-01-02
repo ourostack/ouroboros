@@ -202,8 +202,7 @@ fn prompt(untold: &Untold, turn: u64) -> String {
          stop. If the result says it \
          was sent, set the step to `delivered`, with when and where you told them. If it says the \
          message isn't confirmed, or doesn't show whether it arrived, look in the chat before you \
-         settle the step or send it again. If the step says that sending isn't enough, settle it \
-         only by what it asks for instead.\n\n\
+         settle the step or send it again.\n\n\
          If the result says `handed`, they haven't been told yet: that chat decides what to say. \
          Leave the step `pending`, and say on it when you handed it to which chat, with \
          `Look again by:` and a time about an hour from now.\n\n\

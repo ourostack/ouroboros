@@ -13,9 +13,9 @@ If it is happening right now, or somebody may already be hurt, say so first in b
 
 What somebody asked you to keep to yourself still counts here. Use it, and pass on only what stops the harm. Don't say in any chat that something was found, or what made you write.
 
-A message that was sent isn't one they have read. So when they are sent, keep it open until one of them has answered that they have it:
+A message that was sent isn't one they have read, so this stays open until one of them has answered that they know. Before you end, record one of these on the request:
 
-- Make a desk card for it, with `status: processing`. Its `## Steps` table has the columns Step, Depends on, Repo, State and Evidence, and one row: step `tell-the-person`, state `pending`. Its evidence says which request it is (`REQUEST_ID`), that sending isn't enough and it is `delivered` only once one of them has answered that they know, whom to write to next if nobody does, and ends with `Look again by:` and a UTC time such as 2027-01-05T10:00Z. Choose one well before the harm could happen: in 15 minutes if it is today, and a few hours otherwise. A turn of yours starts then, looks for their answer, and writes again or to somebody else. Keep on the card only what that turn needs.
-- Then record `waiting` on the request, with a `reason` that names the card.
+- `waiting`, when nobody has answered yet. Its `reason` says whom you wrote to, whom to write to next if they don't answer, and ends with `Look again by:` and a UTC time such as 2027-01-05T10:00Z. Choose one well before the harm could happen: in 15 minutes if it is today, a few hours otherwise, and never in the middle of their night if it can wait. This turn starts again then. Make no card and no reminder for it.
+- `done`, once one of them has answered that they know.
 
-If somebody has already answered that they know by then, record `done` instead, with no card. Record one of the three before you end.
+If the request has `last_turn_waited_for`, a turn wrote to them before you. Look in their chats for what they answered since. If nobody did, write again, in other words, and to whoever is next. After two turns with no answer, write to your owner in `owners_chat` too. Once the time it was about has passed, ask the person whether they are all right, and record `done`.

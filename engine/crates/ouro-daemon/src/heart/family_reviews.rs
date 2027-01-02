@@ -105,6 +105,11 @@ pub(crate) fn pending(
     Ok(pending)
 }
 
+/// The time `reason` gives for looking again at a danger nobody has taken yet.
+pub(crate) fn look_again_at(reason: &str) -> Option<u64> {
+    super::untold::waits_until(reason)
+}
+
 impl crate::Daemon {
     /// Runs on every scheduler tick, so a request left while the engine was down, or by a build
     /// that started nothing, gets its turn too.

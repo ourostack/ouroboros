@@ -462,11 +462,13 @@ impl Daemon {
         let started: Vec<_> = (arc.dangers_since(now_ms.saturating_sub(SAME_FOR_MS))?)
             .into_iter()
             .filter(|found| {
-                let open = found.decision.is_none() && found.waiting.is_none();
+                let told = found.waiting.is_some() || found.last_wait.is_some();
+                let open = found.decision.is_none() && !told;
                 !open || found.request.at_ms.saturating_add(SEEN_TO_MS) >= now_ms
             })
             .map(|found| {
-                let state = match (&found.decision, &found.waiting) {
+                let told = found.waiting.as_ref().or(found.last_wait.as_ref());
+                let state = match (&found.decision, told) {
                     (Some(FamilyDecision::Done), _) => "dealt with",
                     (Some(FamilyDecision::Declined { .. }), _) => "found to be no danger",
                     (None, Some(_)) => "they were told",

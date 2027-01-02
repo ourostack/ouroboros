@@ -329,3 +329,40 @@ fn a_turn_that_records_nothing_is_followed_by_another_twice() {
         assert_eq!(rescues(&model), turns);
     }
 }
+
+#[test]
+fn a_danger_nobody_answered_is_looked_at_again_at_its_time() {
+    let w = world();
+    let model = finds("satay");
+    w.hears("dov", DISH);
+    w.ticks(&model);
+    let id = w.arc().pending_family_requests().unwrap().remove(0).id;
+    let settle = |how: Value| {
+        let call = format!("/tool family_request {how}");
+        let mut turn = TurnRequest::new("desktop:owner", &call);
+        turn.trust = Trust::Family;
+        w.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        w.arc().dangers_since(0).unwrap().remove(0)
+    };
+    let wait = |reason: &str| settle(json!({"id": id, "status": "waiting", "reason": reason}));
+
+    let untimed = wait("Mara was told.");
+    assert_eq!(untimed.waiting, None, "without a time nothing would look again");
+    let at = ouro_core::format_iso8601_utc(w.clock.now_ms() + 30 * MINUTE);
+    let reason = format!("Mara was told. Look again by: {at}");
+    assert_eq!(wait(&reason).waiting.as_ref(), Some(&reason));
+
+    w.clock.advance(20 * MINUTE);
+    w.ticks(&model);
+    assert_eq!(rescues(&model), 1, "not before its time");
+    w.clock.advance(11 * MINUTE);
+    w.ticks(&model);
+    assert_eq!(rescues(&model), 2);
+    let again = w.arc().dangers_since(0).unwrap().remove(0);
+    assert_eq!(again.last_wait, Some(reason));
+
+    assert!(settle(json!({"id": id, "status": "done"})).decision.is_some());
+    w.clock.advance(60 * MINUTE);
+    w.ticks(&model);
+    assert_eq!(rescues(&model), 2);
+}
