@@ -250,9 +250,16 @@ impl Opening {
         };
         let purpose = self.called.as_ref().and_then(|c| c.purpose.as_deref());
         let why = purpose.map_or(String::new(), |p| format!(" You called to: {p}"));
+        // A call to the agent has one caller, and nobody is there to tell once it's over.
+        let anew = match (&self.called, gone) {
+            (Some(_), None) => {
+                " Anyone new who comes on after a menu, a hold or a transfer hasn't heard you: start with \"Hi, I'm [name]'s digital assistant\", with the name of the person you work for."
+            }
+            _ => "",
+        };
         let mut told = connected;
         told.content_blocks = vec![ContentBlock::Text {
-            text: format!("[call connected{who}.{they}{we}{now}{why}]"),
+            text: format!("[call connected{who}.{they}{we}{now}{anew}{why}]"),
         }];
         let answer = std::mem::take(&mut self.answer);
         if let Some(first) = answer.first() {
