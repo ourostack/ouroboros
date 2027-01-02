@@ -132,6 +132,8 @@ pub struct SenseActivity {
     pub usual_wait_ms: Option<u64>,
     /// Why the rest couldn't be read. Its empty values then mean unknown, not none.
     pub unread: Option<String>,
+    /// Why the answer counts and waits couldn't be read after the earlier activity succeeded.
+    pub answer_waits_unread: Option<String>,
 }
 
 /// How the turn running in one conversation gets on, as the daemon reports it.
@@ -198,6 +200,12 @@ fn turn_progress(turns: &Value, activity: &SenseActivity) -> Option<TurnProgress
 }
 
 impl SenseActivity {
+    pub fn read_error(&self) -> Option<&str> {
+        self.unread
+            .as_deref()
+            .or(self.answer_waits_unread.as_deref())
+    }
+
     /// The usual wait and the number of answers, when that wait is too long and there were enough
     /// answers to say so.
     fn slow_answers(&self) -> Option<(u64, u64)> {
@@ -244,14 +252,25 @@ impl SenseVerdict {
         self.problem.is_none()
     }
 
+    pub fn unread(&self) -> bool {
+        self.unknown
+            || self.pause_unread
+            || self.activity.read_error().is_some()
+            || self
+                .problem
+                .as_ref()
+                .is_some_and(|p| p.code == codes::DAEMON_NOT_ANSWERING)
+    }
+
     pub fn to_json(&self) -> Value {
         let a = &self.activity;
-        let incoming = (self.ok() && !self.unknown && a.unread.is_none() && self.runs_on.is_none())
-            .then(|| match a.unusually_quiet() {
-                Some(true) => "quiet",
-                Some(false) => "usual",
-                None => "unproven",
-            });
+        let incoming =
+            (self.ok() && !self.unknown && a.read_error().is_none() && self.runs_on.is_none())
+                .then(|| match a.unusually_quiet() {
+                    Some(true) => "quiet",
+                    Some(false) => "usual",
+                    None => "unproven",
+                });
         json!({
             "sense": self.sense,
             "ok": (!self.unknown).then_some(self.ok()),
@@ -271,8 +290,8 @@ impl SenseVerdict {
             "usual_wait_ms": a.usual_wait_ms,
             "runs_on": self.runs_on,
             // An earlier fault has not cleared when nothing could be asked about it.
-            "unread": self.unknown || self.pause_unread || a.unread.is_some() || self.problem.as_ref().is_some_and(|p| p.code == codes::DAEMON_NOT_ANSWERING),
-            "activity_error": a.unread,
+            "unread": self.unread(),
+            "activity_error": a.read_error(),
         })
     }
 
@@ -829,7 +848,7 @@ fn working_says(a: &SenseActivity, late: u64, turn: TurnProgress, now_ms: u64) -
 const TOO_LITTLE_HISTORY: &str = "; too little history to tell how often messages arrive";
 
 fn connected_says(a: &SenseActivity, now_ms: u64) -> String {
-    if let Some(why) = &a.unread {
+    if let Some(why) = a.read_error() {
         return format!("connected; its recent messages couldn't be read: {why}");
     }
     let reply = a.last_reply_ms.map_or_else(
@@ -1097,7 +1116,7 @@ fn waits(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         Ok(result) => result.rows,
         Err(why) => {
             return SenseActivity {
-                unread: Some(format!("answer waits couldn't be read: {why}")),
+                answer_waits_unread: Some(format!("answer waits couldn't be read: {why}")),
                 ..SenseActivity::default()
             };
         }
@@ -2716,7 +2735,7 @@ mod tests {
             let _budget = ouro_arc::ReadBudget::enter(std::time::Duration::ZERO, || false);
             let stopped = waits(&db, "imessage", NOW);
             assert!(stopped.answered.is_none());
-            assert!(stopped.unread.unwrap().contains("deadline expired"));
+            assert!(stopped.read_error().unwrap().contains("deadline expired"));
         }
 
         rusqlite::Connection::open(&db)
@@ -2729,8 +2748,7 @@ mod tests {
         assert!(unread.answered.is_none() && unread.usual_wait_ms.is_none());
         assert!(
             unread
-                .unread
-                .as_ref()
+                .read_error()
                 .unwrap()
                 .contains("no such column: t.attempts")
         );
@@ -2738,6 +2756,14 @@ mod tests {
         let v = run(&b, &db, Some(&l)).remove(0);
         let shown = v.to_json();
         assert_eq!(shown["unread"], true, "{shown}");
+        assert_eq!(
+            shown["unconfirmed_sends"], read.unconfirmed_sends,
+            "{shown}"
+        );
+        assert_eq!(
+            shown["call_ended_replies"], read.call_ended_replies,
+            "{shown}"
+        );
         assert!(shown["incoming"].is_null(), "{shown}");
         assert!(
             v.says.contains("answer waits couldn't be read"),
