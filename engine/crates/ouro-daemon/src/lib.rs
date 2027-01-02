@@ -8503,6 +8503,18 @@ impl Daemon {
         copies.map(|copies| copies.read_ahead(req))
     }
 
+    fn notes_at_last(
+        &self,
+        req: &TurnRequest,
+        notes: heart::copies::NotesAhead,
+        cancel: &CancelToken,
+    ) -> Option<NotesRead> {
+        match self.copies.get() {
+            Some(copies) => copies.notes_at_last(req, notes, cancel),
+            None => notes.wait(cancel),
+        }
+    }
+
     /// What was said in the chat of `req` on the agent's other copies, and whether any of it may
     /// be missing. `spent` is from [`Self::read_notes`].
     /// With `whole`, when only Family reads the chat, also which cards changed there.
@@ -8834,21 +8846,24 @@ impl Daemon {
         let asked = (cut_off.is_none())
             .then(|| self.ask_the_room(&history, req))
             .flatten();
-        preparation.next(Phase::UnconfirmedSends);
-        // A send the caller couldn't confirm has no "you sent" record. Read its
-        // one journal entry here, including a receipt found after that call ended.
-        let sends = if req.session.starts_with("imessage:") || req.session.starts_with("a2a:") {
-            Some(match self.sense_host() {
-                Some(host) => host.check_sends_soon(&req.session, ouro_sandbox::alike())?,
-                None => shared.arc.checked_sends(&req.session)?,
-            })
-        } else {
-            None
+        // A send the caller couldn't confirm has no "you sent" record. Its sense is asked about it
+        // while the notes are read. But a sense answers about one chat in turn, so a look at the
+        // chat itself goes first.
+        let sends_here = req.session.starts_with("imessage:") || req.session.starts_with("a2a:");
+        let looks = (self.copies.get()).is_some_and(|copies| copies.looks_at_chat(req));
+        let check_sends = || {
+            let host = self.sense_host().filter(|_| sends_here);
+            host.map(|host| host.check_sends_soon(&req.session, ouro_sandbox::alike()))
+                .transpose()
         };
+        if !looks {
+            preparation.next(Phase::UnconfirmedSends);
+            check_sends()?;
+        }
         preparation.next(Phase::Notes);
         // Before the rest of the evidence, which tells what they hold too.
         if let Some(notes) = notes {
-            let Some(read) = notes.wait(mailbox.cancel_token()) else {
+            let Some(read) = self.notes_at_last(req, notes, mailbox.cancel_token()) else {
                 return Ok(report(key, "cancelled", ""));
             };
             *preparation.notes_read() = read;
@@ -8861,6 +8876,14 @@ impl Daemon {
             .then(|| self.quotes(req, &history, whole, preparation.notes_read()))
             .flatten();
         mailbox.beat();
+        preparation.next(Phase::UnconfirmedSends);
+        if looks {
+            check_sends()?;
+        }
+        // Read only now, because word of one can have come since its sense was asked.
+        let sends = sends_here
+            .then(|| shared.arc.checked_sends(&req.session))
+            .transpose()?;
         preparation.next(Phase::Evidence);
         let shown_ms = self.clock.now_ms();
         let mut evidence = if apart {
@@ -10325,7 +10348,8 @@ impl Daemon {
         // A resumed turn has no row that says how long this took.
         let mut untold = self
             .read_notes(&asked)
-            .and_then(|notes| notes.wait(mailbox.cancel_token()))
+            .map(|notes| self.notes_at_last(&asked, notes, mailbox.cancel_token()))
+            .map(|read| read.unwrap_or_else(NotesRead::failed))
             .unwrap_or_default();
         if !first_look && let Some(quotes) = self.quotes(&asked, &history, only_family, &mut untold)
         {

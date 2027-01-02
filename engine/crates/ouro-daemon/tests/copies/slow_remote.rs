@@ -212,9 +212,20 @@ fn a_turn_says_why_it_went_on_without_the_newest_notes() {
     assert_eq!(got_ready(&b)["notes_read"]["ended"], "remote_away");
 }
 
-/// Says that it was asked whether a send arrived, and never knows.
+/// Says that it was asked whether a send arrived, and knows once `known` is there.
 struct Unsure {
     asked: PathBuf,
+    known: PathBuf,
+}
+
+impl Unsure {
+    fn new(w: &World) -> Self {
+        let at = |name: &str| w.dir.path().join(name);
+        Self {
+            asked: at("asked"),
+            known: at("known"),
+        }
+    }
 }
 
 impl SenseHandler for Unsure {
@@ -223,36 +234,135 @@ impl SenseHandler for Unsure {
     }
 
     fn outbound_receipt(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let known = self.known.exists();
         std::fs::write(&self.asked, "").unwrap();
-        Err(RpcError::new(code::INTERNAL_ERROR, "no word yet"))
+        if !known {
+            return Err(RpcError::new(code::INTERNAL_ERROR, "no word yet"));
+        }
+        Ok(DeliveryReceipt {
+            external_message_id: "sent-1".into(),
+            delivered_at: 1,
+            other_message_ids: Vec::new(),
+        })
     }
+}
+
+/// A turn of `a` in a chat with a send nobody confirmed, which `sense` is asked about while the
+/// turn is made ready. The remote answers once `until` is there.
+fn after_an_unsure_send(w: &World, a: &mut Copy, sense: Unsure, until: &Path) -> TurnRequest {
+    let asked = sense.asked.clone();
+    a.sense = w.connect_as("imessage", a, Capabilities::default(), Arc::new(sense));
+    let chat = w.message("one").conversation_id;
+    (a.host)
+        .send_proactive_with_attachments("imessage", &chat, None, "Shuttle at four", &[], "k-1")
+        .unwrap_err();
+    let _ = std::fs::remove_file(asked);
+    let wait = format!("while ! test -e '{}'; do sleep 0.05; done", until.display());
+    before(w, "mini", FETCH, &wait);
+    w.clock.advance(SECOND);
+    let mut turn = TurnRequest::new(&format!("imessage:{chat}"), "is it on its way?");
+    turn.inbound_key = Some("one".into());
+    turn.transport = Some("imessage".into());
+    turn.trust = Trust::Friend;
+    turn
 }
 
 /// The remote answers only once the sense is asked, which takes for ever if one waits for the other.
 #[test]
 fn the_notes_are_read_while_the_sense_is_asked_whether_a_send_arrived() {
     let (w, mut a, _b) = met();
-    let asked = w.dir.path().join("asked");
-    let sense = Arc::new(Unsure {
-        asked: asked.clone(),
-    });
-    a.sense = w.connect_as("imessage", &a, Capabilities::default(), sense);
-    let chat = w.message("one").conversation_id;
-    (a.host)
-        .send_proactive_with_attachments("imessage", &chat, None, "Shuttle at four", &[], "k-1")
-        .unwrap_err();
-    let _ = std::fs::remove_file(&asked);
-    let wait = format!("while ! test -e '{}'; do sleep 0.05; done", asked.display());
-    before(&w, "mini", FETCH, &wait);
-    w.clock.advance(SECOND);
-    let mut turn = TurnRequest::new(&format!("imessage:{chat}"), "is it on its way?");
-    turn.inbound_key = Some("one".into());
-    turn.transport = Some("imessage".into());
-    turn.trust = Trust::Friend;
+    let sense = Unsure::new(&w);
+    let asked = sense.asked.clone();
+    let turn = after_an_unsure_send(&w, &mut a, sense, &asked);
     a.daemon.run_turn(&turn, &SyntheticModel).unwrap();
     let row = got_ready(&a);
     assert!(asked.exists(), "nobody asked the sense");
     assert_eq!(row["notes_read"]["ended"], "read", "{row:?}");
+}
+
+/// The sense didn't know when the turn asked it. Its word comes while the turn waits for the notes.
+#[test]
+fn word_of_a_send_that_comes_during_the_read_is_told() {
+    let (w, mut a, _b) = met();
+    let sense = Unsure::new(&w);
+    let (asked, known) = (sense.asked.clone(), sense.known.clone());
+    let settled = w.dir.path().join("settled");
+    let turn = after_an_unsure_send(&w, &mut a, sense, &settled);
+    let (host, chat) = (a.host.clone(), turn.session.clone());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            crate::patience::until("the turn asks the sense", || asked.exists());
+            std::fs::write(&known, "").unwrap();
+            crate::patience::until("the send is settled", || {
+                let sends = host.check_sends(&chat).unwrap();
+                sends
+                    .iter()
+                    .all(|s| s.kind != ouro_arc::MomentKind::Unconfirmed)
+            });
+            std::fs::write(&settled, "").unwrap();
+        });
+        a.daemon.run_turn(&turn, &*a.model).unwrap();
+    });
+    let told = a.last_asked();
+    let mut lines = told.lines();
+    let line = lines.find(|l| l.contains("[Outgoing")).unwrap_or(&told);
+    assert!(line.contains("now confirmed"), "{line}");
+}
+
+/// Writes down what it is asked about its chat, in order.
+#[derive(Default)]
+struct Asked(Arc<Mutex<Vec<&'static str>>>);
+
+impl SenseHandler for Asked {
+    fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Err(RpcError::new(code::INTERNAL_ERROR, "the word was lost"))
+    }
+
+    fn outbound_receipt(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.0.lock().unwrap().push("did it arrive?");
+        Err(RpcError::new(code::INTERNAL_ERROR, "no word yet"))
+    }
+
+    fn said_after(&self, _: &str, _: u64) -> Result<Vec<String>, RpcError> {
+        self.0.lock().unwrap().push("what does it show?");
+        Ok(Vec::new())
+    }
+}
+
+/// A sense answers about one chat in turn, so the look would wait for as long as the sense takes to
+/// find out about the send.
+#[test]
+fn a_look_at_the_chat_does_not_wait_behind_an_unsure_send() {
+    let (w, mut a, mut b) = met();
+    for copy in [&mut a, &mut b] {
+        let other = Arc::new(Asked::default());
+        let other = w.connect_as("teams", copy, Capabilities::default(), other);
+        std::mem::replace(&mut copy.sense, other).shutdown();
+        until_gone(copy, "imessage");
+    }
+    let asked: Arc<Mutex<Vec<_>>> = Arc::default();
+    let sense = Arc::new(Asked(Arc::clone(&asked)));
+    let phone = w.connect_as("imessage", &a, Capabilities::default(), sense);
+    w.clock.advance(MINUTE);
+    let old = InboundParams {
+        sent_at: w.clock.now_ms() - MINUTE,
+        transport_meta: json!({"is_group": false}),
+        ..w.message("one")
+    };
+    let chat = &old.conversation_id;
+    (a.host)
+        .send_proactive_with_attachments("imessage", chat, None, "Shuttle at four", &[], "k-1")
+        .unwrap_err();
+    assert!(phone.send_inbound(&old).unwrap().accepted);
+    crate::patience::until("the message is answered", || {
+        a.copies.beat();
+        b.copies.beat();
+        w.clock.advance(SECOND);
+        a.asked("question one") > 0
+    });
+    let asked = asked.lock().unwrap().clone();
+    let turn = &asked[asked.len().saturating_sub(2)..];
+    assert_eq!(turn, ["what does it show?", "did it arrive?"], "{asked:?}");
 }
 
 /// The first read never ends, and began before the newest words were out.

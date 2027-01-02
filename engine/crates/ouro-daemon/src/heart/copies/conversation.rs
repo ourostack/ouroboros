@@ -17,6 +17,10 @@ use ouro_sense_sdk::{ContentBlock, InboundParams};
 use std::sync::TryLockError;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 
+/// How often a turn that waits for the notes looks whether the person wrote more.
+// 20 ms: agent ouroboros 2027-01-01, too short to notice; guess
+const LOOK_EVERY: Duration = Duration::from_millis(20);
+
 /// A read of the other copies' notes beside the turn that needs it. Its git ends when this is
 /// dropped.
 pub(crate) struct NotesAhead {
@@ -29,14 +33,9 @@ impl NotesAhead {
     /// starts again, with a read of its own.
     pub(crate) fn wait(self, cancel: &CancelToken) -> Option<NotesRead> {
         loop {
-            match self.read.recv_timeout(Duration::from_millis(20)) {
+            match self.read.recv_timeout(LOOK_EVERY) {
                 Ok(read) => return Some(read),
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Some(NotesRead {
-                        ended: Some(NotesReadEnd::Failed),
-                        ..NotesRead::default()
-                    });
-                }
+                Err(RecvTimeoutError::Disconnected) => return Some(NotesRead::failed()),
                 Err(RecvTimeoutError::Timeout) if cancel.overtaken() => return None,
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -774,6 +773,21 @@ impl Copies {
         NotesAhead { read, unwanted }
     }
 
+    /// Waits for `notes`, or `None` as [`NotesAhead::wait`] does. A remote that was away when they
+    /// were begun is read after all if a beat has reached it since.
+    pub(crate) fn notes_at_last(
+        self: &Arc<Self>,
+        req: &TurnRequest,
+        notes: NotesAhead,
+        cancel: &CancelToken,
+    ) -> Option<NotesRead> {
+        let read = notes.wait(cancel)?;
+        if read.ended == Some(NotesReadEnd::RemoteAway) {
+            return self.read_ahead(req).wait(cancel);
+        }
+        Some(read)
+    }
+
     /// Reads the notes for someone who waits. A beat may be on its way with them, but may have
     /// begun before the newest reply came, so its read doesn't do.
     fn read_for_chat(&self, spent: &mut NotesRead, unwanted: &AtomicBool) -> bool {
@@ -798,7 +812,7 @@ impl Copies {
         unwanted: &AtomicBool,
     ) -> Option<Result<(), String>> {
         let read = {
-            let _git = timed(&mut spent.git_ms, || self.git_until(until))?;
+            let _git = timed(&mut spent.git_ms, || self.git_until(until, unwanted))?;
             // Before this machine's very first beat there is nowhere to read them into.
             if let Err(why) = self.make_repo() {
                 return Some(Err(why));
@@ -817,7 +831,7 @@ impl Copies {
             return Some(fetched);
         }
         // Held while git lists what came, too: a chat that gets it can be sure of its answer.
-        let git = timed(&mut spent.git_ms, || self.git_until(until))?;
+        let git = timed(&mut spent.git_ms, || self.git_until(until, unwanted))?;
         if self.overtaken(&read) {
             return Some(fetched);
         }
@@ -827,9 +841,12 @@ impl Copies {
         })
     }
 
-    /// The lock on git, if it is free by `until`.
-    fn git_until(&self, until: Instant) -> Option<MutexGuard<'_, ()>> {
+    /// The lock on git, if it is free by `until` and the read is still wanted then.
+    fn git_until(&self, until: Instant, unwanted: &AtomicBool) -> Option<MutexGuard<'_, ()>> {
         loop {
+            if unwanted.load(Ordering::SeqCst) || self.stop.load(Ordering::SeqCst) {
+                return None;
+            }
             match self.git.try_lock() {
                 Ok(git) => return Some(git),
                 Err(TryLockError::Poisoned(git)) => return Some(git.into_inner()),
@@ -869,24 +886,32 @@ impl Copies {
         attempts(key) > 1 || original != key && attempts(original) > 0
     }
 
+    /// The iMessage `key`, when a turn of it looks at the chat itself for what another copy said.
+    fn to_look_at(&self, key: &str, now: u64) -> Option<InboundParams> {
+        let p = inbound(&self.store, key).ok().flatten()?;
+        // The first copy in line is answering it now. The next one waited this long. What this copy
+        // itself tried before may be in the chat too, and only its own journal can speak of that.
+        let looks = p.transport == "imessage"
+            && now.saturating_sub(p.sent_at) >= TURN_TO_ACT
+            && !self.tried_before(key)
+            && lock(&self.state).heard_within(now, FORGOTTEN);
+        looks.then_some(p)
+    }
+
+    /// Whether [`Self::conversation`] will ask the sense what the chat of `req` shows.
+    pub(crate) fn looks_at_chat(&self, req: &TurnRequest) -> bool {
+        let key = req.inbound_key.as_deref().filter(|_| Self::is_quoted(req));
+        key.is_some_and(|key| self.to_look_at(key, self.clock.now_ms()).is_some())
+    }
+
     /// What the chat itself shows from the agent since the iMessage `key`, that this copy didn't
     /// send: the first few, and how many came after them. `None` when it can't be read. A copy
     /// that answers and stops before its next note leaves no other word of it. The other senses
     /// can't read a chat back.
     fn said_unheard(&self, key: &str, now: u64) -> Option<(Vec<String>, usize)> {
-        let none = Some((Vec::new(), 0));
-        let Ok(Some(p)) = inbound(&self.store, key) else {
-            return none;
+        let Some(p) = self.to_look_at(key, now) else {
+            return Some((Vec::new(), 0));
         };
-        // The first copy in line is answering it now. The next one waited this long. What this copy
-        // itself tried before may be in the chat too, and only its own journal can speak of that.
-        if p.transport != "imessage"
-            || now.saturating_sub(p.sent_at) < TURN_TO_ACT
-            || self.tried_before(key)
-            || !lock(&self.state).heard_within(now, FORGOTTEN)
-        {
-            return none;
-        }
         let own = self.store.last_sent(&p.conversation_id, p.sent_at);
         let after = p.sent_at.max(own.ok().flatten().unwrap_or(0));
         let host = self.calls.daemon()?.sense_host()?;
@@ -1169,25 +1194,64 @@ mod tests {
         assert!(unwanted.load(Ordering::SeqCst));
     }
 
-    #[test]
-    fn a_beat_lets_a_waiting_chat_go_first() {
-        let home = tempfile::tempdir().unwrap();
-        let root = home.path().join("fixture.ouro");
-        std::fs::create_dir(&root).unwrap();
-        let copies = Copies::new(
+    /// A copy with no remote, which has read no note yet.
+    fn with_no_remote(root: &Path) -> Arc<Copies> {
+        std::fs::create_dir(root).unwrap();
+        Arc::new(Copies::new(
             Place {
-                bundle: root.clone(),
+                bundle: root.to_path_buf(),
                 machine: "machine_a".into(),
                 name: "a".into(),
                 host: "host-a".into(),
                 remote: String::new(),
                 vault: None,
             },
-            ArcStore::open_bundle(&root).unwrap(),
+            ArcStore::open_bundle(root).unwrap(),
             Arc::new(ManualClock::new(1_800_000_000_000)),
             Box::new(Here::default),
             Arc::new(ouro_core::telemetry::NullSink),
-        );
+        ))
+    }
+
+    /// A beat can reach the remote after the turn began without it. To go on then would leave the
+    /// newest notes unread, and nothing would say so.
+    #[test]
+    fn a_remote_that_is_back_by_the_time_of_the_wait_is_read_after_all() {
+        let home = tempfile::tempdir().unwrap();
+        let copies = with_no_remote(&home.path().join("fixture.ouro"));
+        let mut req = TurnRequest::new("teams:one", "which spare?");
+        req.inbound_key = Some("teams:one:1".into());
+        req.transport = Some("teams".into());
+        req.trust = Trust::Friend;
+        let ended = |back: bool| {
+            lock(&copies.state).blind_since = Some(1);
+            let notes = copies.read_ahead(&req);
+            if back {
+                lock(&copies.state).blind_since = None;
+            }
+            let read = copies.notes_at_last(&req, notes, &CancelToken::new());
+            read.unwrap().ended
+        };
+        assert_eq!(ended(false), Some(NotesReadEnd::RemoteAway));
+        assert_eq!(ended(true), Some(NotesReadEnd::Failed), "it was tried");
+    }
+
+    /// It would keep git from the read that came in its place.
+    #[test]
+    fn a_read_nobody_wants_takes_no_git() {
+        let home = tempfile::tempdir().unwrap();
+        let copies = with_no_remote(&home.path().join("fixture.ouro"));
+        let (soon, unwanted) = (Instant::now() + CHAT_READ_LIMIT, AtomicBool::new(false));
+        assert!(copies.git_until(soon, &unwanted).is_some());
+        assert!(copies.git_until(soon, &AtomicBool::new(true)).is_none());
+        copies.stop.store(true, Ordering::SeqCst);
+        assert!(copies.git_until(soon, &unwanted).is_none());
+    }
+
+    #[test]
+    fn a_beat_lets_a_waiting_chat_go_first() {
+        let home = tempfile::tempdir().unwrap();
+        let copies = with_no_remote(&home.path().join("fixture.ouro"));
         let held = lock(&copies.git);
         std::thread::scope(|s| {
             let chat = s.spawn(|| {
