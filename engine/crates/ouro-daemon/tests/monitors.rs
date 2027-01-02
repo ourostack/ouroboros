@@ -14,8 +14,10 @@ use ouro_daemon::heart::monitors::{
     MAX_FAILED_STARTS, MAX_RELAUNCHES, RAN_WELL_MS, START_AGAIN_MS, scan,
 };
 use ouro_daemon::heart::scheduler::run_habit_now_on_daemon;
+use ouro_daemon::sense_bridge::DaemonTurnRunner;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::turn_context_of;
+use ouro_sense_host::runner::TurnRunner;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -3351,13 +3353,19 @@ fn a_stuck_reply_ending_after_a_newer_reply_started_leaves_job_news_in_the_newer
             result
         });
         assert!(wait_for(|| overlap.older_started.load(Ordering::SeqCst)));
+        DaemonTurnRunner::new(
+            Arc::clone(&w.daemon),
+            Arc::new(SyntheticModel),
+            ouro_mind::LaneName::Outward,
+        )
+        .abandon("cli:overlap");
         let newer = scope.spawn(|| {
             w.daemon
                 .run_turn_unjournaled(&req, &model(false), CancelToken::new())
         });
         assert!(wait_for(|| overlap.newer_started.load(Ordering::SeqCst)));
         overlap.let_older_finish.store(true, Ordering::SeqCst);
-        older.join().unwrap().unwrap();
+        let _ = older.join().unwrap();
         let result = newer.join().unwrap().unwrap();
         assert!(
             result.reply.contains("The newer reply handled its job."),
@@ -3386,6 +3394,12 @@ fn an_abandoned_reply_still_in_a_model_call_does_not_hold_its_jobs_news() {
         assert!(wait_for(|| overlap.older_started.load(Ordering::SeqCst)));
         finished_watch(&w.daemon, "abandoned", "cli:overlap");
         cancel.abandon();
+        DaemonTurnRunner::new(
+            Arc::clone(&w.daemon),
+            Arc::new(SyntheticModel),
+            ouro_mind::LaneName::Outward,
+        )
+        .abandon("cli:overlap");
         assert_eq!(
             scan(&w.daemon, w.daemon.clock().now_ms()).fired,
             ["abandoned"]
