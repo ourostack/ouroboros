@@ -135,7 +135,12 @@ pub(crate) struct Report {
     pub suggested_fix: Option<String>,
     /// Only a verified private board may offer work. Never use the symptom as a title.
     pub board: Option<BoardOffer>,
+    /// It comes from a chat nothing may leave, which later reports mustn't make the record forget.
+    pub sealed: bool,
 }
+
+/// The sessions of every [`Report::sealed`] in the record.
+pub(crate) const SEALED_SESSIONS: &str = "sealed_session_ids";
 
 pub(crate) struct BoardOffer {
     pub machine: String,
@@ -356,6 +361,15 @@ fn write_report(
         (fresh, false, false)
     };
     entry["fingerprint"] = json!(fingerprint);
+    if report.sealed
+        && let Some(session) = session_id.map(|id| json!(id))
+    {
+        match entry[SEALED_SESSIONS].as_array_mut() {
+            Some(sessions) if sessions.contains(&session) => {}
+            Some(sessions) => sessions.push(session),
+            None => entry[SEALED_SESSIONS] = json!([session]),
+        }
+    }
     if let Some(board) = &report.board
         && offer_id(&entry).is_none()
     {
@@ -854,6 +868,7 @@ mod tests {
             evidence: None,
             suggested_fix: None,
             board: None,
+            sealed: false,
         }
     }
 

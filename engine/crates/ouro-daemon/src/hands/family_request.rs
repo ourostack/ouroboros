@@ -3,6 +3,7 @@
 
 use super::{DaemonTools, blank_field, required_str};
 use crate::heart::family_reviews::{self, AskedIn};
+use crate::proprioception::seals;
 use ouro_arc::{FamilyDecision, FamilyRequest, Place, TargetSession};
 use ouro_core::family_review::ReviewTurn;
 use ouro_core::{Effect, ToolContext, ToolDescriptor, Trust};
@@ -146,6 +147,7 @@ impl DaemonTools {
         let has_id = args.get("id").is_some_and(|v| !blank_field(v));
         let clean = |key| required_str(input, key).map(|s| self.redactor.redact(s));
         let error = |e: ouro_arc::ArcError| format!("Could not read or save Family requests: {e}");
+        let may = self.shown_to(ctx);
         if family && given == 0 {
             let now = self.clock.now_ms();
             let mut pending =
@@ -154,8 +156,10 @@ impl DaemonTools {
                 let here = family_reviews::left_in_chat(store, &ctx.session_id).map_err(error)?;
                 pending.retain(|r| here.iter().any(|(id, _)| *id == r.id));
             }
+            let all = pending.len();
             let pending: Vec<_> = pending
                 .iter()
+                .filter(|r| may.session(store, &r.session))
                 .map(|r| {
                     let left = format!("{} ago", ago(now.saturating_sub(r.at_ms)));
                     let state = match r.waiting {
@@ -175,7 +179,10 @@ impl DaemonTools {
                     row
                 })
                 .collect();
-            let listed = json!({ "pending": pending });
+            let mut listed = json!({ "pending": pending });
+            if pending.len() < all {
+                listed["held_back"] = json!(HELD_BACK);
+            }
             return Ok(neutralize_turn_context_tags(&listed.to_string()).into_owned());
         }
         let (id, submitted) = if family || has_id {
@@ -208,6 +215,12 @@ impl DaemonTools {
                 family || (r.request.session == ctx.session_id && r.request.trust == ctx.trust)
             })
             .ok_or("No such request here. Check the id in the session that left it.")?;
+        let asked_in = &review.request.session;
+        let own = *asked_in == ctx.session_id
+            || ouro_arc::reviewed_in(&ctx.session_id) == Some(id.as_str());
+        if !own && !may.session(store, asked_in) {
+            return Err(HELD_BACK.into());
+        }
         // A retried step keeps its evidence, but its receipt cannot stand for another target.
         if !has_id {
             let same_target = match (submitted, &review.request.target_session) {
@@ -365,6 +378,13 @@ impl DaemonTools {
         if family && given == 1 && !in_the_room {
             receipt["asked_in"] = self.answered_to(&review.request).map_err(error)?;
             let owners = self.host().and_then(|h| h.owners_own_chat());
+            let owners = owners.filter(|(sense, chat)| {
+                let asked = seals::may_send(store, &self.bundle_root, &ctx.session_id, sense, chat);
+                if asked.is_err() {
+                    receipt["owner_not_asked"] = json!(NOT_ASKED);
+                }
+                asked.is_ok()
+            });
             receipt["owners_chat"] =
                 json!(owners.map(|(sense, chat)| json!({"sense": sense, "conversation_id": chat})));
             receipt["review"] = if review.request.target_session.is_some() {
@@ -380,6 +400,12 @@ impl DaemonTools {
         Ok(receipt_text(self, &receipt))
     }
 }
+
+/// Said of requests that are left out.
+const HELD_BACK: &str = "What was asked for in a chat kept from this one isn't shown here. It is settled by the turn that was started for it.";
+
+/// Said where a request came from a sealed chat.
+const NOT_ASKED: &str = "This was asked for in a sealed chat, so nothing of it can go to your owner's chat. If what they said before doesn't settle it, say in `asked_in` that only your owner can, there, and record `waiting`.";
 
 fn receipt_text(tools: &DaemonTools, receipt: &Value) -> String {
     neutralize_turn_context_tags(&tools.redactor.redact_json(receipt)).into_owned()

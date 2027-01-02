@@ -844,6 +844,9 @@ fn nothing_goes_from_a_sealed_place_to_a_chat_outside_it() {
         ("hand_off", json!({"id": "check-in", "say": "order it"})),
     );
     assert!(refused, "{said}");
+    let ring = json!({"to": "+15550142", "opening": "Hi, the harbour order.", "purpose": "order"});
+    let (refused, said) = tried("Kit", ("voice_call", ring));
+    assert!(refused, "{said}");
     // Words may go in: only what is said there stays.
     for send in sends("chat-Kit") {
         let (refused, said) = tried("Pia", send);
@@ -937,4 +940,233 @@ fn a_tenant_or_a_whole_sense_can_be_sealed_and_a_setting_that_cannot_be_read_sea
         // Nothing says which tenant it is in.
         assert_eq!(sees(who, friend, "19:unsaid"), unsaid, "{who}");
     }
+}
+
+/// What the harness starts for a chat is often saved with no place of its own.
+#[test]
+fn work_started_from_a_sealed_place_writes_only_there() {
+    let home = home(|_, _| json!([]));
+    seal(&home, &json!({"bakery": ["imessage:chat-Kit"]}));
+    let arc = home.d.arc_store().unwrap();
+    let made_by = |id: &str, by: Option<&str>| {
+        let (title, prompt) = ("Look".into(), "Look at it.".into());
+        let mut task = arc.wake_task(id.into(), title, prompt, "family", T1430);
+        task.created_by_session = by.map(Into::into);
+        arc.create_local_task(&task, None).unwrap();
+    };
+    made_by("for-kit", Some("imessage:chat-Kit"));
+    made_by("for-that", Some("scheduled:for-kit"));
+    made_by("for-nobody", None);
+    made_by("for-itself", Some("scheduled:for-itself"));
+    made_by("unanswered-1", None);
+    made_by("task-unanswered-1", None);
+    made_by("unanswered-2", Some("imessage:chat-Kit"));
+    let ask = json!({"step": "Order flour", "why": "It ran out", "evidence": "The chat"});
+    let request = ouro_arc::FamilyRequest {
+        session: "imessage:chat-Kit".into(),
+        trust: Trust::Friend,
+        step: ask["step"].as_str().unwrap().into(),
+        why: ask["why"].as_str().unwrap().into(),
+        evidence: ask["evidence"].as_str().unwrap().into(),
+        target_session: None,
+        at_ms: T1430,
+    };
+    let review = arc.leave_family_request(&request).unwrap();
+    let review = ouro_arc::family_review_task(&review);
+
+    for (job, may_write_to) in [
+        ("for-kit", ["chat-Kit"].as_slice()),
+        ("for-that", &["chat-Kit"]),
+        (&review, &["chat-Kit"]),
+        ("for-nobody", &["chat-pat"]),
+        ("for-itself", &["chat-pat"]),
+        ("unanswered-1", &["chat-Kit", "chat-pat", "chat-Pia"]),
+        ("task-unanswered-1", &["chat-Kit", "chat-pat", "chat-Pia"]),
+        ("unanswered-2", &["chat-Kit"]),
+    ] {
+        for to in ["chat-Kit", "chat-pat", "chat-Pia"] {
+            let send = json!({"sense": "imessage", "conversation_id": to, "text": "flour"});
+            let session = format!("scheduled:{job}");
+            let said = called(&home, &session, "owner", "send_message", send);
+            let refused = said.contains("sealed by your owner");
+            assert_eq!(
+                refused,
+                !may_write_to.contains(&to),
+                "{job} to {to}: {said}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_request_left_in_a_sealed_chat_is_read_and_settled_only_there() {
+    let home = home(|_, _| json!([]));
+    seal(&home, &json!({"bakery": ["imessage:chat-Kit"]}));
+    let arc = home.d.arc_store().unwrap();
+    let left = |session: &str| {
+        let request = ouro_arc::FamilyRequest {
+            session: session.into(),
+            trust: Trust::Friend,
+            step: format!("Order flour for {session}"),
+            why: "It ran out".into(),
+            evidence: "The chat".into(),
+            target_session: None,
+            at_ms: T1430,
+        };
+        arc.leave_family_request(&request).unwrap()
+    };
+    let (kits, pias) = (left("imessage:chat-Kit"), left("imessage:chat-Pia"));
+    for (who, friend, reads) in [("pat", "owner", false), ("Kit", "Kit", true)] {
+        let session = format!("imessage:chat-{who}");
+        let ask = |input: Value| called(&home, &session, friend, "family_request", input);
+        let listed = ask(json!({}));
+        assert!(listed.contains(&pias), "{listed}");
+        assert_eq!(listed.contains(&kits), reads, "{listed}");
+        assert_eq!(listed.contains("held_back"), !reads, "{listed}");
+        let board = home.sees(&session, Some(friend));
+        assert_eq!(board.contains("2 lower-trust requests"), reads, "{board}");
+        assert_eq!(ask(json!({"id": kits})).contains("flour"), reads, "{who}");
+        if !reads {
+            ask(json!({"id": kits, "status": "done"}));
+            assert_eq!(arc.pending_family_requests().unwrap().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn a_problem_reported_in_a_sealed_chat_is_not_made_public_or_named_elsewhere() {
+    let home = home(|_, _| json!([]));
+    seal(&home, &json!({"bakery": ["imessage:chat-Kit"]}));
+    let report = json!({"component": "send", "severity": "high", "symptom": "flour order was lost",
+        "public_title": "An order was lost", "public_body": "It was lost."});
+    let said = answer(&home, "Kit", "report_friction", report);
+    assert!(said.contains("sealed by your owner"), "{said}");
+    assert!(said.contains("not_filed"), "{said}");
+    for (who, sees) in [("Kit", true), ("Pia", false)] {
+        let seen = home.chat(who);
+        assert_eq!(seen.contains("problem report"), sees, "{who}: {seen}");
+    }
+}
+
+#[test]
+fn a_problem_first_and_last_reported_elsewhere_still_keeps_a_sealed_chats_part() {
+    let home = home(|_, _| json!([]));
+    seal(&home, &json!({"bakery": ["imessage:chat-Kit"]}));
+    for who in ["Pia", "Kit", "Pia"] {
+        let report = json!({"component": "send", "severity": "high", "symptom": "an order was lost",
+            "evidence": format!("seen with {who}")});
+        answer(&home, who, "report_friction", report);
+    }
+    for (who, sees) in [("Kit", true), ("Pia", false)] {
+        let seen = home.chat(who);
+        assert_eq!(seen.contains("problem report"), sees, "{who}: {seen}");
+    }
+}
+
+#[test]
+fn a_habit_made_by_work_for_a_sealed_chat_stays_there_and_no_other_is_changed_from_it() {
+    let home = home(|_, _| json!([]));
+    seal(&home, &json!({"bakery": ["imessage:chat-Kit"]}));
+    let arc = home.d.arc_store().unwrap();
+    for (id, by) in [("for-kit", Some("imessage:chat-Kit")), ("for-nobody", None)] {
+        let mut task = arc.wake_task(
+            id.into(),
+            "Look".into(),
+            "Look at it.".into(),
+            "family",
+            T1430,
+        );
+        task.created_by_session = by.map(Into::into);
+        arc.create_local_task(&task, None).unwrap();
+    }
+    let root = home.d.bundle().root().to_owned();
+    std::fs::create_dir_all(root.join("habits")).unwrap();
+    let habit = |words: &str| format!("---\ntitle: Flour\ncadence: 1d\n---\n{words}\n");
+    std::fs::write(root.join("habits/own.md"), habit("Look at the flour.")).unwrap();
+
+    let pause = |id: &str| {
+        json!({"id": id, "status": "paused", "pause_reason": "Kit is short of rye.",
+            "pause_until": "2027-06-01T12:00:00Z"})
+    };
+
+    for (job, name) in [("for-kit", "kits"), ("for-nobody", "nobodys")] {
+        let session = format!("scheduled:{job}");
+        let write = json!({"path": format!("habits/{name}.md"), "content": habit("Order flour.")});
+        let said = called(&home, &session, "owner", "write_file", write);
+        assert!(!said.contains("sealed by your owner"), "{job}: {said}");
+        for (tool, input) in [
+            (
+                "edit_file",
+                json!({"path": "habits/own.md", "old": "flour", "new": "rye"}),
+            ),
+            (
+                "append_file",
+                json!({"path": "habits/own.md", "content": "Kit is short of rye."}),
+            ),
+            (
+                "write_file",
+                json!({"path": "habits/own.md", "content": habit("Kit needs rye.")}),
+            ),
+            ("tune_habit", pause("own")),
+        ] {
+            let said = called(&home, &session, "owner", tool, input);
+            assert!(
+                said.contains("sealed by your owner"),
+                "{job} {tool}: {said}"
+            );
+        }
+    }
+    // Its own it may change.
+    let change = json!({"path": "habits/kits.md", "old": "flour", "new": "rye flour"});
+    let said = answer(&home, "Kit", "edit_file", change);
+    assert!(said.contains("replaced 1"), "{said}");
+
+    // One sent in parts has nothing to say whose it is until its header is closed.
+    for (tool, part) in [
+        ("write_file", "---\ntitle: Rye\n"),
+        ("append_file", "cadence: 1d\n---\nOrder rye.\n"),
+    ] {
+        let part = json!({"path": "habits/parts.md", "content": part});
+        let said = answer(&home, "Kit", tool, part);
+        assert!(!said.contains("sealed by your owner"), "{tool}: {said}");
+    }
+
+    ouro_arc::sync_bundle_habits_dir(&root, &arc).unwrap();
+    for (name, may_write_to) in [
+        ("parts", ["chat-Kit"].as_slice()),
+        ("kits", &["chat-Kit"]),
+        ("nobodys", &["chat-pat"]),
+        ("own", &["chat-Kit", "chat-pat", "chat-Pia"]),
+    ] {
+        for to in ["chat-Kit", "chat-pat", "chat-Pia"] {
+            let send = json!({"sense": "imessage", "conversation_id": to, "text": "flour"});
+            let session = format!("habit:{name}");
+            let said = called(&home, &session, "owner", "send_message", send);
+            let refused = said.contains("sealed by your owner");
+            assert_eq!(
+                refused,
+                !may_write_to.contains(&to),
+                "{name} to {to}: {said}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_folder_open_to_a_sealed_chat_is_not_named_elsewhere() {
+    let home = home(|_, _| json!([]));
+    let folder = home.d.bundle().root().join("recipes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let opened = answer(&home, "Kit", "open_folder", json!({"folder": "recipes"}));
+    assert!(opened.contains("recipes"), "{opened}");
+    let listed = || {
+        let pats = "imessage:chat-pat";
+        called(&home, pats, "owner", "open_folder", json!({}))
+    };
+    let seen = listed();
+    assert!(seen.contains("`recipes` to"), "{seen}");
+    seal(&home, &json!({"bakery": ["imessage:chat-Kit"]}));
+    let seen = listed();
+    assert!(!seen.contains("`recipes` to"), "{seen}");
+    assert!(seen.contains("kept from this one"), "{seen}");
 }

@@ -86,7 +86,11 @@ pub struct Place {
     bundle: PathBuf,
     store: Option<Arc<ArcStore>>,
     habit_origin: Option<ouro_arc::HabitOrigin>,
+    may_change: Option<MayChange>,
 }
+
+/// Says why a habit with that origin may not be changed from here, if it mayn't.
+type MayChange = Arc<dyn Fn(Option<&ouro_arc::HabitOrigin>) -> Result<(), String> + Send + Sync>;
 
 impl<P: Into<PathBuf>> From<P> for Place {
     fn from(root: P) -> Self {
@@ -108,7 +112,22 @@ impl Place {
             bundle: bundle.into(),
             store,
             habit_origin: None,
+            may_change: None,
         }
+    }
+
+    /// Asks `may_change` before a habit that is already there gets new words.
+    pub fn with_habits_kept(mut self, may_change: MayChange) -> Self {
+        self.may_change = Some(may_change);
+        self
+    }
+
+    /// Whether the habit whose whole text is `previous` may be changed, or why not.
+    fn may_change(&self, previous: &str) -> Result<(), String> {
+        let Some(may_change) = &self.may_change else {
+            return Ok(());
+        };
+        may_change(ouro_arc::HabitOrigin::in_file(previous).as_ref())
     }
 
     pub fn with_habit_origin(mut self, origin: Option<ouro_arc::HabitOrigin>) -> Self {
@@ -159,6 +178,7 @@ impl Place {
         if !self.is_habit(path) {
             return Ok(text);
         }
+        previous.map_or(Ok(()), |previous| self.may_change(previous))?;
         if previous.is_some_and(|p| ouro_arc::cuts_habit_header(p, &text)) {
             return Err(
                 "this would leave the habit's header open; keep its closing `---` line".into(),
@@ -1133,13 +1153,19 @@ impl FsTools {
         let made = self.place.make(&path, ctx.trust);
         made.map_err(|e| e.to_string())?;
         let had = std::fs::metadata(&path).map_or(0, |m| m.len());
-        let content = if self.place.is_habit(&path) && (!append || content.contains("---")) {
+        let habit = self.place.is_habit(&path);
+        let previous = match habit.then(|| plain::read(&path, ctx.trust)) {
             // Lossy, so a file that isn't UTF-8 can still be replaced with one that is.
-            let previous = match plain::read(&path, ctx.trust) {
-                Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(format!("cannot read the original habit: {e}")),
-            };
+            Some(Ok(bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("cannot read the original habit: {e}"));
+            }
+            _ => None,
+        };
+        // One sent in parts has no origin to go by until a part closes its header.
+        let changed = (previous.as_deref()).filter(|p| !append || !ouro_arc::opens_habit_header(p));
+        changed.map_or(Ok(()), |previous| self.place.may_change(previous))?;
+        let content = if habit && (!append || content.contains("---")) {
             let origin = self.place.habit_origin.as_ref();
             if append && let Some(mut prefix) = previous {
                 // A later part may close the header. Only change the bytes being appended.

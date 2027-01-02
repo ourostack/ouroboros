@@ -146,13 +146,26 @@ pub(super) fn plain(chat: &str) -> String {
 
 /// The chat `session` works for: its own, or the one a job or a habit was asked for in.
 pub(super) fn chat_behind(arc: &ArcStore, session: &str) -> Option<String> {
-    let session = from_abroad(session).unwrap_or(session);
-    let session = session.split("/sub-").next().unwrap_or(session);
-    let session = session.strip_suffix(BESIDE).unwrap_or(session);
-    match arc.source_for_session(session, None).ok()?.place {
+    match arc.source_for_session(turn_of(session), None).ok()?.place {
         Place::Chat(chat) => Some(plain(&chat)),
         Place::Unknown => None,
     }
+}
+
+/// The turn that `session` is part of, as the machine it runs on names it.
+pub(super) fn turn_of(session: &str) -> &str {
+    let session = from_abroad(session).unwrap_or(session);
+    let session = session.split("/sub-").next().unwrap_or(session);
+    session.strip_suffix(BESIDE).unwrap_or(session)
+}
+
+/// Whether the owner, and nobody else, reads `chat`.
+pub(super) fn only_the_owner_reads(arc: &ArcStore, root: &Path, chat: &str) -> bool {
+    let owner = ouro_sense_host::friends::owner_of(BundleFriends::new(root).records());
+    let readers = readers_of(arc, root, chat, i64::MAX.unsigned_abs());
+    owner
+        .zip(readers)
+        .is_some_and(|(owner, readers)| !readers.and_others && readers.who == [owner.id].into())
 }
 
 /// The chats the job `session` runs will write to, beside the one it was asked for in.
@@ -480,6 +493,14 @@ impl Shown {
             Place::Chat(chat) => self.chat(arc, Some(&plain(&chat))),
             Place::Unknown => names || self.unplaced(),
         })
+    }
+
+    /// Whether the problem report `entry` may be shown here, by the sessions that made it.
+    pub(crate) fn report(&self, arc: &ArcStore, entry: &Value) -> bool {
+        let sealed = entry[crate::nerves::friction::SEALED_SESSIONS].as_array();
+        let by = [&entry["first_session_id"], &entry["last_session_id"]];
+        let by = by.into_iter().chain(sealed.into_iter().flatten());
+        (by.filter_map(Value::as_str)).all(|by| self.session(arc, by))
     }
 
     /// Whom this is for, as another of the agent's machines is told it ([`READ_BY`]). `None` when

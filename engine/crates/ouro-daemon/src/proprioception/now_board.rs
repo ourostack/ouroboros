@@ -423,6 +423,7 @@ impl View<'_> {
                     board.family_requests = pending
                         .into_iter()
                         .filter(|r| own != Some(ouro_arc::family_review_task(&r.id).as_str()))
+                        .filter(|r| self.shown.session(arc, &r.session))
                         .map(|r| FamilyAsk {
                             ago_ms: now_ms.saturating_sub(r.at_ms),
                             id: r.id,
@@ -491,6 +492,10 @@ impl View<'_> {
                 problems.elsewhere += 1;
                 continue;
             }
+            // `check` reads it only where it may be shown.
+            if !self.shown.report(self.arc, &entry) {
+                continue;
+            }
             let list = match accepted_by(&entry) {
                 Some(owner) if owner == self.session => &mut problems.mine,
                 Some(_) => continue,
@@ -501,8 +506,8 @@ impl View<'_> {
                 }
                 None => &mut problems.unclaimed,
             };
-            // A report says nothing of the chat it was made in.
-            if !self.shown.unplaced() {
+            // Nothing says where one of these is from.
+            if entry["first_session_id"].is_null() && !self.shown.unplaced() {
                 list.push(Named {
                     id: id.into(),
                     name: None,

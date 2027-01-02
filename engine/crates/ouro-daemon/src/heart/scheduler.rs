@@ -30,6 +30,7 @@ use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::heart::{habit_pause, notes};
 use crate::proprioception::applies::{Applies, Audience};
+use crate::proprioception::seals;
 use crate::recent_exchange::recent_exchange_elsewhere;
 use crate::{
     Daemon, DaemonError, Delivered, Result, SYNTHETIC_PROVIDER, SessionMediaExecutor,
@@ -55,7 +56,7 @@ use ouro_mind::{Diagnostic, LaneName, RepairActor, Severity};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
@@ -756,13 +757,20 @@ impl TurnRequest {
 /// own because several chats can be writing habits at the same time.
 pub(crate) fn writing_for(
     origin: Option<ouro_arc::HabitOrigin>,
+    (store, root): (&Arc<ArcStore>, &Path),
+    (session, now_ms): (&str, u64),
     files: &ouro_hands::Place,
     tools: Arc<dyn ToolExecutor>,
 ) -> Arc<dyn ToolExecutor> {
+    let origin = seals::habit_origin(store, root, (session, now_ms), origin);
     if origin.is_none() {
         return tools;
     }
-    let files = files.clone().with_habit_origin(origin);
+    let (store, root, session) = (Arc::clone(store), root.to_owned(), session.to_owned());
+    let files =
+        (files.clone().with_habit_origin(origin)).with_habits_kept(Arc::new(move |origin| {
+            seals::may_change_habit(&store, &root, &session, origin)
+        }));
     Arc::new(ouro_hands::CompositeTools::new(vec![
         Arc::new(ouro_hands::FsTools::new(files.clone())),
         Arc::new(ouro_hands::PatchTools::new(files)),
@@ -3674,7 +3682,13 @@ impl HabitRunner for LiveHabitRunner {
         let session = format!("habit:{habit_id}");
         let _turn = Turn::enter(Some(Turn::new(&session, self.clock.now_ms())));
         let tools = match &self.files {
-            Some(files) => writing_for(Some(ouro_arc::HabitOrigin::SelfMade), files, tools),
+            Some(files) => writing_for(
+                Some(ouro_arc::HabitOrigin::SelfMade),
+                (&self.store, bundle.root()),
+                (&session, self.clock.now_ms()),
+                files,
+                tools,
+            ),
             None => tools,
         };
         let rest = crate::rest::Rest::local(

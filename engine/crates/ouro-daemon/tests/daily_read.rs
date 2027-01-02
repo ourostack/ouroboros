@@ -897,3 +897,60 @@ fn a_day_too_long_for_the_model_is_read_in_parts() {
     w.reads_the_day(ScriptedModel::new(Box::new(handler)));
     assert_eq!(w.lines().len(), 5);
 }
+
+#[test]
+fn a_sealed_chat_is_joined_with_no_other() {
+    let w = world();
+    let root = w.daemon.bundle().root();
+    let mut agent: Value =
+        serde_json::from_slice(&std::fs::read(root.join("agent.json")).unwrap()).unwrap();
+    agent["sealed"] = json!({"noras": ["imessage:nora"]});
+    write(root, "agent.json", &agent.to_string());
+    w.hears("kit", "kit", MEMO);
+    w.hears("nora", "nora", "Frank's lease on the orchard ends in May.");
+    let model = w.reads_the_day(answers(
+        json!([
+            ["orchard memo", MEMO, "Kit said why the memo is kept."],
+            [
+                "ends in May",
+                "Frank's lease on the orchard ends in May",
+                "Nora said when it ends."
+            ],
+        ]),
+        json!([]),
+        json!([{"lines": [1, 2], "about": "the orchard lease"}]),
+    ));
+    assert_eq!(w.lines().len(), 2);
+    assert!(model.requests().iter().all(|r| step(r) != "join"));
+    assert!(w.arc().list(KIND_JOINED_CHATS).unwrap().is_empty());
+}
+
+#[test]
+fn a_sealed_chat_is_read_back_by_itself() {
+    let w = world();
+    let root = w.daemon.bundle().root();
+    write(
+        root,
+        "desk/_record/notes/friend-kit.md",
+        "The ledger is late.",
+    );
+    let mut agent: Value =
+        serde_json::from_slice(&std::fs::read(root.join("agent.json")).unwrap()).unwrap();
+    agent["sealed"] = json!({"client": ["imessage:ledger"]});
+    write(root, "agent.json", &agent.to_string());
+    for _ in 0..2 {
+        w.hears("kit", "kit", MEMO);
+        w.hears("kit", "ledger", "The ledger is due on Friday.");
+        let model = w.reads_the_day(memo());
+        let read: Vec<_> = model
+            .requests()
+            .iter()
+            .map(|r| input(r).to_string())
+            .collect();
+        for about in ["orchard", "ledger"] {
+            assert!(read.iter().any(|r| r.contains(about)), "{read:?}");
+        }
+        let both = |r: &String| r.contains("orchard") && r.contains("ledger");
+        assert!(!read.iter().any(both), "{read:?}");
+    }
+}

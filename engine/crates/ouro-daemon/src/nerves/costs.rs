@@ -477,7 +477,13 @@ fn began(now_ms: u64, zone: &TimeZone) -> Option<[u64; 2]> {
 }
 
 /// What `costs` answers: today's and this month's calls by job, account and model.
-pub(crate) fn report(arc: &ArcStore, now_ms: u64, zone: &TimeZone) -> Result<Value, String> {
+/// A job that isn't `named` counts in the sums and has no row.
+pub(crate) fn report(
+    arc: &ArcStore,
+    now_ms: u64,
+    zone: &TimeZone,
+    named: &dyn Fn(&str) -> bool,
+) -> Result<Value, String> {
     let [day, month] = began(now_ms, zone).ok_or("can't tell when today began")?;
     let mut out = json!({
         "prices": format!(
@@ -493,7 +499,12 @@ pub(crate) fn report(arc: &ArcStore, now_ms: u64, zone: &TimeZone) -> Result<Val
         spent.iter().for_each(|one| add(&mut total, one));
         let mut period = as_json(&total);
         period["since"] = format_iso8601_utc(since).into();
-        period["by_job"] = by(&spent, "job", |s| &s.job).into();
+        let listed: Vec<_> = (spent.iter().filter(|s| named(&s.job)).cloned()).collect();
+        period["by_job"] = by(&listed, "job", |s| &s.job).into();
+        if listed.len() < spent.len() {
+            period["not_by_job"] =
+                "Chats kept from this one count in the sums and aren't named.".into();
+        }
         period["by_account"] = by(&spent, "account", |s| {
             s.account.as_deref().unwrap_or("unknown")
         })

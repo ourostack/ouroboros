@@ -221,3 +221,17 @@ fn only_family_may_ask_and_a_person_find_my_cannot_know_is_said_so() {
     assert!(error);
     assert!(text.contains("too old to look"), "{text}");
 }
+
+#[test]
+fn a_pin_sent_in_a_sealed_chat_is_not_given_elsewhere() {
+    let w = World::new(vec![]);
+    w.receives("m1", "+15550142", "[shared location: 1.0000,2.0000]");
+    let asked = || w.call(Trust::Family, json!({"friend_id": "sam"})).1;
+    assert!(asked().contains("1.0000"));
+    let file = w.root.join("agent.json");
+    let mut agent: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    agent["sealed"] = json!({"sams": ["imessage:iMessage;-;+15550142"]});
+    std::fs::write(file, agent.to_string()).unwrap();
+    let seen = asked();
+    assert!(!seen.contains("1.0000"), "{seen}");
+}

@@ -5857,8 +5857,14 @@ impl Daemon {
             return Ok(());
         }
         let list = self.unanswered_list(&self.arc_store()?, turns)?;
-        self.wake_agent("", "Messages were left unanswered".into(), list)?;
-        Ok(())
+        let id = format!(
+            "{}{}-{}",
+            proprioception::seals::TOLD_UNANSWERED,
+            self.clock().now_ms(),
+            random_hex(&OsRng, 4)
+        );
+        let title = "Messages were left unanswered".into();
+        self.wake_agent_as(id, "", Trust::Family, title, list)
     }
 
     /// What wakes the agent for `turns`, each a failed message's key and why it failed.
@@ -10797,8 +10803,10 @@ impl Daemon {
         let base = self.live_tools(shared);
         let message = cfg_preview.message.as_deref();
         let base = hand_off::asked_by(origin.clone(), friend, message, &shared.arc, base);
-        let base = heart::scheduler::writing_for(origin, &shared.files, base);
         let bundle = self.bundle();
+        let writer = (cfg_preview.session_id.as_str(), self.clock.now_ms());
+        let kept = (&shared.arc, bundle.root());
+        let base = heart::scheduler::writing_for(origin, kept, writer, &shared.files, base);
         let lane = [LaneName::Outward, LaneName::Inner]
             .into_iter()
             .find(|lane| lane.as_str() == cfg_preview.lane)
