@@ -9,6 +9,8 @@
 //! in-process sub-agent spawning (`DaemonSubagentSpawner`), whose children every turn of the
 //! bundle shares through one registry (`child_registry`).
 
+#[path = "agreed_reasons.rs"]
+mod agreed_reasons;
 #[path = "child_calls.rs"]
 mod child_calls;
 #[path = "child_registry.rs"]
@@ -3632,6 +3634,7 @@ impl ToolExecutor for DaemonTools {
             .checking_trust()
             .needing(Trust::Family),
             family_request::descriptor(),
+            agreed_reasons::descriptor(),
             ToolDescriptor::new(
                 "steer_session",
                 "Tap another of your sessions on the shoulder with guidance (\"I told Pat you'd send the deck\"). A running turn makes the calls it has decided on, then reads it before its next step, unless you set `said_by` or `urgent`; an idle session, at the start of its next turn. Check the returned `id` in `peek_session`: `steer_undelivered` means the model refused the turn before it read the note, so the note won't run later. Nobody in its chat sees it. Family trust.",
@@ -3799,6 +3802,7 @@ impl ToolExecutor for DaemonTools {
             }),
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "family_request" => self.family_request(&call.input, ctx),
+            "agreed_reasons" => self.agreed_reasons(&call.input, ctx),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
             "open_folder" => self.open_folder(&call.input, ctx),
             "peek_session" => self.peek_session(&call.input, &call.id, ctx, cancel),

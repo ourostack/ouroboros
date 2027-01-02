@@ -6325,10 +6325,8 @@ fn the_owners_yes_in_the_room_settles_it_once() {
         "the owner's own question stays out: {told}"
     );
 
-    let settle = format!(
-        "/tool family_request {}",
-        json!({"id": id, "status": "done"})
-    );
+    let yes = json!({"id": id, "status": "done", "owner_said": "sure, tell them"});
+    let settle = format!("/tool family_request {yes}");
     let result = |session: &str| world.history(session).last().unwrap().1.clone();
     // A yes said elsewhere is for that chat, and nobody but the owner says one.
     world.group_hears("other", FAMILY_PHONE, &settle);
@@ -6507,3 +6505,5 @@ fn an_unanswered_ask_stays_with_the_message_it_came_up_with() {
     assert!(told("owed with more", "k2", "imessage", &["k1"]));
     assert!(!told("the next one", "k3", "imessage", &[]));
 }
+
+mod kept_yeses;

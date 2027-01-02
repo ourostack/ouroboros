@@ -15,6 +15,7 @@ fn calls() -> Vec<(&'static str, Value)> {
     vec![
         // First, because it reads back the calls made before it.
         ("peek_session", json!({})),
+        ("agreed_reasons", json!({})),
         ("arc_query", json!({"table": "obligations"})),
         ("family_request", json!({})),
         ("fetch_url", json!({"url": "http://127.0.0.1:9/"})),

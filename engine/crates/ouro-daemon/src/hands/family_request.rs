@@ -3,7 +3,7 @@
 
 use super::{DaemonTools, blank_field, required_str};
 use crate::heart::family_reviews::{self, AskedIn};
-use ouro_arc::{FamilyDecision, FamilyRequest, Place, TargetSession};
+use ouro_arc::{FamilyDecision, FamilyRequest, FamilyReview, Place, TargetSession, WentAhead, Yes};
 use ouro_core::family_review::ReviewTurn;
 use ouro_core::{Effect, ToolContext, ToolDescriptor, Trust};
 use ouro_mind::now::ago;
@@ -35,8 +35,10 @@ pub(super) fn descriptor() -> ToolDescriptor {
                     }
                 },
                 "id":{"type":"string","description":"Request id from the receipt or the Family board."},
-                "status":{"type":"string","enum":["done","declined","waiting","asked"],"description":"`done` after the work, with only `id`. The others with a `reason`; `waiting` and `asked` keep it pending."},
-                "reason":{"type":"string","description":"Why you declined, or who has it or what it waits for: safe to share with the lower-trust session. For `asked`, the question the owner was asked, which that session isn't shown."}
+                "status":{"type":"string","enum":["done","declined","waiting","asked"],"description":"`done` after the work. The others with a `reason`; `waiting` and `asked` keep it pending."},
+                "reason":{"type":"string","description":"Why you declined, or who has it or what it waits for: safe to share with the lower-trust session. For `asked`, the question the owner was asked, which that session isn't shown. With `owner_said`, why the owner is fine with it, if they said."},
+                "owner_said":{"type":"string","description":"With `done`, when the owner said yes: their exact words."},
+                "goes_by":{"type":"string","description":"The `id` of a reason in `agreed`: with `asked`, the one your question names; with `done`, the one you went ahead by."}
             }
         }),
     )
@@ -112,6 +114,72 @@ impl DaemonTools {
         };
         let friends = BundleFriends::new(&self.bundle_root);
         chat.with_readers(store, &friends, people, request.trust)
+    }
+
+    /// Keeps what settled `review` for the next ask: the owner's yes, or that the agent went by a
+    /// reason they had agreed with. Answers what the turn still has to do about it.
+    fn keep_what_settled(
+        &self,
+        review: &FamilyReview,
+        owner_said: Option<String>,
+        reason: Option<&str>,
+        goes_by: Option<&str>,
+        ctx: &ToolContext,
+    ) -> ouro_arc::Result<Option<(&'static str, Value)>> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(None);
+        };
+        if owner_said.is_none() && goes_by.is_none() {
+            return Ok(None);
+        }
+        let readers = self.answered_to(&review.request)?["readers"].take();
+        let readers = readers.as_array().into_iter().flatten();
+        let who_for: Vec<String> = readers
+            .filter_map(|r| r["name"].as_str().map(str::to_string))
+            .collect();
+        let at_ms = self.clock.now_ms();
+        let Some(words) = owner_said else {
+            let thing = review.request.step.clone();
+            let went = WentAhead {
+                thing,
+                who_for,
+                at_ms,
+            };
+            let by = store.went_ahead(goes_by.unwrap_or_default(), went)?;
+            return Ok(by.map(|by| ("tell_the_owner", json!(format!(
+                "Tell the owner now, with `send_message` to `owners_chat`, in one line: what you gave, to whom, and that you went by this reason of theirs: {}",
+                by.reason.unwrap_or_default()
+            )))));
+        };
+        if !self.answers_owner(ctx) {
+            return Ok(Some((
+                "kept",
+                json!(
+                    "Not kept: this turn doesn't answer the owner, and only what they say themselves is kept."
+                ),
+            )));
+        }
+        let chat = self.asked_in(&review.request.session)?;
+        let yes = Yes {
+            words,
+            thing: (review.waiting.as_ref())
+                .unwrap_or(&review.request.step)
+                .clone(),
+            who_for,
+            chat: chat.map(|c| c.key()),
+            at_ms,
+        };
+        let goes_by = goes_by.or(review.goes_by.as_deref());
+        let kept = store.keep_yes(yes, reason, goes_by)?;
+        // Others read along in a group, and the reason may be from another day.
+        let told = if self.in_owners_chat(ctx) {
+            self.kept(&kept)
+        } else if kept.reason.is_none() {
+            json!("They gave no reason. Ask them why in their own chat.")
+        } else {
+            json!(true)
+        };
+        Ok(Some(("kept", told)))
     }
 
     pub(super) fn family_request(
@@ -225,21 +293,46 @@ impl DaemonTools {
         }
         let mut receipt_note = None;
         let mut sent_here = Vec::new();
+        let mut kept = None;
         if has_id && given > 1 {
             if !family {
                 return Err("Only Family can decide. Give just `id` to check your receipt.".into());
             }
+            let is_given = |key: &str| args.get(key).is_some_and(|v| !blank_field(v));
+            let optional = |key| is_given(key).then(|| clean(key)).transpose();
+            let (said, goes_by) = (is_given("owner_said"), optional("goes_by")?);
+            let goes = usize::from(goes_by.is_some());
             let decision = match required_str(input, "status")? {
-                "done" if given == 2 => Some(FamilyDecision::Done),
+                "done"
+                    if given == 2 + goes + usize::from(said) + usize::from(is_given("reason"))
+                        && (said || !is_given("reason")) =>
+                {
+                    Some(FamilyDecision::Done)
+                }
                 "declined" if given == 3 => Some(FamilyDecision::Declined {
                     reason: clean("reason")?,
                 }),
-                "waiting" | "asked" if given == 3 => None,
+                "waiting" if given == 3 => None,
+                "asked" if given == 3 + goes => None,
                 _ => return Err(
-                    "Nothing was recorded. Give only `id` and `status` for `done`, and only those and a `reason` for `declined`, `waiting` or `asked`."
+                    "Nothing was recorded. Give `id` and `status`, and a `reason` for `declined`, `waiting` or `asked`. `done` takes `owner_said`, with the `reason` they gave, or `goes_by`; `asked` takes `goes_by`."
                         .into(),
                 ),
             };
+            if let Some(by) = &goes_by
+                && (in_the_room || !store.agreed().map_err(error)?.iter().any(|a| a.id == *by))
+            {
+                return Err("Nothing was recorded. `goes_by` is no kept reason: give the `id` of one in `agreed`, or leave it out.".into());
+            }
+            let answered = review.owner_asked_at_ms.is_some() && self.answers_owner(ctx);
+            if answered
+                && review.decision.is_none()
+                && decision == Some(FamilyDecision::Done)
+                && !said
+                && goes_by.is_none()
+            {
+                return Err("Nothing was recorded yet. The owner was asked about this, so give their yes too: `owner_said` in their exact words, and the `reason` if they gave one.".into());
+            }
             let by = ctx.starting_session();
             let Some(decision) = decision else {
                 let reason = clean("reason")?;
@@ -253,6 +346,10 @@ impl DaemonTools {
                 let held = store.hold_family_request(&id, &reason, asked, by);
                 if !held.map_err(error)? {
                     return Err("Already decided. Give only `id` to read the receipt.".into());
+                }
+                if let Some(at) = asked {
+                    let by = goes_by.as_deref();
+                    store.owner_was_asked(&id, by, at).map_err(error)?;
                 }
                 return Ok(receipt_text(
                     self,
@@ -275,6 +372,15 @@ impl DaemonTools {
                         &ctx.session_id,
                     )
                     .map_err(error)?;
+                }
+                if decision == FamilyDecision::Done {
+                    let (said, reason) = (optional("owner_said")?, optional("reason")?);
+                    let (reason, by) = (reason.as_deref(), goes_by.as_deref());
+                    kept =
+                        (self.keep_what_settled(&review, said, reason, by, ctx)).map_err(error)?;
+                } else if let Some(by) = review.goes_by.as_deref().filter(|_| answered) {
+                    // A no to a question that named a reason: it doesn't hold as well as it seemed.
+                    store.put_right(by, self.clock.now_ms()).map_err(error)?;
                 }
                 review.decision = Some(decision);
             } else {
@@ -321,6 +427,9 @@ impl DaemonTools {
             receipt["sent_here_already"] = json!(sent_here);
             receipt["note"] = json!(SENT_HERE);
         }
+        if let Some((what, told)) = kept {
+            receipt[what] = told;
+        }
         if !family {
             // An editor, a terminal or an MCP client has no chat to answer in, and a call ends.
             let chat = self.asked_in(&review.request.session).map_err(error)?;
@@ -363,7 +472,16 @@ impl DaemonTools {
         }
         // The chat it was asked in is this one, and the rest is for the owner's own.
         if family && given == 1 && !in_the_room {
-            receipt["asked_in"] = self.answered_to(&review.request).map_err(error)?;
+            let asked_in = self.answered_to(&review.request).map_err(error)?;
+            let settles = (ctx.session_id.strip_prefix("scheduled:"))
+                .is_some_and(|task| store.reviews_family_request(task));
+            if settles || self.in_owners_chat(ctx) {
+                let lowest = serde_json::from_value(asked_in["lowest_trust"].clone()).ok();
+                let chat = self.asked_in(&review.request.session).map_err(error)?;
+                let chat = chat.map(|c| c.key());
+                receipt["agreed"] = self.agreed_for(lowest, chat.as_deref()).map_err(error)?;
+            }
+            receipt["asked_in"] = asked_in;
             let owners = self.host().and_then(|h| h.owners_own_chat());
             receipt["owners_chat"] =
                 json!(owners.map(|(sense, chat)| json!({"sense": sense, "conversation_id": chat})));
