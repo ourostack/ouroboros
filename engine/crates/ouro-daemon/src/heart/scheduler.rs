@@ -1927,7 +1927,7 @@ impl BackgroundScheduler {
             let occurrence_ms = claimed.task.next_run_ms.unwrap_or(now_ms);
             let run_key = crate::heart::copies::task_run(&claimed.task.id, occurrence_ms);
             seen_task_ids.push(claimed.task.id.clone());
-            let waits_for_answer =
+            let waits_for_answer = !claimed.task.one_shot &&
                 match crate::heart::asks::waits_for(arc, &claimed.task.id, now_ms) {
                     Ok(waiting) => waiting.is_some(),
                     Err(error) => {
