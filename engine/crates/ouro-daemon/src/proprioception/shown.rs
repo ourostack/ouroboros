@@ -565,6 +565,7 @@ mod tests {
         ("rest.rs", "vec![line]", "this chat's own rhythm"),
         ("version_notice.rs", "&text", "what a release changed"),
         ("heart/scheduler.rs", "&line", "what started the habit"),
+        ("heart/scheduler.rs", "&who_pays", "a fixed line"),
         (
             "heart/scheduler.rs",
             "&self.redactor.redact(&text)",
