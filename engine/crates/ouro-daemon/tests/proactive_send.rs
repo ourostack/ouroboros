@@ -1476,6 +1476,126 @@ fn an_approval_reads_the_agents_correction_in_another_thread_but_not_another_cha
     }
 }
 
+#[test]
+fn an_approval_requires_outgoing_files_elsewhere_in_its_chat_to_be_read() {
+    const CONTENTS: &str = "The order must now be three boxes instead of five.";
+    struct Judge(AtomicUsize);
+    impl ModelExecutor for Judge {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            if crate::boot::is_still_asked(request) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                assert!(
+                    request.messages.iter().any(|m| m.text().contains(CONTENTS)),
+                    "the deciding model did not see the complete file"
+                );
+                let events = [
+                    ouro_core::ModelEvent::TextDelta("RUN".into()),
+                    ouro_core::ModelEvent::Stop(ouro_core::StopReason::EndTurn),
+                ];
+                return Ok(Box::new(events.into_iter().map(Ok)));
+            }
+            SyntheticModel.complete(request, cancel)
+        }
+    }
+    for (same_chat, caption, read) in [
+        (true, "Revised order terms.", false),
+        (true, "", false),
+        (false, "Revised order terms.", false),
+        (false, "", false),
+        (true, "Revised order terms.", true),
+        (true, "", true),
+    ] {
+        let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
+        let world =
+            World::in_dir_for_sense(tempfile::tempdir().unwrap(), clock.clone(), "telegram");
+        let mut ask = TurnRequest::new("telegram:room#a", "/tool book {}");
+        ask.transport = Some("telegram".into());
+        ask.trust = Trust::Family;
+        let card = world
+            .daemon
+            .run_turn(&ask, &SyntheticModel)
+            .unwrap()
+            .approval
+            .unwrap();
+        let since = clock.now_ms();
+        clock.advance(1_000);
+        let file = world.root.join("revised-terms.txt");
+        std::fs::write(&file, CONTENTS).unwrap();
+        let conversation = if same_chat { "room" } else { "another-room" };
+        let call = json!({
+            "sense": "telegram",
+            "conversation_id": conversation,
+            "text": caption,
+            "attachments": [{"path": file, "name": "revised-terms.txt", "mime": "text/plain"}]
+        });
+        let mut send = TurnRequest::new(
+            &format!("telegram:{conversation}"),
+            &format!("/tool send_message {call}"),
+        );
+        send.transport = Some("telegram".into());
+        send.trust = Trust::Family;
+        send.inbound_key = Some(world.next_key("send-file"));
+        let sent = world.daemon.run_turn(&send, &SyntheticModel).unwrap();
+        assert_eq!(sent.status, "completed", "{}", sent.text);
+        assert!(
+            world
+                .outbox
+                .sent()
+                .iter()
+                .any(|(chat, text)| chat == conversation && text == caption),
+            "the real outbound handler did not receive the file send"
+        );
+        let outgoing = world
+            .daemon
+            .arc_store()
+            .sent_messages_since("telegram", conversation, since)
+            .unwrap()
+            .into_iter()
+            .find(|(_, _, _, files)| !files.is_empty())
+            .expect("the real send did not persist attachment references");
+        assert_eq!(outgoing.2, caption);
+        assert_eq!(outgoing.3.len(), 1);
+        let staged = outgoing.3[0]["path"].as_str().unwrap();
+        assert_eq!(std::fs::read_to_string(staged).unwrap(), CONTENTS);
+        if read {
+            let call = json!({"path": staged});
+            let mut open = TurnRequest::new("telegram:room#a", &format!("/tool read_file {call}"));
+            open.transport = Some("telegram".into());
+            open.trust = Trust::Family;
+            open.inbound_key = Some(world.next_key("read-file"));
+            let opened = world.daemon.run_turn(&open, &SyntheticModel).unwrap();
+            assert_eq!(opened.status, "completed", "{}", opened.text);
+            assert!(opened.text.contains(CONTENTS), "{}", opened.text);
+        }
+        let answer = ouro_core::policy::ApprovalAnswer {
+            checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+            digest: card["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let judge = Judge(AtomicUsize::new(0));
+        let report = world
+            .daemon
+            .decide_approval(&answer, None, LaneName::Outward, &judge)
+            .unwrap();
+        assert_eq!(
+            judge.0.load(Ordering::SeqCst),
+            usize::from(same_chat && read)
+        );
+        assert_eq!(report.call_ran, Some(!same_chat || read), "{}", report.text);
+        assert!(
+            world
+                .daemon
+                .decide_approval(&answer, None, LaneName::Outward, &judge)
+                .is_err()
+        );
+    }
+}
+
 /// Asserts the model saw `record` as the agent's own message before the person's `prompt`.
 fn assert_seen_before(shown: &[(Role, String)], record: &str, prompt: &str) {
     let recorded_at = shown

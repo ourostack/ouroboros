@@ -76,14 +76,24 @@ pub(crate) fn said_since(
         .split_once('#')
         .map_or((session, None), |(chat, thread)| (chat, Some(thread)));
     if let Some((transport, conversation)) = chat.split_once(':') {
-        for (key, sent_thread, words) in arc.sent_messages_since(transport, conversation, at_ms)? {
+        for (key, sent_thread, words, files) in
+            arc.sent_messages_since(transport, conversation, at_ms)?
+        {
             if sent_thread.as_deref() != thread
                 && !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&transport)
             {
-                let message = format!("[You sent in another thread]\n{words}");
+                let mut message = format!("[You sent in another thread]\n{words}");
+                if !files.is_empty() {
+                    message.push_str(&format!(
+                        "\n[Sent attachments: {}]",
+                        serde_json::to_string(&files)?
+                    ));
+                }
                 said.push(Said {
                     key: format!("sent:{key}"),
-                    payload: serde_json::json!({"session": session, "message": message}),
+                    payload: serde_json::json!({
+                        "session": session, "message": message, "media": files
+                    }),
                     refused: false,
                     unanswered: true,
                     before: false,
@@ -299,7 +309,7 @@ pub(crate) fn as_shown(redact: impl Fn(&str) -> String) -> impl Fn(&str) -> Stri
 fn is_opened(key: &str, file: &Value, shown: &[Shown<'_>]) -> bool {
     let named = |field: &str| file[field].as_str().unwrap_or_default();
     let handle = named("handle");
-    let mut paths = vec![handle, named("original")];
+    let mut paths = vec![handle, named("original"), named("path")];
     for m in shown {
         let about = m.about(handle);
         let notes = about.unwrap_or_default();
