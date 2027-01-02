@@ -1395,7 +1395,7 @@ fn the_record_says_what_became_of_the_request_beside_the_word() {
         let ended = told(vec![IsStopped], vec![Silence]);
         assert_eq!(ended, ["asked", "let_go_turn_went_on"]);
         let wrote = SaysAsTheyWrite(words_with_more(streams).remove(0));
-        let steps = vec![Silence, Silence, Says(rest())];
+        let steps = vec![Silence, Silence, Says(rest()), Says(rest())];
         let within = Duration::from_millis(150);
         let ran = speak(ari(streams), within, vec![wrote, whole()], steps);
         let (wrote, then) = ("let_go_more_to_read", "let_go_nothing_promised");
