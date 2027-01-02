@@ -1,0 +1,1 @@
+/* own-psyche */ "What you want changed in yourself goes the same way: hand off the edit to your psyche in the turn you see it's due, with the new text in `job` and that it's your own idea, and say it's changed once you're woken with that."

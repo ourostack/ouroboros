@@ -8,6 +8,7 @@ pub const INPUTS: &[&str] = &[
     "build-commit.rs",
     "crates",
     "senses",
+    "words",
     ".cargo/config",
     ".cargo/config.toml",
     "../.cargo/config",

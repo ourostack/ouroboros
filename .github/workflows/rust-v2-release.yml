@@ -36,6 +36,7 @@ on:
       - "engine/build-commit.rs"
       - "engine/crates/**"
       - "engine/senses/**"
+      - "engine/words/**"
       - "engine/.cargo/**"
       - ".cargo/**"
       # What can fail a release, so its fix lets out the change it held up.

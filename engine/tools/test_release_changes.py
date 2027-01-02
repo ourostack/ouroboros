@@ -73,8 +73,10 @@ class ReleaseChanges(unittest.TestCase):
         self.land({"engine/crates/a/examples/trial.rs": "2", "engine/crates/a/src/lib.rs": "1", "changes/both.md": "Both."})
         self.land({"engine/crates/ouro-sim/src/lib.rs": "1", "engine/crates/ouro-eval/src/main.rs": "1", "changes/trials.md": "Only trial tools."})
         self.land({"engine/crates/a/skills/hello/SKILL.md": "1", "changes/skill.md": "A built-in skill."})
-        found = changes(self.root, "v2-2.0.75")["versions"]
-        self.assertEqual([entry["changes"] for entry in found], [["A built-in skill."], ["Both."], ["A build setting."], *(k["changes"] for k in known)])
+        self.land({"engine/words/cases.json": "1", "changes/case.md": "Only a case."})
+        self.land({"engine/words/chat/a.inc": "1", "changes/words.md": "New words."})
+        found = changes(self.root, "v2-2.0.77")["versions"]
+        self.assertEqual([entry["changes"] for entry in found], [["New words."], ["A built-in skill."], ["Both."], ["A build setting."], *(k["changes"] for k in known)])
 
     def test_a_branch_build_without_tags_has_none(self):
         self.assertEqual(changes(self.root, "v2-0.0.0-abc"), {"versions": []})
