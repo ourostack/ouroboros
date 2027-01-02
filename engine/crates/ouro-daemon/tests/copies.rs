@@ -148,6 +148,16 @@ impl ModelExecutor for Model {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
+        // A first-word request leaves the busy turn and its scripted next step alone.
+        if request.beside_another && !self.refused.load(SeqCst) {
+            return Ok(Box::new(
+                [
+                    Ok(ModelEvent::TextDelta("NO_REPLY".into())),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ]
+                .into_iter(),
+            ));
+        }
         // The daemon marks the opening message. Read its attempt now, not after a possible retry.
         let mut messages = request.messages.iter().rev();
         let key = messages.find_map(|m| m.id.as_deref()?.strip_prefix("turn:"));
