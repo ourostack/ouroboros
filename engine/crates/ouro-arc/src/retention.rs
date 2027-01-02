@@ -103,7 +103,7 @@ fn identity_at(_: &Path, _: &Path) -> Option<String> {
 // Background and direct publishers share this directory lock, including the ones that
 // stage a send before they have a database connection. Never lock the database file:
 // a raw open/close of it can release SQLite's own POSIX locks.
-pub struct HistoryLock(File);
+pub struct HistoryLock(pub(crate) File);
 
 impl Drop for HistoryLock {
     fn drop(&mut self) {
