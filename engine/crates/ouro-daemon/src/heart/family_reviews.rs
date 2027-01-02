@@ -206,6 +206,22 @@ pub(crate) fn left_in_chat(
     Ok(left)
 }
 
+/// Whether `by` is the turn that reviews the request `id`, left in `left_in`, and has asked nobody:
+/// all it sent went to the chat the request came from.
+pub(crate) fn asked_nobody(
+    arc: &ArcStore,
+    id: &str,
+    left_in: &str,
+    by: &str,
+) -> ouro_arc::Result<bool> {
+    let review = session(id);
+    if !by.starts_with(&review) {
+        return Ok(false);
+    }
+    let asker = asked_in(arc, |_| false, left_in)?;
+    Ok(!arc.sent_from(&review, asker.as_ref().map(|asker| asker.chat.as_str()))?)
+}
+
 /// What the turn that reviews the request `id`, left at `since_ms`, sent in the chat `here` is in.
 /// A send not confirmed yet counts: it may be there.
 pub(crate) fn sent_by_review(
@@ -223,7 +239,14 @@ pub(crate) fn sent_by_review(
             send.status != SideEffectStatus::Cleared
                 && sent["conversation_id"] == here.chat.as_str()
         })
-        .map(|(_, sent)| sent["text"].clone())
+        .map(|(_, sent)| {
+            let files = sent["attachments"].as_array();
+            let names: Vec<_> = files.into_iter().flatten().map(|f| &f["name"]).collect();
+            match names.is_empty() {
+                true => json!({"text": sent["text"]}),
+                false => json!({"text": sent["text"], "files": names}),
+            }
+        })
         .collect())
 }
 

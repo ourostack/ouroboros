@@ -1077,6 +1077,27 @@ impl ArcStore {
         })
     }
 
+    /// Whether `session`, or one it started, sent a message to any chat but `except`: from here,
+    /// through another machine, or handed to the turn that ran there. One not confirmed yet counts.
+    pub fn sent_from(&self, session: &str, except: Option<&str>) -> Result<bool> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "WITH sends(chat) AS (
+                     SELECT coalesce(json_extract(p.payload, '$.conversation_id'),
+                         json_extract(j.receipt, '$.conversation_id'))
+                     FROM side_effect_journal j
+                     LEFT JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
+                     WHERE j.status <> 'cleared' AND substr(j.idempotency_key, 1, length(?1)) = ?1
+                     UNION ALL
+                     SELECT json_extract(payload, '$.params.conversation_id') FROM inbound_journal
+                     WHERE instr(idempotency_key, ?1) > 0)
+                 SELECT EXISTS (SELECT 1 FROM sends WHERE chat IS NULL OR ?2 IS NULL OR chat <> ?2)",
+                params![format!("tool:send_message:{session}"), except],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// When this machine last sent something to `conversation_id`, of what it sent since
     /// `since_ms`.
     pub fn last_sent(&self, conversation_id: &str, since_ms: u64) -> Result<Option<u64>> {

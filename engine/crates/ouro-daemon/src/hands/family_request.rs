@@ -244,6 +244,12 @@ impl DaemonTools {
             let Some(decision) = decision else {
                 let reason = clean("reason")?;
                 let asked = (input["status"] == "asked").then(|| self.clock.now_ms());
+                if asked.is_some()
+                    && family_reviews::asked_nobody(store, &id, &review.request.session, by)
+                        .map_err(error)?
+                {
+                    return Err(ASKED_NOBODY.into());
+                }
                 let held = store.hold_family_request(&id, &reason, asked, by);
                 if !held.map_err(error)? {
                     return Err("Already decided. Give only `id` to read the receipt.".into());
@@ -380,7 +386,7 @@ fn receipt_text(tools: &DaemonTools, receipt: &Value) -> String {
 }
 
 /// What the turn that leaves an ask reads just before it answers whoever asked.
-const ANSWER_COMING: &str = "A Family turn of its own takes this from here. It can open what you can't, checks what the owner has agreed to, asks them if it has to, and writes to whoever asked in this chat. Nothing is authorized for you. If somebody here asked for this, tell them now, in one short line, that you're on it. Don't ask which thing they mean or what it's for: that turn can look. Don't send them to the owner. In a job, don't write to them; say in your result that it's left and they'll be answered, so it isn't left twice. If they ask again before it's answered, look with `id` and say in a line where it stands.";
+const ANSWER_COMING: &str = "A Family turn of its own takes this from here. It can open what you can't, checks what the owner has agreed to, asks them if it has to, and writes to whoever asked in this chat. Nothing is authorized for you. If somebody here asked for this, tell them now, in one short line, that you're on it. Nobody has been asked yet, so don't say the owner or anybody else was. Don't ask which thing they mean or what it's for: that turn can look. Don't send them to the owner. In a job, don't write to them; say in your result that it's left and they'll be answered, so it isn't left twice. If they ask again before it's answered, look with `id` and say in a line where it stands.";
 
 /// [`ANSWER_COMING`] in an acquaintance's chat, which is told nothing of what there is.
 const CHECKING: &str = "A Family turn of its own takes this from here: it asks the owner and writes to whoever asked in this chat. Nothing is authorized for you. Tell them now, in one short line, that you'll check, and nothing else: not what you have or couldn't open, nor whether there is anything. Don't look anything up for it, ask what it's for or send them to the owner. If they ask again before it's answered, look with `id` and say in a line where it stands, as it says it.";
@@ -396,6 +402,9 @@ fn in_front_of_everybody(owner_asked: bool) -> &'static str {
         false => "It's still being checked.",
     }
 }
+
+/// For a turn that believed the asker's chat, where an earlier turn said it had asked.
+const ASKED_NOBODY: &str = "Nothing was recorded: you haven't asked the owner. You sent nothing for this outside the chat it was asked in. If you said there that they were asked, nobody had yet. Ask them now, with `send_message` to `owners_chat`, then record `asked`.";
 
 /// For a yes given in the room while the request's own turn was answering there.
 const SENT_HERE: &str = "You sent `sent_here_already` in this chat for this request while this turn ran. If that gave them the thing, give nothing more.";
