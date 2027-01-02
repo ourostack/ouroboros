@@ -3238,24 +3238,28 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             });
             continue;
         }
-        out.push(if s["ok"] == json!(true) {
-            Line {
-                unread: s["unread"] == true,
-                incoming_unproven: matches!(s["incoming"].as_str(), Some("quiet" | "unproven")),
-                ..Line::green(&area, text(&s["says"]))
-            }
-        } else {
-            Line {
-                area,
-                ok: false,
-                says: text(&s["says"]),
-                fix: s["fix"].as_str().map(str::to_string),
-                actor: s["actor"].as_str().map(str::to_string),
-                unread: s["unread"] == true,
-                about_messages: about_messages(&s["code"], &text(&s["says"])),
-                ..Line::default()
-            }
-        });
+        out.push(
+            if s["ok"] == json!(true)
+                || (s.get("ok") == Some(&Value::Null) && s["unread"] == true && s["code"].is_null())
+            {
+                Line {
+                    unread: s["unread"] == true,
+                    incoming_unproven: matches!(s["incoming"].as_str(), Some("quiet" | "unproven")),
+                    ..Line::green(&area, text(&s["says"]))
+                }
+            } else {
+                Line {
+                    area,
+                    ok: false,
+                    says: text(&s["says"]),
+                    fix: s["fix"].as_str().map(str::to_string),
+                    actor: s["actor"].as_str().map(str::to_string),
+                    unread: s["unread"] == true,
+                    about_messages: about_messages(&s["code"], &text(&s["says"])),
+                    ..Line::default()
+                }
+            },
+        );
     }
     // The sense is on but its `/health` gave no answer, as while it restarts.
     if data["self_healing"]["imessage_probe"]["reachable"] == false {
@@ -6063,13 +6067,22 @@ for line in sys.stdin:
     fn a_sense_whose_pause_could_not_be_read_is_unproven() {
         let mut d = data();
         d["senses"] = json!([
-            {"sense":"mail","ok":true,"unread":true,"incoming":"usual","says":"connected"}
+            {"sense":"mail","ok":null,"code":null,"unread":true,"incoming":null,"says":"connected; whether it is paused couldn't be read"}
         ]);
         d["diagnostics"] = json!([]);
         let report = lines(&d);
         assert!(report[0].ok && report[0].unread);
         let printed = render("sample", &report);
-        assert!(printed[1].contains("unproven  connected"), "{printed:?}");
+        assert!(
+            printed[1].contains("unproven  connected; whether it is paused couldn't be read"),
+            "{printed:?}"
+        );
+        assert_eq!(printed[0], "sample: nothing red, 1 unproven");
+
+        d["senses"][0]["ok"] = json!(false);
+        d["senses"][0]["code"] = json!("sense_disconnected");
+        let report = lines(&d);
+        assert!(!report[0].ok && !report[0].unproven(), "{report:?}");
     }
 
     #[test]
