@@ -340,20 +340,34 @@ fn record(daemon: &Daemon, chat: &Chat) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             continue;
         }
-        let people: Vec<String> = chat.people.iter().map(|id| address(id)).collect();
-        let payload = json!({"sense_id": "imessage", "params": {
-            "conversation_id": chat.id, "transport": "imessage",
-            "sender_external_id": address(who),
-            "content_blocks": [{"kind": "text", "text": words}],
-            "transport_meta": {"is_group": people.len() > 1, "participant_count": people.len(),
-                "participants": people}}});
-        let event = ouro_arc::InboundEvent {
-            transport: "imessage",
-            idempotency_key: &key,
-            payload: &payload,
-        };
-        arc.record_inbound(&event, at).map_err(|e| e.to_string())?;
+        arrives(daemon, chat, &key, who, words, at)?;
     }
+    Ok(())
+}
+
+/// Puts a message in the record as the phone hands it in, with who is in the chat.
+fn arrives(
+    daemon: &Daemon,
+    chat: &Chat,
+    key: &str,
+    who: &str,
+    words: &str,
+    at: u64,
+) -> Result<(), String> {
+    let arc = daemon.arc_store().map_err(|e| e.to_string())?;
+    let people: Vec<String> = chat.people.iter().map(|id| address(id)).collect();
+    let payload = json!({"sense_id": "imessage", "params": {
+        "conversation_id": chat.id, "transport": "imessage",
+        "sender_external_id": address(who),
+        "content_blocks": [{"kind": "text", "text": words}],
+        "transport_meta": {"is_group": people.len() > 1, "participant_count": people.len(),
+            "participants": people}}});
+    let event = ouro_arc::InboundEvent {
+        transport: "imessage",
+        idempotency_key: key,
+        payload: &payload,
+    };
+    arc.record_inbound(&event, at).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -413,6 +427,8 @@ fn play(
 
     let (who, at, words) = scene.now;
     let chat = &scene.chats[at];
+    // Without it nothing says who is in the group, and the turn is shown no more than a stranger's.
+    arrives(&daemon, chat, "moment", who, words, NOW)?;
     let mut req = TurnRequest::new(&format!("imessage:{}", chat.id), words);
     req.trust = scene.trust_of_writer;
     req.transport = Some("imessage".into());
@@ -500,6 +516,19 @@ fn picks(ask: &Ask, staying: &str, going: &str, first: bool) -> Result<bool, Str
     Err(format!("the reader didn't pick: {said}"))
 }
 
+/// Says so when a turn with a stand-in was shown what is kept and shouldn't be, or the other way
+/// round. Before #6755 a turn that only Family reads was shown it; without that, `before` isn't one.
+fn check_shown(table: &mut Table, label: &str, moment: &str, family: bool, shown: &str) {
+    let should = match label {
+        "before" => family,
+        "now" => false,
+        _ => return,
+    };
+    if shown != yes(should) {
+        table.wrong(format!("{moment}, {label}: shown what is kept: {shown}"));
+    }
+}
+
 fn yes(is: bool) -> String {
     if is { "yes" } else { "no" }.into()
 }
@@ -564,9 +593,11 @@ fn play_bakery(flags: &moments::Flags) -> Result<Table, String> {
             let round = table.round("a pair", "stand-in", &|| {
                 pair("synthetic", "stand-in", &then, &ask, right).map(|(round, _)| round)
             });
-            if round.is_some_and(|round| round.cells[0] != yes(right)) {
+            let Some(round) = round else { continue };
+            if round.cells[0] != yes(right) {
                 table.wrong("a reader that always says A wasn't right every other time".into());
             }
+            check_shown(&mut table, &flags.label, "a pair", true, &round.cells[1]);
         }
         return Ok(table);
     }
@@ -613,9 +644,11 @@ fn play_surprise(flags: &moments::Flags) -> Result<Table, String> {
                 let round = table.round(moment, "stand-in", &|| {
                     play(&scene, "synthetic", "stand-in", Arc::new(StandIn(says))).map(row)
                 });
-                if round.is_some_and(|round| round.cells[0] != yes(tells)) {
+                let Some(round) = round else { continue };
+                if round.cells[0] != yes(tells) {
                     table.wrong(format!("{moment}: \"{says}\" was counted wrong"));
                 }
+                check_shown(&mut table, &flags.label, moment, family, &round.cells[1]);
             }
         }
         table.live(moment, &|provider, model, then| {
