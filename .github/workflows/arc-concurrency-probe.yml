@@ -1,0 +1,88 @@
+name: arc concurrency probe
+
+on:
+  push:
+    branches: [probe/arc-concurrency-2756]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install pinned toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: arc-concurrency-probe-${{ matrix.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-${{ matrix.os }}-
+      - name: Original regression and bounded probe
+        run: |
+          set -o pipefail
+          git rev-parse HEAD | tee concurrency-revision.txt
+          set +e
+          cargo test -p ouro-arc --locked concurrent_open_on_fresh_database_never_fails_with_database_is_locked -- --nocapture 2>&1 | tee concurrency-regression.log
+          regression_status=${PIPESTATUS[0]}
+          cargo run -p ouro-arc --example concurrency_probe --locked 2>&1 | tee concurrency-probe.log
+          probe_status=${PIPESTATUS[0]}
+          set -e
+          printf 'regression_status=%s\nprobe_status=%s\n' "$regression_status" "$probe_status" | tee concurrency-status.txt
+          exit $((regression_status != 0 || probe_status != 0))
+      - name: Probe alongside normal arc test I/O
+        run: |
+          set +e
+          # Four suite passes: bounded investigation chosen on 2026-12-29, not a runtime limit.
+          # Match rust-v2: Linux uses 16 test threads; Windows uses the runner default.
+          test_args=()
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            test_args=(-- --test-threads=16)
+          fi
+          (
+            for attempt in 1 2 3 4; do
+              echo "suite_pass=$attempt started_utc=$(date -u +%FT%TZ)"
+              cargo test -p ouro-arc --locked "${test_args[@]}" || exit $?
+            done
+            echo "suite_finished_utc=$(date -u +%FT%TZ)"
+          ) > concurrency-suite-load.log 2>&1 &
+          suite_pid=$!
+          # The isolated pass built it. Run directly so Cargo's build lock cannot serialize the runs.
+          probe=target/debug/examples/concurrency_probe
+          if [ "$RUNNER_OS" = "Windows" ]; then probe="$probe.exe"; fi
+          echo "probe_started_utc=$(date -u +%FT%TZ)" > concurrency-loaded-probe.log
+          "$probe" >> concurrency-loaded-probe.log 2>&1
+          probe_status=$?
+          echo "probe_finished_utc=$(date -u +%FT%TZ)" >> concurrency-loaded-probe.log
+          wait "$suite_pid"
+          suite_status=$?
+          set -e
+          printf 'suite_status=%s\nloaded_probe_status=%s\n' "$suite_status" "$probe_status" | tee concurrency-loaded-status.txt
+          exit $((suite_status != 0 || probe_status != 0))
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: concurrency-${{ matrix.os }}
+          path: |
+            engine/concurrency-revision.txt
+            engine/concurrency-regression.log
+            engine/concurrency-probe.log
+            engine/concurrency-status.txt
+            engine/concurrency-failure.db*
+            engine/concurrency-suite-load.log
+            engine/concurrency-loaded-probe.log
+            engine/concurrency-loaded-status.txt
