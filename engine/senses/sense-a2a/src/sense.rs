@@ -300,6 +300,10 @@ pub(crate) const DIRECT_BEFORE_RELAY: Duration = Duration::from_secs(8);
 const TELL_AGAIN: Duration = Duration::from_secs(10);
 const TELL_AGAIN_AT_MOST: Duration = Duration::from_secs(3600);
 
+/// What a signed message says of its sender's [`A2AHandler::model_billing`]. A peer that only a relay
+/// reaches can't read the card that says it too.
+pub(crate) const MODEL_BILLING_FIELD: &str = "modelBilling";
+
 #[derive(Debug, Clone)]
 pub struct PeerEndpoint {
     pub peer_did: String,
@@ -320,7 +324,7 @@ pub struct A2AConfig {
     pub peers_file: Option<std::path::PathBuf>,
     /// The daemon's board file (see [`crate::peers::board_for`]).
     pub board_file: Option<std::path::PathBuf>,
-    /// The `agent.json` whose `senses.a2a.modelBilling` the card gives.
+    /// The `agent.json` whose `senses.a2a.modelBilling` the card and each message give.
     pub agent_file: Option<PathBuf>,
     /// The private directory for inbound files. Without it, accept text only.
     pub staging_dir: Option<std::path::PathBuf>,
@@ -377,6 +381,7 @@ pub struct A2AHandler {
     /// The address peers reach this sense at, once it serves it.
     public_url: std::sync::OnceLock<String>,
     board_file: std::sync::OnceLock<std::path::PathBuf>,
+    agent_file: std::sync::OnceLock<PathBuf>,
     peer_files: std::sync::OnceLock<PeerFiles>,
     own_handoffs: std::sync::OnceLock<Vec<KeyHandoff>>,
 }
@@ -434,6 +439,7 @@ impl A2AHandler {
             health,
             public_url: std::sync::OnceLock::new(),
             board_file: std::sync::OnceLock::new(),
+            agent_file: std::sync::OnceLock::new(),
             peer_files: std::sync::OnceLock::new(),
             own_handoffs: std::sync::OnceLock::new(),
         }
@@ -545,6 +551,25 @@ impl A2AHandler {
     /// Where the daemon leaves the board Family peers get; set once at start.
     pub fn set_board_file(&self, file: std::path::PathBuf) {
         let _ = self.board_file.set(file);
+    }
+
+    /// This agent's `agent.json`; set once at start.
+    pub fn set_agent_file(&self, file: PathBuf) {
+        let _ = self.agent_file.set(file);
+    }
+
+    /// Whether this agent's model is billed by use, as its own `agent.json` says now. Only these
+    /// words reach a peer, whatever the file holds.
+    pub(crate) fn model_billing(&self) -> &'static str {
+        let agent = (self.agent_file.get())
+            .and_then(|file| std::fs::read(file).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .unwrap_or_default();
+        match agent["senses"]["a2a"]["modelBilling"].as_str() {
+            Some("by-use") => "by-use",
+            Some("plan") => "plan",
+            _ => "unknown",
+        }
     }
 
     /// The files that say who a peer is; set once at start.
@@ -1022,6 +1047,7 @@ impl A2AHandler {
             .ok_or_else(|| not_taken(code::TERMINAL, "cannot derive peer X25519 key"))?;
         let now = now_ms();
         let mut plain = message_envelope(&self.identity.did, &p.text, now);
+        plain[MODEL_BILLING_FIELD] = json!(self.model_billing());
         // The thread is the peer's own conversation id: sending it back keeps the reply in
         // that conversation. The conversation is the peer, which it knows already.
         if let (Some(thread), Some(fields)) = (
@@ -1309,6 +1335,9 @@ impl A2ASense {
         if let Some(file) = cfg.board_file {
             handler.set_board_file(file);
         }
+        if let Some(file) = cfg.agent_file {
+            handler.set_agent_file(file);
+        }
         if let Some(files) = cfg.peer_files {
             handler.set_peer_files(files);
         }
@@ -1336,7 +1365,6 @@ impl A2ASense {
             public_url: cfg.public_url,
             rate_limit: cfg.rate_limit,
             daemon_program: cfg.daemon_program,
-            agent_file: cfg.agent_file,
             intake: Arc::clone(&intake),
         })?;
         if handler.own_handoffs().is_some() {

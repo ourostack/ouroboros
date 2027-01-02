@@ -7537,7 +7537,7 @@ impl Daemon {
         if sense == receipts::PEERS {
             lines.push(receipts::COUNT.into());
         }
-        let billing = senses::peers::billing_line(self.bundle().root(), &req.session);
+        let billing = senses::peers::billing_line(self, &req.session);
         lines.extend(billing.map(str::to_string));
         if let Some(to) = &req.reply_to {
             // The exact `send_message` arguments for a word where this turn's message was written.

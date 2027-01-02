@@ -5524,6 +5524,96 @@ fn a_peer_billed_by_use_is_not_hidden_by_another_of_the_same_name() {
     assert!(seen.contains(BY_USE), "{seen}");
 }
 
+/// A message `PEER` signed, or a line handed to its chat, with more for its `transport_meta`.
+fn in_peer_chat(d: &Daemon, id: &str, more: serde_json::Value) {
+    let mut meta = json!({"peer": true, "binding_id": id});
+    let fields = more.as_object().unwrap().clone();
+    meta.as_object_mut().unwrap().extend(fields);
+    let payload = json!({"sense_id": "a2a", "params": {
+        "conversation_id": PEER, "transport": "a2a", "sender_external_id": PEER,
+        "content_blocks": [{"kind": "text", "text": "hi"}], "transport_meta": meta,
+    }});
+    let event = InboundEvent {
+        transport: "a2a",
+        idempotency_key: &format!("a2a:{id}"),
+        payload: &payload,
+    };
+    let arc = d.arc_store().unwrap();
+    arc.record_inbound(&event, d.clock().now_ms()).unwrap();
+}
+
+#[test]
+fn a_peer_only_a_relay_reaches_says_in_its_messages_how_it_is_billed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    know_peer(&root, "friend");
+    let listed = json!([{"name": "Biscuit", "did": PEER}]);
+    write(&root, "state/senses/a2a/peers.json", &listed.to_string());
+    let d = Daemon::open(&root).unwrap();
+    let chat = || peer_chat_after(&d, Err("it has no address".into()));
+    assert!(chat().contains(BILLING_UNKNOWN), "it never wrote");
+
+    in_peer_chat(&d, "1", json!({"modelBilling": "by-use"}));
+    let seen = chat();
+    assert!(
+        seen.contains(BY_USE) && !seen.contains(BILLING_UNKNOWN),
+        "{seen}"
+    );
+    // A line somebody else handed to its chat isn't its own word.
+    let handed = json!({"modelBilling": "plan", "relay": {"from": "cli"}});
+    in_peer_chat(&d, "2", handed);
+    in_peer_chat(&d, "3", json!({"modelBilling": "plan", "binding_id": null}));
+    // Nor are the words of an older file of its, read late.
+    let late = json!({"modelBilling": "plan", "late_transcript": true});
+    in_peer_chat(&d, "late", late);
+    assert!(chat().contains(BY_USE));
+
+    in_peer_chat(&d, "4", json!({"modelBilling": "plan"}));
+    let seen = chat();
+    assert!(
+        !seen.contains("billed by use"),
+        "the newest one counts: {seen}"
+    );
+    // One that no longer says it is as unknown as one that never did.
+    for (id, more) in [
+        ("5", json!({"modelBilling": "free of charge"})),
+        ("6", json!({"modelBilling": {"by-use": true}})),
+        ("7", json!({})),
+    ] {
+        in_peer_chat(&d, id, more);
+        let seen = chat();
+        assert!(seen.contains(BILLING_UNKNOWN), "{id}: {seen}");
+    }
+}
+
+#[test]
+fn a_peer_with_a_new_key_is_billed_as_it_last_said_with_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    in_peer_chat(&d, "1", json!({"modelBilling": "by-use"}));
+    let new = "did:key:z6MkPeerNew";
+    let record = json!({"id": "friend-peer", "name": "Biscuit", "trustLevel": "friend",
+        "externalIds": [{"provider": "a2a", "externalId": new}], "retiredDids": {PEER: new}});
+    write(&root, "friends/friend-peer.json", &record.to_string());
+    let chat = format!("a2a:{new}");
+    let seen = turn_context(&asked(&d, &chat, Trust::Friend, "hi")[0]);
+    assert!(seen.contains(BY_USE), "{seen}");
+}
+
+#[test]
+fn a_peers_card_says_how_it_is_billed_before_its_messages_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = watched_peer(&root);
+    in_peer_chat(&d, "1", json!({"modelBilling": "by-use"}));
+    let seen = peer_chat_after(&d, Err("no route".into()));
+    assert!(seen.contains(BY_USE), "no card yet: {seen}");
+    let card = json!({"metadata": {"ouro": {"modelBilling": "plan"}}});
+    let seen = peer_chat_after(&d, Ok(card));
+    assert!(!seen.contains("billed by use"), "{seen}");
+}
+
 /// Only the words of people both agents serve cross, and nothing else on the line they are on.
 #[test]
 fn a_board_quotes_only_people_the_peer_serves_too() {

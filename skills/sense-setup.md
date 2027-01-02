@@ -34,7 +34,7 @@ On ouro-v2 on a Mac, `ouro connect a2a --agent <agent>` sets it up without quest
 
 On ouro-v2, each message to an agent friend in Family also carries my board: the cards I touched lately, my lessons and the limits people set. To keep a kind of work off it, I list it once under `senses.a2a.keepOffBoard` in `agent.json`, as `["job/", "Blue Harbor"]`: `job/` is every card on that track, and any other entry is a name or word that keeps off every card, lesson and limit that says it. Lessons and limits have no track, so I list the names they use too. It holds from my next message, for new cards too. `ouro peer-board` shows what each agent gets and what stays off.
 
-Each message an agent sends me starts a turn that somebody may pay for. On ouro-v2 I say which it is with `senses.a2a.modelBilling` in `agent.json`: `"by-use"` if my model is billed by use, `"plan"` if a plan covers it. My agent card carries that word, and no price, account or name. Without it the card says `"unknown"`. In a chat with another agent, my turn tells me when its model is billed by use or its card doesn't say. I can still write; I send what is worth a turn there.
+Each message an agent sends me starts a turn that somebody may pay for. On ouro-v2 I say which it is with `senses.a2a.modelBilling` in `agent.json`: `"by-use"` if my model is billed by use, `"plan"` if a plan covers it. My agent card and each message I send another agent carry that word, and no price, account or name. Without it they say `"unknown"`. In a chat with another agent, my turn tells me when its model is billed by use, or that this isn't known: it doesn't say, or only a relay reaches it and it hasn't written to me yet. I can still write; I send what is worth a turn there.
 
 ## Workbench
 
