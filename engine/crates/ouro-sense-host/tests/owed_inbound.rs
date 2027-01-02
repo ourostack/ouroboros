@@ -2506,8 +2506,13 @@ fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
         &client,
         &in_group("e1", "juno-ext", "Are we on for Thursday?"),
     );
+    // A proactive send doesn't answer a different topic.
+    d.clock.advance(1_000);
+    let mut next = in_group("e2", "juno-ext", "Which book?");
+    next.thread_id = Some("reading".into());
+    send(&d, &client, &next);
     // The agent answered by hand, outside any turn.
-    d.clock.advance(HOUR);
+    d.clock.advance(HOUR - 1_000);
     d.rig
         .host
         .send_proactive("chat", GROUP, "Yes, Thursday is on.", "hand-1")
@@ -2521,6 +2526,10 @@ fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
     assert!(d.rig.host.wait_idle(T));
     let brief = owed_turns(&seen).remove(0);
     assert!(
+        brief.contains("Which book?") && !brief.contains("Are we on for Thursday?"),
+        "{brief}"
+    );
+    assert!(
         brief.contains(
             "Since the oldest of them, you sent this chat (newest first); if that already \
              answered them, reply NO_REPLY:\n- 60 min ago: Yes, Thursday is on."
@@ -2530,7 +2539,7 @@ fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
     assert!(sent_to(&rec, GROUP).is_empty());
     assert_eq!(
         owed(&d),
-        vec![(GROUP.into(), 1)],
+        vec![(GROUP.into(), 2)],
         "a proactive send alone does not confirm which question was answered"
     );
     stop(d, client);
@@ -2643,6 +2652,101 @@ fn a_turn_says_who_wrote_the_messages_it_answers_when_that_is_several_people() {
     }
 }
 
+#[test]
+fn a_topic_answer_covers_only_the_questions_its_replay_was_shown() {
+    for (unified, swept) in [(false, false), (false, true), (true, false)] {
+        // A sweep also wakes the next unanswered topic. Only B gets an answer.
+        let (runner, seen) = model(|req| {
+            if req
+                .inbound_key
+                .as_deref()
+                .is_some_and(|k| k.ends_with(":q11"))
+            {
+                TurnReply::Text("Answer to B.".into())
+            } else {
+                TurnReply::Silent
+            }
+        });
+        let d = start_with(None, "v1", runner.clone(), T15, |cfg| {
+            if unified {
+                imessage(cfg);
+                cfg.senses[0].transports.rotate_right(1);
+            }
+        });
+        let (client, rec) = connect(
+            &d.rig.host,
+            "chat",
+            "tok-chat",
+            Capabilities {
+                threading: true,
+                ..text_caps()
+            },
+        );
+        assert!(client.wait_connected(T));
+        assert!(d.rig.host.wait_idle(T));
+        let transport = if unified { "imessage" } else { "chat-dm" };
+        let key = |n| format!("chat:{transport}:q{n}");
+        for n in 0..12 {
+            let from = if unified { KIT } else { "juno-ext" };
+            let mut p = in_group(&format!("q{n}"), from, &format!("Question {n}?"));
+            p.transport = transport.into();
+            p.thread_id = Some(if n == 10 { "a" } else { "b" }.into());
+            let k = key(n);
+            let store = &d.rig.store;
+            store
+                .record_inbound(
+                    &InboundEvent {
+                        transport,
+                        idempotency_key: &k,
+                        payload: &json!({"sense_id":"chat","key":k,"params":p}),
+                    },
+                    T15,
+                )
+                .unwrap();
+            store.begin_turn(&k, 1, T15).unwrap();
+            store.fail_turn(&k, "offline", 1).unwrap();
+        }
+        if swept {
+            *rec.refusal.lock().unwrap() =
+                Some(RpcError::new(code::INTERNAL_ERROR, "lost response"));
+        }
+        d.clock.advance(HOUR);
+        assert_eq!(d.rig.host.replay_owed("chat"), 1);
+        assert!(d.rig.host.wait_idle(T));
+        let brief = &owed_turns(&seen)[0];
+        assert_eq!(brief.contains("Question 10?"), unified, "{brief}");
+        assert!(
+            !brief.contains("Question 0?") && brief.contains("Question 11?"),
+            "{brief}"
+        );
+        if swept {
+            assert!(runner.arrived.lock().unwrap().is_empty());
+            *rec.refusal.lock().unwrap() = None;
+            d.clock.advance(60_000);
+            assert_eq!(d.rig.host.sweep_stuck_outbound(), 1);
+            assert!(d.rig.host.wait_idle(T));
+        }
+        let excluded = if unified { [0, 1] } else { [0, 10] };
+        let read: Vec<_> = (0..12)
+            .filter(|n| !excluded.contains(n))
+            .map(|n| format!("q{n}"))
+            .collect();
+        assert_eq!(*runner.arrived_read.lock().unwrap(), [Some(read)]);
+        let arrived = runner.arrived.lock().unwrap();
+        assert_eq!(arrived.len(), 1);
+        assert_eq!(arrived[0].0.message_id.as_deref(), Some("q11"));
+        drop(arrived);
+        let debt = d.rig.store.owed_inbound(0).unwrap();
+        let ids: Vec<_> = debt
+            .into_iter()
+            .flat_map(|chat| chat.messages)
+            .map(|m| m.inbound_key)
+            .collect();
+        assert_eq!(ids, excluded.map(key));
+        stop(d, client);
+    }
+}
+
 /// The agent is asked once whether to repeat a reply that may not have arrived. Resting means it
 /// judged the reply did, so no later build asks again.
 #[test]
@@ -2682,6 +2786,108 @@ fn over(d: &Daemon, ms: u64) -> usize {
 }
 
 const MINUTE: u64 = 60_000;
+
+#[test]
+fn a_failing_topic_does_not_starve_an_older_question() {
+    let (runner, seen) = model(|req| {
+        if req.text.contains("[harness: owed]") && req.session_id.ends_with("#a") {
+            TurnReply::Text("A answered.".into())
+        } else {
+            refused_outright()
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connect(
+        &d.rig.host,
+        "chat",
+        "tok-chat",
+        Capabilities {
+            threading: true,
+            ..text_caps()
+        },
+    );
+    assert!(client.wait_connected(T));
+    for topic in ["a", "b"] {
+        let mut ask = in_group(topic, "juno-ext", topic);
+        ask.thread_id = Some(topic.into());
+        send(&d, &client, &ask);
+    }
+    d.rig.store.set_flag("paused", true, T15).unwrap();
+    over(&d, 5 * MINUTE);
+    assert!(owed_turns(&seen).is_empty());
+    d.rig
+        .store
+        .set_flag("paused", false, d.clock.now_ms())
+        .unwrap();
+    over(&d, 20 * MINUTE);
+    let sent = rec.outbound.lock().unwrap();
+    let answers: Vec<_> = sent.iter().filter(|p| p.text == "A answered.").collect();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].thread_id.as_deref(), Some("a"));
+    drop(sent);
+    let debt = d.rig.store.owed_inbound(0).unwrap();
+    assert_eq!(debt[0].messages.len(), 1);
+    assert_eq!(debt[0].messages[0].inbound_key, "chat:chat-dm:b");
+    assert!(owed_turns(&seen).len() > 2);
+    stop(d, client);
+}
+
+#[test]
+fn a_confirmed_answer_judged_complete_settles_only_its_own_topic() {
+    for order in [["a", "b"], ["b", "a"]] {
+        for confirmed in [true, false] {
+            let (runner, _) = model(|req| {
+                if req.clean_context && req.session_id.ends_with("#b") {
+                    TurnReply::Silent
+                } else {
+                    refused_outright()
+                }
+            });
+            *runner.wrote_as.lock().unwrap() = Some("chat:chat-dm:b".into());
+            runner
+                .wrote
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            runner.words.lock().unwrap().confirmed = confirmed;
+            runner.words.lock().unwrap().text = "All shipped.".into();
+            let d = start(None, "v1", runner, T15);
+            let (client, _) = connected(&d);
+            for topic in order {
+                let mut ask = in_group(topic, "juno-ext", topic);
+                ask.thread_id = Some(topic.into());
+                send(&d, &client, &ask);
+            }
+            let ids = |d: &Daemon| {
+                d.rig
+                    .store
+                    .owed_inbound(0)
+                    .unwrap()
+                    .into_iter()
+                    .flat_map(|chat| chat.messages)
+                    .map(|m| m.inbound_key)
+                    .collect::<Vec<_>>()
+            };
+            let expected = order
+                .into_iter()
+                .filter(|&t| !confirmed || t == "a")
+                .map(|t| format!("chat:chat-dm:{t}"))
+                .collect::<Vec<_>>();
+            assert_eq!(ids(&d), expected, "{order:?}, confirmed={confirmed}");
+            let (runner, seen) = model(|_| TurnReply::Silent);
+            let next = start(Some(stop(d, client)), "v2", runner, T15 + HOUR);
+            let (client, _) = connected(&next);
+            over(&next, 10 * MINUTE);
+            assert_eq!(ids(&next), expected);
+            assert!(
+                !seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| confirmed && r.session_id.ends_with("#b"))
+            );
+            stop(next, client);
+        }
+    }
+}
 
 /// What stops a turn on an overloaded machine: it is given up as dead, and may be tried again.
 fn stood_still() -> TurnReply {
@@ -3604,6 +3810,11 @@ fn a_refusal_of_a_later_message_leaves_the_owed_one_owed() {
 /// stays owed and is tried again.
 #[test]
 fn a_message_a_try_wrote_about_before_it_crashed_is_still_owed() {
+    check_answer_before_crash(None);
+    check_answer_before_crash(Some("books"));
+}
+
+fn check_answer_before_crash(thread: Option<&str>) {
     let (runner, seen) = model(|req| match req.text.contains("[harness: owed]") {
         true => panic!("it crashes"),
         false => stood_still(),
@@ -3611,7 +3822,15 @@ fn a_message_a_try_wrote_about_before_it_crashed_is_still_owed() {
     let wrote = runner.clone();
     let d = start(None, "v1", runner, T15);
     let (client, _) = connected(&d);
-    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    let mut ask = in_group("e1", "juno-ext", "Thursday?");
+    if let Some(id) = thread {
+        ask.thread_id = Some(id.into());
+        *wrote.wrote_in.lock().unwrap() = Some((
+            format!("chat-dm:{GROUP}#{id}"),
+            format!("chat:{GROUP}#{id}"),
+        ));
+    }
+    send(&d, &client, &ask);
     *wrote.wrote_as.lock().unwrap() = Some("owed:v1:chat:chat-dm:e1".into());
     wrote.wrote.store(true, std::sync::atomic::Ordering::SeqCst);
     over(&d, 5 * HOUR);

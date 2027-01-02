@@ -23,6 +23,20 @@ pub struct Place<'a> {
     pub reply_to: Option<&'a str>,
 }
 
+impl Place<'_> {
+    /// Omitting an invalid topic would send the message to the main chat.
+    fn topic(&self) -> Result<Option<i64>, RpcError> {
+        let Some(id) = self.thread else {
+            return Ok(None);
+        };
+        let topic = id.parse::<i64>().ok()
+            .filter(|topic| *topic > 0 && topic.to_string() == id)
+            .ok_or_else(|| RpcError::new(code::TERMINAL,
+                "invalid Telegram topic: copy the session id from `peek_session` or use the chat id alone for the main chat"))?;
+        Ok(Some(topic))
+    }
+}
+
 /// A file to upload.
 #[derive(Debug, Clone, Copy)]
 pub struct Upload<'a> {
@@ -212,7 +226,7 @@ impl TelegramApi {
             thread,
             reply_to,
         };
-        let res = self.call("sendMessage", &text_payload(place, text, inline_keyboard))?;
+        let res = self.call("sendMessage", &text_payload(place, text, inline_keyboard)?)?;
         Ok(message_id(&res))
     }
 
@@ -225,7 +239,7 @@ impl TelegramApi {
         inline_keyboard: Option<Value>,
         within: Duration,
     ) -> Result<String, RpcError> {
-        let body = text_payload(place, text, inline_keyboard).to_string();
+        let body = text_payload(place, text, inline_keyboard)?.to_string();
         self.post(
             "sendMessage",
             "application/json",
@@ -259,7 +273,7 @@ impl TelegramApi {
             ));
         };
         text_field("chat_id", place.chat_id);
-        if let Some(topic) = place.thread.and_then(|s| s.parse::<i64>().ok()) {
+        if let Some(topic) = place.topic()? {
             text_field("message_thread_id", &topic.to_string());
         }
         if let Some(reply) = place.reply_to.and_then(|s| s.parse::<i64>().ok()) {
@@ -451,13 +465,17 @@ impl TelegramApi {
     }
 }
 
-fn text_payload(place: Place<'_>, text: &str, inline_keyboard: Option<Value>) -> Value {
+fn text_payload(
+    place: Place<'_>,
+    text: &str,
+    inline_keyboard: Option<Value>,
+) -> Result<Value, RpcError> {
     let mut payload = json!({
         "chat_id": parse_chat_id(place.chat_id),
         "text": text,
     });
     if let Some(obj) = payload.as_object_mut() {
-        if let Some(topic) = place.thread.and_then(|s| s.parse::<i64>().ok()) {
+        if let Some(topic) = place.topic()? {
             obj.insert("message_thread_id".into(), json!(topic));
         }
         if let Some(reply) = place.reply_to.and_then(|s| s.parse::<i64>().ok()) {
@@ -467,7 +485,7 @@ fn text_payload(place: Place<'_>, text: &str, inline_keyboard: Option<Value>) ->
             obj.insert("reply_markup".into(), json!({"inline_keyboard": kb}));
         }
     }
-    payload
+    Ok(payload)
 }
 
 fn message_id(result: &Value) -> String {

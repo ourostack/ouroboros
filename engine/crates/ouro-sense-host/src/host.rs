@@ -172,6 +172,26 @@ pub const RAN_MARK: &str = "\n\n[harness: before this, its turn ran ";
 const OWN_SEND: &str = "tool:send_message:";
 const ACTION_ACTION_TTL_MS: u64 = 60_000;
 
+/// A thread names a session within the chat. An inline reply names a message within it.
+#[derive(Clone, Copy)]
+pub struct Destination<'a> {
+    pub sense: &'a str,
+    pub conversation_id: &'a str,
+    pub thread_id: Option<&'a str>,
+    pub in_reply_to: Option<&'a str>,
+}
+
+impl<'a> Destination<'a> {
+    fn chat(sense: &'a str, conversation_id: &'a str, in_reply_to: Option<&'a str>) -> Self {
+        Self {
+            sense,
+            conversation_id,
+            thread_id: None,
+            in_reply_to,
+        }
+    }
+}
+
 /// Most characters of a replied-to message the turn text quotes.
 pub const QUOTE_SNIPPET_CHARS: usize = 240;
 
@@ -2073,18 +2093,25 @@ pub fn session_for_thread(
     transport: &str,
     thread: Option<&str>,
 ) -> String {
-    match thread {
-        Some(t) if !unified_threads(transport) => format!("{conversation_session}#{t}"),
-        _ => conversation_session.to_string(),
-    }
+    ouro_arc::with_thread(transport, conversation_session.to_string(), thread)
 }
 
-/// The chat itself, for asking what a turn sent there. Not `reply_to`, which leaves out a thread
-/// with a session of its own.
-fn chat_of(sense: &str, conversation_id: &str) -> ReplyTo {
+/// The approval can be in a different topic. Strip the exact chat, since its id can contain `#`.
+fn session_thread<'a>(p: &InboundParams, session: &'a str) -> Option<&'a str> {
+    session
+        .strip_prefix(&conv_key(&p.transport, &p.conversation_id))?
+        .strip_prefix('#')
+}
+
+/// Look for what was written in the original session, not the topic of a later approval.
+fn chat_of(sense: &str, p: &InboundParams, session: &str) -> ReplyTo {
+    let conversation_id = match session_thread(p, session) {
+        Some(id) if !unified_threads(&p.transport) => format!("{sense}:{}#{id}", p.conversation_id),
+        _ => p.conversation_id.clone(),
+    };
     ReplyTo {
         sense: sense.to_string(),
-        conversation_id: conversation_id.to_string(),
+        conversation_id,
         message_id: None,
         in_reply_to: None,
     }
@@ -2804,6 +2831,19 @@ impl Host {
         note_id: Option<&str>,
         urgent: bool,
     ) -> Result<SteerReceipt, SteerError> {
+        self.steer_note(transport, conversation_id, None, message, note_id, urgent)
+    }
+
+    /// A conversation's active turn can change threads before a note reaches it.
+    pub fn steer_note(
+        &self,
+        transport: &str,
+        conversation_id: &str,
+        session: Option<&str>,
+        message: &str,
+        note_id: Option<&str>,
+        urgent: bool,
+    ) -> Result<SteerReceipt, SteerError> {
         if message.trim().is_empty() {
             return Err(SteerError::Blank);
         }
@@ -2811,6 +2851,9 @@ impl Host {
         let (session_id, added) = {
             let mut convs = lock(&self.inner.convs);
             convs.running.get_mut(&ck).and_then(|conv| {
+                if session.is_some_and(|target| target != conv.turn.session_id) {
+                    return None;
+                }
                 let turn = &mut conv.turn;
                 if let Some(mailbox) = turn.open_mailbox() {
                     let added = mailbox.token.steer_note(message, note_id, urgent);
@@ -2841,10 +2884,11 @@ impl Host {
         Ok(SteerReceipt { session_id })
     }
 
-    /// Whether [`Self::relay`] has handed over the message with this `key`.
+    /// Whether a turn was given this message, as a relay or as news for the chat.
     pub fn was_handed(&self, sense_id: &str, key: &str) -> ouro_arc::Result<bool> {
-        let key = self.handed_key(sense_id, key);
-        Ok(self.inner.store.turn_attempt(&key)?.is_some())
+        let relay = self.handed_key(sense_id, key);
+        Ok(self.inner.store.turn_attempt(&relay)?.is_some()
+            || self.inner.store.job_handoff(sense_id, key)?.is_some())
     }
 
     /// The journal key of the message with this `key` once [`Self::relay`] has handed it over.
@@ -2891,14 +2935,14 @@ impl Host {
             let beside = session.strip_suffix(ouro_core::waiting::BESIDE);
             let (transport, chat) = beside.unwrap_or(session).split_once(':')?;
             let in_thread = || {
-                let (chat, thread) = chat.rsplit_once('#')?;
-                self.last_written(transport, chat, Some(thread))
+                let (chat, thread) = ouro_arc::split_thread(transport, chat);
+                self.last_written(transport, chat, Some(thread?))
             };
             self.last_written(transport, chat, None).or_else(in_thread)
         };
         let there = || {
-            let (sense, chat) = named?;
-            let person = self.last_in(sense, chat)?;
+            let (sense, address) = named?;
+            let person = self.last_in(sense, address)?;
             Some((sense.to_string(), person))
         };
         let (sense, params) = running().or_else(wrote).or_else(there)?;
@@ -2926,17 +2970,37 @@ impl Host {
         self.inner.config.binding(sense).is_some()
     }
 
-    fn last_in(&self, sense: &str, chat: &str) -> Option<InboundParams> {
+    fn last_in(&self, sense: &str, address: &str) -> Option<InboundParams> {
         let transport = self.unprompted_transport(sense);
-        self.chat_person(&transport, &self.address_now(&transport, chat))
+        let (chat, thread) = ouro_core::session::send_target_on(sense, &transport, address);
+        let chat = self.address_now(&transport, chat);
+        let (from, person) = self.last_written(&transport, &chat, thread)?;
+        (from == sense).then_some(person)
     }
 
     /// Who to tell in a chat of `sense`, when the agent knows them, as [`relay::asked`] has them:
     /// the last to write there, or whoever the chat is named after when nobody has. A call or a
     /// terminal hears only while its turn runs.
     pub fn person_in(&self, sense: &str, chat: &str) -> Option<InboundParams> {
-        let transport = self.unprompted_transport(sense);
-        let chat = self.address_now(&transport, chat);
+        self.person_for_job(Destination::chat(sense, chat, None), None)
+    }
+
+    /// The original requester owns updates in their session. A different topic has
+    /// its own sender and trust, even when its native chat ID is the same.
+    pub fn person_for_job(
+        &self,
+        to: Destination<'_>,
+        requester: Option<InboundParams>,
+    ) -> Option<InboundParams> {
+        let sense = to.sense;
+        let (transport, chat) = self.goes_to(sense, to.conversation_id);
+        let requester = requester.filter(|p| p.transport == transport && p.conversation_id == chat);
+        if requester
+            .as_ref()
+            .is_some_and(|p| unified_threads(&transport) || p.thread_id.as_deref() == to.thread_id)
+        {
+            return requester;
+        }
         let named = || {
             let sender = chat.rsplit(";-;").next()?;
             self.inner.friends.lookup(&transport, sender)?;
@@ -2944,7 +3008,7 @@ impl Host {
                 idempotency_key: String::new(),
                 transport: transport.clone(),
                 conversation_id: chat.clone(),
-                thread_id: None,
+                thread_id: to.thread_id.map(str::to_string),
                 sender_external_id: sender.into(),
                 sent_at: 0,
                 content_blocks: Vec::new(),
@@ -2952,7 +3016,18 @@ impl Host {
                 transport_meta: json!({}),
             })
         };
-        let person = self.chat_person(&transport, &chat).or_else(named)?;
+        let person = match self.last_written(&transport, &chat, to.thread_id) {
+            Some((from, person)) => (from == sense).then_some(person)?,
+            None => {
+                // A requester in main can start a new topic, but never replace its writer.
+                let mut person = requester
+                    .filter(|p| p.thread_id.is_none() && to.thread_id.is_some())
+                    .or_else(named)?;
+                person.thread_id = to.thread_id.map(str::to_string);
+                person.transport_meta["reply_to"] = Value::Null;
+                person
+            }
+        };
         let ck = conv_key(&transport, &chat);
         let running = lock(&self.inner.convs).running.contains_key(&ck);
         let hears = self.may_hear(sense, &person, Trust::Acquaintance)
@@ -3408,11 +3483,16 @@ impl Host {
             let source = store.get_scheduled_task(id).map_err(unread)?;
             source.and_then(|rec| {
                 let task = rec.body;
-                let target = task.target_conversation_id.as_deref()?.trim();
+                let (target, thread) = ouro_core::session::send_target_on(
+                    sense_id,
+                    &transport,
+                    task.target_conversation_id.as_deref()?,
+                );
                 let due = task.next_run_ms?;
                 (task.one_shot
                     && task.status == "running"
                     && task.target_sense.as_deref()?.trim() == sense_id
+                    && thread.is_none()
                     && self.address_now(&transport, target) == *conversation_id)
                     .then(|| format!("{}:{due}", handed.from))
             })
@@ -3577,10 +3657,15 @@ impl Host {
         Ok(Relayed::Handed)
     }
 
-    /// Notes that the turn running in the chat `ck` (`transport:conversation`) just wrote there
+    /// Notes that the turn running in `session` just wrote there
     /// with `send_message`: it has had its say on what it had been handed by then.
-    pub fn turn_wrote(&self, ck: &str) {
-        if let Some(conv) = lock(&self.inner.convs).running.get_mut(ck) {
+    pub fn turn_wrote(&self, session: &str) {
+        let mut convs = lock(&self.inner.convs);
+        if let Some(conv) = convs
+            .running
+            .values_mut()
+            .find(|c| c.turn.session_id == session)
+        {
             self.had_its_say(conv);
             conv.turn.written_through = conv.turn.absorbed.len();
         }
@@ -3611,10 +3696,22 @@ impl Host {
 
     /// The key of the turn that asked for the approval `turn_key` answers.
     pub fn answered_for(&self, turn_key: &str) -> Option<String> {
-        let Ok(Some(Decided::Approval(approved))) = self.decisions().decided(turn_key) else {
-            return None;
-        };
-        approved.origin.map(|asked| asked.key)
+        self.approval_origin(turn_key).map(|asked| asked.key)
+    }
+
+    fn approval_origin(&self, turn_key: &str) -> Option<ApprovalOrigin> {
+        self.approval_for(turn_key)?.origin
+    }
+
+    fn approval_for(&self, turn_key: &str) -> Option<Approved> {
+        match self.decisions().decided(turn_key) {
+            Ok(Some(Decided::Approval(approved))) => Some(approved),
+            Ok(None) => None,
+            Err(e) => {
+                self.decision_store_failed("approval_origin", &e);
+                None
+            }
+        }
     }
 
     /// A resumed session can be answering a card from another thread. Its mailbox,
@@ -3728,7 +3825,16 @@ impl Host {
         let conversation_id = &job.params.conversation_id;
         let sent = |which: &str| {
             let (since, all) = (job.params.sent_at, DEFAULT_QUERY_MAX_ROWS);
-            self.recent_sends(which, &job.params.transport, conversation_id, since, all)
+            // A hand-off addresses the main session. Recovery, unlike a hand-off,
+            // considers unanswered messages from the whole chat.
+            let thread = same_thread(&job.params.transport, None);
+            self.recent_sends(
+                &format!("{which} {thread}"),
+                &job.params.transport,
+                conversation_id,
+                since,
+                all,
+            )
         };
         let says = |sends: &[(u64, String)]| sends.iter().any(|(_, t)| handed.is_said_in(t));
         // The turn that wrote something after reading it.
@@ -3752,8 +3858,7 @@ impl Host {
                     sql_text(&job.key)
                 ),
                 &job.params.transport,
-                conversation_id,
-                handed.in_reply_to,
+                Destination::chat(&job.sense_id, conversation_id, handed.in_reply_to),
                 handed.text,
                 handed.key,
             ) {
@@ -4054,10 +4159,19 @@ impl Host {
     /// The last message someone wrote in a chat (not one the agent relayed into it): its
     /// sender is who the chat's turns answer.
     fn chat_person(&self, transport: &str, conversation_id: &str) -> Option<InboundParams> {
-        Some(self.last_written(transport, conversation_id, None)?.1)
+        let sql = format!(
+            "SELECT payload FROM inbound_journal WHERE transport = ?1 \
+             AND json_extract(payload, '$.params.conversation_id') = ?2 \
+             AND json_extract(payload, '$.params.transport_meta.{meta}') IS NULL \
+             AND idempotency_key NOT LIKE '%{ALONE}' \
+             ORDER BY seq DESC LIMIT 1",
+            meta = relay::RELAY_META,
+        );
+        let payload = self.recall_payload(&sql, &[transport, conversation_id])?;
+        serde_json::from_value(payload.get("params")?.clone()).ok()
     }
 
-    /// The last message someone wrote in a chat, or in one `thread` of it, and its sense.
+    /// The last message someone wrote in the main chat, or in one `thread` of it, and its sense.
     fn last_written(
         &self,
         transport: &str,
@@ -4068,10 +4182,11 @@ impl Host {
             "SELECT payload FROM inbound_journal WHERE transport = ?1 \
              AND json_extract(payload, '$.params.conversation_id') = ?2 \
              AND json_extract(payload, '$.params.transport_meta.{meta}') IS NULL \
-             AND (?3 = '' OR json_extract(payload, '$.params.thread_id') = ?3) \
+             AND ({unified} OR coalesce(json_extract(payload, '$.params.thread_id'), '') = ?3) \
              AND idempotency_key NOT LIKE '%{ALONE}' \
              ORDER BY seq DESC LIMIT 1",
             meta = relay::RELAY_META,
+            unified = unified_threads(transport),
         );
         let bind = [transport, conversation_id, thread.unwrap_or_default()];
         let payload = self.recall_payload(&sql, &bind)?;
@@ -5976,14 +6091,17 @@ impl Host {
             return self.hold_stranger(job, ck, unchecked.map(|e| e.message));
         }
         let session_id = session_of(ck, p);
+        let address = self.reply_to(job, &session_id);
         let mut ctx = Ctx {
             began: Some(began),
             origin: ApprovalOrigin {
                 key: job.key.clone(),
                 place: Some(Place {
                     thread: reply_target(p).filter(|_| p.transport_meta[APART_META] != true),
-                    under: (self.reply_to(job, &session_id)).and_then(|to| to.in_reply_to),
+                    message_id: address.as_ref().and_then(|to| to.message_id.clone()),
+                    under: address.and_then(|to| to.in_reply_to),
                 }),
+                continuations: Vec::new(),
                 friend_id: sender.friend_id.clone(),
                 trust: sender.effective,
             },
@@ -6396,6 +6514,10 @@ impl Host {
         }
         if owed::is_owed_replay(&ctx.job.key) {
             // The turn that answers the chat's owed messages: nothing of its own to classify.
+            if let Some(approved) = self.approval_for(ouro_arc::answers(&ctx.job.key)) {
+                ctx.sender.effective = approved.trust(ctx.sender.effective);
+                self.answer_asked(ctx, &ck, &approved);
+            }
             let owed = match self.owed_to_answer(p, &ctx.job.key) {
                 Ok(owed) => owed,
                 Err(e) => {
@@ -6823,18 +6945,17 @@ impl Host {
     /// The same for the turn as a whole. One that goes on after an approval still answers what it
     /// was asked, so it goes where that was asked, wherever the yes was written.
     fn turn_reply_to(&self, ctx: &Ctx<'_>, session_id: &str) -> Option<ReplyTo> {
-        let to = self.reply_to(ctx.job, session_id)?;
-        Some(ReplyTo {
-            in_reply_to: match &ctx.origin.place {
-                Some(place) => place.under.clone(),
-                None => to.in_reply_to,
-            },
-            ..to
-        })
+        let mut to = self.reply_to(ctx.job, session_id)?;
+        if let Some(place) = &ctx.origin.place {
+            to.message_id.clone_from(&place.message_id);
+            to.in_reply_to.clone_from(&place.under);
+        }
+        Some(to)
     }
 
     /// From here on the turn answers what the approval was asked for, where that was asked.
     fn answer_asked(&self, ctx: &mut Ctx<'_>, ck: &str, approved: &Approved) {
+        ctx.session_id.clone_from(&approved.session_id);
         let Some(origin) = &approved.origin else {
             return;
         };
@@ -6852,9 +6973,24 @@ impl Host {
         self.turn_reply_to(ctx, &ctx.session_id)?.in_reply_to
     }
 
+    fn answer_thread(&self, ctx: &Ctx<'_>) -> Option<String> {
+        let p = &ctx.job.params;
+        if ctx.origin.key == ctx.job.key || unified_threads(&p.transport) {
+            return p.thread_id.clone();
+        }
+        session_thread(p, &ctx.session_id)
+            .filter(|_| ctx.link.capabilities.threading)
+            .map(str::to_string)
+    }
+
     /// The same as [`Self::reply_to`] for the message `p` that came in through `sense`.
     fn address(&self, sense: &str, p: &InboundParams, session_id: &str) -> Option<ReplyTo> {
-        let sent_to = conv_key(&self.unprompted_transport(sense), &p.conversation_id);
+        let transport = self.unprompted_transport(sense);
+        let thread = session_thread(p, session_id).filter(|_| !unified_threads(&transport));
+        if thread.is_some() && !self.supports_threads(sense) {
+            return None;
+        }
+        let sent_to = ouro_arc::chat_session(&transport, &p.conversation_id, thread);
         let message_id = [NEWEST_META, "message_id"]
             .iter()
             .find_map(|key| p.transport_meta.get(*key).and_then(id_text));
@@ -6867,7 +7003,10 @@ impl Host {
         let under = message_id.clone().or(brought);
         (session_id == sent_to).then(|| ReplyTo {
             sense: sense.into(),
-            conversation_id: p.conversation_id.clone(),
+            conversation_id: match thread {
+                Some(_) => ouro_arc::chat_session(sense, &p.conversation_id, thread),
+                None => p.conversation_id.clone(),
+            },
             in_reply_to: under.filter(|_| threaded),
             message_id,
         })
@@ -7247,6 +7386,10 @@ impl Host {
         {
             return true;
         }
+        // A tool send has already returned. Text still has to reach the sense.
+        if ctx.recovering && ctx.origin.key != ctx.job.key && reply == TurnReply::Sent {
+            self.note_shown(&ctx.job.key, &ctx.owed);
+        }
         match reply {
             TurnReply::Deferred => {
                 if let Err(error) = self
@@ -7459,7 +7602,7 @@ impl Host {
                     // judged in `recover`.
                     let arrived = || {
                         let mut own = self.written(ctx);
-                        own.retain(|w| w.by == ctx.origin.key);
+                        own.retain(|w| w.by == ctx.job.key);
                         !own.is_empty() && own.iter().all(|w| w.confirmed)
                     };
                     if owed::is_owed_replay(&ctx.job.key) && !ctx.recovering && !arrived() {
@@ -7493,9 +7636,11 @@ impl Host {
                     let text = ctx.job.refusal_line(self.now(), None);
                     return self.deliver(ctx, OutboundKind::Message, None, &text, None);
                 }
+                // Recovery judges the earlier send in `recover`; it must keep the model's
+                // decision to rest instead of treating that send as a fresh answer.
                 let answers = lock(&self.inner.direct_answers)
                     .iter()
-                    .filter(|answer| answer.chat == ck && answer.owns_answer())
+                    .filter(|answer| !ctx.recovering && answer.chat == ck && answer.owns_answer())
                     .cloned()
                     .collect::<Vec<_>>();
                 for answer in answers {
@@ -7738,19 +7883,58 @@ impl Host {
 
     /// Whether the turn wrote to the chat it answers, with `send_message`, before it failed.
     fn wrote_here(&self, ctx: &Ctx<'_>) -> bool {
-        // After an approval, what the turn sends is kept under the turn that asked for it.
-        let (session, key, job) = (&ctx.session_id, &ctx.origin.key, ctx.job);
-        let to = chat_of(&job.sense_id, &job.params.conversation_id);
+        self.wrote_in(&ctx.session_id, &ctx.origin, ctx.job)
+            .unwrap_or_else(|error| {
+                self.alert("delivery_check_failed", &ctx.job.key, &error);
+                false
+            })
+    }
+
+    /// An approval may arrive in the main chat for a turn that opened in a thread.
+    fn wrote_in(&self, session: &str, origin: &ApprovalOrigin, job: &Job) -> Result<bool, String> {
+        let Some((transport, chat)) = session.split_once(':') else {
+            return Ok(false);
+        };
+        let p = &job.params;
+        if transport != p.transport
+            || (chat != p.conversation_id && session_thread(p, session).is_none())
+        {
+            return Ok(false);
+        }
+        let to = chat_of(&job.sense_id, p, session);
         let runner = &self.inner.runner;
-        runner.already_sent(session, key, &to).unwrap_or(false)
+        for key in std::iter::once(&origin.key).chain(&origin.continuations) {
+            if key != &job.key && runner.already_sent(session, key, &to)? {
+                return Ok(true);
+            }
+        }
+        runner.already_sent(session, &job.key, &to)
     }
 
     /// What this turn, and every other try at the message it answers, sent to its chat with
     /// `send_message`, oldest first.
     fn written(&self, ctx: &Ctx<'_>) -> Vec<Wrote> {
-        let (job, message) = (ctx.job, ouro_arc::answers(&ctx.origin.key));
-        let to = chat_of(&job.sense_id, &job.params.conversation_id);
-        self.inner.runner.wrote(&ctx.session_id, message, &to)
+        let to = chat_of(&ctx.job.sense_id, &ctx.job.params, &ctx.session_id);
+        self.written_in(&ctx.session_id, &to, &ctx.job.key, Some(&ctx.origin))
+    }
+
+    fn written_in(
+        &self,
+        session: &str,
+        to: &ReplyTo,
+        turn: &str,
+        origin: Option<&ApprovalOrigin>,
+    ) -> Vec<Wrote> {
+        let mut messages = std::collections::HashSet::new();
+        origin
+            .into_iter()
+            .flat_map(|o| std::iter::once(&o.key).chain(&o.continuations))
+            .map(String::as_str)
+            .chain([turn])
+            .map(ouro_arc::answers)
+            .filter(|message| messages.insert(*message))
+            .flat_map(|message| self.inner.runner.wrote(session, message, to))
+            .collect()
     }
 
     /// What the failed turn was asked, given as `asked`, and what else it read, each on its own: a
@@ -7819,14 +8003,18 @@ impl Host {
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
-        ctx.owes(&earlier);
+        if ctx.origin.key != ctx.job.key {
+            ctx.owed = owed::quoted_whole(&earlier, false);
+        } else {
+            ctx.owes(&earlier);
+            self.note_shown(&ctx.job.key, &owed::quoted_whole(&earlier, false));
+        }
         // All it read is from the one person whose message it opened with.
         ctx.also_answers.extend(self.read_by_turn(&ck));
         let mut shown: Vec<String> = owed::quoted_whole(&earlier, false)
             .iter()
             .map(|m| m.inbound_key.clone())
             .collect();
-        self.note_shown(&ctx.job.key, &owed::quoted_whole(&earlier, false));
         let earlier_quote = (!earlier.is_empty()).then(|| self.quote_owed(&earlier, false));
         let (asked, others) = self.recovery_messages(ctx, &ck, asked);
         // A quote that was cut may have lost the question, so what it is of stays owed, even when the
@@ -7915,7 +8103,7 @@ impl Host {
         let own = after.get(written.len()..).unwrap_or_default();
         let wrote_now = !own.is_empty() && own.iter().all(|w| w.confirmed);
         let quiet = ctx.rested && !ctx.wrote && !ctx.echoed;
-        ctx.wrote |= wrote_before;
+        ctx.wrote |= wrote_before && (ctx.origin.key == ctx.job.key || ctx.sent == 0);
         // Silence settles nothing when what it was shown may not have arrived, when it saw only the
         // start of the message, or while something older is owed there, which would settle with it.
         let silence = quiet && wrote_before && arrived && own_whole && !self.owes_older(ctx);
@@ -8359,7 +8547,7 @@ impl Host {
             transport: p.transport.clone(),
             conversation_id: owner_conversation,
             // Where an ordinary answer to the message would go.
-            thread_id: p.thread_id.clone().filter(|_| own_chat),
+            thread_id: self.answer_thread(ctx).filter(|_| own_chat),
             in_reply_to: own_chat.then(|| self.answer_under(ctx)).flatten(),
             kind: OutboundKind::Message,
             stream_id: None,
@@ -8367,7 +8555,7 @@ impl Host {
             composed_ui: None,
             attachments: Vec::new(),
         };
-        let delivered = self.deliver_params(ctx.link, &params, None, !answering);
+        let delivered = self.deliver_params(ctx.link, &params, None, !answering, None);
         if delivered {
             self.note_line(&chat, &key, &params.text);
         }
@@ -8744,6 +8932,7 @@ impl Host {
                 Some(ApprovalOrigin {
                     key: key.into(),
                     place: None,
+                    continuations: Vec::new(),
                     friend_id: None,
                     trust: Trust::Stranger,
                 })
@@ -9074,20 +9263,11 @@ impl Host {
                 return Some(false);
             }
         };
-        let already_sent = match self.reply_to(ctx.job, &approved.session_id) {
-            None => false,
-            Some(to) => {
-                match self
-                    .inner
-                    .runner
-                    .already_sent(&approved.session_id, &ctx.origin.key, &to)
-                {
-                    Ok(sent) => sent,
-                    Err(error) => {
-                        self.alert("refusal_delivery_unreadable", &ctx.job.key, &error);
-                        return Some(false);
-                    }
-                }
+        let already_sent = match self.wrote_in(&approved.session_id, &ctx.origin, ctx.job) {
+            Ok(sent) => sent,
+            Err(error) => {
+                self.alert("refusal_delivery_unreadable", &ctx.job.key, &error);
+                return Some(false);
             }
         };
         // Its mailbox may never have opened in this attempt, and then nothing has decided this.
@@ -9278,6 +9458,9 @@ impl Host {
         disposition: Option<ResumedDisposition>,
     ) -> bool {
         ctx.sender.effective = approved.trust(ctx.sender.effective);
+        if ctx.job.key != ctx.origin.key && !ctx.origin.continuations.contains(&ctx.job.key) {
+            ctx.origin.continuations.push(ctx.job.key.clone());
+        }
         let note = carry_on_note(approved, disposition);
         self.run_model(ctx, ck, &approved.session_id, note, Vec::new())
     }
@@ -9902,7 +10085,7 @@ impl Host {
             idempotency_key: key.into(),
             transport: p.transport.clone(),
             conversation_id: p.conversation_id.clone(),
-            thread_id: p.thread_id.clone(),
+            thread_id: self.answer_thread(ctx),
             in_reply_to,
             kind,
             stream_id,
@@ -10097,7 +10280,14 @@ impl Host {
         approval: Option<ApprovalIdentity>,
     ) -> bool {
         let params = self.outbound_params(ctx, key, kind, stream_id, text, ui);
-        self.deliver_params(ctx.link, &params, approval, false)
+        let read = (ctx.recovering
+            && ctx.origin.key != ctx.job.key
+            && !ctx.owed.is_empty()
+            && approval.is_none()
+            && key.starts_with("out:")
+            && !hosts_words(text))
+        .then(|| (ctx.job.key.as_str(), ctx.owed.as_slice(), self.now()));
+        self.deliver_params(ctx.link, &params, approval, false, read)
     }
 
     /// A pause stops the write when it is `unprompted`.
@@ -10107,6 +10297,7 @@ impl Host {
         params: &OutboundParams,
         approval: Option<ApprovalIdentity>,
         unprompted: bool,
+        read: Option<(&str, &[OwedMessage], u64)>,
     ) -> bool {
         // A sense that restarted during the turn is on a new connection, whether or not the host
         // has closed the old one yet. It is looked up before the row is journaled, so a
@@ -10211,7 +10402,7 @@ impl Host {
         // `side_effect_journal` row in ONE SQLite `IMMEDIATE` transaction. Any payload
         // kind/identity conflict against a pre-existing write-once row (whether incoming is
         // `Approval` OR `NonApproval`) fails closed without modifying the journal or sending.
-        let outcome = store.begin_side_effect_with_payload(
+        let outcome = store.begin_with_recovery_read(
             &SideEffectAttempt {
                 idempotency_key: key,
                 action: method::OUTBOUND,
@@ -10224,6 +10415,7 @@ impl Host {
                 .as_ref()
                 .map(|ident| (ident.checkpoint_id.as_str(), ident.digest.as_str())),
             self.now(),
+            read,
         );
         drop(booking);
         match outcome {
@@ -10777,19 +10969,36 @@ impl Host {
         if telling::line_of(&p) == Some(params.text.as_str()) {
             return;
         }
-        let session = session_of(&conv_key(&p.transport, &p.conversation_id), &p);
-        if let Some(to) = self.address(sense_id, &p, &session) {
-            let read = self.read_by(turn, answered);
+        let session = ouro_arc::chat_session(
+            &params.transport,
+            &params.conversation_id,
+            params.thread_id.as_deref(),
+        );
+        if let Some(mut to) = self.address(sense_id, &p, &session) {
+            // The decision owns the read set, but the question owns the address.
+            if let Some(place) = self
+                .approval_origin(ouro_arc::answers(turn))
+                .and_then(|origin| origin.place)
+            {
+                to.message_id = place.message_id;
+            }
+            to.in_reply_to.clone_from(&params.in_reply_to);
+            let read = self.read_by(turn, answered, &params.idempotency_key);
             let group = self.group_in(&p);
             self.told_arrived(&to, group.as_ref(), &params.text, receipt, read.as_deref());
         }
     }
 
     /// The messages that `turn`, answering `answered`, had read, when its chat has had others.
-    pub(crate) fn read_by(&self, turn: &str, answered: &str) -> Option<Vec<String>> {
+    fn read_by(&self, turn: &str, answered: &str, confirmed: &str) -> Option<Vec<String>> {
         let since = self.now().saturating_sub(OWED_WINDOW_MS);
-        let read = self.inner.store.read_by_answer(turn, answered, since);
-        read.unwrap_or_default()
+        self.inner
+            .store
+            .read_by_delivery(turn, answered, since, Some(confirmed))
+            .unwrap_or_else(|error| {
+                self.alert("delivery_read_failed", confirmed, &error.to_string());
+                Some(Vec::new())
+            })
     }
 
     /// Tells the runner that `text`, a turn's own words, reached `to` with `receipt`, and which
@@ -10850,7 +11059,7 @@ impl Host {
                 in_reply_to: params.in_reply_to.clone().filter(|_| !misplaced),
                 ..params.clone()
             };
-            return self.deliver_params(link, &whole, None, is_word_to_owner(key));
+            return self.deliver_params(link, &whole, None, is_word_to_owner(key), None);
         }
         if says_something || !params.attachments.is_empty() {
             let sure = refusal.code != code::UNCONFIRMED;
@@ -11146,14 +11355,11 @@ impl Host {
         attachments: &[OutboundMedia],
         idempotency_key: &str,
     ) -> Result<(String, bool), String> {
-        self.send_proactive_with_receipt_in_chat(
-            sense_id,
-            conversation_id,
-            in_reply_to,
+        self.send_proactive_to(
+            Destination::chat(sense_id, conversation_id, in_reply_to),
             text,
             attachments,
             idempotency_key,
-            None,
         )
     }
 
@@ -11170,14 +11376,37 @@ impl Host {
         idempotency_key: &str,
         sender_chat: Option<&str>,
     ) -> Result<(String, bool), String> {
-        let (link, params) = self.prepare_proactive(
-            sense_id,
-            conversation_id,
-            in_reply_to,
+        self.send_proactive_to_in_chat(
+            Destination::chat(sense_id, conversation_id, in_reply_to),
             text,
             attachments,
             idempotency_key,
-        )?;
+            sender_chat,
+        )
+    }
+
+    /// Send to the named thread when the connected sense can reach it. The journal records
+    /// the actual destination, including a main-chat fallback, for history and retries.
+    pub fn send_proactive_to(
+        &self,
+        to: Destination<'_>,
+        text: &str,
+        attachments: &[OutboundMedia],
+        idempotency_key: &str,
+    ) -> Result<(String, bool), String> {
+        self.send_proactive_to_in_chat(to, text, attachments, idempotency_key, None)
+    }
+
+    /// The named destination, retaining the originating chat's A2A status binding.
+    pub fn send_proactive_to_in_chat(
+        &self,
+        to: Destination<'_>,
+        text: &str,
+        attachments: &[OutboundMedia],
+        idempotency_key: &str,
+        sender_chat: Option<&str>,
+    ) -> Result<(String, bool), String> {
+        let (link, params) = self.prepare_proactive_to(to, text, attachments, idempotency_key)?;
         let sent = self.send_unprompted(
             &link,
             &params,
@@ -11208,15 +11437,19 @@ impl Host {
         Ok(delivered)
     }
 
-    fn prepare_proactive(
+    fn prepare_proactive_to(
         &self,
-        sense_id: &str,
-        conversation_id: &str,
-        in_reply_to: Option<&str>,
+        to: Destination<'_>,
         text: &str,
         attachments: &[OutboundMedia],
         idempotency_key: &str,
     ) -> Result<(Arc<SenseLink>, OutboundParams), String> {
+        let Destination {
+            sense: sense_id,
+            conversation_id,
+            thread_id,
+            in_reply_to,
+        } = to;
         if sense_id.trim().is_empty() {
             return Err("sense_id must not be empty".into());
         }
@@ -11255,6 +11488,10 @@ impl Host {
         let link = self
             .link_for(sense_id)
             .map_err(|error| refused(error.to_string()))?;
+        let named_thread = thread_id.is_some();
+        let requested_thread = thread_id
+            .filter(|_| link.capabilities.threading)
+            .map(str::to_string);
         if !attachments.is_empty() && !link.capabilities.media_upload {
             return Err(refused(format!(
                 "sense `{sense_id}` can't send attachments; send the text alone or use a sense that can"
@@ -11275,11 +11512,11 @@ impl Host {
                     .and_then(|send| send.thread_id.clone())
             })
             .flatten();
-        let thread_id = if attachments.is_empty() {
-            saved_thread.unwrap_or(thread_id)
+        let thread_id = saved_thread.unwrap_or(if named_thread {
+            requested_thread
         } else {
             thread_id
-        };
+        });
         let mut params = OutboundParams {
             meta: SenseLink::blank_meta(),
             idempotency_key: idempotency_key.into(),
@@ -11323,15 +11560,38 @@ impl Host {
         text: &str,
         idempotency_key: &str,
     ) -> Option<(String, u64)> {
-        let transport = self.unprompted_transport(sense_id);
-        self.sent_since(
-            &self.now().saturating_sub(REPEAT_WINDOW_MS).to_string(),
-            &transport,
-            &self.address_now(&transport, conversation_id),
-            in_reply_to,
+        self.sent_already_to(
+            Destination::chat(sense_id, conversation_id, in_reply_to),
             text,
             idempotency_key,
         )
+    }
+
+    /// A repeat in one thread is not a repeat in another, or in the main chat.
+    pub fn sent_already_to(
+        &self,
+        to: Destination<'_>,
+        text: &str,
+        idempotency_key: &str,
+    ) -> Option<(String, u64)> {
+        let transport = self.unprompted_transport(to.sense);
+        let thread_id = to.thread_id.filter(|_| self.supports_threads(to.sense));
+        self.sent_since(
+            &self.now().saturating_sub(REPEAT_WINDOW_MS).to_string(),
+            &transport,
+            Destination {
+                conversation_id: &self.address_now(&transport, to.conversation_id),
+                thread_id,
+                ..to
+            },
+            text,
+            idempotency_key,
+        )
+    }
+
+    pub fn supports_threads(&self, sense: &str) -> bool {
+        self.link_for(sense)
+            .is_ok_and(|link| link.capabilities.threading)
     }
 
     /// As [`Self::sent_already`], from the time the SQL expression `since` gives.
@@ -11339,16 +11599,24 @@ impl Host {
         &self,
         since: &str,
         transport: &str,
-        conversation_id: &str,
-        in_reply_to: Option<&str>,
+        to: Destination<'_>,
         text: &str,
         idempotency_key: &str,
     ) -> Option<(String, u64)> {
+        let conversation_id = to.conversation_id;
         let text = text.split(RAN_MARK).next().unwrap_or_default().trim();
-        let answers = in_reply_to.unwrap_or_default();
-        if [transport, conversation_id, answers, text, idempotency_key]
-            .iter()
-            .any(|v| v.contains('\0'))
+        let answers = to.in_reply_to.unwrap_or_default();
+        let thread = to.thread_id.unwrap_or_default();
+        if [
+            transport,
+            conversation_id,
+            thread,
+            answers,
+            text,
+            idempotency_key,
+        ]
+        .iter()
+        .any(|v| v.contains('\0'))
         {
             return None;
         }
@@ -11367,6 +11635,7 @@ impl Host {
              AND j.idempotency_key <> {key} AND j.attempted_at_ms >= {since} \
              AND json_extract(p.payload, '$.transport') = {transport} \
              AND json_extract(p.payload, '$.conversation_id') IN ({conversations}) \
+             {thread} \
              AND coalesce(json_extract(p.payload, '$.in_reply_to'), '') = {answers} \
              AND (trim(json_extract(p.payload, '$.text'), ' ' || char(9, 10, 13)) = {text} \
              OR instr(json_extract(p.payload, '$.text'), {marked}) = 1) \
@@ -11375,6 +11644,7 @@ impl Host {
             key = sql_text(idempotency_key),
             transport = sql_text(transport),
             conversations = conversations.join(", "),
+            thread = same_thread(transport, to.thread_id),
             answers = sql_text(answers),
             text = sql_text(text),
             marked = sql_text(&format!("{text}{RAN_MARK}")),
@@ -11414,7 +11684,9 @@ impl Host {
             meta: SenseLink::blank_meta(),
             idempotency_key: key.clone(),
             transport: self.unprompted_transport(&to.sense),
-            conversation_id: to.conversation_id.clone(),
+            conversation_id: ouro_core::session::send_target(&to.sense, &to.conversation_id)
+                .0
+                .into(),
             target_external_id: target.into(),
             name: name.into(),
         };
@@ -11545,7 +11817,7 @@ impl Host {
 
     /// The transport a message the agent sends unprompted through `sense_id` goes out on: the
     /// first its binding names.
-    fn unprompted_transport(&self, sense_id: &str) -> String {
+    pub fn unprompted_transport(&self, sense_id: &str) -> String {
         self.inner
             .config
             .binding(sense_id)
@@ -11724,7 +11996,12 @@ impl Host {
         }
         let attempt = match outcome {
             SideEffectWithPayloadOutcome::Existing { record, .. } => {
-                if let Some(receipt) = record.receipt {
+                let receipt = if imessage {
+                    record.receipt.clone()
+                } else {
+                    store.returned_receipt(&record).map_err(|e| e.to_string())?
+                };
+                if let Some(receipt) = receipt {
                     return Ok(PeerDelivery::Delivered {
                         message_id: receipt_message_id(&receipt, idempotency_key),
                         replayed: true,
@@ -14500,6 +14777,15 @@ fn is_typed_approval_reply(text: &str) -> bool {
 /// conversation's session and the model is told which message it replies to.
 fn unified_threads(transport: &str) -> bool {
     ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&transport)
+}
+
+/// A send to a different session must not settle a hand-off or suppress a repeat here.
+fn same_thread(transport: &str, thread: Option<&str>) -> String {
+    if unified_threads(transport) {
+        return String::new();
+    }
+    let id = sql_text(thread.unwrap_or_default());
+    format!("AND coalesce(json_extract(p.payload, '$.thread_id'), '') = {id}")
 }
 
 /// The message an inline reply answers, as the sense reported it or the host recalled it.
