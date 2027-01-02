@@ -54,6 +54,12 @@ pub fn status_from_composed(reply: Result<Value, String>) -> (Value, Option<Valu
             .filter(|status| status["status"].is_string())
             .cloned()
             .ok_or_else(|| "status view has no status observation".to_string())?;
+        if !view["tree"]["component"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+        {
+            return Err("status reply has no composed tree".to_string());
+        }
         Ok((status, Some(view)))
     }) {
         Ok(observation) => observation,

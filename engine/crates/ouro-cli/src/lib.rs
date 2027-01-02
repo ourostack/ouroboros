@@ -6534,7 +6534,7 @@ fn execute_for_bundle(
                                 .map(|error| (part, error.to_owned()))
                         })
                         .collect();
-                    if !failed_reads.is_empty() {
+                    if !failed_reads.is_empty() && ouro_arc::ReadBudget::stopped().is_some() {
                         let mut parts = data["state"]["unread"]
                             .as_array()
                             .cloned()
@@ -6591,6 +6591,9 @@ fn execute_for_bundle(
                     }
                     if let Some(why) = data["recent_turn_failures"]["error"].as_str() {
                         lines.push(format!("  recent turn failures unreadable: {why}"));
+                    }
+                    if let Some(why) = data["last_inbound_error"].as_str() {
+                        lines.push(format!("  last inbound time unreadable: {why}"));
                     }
                     if let Some(line) = interruption_line(&data) {
                         lines.push(line);

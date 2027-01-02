@@ -13,3 +13,5 @@ MCP uses that one observation for its text, raw fields and view. Viewing a store
 The status action keeps the same partial observation and uncertain outcome when its projection stops. Genuine projection errors remain visible alongside the already measured status instead of discarding those values.
 
 The final doctor projection and CLI self-healing reads also retain a partial canonical answer when a later read fails, so the headline, measured values, view and action outcome agree. Doctor names unread habits instead of treating them as checked.
+
+Genuine late SQL failures keep their established CLI readiness and exit behavior, while a failed last-inbound-time read is named in both JSON and text. MCP rejects a combined status reply that has no composed tree.

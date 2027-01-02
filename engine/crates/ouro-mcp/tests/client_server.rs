@@ -546,6 +546,10 @@ fn invalid_composed_status_is_not_a_successful_observation() {
         Err("synthetic connection failure".to_string()),
         Ok(json!({})),
         Ok(json!({"structuredContent": {"ouro": {"data": {}}}})),
+        Ok(json!({"structuredContent": {"ouro": {"data": {"status": "ready", "ready": true}}}})),
+        Ok(json!({"structuredContent": {"ouro": {
+            "data": {"status": "ready", "ready": true}, "tree": {"component": null}
+        }}})),
     ] {
         let (status, view) = ouro_mcp::status_from_composed(reply);
         assert_eq!(status["ready"], false);

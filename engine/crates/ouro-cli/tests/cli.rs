@@ -1182,6 +1182,49 @@ fn a_real_database_error_in_the_work_counts_does_not_fail_status() {
 }
 
 #[test]
+fn a_genuine_last_inbound_error_is_named_without_discarding_measured_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    store
+        .put_record(ouro_arc::KIND_CARES, "synthetic", &json!({}))
+        .unwrap();
+    drop(store);
+    rusqlite::Connection::open(ouro_arc::bundle_db_path(&root))
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE inbound_journal RENAME COLUMN received_at_ms TO synthetic_unread_time",
+        )
+        .unwrap();
+    let out = call(&["status", "--bundle", root.to_str().unwrap(), "--json"]);
+    let answer = json_of(&out);
+    let data = &answer["data"];
+    assert_eq!(out.exit, EXIT_DONE, "{answer}");
+    assert_eq!(data["ready"], true, "{answer}");
+    assert_eq!(
+        data["state"]["records"][ouro_arc::KIND_CARES],
+        1,
+        "{answer}"
+    );
+    assert!(data.get("last_inbound_ms").is_none(), "{answer}");
+    assert!(
+        data["last_inbound_error"]
+            .as_str()
+            .unwrap()
+            .contains("received_at_ms"),
+        "{answer}"
+    );
+    let text = call(&["status", "--bundle", root.to_str().unwrap()]);
+    assert_eq!(text.exit, EXIT_DONE, "{}", text.stdout);
+    assert!(
+        text.stdout.contains("last inbound time unreadable"),
+        "{}",
+        text.stdout
+    );
+    assert!(text.stdout.contains("received_at_ms"), "{}", text.stdout);
+}
+
+#[test]
 fn status_that_ran_out_of_time_keeps_what_memory_knows_and_names_the_rest() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), "synthetic");

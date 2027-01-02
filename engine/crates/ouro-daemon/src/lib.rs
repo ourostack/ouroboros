@@ -4731,13 +4731,18 @@ impl Daemon {
         })?;
         let running_jobs = unread.ask("running_jobs", &store, 0, ArcStore::running_job_count)?;
         // When a person last messaged the agent (null: nobody has), left out when unreadable.
+        let mut last_inbound_error = None;
         let last_inbound = unread.ask(
             "last_inbound_ms",
             &store,
             Some(Value::Null),
             |arc| match arc.last_person_inbound_ms() {
                 Err(stopped @ ouro_arc::ArcError::ReadStopped { .. }) => Err(stopped),
-                read => Ok(read.ok().map(|at| json!(at))),
+                Ok(at) => Ok(Some(json!(at))),
+                Err(error) => {
+                    last_inbound_error = Some(error.to_string());
+                    Ok(None)
+                }
             },
         )?;
         let paused = unread.ask("paused", &store, false, |arc| arc.flag(PAUSE_CONTROL_FLAG))?;
@@ -4866,6 +4871,9 @@ impl Daemon {
         }
         if let Some(at) = last_inbound.flatten() {
             status["last_inbound_ms"] = at;
+        }
+        if let Some(error) = last_inbound_error {
+            status["last_inbound_error"] = json!(error);
         }
         self.add_last_interruption(&mut status);
         #[cfg(windows)]
@@ -5006,15 +5014,18 @@ impl Daemon {
             None
         };
 
-        let habits = self.report_store().and_then(|store| match store {
-            Some(arc) => Ok(Some(heart::scheduler::check_habits(
-                self,
-                &arc,
-                status,
-                self.clock.now_ms(),
-            )?)),
-            None => Ok(None),
-        });
+        let (store, habits) = match self.report_store() {
+            Ok(store) => {
+                let habits = store
+                    .as_ref()
+                    .map(|arc| {
+                        heart::scheduler::check_habits(self, arc, status, self.clock.now_ms())
+                    })
+                    .transpose();
+                (store, habits)
+            }
+            Err(error) => (None, Err(error)),
+        };
         let mut read_error = None;
         let (cannot_run, heartbeat) = match habits {
             Ok(Some(found)) => found,
@@ -5054,6 +5065,31 @@ impl Daemon {
                 ));
             }
         }
+        let tasks = store
+            .as_ref()
+            .map(|arc| arc.list_scheduled_tasks())
+            .transpose();
+        let mut tasks = match tasks {
+            Ok(Some(tasks)) => tasks,
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                let why = format!("guest_tasks: {error}");
+                read_error = Some(match read_error {
+                    Some(before) => format!("{before}; {why}"),
+                    None => why,
+                });
+                checks.push(json!({"check": "guest_tasks_read", "ok": false}));
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "guest_tasks_unreadable",
+                    format!("Could not read the guest tasks: {error}"),
+                    RepairActor::AgentRunnable,
+                    "Check the bundle database and run doctor again",
+                ));
+                Vec::new()
+            }
+        };
+        tasks.retain(heart::scheduler::will_run_as_guest);
         let ok = checks.iter().all(|c| c["ok"] == json!(true));
         let mut out = json!({
             "ok": ok,
@@ -5081,9 +5117,6 @@ impl Daemon {
         if let Some(health) = imessage_health_json {
             out["imessage_health"] = health;
         }
-        let tasks = store.and_then(|arc| arc.list_scheduled_tasks().ok());
-        let mut tasks = tasks.unwrap_or_default();
-        tasks.retain(heart::scheduler::will_run_as_guest);
         if !tasks.is_empty() {
             out["guest_tasks"] = tasks.into_iter().map(|t| t.id).collect();
         }

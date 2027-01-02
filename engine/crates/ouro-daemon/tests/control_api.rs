@@ -419,7 +419,11 @@ fn composed_status_does_not_migrate_an_uninitialized_daemon_store() {
 
 #[test]
 fn a_genuine_projection_failure_keeps_measured_status_and_its_error() {
-    for kind in [ouro_arc::KIND_OBLIGATIONS, ouro_arc::KIND_HABITS] {
+    for kind in [
+        ouro_arc::KIND_OBLIGATIONS,
+        ouro_arc::KIND_HABITS,
+        ouro_arc::KIND_SCHEDULED_TASKS,
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let root = synthetic_bundle(dir.path());
         let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
@@ -537,6 +541,7 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
         (ouro_arc::KIND_OBLIGATIONS, true),
         ("runtime_blobs", true),
         (ouro_arc::KIND_HABITS, true),
+        (ouro_arc::KIND_SCHEDULED_TASKS, true),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = synthetic_bundle(dir.path());
@@ -555,6 +560,11 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
         if kind == ouro_arc::KIND_HABITS {
             store
                 .put_record(ouro_arc::KIND_HABITS, "synthetic-habit", &json!({}))
+                .unwrap();
+        }
+        if kind == ouro_arc::KIND_SCHEDULED_TASKS {
+            store
+                .put_record(ouro_arc::KIND_SCHEDULED_TASKS, "synthetic-task", &json!({}))
                 .unwrap();
         }
         store
@@ -610,7 +620,7 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
         assert_ready_or_read_deadline(status);
         let part = if kind == "runtime_blobs" {
             "composed_ui.conversations".to_string()
-        } else if kind == ouro_arc::KIND_HABITS {
+        } else if kind == ouro_arc::KIND_HABITS || kind == ouro_arc::KIND_SCHEDULED_TASKS {
             "composed_ui.doctor".to_string()
         } else if projection_only {
             "composed_ui.obligations".to_string()
