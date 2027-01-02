@@ -28,7 +28,7 @@ def plain(t): return " ".join(t.split())
 
 
 def pile(cases):
-    of, dice, noise = json.loads((HERE / "noise.json").read_text()), Dice(30_303), set()
+    of, dice, noise = json.loads((HERE / "noise-2.json").read_text()), Dice(30_303), set()
     while len(noise) < 20_000:
         line, rest = "", dice.pick(of["templates"])
         while "{" in rest:
@@ -152,7 +152,7 @@ def main():
     work = Path(os.environ["RUNNER_TEMP"]) / "trial"
     work.mkdir()
     version = ouro(binary, work, "--version").stdout.strip()
-    cases = json.loads((HERE / "cases.json").read_text())["cases"]
+    cases = json.loads((HERE / "cases-2.json").read_text())["cases"]
     days = pile(cases)
     base = make(binary, work / "base", target, days)
     chosen = cases if not only else cases[:: max(1, len(cases) // only)][:only]

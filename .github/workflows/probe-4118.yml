@@ -11,11 +11,10 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 3
       matrix:
         include:
-          - { label: with, tag: v2-2.0.1200, model: sonnet, count: 3, no_reader: "1" }
-          - { label: without, tag: v2-2.0.523, model: sonnet, count: 3 }
+          - { label: with, tag: v2-2.0.1460, model: sonnet, count: 3, no_reader: "1" }
     steps:
       - uses: actions/checkout@v6
         with:
@@ -65,13 +64,12 @@ jobs:
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 3
       matrix:
         include:
-          - { label: with, tag: v2-2.0.1200, model: sonnet, count: 0, no_reader: "1" }
-          - { label: with, tag: v2-2.0.1200, model: opus, count: 0 }
-          - { label: with, tag: v2-2.0.1200, model: gpt, count: 0 }
-          - { label: without, tag: v2-2.0.523, model: sonnet, count: 0 }
+          - { label: with, tag: v2-2.0.1460, model: sonnet, count: 0, no_reader: "1" }
+          - { label: with, tag: v2-2.0.1460, model: opus, count: 0 }
+          - { label: with, tag: v2-2.0.1460, model: gpt, count: 0 }
     steps:
       - uses: actions/checkout@v6
         with:
