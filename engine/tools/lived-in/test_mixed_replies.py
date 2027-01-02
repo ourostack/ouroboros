@@ -262,6 +262,21 @@ class MixedMomentTests(unittest.TestCase):
         self.assertEqual(outcome(plain, [], [], True), "missing")
         self.assertEqual(outcome(plain, [["top", "A"], ["top", "B"]], [], True), "duplicated")
 
+    def test_shared_cause_answers_are_graded_by_place_since_each_may_name_both(self):
+        messages = cases()["shared_burst_thread_plain"][1]
+        clock = "The kitchen clock is on standard time. The oven has the same problem."
+        oven = "Same cause: the oven clock is on standard time."
+        for events, verdict in (
+            ([["a", clock], ["top", oven]], "ok"),
+            ([["top", oven], ["clock-original", clock]], "ok"),
+            ([["a", clock], ["b", oven]], "misplaced"),  # starts a thread on the ordinary message
+            ([["top", clock], ["top", oven]], "misplaced"),
+            ([["a", oven], ["top", "The kitchen clock is on standard time."]], "swapped"),
+            ([["top", clock]], "missing"),
+            ([["a", clock], ["top", oven], ["top", oven]], "duplicated"),
+        ):
+            self.assertEqual(outcome(messages, events, [], shared=True), verdict, events)
+
     def test_live_request_keeps_messages_and_send_schemas_without_other_actions(self):
         send = {"type": "function", "function": {"name": "send_message",
                                                "parameters": {"in_reply_to": "unchanged"}}}
