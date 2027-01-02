@@ -483,7 +483,7 @@ impl ModelExecutor for CountingModel {
     }
 }
 
-struct Danger(Arc<AtomicUsize>);
+pub(crate) struct Danger(pub(crate) Arc<AtomicUsize>);
 
 impl ToolExecutor for Danger {
     fn descriptors(&self) -> Vec<ToolDescriptor> {

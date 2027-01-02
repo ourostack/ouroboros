@@ -4,8 +4,9 @@
 use crate::one_being::{
     CallsFirst, Recording, bundle, delivered, impressions, inbound, limit, turn_context, write,
 };
+use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{ContentBlock, ManualClock, Trust};
-use ouro_daemon::{Daemon, TurnRequest};
+use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -428,12 +429,105 @@ fn the_tools_that_read_other_chats_leave_a_held_one_out() {
         let seen = answer(&home, who, "peek_session", input);
         assert_eq!(seen.contains("hello"), sees, "{who}: {seen}");
         // Whether or not anything is left out, it says that something may be.
+        let seen = answer(&home, who, "peek_session", json!({}));
         assert!(seen.contains("aren't shown"), "{who}: {seen}");
     }
     // A held entry on top doesn't hide the one below it.
     let input = json!({"limit": 1, "until": "2026-12-20T14:30:01.500Z"});
     let seen = answer(&home, "Pia", "peek_session", input);
     assert!(seen.contains("hello"), "{seen}");
+}
+
+#[test]
+fn a_held_session_answers_as_one_that_does_not_exist() {
+    let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+    let peek = |input: Value| answer(&home, "Pia", "peek_session", input);
+    let held = peek(json!({"session": "imessage:chat-Mum"}));
+    let none = peek(json!({"session": "imessage:chat-Zoe"}));
+    assert_eq!(held, none.replace("chat-Zoe", "chat-Mum"));
+    assert!(!none.contains("Mum"), "{none}");
+
+    // Nor do a message's id or the time of one tell of it.
+    let all = answer(
+        &home,
+        "Kit",
+        "peek_session",
+        json!({"session": "imessage:chat-Mum"}),
+    );
+    let all: Value = serde_json::from_str(&all).unwrap();
+    let id = all["newest_first"][0]["id"].as_str().unwrap();
+    for field in ["message", "since", "until"] {
+        let held = peek(json!({field: id}));
+        let none = peek(json!({field: "nope.9.0"}));
+        assert_eq!(held.replace(id, "nope.9.0"), none);
+    }
+}
+
+#[test]
+fn a_habit_or_a_job_asked_for_in_a_held_chat_is_not_listed() {
+    let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+    let arc = home.d.arc_store().unwrap();
+    for (who, what) in [("Mum", "balloon-check"), ("Kit", "oven-check")] {
+        let origin = json!({"kind": "requested", "by": format!("friend-{who}"),
+            "chat": format!("imessage:chat-{who}"), "at_ms": T1430});
+        let habit = json!({"id": what, "body": format!("Do the {what}"),
+            "frontmatter": {"title": what, "cadence": "1d", "status": "active",
+                "habit_origin": origin.to_string()}});
+        arc.put_record("habits", what, &habit).unwrap();
+    }
+    // An older record says only which session made it.
+    job_for(&home, "check-in", None);
+    let mut task = arc.get_scheduled_task("check-in").unwrap().unwrap().body;
+    task.id = "hall-key".into();
+    task.created_by_session = Some("imessage:chat-Mum".into());
+    arc.create_scheduled_task(&task).unwrap();
+
+    for (who, sees) in [("Kit", true), ("Pia", false)] {
+        let listed = answer(&home, who, "list_scheduled_tasks", json!({}));
+        let looked = answer(&home, who, "look_up", json!({"query": "check"}));
+        for seen in [&listed, &looked] {
+            assert!(seen.contains("oven-check"), "{who}: {seen}");
+            assert_eq!(seen.contains("balloon-check"), sees, "{who}: {seen}");
+        }
+        assert_eq!(listed.contains("hall-key"), sees, "{who}: {listed}");
+        for id in ["balloon-check", "hall-key"] {
+            let seen = answer(&home, who, "list_scheduled_tasks", json!({"id": id}));
+            assert_eq!(!seen.contains("found"), sees, "{who}: {seen}");
+        }
+    }
+}
+
+#[test]
+fn an_approved_turn_after_a_restart_is_shown_nothing_kept() {
+    let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+    let root = home.d.bundle().root().to_path_buf();
+    drop(home.d);
+    let start = || {
+        let asks = crate::boot::Danger(Arc::default());
+        let d = Daemon::open(&root).unwrap().with_tools(Box::new(asks));
+        d.with_clock(home.clock.clone())
+    };
+    let d = start();
+    let mut req = TurnRequest::new("cli:main", r#"/tool wire_money {"amount":5}"#);
+    req.trust = Trust::Family;
+    req.friend_id = Some("friend-Pia".into());
+    let waits = d.run_turn(&req, &SyntheticModel).unwrap();
+    let approval = waits.approval.unwrap();
+    drop(d);
+
+    let d = start();
+    let answer = ApprovalAnswer {
+        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+        digest: approval["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    req.friend_id = None;
+    let model = Recording(Mutex::new(Vec::new()));
+    d.resume(&req, &answer, &model).unwrap();
+    let seen = format!("{:?}", model.0.into_inner().unwrap()[0]);
+    assert!(!seen.contains(SECRET) && !seen.contains(LIMIT), "{seen}");
+    assert!(seen.contains("here you aren't shown"), "{seen}");
 }
 
 #[test]

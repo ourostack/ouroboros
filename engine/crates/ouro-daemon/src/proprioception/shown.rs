@@ -14,14 +14,17 @@
 use super::limits::{Limit, is_over, stated};
 use super::now_board::sender_of;
 use super::steering::Steering;
+use crate::heart::copies::from_abroad;
 use crate::heart::hand_off::{job_in, of};
 use crate::sense_bridge::transport_in;
-use ouro_arc::{ArcStore, KIND_SCHEDULED_TASKS, Moment, Place, parse_iso8601_utc_ms};
+use ouro_arc::{
+    ArcStore, KIND_HABITS, KIND_SCHEDULED_TASKS, Moment, Place, ScheduledTask, parse_iso8601_utc_ms,
+};
 use ouro_core::exec::ToolContext;
 use ouro_core::waiting::BESIDE;
 use ouro_mind::now::Piece;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
-use ouro_sense_host::identity::{GroupChat, group_chat};
+use ouro_sense_host::identity::{GroupChat, Participant, group_chat};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -31,6 +34,10 @@ use std::path::Path;
 const ALWAYS_SAID: &str = "here you aren't shown what somebody asked you to keep from a person who \
      reads this chat, nor whether anybody did. This line is in every Family chat except one \
      known to be only your owner's, so it says nothing of this one";
+
+/// The field of a call to another of the agent's machines that says who reads what it answers.
+/// Empty for the owner alone.
+pub(crate) const READ_BY: &str = "read_by";
 
 /// Who reads a turn's chat, and what is kept from them.
 #[derive(Debug, Clone, Default)]
@@ -131,6 +138,7 @@ fn plain(chat: &str) -> String {
 
 /// The chat `session` works for: its own, or the one a job or a habit was asked for in.
 fn chat_behind(arc: &ArcStore, session: &str) -> Option<String> {
+    let session = from_abroad(session).unwrap_or(session);
     let session = session.split("/sub-").next().unwrap_or(session);
     let session = session.strip_suffix(BESIDE).unwrap_or(session);
     match arc.source_for_session(session, None).ok()?.place {
@@ -181,6 +189,8 @@ impl Shown {
         if let Some(read) = (here.as_deref()).and_then(|chat| readers_of(arc, root, chat, now_ms)) {
             readers.add(read);
         }
+        // Somebody reads along, and nothing says who.
+        readers.and_others |= group.is_some() && here.is_some() && readers.nobody();
         let writes_to = writes_to(arc, root, session);
         for chat in &writes_to {
             let read = readers_of(arc, root, chat, now_ms);
@@ -246,7 +256,22 @@ impl Shown {
         let turn = (0..ctx.subagent_depth).fold(ctx.session_id.as_str(), |turn, _| {
             turn.rsplit_once('/').map_or(turn, |(parent, _)| parent)
         });
-        let (friend, group) = steering.map(|s| s.readers(turn)).unwrap_or_default();
+        let (friend, mut group) = steering.map(|s| s.readers(turn)).unwrap_or_default();
+        if let Some(who) = steering.and_then(|s| s.read_by(turn)) {
+            if who.is_empty() {
+                return Self::default();
+            }
+            let participants = who.into_iter().map(|handle| Participant {
+                handle,
+                ..Participant::default()
+            });
+            group = Some(GroupChat {
+                participants: participants.collect(),
+                ..GroupChat::default()
+            });
+        } else if from_abroad(turn).is_some() {
+            group = group.or_else(|| Some(GroupChat::default()));
+        }
         Self::to(arc, root, turn, friend.as_deref(), group.as_ref(), now_ms)
     }
 
@@ -276,13 +301,19 @@ impl Shown {
             || chat_behind(arc, session).is_none_or(|chat| !self.chats.contains(&chat))
     }
 
-    /// Whether the job `id`, and what it asks, may be shown here.
-    pub(crate) fn task(&self, arc: &ArcStore, id: &str) -> bool {
+    /// Whether `task`, and what it asks, may be shown here.
+    pub(crate) fn task(&self, arc: &ArcStore, task: &ScheduledTask) -> bool {
         self.chats.is_empty()
-            || match arc.record_source(KIND_SCHEDULED_TASKS, id) {
-                Ok(source) => self.place(&source.place),
-                Err(_) => false,
-            }
+            || arc
+                .record_source(KIND_SCHEDULED_TASKS, &task.id)
+                .is_ok_and(|source| self.place(&source.place))
+                && (task.created_by_session.as_deref()).is_none_or(|by| self.session(arc, by))
+    }
+
+    /// Whom this is for, as another of the agent's machines is told it ([`READ_BY`]). `None` when
+    /// some of them aren't known, which that machine then takes it for.
+    pub(crate) fn read_by(&self) -> Option<&BTreeSet<String>> {
+        (!self.readers.and_others).then_some(&self.readers.who)
     }
 
     /// Whether the `kind` record `id` may be shown here: where it was saved from is kept beside it
@@ -303,11 +334,14 @@ impl Shown {
         let named = ["session", "session_id", "created_by_session"]
             .iter()
             .filter_map(|field| body[field].as_str().map(str::to_owned));
+        // A habit's own record says which chat it was asked for in.
+        let habit = (kind == KIND_HABITS).then(|| format!("habit:{id}"));
         arc.record_source(kind, id)
             .is_ok_and(|source| self.place(&source.place))
             && asked
                 .into_iter()
                 .chain(named)
+                .chain(habit)
                 .all(|s| self.session(arc, &s))
     }
 

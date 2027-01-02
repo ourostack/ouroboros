@@ -30,6 +30,8 @@ pub struct Steering {
     /// Who each session's turn last said it answers and who reads along. Chats in a terminal or a
     /// developer tool have no journal that says so.
     readers: Mutex<HashMap<String, SaidReaders>>,
+    /// Who reads what this machine answers another's session, as that one said.
+    read_by: Mutex<HashMap<String, Vec<String>>>,
     /// The tools each live turn ran up to its last finished step.
     ran: Mutex<HashMap<String, Vec<TurnTools>>>,
     /// The message each live turn answers, by [`Turn::id`]: a look runs on a token of its own, and
@@ -57,6 +59,7 @@ impl Steering {
             read: Mutex::new(HashMap::new()),
             resumed: Mutex::new(HashMap::new()),
             readers: Mutex::new(HashMap::new()),
+            read_by: Mutex::new(HashMap::new()),
             ran: Mutex::new(HashMap::new()),
             asked: Mutex::new(HashMap::new()),
         }
@@ -145,6 +148,28 @@ impl Steering {
             let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
             readers.insert(session.into(), said);
         }
+    }
+
+    /// Notes that somebody reads `session`, unless it is known who: an approved turn that goes on
+    /// after a restart doesn't say.
+    pub(crate) fn note_a_reader(&self, session: &str) {
+        let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        let somebody = || (None, Some(GroupChat::default()));
+        readers.entry(session.into()).or_insert_with(somebody);
+    }
+
+    /// Notes `who` reads the answer to another machine's `session`, or that it didn't say.
+    pub(crate) fn note_read_by(&self, session: &str, who: Option<Vec<String>>) {
+        let mut read_by = self.read_by.lock().unwrap_or_else(PoisonError::into_inner);
+        match who {
+            Some(who) => read_by.insert(session.into(), who),
+            None => read_by.remove(session),
+        };
+    }
+
+    pub(crate) fn read_by(&self, session: &str) -> Option<Vec<String>> {
+        let read_by = self.read_by.lock().unwrap_or_else(PoisonError::into_inner);
+        read_by.get(session).cloned()
     }
 
     pub(crate) fn readers(&self, session: &str) -> SaidReaders {
