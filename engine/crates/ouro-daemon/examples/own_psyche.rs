@@ -217,6 +217,11 @@ impl ModelExecutor for StandIn {
         let answered = (r.messages.last()).is_some_and(|m| m.content.iter().any(results));
         let asked = texts.find_map(|m| Some(m.text()).filter(|t| !t.is_empty()));
         let asked = asked.unwrap_or_default();
+        // The comparison also builds on the version before second looks existed.
+        if !answered && asked.contains("[Your turn here is over. Read once more what ") {
+            let rest = ContentBlock::tool_use("rest", "rest", json!({"reason":"already answered"}));
+            return Ok(stream(Some(rest), ""));
+        }
         let holds = |tool: &str| r.tools.iter().any(|t| t.name == tool);
         // The job's result comes back to the chat as a turn, whose own words are the answer. In
         // the version before, it wakes a turn elsewhere, told where to send the answer.

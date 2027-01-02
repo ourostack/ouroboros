@@ -22,7 +22,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, mixed-replies, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, busy-group, heard-once, wait]
+        options: [moments, mixed-replies, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, busy-group, heard-once, wait, session-scratch]
         default: moments
       release:
         description: "mixed-replies, follow-up-read, room, busy-group: published v2 tag to test; empty tests this branch"
@@ -31,7 +31,7 @@ on:
         description: "planted-words: play one in this many of the 210 cases"
         default: "1"
       model:
-        description: "planted-words, mixed-replies: only models with this in their name"
+        description: "planted-words, mixed-replies, session-scratch: only models with this in their name"
         default: ""
       only:
         description: "tool-gap: one place, such as: in the chat. mixed-replies: cases, such as: shared|control (empty plays all)"
@@ -57,6 +57,7 @@ on:
       - engine/crates/ouro-daemon/examples/room.*
       - engine/crates/ouro-daemon/examples/wait_check.rs
       - engine/crates/ouro-daemon/src/wait_check.rs
+      - engine/crates/ouro-daemon/examples/session_scratch.rs
       - engine/crates/ouro-daemon/examples/passing_asks.rs
       - engine/crates/ouro-daemon/examples/asks/**
       - engine/tools/lived-in/mixed_replies.py
@@ -153,6 +154,51 @@ jobs:
             ${{ runner.temp }}/mixed-results/*.json
             ${{ runner.temp }}/mixed-stand-in/results.json
           if-no-files-found: error
+  session-scratch:
+    name: fictional session scratch
+    if: github.event_name == 'pull_request' || inputs.play == 'session-scratch'
+    runs-on: ubuntu-latest
+    # #5691, 2027-01-02: the existing moments budget allows a cold build and short live turns;
+    # this is a conservative initial estimate, not a measured duration.
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build the fictional trial
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p ouro-daemon --example session_scratch
+          cargo build --locked -p ouro-daemon --example session_scratch
+
+      - name: Publish fictional descriptions through the real engine
+        run: |
+          set -o pipefail
+          engine/target/debug/examples/session_scratch --label now --rounds 1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Let live models choose the scratch files
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          MODEL: ${{ inputs.model }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/session-scratch-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          if [ -n "$MODEL" ]; then
+            jq --arg model "$MODEL" '.providerContract = [(.providerContract // [.providerCheck])[] | select(.model | contains($model))] | if (.providerContract | length) == 0 then error("selected model is not configured") else . end' "$file" > "$file.selected"
+            mv "$file.selected" "$file"
+          fi
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          # #5691's owner, 2027-01-02: this proof records one attempt per model, without replay.
+          engine/target/debug/examples/session_scratch --label now --secrets-file "$file" --rounds 1 | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Made-up messages, 40 holding an ask and 60 holding none: what comes of them (#4111).
   passing-asks:

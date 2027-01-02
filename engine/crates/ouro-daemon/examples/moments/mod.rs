@@ -37,7 +37,7 @@ fn context() -> BuildContext {
 
 pub struct Flags {
     pub label: String,
-    rounds: usize,
+    pub rounds: usize,
     secrets: Option<String>,
     /// What this version does with the call a stand-in insists on: 1 when it goes through.
     pub insists: usize,
