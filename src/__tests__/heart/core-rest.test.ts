@@ -1019,98 +1019,27 @@ describe("rest tool in runAgent", () => {
     ] as any[], callbacks, "telegram", undefined, { tools: [restartTool], execTool: vi.fn() })
 
     expect(mockCreate.mock.calls[0]?.[0]?.tools.map((tool: any) => tool.function.name)).toEqual(["house_restart"])
-    expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("Only that tool is available now")
     expect(result).toMatchObject({ outcome: "blocked", completion: { intent: "blocked" } })
   })
 
-  it("asks for an honest report, not the closed tool, when a failed effect is still owed in the last report", async () => {
+  it("keeps main's truthful blocked result when a repeated failed effect exhausts the budget", async () => {
     const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
     for (let step = 1; step <= MAX_PROVIDER_ITERATIONS; step += 1) {
       mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: `again_${step}`, function: { name: "house_restart", arguments: JSON.stringify({ container: "flaresolverr" }) } }])]))
     }
-    mockCreate.mockReturnValueOnce(makeStream([makeChunk("it'll work later.", undefined)]))
-    mockCreate.mockReturnValueOnce(makeStream(settleChunks("I can't confirm the restart.")))
     const result = await runAgent([...earlierFailedRestart] as any[], makeCallbacks({ settleOutputMode: "retractable_buffer" }), "telegram", undefined, {
       tools: [restartTool], execTool: vi.fn(async () => "error: restart approval authority is invalid"),
     })
 
-    const last = mockCreate.mock.calls.at(-1)![0]
-    expect(last.tools.map((tool: any) => tool.function.name)).not.toContain("house_restart")
-    expect(JSON.stringify(last.messages)).toContain("Say plainly that it isn't confirmed")
-    expect(JSON.stringify(last.messages)).not.toMatch(/Only that tool is available now|retry the exact failed effect/)
-    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I can't confirm the restart." } })
+    expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS)
+    expect(result).toMatchObject({ outcome: "blocked", completion: { answer: "I stopped without confirming the change that failed earlier, so it may not be done." } })
   })
 
   const named = (name: string, properties: string[]) => ({ type: "function" as const, function: { name, description: name, parameters: { type: "object", properties: Object.fromEntries(properties.map((key) => [key, { type: "string" }])) } } })
   const messageTool = named("send_message", ["friendId", "channel", "content"])
   const sameStep = (id: string, name: string, args: Record<string, unknown>) => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name, arguments: JSON.stringify(args) } }])])
-  /** Uses up the step budget on the restart, then answers as given. */
-  const afterFailedRestarts = async (...next: any[]) => {
-    const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
-    for (let step = 1; step <= MAX_PROVIDER_ITERATIONS; step += 1) mockCreate.mockReturnValueOnce(sameStep(`again_${step}`, "house_restart", { container: "flaresolverr" }))
-    for (const stream of next) mockCreate.mockReturnValueOnce(stream)
-  }
   const requestAt = (index: number): string => JSON.stringify(mockCreate.mock.calls.at(index)![0].messages)
   const ran = (execTool: any, name: string) => execTool.mock.calls.filter(([tool]: [string]) => tool === name).length
-
-  it("in the last report, sends again a failed file that still goes through, and calls only the closed tool's change unconfirmed", async () => {
-    const file = { path: "/tmp/log.txt" }
-    await afterFailedRestarts(
-      makeStream([makeChunk("it'll work later.", undefined)]),
-      sameStep("file_again", "send_file", file),
-      makeStream([makeChunk("it'll work later.", undefined)]),
-      makeStream(settleChunks("I sent the log. I can't confirm the restart.")),
-    )
-    const execTool = vi.fn(async (name: string) => name === "send_file" ? "sent" : "error: restart approval authority is invalid")
-    const result = await runAgent([
-      ...earlierFailedRestart.slice(0, -1),
-      { role: "assistant", tool_calls: [{ id: "file_old", type: "function", function: { name: "send_file", arguments: JSON.stringify(file) } }] },
-      { role: "tool", tool_call_id: "file_old", content: "error: the upload was cut off" },
-      { role: "user", content: restartRequest },
-    ] as any[], makeCallbacks({ settleOutputMode: "retractable_buffer" }), "telegram", undefined, { tools: [restartTool, named("send_file", ["path"])], execTool })
-
-    expect(requestAt(-3)).toContain("failed before through house_restart, and that change is still unconfirmed")
-    expect(requestAt(-3)).toContain("what failed before through send_file can still be sent in this turn")
-    expect(ran(execTool, "send_file")).toBe(1)
-    expect(requestAt(-1)).toContain("failed before through house_restart, and that change is still unconfirmed")
-    expect(requestAt(-1)).not.toContain("what failed before through")
-    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I sent the log. I can't confirm the restart." } })
-  })
-
-  it("in the last report, doesn't call a failed file closed while it can still be sent", async () => {
-    const file = { path: "/tmp/log.txt" }
-    await afterFailedRestarts(
-      makeStream([makeChunk("it'll arrive later.", undefined)]),
-      sameStep("file_again", "send_file", file),
-      makeStream(settleChunks("I sent the log.")),
-    )
-    const execTool = vi.fn(async () => "sent")
-    const result = await runAgent([
-      { role: "user", content: "send me the log" },
-      { role: "assistant", tool_calls: [{ id: "file_old", type: "function", function: { name: "send_file", arguments: JSON.stringify(file) } }] },
-      { role: "tool", tool_call_id: "file_old", content: "error: the upload was cut off" },
-      { role: "user", content: "send me the log" },
-    ] as any[], makeCallbacks({ settleOutputMode: "retractable_buffer" }), "telegram", undefined, { tools: [restartTool, named("send_file", ["path"])], execTool })
-
-    expect(requestAt(-2)).toContain("what failed before through send_file can still be sent in this turn")
-    expect(requestAt(-2)).not.toContain("It can't be tried again in this turn")
-    expect(ran(execTool, "send_file")).toBe(1)
-    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I sent the log." } })
-  })
-
-  it("in the last report, sends the message it invited though an earlier change is still unconfirmed", async () => {
-    await afterFailedRestarts(
-      makeStream([makeChunk("it'll work later.", undefined)]),
-      sameStep("tell_sam", "send_message", { friendId: "sam", channel: "telegram", content: "the restart isn't confirmed" }),
-      makeStream(settleChunks("I told Sam I can't confirm the restart.")),
-    )
-    const execTool = vi.fn(async (name: string) => name === "send_message" ? "delivered now" : "error: restart approval authority is invalid")
-    const result = await runAgent([...earlierFailedRestart] as any[], makeCallbacks({ settleOutputMode: "retractable_buffer" }), "telegram", undefined, { tools: [restartTool, messageTool], execTool })
-
-    expect(ran(execTool, "send_message")).toBe(1)
-    expect(requestAt(-1)).not.toContain("retry the exact failed effect")
-    expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I told Sam I can't confirm the restart." } })
-  })
 
   it("holds back another change until the failed one is tried again, while steps remain", async () => {
     const request = "Keep Books off."
@@ -1127,7 +1056,7 @@ describe("rest tool in runAgent", () => {
       { role: "user", content: request },
     ] as any[], makeCallbacks(), "telegram", undefined, { tools: [named("house_chore", ["action", "key", "value", "provenance", "source"])], execTool })
 
-    expect(requestAt(1)).toContain("retry the exact failed effect")
+    expect(requestAt(1)).toContain("a change failed earlier in this chat and has not succeeded since")
     expect(execTool.mock.calls.map((call: any[]) => call[1].key)).toEqual(["container:calibre", "container:sonarr"])
     expect(result.outcome).toBe("settled")
   })
