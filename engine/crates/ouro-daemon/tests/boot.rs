@@ -2802,7 +2802,7 @@ fn a_chat_that_streams_is_told_its_text_is_seen_as_written_and_others_are_not() 
     assert_eq!(before_calls, as_written);
     let saved_first = told("only a record_feedback you're asked for goes first");
     assert_eq!(saved_first, as_written);
-    let once = told("after the calls write only what's new");
+    let once = told("after the calls write only what's new, first any answer they don't have yet");
     assert_eq!(once, as_written);
     // Where nothing shows until the reply is whole, what is written behind an answer delays it
     // (#6584).
