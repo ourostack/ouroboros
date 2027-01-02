@@ -1,0 +1,1 @@
+The disposable two-engine rollback regression now also checks marked-bad recovery before and after database migration, including unchanged builds, saved work, hold and release mark when an older engine cannot read the database.
