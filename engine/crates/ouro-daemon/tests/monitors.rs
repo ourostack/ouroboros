@@ -821,6 +821,89 @@ fn a_stop_keeps_only_its_own_five_watch_decisions_and_asks_once_after_go_ahead()
     );
 }
 
+/// "Stop everything" in chat doesn't turn the agent-wide pause on, so no go-ahead turns it off.
+#[test]
+fn a_stop_said_in_chat_stays_on_the_board_until_go_ahead_and_is_asked_about_once_after_half_a_day()
+{
+    const HALF_A_DAY: u64 = 12 * 60 * 60_000;
+    let w = world();
+    let mut ids = Vec::new();
+    for title in [
+        "Questions from people",
+        "Build results",
+        "Separate approval",
+    ] {
+        let (reply, failed) = w.call(
+            "schedule_task",
+            json!({"title":title,"prompt":title,"on_event":format!("^{title}"),
+                "expires_in_minutes":5_000}),
+        );
+        assert!(!failed, "{reply}");
+        ids.push(reply["watch_id"].as_str().unwrap().to_string());
+    }
+    let (reply, failed) = w.call(
+        "tune_watch",
+        json!({"id":ids[2],"status":"paused",
+            "pause_reason":"Separate approval","pause_until":"permanent"}),
+    );
+    assert!(!failed, "{reply}");
+    let stop = json!({"ids":ids,"status":"paused","pause_reason":"The person said stop",
+        "pause_until":"go_ahead"});
+    for review_at in ["2020-01-01T00:00:00Z", "tomorrow"] {
+        let mut bad = stop.clone();
+        bad["review_at"] = json!(review_at);
+        let (reply, failed) = w.call("tune_watch", bad);
+        assert!(
+            failed && reply.to_string().contains("`review_at` must be"),
+            "{reply}"
+        );
+    }
+    let (reply, failed) = w.call("tune_watch", stop);
+    assert!(!failed, "{reply}");
+    assert_eq!(reply["changed_ids"], json!(&ids[..2]));
+    let board = || {
+        let mut request = TurnRequest::new("the-chat", "Go on with everything.");
+        request.trust = Trust::Family;
+        let seen = Arc::new(Prompts::default());
+        w.daemon.run_turn_arc(&request, seen.clone()).unwrap();
+        let board = seen.context.lock().unwrap().clone();
+        let lines = board.lines().filter(|l| l.contains("paused watches:"));
+        lines.map(str::to_string).collect::<Vec<_>>()
+    };
+    let lines = board();
+    let stopped = |l: &&String| l.contains("The person said stop");
+    let line = lines.iter().find(stopped).unwrap();
+    assert!(
+        line.contains("until the person's go-ahead") && line.contains("tune_watch"),
+        "{line}"
+    );
+    let other = lines.iter().find(|l| !stopped(l)).unwrap();
+    assert!(!other.contains("go-ahead"), "{other}");
+
+    let reviews = || {
+        w.scheduler.tick();
+        w.scheduler.tick();
+        let mut all = w.model.all();
+        all.retain(|p| p.contains("Review the watches paused for"));
+        all
+    };
+    w.clock.advance(HALF_A_DAY - 60_000);
+    assert!(reviews().is_empty());
+    w.clock.advance(60_000);
+    let asked = reviews();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains(&ids[0]) && asked[0].contains(&ids[1]));
+    assert!(!asked[0].contains(&ids[2]));
+    assert!(asked[0].contains("unless the person has said to go on"));
+    w.clock.advance(HALF_A_DAY);
+    assert_eq!(reviews().len(), 1);
+    assert!(ids.iter().all(|id| w.status(id) == "paused"));
+
+    let (reply, failed) = w.call("tune_watch", json!({"ids":ids[..2],"status":"watching"}));
+    assert!(!failed, "{reply}");
+    assert!(!board().iter().any(|l| l.contains("go-ahead")));
+}
+
 #[test]
 fn invalid_watch_batches_change_no_member_and_a_new_pause_does_not_belong_to_the_old_review() {
     let w = world();

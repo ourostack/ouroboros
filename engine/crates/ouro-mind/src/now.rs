@@ -81,6 +81,8 @@ pub struct PausedWatch {
     pub group: String,
     pub reason: String,
     pub since: String,
+    /// It waits for the go-ahead of the person who said stop.
+    pub for_go_ahead: bool,
 }
 
 impl Named {
@@ -579,12 +581,22 @@ impl NowBoard {
             for pause in &self.watch_pauses {
                 if known.insert(&pause.id) {
                     *grouped
-                        .entry((&pause.group, &pause.since, &pause.reason))
+                        .entry((
+                            &pause.group,
+                            &pause.since,
+                            &pause.reason,
+                            pause.for_go_ahead,
+                        ))
                         .or_insert(0) += 1;
                 }
             }
-            for ((_, since, reason), count) in grouped {
-                out.push(format!("- paused watches: {count} since {}, {:?}. `list_scheduled_tasks {{}}` lists them.",
+            for ((_, since, reason, for_go_ahead), count) in grouped {
+                let decide = if for_go_ahead {
+                    " They stay off until the person's go-ahead. Once it is given, decide each with `tune_watch`, listeners for people first."
+                } else {
+                    ""
+                };
+                out.push(format!("- paused watches: {count} since {}, {:?}.{decide} `list_scheduled_tasks {{}}` lists them.",
                     clean(since), clean(reason)));
             }
             let legacy = self
