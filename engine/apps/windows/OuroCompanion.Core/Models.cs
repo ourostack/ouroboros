@@ -51,7 +51,7 @@ public sealed record OuroLanes(
 
 public sealed record OuroRuntimeState(
     [property: JsonPropertyName("db_present")] bool? DbPresent = null,
-    [property: JsonPropertyName("records")] IReadOnlyDictionary<string, int>? Records = null)
+    [property: JsonPropertyName("records")] IReadOnlyDictionary<string, int?>? Records = null)
 {
     /// <summary>Null when Ouro couldn't read its records.</summary>
     public int? RecordCount(string kind) =>

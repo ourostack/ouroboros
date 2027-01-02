@@ -335,6 +335,15 @@ final class OuroDaemonClientTests: XCTestCase {
         }
     }
 
+    func testPartialRecordCountsKeepMeasuredValuesBesideUnknownValues() async throws {
+        let transport = routed([
+            "/v1/status": #"{"status":"partial","message":"Partly read.","agent":"companion","ready":false,"state":{"db_present":true,"records":{"obligations":7,"cares":null},"read_error":"too slow","unread":["records.cares"]}}"#,
+        ])
+        let status = try await makeClient(transport).status()
+        XCTAssertEqual(status.state?.recordCount("obligations"), 7)
+        XCTAssertNil(status.state?.recordCount("cares"))
+    }
+
     func testRefreshDecodesLiveStatusRuntimeAndContinuity() async throws {
         let transport = routed([
             "/v1/status": #"""

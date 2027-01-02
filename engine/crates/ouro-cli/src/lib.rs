@@ -2650,8 +2650,26 @@ fn fill_unread(status: &mut Value, here: &Value) {
                     }
                 }
             }
-            "db_present" | "records" if !unread_here(key) => {
+            "db_present" if !unread_here(key) => {
                 status["state"][key] = here["state"][key].clone();
+            }
+            "records" => {
+                if let Some(read) = here["state"]["records"].as_object() {
+                    if status["state"]["records"].is_null() {
+                        status["state"]["records"] = json!(read);
+                    } else if let Some(counts) = status["state"]["records"].as_object_mut() {
+                        for (kind, count) in read {
+                            if counts.get(kind).is_none_or(Value::is_null) {
+                                counts.insert(kind.clone(), count.clone());
+                            }
+                        }
+                    }
+                    if unread_here(key) {
+                        left.push(part);
+                    }
+                } else {
+                    left.push(part);
+                }
             }
             "pending_approvals" | "running_jobs" | "last_inbound_ms" | "recent_turn_failures"
                 if !unread_here(key) =>
@@ -2661,7 +2679,18 @@ fn fill_unread(status: &mut Value, here: &Value) {
                     status[key] = read.clone();
                 }
             }
-            _ => left.push(part),
+            _ => {
+                if let Some(kind) = key.strip_prefix("records.")
+                    && !unread_here(key)
+                    && here["state"]["records"][kind].is_number()
+                {
+                    if status["state"]["records"][kind].is_null() {
+                        status["state"]["records"][kind] = here["state"]["records"][kind].clone();
+                    }
+                } else {
+                    left.push(part);
+                }
+            }
         }
     }
     if left.is_empty() {
@@ -8922,6 +8951,37 @@ fn record_cli_use(p: &Parsed, exit: i32, wait: Duration) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn retrying_unread_record_kinds_keeps_each_already_measured_count() {
+        let mut status = json!({"agent": "synthetic", "status": "partial", "ready": false,
+            "state": {"records": {"obligations": 7, "cares": null, "packets": null},
+                "read_error": "deadline expired", "unread": ["records.cares", "records", "records.packets"]}});
+        let partial = json!({"state": {"records": {"obligations": 9, "cares": 4, "packets": null},
+            "unread": ["records.packets", "records"]}});
+        fill_unread(&mut status, &partial);
+        assert_eq!(status["state"]["records"]["obligations"], 7);
+        assert_eq!(status["state"]["records"]["cares"], 4);
+        assert!(status["state"]["records"]["packets"].is_null());
+        assert_eq!(
+            status["state"]["unread"],
+            json!(["records", "records.packets"])
+        );
+        let whole = json!({"status": "ready", "ready": true, "message": "Read.",
+            "state": {"records": {"obligations": 9, "cares": 5, "packets": 3}}});
+        fill_unread(&mut status, &whole);
+        assert_eq!(
+            status["state"]["records"],
+            json!({"obligations": 7, "cares": 4, "packets": 3})
+        );
+        assert_eq!(status["status"], "ready");
+        assert!(status["state"]["unread"].is_null());
+        let mut older = json!({"agent": "synthetic", "status": "partial",
+            "state": {"records": null, "read_error": "deadline expired", "unread": ["records"]}});
+        fill_unread(&mut older, &partial);
+        assert_eq!(older["state"]["records"]["cares"], 4);
+        assert_eq!(older["state"]["unread"], json!(["records"]));
+    }
 
     #[test]
     fn a_file_limit_startup_failure_keeps_its_reason_for_a_background_reader() {

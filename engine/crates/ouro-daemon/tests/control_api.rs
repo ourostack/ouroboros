@@ -367,6 +367,116 @@ fn assert_ready_or_read_deadline(status: &Value) {
 }
 
 #[test]
+fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() {
+    for kind in [ouro_arc::KIND_CARES, ouro_arc::KIND_OBLIGATIONS] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = synthetic_bundle(dir.path());
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        daemon.migrate_arc().unwrap();
+        let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+        store
+            .put_record(ouro_arc::KIND_OBLIGATIONS, "synthetic-extra", &json!({}))
+            .unwrap();
+        store
+            .put_record(ouro_arc::KIND_CARES, "synthetic", &json!({}))
+            .unwrap();
+        drop(store);
+        let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+        writer.busy_timeout(Duration::ZERO).unwrap();
+        writer
+            .execute_batch(&format!(
+                "PRAGMA wal_autocheckpoint=0;
+             ALTER TABLE {kind} RENAME TO synthetic_slow_status;
+             CREATE VIEW {kind} AS
+             WITH RECURSIVE slow(n) AS (
+               SELECT 1 UNION ALL SELECT n+1 FROM slow WHERE n<100000000
+             ) SELECT original.* FROM synthetic_slow_status original, slow WHERE n=100000000;"
+            ))
+            .unwrap();
+        let mut server = ControlServer::start(
+            daemon,
+            Arc::new(SyntheticModel),
+            None,
+            ControlConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                write_descriptor: false,
+                ..ControlConfig::default()
+            },
+        )
+        .unwrap();
+        let client = server.client();
+        let start = std::time::Instant::now();
+        // Origin: implementer, 2027-01-02: five existing read budgets allow HTTP scheduling, not a runtime relaxation.
+        let patience = ouro_arc::DAEMON_STATUS_READ_LIMIT * 5;
+        let view = std::thread::scope(|scope| {
+            let request = scope.spawn(|| client.composed_ui("status"));
+            loop {
+                writer
+                    .execute(
+                        "UPDATE synthetic_slow_status SET generation=generation+1",
+                        [],
+                    )
+                    .unwrap();
+                let busy: i64 = writer
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                    .unwrap();
+                if busy == 1 {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < patience,
+                    "control: composed status never pinned WAL"
+                );
+                // Origin: implementer, 2027-01-02: reuse the CLI WAL fixture's 10 ms observation interval.
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            request.join().unwrap().unwrap()
+        });
+        assert!(start.elapsed() < patience, "{view}");
+        let ouro = &view["structuredContent"]["ouro"];
+        let status = &ouro["data"];
+        assert_eq!(status["status"], "partial", "{view}");
+        assert_ready_or_read_deadline(status);
+        assert!(
+            status["state"]["unread"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(format!("records.{kind}"))),
+            "{view}"
+        );
+        if kind == ouro_arc::KIND_CARES {
+            assert_eq!(
+                status["state"]["records"][ouro_arc::KIND_OBLIGATIONS],
+                2,
+                "{view}"
+            );
+            assert_eq!(
+                status["state"]["records"][ouro_arc::KIND_OBLIGATIONS_INNER],
+                1,
+                "{view}"
+            );
+        }
+        assert!(status["state"]["records"][kind].is_null(), "{view}");
+        assert_eq!(view["text"], status["message"]);
+        let problems = validate_composed_tree(&ouro["tree"], &view["catalog"]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let busy: i64 = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            busy, 0,
+            "composed status released its reader while the server stayed alive"
+        );
+        assert_eq!(client.health().unwrap()["ok"], true);
+        eprintln!(
+            "synthetic composed status: kind={kind}; elapsed={:?}; WAL1->0; partial tree/raw agreement; server still answering",
+            start.elapsed()
+        );
+        server.shutdown();
+    }
+}
+
+#[test]
 fn control_api_enforces_auth_serves_all_routes_composed_ui_and_live_websocket() {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(dir.path());

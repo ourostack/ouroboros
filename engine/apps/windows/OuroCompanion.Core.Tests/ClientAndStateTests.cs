@@ -510,6 +510,18 @@ public sealed class ClientAndStateTests
     }
 
     [Fact]
+    public async Task Partial_record_counts_keep_measured_values_beside_unknown_values()
+    {
+        var ouro = new FakeOuro(new()
+        {
+            ["/v1/status"] = """{"status":"partial","message":"Partly read.","agent":"companion","ready":false,"state":{"db_present":true,"records":{"obligations":7,"cares":null},"read_error":"too slow","unread":["records.cares"]}}""",
+        });
+        var status = await CreateClient(ouro).GetStatusAsync();
+        Assert.Equal(7, status.State!.RecordCount("obligations"));
+        Assert.Null(status.State.RecordCount("cares"));
+    }
+
+    [Fact]
     public async Task Refresh_decodes_live_status_runtime_and_continuity()
     {
         var ouro = new FakeOuro(new()

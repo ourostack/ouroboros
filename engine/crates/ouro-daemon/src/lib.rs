@@ -3517,12 +3517,12 @@ fn lane_sampler(
 #[derive(Default)]
 struct Unread {
     why: Option<String>,
-    parts: Vec<&'static str>,
+    parts: Vec<String>,
 }
 
 impl Unread {
     /// What `read` found, or `None` when the budget stopped it. Any other error is the caller's.
-    fn note<T>(&mut self, part: &'static str, read: ouro_arc::Result<T>) -> Result<Option<T>> {
+    fn note<T>(&mut self, part: &str, read: ouro_arc::Result<T>) -> Result<Option<T>> {
         match read {
             Err(stopped @ ouro_arc::ArcError::ReadStopped { .. }) => {
                 self.why.get_or_insert_with(|| stopped.to_string());
@@ -3536,7 +3536,7 @@ impl Unread {
     /// The same, of an opened `store`: `empty` where the agent has no database yet.
     fn ask<T>(
         &mut self,
-        part: &'static str,
+        part: &str,
         store: &Option<Option<ArcStore>>,
         empty: T,
         read: impl FnOnce(&ArcStore) -> ouro_arc::Result<T>,
@@ -3551,9 +3551,9 @@ impl Unread {
         }
     }
 
-    fn leave(&mut self, part: &'static str) {
-        if !self.parts.contains(&part) {
-            self.parts.push(part);
+    fn leave(&mut self, part: &str) {
+        if !self.parts.iter().any(|p| p == part) {
+            self.parts.push(part.to_string());
         }
     }
 }
@@ -4712,12 +4712,24 @@ impl Daemon {
         let effective_host = sense_host.or(attached.as_ref());
         let db = bundle_db_path(self.bundle().root());
         let store = unread.note("db_present", self.report_store())?;
-        let records = unread.ask("records", &store, serde_json::Map::new(), |arc| {
-            TYPED_KINDS
-                .iter()
-                .map(|kind| Ok(((*kind).to_string(), json!(arc.count(kind)?))))
-                .collect()
-        })?;
+        let records = match &store {
+            Some(Some(arc)) => {
+                let mut counts = serde_json::Map::new();
+                for kind in TYPED_KINDS {
+                    let count = unread.note(&format!("records.{kind}"), arc.count(kind))?;
+                    if count.is_none() {
+                        unread.leave("records");
+                    }
+                    counts.insert((*kind).to_string(), json!(count));
+                }
+                Some(counts)
+            }
+            Some(None) => Some(serde_json::Map::new()),
+            None => {
+                unread.leave("records");
+                None
+            }
+        };
         let now_ms = self.clock.now_ms();
         let pending_approvals = unread.ask("pending_approvals", &store, 0, |arc| {
             Ok(arc.list_approvals(Some(now_ms))?.len())
@@ -6071,6 +6083,7 @@ impl Daemon {
         view: &str,
         sense_host: Option<&Host>,
     ) -> std::result::Result<Value, String> {
+        let _budget = ouro_arc::ReadBudget::enter(ouro_arc::DAEMON_STATUS_READ_LIMIT, || false);
         let status = self
             .status_with_host(sense_host)
             .map_err(|e| e.to_string())?;
@@ -6083,6 +6096,26 @@ impl Daemon {
         sense_host: Option<&Host>,
         status: Value,
     ) -> std::result::Result<Value, String> {
+        if !status["state"]["read_error"].is_null() {
+            if !matches!(view, "status" | "overview") {
+                return Err(status["message"]
+                    .as_str()
+                    .unwrap_or("Status was partly read.")
+                    .into());
+            }
+            return build_view(
+                view,
+                &ViewSnapshot {
+                    agent: self.bundle().agent.name.clone(),
+                    status,
+                    conversations: Value::Null,
+                    obligations: Value::Null,
+                    senses: Value::Null,
+                    approvals: Value::Null,
+                    doctor: Value::Null,
+                },
+            );
+        }
         let snap = ViewSnapshot {
             agent: self.bundle().agent.name.clone(),
             status,

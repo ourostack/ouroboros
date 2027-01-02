@@ -3,3 +3,5 @@
 Synthetic connection fixtures close their listeners and join their workers when a test ends or unwinds, rather than retaining them for the rest of the test process.
 
 The MCP status door returns an exhausted observation with its measured and unknown values, without starting another database read just to draw its view. Complete reports and known faults keep their existing views.
+
+When a later count times out, earlier record counts stay visible beside the unread kinds. The native companions decode both together. The direct composed status page shares the same one-second budget and shows the partial observation without reopening its database or offering a pause change based on an unread value.

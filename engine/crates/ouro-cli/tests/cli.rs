@@ -1057,6 +1057,18 @@ fn status_reads_committed_work_beside_a_writer_without_upgrading_the_store() {
 
 fn slow_status_store(root: &Path) -> rusqlite::Connection {
     let store = ouro_arc::ArcStore::open_bundle(root).unwrap();
+    for id in ["synthetic-outward-one", "synthetic-outward-two"] {
+        store
+            .put_record(ouro_arc::KIND_OBLIGATIONS, id, &json!({}))
+            .unwrap();
+    }
+    store
+        .put_record(
+            ouro_arc::KIND_OBLIGATIONS_INNER,
+            "synthetic-inner",
+            &json!({}),
+        )
+        .unwrap();
     store.put_record("cares", "synthetic", &json!({})).unwrap();
     let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(root)).unwrap();
     writer.busy_timeout(std::time::Duration::ZERO).unwrap();
@@ -1348,7 +1360,26 @@ fn mcp_status_replies_with_unknowns_and_releases_wal_while_still_serving() {
     let status = &reply["result"]["structuredContent"];
     assert_eq!(status["status"], "partial", "{reply}");
     assert_eq!(status["ready"], false, "{reply}");
-    assert!(status["state"]["records"].is_null(), "{reply}");
+    assert!(
+        status["state"]["records"][ouro_arc::KIND_CARES].is_null(),
+        "{reply}"
+    );
+    let measured: u64 = writer
+        .query_row("SELECT COUNT(*) FROM obligations", [], |r| r.get(0))
+        .unwrap();
+    assert!(measured >= 2);
+    assert_eq!(
+        status["state"]["records"][ouro_arc::KIND_OBLIGATIONS],
+        json!(measured),
+        "{reply}"
+    );
+    assert!(
+        status["state"]["unread"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("records.cares")),
+        "{reply}"
+    );
     assert!(
         status["state"]["unread"]
             .as_array()
