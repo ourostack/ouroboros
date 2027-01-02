@@ -249,6 +249,76 @@ fn what_is_owed_stays_owed_after_a_look_that_writes_nothing() {
     }
 }
 
+/// It wrote that more would come, so somebody waits for that.
+#[test]
+fn a_look_that_wrote_before_it_was_refused_is_told_of() {
+    let (run, log) = runner(&Arc::default(), || TurnReply::Refused {
+        reason: "safety".into(),
+        already_sent: true,
+    });
+    run.wrote.store(true, std::sync::atomic::Ordering::SeqCst);
+    *run.wrote_as.lock().unwrap() = Some("chat:chat-dm:k1#look".into());
+    run.words.lock().unwrap().text = "The milk too, one moment.".into();
+    let rig = rig_with(run, |_| {});
+    let (client, rec) = open(&rig);
+    client.send_inbound(&dm("k1", "bread? milk?")).unwrap();
+    idle(&rig);
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 3, "{log:?}");
+    let facts = &log[2];
+    assert!(
+        facts.contains("- \"The milk too, one moment.\"\n"),
+        "{facts}"
+    );
+    assert!(
+        facts.contains("your second look at what they wrote here"),
+        "{facts}"
+    );
+    assert!(!facts.contains("your session"), "{facts}");
+    assert_eq!(rec.texts().len(), 2, "{:?}", rec.texts());
+    client.shutdown();
+}
+
+/// The same in a chat that streams, where those words weren't sent with a tool.
+#[test]
+fn a_look_that_streamed_words_before_it_was_refused_is_told_of() {
+    let log = Log::default();
+    let kept = log.clone();
+    let run = FnRunner::new(move |req: &TurnRequest, on_delta| {
+        kept.lock().unwrap().push(req.text.clone());
+        match req.text.as_str() {
+            "bread? milk?" => TurnReply::Text("bread, yes".into()),
+            look if look.starts_with(LOOK) => {
+                on_delta("The milk too, one moment.");
+                on_delta(ouro_core::turn::STEP_END);
+                TurnReply::Refused {
+                    reason: "safety".into(),
+                    already_sent: false,
+                }
+            }
+            _ => TurnReply::Text("No milk: that was blocked.".into()),
+        }
+    });
+    *run.look.lock().unwrap() = Some(|after| Some(format!("{LOOK}{after}")));
+    let rig = rig_with(run, |_| {});
+    let caps = Capabilities {
+        typing: true,
+        streaming_edits: true,
+        ..text_caps()
+    };
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
+    assert!(client.wait_connected(T));
+    client.send_inbound(&dm("k1", "bread? milk?")).unwrap();
+    idle(&rig);
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert!(log[2].contains("The milk too, one moment."), "{log:?}");
+    let texts = rec.texts();
+    let told = texts.iter().filter(|t| *t == "No milk: that was blocked.");
+    assert_eq!(told.count(), 1, "{texts:?}");
+    client.shutdown();
+}
+
 /// A message that comes too late for a turn is answered after it, and one look then covers both.
 #[test]
 fn a_look_put_off_for_a_newer_message_covers_both() {

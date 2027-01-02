@@ -66,6 +66,22 @@ static CARD_REPO: LazyLock<Regex> =
 /// How a pull request or issue ended and when, `None` only for a confirmed open one.
 pub(crate) type Ended = Result<Option<(String, u64)>, String>;
 
+/// A standalone reference has no surrounding card to supply the owner or repository.
+pub(super) fn github_ref(raw: &str) -> Option<String> {
+    let name = raw.strip_prefix("https://github.com/").unwrap_or(raw);
+    let c = ONE_REF.captures(name)?;
+    let (owner, repo, number) = (c.name("owner")?.as_str(), &c["repo"], &c["n"]);
+    if &c[0] != name
+        || !name.is_ascii()
+        || matches!(repo, "" | "." | "..")
+        || number.parse::<u64>().ok()? == 0
+        || name.contains('#') != (raw == name)
+    {
+        return None;
+    }
+    Some(format!("{owner}/{repo}#{number}"))
+}
+
 /// One note past what it waited for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Past {
@@ -255,16 +271,7 @@ pub(crate) fn past(
         .flat_map(|(n, c)| references(n, &c["refs"]))
         .flat_map(|(_, names)| names)
         .collect();
-    let found: BTreeMap<&String, Ended> = std::thread::scope(|s| {
-        let asked: Vec<_> = waited
-            .iter()
-            .map(|r| (r, s.spawn(|| ended(r, get))))
-            .collect();
-        let answer = |t: std::thread::ScopedJoinHandle<'_, Ended>| {
-            t.join().unwrap_or_else(|_| Err("the check failed".into()))
-        };
-        asked.into_iter().map(|(r, t)| (r, answer(t))).collect()
-    });
+    let found = check_refs(&waited, &|name| ended(name, get));
     // A minimal page checks issue access, not just repository metadata. Reuse it for this beat.
     let mut samples = BTreeMap::new();
     let mut rules_out = |repo: &str, number: u64| {
@@ -435,6 +442,19 @@ pub(crate) fn on_github(path: &str) -> Result<String, String> {
         Duration::from_secs(20),
         &AtomicBool::new(false),
     )
+}
+
+pub(super) fn check_refs<'a>(
+    waited: &'a BTreeSet<String>,
+    lookup: &(dyn Fn(&str) -> Ended + Sync),
+) -> BTreeMap<&'a String, Ended> {
+    std::thread::scope(|s| {
+        let asked: Vec<_> = waited.iter().map(|r| (r, s.spawn(|| lookup(r)))).collect();
+        let answer = |t: std::thread::ScopedJoinHandle<'_, Ended>| {
+            t.join().unwrap_or_else(|_| Err("the check failed".into()))
+        };
+        asked.into_iter().map(|(r, t)| (r, answer(t))).collect()
+    })
 }
 
 pub(crate) fn ended(full: &str, get: impl Fn(&str) -> Result<String, String>) -> Ended {

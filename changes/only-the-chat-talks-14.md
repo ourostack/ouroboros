@@ -1,0 +1,1 @@
+- When people in a busy chat keep writing over the agent's news, it is now told how long the news has been held up, and asked whether somebody could be hurt by reading it later. A warning it first took for ordinary news then goes out at once.

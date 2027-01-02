@@ -10,10 +10,11 @@ use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Copies, Host, HostParts, REPEAT_WINDOW_MS, Say};
 use ouro_sense_host::relay::{Handed, IN_DOUBT, Relayed};
-use ouro_sense_host::runner::{ApprovalPrompt, TurnReply, TurnRequest};
+use ouro_sense_host::runner::{ApprovalPrompt, TurnReply, TurnRequest, TurnRunner};
 use ouro_sense_sdk::{Capabilities, RpcError, code};
 use serde_json::json;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 const FROM: &str = "a2a:did:key:zPeer";
 const LINK: &str = "approve this: https://x/2fa";
@@ -90,6 +91,44 @@ fn a_hand_off_to_a_quiet_chat_is_declined_and_leaves_nothing_behind() {
     client.shutdown();
 }
 
+#[test]
+fn an_already_still_turn_without_a_waiting_person_declines_the_handoff() {
+    let (arrived, running) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let released = Mutex::new(released);
+    let runner = FnRunner::new(move |req, _| {
+        if req.text == "is it done?" {
+            arrived.send(req.cancel.clone()).unwrap();
+            released.lock().unwrap().recv_timeout(T + T).unwrap();
+            let read = req.cancel.take_steering().join("\n");
+            assert!(
+                read.contains(LINK) && read.contains("sent to this chat"),
+                "{read}"
+            );
+            TurnReply::Silent
+        } else {
+            TurnReply::Text(format!("echo: {}", req.text))
+        }
+    });
+    let rig = rig_with(runner.clone(), |_| {});
+    let (client, rec) = chat_with_alice(&rig);
+    client.send_inbound(&dm("k2", "is it done?")).unwrap();
+    let token = running.recv_timeout(T).unwrap();
+    assert_eq!(relay(&rig, LINK, "below"), Relayed::Handed);
+    std::thread::sleep(Duration::from_secs(31));
+    assert!(token.still() >= Duration::from_secs(30));
+    let item = handed(LINK, "after");
+    assert_eq!(
+        rig.host.relay("chat", "c1", &item, Trust::Family),
+        Ok(Relayed::NoRunningTurn)
+    );
+    runner.send_handed(&rig.host, "chat", "c1", &item).unwrap();
+    release.send(()).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["echo: hi", LINK]);
+    client.shutdown();
+}
+
 /// Holds a turn mid-run until the test lets it finish.
 #[derive(Default)]
 struct Hold {
@@ -150,6 +189,10 @@ impl Chat {
         let seen = Arc::new(std::sync::OnceLock::<std::sync::Weak<Rig>>::new());
         let (h, a, r) = (hold.clone(), asked.clone(), seen.clone());
         let run = move |req: &TurnRequest, _: &mut dyn FnMut(&str)| {
+            // Told what a refused turn had sent, it finds nothing left open.
+            if req.text.contains("refused your turn on") {
+                return TurnReply::Rested;
+            }
             a.lock().unwrap().push(req.text.clone());
             if req.text.starts_with("[harness: owed]") {
                 return then(&r.get().unwrap().upgrade().unwrap(), &[]);
@@ -349,7 +392,8 @@ fn a_refusal_after_a_completed_hand_off_neither_reopens_nor_resends_it() {
         .unwrap();
     assert_eq!(handed.status, ouro_arc::TurnStatus::Completed);
     assert!(handed.last_error.is_none());
-    assert_eq!(rig.store.list_scheduled_tasks().unwrap().len(), 1);
+    // The turn that read what they got weighed what is still owed, so no task asks for that too.
+    assert!(rig.store.list_scheduled_tasks().unwrap().is_empty());
 }
 
 #[test]

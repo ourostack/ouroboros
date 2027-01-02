@@ -1,11 +1,15 @@
 //! One machine's current daemon run and most recent interruption. The descriptor is not
 //! evidence of a crash: a normal launchd stop leaves it behind too.
 
+use crate::heart::copies::chat_session;
+use crate::heart::hand_off::job_in;
 use crate::{Daemon, DaemonError, Result};
-use ouro_arc::format_iso8601_utc;
+use ouro_arc::{ArcStore, format_iso8601_utc};
 use ouro_core::{Clock, SystemClock, Trust};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -318,6 +322,8 @@ pub(crate) struct Foreground {
     root: PathBuf,
     lock: ForegroundLock,
     run: Run,
+    /// The sessions whose turns the run before this one left unfinished.
+    cut_off: OnceLock<Vec<String>>,
     serving: OnceLock<Record>,
     seen_at_ms: AtomicU64,
     /// Whether the record says this run was asked to stop, or never will.
@@ -356,6 +362,7 @@ impl Foreground {
             lock,
             run: run()?,
             serving: OnceLock::new(),
+            cut_off: OnceLock::new(),
             seen_at_ms: AtomicU64::new(0),
             stop_noted: Mutex::new(false),
             finished: OnceLock::new(),
@@ -492,6 +499,58 @@ impl Daemon {
         }
     }
 
+    /// Notes the sessions whose turns the last run left unfinished, for the task that tells of it.
+    /// Call it before anything here goes on with such a turn or learns that another copy
+    /// finished it.
+    pub(crate) fn note_cut_off(&self) {
+        if let Some(foreground) = &self.foreground {
+            self.cut_off_sessions(foreground);
+        }
+    }
+
+    fn cut_off_sessions<'f>(&self, foreground: &'f Foreground) -> &'f [String] {
+        foreground.cut_off.get_or_init(|| {
+            self.unfinished_sessions().unwrap_or_else(|e| {
+                let _ = writeln!(io::stderr(), "cannot read which turns were cut off: {e}");
+                Vec::new()
+            })
+        })
+    }
+
+    fn unfinished_sessions(&self) -> Result<Vec<String>> {
+        let arc = self.arc_store()?;
+        let elsewhere = arc.elsewhere();
+        let found = RefCell::new(BTreeSet::new());
+        // It only looks: a turn that isn't claimed stays as it is.
+        arc.recover_incomplete_where(u32::MAX, |t| {
+            let began = t.attempts > 0 && t.last_error.is_none();
+            if began && !elsewhere(t.machine_id.as_deref()) {
+                let session = t.payload["session"].as_str().map(str::to_string);
+                let chat = || {
+                    let params = serde_json::from_value(t.payload["params"].clone()).ok()?;
+                    Some(chat_session(&params))
+                };
+                found.borrow_mut().extend(session.or_else(chat));
+            }
+            false
+        })?;
+        Ok(found.into_inner().into_iter().collect())
+    }
+
+    /// What other copies sent from the sessions an interruption cut off, for the turn in `session`
+    /// when it is of the task that tells of it. It looks for work left half done, and a send
+    /// from another machine is in no record of its own (#6454).
+    pub(crate) fn sends_from_cut_off(&self, arc: &ArcStore, session: &str) -> Option<String> {
+        let copies = self.copies()?;
+        let task = arc.get_scheduled_task(job_in(session)?).ok()??.body;
+        let sent = task.cut_off_sessions.iter().filter_map(|at| {
+            let sessions = [at.as_str(), &self.canonical_session(at)];
+            copies.sends_made_from(&sessions, &format!("{at}, which the interruption cut off,"))
+        });
+        let sent: Vec<String> = sent.collect();
+        (!sent.is_empty()).then(|| sent.join("\n"))
+    }
+
     fn record_run(&self, foreground: &Foreground, started_at_ms: u64) -> Result<()> {
         let root = &foreground.root;
         let mut record = match Record::read(root) {
@@ -505,6 +564,7 @@ impl Daemon {
             }
             read => read.map_err(|e| DaemonError::ControlApi(e.to_string()))?,
         };
+        let cut_off = self.cut_off_sessions(foreground);
         // Both, when a daemon died and the start after it panicked.
         for run in [record.active.take(), record.panicked.take()] {
             let Some(run) = run else { continue };
@@ -512,13 +572,11 @@ impl Daemon {
             let interruption = Interruption::new(root, run, Some(started_at_ms));
             // Queue before replacing the marker. Retrying after a failure in between
             // finds the same private one-shot, even if the scheduler already ran it.
-            self.wake_agent_as(
-                id,
-                "",
-                Trust::Family,
-                "Daemon interruption".into(),
-                interruption.summary(),
-            )?;
+            let (title, prompt) = ("Daemon interruption".into(), interruption.summary());
+            let (trust, now_ms) = (Trust::Family.as_str(), self.clock().now_ms());
+            let mut task = (self.arc_store()?).wake_task(id, title, prompt, trust, now_ms);
+            task.cut_off_sessions = cut_off.to_vec();
+            self.wake_agent_for("", &task)?;
             record.last = Some(interruption);
         }
         // One that was told to stop while it started is no run to miss.

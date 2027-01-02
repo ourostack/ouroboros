@@ -363,7 +363,8 @@ fn a_database_from_before_the_timings_keeps_its_rows_and_takes_new_ones() {
     db.execute_batch(
         "ALTER TABLE daemon_events DROP COLUMN preparation; \
          ALTER TABLE daemon_events DROP COLUMN session_id; \
-         ALTER TABLE daemon_events DROP COLUMN turn_ms",
+         ALTER TABLE daemon_events DROP COLUMN turn_ms; \
+         ALTER TABLE daemon_events DROP COLUMN request",
     )
     .unwrap();
     let before = "INSERT OR REPLACE INTO daemon_events (ts_ms, level, component, kind, turn_id) \
@@ -447,10 +448,10 @@ fn startup_warnings_and_turns_are_searchable_without_payloads_after_reopen() {
     assert_eq!(
         found.rows,
         [
-            json!({"seq":4, "ts_ms":T0, "level":"error", "component":"unknown", "kind":"unknown", "turn_id":null, "preparation":null, "session_id":null, "turn_ms":null}),
-            json!({"seq":3, "ts_ms":T0+1_001, "level":"info", "component":"engine", "kind":"turn_end", "turn_id":42, "preparation":null, "session_id":"cli:robin", "turn_ms":1_001}),
-            json!({"seq":2, "ts_ms":T0+1_001, "level":"info", "component":"engine", "kind":"turn_start", "turn_id":42, "preparation":null, "session_id":"cli:robin", "turn_ms":1_001}),
-            json!({"seq":1, "ts_ms":T0, "level":"warn", "component":"daemon", "kind":"bundle_unreadable", "turn_id":null, "preparation":null, "session_id":null, "turn_ms":null}),
+            json!({"seq":4, "ts_ms":T0, "level":"error", "component":"unknown", "kind":"unknown", "turn_id":null, "preparation":null, "session_id":null, "turn_ms":null, "request":null}),
+            json!({"seq":3, "ts_ms":T0+1_001, "level":"info", "component":"engine", "kind":"turn_end", "turn_id":42, "preparation":null, "session_id":"cli:robin", "turn_ms":1_001, "request":null}),
+            json!({"seq":2, "ts_ms":T0+1_001, "level":"info", "component":"engine", "kind":"turn_start", "turn_id":42, "preparation":null, "session_id":"cli:robin", "turn_ms":1_001, "request":null}),
+            json!({"seq":1, "ts_ms":T0, "level":"warn", "component":"daemon", "kind":"bundle_unreadable", "turn_id":null, "preparation":null, "session_id":null, "turn_ms":null, "request":null}),
         ]
     );
 }
@@ -728,6 +729,7 @@ fn how_a_first_word_ended_is_kept_with_its_turn_and_nothing_else() {
     let kept = [
         ("engine", "first_word_due", Level::Info),
         ("providers", "silent_chat_discarded_usage", Level::Warn),
+        ("engine", "word_request", Level::Info),
         ("engine", "first_word_from_word_step", Level::Info),
         ("engine", "first_request_asked", Level::Info),
         ("engine", "first_request_stopped", Level::Info),
@@ -740,6 +742,27 @@ fn how_a_first_word_ended_is_kept_with_its_turn_and_nothing_else() {
     let found = (store.query_readonly(sql, QueryOptions::default())).unwrap();
     let expected = kept.map(|(_, name, _)| json!({"kind": name, "turn_id": 42}));
     assert_eq!(found.rows, expected);
+}
+
+/// Times and counts only: nothing else an event carries is kept.
+#[test]
+fn what_a_words_request_read_from_the_cache_is_kept_in_numbers() {
+    let (_dir, store) = store();
+    let sink = LedgerSink::default();
+    sink.attach(UsageLedger::new(Arc::clone(&store)));
+    let _turn = Turn::enter(Some(turn_42()));
+    sink.emit(
+        TelemetryEvent::new("engine", "word_request", Level::Info, T0)
+            .attr("first_byte_ms", 2_700)
+            .attr("input_tokens", 7)
+            .attr("cache_read_tokens", 400_000)
+            .attr("cache_write_tokens", "a private word")
+            .attr("said", "a private word"),
+    );
+    let sql = "SELECT turn_id, request FROM daemon_events";
+    let found = (store.query_readonly(sql, QueryOptions::default())).unwrap();
+    let request = r#"{"cache_read_tokens":400000,"first_byte_ms":2700,"input_tokens":7}"#;
+    assert_eq!(found.rows, [json!({"turn_id": 42, "request": request})]);
 }
 
 #[test]

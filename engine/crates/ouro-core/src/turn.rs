@@ -26,7 +26,7 @@ use crate::policy::{
     StoredApproval, validate_answer_against_checkpoint,
 };
 use crate::redact::SecretRedactor;
-use crate::telemetry::{Level, TelemetryEvent, TelemetrySink, Turn, TurnScope};
+use crate::telemetry::{Level, TelemetryEvent, TelemetrySink, Turn, TurnScope, WORD_REQUEST};
 use crate::waiting::{
     NOT_SENT, StillGoes, TOLD_ALREADY, Wait, Waiting, after_more, go_ahead, is_rest,
     may_open_with_more, still_goes,
@@ -6327,6 +6327,8 @@ fn drive_on<'scope>(
     let mut in_question: Option<ModelResponse> = None;
     // The request that had said nothing when a first word became due. It goes on meanwhile.
     let mut kept: Option<Running> = None;
+    // Since when what it has to say is held up like that, and how many times it was asked.
+    let mut held_up: Option<(u64, u32)> = None;
     // A resumed reply is streamed again from its start.
     if let (false, Some(so_far), Some(cb)) = (
         wrote || kept_back,
@@ -6418,7 +6420,10 @@ fn drive_on<'scope>(
         // The last step there may be writes what goes out, with what they wrote in front of it.
         in_question = in_question.filter(|_| steps_left);
         if let Some(step) = &in_question {
-            let question = ContentBlock::text(still_goes(step));
+            let (since, times) = held_up.get_or_insert((now_ms, 0));
+            *times += 1;
+            let waited = now_ms.saturating_sub(*since);
+            let question = ContentBlock::text(still_goes(step, *times, waited));
             push_user_blocks(&mut req_messages, vec![question]);
         }
         // A streaming chat shows plain text as it is written, where the message that opened the
@@ -6553,12 +6558,13 @@ fn drive_on<'scope>(
             let beside = kept.as_ref().filter(|_| word_step);
             let asking = match beside {
                 Some(first) => deps.cancel.word_beside(first.cancel()),
+                None if word_step => deps.cancel.first_request(),
                 None => deps.cancel.clone(),
             };
             let beside = beside.is_some();
             stays |= word_step && first_word.late && asking.stay();
             // A panic while the word is read ends its request too.
-            let _ends = beside.then(|| EndsWith(asking.clone()));
+            let _ends = word_step.then(|| EndsWith(asking.clone()));
             let first = kept.take_if(|_| !word_step);
             promised = first.as_ref().is_some_and(|first| first.promised);
             became = first.as_ref().map(Running::became);
@@ -6566,7 +6572,7 @@ fn drive_on<'scope>(
                 (Some(first), _) => first.hear(until),
                 (None, Some(until)) => {
                     let own = deps.cancel.first_request();
-                    let heard = Running::ask(requests, deps.model, &request, own, until);
+                    let heard = Running::ask(requests, deps.model, &request, own, until, !wrote);
                     if let Heard::Silence(first) = &heard {
                         first_word.beside.push(first.became());
                     }
@@ -6734,7 +6740,12 @@ fn drive_on<'scope>(
             };
             asking.take();
             match response_res {
-                Ok(resp) => break Some(resp),
+                Ok(resp) => {
+                    if word_step {
+                        first_word.came(deps, cfg, &resp.usage, asking.first_byte());
+                    }
+                    break Some(resp);
+                }
                 Err(error) if no_word_came(&error, beside && !shown_some) => break None,
                 Err(err @ ModelError::Refused(_)) => return Err(err.into()),
                 // What it had begun to say isn't kept, as its docs ask.
@@ -6817,8 +6828,11 @@ fn drive_on<'scope>(
             deps.telemetry
                 .emit(event(deps, cfg, "news_reply_overtaken", Level::Info));
             match goes {
-                Some(StillGoes::Again | StillGoes::Silence) => {
+                Some(said @ (StillGoes::Again | StillGoes::Silence)) => {
                     in_question = None;
+                    if said == StillGoes::Silence {
+                        held_up = None;
+                    }
                     answer_ended(crate::Reached::Nothing);
                 }
                 // It hasn't ended: it may still go out.
@@ -6831,6 +6845,10 @@ fn drive_on<'scope>(
                 Some(StillGoes::Yes | StillGoes::Now) => {}
             }
             continue;
+        }
+        // A word on their message leaves the news as unsaid as it was.
+        if !(word_step && held) {
+            held_up = None;
         }
         match (goes, in_question.take()) {
             (Some(StillGoes::Yes | StillGoes::Now), Some(step)) => response = step,
@@ -7338,8 +7356,8 @@ struct FirstWord {
     /// up the time, and what the model says next is then likely the answer.
     had_request: bool,
     /// Whether a step was asked for when it was already overdue. The word is then written to its
-    /// end, unless that step is asked a second time. Otherwise quick steps would leave them without
-    /// one for as long as the work goes on.
+    /// end, unless that step is asked a second time or its answer is ready first. Otherwise quick
+    /// steps would leave them without one for as long as the work goes on.
     late: bool,
     /// Whether the last request was let go because it became due.
     let_go: bool,
@@ -7368,6 +7386,19 @@ impl FirstWord {
             self.on_record = true;
             record_at(deps, cfg, "first_word_due", Instant::now());
         }
+    }
+
+    /// What a request for it used, and how long that waited for its `first_byte`.
+    fn came(&self, deps: &TurnDeps, cfg: &TurnConfig, used: &Usage, first_byte: Option<Duration>) {
+        let mut event = event(deps, cfg, WORD_REQUEST, Level::Info)
+            .attr("turn_id", deps.cancel.turn_id())
+            .attr("input_tokens", used.input_tokens)
+            .attr("cache_read_tokens", used.cache_read_tokens)
+            .attr("cache_write_tokens", used.cache_write_tokens);
+        if let Some(ms) = first_byte.and_then(|waited| u64::try_from(waited.as_millis()).ok()) {
+            event = event.attr("first_byte_ms", ms);
+        }
+        deps.telemetry.emit(event);
     }
 
     /// How that `ended`: whose words reached them, if any did.

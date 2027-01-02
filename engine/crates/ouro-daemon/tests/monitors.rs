@@ -2490,11 +2490,11 @@ fn shell_refuses_a_monitor_it_cannot_keep() {
             "go together",
         ),
         (
-            json!({"wake_on": "exit", "max_wakes": 0}),
+            json!({"wake_on": "exit", "max_wakes": -1}),
             "`max_wakes` must be",
         ),
         (
-            json!({"wake_on": "exit", "expires_in_minutes": 0}),
+            json!({"wake_on": "exit", "expires_in_minutes": -1}),
             "`expires_in_minutes` must be",
         ),
     ] {
@@ -4414,6 +4414,40 @@ fn shell_still_takes_each_setting_and_its_reply_says_how_to_change_them() {
     assert!(note.contains(&call), "{note}");
     for key in SETTINGS {
         assert!(note.contains(key), "{key}: {note}");
+    }
+}
+
+#[test]
+fn unused_watch_counts_preserve_limits_while_zero_clears_debounce() {
+    let w = world();
+    let (reply, failed) = w.call(
+        "schedule_task",
+        json!({
+            "title": "Ready", "prompt": "Check what changed", "on_event": "READY",
+            "max_wakes": 7, "expires_in_minutes": 60, "debounce_seconds": 5
+        }),
+    );
+    assert!(!failed, "{reply}");
+    let id = w.arc().list(KIND_JOB_MONITORS).unwrap()[0].id.clone();
+    let before = w.record(&id);
+    let (reply, failed) = w.call(
+        "tune_watch",
+        json!({
+            "id": id, "max_wakes": 0, "expires_in_minutes": 0, "debounce_seconds": 0
+        }),
+    );
+    assert!(!failed && reply["changed"] == true, "{reply}");
+    assert_eq!(reply["debounce_seconds"], 0, "{reply}");
+    let mut want = before;
+    want.debounce_ms = 0;
+    want.settings_epoch += 1;
+    assert_eq!(w.record(&id), want);
+    for key in ["max_wakes", "expires_in_minutes"] {
+        let mut input = json!({"id": id});
+        input[key] = json!(-1);
+        let (reply, failed) = w.call("tune_watch", input);
+        assert!(failed && reply.to_string().contains(key), "{reply}");
+        assert_eq!(w.record(&id), want);
     }
 }
 

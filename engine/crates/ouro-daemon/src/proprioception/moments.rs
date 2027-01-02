@@ -21,7 +21,7 @@ use std::path::Path;
 pub(crate) fn descriptor() -> ToolDescriptor {
     ToolDescriptor::new(
         "record_feedback",
-        "First name the one thing someone corrected or loved in this chat. Fix a slip on the spot. For a wrong fact, correct every copy and check again. A tool, default or check that could prevent it gets a local issue and no lesson. Only use `correction` if the issue still needs a personal lesson. Save praise the same way, without an issue. The message supplies the words, person and readers. Keep this out of general instructions. Needs Friend trust, Family for a fact check.",
+        "Keep what someone just corrected or loved, so you see it again when it next matters. Call it in the turn you hear it, without being asked, whenever it would hold another time too: their units or style, how a device or tool works, whose something is, who decides, where things go, what they were glad you did. That is `correction` or `praise`. Skip it for a slip, a change of mind or a detail of this one job: just fix those. A wrong fact you wrote is `fact`, once each copy is right. A fault in a tool, default or check gets a local issue, no lesson. Needs Friend trust, Family for a fact check.",
         json!({
             "type":"object", "additionalProperties":false,
             "required":["about","kind","message","did"],
@@ -32,9 +32,9 @@ pub(crate) fn descriptor() -> ToolDescriptor {
                 "did":{"type":"string","description":"What I had just done."},
                 "wrong":{"type":"string","description":"For fact: the exact old claim to check for."},
                 "fault":{"type":"string","description":"For a tool, default or check: what failed, without names, quotes or private details."},
-                "lasts":{"type":"string","description":"For correction or praise: once (this occurrence), until <ISO date or timestamp>, or always only if explicitly lasting."},
+                "lasts":{"type":"string","description":"For correction or praise: always if it would hold the next time too, which most do; until <ISO date or timestamp> if they gave an end; once if it was only about this occasion."},
                 "tool":{"type":"string","description":"Only when using this tool."},
-                "words":{"type":"array","items":{"type":"string"},"description":"Words that narrow when it applies."},
+                "words":{"type":"array","items":{"type":"string"},"description":"Only with `tool`, for a remark about some uses of it: short text to look for in what the tool is given, such as a command's name. Not what they said, which is saved anyway."},
                 "replay":{"type":"string","description":"Optional name of a synthetic case in replays/, without .json."}
             }
         }),
@@ -324,7 +324,8 @@ pub(crate) fn record(
     let mut receipt = json!({"about":f.about, "saved":null, "issue":null});
     let id = format!("{:x}", Sha256::digest(event.key.as_bytes()));
     let fp = friction::canonical_fingerprint(None, "feedback", &id);
-    let issue = (f.kind != "praise").then(|| format!("desk/_friction/{fp}.json"));
+    let issue = matches!(f.kind.as_str(), "tool" | "default" | "check")
+        .then(|| format!("desk/_friction/{fp}.json"));
     let lesson = format!("state/lessons/{id}.json");
     let repair = format!("state/feedback-repairs/{id}.json");
     let (path, other, body) = match action(&f.kind, &f.lasts, source.sent_ms)? {

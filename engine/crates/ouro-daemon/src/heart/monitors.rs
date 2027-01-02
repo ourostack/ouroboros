@@ -1744,6 +1744,7 @@ pub(crate) fn watch_look(
         trust: Some(ctx.trust.as_str().into()),
         machine_id: arc.machine(),
         peer_warnings: None,
+        cut_off_sessions: Vec::new(),
     };
     let monitor = JobMonitor {
         job_id: job.into(),

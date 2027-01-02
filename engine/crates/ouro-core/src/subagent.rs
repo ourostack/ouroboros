@@ -1,6 +1,7 @@
 //! Native in-process sub-agents: fresh history, narrowed tools, strict budgets, and a
 //! terminal result for every child, so none can look like it is running forever.
 
+use crate::exec::given;
 use crate::exec::{
     Alive, CancelToken, Clock, ModelExecutor, Rng, SpawnError, SubagentHandle, SubagentResult,
     SubagentSpawner, SubagentSpec, SubagentState, SubagentStatus, ToolCall, ToolContext,
@@ -452,12 +453,11 @@ impl SubagentTools {
             task: task.to_string(),
             context_slice: Vec::new(),
             allowed_tools: allowed.clone(),
-            max_steps: a
-                .get("max_steps")
+            max_steps: given(a, "max_steps")
                 .and_then(Value::as_u64)
                 .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
-            max_tokens: a.get("max_tokens").and_then(Value::as_u64),
-            timeout_ms: a.get("timeout_ms").and_then(Value::as_u64),
+            max_tokens: given(a, "max_tokens").and_then(Value::as_u64),
+            timeout_ms: given(a, "timeout_ms").and_then(Value::as_u64),
             sandbox_profile: a
                 .get("sandbox_profile")
                 .and_then(Value::as_str)
@@ -466,14 +466,19 @@ impl SubagentTools {
                 .to_string(),
         };
         match self.spawner.spawn(spec, ctx) {
-            Ok(h) => ToolOutcome::ok(
-                json!({
+            Ok(h) => {
+                let mut reply = json!({
                     "id": h.id,
                     "tools": allowed,
                     "next": "call subagent_wait with this id to get the result",
-                })
-                .to_string(),
-            ),
+                });
+                if allowed.is_empty() {
+                    reply["note"] = json!(
+                        "`allowed_tools` was empty, so this child has no tools. If it needs any, cancel it and start it again: leave `allowed_tools` out for all your read-only tools, or name the ones it needs."
+                    );
+                }
+                ToolOutcome::ok(reply.to_string())
+            }
             Err(e) => ToolOutcome::error(e.to_string()),
         }
     }
@@ -486,8 +491,7 @@ impl SubagentTools {
         reader: &str,
         cancel: &CancelToken,
     ) -> ToolOutcome {
-        let wait_ms = a
-            .get("timeout_ms")
+        let wait_ms = given(a, "timeout_ms")
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_SUBAGENT_WAIT_MS)
             .clamp(1, MAX_SUBAGENT_WAIT_MS);
@@ -562,7 +566,7 @@ impl ToolExecutor for SubagentTools {
                 "required": ["task"],
                 "properties": {
                     "task": {"type": "string", "description": "Self-contained objective for the sub-agent."},
-                    "allowed_tools": {"type": "array", "items": {"type": "string"}, "description": "Names of your tools the child may use. Omit to grant all your read-only tools."},
+                    "allowed_tools": {"type": "array", "items": {"type": "string"}, "description": "Names of your tools the child may use. Omit to grant all your read-only tools; an empty list grants none."},
                     "max_steps": {"type": "integer", "description": "Most model steps it may take. Omit for no limit."},
                     "max_tokens": {"type": "integer", "description": "Most input and output tokens it may use together. Omit for no limit."},
                     "timeout_ms": {"type": "integer", "description": "Milliseconds it may run. Omit for no limit."},

@@ -109,11 +109,11 @@ jobs:
         run: bash scripts/ci-install.sh
 
       # A missing change note, a leftover version bump or wrapper drift fails here,
-      # before any coverage shard starts.
+      # before any coverage shard starts. The quick gates it runs for an agent are in `static-checks` here.
       - name: Release preflight (PRs only)
         id: preflight
         if: github.event_name == 'pull_request'
-        run: npm run release:preflight -- --base-ref "origin/${{ github.base_ref }}" 2>&1 | tee "$RUNNER_TEMP/preflight.log"
+        run: npm run release:preflight -- --base-ref "origin/${{ github.base_ref }}" --static-checked 2>&1 | tee "$RUNNER_TEMP/preflight.log"
 
       - name: Pre-pass
         id: prepass

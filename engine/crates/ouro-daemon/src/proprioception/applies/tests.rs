@@ -225,6 +225,36 @@ fn a_tool_is_named_only_to_who_spoke_of_it_and_for_all_its_uses() {
 }
 
 #[test]
+fn a_lesson_for_some_uses_of_a_tool_can_still_be_picked_as_the_turn_opens() {
+    let pip = Pip::new(r#"{"picks":[0]}"#, Vec::new());
+    let some = json!({"tool":["calendar"],"words":["dentist"]});
+    pip.said("a1", "kit", "Calendar times", UTC, some);
+    let opens = pip
+        .turn("kit", "Book the vet at three.", at_the_desk)
+        .remove(0);
+    assert!(opens.contains(UTC), "{opens}");
+}
+
+#[test]
+fn whoever_is_shown_what_was_saved_has_it_asked_with_their_message() {
+    let pip = Pip::new(r#"{"picks":[]}"#, Vec::new());
+    for trust in Trust::ALL {
+        let steps = pip.turn("kit", "Hi.", |req| {
+            req.session = format!("imessage:{trust:?}");
+            req.trust = trust;
+            req.reply_to = Some(ouro_sense_host::runner::ReplyTo {
+                sense: "imessage".into(),
+                conversation_id: "kit".into(),
+                message_id: Some("m1".into()),
+                in_reply_to: None,
+            });
+        });
+        let asked = steps[0].contains(crate::REMARK);
+        assert_eq!(asked, !trust.is_guest(), "{trust:?}");
+    }
+}
+
+#[test]
 fn a_lesson_about_one_person_is_not_shown_to_another() {
     let pip = Pip::new(r#"{"ahead":["lunch"],"picks":[0]}"#, Vec::new());
     let words = "never order me fish";

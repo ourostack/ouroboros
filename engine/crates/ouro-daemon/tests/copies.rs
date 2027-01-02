@@ -1393,6 +1393,104 @@ mod sends {
         assert_eq!(heard.0.lock().unwrap().last().unwrap(), "guest-05");
     }
 
+    #[test]
+    fn the_chat_itself_says_whether_a_send_in_doubt_arrived() {
+        let asked = "teams:requester";
+        // Whether it arrived before the power went, what is sent now, and what is told.
+        for (arrived, now, trust, told) in [
+            (
+                true,
+                "Shuttle at four",
+                Trust::Family,
+                "this same message is there",
+            ),
+            (
+                true,
+                "The shuttle is at 4",
+                Trust::Family,
+                r#"["Shuttle at four"]"#,
+            ),
+            (
+                true,
+                "The shuttle is at 4",
+                Trust::Friend,
+                "not in these words",
+            ),
+            (
+                false,
+                "Shuttle at four",
+                Trust::Family,
+                "it shows nothing from you",
+            ),
+        ] {
+            let w = World::new();
+            let (a, b) = (w.start("mini"), w.start("studio"));
+            exchange(&w, &a, &b);
+            let send = |c: &Copy, trust, text: &str| {
+                let input = json!({"sense": "imessage", "conversation_id": "person", "text": text});
+                send_for(c, (asked, trust), &input, &CancelToken::new())
+            };
+            send(&a, Trust::Family, "Shuttle at four").unwrap();
+            drop(a);
+            if !arrived {
+                w.chat.lock().unwrap().clear();
+            }
+            w.pass(5 * MINUTE, &[&b]);
+            let said = send(&b, trust, now).unwrap_err();
+            assert!(said.contains(told), "{now}: {said}");
+            assert!(!said.contains("Look in the chat"), "{said}");
+            let quoted = said.contains("Shuttle at four");
+            assert_eq!(quoted, told.contains("Shuttle at four"), "{said}");
+            // It is only told, once: the same call again sends.
+            let before = w.chat.lock().unwrap().len();
+            send(&b, trust, now).unwrap();
+            assert_eq!(w.chat.lock().unwrap().len(), before + 1);
+        }
+    }
+
+    #[test]
+    fn a_held_message_goes_once_it_says_that_it_may_be_a_repeat() {
+        let (w, a, b, heard, _senses) = guests(World::new());
+        send_from(&a, "imessage:requester", "guest-01", "Shuttle at four").unwrap();
+        drop(a);
+        w.pass(5 * MINUTE, &[&b]);
+        let send = |text: &str| send_from(&b, "imessage:requester", "guest-01", text);
+        let said = send("The shuttle is at 4").unwrap_err();
+        assert!(said.contains("The chat can't be read from here"), "{said}");
+        send("Sorry if this is a repeat. The shuttle is at 4").unwrap();
+        assert_eq!(heard.0.lock().unwrap().len(), 2);
+        // Another message there is still told.
+        send("Bring a coat").unwrap_err();
+    }
+
+    #[test]
+    fn the_task_that_tells_of_an_interruption_is_shown_what_others_sent_from_the_chats_it_cut_off()
+    {
+        let (w, a, b, _heard, _senses) = guests(World::new());
+        send_from(&b, "imessage:requester", "guest-04", "Shuttle at four").unwrap();
+        send_from(&b, "imessage:elsewhere", "guest-09", "Bring a coat").unwrap();
+        exchange(&w, &a, &b);
+        let id = "daemon-interruption-1".to_string();
+        let now = w.clock.now_ms();
+        let mut task = (a.store).wake_task(id, "Down".into(), "It was down".into(), "family", now);
+        // As it is saved, so it is there after another restart too.
+        task.cut_off_sessions = vec!["imessage:requester".into()];
+        a.store.create_scheduled_task(&task).unwrap();
+        let shown = |session: &str, trust| context(&a, session, "asker", trust, false);
+        let told = shown("scheduled:daemon-interruption-1", Trust::Family);
+        assert!(
+            told.contains("Sent from imessage:requester, which the interruption cut off, by your"),
+            "{told}"
+        );
+        assert!(
+            told.contains("teams guest-04: sent, with a receipt"),
+            "{told}"
+        );
+        assert!(!told.contains("teams guest-09"), "{told}");
+        let other = shown("scheduled:something-else", Trust::Family);
+        assert!(!other.contains("teams guest-04"), "{other}");
+    }
+
     /// Leaves a note on the remote from `machine`, written at `at_ms`, that no copy can read.
     fn unreadable_note(w: &World, machine: &str, at_ms: u64) {
         let remote = w.notes_remote();
@@ -1498,8 +1596,29 @@ mod sends {
         let again = send_from(&b, "imessage:requester", "guest-01", "Shuttle at four");
         assert!(again.unwrap_err().contains("already sent this"));
         assert_eq!(heard.0.lock().unwrap().len(), 2);
-        send_from(&b, "imessage:requester", "guest-01", "Shuttle at four").unwrap();
+        let amended = "Shuttle at four, in case this is a repeat";
+        send_from(&b, "imessage:requester", "guest-01", amended).unwrap();
         assert_eq!(heard.0.lock().unwrap().len(), 3);
+        // That one is out, so the next is told of again.
+        let again = send_from(&b, "imessage:requester", "guest-01", "Shuttle at four");
+        assert!(again.unwrap_err().contains("already sent this"));
+    }
+
+    #[test]
+    fn the_same_words_are_pointed_out_again_once_they_went_through_another_machine() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let heard = Arc::new(Heard::default());
+        let _guests = w.connect(&a, Capabilities::default(), heard.clone());
+        exchange(&w, &a, &b);
+        let send = |c: &Copy, text: &str| send_from(c, "imessage:requester", "guest-01", text);
+        let (words, amended) = ("Shuttle at four", "Shuttle at four, maybe again");
+        send(&a, words).unwrap();
+        exchange(&w, &a, &b);
+        assert!(send(&b, words).unwrap_err().contains("already sent this"));
+        std::thread::scope(|s| until_answered(&w, &a, s.spawn(|| send(&b, amended))).unwrap());
+        assert_eq!(heard.0.lock().unwrap().len(), 2);
+        assert!(send(&b, words).unwrap_err().contains("already sent this"));
     }
 
     /// Takes every message and can't say whether it arrived.
@@ -1716,14 +1835,16 @@ mod sends {
         exchange(&w, &a, &b);
         send_from(&a, "imessage:requester", "guest-01", "Shuttle at four").unwrap_err();
         exchange(&w, &a, &b);
-        let send = |held: &str| {
+        let send_with = |held: &str, text: &str| {
             let path = w.dir.path().join("image.txt");
             std::fs::write(&path, held).unwrap();
             let input = json!({
                 "sense": "teams", "conversation_id": "guest-01", "attachments": [{"path": path}],
+                "text": text,
             });
             send_input(&b, "imessage:requester", &input)
         };
+        let send = |held: &str| send_with(held, "");
         for held in ["the map", "the menu"] {
             let said = send(held).unwrap_err();
             assert!(said.contains("may already have sent"), "{held}: {said}");
@@ -1732,6 +1853,9 @@ mod sends {
         for held in ["the map", "the menu"] {
             send(held).unwrap();
         }
+        // Words may be added to one with a file too.
+        send_with("the plan", "Here it is ").unwrap_err();
+        send_with("the plan", "Here it is, maybe again").unwrap();
     }
 
     #[test]
@@ -2064,7 +2188,11 @@ fn a_line_left_to_settle_that_another_copy_told_of_is_not_told_again() {
     let fleet = Path::new("no-fleet-here.json");
     let read = |copy: &Copy, up_ms: Option<u64>| {
         let lines = vec![line.clone()];
-        check_peer_doctor(copy, Ok(peers::DoctorRead { lines, up_ms }), fleet);
+        let up = peers::Uptime {
+            up_ms,
+            settled_run: None,
+        };
+        check_peer_doctor(copy, Ok(peers::DoctorRead { lines, up }), fleet);
     };
     read(&b, Some(MINUTE));
     // An older build on the other machine, say, doesn't leave it.
@@ -2589,11 +2717,13 @@ fn pausing_a_habit_on_one_copy_pauses_all_live_copies_before_their_next_run() {
     second.copies.beat();
     first.copies.beat();
     let daemon = Arc::clone(&first.daemon);
+    let deadline = ouro_arc::format_iso8601_utc(w.clock.now_ms() + MINUTE);
+    let until_pause = deadline.clone();
     let pause = std::thread::spawn(move || {
         tool_by(
             &daemon,
             "tune_habit",
-            &json!({"id": "pulse", "status": "paused"}),
+            &json!({"id": "pulse", "status": "paused", "pause_reason": "Wait for Pat", "pause_until": until_pause}),
         )
     });
     let until = std::time::Instant::now() + Duration::from_secs(120);
@@ -2621,9 +2751,12 @@ fn pausing_a_habit_on_one_copy_pauses_all_live_copies_before_their_next_run() {
             "{}",
             copy.machine
         );
+        assert_eq!(habit.body["frontmatter"]["pause_reason"], "Wait for Pat");
+        assert_eq!(habit.body["frontmatter"]["pause_until"], deadline);
     }
 
     w.pass(2 * 60 * MINUTE, &up);
+    assert_eq!(total(&up, "habit `pulse` back on?"), 1);
     for copy in up {
         assert!(
             copy.store.latest_habit_receipt("pulse").unwrap().is_none(),
@@ -2631,6 +2764,43 @@ fn pausing_a_habit_on_one_copy_pauses_all_live_copies_before_their_next_run() {
             copy.machine
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_scheduled_answer_on_one_copy_applies_only_to_the_matching_pause_on_the_other() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let up = [&first, &second];
+    w.pass(3 * MINUTE, &up);
+    for copy in up {
+        std::fs::write(
+            w.root(copy.machine).join("habits/errand.md"),
+            "---\nstatus: paused\npause_reason: Hold\npause_until: 2026-12-10T08:00:00Z\n---\nWait.\n",
+        ).unwrap();
+        assert!(copy.scheduler.tick().errors.is_empty());
+    }
+    let task = first.store.list_scheduled_tasks().unwrap().remove(0);
+    let answer = |input: Value| {
+        let copies = first.copies.clone();
+        let session = format!("scheduled:{}", task.id);
+        let send = std::thread::spawn(move || {
+            copies.tune_habit_on_others(&session, &input, Trust::Family, &CancelToken::new())
+        });
+        until_sent(&w, &up, send)
+    };
+    let keep = json!({"id":"errand","status":"paused","pause_reason":"Replaced","pause_until":"permanent",
+        "_ouro_status_revision":"00000000000000000001:aaaaaaaaaaaaaaaa"});
+    assert_eq!(answer(keep).unwrap(), ["studio"]);
+    let stale = json!({"id":"errand","status":"active","_ouro_status_revision":"00000000000000000002:bbbbbbbbbbbbbbbb"});
+    assert!(answer(stale).is_err());
+    let habit = second
+        .store
+        .get_record(ouro_arc::KIND_HABITS, "errand")
+        .unwrap()
+        .unwrap();
+    assert_eq!(extract_habit_status(&habit.body), "paused");
+    assert_eq!(habit.body["frontmatter"]["pause_until"], "permanent");
 }
 
 #[cfg(unix)]
@@ -2752,7 +2922,7 @@ fn concurrent_habit_status_changes_converge_on_both_copies() {
         tool_by(
             &first_daemon,
             "tune_habit",
-            &json!({"id": "pulse", "status": "paused"}),
+            &json!({"id": "pulse", "status": "paused", "pause_reason": "Replaced", "pause_until": "permanent"}),
         )
     });
     let resume = std::thread::spawn(move || {
@@ -2793,6 +2963,12 @@ fn concurrent_habit_status_changes_converge_on_both_copies() {
         first_habit.body["frontmatter"]["_ouro_status_revision"],
         second_habit.body["frontmatter"]["_ouro_status_revision"]
     );
+    for key in ["pause_reason", "pause_until", "review_at"] {
+        assert_eq!(
+            first_habit.body["frontmatter"][key],
+            second_habit.body["frontmatter"][key]
+        );
+    }
 }
 
 #[test]
@@ -3972,6 +4148,118 @@ fn a_good_morning_sent_meanwhile_does_not_swallow_the_answer() {
 }
 
 #[test]
+fn a_question_imported_mid_pass_does_not_reserve_the_next_reminders_turn() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    for copy in [&a, &b] {
+        std::fs::write(
+            w.root(copy.machine).join("habits/errand.md"),
+            "---\nstatus: paused\nmachine: mini\npause_reason: Hold\npause_until: 2026-12-10T08:00:00Z\n---\nStay asleep.\n",
+        ).unwrap();
+    }
+    assert!(b.scheduler.tick().errors.is_empty());
+    let question = b.store.list_scheduled_tasks().unwrap().remove(0);
+    w.clock.advance(15 * SECOND);
+    b.copies.beat();
+    a.copies.beat();
+    a.remind("post", w.clock.now_ms());
+    assert!(a.store.get_scheduled_task(&question.id).unwrap().is_none());
+    let report = a.scheduler.tick();
+    assert_eq!(report.tasks_ran, ["post"], "{report:?}");
+    let imported = a.store.get_scheduled_task(&question.id).unwrap().unwrap();
+    assert_eq!(imported.body.created_at_ms, question.created_at_ms);
+    assert_eq!(a.asked("habit `errand` back on?"), 0);
+    w.pass(2 * MINUTE, &[&a, &b]);
+    assert_eq!(a.asked("habit `errand` back on?"), 1);
+    assert_eq!(b.asked("habit `errand` back on?"), 0);
+}
+
+#[test]
+fn a_pause_question_can_reach_its_machine_before_the_habit_file() {
+    let w = World::new();
+    let pause = "---\nstatus: paused\nmachine: studio\npause_reason: Hold\npause_until: 2026-12-10T08:00:00Z\n---\nRun the errand.\n";
+    let file = |machine| w.root(machine).join("habits/errand.md");
+    std::fs::write(file("mini"), pause).unwrap();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let both = [&a, &b];
+    let question = "habit `errand` back on?";
+
+    // Exchange task notes while the habit file is still on the first machine only.
+    a.remind("later", T0 + 30 * MINUTE);
+    w.pass(2 * MINUTE, &both);
+    assert!(b.store.get_scheduled_task("later").unwrap().is_some());
+    assert_eq!(total(&both, question), 0);
+
+    std::fs::write(file("studio"), pause).unwrap();
+    w.pass(3 * MINUTE, &both);
+    assert_eq!(total(&both, question), 1);
+    assert_eq!(b.asked(question), 1);
+    assert_eq!(total(&both, "Run the errand."), 0);
+    for copy in both {
+        assert_eq!(std::fs::read_to_string(file(copy.machine)).unwrap(), pause);
+    }
+}
+
+#[test]
+fn a_copied_database_without_the_habit_file_cannot_retire_the_original_question() {
+    copied_pause_question(false);
+    copied_pause_question(true);
+}
+
+fn copied_pause_question(on_studio: bool) {
+    let w = World::new();
+    let home = if on_studio { "machine: studio\n" } else { "" };
+    let pause = format!(
+        "---\nstatus: paused\n{home}pause_reason: Hold\npause_until: 2026-12-10T08:00:00Z\n---\nRun the errand.\n"
+    );
+    std::fs::write(w.root("mini").join("habits/errand.md"), &pause).unwrap();
+    let a = w.start("mini");
+    assert!(a.scheduler.tick().errors.is_empty());
+    let task = a.store.list_scheduled_tasks().unwrap().remove(0);
+    let session = format!("scheduled:{}", task.id);
+    let key = format!("{session}:{}", task.next_run_ms.unwrap());
+    w.copy_database();
+    let b = w.start("studio");
+    if !on_studio {
+        cut_off_in(&b.store, &session, &key, T0);
+    }
+    let backup = || b.store.get_scheduled_task(&task.id).unwrap().unwrap().body;
+    // Restoring assigns an unpinned task to the original machine. Let that machine
+    // go quiet so the backup actually takes over before the habit file arrives.
+    a.copies.beat();
+    w.pass(5 * MINUTE, &[&b]);
+    let question = "habit `errand` back on?";
+    assert_eq!(total(&[&a, &b], question), 0);
+    let waiting = backup();
+    assert!(
+        !waiting.enabled && waiting.next_run_ms.is_some(),
+        "{waiting:?}"
+    );
+    #[cfg(unix)]
+    {
+        let listed = tool_on(&b, "list_scheduled_tasks", json!({})).unwrap();
+        assert!(!listed["scheduled_tasks"].to_string().contains(&task.id));
+    }
+    if on_studio {
+        std::fs::write(w.root("studio").join("habits/errand.md"), &pause).unwrap();
+    } else {
+        assert_eq!(b.store.cut_off_turns(&session).unwrap(), [(key, T0)]);
+        w.pass(3 * MINUTE, &[&a, &b]);
+        assert_eq!(a.asked(question), 1);
+        // The file arrives after the completed turn has aged out of the copies' notes.
+        w.clock.advance(26 * 60 * MINUTE);
+        w.pass(3 * MINUTE, &[&a, &b]);
+        assert_eq!(backup().status, "completed");
+        std::fs::write(w.root("studio").join("habits/errand.md"), &pause).unwrap();
+    }
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], question), 1);
+    assert_eq!(b.asked(question), usize::from(on_studio));
+    assert_eq!(total(&[&a, &b], "Run the errand."), 0);
+}
+
+#[test]
 fn a_task_cancelled_on_one_copy_runs_on_none() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
@@ -4678,7 +4966,6 @@ fn a_command_event_in_the_missed_interval_is_found_on_the_other_copy() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn a_returning_copy_stops_only_its_obsolete_command_before_the_event() {
     let w = World::new();
@@ -7017,49 +7304,55 @@ mod machine_loss {
 }
 
 #[test]
-fn a_cut_off_run_the_notes_no_longer_reach_is_given_up_and_the_next_one_runs() {
-    // It was down for long, or next to a copy with much to do.
-    for (down, others) in [(26 * 60 * MINUTE, 0), (3 * 60 * MINUTE, 300)] {
-        let w = World::with_remote();
-        let (gone, left) = (w.start("mini"), w.start("studio"));
-        w.pass(5 * MINUTE, &[&gone, &left]);
-        let cut = w.clock.now_ms();
-        let run = format!("habit:pulse:{cut}");
-        cut_off_in(&gone.store, "habit:pulse", &run, cut);
-        drop(gone);
+fn a_run_cut_off_long_ago_is_given_up_and_the_next_one_runs() {
+    a_cut_off_run_the_notes_no_longer_reach_is_given_up(26 * 60 * MINUTE, 0);
+}
 
-        w.clock.advance(down);
-        for n in 0..others {
-            let key = format!("chat:{n}");
-            cut_off_in(&left.store, "chat", &key, w.clock.now_ms());
-        }
-        w.pass(5 * MINUTE, &[&left]);
-        let back = w.start("mini");
-        w.pass(5 * MINUTE, &[&back, &left]);
-        drop(left);
-        w.clock.advance(60 * MINUTE);
-        // A copy on its own publishes every 15 minutes.
-        w.pass(20 * MINUTE, &[&back]);
+#[test]
+fn a_run_cut_off_next_to_a_copy_with_much_to_do_is_given_up_and_the_next_one_runs() {
+    a_cut_off_run_the_notes_no_longer_reach_is_given_up(3 * 60 * MINUTE, 300);
+}
 
-        let turn = back.store.turn_attempt(&run).unwrap().unwrap();
-        assert_eq!(turn.status, ouro_arc::TurnStatus::Abandoned, "{others}");
-        assert!(turn.last_error.unwrap().contains("given up"));
-        assert_eq!(
-            back.asked("Take the pulse"),
-            1,
-            "{others}: the next one ran"
-        );
-        let doctor = w.report("mini");
-        let here = doctor
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["name"] == "mini");
-        assert_eq!(
-            here.unwrap()["given_up"],
-            json!([{"what": "habit:pulse", "due": ouro_arc::format_iso8601_utc(cut)}])
-        );
+fn a_cut_off_run_the_notes_no_longer_reach_is_given_up(down: u64, others: usize) {
+    let w = World::with_remote();
+    let (gone, left) = (w.start("mini"), w.start("studio"));
+    w.pass(5 * MINUTE, &[&gone, &left]);
+    let cut = w.clock.now_ms();
+    let run = format!("habit:pulse:{cut}");
+    cut_off_in(&gone.store, "habit:pulse", &run, cut);
+    drop(gone);
+
+    w.clock.advance(down);
+    for n in 0..others {
+        let key = format!("chat:{n}");
+        cut_off_in(&left.store, "chat", &key, w.clock.now_ms());
     }
+    w.pass(5 * MINUTE, &[&left]);
+    let back = w.start("mini");
+    w.pass(5 * MINUTE, &[&back, &left]);
+    drop(left);
+    w.clock.advance(60 * MINUTE);
+    // A copy on its own publishes every 15 minutes.
+    w.pass(20 * MINUTE, &[&back]);
+
+    let turn = back.store.turn_attempt(&run).unwrap().unwrap();
+    assert_eq!(turn.status, ouro_arc::TurnStatus::Abandoned, "{others}");
+    assert!(turn.last_error.unwrap().contains("given up"));
+    assert_eq!(
+        back.asked("Take the pulse"),
+        1,
+        "{others}: the next one ran"
+    );
+    let doctor = w.report("mini");
+    let here = doctor
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "mini");
+    assert_eq!(
+        here.unwrap()["given_up"],
+        json!([{"what": "habit:pulse", "due": ouro_arc::format_iso8601_utc(cut)}])
+    );
 }
 
 #[test]

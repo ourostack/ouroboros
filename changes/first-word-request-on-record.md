@@ -1,0 +1,1 @@
+When a chat waits so long that a short first word is asked for, the agent can now look up why that word was slow: `daemon_events` keeps how long its request waited for the first byte and how many tokens it read from the prompt cache. Times and counts only.

@@ -34,7 +34,7 @@ use crate::hands::outbound_record::{
     sent_text,
 };
 use crate::hands::self_facts::{self, LanesNow};
-use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
+use crate::heart::copies::{CHAT_READ_LIMIT, Copies, For, SessionMachine, same_chat};
 use crate::heart::hand_off::{sub_agent_heeds, sub_agent_heeds_again};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
@@ -66,7 +66,7 @@ use ouro_core::{
     AS_SAID, AS_SEEN, Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError,
     ModelExecutor, OsRng, Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner,
     SubagentSpec, SubagentState, SubagentStatus, ToolCall, ToolContext, ToolDescriptor,
-    ToolExecutor, ToolOutcome, Trust, deed, random_hex,
+    ToolExecutor, ToolOutcome, Trust, deed, given, random_hex,
 };
 use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
@@ -158,6 +158,10 @@ const PIN: &str = "[shared location: ";
 const LOCATE_WAIT: Duration = Duration::from_secs(80);
 /// The sense that reads and sends the agent's mail.
 const MAIL_SENSE: &str = "mail";
+
+/// How far the clock of the machine a message went from may be ahead of its chat's.
+// 1 min: agent 2027-01-02, #6455, far more than clocks set over the network differ; guess
+const CLOCKS_APART: u64 = 60_000;
 /// How long `mail_sender` waits: the mail service gets up to 15 seconds each for a mailbox read
 /// already under way, the decision, and each part of the sender's waiting mail, and the sense
 /// stops 15 seconds before the action's 60-second deadline to answer. Chosen by the agent fixing
@@ -1342,11 +1346,10 @@ impl DaemonTools {
                 )),
             }
         };
-        let limit = match &input["limit"] {
-            Value::Null => PEEK_DEFAULT,
-            n => n
+        let limit = match given(input, "limit") {
+            None => PEEK_DEFAULT,
+            Some(n) => n
                 .as_u64()
-                .filter(|n| *n > 0)
                 .ok_or_else(|| format!("`limit` must be a whole number above 0, not {n}"))?,
         };
         if let Some(session) = session.as_deref()
@@ -1572,36 +1575,53 @@ impl DaemonTools {
     /// Refuses, once, a message to a chat where another copy already sent these words, or may
     /// have sent something, and again when there is another such send. Not when this same send is
     /// `left` where it can still be asked about: making it again brings its receipt, whatever else
-    /// went there. `left` is told whether one of them was this very call, by its key.
-    #[allow(clippy::too_many_arguments)]
+    /// went there. `left` is told whether one of them was this very call, by its key. Where one may
+    /// have arrived, the chat itself is asked, and the agent told what it shows (#6455).
     fn not_sent_by_a_copy(
         &self,
         copies: &Copies,
         ctx: &ToolContext,
         to: &Destination<'_>,
-        text: &str,
-        said: &str,
+        (text, said): (&str, &str),
         this: &str,
         left: impl FnOnce(bool) -> Result<bool, String>,
     ) -> Result<(), String> {
         let (session, guest) = (&ctx.session_id, ctx.trust.is_guest());
         let (sense, chat) = (to.sense, to.conversation_id);
-        let Some((keys, note)) = copies.sent_elsewhere(session, guest, sense, chat, said) else {
+        let Some(there) = copies.sent_elsewhere(session, guest, sense, chat, said) else {
             return Ok(());
         };
-        if left(keys.iter().any(|key| key == this))? {
+        if left(there.keys.iter().any(|key| key == this))? {
             return Ok(());
         }
-        let call = (
-            session.to_string(),
-            format!("copy\0{}\0{said}", sent_content(to, text)),
-        );
+        {
+            let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
+            let again = told.iter().any(|(call, known)| {
+                held_as(call, session, to, text, said)
+                    && there.keys.iter().all(|key| known.contains(key))
+            });
+            if again {
+                return Ok(());
+            }
+            let held = format!("{}{}", held_at(to, text, said), text.trim());
+            told.insert((session.to_string(), held), there.keys.clone());
+        }
+        let shown = there.unsure_since.and_then(|since| {
+            let since = since.saturating_sub(CLOCKS_APART);
+            self.host()?
+                .said_in_chat(sense, chat, since, CHAT_READ_LIMIT)
+        });
+        // Before they are written as JSON, whose escapes could hide a secret from the redactor.
+        let shown: Option<Vec<String>> =
+            shown.map(|said| said.iter().map(|s| self.redactor.redact(s)).collect());
+        let said = self.redactor.redact(said);
+        Err(there.instead(&said, shown.as_deref(), guest))
+    }
+
+    /// This message goes out now, so the next with its words is pointed out again.
+    fn no_longer_held(&self, session: &str, to: &Destination<'_>, text: &str, said: &str) {
         let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
-        if (told.get(&call)).is_some_and(|known| keys.iter().all(|key| known.contains(key))) {
-            return Ok(());
-        }
-        told.insert(call, keys);
-        Err(note)
+        told.retain(|call, _| !held_as(call, session, to, text, said));
     }
 
     fn send_message(
@@ -1685,7 +1705,7 @@ impl DaemonTools {
                         // A copy whose turn this one took over may have left this same call.
                         let (session, key) = (&ctx.session_id, &idempotency_key);
                         let left = |this| copies.was_left(session, key, &input, this, cancel);
-                        self.not_sent_by_a_copy(copies, ctx, &to, text, &said, key, left)?;
+                        self.not_sent_by_a_copy(copies, ctx, &to, (text, &said), key, left)?;
                     }
                     let from = &ctx.session_id;
                     again |= copies.may_be_out(from, &idempotency_key, &input);
@@ -1695,6 +1715,7 @@ impl DaemonTools {
                         .err()
                         .map(|why| self::unannounced(ctx.trust.is_guest(), &why));
                     still_stands(copies, ctx, &idempotency_key, again, cancel)?;
+                    self.no_longer_held(&ctx.session_id, &to, text, &said);
                 }
                 let sent = copies.send_through_another(
                     For::SendMessage,
@@ -1777,6 +1798,7 @@ impl DaemonTools {
         let goes = goes.as_deref().unwrap_or(text);
         if attachments.is_empty()
             && !tried
+            && !host.has_turn_answer(sense, conversation_id, goes)
             && !host
                 .was_handed(sense, &idempotency_key)
                 .map_err(|e| e.to_string())?
@@ -1809,7 +1831,7 @@ impl DaemonTools {
         let copies = told;
         if let Some(copies) = copies.filter(|_| !tried) {
             let key = &idempotency_key;
-            self.not_sent_by_a_copy(copies, ctx, &to, text, &said, key, |_| Ok(false))?;
+            self.not_sent_by_a_copy(copies, ctx, &to, (text, &said), key, |_| Ok(false))?;
         }
         {
             let content = sent_content(&to, text);
@@ -1822,6 +1844,7 @@ impl DaemonTools {
             // The turn there would say it, and nothing checks a turn's own words against this.
             if sense == IMESSAGE_SENSE
                 && !tried
+                && !host.has_turn_answer(sense, conversation_id, goes)
                 && let Some(why) = host.unsettled_repeat(conversation_id, to.in_reply_to, goes)?
             {
                 return Err(why);
@@ -1837,9 +1860,7 @@ impl DaemonTools {
         if let Some(copies) = copies {
             still_stands(copies, ctx, &idempotency_key, again, cancel)?;
             // Only now, so a warning doesn't have the same send pointed out twice.
-            let pointed_out = format!("copy\0{}\0{said}", sent_content(&to, text));
-            let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
-            told.remove(&(ctx.session_id.clone(), pointed_out));
+            self.no_longer_held(&ctx.session_id, &to, text, &said);
         }
         if let Some(asked) = to_job {
             let handed = host.put_in_chat(
@@ -1890,6 +1911,19 @@ impl DaemonTools {
                 name_people(&mut receipt, &host, ctx.trust, self.clock.now_ms());
                 return Ok(send_receipt(receipt, unannounced));
             }
+        }
+        if attachments.is_empty() && made_here {
+            host.reserve_turn_answer(
+                sense,
+                conversation_id,
+                &Handed {
+                    from: &ctx.session_id,
+                    text: goes,
+                    in_reply_to: to.in_reply_to,
+                    key: &idempotency_key,
+                },
+                cancel,
+            )?;
         }
         let recorder = self.recorder();
         let result = if made_here && sense == receipts::PEERS && attachments.is_empty() {
@@ -1978,6 +2012,7 @@ impl DaemonTools {
         if let Some(copies) = copies {
             copies.after_send(&idempotency_key, result.is_err());
         }
+        host.finish_direct_answer(sense, conversation_id, &idempotency_key);
         let sent = match result.map_err(|error| {
             // Only when it certainly didn't go out: "carry on another way" after a send that
             // may have would send it twice.
@@ -2468,22 +2503,19 @@ impl DaemonTools {
             ));
         }
 
-        let max_rows = match input.get("limit") {
-            None | Some(Value::Null) => DEFAULT_QUERY_MAX_ROWS,
+        let max_rows = match given(input, "limit") {
+            None => DEFAULT_QUERY_MAX_ROWS,
             Some(v) => {
                 let raw = v
                     .as_u64()
                     .ok_or_else(|| "`limit` must be a positive integer".to_string())?;
-                if raw == 0 {
-                    return Err("`limit` must be at least 1".into());
-                }
                 usize::try_from(raw)
                     .unwrap_or(MAX_QUERY_ROWS_CAP)
                     .min(MAX_QUERY_ROWS_CAP)
             }
         };
-        let max_bytes = match input.get("max_bytes") {
-            None | Some(Value::Null) => DEFAULT_QUERY_MAX_BYTES,
+        let max_bytes = match given(input, "max_bytes") {
+            None => DEFAULT_QUERY_MAX_BYTES,
             Some(v) => {
                 let raw = v
                     .as_u64()
@@ -3084,7 +3116,7 @@ impl ToolExecutor for DaemonTools {
                     "type": "object",
                     "properties": {
                         "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. Background commands: `SELECT command, status, exit_code FROM jobs`. Mutually exclusive with `table`."},
-                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings, turn boundaries and how long chat, scheduled and command turns took to get ready (`preparation`; its `host` step is waiting for a model, checking the sender, reading attachments and, on Windows, a foreground command in the session; `friends` is telling the friends server, and starting the MCP servers for it; `notes` is what was left to wait for your other machines' notes, read beside the steps before it, and `notes_read` splits the whole read: when it `ended` as `failed`, `gave_up` or `remote_away`, you may have lacked the newest), read `daemon_events` (newest first, matched by `turn_id`). What happened in a turn says which, in which chat (`session_id`) and how many milliseconds in (`turn_ms`). It also says whether a chat had to wait so long that a short word was asked for (`first_word_due`), and whose words reached them first: `first_word_from_word_step`, `first_word_from_turn` (any other step's) or `first_word_none`. An answer that ends the turn counts once it is written; its delivery isn't checked. `first_request_asked` is when the request that was running when that word fell due was asked, and the other `first_request_` row written with it what became of it: `answered` (it began to, wanted or not), `rested` (`rest` or NO_REPLY was all the turn read of it), `stopped` (the model's service blocked it, even after its first words), `failed` (likewise), `said_nothing`, or `let_go_` and why (`let_go_turn_went_on` is also a stop by the person). For when a safety check blocked a model, read `arc_records` with kind `model_blocks`. Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
+                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings, turn boundaries and how long chat, scheduled and command turns took to get ready (`preparation`; its `host` step is waiting for a model, checking the sender, reading attachments and, on Windows, a foreground command in the session; `friends` is telling the friends server, and starting the MCP servers for it; `notes` is what was left to wait for your other machines' notes, read beside the steps before it, and `notes_read` splits the whole read: when it `ended` as `failed`, `gave_up` or `remote_away`, you may have lacked the newest), read `daemon_events` (newest first, matched by `turn_id`). What happened in a turn says which, in which chat (`session_id`) and how many milliseconds in (`turn_ms`). It also says whether a chat had to wait so long that a short word was asked for (`first_word_due`), and whose words reached them first: `first_word_from_word_step`, `first_word_from_turn` (any other step's) or `first_word_none`. Its `word_request` says in `request` how long that request waited for its first byte and how much of the chat it read from the prompt cache. An answer that ends the turn counts once it is written; its delivery isn't checked. `first_request_asked` is when the request that was running when that word fell due was asked, and the other `first_request_` row written with it what became of it: `answered` (it began to, wanted or not), `rested` (`rest` or NO_REPLY was all the turn read of it), `stopped` (the model's service blocked it, even after its first words), `failed` (likewise), `said_nothing`, or `let_go_` and why (`let_go_turn_went_on` is also a stop by the person). For when a safety check blocked a model, read `arc_records` with kind `model_blocks`. Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
                         "id": {"type": "string", "description": "With `table`: only the row with this id."},
                         "lane": {"type": "string", "enum": ["outward", "inner"], "description": "With `table`: only rows in this lane (`obligations`)."},
                         "kind": {"type": "string", "description": "With `table`: only rows of this kind."},
@@ -3183,7 +3215,7 @@ impl ToolExecutor for DaemonTools {
                     "properties": {
                         "to": {"type": "string", "description": "To call someone (with `opening`): the number, in E.164 form, for example `+15551234567`."},
                         "for": {"type": "string", "description": "Who it's for, by name or friend id, when several people have the number."},
-                        "opening": {"type": "string", "description": "Your first words, exactly as they'll hear them: who you are and what you'd like, in one or two short sentences. Anybody may pick up, so if any of it is private, ask for the person and don't say what it's about. Whoever picks up hangs up on silence, so it's said for you, with no turn first."},
+                        "opening": {"type": "string", "description": "Your first words, exactly as they'll hear them: `Hi, I'm [name]'s digital assistant.`, with the name of the person you work for, then what you'd like, in one or two short sentences. Anybody may pick up, so if any of it is private, ask for the person and don't say what it's about. Whoever picks up hangs up on silence, so it's said for you, with no turn first."},
                         "purpose": {"type": "string", "description": "Why you're calling: what to find out or settle, every fact they may ask for, and what may be agreed to without asking you. Your voice knows nothing else about it. Below Family, a call put here keeps its own."},
                         "call_id": {"type": "string", "description": "Instead of `to`: the call to answer a question on, or to stay with."},
                         "answer": {"type": "string", "description": "With `call_id`: what you'd have the voice tell them, in a sentence. It answers the question it asked you. If it asked none, it still hears this at once and acts on it, for example `Wrong number: apologise and hang up`."}
@@ -3608,6 +3640,26 @@ pub(crate) fn sent_whole(text: &str, files: &[Value]) -> String {
         let word = |name: &str| file[name].as_str().unwrap_or_default();
         said + &sent_file(word("handle"), word("name"))
     })
+}
+
+/// Where a message held for what another copy sent is noted, before its words: the chat, and the
+/// files it has, which `said` ([`sent_whole`]) has after its `text`.
+fn held_at(to: &Destination<'_>, text: &str, said: &str) -> String {
+    let files = said.strip_prefix(text.trim()).unwrap_or_default();
+    format!("copy\0{}{files}\0\0", sent_content(to, ""))
+}
+
+/// Whether `call` is this message, held before: in the same words, or with some added, such as that
+/// it may be a repeat.
+fn held_as(
+    (from, held): &(String, String),
+    session: &str,
+    to: &Destination<'_>,
+    text: &str,
+    said: &str,
+) -> bool {
+    let words = held.strip_prefix(&held_at(to, text, said));
+    from == session && words.is_some_and(|words| text.contains(words))
 }
 
 /// Whether this machine's iMessage sense can look in Find My.

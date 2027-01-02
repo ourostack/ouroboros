@@ -63,6 +63,11 @@ describe("limit origins gate", () => {
     ]) expect(names(`${comment}\nconst MAX_WAIT: u64 = 15;`), comment).toEqual(["MAX_WAIT"])
   })
 
+  it("reads files with Windows line endings the same", () => {
+    expect(names(`${ORIGIN}\r\nconst MAX_WAIT: u64 = 15;\r\n`)).toEqual([])
+    expect(names("impl Default for Scope {\r\n            max_tokens: Some(160_000),\r\n}\r\nlet max_tokens: 5,\r\n")).toEqual(["Scope.max_tokens"])
+  })
+
   it("fails a new limit and a settled one still listed, and never lets the list grow", () => {
     const limits = findLimits("a.rs", "const MAX_A: u8 = 2;\nconst MAX_B: u8 = 2;")
     expect(checkLimits(limits, { "a.rs": { MAX_A: 1, MAX_B: 1 } })).toEqual({ errors: [], left: 2 })

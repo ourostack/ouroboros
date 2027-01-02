@@ -78,6 +78,7 @@ function asOuroFor(typed: string, agent: string): string | null {
   const two = words.slice(0, 2).join(" ")
   const name = SAME.has(two) ? two : words[0] ?? ""
   const rest = words.slice(name.split(" ").length).join(" ")
+  if (RENAMED[name] && rest === "--help") return `ouro ${name === "down" ? "stop" : name} --help`
   if (SAME.has(name)) return `ouro ${name}${rest && ` ${rest}`} --agent ${named}`
   if (name === "doctor" && /^(?:--probe )?--all(?: --tell [^-]\S*)?(?: --json)?$|^--tell [^-]\S*(?: --json)?$/.test(rest)) return `ouro doctor ${rest}`
   if (name === "doctor" && /(?:^| )--in-hand [^-]/.test(rest)) return `ouro doctor --agent ${named} ${rest}`
@@ -118,6 +119,11 @@ export function sayOuro(text: string, agent: string): string {
       changed += 1
       return `sign in with \`${instead}\``
     })
+    // `ouro` finds the agent's folder by its name.
+    .replace(/point --bundle at a \.ouro directory containing agent\.json, e\.g\. `ouro-v2 status --bundle [^`\n]+`/g, () => {
+      changed += 1
+      return "name an agent that is here: `ouro status` lists them"
+    })
     // `ouro repair` shows each repair as it makes it, and has no rehearsal.
     .replace(/`ouro-v2 doctor [^`\n]*--fix --dry-run` lists them, (`ouro-v2 doctor [^`\n]*--fix` makes them)/g, "$1")
     // "`…` there" and "`…` on attic" are for another machine, which may be a container without `ouro`.
@@ -135,8 +141,17 @@ export function sayOuroOfATurn(text: string, agent: string): string {
   return sayOuro(text.replace(/, pass `--credential-stdin`, or use `--synthetic`/g, ""), agent)
 }
 
+/** ouro-v2's JSON as it printed it, with `say` applied to its own words and to the commands it suggests next. */
+export function sayOuroInJson(text: string, say: (words: string) => string): string {
+  return text.replace(/"(fix|repair|says|message|error|problem|why|command)"(\s*:\s*)("(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")/g, (whole, key: string, gap: string, value: string) => {
+    const was = JSON.parse(value) as string
+    const now = key === "command" ? say(`\`${was}\``).slice(1, -1) : say(was)
+    return now === was ? whole : `"${key}"${gap}${JSON.stringify(now)}`
+  })
+}
+
 /** Where ouro-v2's JSON has its own words. Others hold what somebody else wrote, such as a task's title or a server's output. */
-const ITS_WORDS = new Set(["fix", "says", "message", "error", "why"])
+const ITS_WORDS = new Set(["fix", "repair", "says", "message", "error", "problem", "why"])
 
 /** One of ouro-v2's JSON answers, with its own words in it said as sayOuro says them. */
 export function sayOuroIn<T>(value: T, agent: string, key = ""): T {

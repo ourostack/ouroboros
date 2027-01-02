@@ -14,7 +14,7 @@ use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, ScheduledTask, TASK_WATCHING, WakeOn,
     format_iso8601_utc,
 };
-use ouro_core::{OsRng, ToolContext, random_hex};
+use ouro_core::{OsRng, ToolContext, given, random_hex};
 use serde_json::{Value, json};
 
 const DEFAULT_EXPIRES_MINUTES: u64 = 24 * 60;
@@ -44,7 +44,12 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn number(input: &Value, key: &str, min: u64) -> Result<Option<u64>, String> {
-    match input.get(key) {
+    let value = if min == 0 {
+        input.get(key)
+    } else {
+        given(input, key)
+    };
+    match value {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
             .as_u64()
@@ -283,6 +288,7 @@ impl Request {
             trust: Some(ctx.trust.as_str().into()),
             machine_id: store.machine(),
             peer_warnings: Default::default(),
+            cut_off_sessions: Default::default(),
         };
         let monitor = JobMonitor {
             job_id: job_id.to_string(),

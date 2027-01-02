@@ -944,6 +944,42 @@ fn a_refusal_after_approval_names_the_original_sender_even_across_restart() {
     client.shutdown();
 }
 
+/// A promise made before or after the approval is under the turn that asked.
+#[test]
+fn a_refusal_after_an_approval_is_told_to_somebody_it_had_written_to() {
+    let facts = Arc::new(Mutex::new(Vec::new()));
+    let kept = facts.clone();
+    let mut runner = approval_runner();
+    let r = Arc::get_mut(&mut runner).unwrap();
+    let asks = std::mem::replace(&mut r.run, Box::new(|_, _| TurnReply::Silent));
+    r.run = Box::new(move |req, on_delta| match req.text.as_str() {
+        "ship it" => asks(req, on_delta),
+        text => {
+            kept.lock().unwrap().push(text.to_string());
+            TurnReply::Text("That was blocked.".into())
+        }
+    });
+    r.resume = Box::new(|_| TurnReply::Refused {
+        reason: "safety".into(),
+        already_sent: true,
+    });
+    *r.wrote.get_mut() = true;
+    *r.wrote_as.get_mut().unwrap() = Some("chat:chat-dm:asks".into());
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("asks", "ship it")).unwrap();
+    wait_for("card", || rec.texts().len() == 1);
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("yes", "1")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts().last().unwrap(), "That was blocked.");
+    let facts = facts.lock().unwrap();
+    assert_eq!(facts.len(), 1, "{facts:?}");
+    assert!(facts[0].contains("- \"Let me look.\"\n"), "{}", facts[0]);
+    assert!(rig.store.turn_refused("chat:chat-dm:asks").unwrap());
+    client.shutdown();
+}
+
 /// After an approval, what the turn sends is kept under the turn that asked. A failure after that
 /// finds it there, so nobody is told that there was no answer. It may have been only a note, so the
 /// answer is still owed.

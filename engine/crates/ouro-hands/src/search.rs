@@ -20,7 +20,7 @@ use crate::web::{
     PinnedResolver, agent_user_agent, decode_html_entities, parse_and_check_url_syntax,
     read_response_body, remaining_timeout, strip_all_tags, validate_and_resolve,
 };
-use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, given};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -600,15 +600,12 @@ impl WebSearchTools {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "`query` (non-empty string) is required".to_string())?;
-        let max_results = match input.get("max_results") {
-            None | Some(Value::Null) => DEFAULT_MAX_RESULTS,
+        let max_results = match given(input, "max_results") {
+            None => DEFAULT_MAX_RESULTS,
             Some(v) => {
                 let raw = v
                     .as_u64()
                     .ok_or_else(|| "`max_results` must be a positive integer".to_string())?;
-                if raw == 0 {
-                    return Err("`max_results` must be at least 1".into());
-                }
                 usize::try_from(raw)
                     .unwrap_or(MAX_RESULTS_CAP)
                     .min(MAX_RESULTS_CAP)
@@ -1637,18 +1634,38 @@ mod tests {
     }
 
     #[test]
-    fn input_validation_rejects_empty_query_zero_max_results_and_bad_site() {
+    fn a_max_results_of_0_is_the_same_as_leaving_it_out() {
+        let hosted = FakeHosted::new(Ok(vec![hit("Rust", "https://rust-lang.org/", "fast")]));
+        let (tools, _) = tools_with(vec![], &[]);
+        let tools = tools.with_hosted_search(Arc::clone(&hosted) as Arc<dyn HostedSearch>);
+        for input in [
+            json!({"query": "q", "max_results": 0}),
+            json!({"query": "q"}),
+        ] {
+            assert!(!call(&tools, Trust::Friend, input).is_error);
+        }
+        let usual = ("q".to_string(), DEFAULT_MAX_RESULTS);
+        assert_eq!(*hosted.queries.lock().unwrap(), [usual.clone(), usual]);
+    }
+
+    #[test]
+    fn input_validation_rejects_empty_query_negative_max_results_and_bad_site() {
         let tools = WebSearchTools::new()
             .with_http_client(FakeHttp::ok("text/html", ""))
             .with_key_provider(StaticKeys::empty());
         assert!(call(&tools, Trust::Friend, json!({"query": "   "})).is_error);
+        let negative = call(
+            &tools,
+            Trust::Friend,
+            json!({"query": "ok", "max_results": -1}),
+        );
+        assert!(negative.is_error);
         assert!(
-            call(
-                &tools,
-                Trust::Friend,
-                json!({"query": "ok", "max_results": 0})
-            )
-            .is_error
+            negative
+                .content
+                .contains("`max_results` must be a positive integer"),
+            "{}",
+            negative.content
         );
         assert!(
             call(

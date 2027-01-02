@@ -295,3 +295,46 @@ fn a_quiet_look_is_no_moment_of_the_chat() {
     let said: Vec<_> = moments.into_iter().map(|m| m.text).collect();
     assert_eq!(said, ["Morning!", "morning!"]);
 }
+
+/// The first word leaves the rest open with `MORE:`, and a model then refuses that rest (#5592).
+#[test]
+fn a_first_word_whose_rest_is_refused_is_followed_by_word_that_it_ended() {
+    const BLOCKED: &str = "[blocked here; the person here didn't write this]";
+    let (go, held) = std::sync::mpsc::channel();
+    let held = std::sync::Mutex::new(held);
+    let w = world(
+        move |r| {
+            let last = r.messages.last().map(Message::text).unwrap_or_default();
+            if newest(r).contains(BLOCKED) {
+                return Ok(say("That was blocked, so no timetable."));
+            }
+            if last.contains("you haven't written to them since they wrote") {
+                let text = "MORE: Checking the timetable.";
+                let word = json!({"sense": "teams", "conversation_id": "conv-nora", "text": text});
+                return Ok(call("word", "send_message", word));
+            }
+            // The answer takes until they have the word, and is then refused.
+            let held = held.lock().unwrap();
+            held.recv_timeout(crate::patience::PATIENCE).unwrap();
+            Err(ModelError::Refused("cyber".into()))
+        },
+        |_| rest(),
+    );
+    let teams = w.teams.as_ref().unwrap();
+    teams.nora_sends("m1", "when is my train?");
+    crate::patience::until("the first word", || !w.sent().is_empty());
+    go.send(()).unwrap();
+    teams.idle();
+    assert_eq!(
+        w.sent(),
+        [
+            "Checking the timetable.",
+            "That was blocked, so no timetable."
+        ]
+    );
+    let requests = w.model.requests();
+    let facts = requests.iter().map(newest).find(|t| t.contains(BLOCKED));
+    let facts = facts.unwrap();
+    assert!(facts.contains("- \"Checking the timetable.\"\n"), "{facts}");
+    assert!(!facts.contains("when is my train?"), "{facts}");
+}

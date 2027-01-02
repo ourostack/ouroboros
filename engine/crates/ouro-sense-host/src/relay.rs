@@ -12,13 +12,15 @@
 //! share a wake, but keep their own journal entries. A message that may not have arrived wakes it
 //! once: see [`IN_DOUBT`].
 //!
-//! With no turn in the chat, relay declines with [`Relayed::NoRunningTurn`] and journals nothing,
-//! and the caller sends the message itself.
+//! With no turn in the chat, or an authorized sender and a turn already still or a person
+//! already waiting for a word, relay declines with [`Relayed::NoRunningTurn`] and journals
+//! nothing, and the caller sends the message itself.
 //!
 //! A handed message is journaled like an inbound one, under the key its direct send would have
 //! used, so a retry or a restart never says it twice. It is marked `transport_meta.relay`, so it
 //! is never taken for the person's words.
 
+use crate::runner::Wrote;
 use ouro_core::ModelError;
 use ouro_core::exec::Trust;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
@@ -77,18 +79,37 @@ impl About {
 pub(crate) enum On<'a> {
     /// A message the person sent at this time.
     Message(u64),
+    /// What they had written, read once more after its answer.
+    Look,
     /// What the session `from` had for the chat.
     News { from: &'a str, about: Option<About> },
 }
 
+/// What a chat had from a turn by the time a model refused the rest.
+pub(crate) struct Got {
+    /// Its messages, oldest first unless `mixed`.
+    pub wrote: Vec<Wrote>,
+    /// Whether `wrote` is of two kinds, whose order isn't kept.
+    pub mixed: bool,
+    /// Whether they also see the start of a message that the refusal cut short.
+    pub unfinished: bool,
+    /// How many messages they sent after the last of it. None of it answers those.
+    pub later: usize,
+}
+
 /// The facts of a refused turn for the one that tells its chat. `said` is what each model asked
-/// answered, when one gave its own reason.
-pub(crate) fn refused(why: &str, said: Option<&str>, on: &On<'_>) -> String {
+/// answered, when one gave its own reason. `got` is none when the chat had nothing.
+pub(crate) fn refused(why: &str, said: Option<&str>, on: &On<'_>, got: Option<&Got>) -> String {
     let at = ouro_arc::format_iso8601_utc;
     let message = "that this message was blocked and isn't answered".to_string();
     let (what, state, tell) = match on {
         On::Message(sent_at) => (
             format!("the message they sent here at {}", at(*sent_at)),
+            "",
+            message,
+        ),
+        On::Look => (
+            "your second look at what they wrote here".to_string(),
             "",
             message,
         ),
@@ -161,14 +182,72 @@ pub(crate) fn refused(why: &str, said: Option<&str>, on: &On<'_>) -> String {
         .map(|reason| format!(" The reason it gave is its category `{reason}`."))
         .unwrap_or_default();
     let said = said.map(|said| format!(" {said}")).unwrap_or_default();
+    let sent = got.map_or(" and sent them nothing", |_| "");
+    let tell = match got {
+        None => format!("Nobody has told them. Tell them here, in your own words, {tell}, and"),
+        Some(got) if got.later > 0 => format!(
+            "{}\nThey don't know that it ended. Tell them here, in your own words, that the rest was \
+             blocked, what isn't done or answered, and",
+            quoted(got)
+        ),
+        Some(got) => format!(
+            "{}\nWhat the turn was asked isn't shown here, because it was blocked. They don't know that \
+             it ended. If those words say that more is coming, or leave anything open, tell them here, \
+             in your own words, that the rest was blocked, which part isn't done, and",
+            quoted(got)
+        ),
+    };
+    let rest = match got {
+        Some(got) if got.later == 0 => {
+            " If those words are the whole answer, they need nothing more: call rest. If you can't \
+             tell, say in a line that it ended early."
+        }
+        _ => "",
+    };
     format!(
-        "{REFUSED}\nThe AI model you run on refused your turn on {what}, so it ended early and sent \
-         them nothing.{reason}{said}{state} Such a refusal can be a mistake. What the turn had finished \
+        "{REFUSED}\nThe AI model you run on refused your turn on {what}, so it ended early{sent}.\
+         {reason}{said}{state} Such a refusal can be a mistake. What the turn had finished \
          still stands.\n\
-         Nobody has told them. Tell them here, in your own words, {tell}, and what you can do next, \
-         such as a properly different way to get there or who could do that part. Don't send the \
+         {tell} what you can do next, \
+         such as a properly different way to get there or who could do that part.{rest} Don't send the \
          same request again, and don't reword it to get it past."
     )
+}
+
+/// What a chat got from a turn, whole, a line for each message.
+fn quoted(got: &Got) -> String {
+    let line = |wrote: &Wrote| {
+        let words: Vec<_> = wrote.text.split_whitespace().collect();
+        let what = match words.is_empty() {
+            true => "files without words".to_string(),
+            false => format!("\"{}\"", words.join(" ")),
+        };
+        let unsure = match wrote.confirmed {
+            true => "",
+            false => " (it isn't known whether this arrived)",
+        };
+        format!("\n- {what}{unsure}")
+    };
+    let order = match got.mixed {
+        true => " (perhaps not in this order)",
+        false => "",
+    };
+    let mut told = match got.wrote.is_empty() {
+        true => "It had already written to them, and what it wrote can't be read now.".to_string(),
+        false => format!(
+            "It had already sent them this{order}:{}",
+            got.wrote.iter().map(line).collect::<String>()
+        ),
+    };
+    if got.unfinished {
+        told += "\nThey also see the start of a message that was cut short.";
+    }
+    match got.later {
+        0 => {}
+        1 => told += "\nThey wrote once more after that, and that message isn't answered.",
+        n => told += &format!("\nThey wrote {n} more messages after that, and none is answered."),
+    }
+    told
 }
 
 /// Whether `text` opens with what another session brought, or with a refused turn's facts, below
@@ -226,7 +305,7 @@ pub const SEEN_TO: &str = "What another of your sessions gave you to say here, a
 pub enum Relayed {
     /// The chat's turn has it, or it goes out right after that turn.
     Handed,
-    /// No turn is running in the chat; nothing was journaled, so the caller sends it.
+    /// Nothing was journaled; the caller sends it, without waiting on the chat's turn.
     NoRunningTurn,
     /// The same item was handed over before; nothing new happened.
     AlreadyHanded,

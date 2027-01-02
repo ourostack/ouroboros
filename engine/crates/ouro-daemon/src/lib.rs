@@ -281,6 +281,12 @@ const MID_TURN_CHATS: &[(&str, bool, &str)] = &[
     ("voice", false, ""),
 ];
 
+/// Said with a person's message, except below Family, whose turns are never shown what was saved.
+/// Offered every tool a chat has, Claude Sonnet 5.5 skips saving when the remark also calls for work,
+/// unless it's told that saving comes before the work, and that an earlier message counts as well as
+/// the last. Count again with `examples/heard_once.rs` before changing a word.
+const REMARK: &str = "Before you answer, look anything up or redo any work, go through each message below, even if the last one asks something else. Does one put you right on anything that can come up again (units, where someone goes or a thing is, whose something is, who decides, how a device works, what someone can't be trusted with, their style), or on something you did or advised that doesn't work? Does one say or show they're glad of something you did (loved it, found it useful, were relieved)? If so, your first tool call is record_feedback with the id of that message; do the rest after. Fixing it here isn't remembering it. Bare thanks, a typo, a change of mind or a detail of this one job doesn't count. Don't mention this check to them.";
+
 /// Told in a chat that streams, so the agent's own text is its voice there and `send_message`,
 /// which arrives whole and silences that text, is not.
 const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It goes where the message that opened this turn was written, in its thread or the main chat; answer one from anywhere else in the chat with send_message. For the message that opened it, write a word or an update as plain text just before the tool calls it goes with (it is sent as its own message), end with the answer as plain text, and use send_message only to send a file. Once you use send_message here, plain text no longer reaches them this turn: send the rest with it too.";
@@ -5276,8 +5282,11 @@ impl Daemon {
                 heart::scheduler::still_scheduled(&arc, &turn.inbound_key)?
             };
             // Turning a task off means it doesn't wake again. A turn it woke that has done some of
-            // its work goes on, as any other turn does.
-            let scheduled = scheduled.filter(|on| *on || !turn.has_stepped());
+            // its work goes on, except for pause questions: only the scheduler can check that
+            // the pause still applies and that the turn still has permission to resume it.
+            let scheduled = scheduled.filter(|on| {
+                *on || !turn.has_stepped() || heart::habit_pause::is_question(&turn.inbound_key)
+            });
             let schedulers =
                 scheduled.is_some() && heart::scheduler::is_occurrence(&turn.inbound_key);
             if turn.fruitless() >= MAX_TURN_ATTEMPTS && !theirs {
@@ -7444,6 +7453,10 @@ impl Daemon {
     /// message, never in `system`.
     fn turn_evidence_at(&self, req: &TurnRequest, now_ms: u64) -> String {
         let mut evidence = self.volatile_context(req, now_ms);
+        let message = req.reply_to.as_ref().and_then(|to| to.message_id.as_ref());
+        if message.is_some() && !req.trust.is_guest() {
+            push_line(&mut evidence, REMARK);
+        }
         let opened_arc;
         let arc_ref = match self.state.get() {
             Some(s) => Some(s.arc.as_ref()),
@@ -7479,6 +7492,10 @@ impl Daemon {
         let sessions = [req.session.as_str(), &self.canonical_session(&req.session)];
         let sends = self.copies().filter(|_| !req.trust.is_guest());
         if let Some(text) = sends.and_then(|copies| copies.sends_from(&sessions)) {
+            push_line(&mut evidence, &self.redactor.redact(&text));
+        }
+        let own = arc_ref.filter(|_| !req.trust.is_guest());
+        if let Some(text) = own.and_then(|arc| self.sends_from_cut_off(arc, sessions[1])) {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
         if let Some(arc) = arc_ref {
@@ -7915,7 +7932,8 @@ impl Daemon {
 
     /// The config sub-agents start from. A sub-agent's first message is its task, with no
     /// evidence on it, so the turn's `evidence` goes in an uncached second system block. Its
-    /// conversation is new, so its instructions list every skill there is now. It counts its calls
+    /// conversation is new, so its instructions list every skill there is now. [`REMARK`] is left
+    /// out: it is about a message only the parent sees. It counts its calls
     /// together with `turn`, its parent's: the same call from both is meant twice.
     fn subagent_turn_config(
         &self,
@@ -7929,9 +7947,11 @@ impl Daemon {
         cfg.remind.clone_from(&turn.remind);
         let instructions = instructions_for(&self.instructions, cfg.trust);
         let now = with_skills(&instructions, &self.extensions().skills);
+        let evidence: Vec<&str> = evidence.lines().filter(|line| *line != REMARK).collect();
+        let evidence = evidence.join("\n");
         let mut input = self.prompt_input(&cfg);
         input.static_instructions = &now;
-        input.volatile_context = Some(evidence);
+        input.volatile_context = Some(&evidence);
         cfg.system = ouro_mind::assemble(&input).system;
         cfg
     }
@@ -11988,6 +12008,27 @@ mod approval_durability_tests {
         let lamp = json!({"item": "lamp"});
         let key = |cfg: &TurnConfig| cfg.cause.as_ref().unwrap().action_key("order", &lamp);
         assert_ne!(key(&parent), key(&child));
+    }
+
+    #[test]
+    fn a_subagent_is_not_asked_whether_to_save_its_parents_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(make_test_bundle(dir.path())).unwrap();
+        let mut req = TurnRequest::new("imessage:kit", "grams please");
+        req.trust = Trust::Family;
+        req.reply_to = Some(ouro_sense_host::runner::ReplyTo {
+            sense: "imessage".into(),
+            conversation_id: "kit".into(),
+            message_id: Some("m1".into()),
+            in_reply_to: None,
+        });
+        let mut evidence = daemon.turn_evidence_at(&req, 0);
+        assert!(evidence.contains(REMARK));
+        push_line(&mut evidence, "Kit likes tea.");
+        let parent = daemon.conversation_turn_config(&req, "m");
+        let child = daemon.subagent_turn_config(&req, &parent, &evidence);
+        let told = |words: &str| child.system.iter().any(|block| block.text.contains(words));
+        assert!(told("Kit likes tea.") && !told(REMARK));
     }
 
     #[test]

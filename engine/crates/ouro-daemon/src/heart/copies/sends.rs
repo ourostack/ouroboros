@@ -34,6 +34,14 @@ const NOT_SENT: &str = "not_sent";
 /// It may have left; nothing says so.
 const UNKNOWN: &str = "unknown";
 
+/// What `send_message` does about a send that may have arrived.
+const ASKED_FIRST: &str = "Before `send_message` sends there again, it reads that chat where it can \
+                           and tells you what it shows. Where it can't, say so in what you send, \
+                           like \"in case this didn't reach you\"";
+/// How many messages of a chat the agent is shown before it sends there again.
+// 10: agent 2027-01-02, #6455, the one in doubt is among the first after it was announced; guess
+const SHOWN: usize = 10;
+
 /// One send to one recipient, as a note carries it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Sent {
@@ -340,6 +348,11 @@ impl Copies {
     /// other copies sent from that chat to anybody else lately, recipient by recipient. `None`
     /// when they sent nothing from there.
     pub fn sends_from(&self, sessions: &[&str]) -> Option<String> {
+        self.sends_made_from(sessions, "this chat")
+    }
+
+    /// [`Self::sends_from`] for a turn elsewhere, which knows that chat as `place`.
+    pub(crate) fn sends_made_from(&self, sessions: &[&str], place: &str) -> Option<String> {
         let now = self.clock.now_ms();
         let here = |s: &Sent| {
             now.saturating_sub(s.at_ms) < NOTE_WINDOW
@@ -361,10 +374,10 @@ impl Copies {
             let quiet = if alive { "stood still" } else { "went quiet" };
             let heard = ago(now, peer.moved_ms);
             out.push(if alive {
-                format!("Sent from this chat by your copy on {name} (heard {heard}):")
+                format!("Sent from {place} by your copy on {name} (heard {heard}):")
             } else {
                 format!(
-                    "Sent from this chat by your copy on {name}, which went quiet (last heard \
+                    "Sent from {place} by your copy on {name}, which went quiet (last heard \
                      {heard}):"
                 )
             });
@@ -379,15 +392,13 @@ impl Copies {
                                          it again"
                         .to_string(),
                     (NOT_SENT, _) => "never left".to_string(),
-                    (UNKNOWN, true) => format!(
-                        "may have arrived: {name} can't tell. Look in that chat before you send \
-                         it again"
-                    ),
+                    (UNKNOWN, true) => {
+                        format!("may have arrived: {name} can't tell. {ASKED_FIRST}")
+                    }
                     (_, true) => format!("going out on {name} now; leave it to that copy"),
                     (_, false) => format!(
-                        "may have arrived: {name} {quiet} before it said how this went. Look \
-                         in that chat before you send it again. Where you can't look, say so in \
-                         what you send, like \"in case this didn't reach you\""
+                        "may have arrived: {name} {quiet} before it said how this went. \
+                         {ASKED_FIRST}"
                     ),
                 };
                 let when = ago(now, s.at_ms);
@@ -402,9 +413,8 @@ impl Copies {
     }
 
     /// The sends another copy made to `sense` conversation `to` lately that had these words
-    /// (`said`), or may have arrived: their keys, and what to tell the agent before it sends
-    /// there too, from a turn in `session`. A `guest` isn't told the machine's name. `None` when
-    /// there are none.
+    /// (`said`), or may have arrived, as the agent is told of them before it sends there too from
+    /// a turn in `session`. A `guest` isn't told the machine's name. `None` when there are none.
     pub(crate) fn sent_elsewhere(
         &self,
         session: &str,
@@ -412,12 +422,12 @@ impl Copies {
         sense: &str,
         to: &str,
         said: &str,
-    ) -> Option<(Vec<String>, String)> {
+    ) -> Option<SentElsewhere> {
         let now = self.clock.now_ms();
         let said = digest(said);
         let state = lock(&self.state);
         let (mut keys, mut told) = (Vec::new(), Vec::new());
-        let (mut look, mut wait) = (false, false);
+        let (mut unsure_since, mut wait) = (None, false);
         for peer in state.peers.values() {
             let there: Vec<&Sent> = (peer.note.sends.iter().flatten())
                 .filter(|s| {
@@ -461,14 +471,15 @@ impl Copies {
                      said it arrived."
                 ));
             }
+            let unsure = |s: &&&Sent| s.open() && !(going(s) && on_it(s));
+            let since = there.iter().filter(unsure).map(|s| s.at_ms).min();
+            unsure_since = unsure_since.into_iter().chain(since).min();
             if let Some(when) = when(&|s| s.state == UNKNOWN && on_it(s)) {
-                look = true;
                 told.push(format!(
                     "{who} may already have sent to this chat {when}, and can't tell."
                 ));
             }
             if let Some(when) = when(&|s| s.open() && !on_it(s)) {
-                look = true;
                 told.push(format!(
                     "{who} may already have sent to this chat {when}; it {quiet} before it said \
                      how that went."
@@ -484,18 +495,68 @@ impl Copies {
         if keys.is_empty() {
             return None;
         }
-        let next = if look {
-            "Look in the chat first. To send anyway, make the same call again, and if it may be a \
-             repeat, say so."
-        } else if wait {
-            "To send anyway, make the same call again."
-        } else {
-            "To send it anyway, make the same call again."
-        };
-        Some((
+        Some(SentElsewhere {
             keys,
-            format!("not sent yet: {} {next}", told.join(" Also, ")),
-        ))
+            told: told.join(" Also, "),
+            wait,
+            unsure_since,
+        })
+    }
+}
+
+/// What other copies sent to a chat ([`Copies::sent_elsewhere`]).
+pub(crate) struct SentElsewhere {
+    pub(crate) keys: Vec<String>,
+    told: String,
+    /// One of them is going out now.
+    wait: bool,
+    /// When the first went of those nobody can say arrived, by the clock of the machine it went
+    /// from. The chat itself may show them.
+    pub(crate) unsure_since: Option<u64>,
+}
+
+impl SentElsewhere {
+    /// What the agent is told in place of sending `said`. `chat` is what the chat shows from it
+    /// since [`Self::unsure_since`], oldest first, or `None` where that can't be read. A `guest`
+    /// isn't shown another chat's words.
+    pub(crate) fn instead(&self, said: &str, chat: Option<&[String]>, guest: bool) -> String {
+        let told = &self.told;
+        let next = match (self.unsure_since, chat) {
+            (None, _) if self.wait => "To send anyway, make the same call again.".to_string(),
+            (None, _) => "To send it anyway, make the same call again.".to_string(),
+            (Some(_), None) => "The chat can't be read from here, so nothing more can be found \
+                                out. To send anyway, make the same call again with a few words \
+                                added to say that it may be a repeat."
+                .to_string(),
+            (Some(_), Some([])) => "The chat was just read: it shows nothing from you since just \
+                                    before then, so most likely that never arrived. To send yours, \
+                                    make the same call again."
+                .to_string(),
+            (Some(_), Some(shown)) if shown.iter().any(|s| s.trim() == said) => {
+                "The chat was just read: this same message is there, so most likely it arrived, \
+                 and there is nothing left to send. Only if you mean to say it once more, make the \
+                 same call again."
+                    .to_string()
+            }
+            (Some(_), Some(_)) if guest => "The chat was just read: it shows messages from you \
+                                            since then, but not in these words. To send anyway, \
+                                            make the same call again."
+                .to_string(),
+            (Some(_), Some(shown)) => {
+                let more = match shown.len().saturating_sub(SHOWN) {
+                    0 => String::new(),
+                    more => format!(" and {more} more after them"),
+                };
+                let first = &shown[..shown.len().min(SHOWN)];
+                format!(
+                    "The chat was just read. From you since just before then it shows, oldest \
+                     first, {}{more}. If these already say what yours does, it arrived: don't send \
+                     it again. Otherwise, to send yours, make the same call again.",
+                    serde_json::json!(first)
+                )
+            }
+        };
+        format!("not sent yet: {told} {next}")
     }
 }
 

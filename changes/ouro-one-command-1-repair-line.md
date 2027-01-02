@@ -1,0 +1,2 @@
+- The sense setup skill no longer tells agents that `ouro doctor --agent <agent>` doesn't exist. It checks one agent on v2.
+- With `--json`, `ouro doctor`, `ouro models` and the like now suggest `ouro` commands, as their plain answers do. Errors point to `ouro doctor --help`, and no longer ask for `--bundle`.

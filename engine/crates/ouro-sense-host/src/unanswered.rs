@@ -114,6 +114,10 @@ impl Host {
     /// reaction, an answer to a card, what another session handed over or group talk, and in a chat
     /// that a message sent unprompted reaches.
     pub(super) fn owes_a_word(&self, job: &Job, ck: &str) -> bool {
+        self.owes_a_word_at(job, &session_of(ck, &job.params))
+    }
+
+    pub(super) fn owes_a_word_at(&self, job: &Job, session_id: &str) -> bool {
         let p = &job.params;
         let typed = (lock(&self.inner.links).get(&job.sense_id))
             .is_some_and(|link| link.capabilities.typing);
@@ -122,7 +126,7 @@ impl Host {
             && (job.said().is_some() || !job.files.is_empty())
             && !(answers_card || job.is_handed() || owed::is_owed_replay(&job.key))
             && !(job.is_late_file() || job.is_control() || job.is_bare_reaction())
-            && self.reply_to(job, &session_of(ck, p)).is_some()
+            && self.reply_to(job, session_id).is_some()
             && (!identity::is_group(&p.transport, &p.transport_meta) || self.is_for_me(p))
     }
 

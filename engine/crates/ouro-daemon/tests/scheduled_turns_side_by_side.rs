@@ -166,6 +166,7 @@ impl World {
             trust: Some("friend".into()),
             machine_id: None,
             peer_warnings: Default::default(),
+            cut_off_sessions: Default::default(),
         };
         self.store.create_scheduled_task(&task).unwrap();
     }
@@ -290,6 +291,23 @@ fn background_habits_and_the_heartbeat_followup_share_the_pass_limit() {
         assert_eq!(w.runs("body-fix").len(), usize::from(expects_fix));
         assert!(receipts.len() <= limit, "{receipts:?}");
     }
+}
+
+#[test]
+fn a_habit_pause_is_reviewed_while_another_habit_is_still_running() {
+    let w = World::new();
+    w.habit("long");
+    let handle = w.scheduler().spawn();
+    assert!(w.model.sees("long started"));
+    std::fs::write(
+        w.root.join("habits/wait.md"),
+        "---\nstatus: paused\npause_reason: Run next.\npause_until: 2020-01-01T00:00:00Z\n---\nNever run the habit.\n",
+    ).unwrap();
+    let heard = w.model.sees("next ended");
+    w.model.let_go();
+    drop(handle);
+    assert!(heard, "{:?}", w.model.seen());
+    assert!(w.runs("wait").is_empty());
 }
 
 #[test]

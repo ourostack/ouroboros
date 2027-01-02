@@ -274,7 +274,7 @@ jobs:
     timeout-minutes: ${{ matrix.os == 'macos-latest' && 80 || 30 }}
     env:
       RUSTFLAGS: "-C debuginfo=0"
-      SLICES: ${{ matrix.os == 'windows-latest' && 8 || matrix.os == 'ubuntu-latest' && 3 || 1 }}
+      SLICES: ${{ matrix.os == 'windows-latest' && 10 || matrix.os == 'ubuntu-latest' && 4 || 1 }}
       # Windows runs every ouro-sim scenario on 4 seeds, not 16: each SQLite commit flushes to
       # disk (`synchronous=FULL`), about 10 ms there, and the notice storm alone took 160 s at
       # 16 seeds (#2523). rust-v2-sim runs the 16-seed sweep (400 on main) on Linux.
@@ -293,15 +293,16 @@ jobs:
         # ouro-daemon's tests run git thousands of times. On macOS and Windows, where starting a
         # process is slow, they take longest. So several machines share a system's tests, each with a slice of them, and a new
         # test falls into one by itself. What isn't an ordinary test runs in slice 1, or on Windows in 1 and 2, so that none
-        # takes ten minutes (#6321). Macs are scarce, so one runs everything (#3074).
+        # takes ten minutes (#6321, #6620). Macs are scarce, so one runs everything (#3074).
         # SLICES above says how many each system has.
-        slice: [1, 2, 3, 4, 5, 6, 7, 8]
+        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         exclude:
-          - { os: ubuntu-latest, slice: 4 }
           - { os: ubuntu-latest, slice: 5 }
           - { os: ubuntu-latest, slice: 6 }
           - { os: ubuntu-latest, slice: 7 }
           - { os: ubuntu-latest, slice: 8 }
+          - { os: ubuntu-latest, slice: 9 }
+          - { os: ubuntu-latest, slice: 10 }
           - { os: macos-latest, slice: 2 }
           - { os: macos-latest, slice: 3 }
           - { os: macos-latest, slice: 4 }
@@ -309,6 +310,8 @@ jobs:
           - { os: macos-latest, slice: 6 }
           - { os: macos-latest, slice: 7 }
           - { os: macos-latest, slice: 8 }
+          - { os: macos-latest, slice: 9 }
+          - { os: macos-latest, slice: 10 }
     steps:
       - &checkout
         name: Checkout

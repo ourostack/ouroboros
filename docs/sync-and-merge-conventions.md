@@ -40,7 +40,7 @@ The [queue rebases](https://github.com/ourostack/ouroboros/rules/28263131): it r
 1. **Fetch:** `git fetch origin`. Start with nothing uncommitted, on a branch whose history still holds the commit you last pushed. The old tip stays in `git reflog show <branch>`.
 2. **Join the commits if a replay can't work:** the branch merged `main`, or one commit undoes what another did. This keeps the files as they are, in one commit: `git reset --soft "$(git merge-base HEAD origin/main)" && git commit -m "<what the pull request does>"`. Keep every author's credit.
 3. **Rebase:** `git rebase --no-update-refs origin/main`. Settle each conflict so that both sides' intent stays, then `GIT_EDITOR=true git rebase --continue` until it's finished.
-4. **Check the result:** read `git diff origin/main...HEAD` against what the pull request changed before, and rerun the tests for what the conflict touched. If settling it took a judgement, have somebody else read that part.
+4. **Check the result:** read `git diff origin/main...HEAD` against what the pull request changed before, run `npm run release:preflight`, and rerun the tests for what the conflict touched. If settling it took a judgement, have somebody else read that part.
 5. **Push the branch by name, never `HEAD`:** `git push --force-with-lease=<branch>:<full SHA you last pushed> origin <branch>`. In an unfinished rebase `HEAD` holds only what has been replayed so far, so pushing it would drop the rest or empty the pull request. If you settled the conflict on another branch, push that one: `origin <other>:<branch>`.
 6. **See that it will merge:** `gh ouro-pr status <number>`. If nothing is set to merge it, run `gh ouro-pr merge <number>`.
 

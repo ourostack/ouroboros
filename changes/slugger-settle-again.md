@@ -1,0 +1,1 @@
+On a day with several updates, an agent that watches a peer or runs `ouro-v2 doctor --tell` no longer starts a turn for red lines that clear by themselves after the latest restart. A daemon that stayed up for 10 minutes between two restarts gets a new 10 minutes to settle, even if nobody read its doctor in between. One that keeps restarting within minutes still gets them once.

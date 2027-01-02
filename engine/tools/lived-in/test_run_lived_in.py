@@ -1488,7 +1488,8 @@ class HelperTests(unittest.TestCase):
 
     def test_a_habit_note_is_frontmatter_over_a_one_line_ask(self) -> None:
         self.assertEqual(li.habit_note("Paused check", "20s", "paused"),
-                         "---\ntitle: Paused check\ncadence: 20s\nstatus: paused\n---\n"
+                         "---\ntitle: Paused check\ncadence: 20s\nstatus: paused\n"
+                         "pause_reason: Replaced\npause_until: permanent\n---\n"
                          "Reply with one line saying the paused check ran.\n")
         with tempfile.TemporaryDirectory() as tmp:
             note = li.habit_note("Kept check", li.TICK_CADENCE, "active")

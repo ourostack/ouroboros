@@ -19,7 +19,7 @@ describe("sense-setup harness skill", () => {
     expect(skill).not.toContain("--owner-email")
     expect(skill).not.toContain("import-mbox")
     expect(skill).toContain("docs/agent-mail-setup.md")
-    expect(skill).toContain("do not invent `ouro doctor --agent <agent>`")
+    expect(skill).toContain("`ouro doctor --agent <agent>` checks one agent that runs on ouro-v2")
     expect(skill).toContain("mail validation answer shape: when a human asks for Agent Mail golden paths, answer with only these three named paths before claiming setup works:")
     expect(skill).toContain("golden path 1, native mail and Screener")
     expect(skill).toContain("golden path 2, cross-sense reaction")

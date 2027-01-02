@@ -924,9 +924,18 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
         &model,
         "chat-1",
         "subagent_spawn",
-        json!({"task": "/tool sense_status {}", "allowed_tools": [""], "sandbox_profile": ""}),
+        json!({"task": "/tool sense_status {}", "allowed_tools": [""], "sandbox_profile": "",
+            "max_steps": 0, "max_tokens": 0, "timeout_ms": 0}),
     );
     assert_eq!(filled["tools"], json!(read_only), "{filled}");
+    let waited = call(
+        &daemon,
+        &model,
+        "chat-1",
+        "subagent_wait",
+        json!({"id": filled["id"], "timeout_ms": 0}),
+    );
+    assert_eq!(waited["status"], "completed", "{waited}");
     let waited = call(
         &daemon,
         &model,

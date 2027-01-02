@@ -191,7 +191,6 @@
   },
   "engine/crates/ouro-mcp/src/client/http.rs": {
     "MAX_JSON_BODY": 1,
-    "MAX_LISTENER_FAILURES": 1,
     "HttpTransportOptions.read_timeout": 1
   },
   "engine/crates/ouro-mcp/src/client/mod.rs": {

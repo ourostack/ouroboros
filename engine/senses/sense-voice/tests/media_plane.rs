@@ -3715,7 +3715,7 @@ fn whoever_picks_up_hears_the_agent_as_soon_as_they_have_said_hello() {
     cloud.writes_down("yes", "Yes, at eight.");
     let (inbound, said) = texts(&host);
     let note = format!(
-        "[call connected: you called +15550142 and they picked up. They said: \"Good evening, the Harbour Cafe.\" You've said: \"{OPENING}\" Go on from what they say. You called to: to book dinner]"
+        "[call connected: you called +15550142 and they picked up. They said: \"Good evening, the Harbour Cafe.\" You've said: \"{OPENING}\" Go on from what they say. Anyone new who comes on after a menu, a hold or a transfer hasn't heard you: start with \"Hi, I'm [name]'s digital assistant\", with the name of the person you work for. You called to: to book dinner]"
     );
     assert_eq!(said, [note.as_str(), "Yes, at eight."]);
     assert_eq!(inbound["idempotency_key"], "voice:tx:CA-OUT1:yes");
@@ -4065,6 +4065,10 @@ fn after_the_opening_the_model_answers_by_itself() {
         "+15550142",
         OPENING,
         "at eight or nine",
+        "each new person starts with \"Hi, I'm a digital assistant,\"",
+        "\"Hi, I'm [their name]'s digital assistant,\"",
+        "If asked, you're an AI assistant.",
+        "the one you rang is theirs",
     ] {
         assert!(brief.contains(part), "no {part:?} in {brief}");
     }

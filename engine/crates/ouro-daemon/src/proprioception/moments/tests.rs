@@ -117,15 +117,12 @@ fn a_correction_names_one_thing() {
     assert_eq!(kept["at_ms"], NOON);
     assert_eq!(kept["did"], input["did"]);
     assert_eq!(kept["lasts"], "once");
-    assert_eq!(kept["line"], receipt["issue"]);
-    let issue = pip.read(&kept["line"]);
-    assert_eq!(issue["status"], "open");
-    assert!(!issue.to_string().contains(STORY));
+    assert!(receipt["issue"].is_null() && kept["line"].is_null());
+    assert!(!pip.root.path().join("desk/_friction").exists());
     assert_eq!(
         pip.call("story", input.clone()).unwrap()["saved"],
         receipt["saved"]
     );
-    assert_eq!(pip.read(&kept["line"])["occurrences"], 1);
     input["lasts"] = json!("always");
     assert!(pip.call("story", input).is_err());
     assert_eq!(pip.read(&receipt["saved"]), kept);
@@ -374,12 +371,12 @@ fn a_wrong_fact_stays_open_until_every_copy_is_put_right() {
 }
 
 #[test]
-fn a_blocked_issue_leaves_no_lesson_and_retries_cleanly() {
+fn a_blocked_issue_leaves_no_repair_and_retries_cleanly() {
     let pip = Pip::new();
     pip.said("rush", "nora", "1", QUEUE, NOON, json!({}));
     let input = json!({
-        "message":"1", "kind":"correction", "about":"Texting during the lunch queue",
-        "lasts":"until 2026-12-28", "did":"Texted during lunch", "words":["queue"], "replay":"lunch"
+        "message":"1", "kind":"check", "about":"Texting during the lunch queue",
+        "did":"Texted during lunch", "fault":"Nothing checks the hour before a text"
     });
     let desk = pip.root.path().join("desk");
     std::fs::create_dir_all(&desk).unwrap();
@@ -390,14 +387,24 @@ fn a_blocked_issue_leaves_no_lesson_and_retries_cleanly() {
             .unwrap_err()
             .contains("local issue")
     );
-    assert!(!pip.root.path().join("state/lessons").exists());
+    assert!(!pip.root.path().join("state/feedback-repairs").exists());
     std::fs::rename(&queue, desk.join("obstruction")).unwrap();
     let result = pip.call("rush", input).unwrap();
-    let lesson = pip.read(&result["saved"]);
+    assert_eq!(pip.read(&result["issue"])["occurrences"], 1);
+}
+
+#[test]
+fn a_correction_keeps_its_end_words_and_replay() {
+    let pip = Pip::new();
+    pip.said("rush", "nora", "1", QUEUE, NOON, json!({}));
+    let input = json!({
+        "message":"1", "kind":"correction", "about":"Texting during the lunch queue",
+        "lasts":"until 2026-12-28", "did":"Texted during lunch", "words":["queue"], "replay":"lunch"
+    });
+    let lesson = pip.read(&pip.call("rush", input).unwrap()["saved"]);
     assert_eq!(lesson["until_ms"], NOON + 12 * 3_600_000);
     assert_eq!(lesson["applies"]["words"], json!(["queue"]));
     assert_eq!(lesson["replay"], "replays/lunch.json");
-    assert_eq!(pip.read(&lesson["line"])["occurrences"], 1);
 }
 
 #[test]
@@ -476,10 +483,10 @@ fn the_first_kind_of_feedback_wins_in_either_order() {
             pip.root.path().join("state/feedback-repairs").exists(),
             first == "check"
         );
-        if first == "praise" {
-            assert!(receipt["issue"].is_null());
-        } else {
+        if first == "check" {
             assert_eq!(pip.read(&receipt["issue"])["occurrences"], 1);
+        } else {
+            assert!(receipt["issue"].is_null());
         }
     }
 }

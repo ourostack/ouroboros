@@ -19,7 +19,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room]
+        options: [moments, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, heard-once]
         default: moments
       release:
         description: "follow-up-read: published v2 tag to test; empty tests this branch"
@@ -37,6 +37,7 @@ on:
       - engine/crates/ouro-daemon/examples/scoped_feedback.rs
       - engine/crates/ouro-daemon/src/proprioception/moments.rs
       - engine/crates/ouro-daemon/examples/shown_lessons.rs
+      - engine/crates/ouro-daemon/examples/heard_once.rs
       - engine/crates/ouro-daemon/src/proprioception/applies.rs
       - engine/crates/ouro-daemon/examples/moments/**
       - engine/crates/ouro-daemon/examples/tool_gap.rs
@@ -419,6 +420,34 @@ jobs:
           set -o pipefail
           printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" |
             env -u OURO_REAL_SMOKE_SECRETS_JSON engine/target/debug/examples/shown_lessons "$ROUNDS" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+
+  heard-once:
+    if: github.event_name == 'pull_request' || inputs.play == 'heard-once'
+    name: a remark made once, saved and gone by later
+    runs-on: ubuntu-latest
+    # Chosen 1 January 2027 by the agent building #4130: a cold build, and about 130 live turns a
+    # model at ten rounds, which took 5 to 10 minutes a model on a Mac. A guess for here.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check both ways without providers
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p ouro-daemon --example heard_once
+          cargo build --locked -p ouro-daemon --example heard_once
+      - name: Count what each model saves and goes by later
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -o pipefail
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" |
+            env -u OURO_REAL_SMOKE_SECRETS_JSON engine/target/debug/examples/heard_once unseen "$ROUNDS" |
             tee -a "$GITHUB_STEP_SUMMARY"
 
   lookup:

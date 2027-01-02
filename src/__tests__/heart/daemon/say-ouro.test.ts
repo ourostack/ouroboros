@@ -49,6 +49,8 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     ["ouro-v2 auth --bundle /b/ada.ouro --provider minimax --credential-stdin", "ouro auth --agent ada --provider minimax --api-key-file /dev/stdin"],
     ["ouro-v2 auth --provider github-copilot", "ouro auth --agent ada --provider github-copilot"],
     ["ouro-v2 doctor --probe --all", "ouro doctor --probe --all"],
+    ["ouro-v2 doctor --help", "ouro doctor --help"],
+    ["ouro-v2 down --help", "ouro stop --help"],
     ["ouro-v2 doctor --all --tell bo --json", "ouro doctor --all --tell bo --json"],
     ["ouro-v2 doctor --tell bo", "ouro doctor --tell bo"],
     ["ouro-v2 doctor --agent bo --in-hand senses --owner ops/fix --until 2099-01-31T18:00Z", "ouro doctor --agent bo --in-hand senses --owner ops/fix --until 2099-01-31T18:00Z"],
@@ -120,7 +122,12 @@ describe("saying ouro-v2's commands as ouro ones", () => {
 
   it("says ouro-v2's own words in a JSON answer, and leaves what others wrote as it is", () => {
     const title = "try `ouro-v2 restart` tonight"
-    expect(sayOuroIn({ ok: false, n: 1, none: null, title, lines: [{ fix: "run `ouro-v2 restart`" }] }, "ada")).toEqual({ ok: false, n: 1, none: null, title, lines: [{ fix: "run `ouro restart --agent ada`" }] })
+    expect(sayOuroIn({ ok: false, n: 1, none: null, title, lines: [{ fix: "run `ouro-v2 restart`", repair: "`ouro-v2 doctor`" }] }, "ada")).toEqual({ ok: false, n: 1, none: null, title, lines: [{ fix: "run `ouro restart --agent ada`", repair: "`ouro doctor --agent ada`" }] })
+  })
+
+  it("says to name an agent instead of its folder", () => {
+    const said = "doctor: `/h/AgentBundles/bo.ouro` is not a directory. Fix: point --bundle at a .ouro directory containing agent.json, e.g. `ouro-v2 status --bundle ~/AgentBundles/me.ouro`"
+    for (const agent of ["", "bo"]) expect(sayOuro(said, agent)).toBe("doctor: `/h/AgentBundles/bo.ouro` is not a directory. Fix: name an agent that is here: `ouro status` lists them")
   })
 
   it("offers `ouro repair` alone, which has no rehearsal", () => {
@@ -197,9 +204,19 @@ describe("what ouro passes on from ouro-v2", () => {
     expect(said).toMatchObject({ out: "talk to it with `ouro chat Ada`\n", err: "then run `ouro hatch --answers h.json`, which carries on\n" })
   })
 
+  it.skipIf(process.platform === "win32")("names ouro commands in a JSON answer's own words and next steps, and changes nothing else in it", async () => {
+    const answer = (fix: string, command: string) => `{"n":12345678901234567890, "title":"try \`ouro-v2 restart\`","lines":[{"fix" : "say \\"hi\\", then ${fix}","says":"fine"}],"repair":"run ${fix}","problem":"2 faults; run ${fix}","next":[{"command":"${command}","why":"caf\\u00e9"}]}\n`
+    const was = answer("`ouro-v2 restart --bundle /h/AgentBundles/bo.ouro`", "ouro-v2 doctor --agent bo --json")
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), "say-ouro-json-"))
+    folders.push(folder)
+    fs.writeFileSync(path.join(folder, "answer"), was)
+    const said = await passedOn("doctor --all", ["doctor", "--all", "--json"], `cat '${folder}/answer'; exit 3`)
+    expect(said).toMatchObject({ out: answer("`ouro restart --agent bo`", "ouro doctor --agent bo --probe --json"), exitCode: 3 })
+  })
+
   // Its output goes straight to this process's own, so there is nothing for the stand-ins to see.
   it.skipIf(process.platform === "win32").each([
-    ["models", ["models", "--json", "--bundle", "/b/ada.ouro"]],
+    ["sessions", ["sessions", "--json", "--bundle", "/b/ada.ouro"]],
     ["sessions", ["sessions", "--show", "cli", "--bundle", "/b/ada.ouro"]],
     ["models", ["models"]],
     ["models", ["models", "--bundle"]],

@@ -66,7 +66,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 mod settling;
 mod warnings;
-pub use settling::{Waits, settling_note, told_but_settling};
+pub use settling::{Uptime, Waits, settling_note, told_but_settling};
 pub use warnings::{FleetReads, heard_warnings, include_local, warning_id};
 pub(crate) use warnings::{
     already_heard, completed_warnings, fleet_finished, remember_warnings, wake_finished,
@@ -417,10 +417,14 @@ pub struct Doctor {
     /// longer is gets said.
     #[serde(default)]
     in_hand: BTreeMap<String, u64>,
-    /// When lines were first left to settle, until a read finds the daemon up for [`SETTLES`]. It
-    /// outlasts a restart of that daemon, so one that keeps restarting gets no new wait each time.
+    /// When lines were first left to settle, until a read finds that the daemon has since been up for
+    /// [`SETTLES`]. It outlasts a restart of that daemon, so one that keeps restarting gets no new
+    /// wait each time.
     #[serde(default)]
     settling_since: Option<u64>,
+    /// The daemon's [`Uptime::settled_run`] when that wait began.
+    #[serde(default)]
+    settled_run: Option<u64>,
     /// When to read it again for them, sooner than [`READ_EVERY`].
     #[serde(default)]
     again_ms: Option<u64>,
@@ -432,7 +436,13 @@ impl Doctor {
     /// it is in hand stay as they were. The rest of its area is read as ever, or unread if it says so.
     fn leave_to_settle(&mut self, read: DoctorRead, now_ms: u64) -> (Vec<Value>, Vec<String>) {
         self.again_ms = None;
-        let left = settling::left(&mut self.settling_since, self.read_ms, read.up_ms, now_ms);
+        let left = settling::left(
+            &mut self.settling_since,
+            &mut self.settled_run,
+            self.read_ms,
+            read.up,
+            now_ms,
+        );
         let mut settling = Vec::new();
         let mut lines = read.lines;
         if left == 0 {
@@ -953,14 +963,15 @@ pub fn told(root: &Path, peers: &[&str], now_ms: u64) -> std::io::Result<()> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DoctorRead {
     pub lines: Vec<Value>,
-    /// How long its daemon had been up, by its own machine's clock. `None` when it doesn't say, as
-    /// an older build doesn't.
-    pub up_ms: Option<u64>,
+    pub up: Uptime,
 }
 
 impl From<Vec<Value>> for DoctorRead {
     fn from(lines: Vec<Value>) -> Self {
-        Self { lines, up_ms: None }
+        Self {
+            lines,
+            up: Uptime::default(),
+        }
     }
 }
 
@@ -1085,7 +1096,7 @@ pub fn read_doctor(host: &str, agent: &str) -> Result<DoctorRead, String> {
             lines.ok_or_else(|| format!("the doctor on {host} listed no lines"))?,
         )
         .into_owned(),
-        up_ms: report["data"]["up_ms"].as_u64(),
+        up: Uptime::of(&report["data"]),
     })
 }
 

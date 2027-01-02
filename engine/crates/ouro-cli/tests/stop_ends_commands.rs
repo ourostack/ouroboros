@@ -558,6 +558,43 @@ fn a_daemon_interruption_reaches_the_agent_once_even_after_reading_status() {
 }
 
 #[test]
+fn the_notice_of_an_interruption_names_the_chats_it_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (mut first, _) = start(&root);
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    let store = ouro_arc::ArcStore::open(&ouro_arc::bundle_db_path(&root)).unwrap();
+    let params = |chat: &str| {
+        json!({"sense_id": "teams", "params": {
+            "transport": "teams", "idempotency_key": chat, "conversation_id": chat,
+            "sender_external_id": "guest", "sent_at": 1, "content_blocks": [],
+        }})
+    };
+    let request = serde_json::to_value(ouro_daemon::TurnRequest::new("desk", "hi")).unwrap();
+    for (key, payload, over) in [
+        ("cut-off", params("cut-off"), false),
+        ("answered", params("answered"), true),
+        ("desk-1", request, false),
+    ] {
+        let event = ouro_arc::InboundEvent {
+            transport: "teams",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        store.record_inbound(&event, 1).unwrap();
+        store.begin_turn(key, 9, 1).unwrap();
+        if over {
+            store.complete_turn(key).unwrap();
+        }
+    }
+    let (_next, _) = start(&root);
+    let tasks = store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].cut_off_sessions, ["desk", "teams:cut-off"]);
+}
+
+#[test]
 fn a_start_that_panics_does_not_hide_the_death_before_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

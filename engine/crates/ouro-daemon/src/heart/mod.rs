@@ -12,6 +12,7 @@ pub mod daily;
 pub(crate) mod family_reviews;
 pub(crate) mod fresh_look;
 pub mod git;
+pub(crate) mod habit_pause;
 mod keep_checking;
 pub mod launchd;
 pub mod monitors;
@@ -71,11 +72,20 @@ impl crate::Daemon {
         title: String,
         prompt: String,
     ) -> crate::Result<()> {
-        let store = self.arc_store()?;
         let now_ms = self.clock().now_ms();
-        let task = store.wake_task(id, title, prompt, trust.as_str(), now_ms);
-        let source = wake_source(&store, about, now_ms);
-        match store.create_local_task(&task, Some(&source)) {
+        let task = (self.arc_store()?).wake_task(id, title, prompt, trust.as_str(), now_ms);
+        self.wake_agent_for(about, &task)
+    }
+
+    /// [`wake_agent_as`](Self::wake_agent_as) for a `task` already put together.
+    pub(crate) fn wake_agent_for(
+        &self,
+        about: &str,
+        task: &ouro_arc::ScheduledTask,
+    ) -> crate::Result<()> {
+        let store = self.arc_store()?;
+        let source = wake_source(&store, about, self.clock().now_ms());
+        match store.create_local_task(task, Some(&source)) {
             Err(ArcError::AlreadyExists { .. }) => return Ok(()),
             made => made?,
         };
