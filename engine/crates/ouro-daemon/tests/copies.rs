@@ -9189,6 +9189,27 @@ fn next_in_chat(w: &World, copy: &Copy, teams: &Chatting, id: &str, meta: Value)
     copy.last_asked()
 }
 
+/// `words` joins the running `turn`, as the host has it once the turn is over.
+fn joins_in_chat(w: &World, copy: &Copy, turn: &str, words: &str, meta: Value) {
+    let p = InboundParams {
+        idempotency_key: format!("joins {turn}"),
+        content_blocks: vec![ContentBlock::Text { text: words.into() }],
+        transport_meta: meta,
+        ..w.in_teams()
+    };
+    let event = ouro_arc::InboundEvent {
+        transport: "teams",
+        idempotency_key: &p.idempotency_key,
+        payload: &json!({"sense_id":"teams", "params":p}),
+    };
+    let (turn, now) = (format!("teams:teams:teams:chat:{turn}"), w.clock.now_ms());
+    copy.store.record_inbound(&event, now).unwrap();
+    copy.store
+        .join_turn(&turn, &p.idempotency_key, now)
+        .unwrap();
+    copy.store.complete_turn(&p.idempotency_key).unwrap();
+}
+
 #[test]
 fn conversation_follows_the_guest_back_and_forth_without_copying_private_context() {
     let w = World::with_remote();
@@ -9310,6 +9331,14 @@ fn conversation_is_still_there_in_the_closing_reread_and_what_that_says_is_share
     assert!(visitor.contains("Your turn here is over"), "{visitor}");
     assert!(!visitor.contains(first), "{visitor}");
     assert!(!visitor.contains(&said[1]), "{visitor}");
+
+    // A photo without a word has nothing to quote, so it is called missing.
+    next_in_chat(&w, &a, &here, "like this one", personal("one"));
+    joins_in_chat(&w, &a, "like this one#look", "", personal("one"));
+    a.copies.beat();
+    b.copies.beat();
+    let asked = next_in_chat(&w, &b, &there, "which one?", personal("one"));
+    assert!(asked.contains("history may be missing"), "{asked}");
 }
 
 #[test]
@@ -9891,36 +9920,8 @@ fn conversation_keeps_a_joined_correction_but_not_a_change_of_audience() {
     let (a, b) = (w.start("mini"), w.start("studio"));
     let (here, there) = (w.teams_on(&a), w.teams_on(&b));
     let dm = || json!({"conversation_type":"personal"});
-    let join = |copy: &Copy, turn: &str, correction: &str, meta: Value| {
-        let p = InboundParams {
-            idempotency_key: correction.into(),
-            content_blocks: vec![ContentBlock::Text {
-                text: correction.into(),
-            }],
-            transport_meta: meta,
-            ..w.in_teams()
-        };
-        copy.store
-            .record_inbound(
-                &ouro_arc::InboundEvent {
-                    transport: "teams",
-                    idempotency_key: correction,
-                    payload: &json!({"sense_id":"teams", "params":p}),
-                },
-                w.clock.now_ms(),
-            )
-            .unwrap();
-        copy.store
-            .join_turn(
-                &format!("teams:teams:teams:chat:{turn}"),
-                correction,
-                w.clock.now_ms(),
-            )
-            .unwrap();
-        copy.store.complete_turn(correction).unwrap();
-    };
     next_in_chat(&w, &a, &here, "Tuesday", dm());
-    join(&a, "Tuesday", "actually Friday", dm());
+    joins_in_chat(&w, &a, "Tuesday", "actually Friday", dm());
     a.copies.beat();
     b.copies.beat();
     let seen = next_in_chat(&w, &b, &there, "which day?", dm());
@@ -9930,7 +9931,8 @@ fn conversation_keeps_a_joined_correction_but_not_a_change_of_audience() {
             && !seen.contains("history may be missing"),
         "{seen}"
     );
-    join(
+    joins_in_chat(
+        &w,
         &b,
         "confirm",
         "someone joined",

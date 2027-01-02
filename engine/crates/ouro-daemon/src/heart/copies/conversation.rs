@@ -594,7 +594,9 @@ impl Copies {
             return Ok(None);
         };
         let said = !answers.is_empty();
-        if words.is_empty() && !(look && said) || (t.went_out == Some(true) && !said) {
+        if words.is_empty() && !(look && said && joined.is_empty())
+            || (t.went_out == Some(true) && !said)
+        {
             return Ok(None);
         }
         Ok(Some(Exchange {
