@@ -2101,7 +2101,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. `really` says how one runs when its own runs are too long for its rhythm. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for and `pause` naming their group, reason, since when and review condition; an older pause says `no reason saved`. One another machine runs says `ended` once it is over there or its expiry has passed, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
+                "List unfinished tasks, habits and watches: next run, last result, owning `machine` and daemon pause flag. `really` flags runs too long for their rhythm. Text ending `…` is cut; `id` reads one whole. Watches show `watching` or `paused`, their listener, and `pause` with group, reason, since and review condition; legacy pauses say `no reason saved`. Another machine's watch says `ended` when over or expired, `unknown` while unreachable. `left_out` counts completed tasks.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -2113,7 +2113,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "tune_watch",
-                "Change a watch by `id`, or pause/resume a group by `ids`, on their own machine. Give only what should change. A group pause needs `pause_reason` and `pause_until`, as for tune_habit; the group records when and which session paused it. Watches already paused keep their own reasons and are not adopted. During an agent-wide stop, the stop owns only the watches it newly pauses; after go-ahead you get one review of those listeners, people's and agents' words first. Nothing resumes automatically. A time or GitHub pause condition also asks once. After changing a script, `restart` by id loads it in one call, keeping its id, expiry, wakes used and prompt. Pausing stops its job and holds wakes across restarts. Resume keeps its place and expiry. Use list_scheduled_tasks for ids, pause details and machines.",
+                "Tune `id` or pause/resume `ids` on their own machine; list_scheduled_tasks shows them. A group or agent-stop pause needs `pause_reason` and `pause_until`, saving time and session but excluding already-paused watches. An agent-stop's go-ahead, or a saved time/GitHub condition, asks once to review the group, people's and agents' listeners first; nothing resumes automatically. Pause stops the job and holds wakes across restarts; resume keeps place and expiry. `restart` loads a changed script, keeping id, expiry, wakes used and prompt.",
                 json!({
                     "type": "object",
                     "properties": {
