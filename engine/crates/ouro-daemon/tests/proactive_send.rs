@@ -5,7 +5,7 @@
 use crate::quiet_looks::build_sense_host;
 use crate::turn_watchdog::{self, step};
 use ouro_core::{
-    CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream, Role, Trust,
+    Block, CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream, Role, Trust,
 };
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
 use ouro_daemon::{
