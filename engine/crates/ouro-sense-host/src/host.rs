@@ -102,7 +102,7 @@ mod telling;
 
 #[path = "unanswered.rs"]
 mod unanswered;
-pub use unanswered::Unanswered;
+pub use unanswered::{Unanswered, Written};
 
 // Somebody a friend brings into a group, and the one line a stranger gets.
 #[path = "vouches.rs"]

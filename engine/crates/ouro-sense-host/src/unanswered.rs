@@ -13,6 +13,16 @@
 use super::*;
 use std::collections::hash_map::Entry;
 
+/// Where in its chat a message was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Written {
+    Main,
+    /// In a thread, with the `in_reply_to` that answers there.
+    Thread(String),
+    /// In a thread, with no message known that an answer could name.
+    Unnamed,
+}
+
 /// One message that has had no word where it was written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unanswered {
@@ -20,6 +30,7 @@ pub struct Unanswered {
     pub message_id: Option<String>,
     /// The key it was journaled under.
     pub inbound_key: String,
+    pub written: Written,
     /// What it said, or that a model refused the turn on it.
     pub text: String,
     /// Whether an earlier turn read it and left it.
@@ -67,10 +78,11 @@ impl Asked {
         self.id().into_iter().chain(with)
     }
 
-    fn told(&self, unsure: bool) -> Unanswered {
+    fn told(&self, written: Written, unsure: bool) -> Unanswered {
         Unanswered {
             message_id: self.id(),
             inbound_key: self.job.key.clone(),
+            written,
             text: (self.job.said()).map_or_else(|| "[attachment]".into(), |said| said.text),
             carried: self.carried,
             unsure,
@@ -333,7 +345,7 @@ impl Host {
                 }
                 word => matches!(word, Word::Unsure),
             };
-            let mut told = asked.told(unsure);
+            let mut told = asked.told(self.where_written(&asked.job, &ck), unsure);
             // Its words would have this turn refused too. With no answer from the records, any may be.
             if self
                 .inner
@@ -351,6 +363,18 @@ impl Host {
             heard.contains(key)
         });
         left
+    }
+
+    /// Where `job` was written. A thread's `in_reply_to` is the one a turn on `job` would answer
+    /// with.
+    fn where_written(&self, job: &Job, ck: &str) -> Written {
+        let p = &job.params;
+        let to = self.reply_to(job, &session_of(ck, p));
+        match to.and_then(|to| to.in_reply_to) {
+            Some(id) => Written::Thread(id),
+            None if reply_target(p).is_some() => Written::Unnamed,
+            None => Written::Main,
+        }
     }
 
     fn word_there(&self, asked: &Asked) -> Word {
