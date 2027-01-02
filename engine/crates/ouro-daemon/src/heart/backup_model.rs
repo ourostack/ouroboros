@@ -131,7 +131,7 @@ impl OnBackup for Notice {
         };
         let provider = stand_in.backup.split('/').next().unwrap_or_default();
         let billed = match self.credentials.billed_by_use(provider) {
-            true => format!(" This one {BILLED_BY_USE}"),
+            true => format!(" {} {BILLED_BY_USE}", stand_in.backup),
             false => String::new(),
         };
         Some(format!(
