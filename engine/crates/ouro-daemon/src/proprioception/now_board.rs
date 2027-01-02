@@ -621,11 +621,6 @@ impl View<'_> {
             .into_iter()
             .map(|r| r.body)
             .collect();
-        // The board is for a session that may not be the one they came from.
-        for t in &mut tasks {
-            t.title = ouro_core::redact::hide_link_keys(&t.title);
-            t.prompt = ouro_core::redact::hide_link_keys(&t.prompt);
-        }
         let paused = self.arc.flag(crate::PAUSE_CONTROL_FLAG)?;
         let mut there = self.copies.map(Copies::watching).unwrap_or_default();
         there.retain(|(on, w)| {
@@ -644,12 +639,18 @@ impl View<'_> {
             let ours = |m: &JobMonitor| self.keeps(t, m);
             let watch = watches.get(&t.id);
             if t.status == TASK_PAUSED && watch.is_some_and(ours) && self.shown.task(self.arc, t) {
-                board.paused_watches.push((t.id.clone(), t.prompt.clone()));
+                let prompt = ouro_core::redact::hide_link_keys(&t.prompt);
+                board.paused_watches.push((t.id.clone(), prompt));
             }
             self.is_live(t, watch, paused, now_ms) && !besides(t)
         });
         if open.ids.is_empty() {
             return Ok(BTreeSet::new());
+        }
+        // Only now, because nearly all there ever were have ended and are gone. The board is for a session that may not be the one they came from.
+        for t in &mut tasks {
+            t.title = ouro_core::redact::hide_link_keys(&t.title);
+            t.prompt = ouro_core::redact::hide_link_keys(&t.prompt);
         }
         let live: Vec<(&ScheduledTask, String)> = tasks
             .iter()
@@ -1796,6 +1797,16 @@ mod tests {
         let text = board.render().unwrap();
         assert!(text.contains("126 idle cards ("), "{text}");
         assert!(!text.contains("unknown"), "{text}");
+
+        // Made up: it opens nothing.
+        let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+        let task = json!({"id": "any", "title": "any", "prompt": format!("Read {link}"),
+            "schedule": "once", "status": "paused", "enabled": false, "one_shot": false});
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "any", &task)
+            .unwrap();
+        let paused = view.board(now, Some(&desk)).paused_watches;
+        let shown = "Read https://plans.example/s/[REDACTED:link-key]";
+        assert_eq!(paused, [("any".into(), shown.into())]);
 
         arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "bad", &json!({}))
             .unwrap();
