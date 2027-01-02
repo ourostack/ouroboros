@@ -311,6 +311,8 @@ pub struct A2AConfig {
     pub peers_file: Option<std::path::PathBuf>,
     /// The daemon's board file (see [`crate::peers::board_for`]).
     pub board_file: Option<std::path::PathBuf>,
+    /// The `agent.json` whose `senses.a2a.modelBilling` the card gives.
+    pub agent_file: Option<PathBuf>,
     /// The private directory for inbound files. Without it, accept text only.
     pub staging_dir: Option<std::path::PathBuf>,
     /// Where pending and confirmed outbound receipts are kept across restarts.
@@ -337,6 +339,7 @@ impl A2AConfig {
             peers: HashMap::new(),
             peers_file: None,
             board_file: None,
+            agent_file: None,
             staging_dir: None,
             outbound_receipts_file: None,
             peer_files: None,
@@ -1293,6 +1296,7 @@ impl A2ASense {
             public_url: cfg.public_url,
             rate_limit: cfg.rate_limit,
             daemon_program: cfg.daemon_program,
+            agent_file: cfg.agent_file,
             intake: Arc::clone(&intake),
         })?;
         if handler.own_handoffs().is_some() {

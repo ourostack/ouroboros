@@ -124,6 +124,8 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
         .unwrap();
 
     let mut cfg = A2AConfig::new("assistant", "127.0.0.1:0", "http://127.0.0.1");
+    let agent_file = dir.path().join("agent.json");
+    cfg.agent_file = Some(agent_file.clone());
     cfg.rate_limit = RateLimitConfig {
         max_requests: 50,
         window_ms: 60_000,
@@ -151,14 +153,21 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
     let listen = sense.local_addr().unwrap();
 
     // 1. Agent card advertises DID.
-    let card: Value = serde_json::from_str(
-        &ureq::get(&format!("http://{listen}/.well-known/agent-card.json"))
-            .call()
-            .unwrap()
-            .into_string()
-            .unwrap(),
-    )
-    .unwrap();
+    let card = || -> Value {
+        let url = format!("http://{listen}/.well-known/agent-card.json");
+        serde_json::from_str(&ureq::get(&url).call().unwrap().into_string().unwrap()).unwrap()
+    };
+    let billing = |setting: &str| {
+        let agent = json!({"senses": {"a2a": {"modelBilling": setting}}});
+        std::fs::write(&agent_file, agent.to_string()).unwrap();
+        card()["metadata"]["ouro"]["modelBilling"].clone()
+    };
+    // The agent's own setting, read for each card. Any other words stay off it.
+    assert_eq!(billing("by-use"), "by-use");
+    assert_eq!(billing("plan"), "plan");
+    assert_eq!(billing("20 dollars, on Pat's account"), "unknown");
+    std::fs::remove_file(&agent_file).unwrap();
+    let card = card();
     assert_eq!(card["did"], server_id.did);
     assert_eq!(
         card["metadata"]["ouro"],
@@ -166,6 +175,7 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
             "machineId": ouro_sense_sdk::read_local_machine_id(),
             "machine": ouro_sense_sdk::read_local_machine_name(),
             "daemonAnswers": true,
+            "modelBilling": "unknown",
         })
     );
 

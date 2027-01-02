@@ -42,6 +42,9 @@
 //! up for [`SETTLES`], when it is read again. All its other red lines are told at once. A machine this one can't ssh
 //! into is only not read, which doctor's `peers` line says.
 //!
+//! A card also says whether the peer's model is billed by use, which a turn in a chat with it is
+//! shown ([`billing_line`]).
+//!
 //! The agent's own doctor on this machine is run too, peers or none ([`watch_own`]).
 //!
 //! The peer watch is on whenever the bundle has an A2A peers file; there is nothing to set.
@@ -299,6 +302,55 @@ pub struct Peer {
     pub host: String,
 }
 
+/// How a peer's own model is paid for, as its last good card said.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Billing {
+    /// Its card doesn't say, or no card was read.
+    #[default]
+    Unknown,
+    ByUse,
+    Plan,
+}
+
+impl Billing {
+    fn on(card: &Value) -> Self {
+        match card["metadata"]["ouro"]["modelBilling"].as_str() {
+            Some("by-use") => Self::ByUse,
+            Some("plan") => Self::Plan,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// What a turn in a chat with that peer is told before it writes. An unknown one is never
+    /// passed over in silence, which would read as free.
+    fn line(self) -> Option<&'static str> {
+        match self {
+            Self::ByUse => Some(
+                "this agent's model is billed by use: each message you send here starts a turn \
+                 there that somebody pays for",
+            ),
+            Self::Unknown => Some(
+                "it isn't known whether this agent's model is billed by use, so don't take its \
+                 turns as free",
+            ),
+            Self::Plan => None,
+        }
+    }
+}
+
+/// What the chat `session` shows of its peer's billing, if it is a chat with another agent.
+pub(crate) fn billing_line(bundle_root: &Path, session: &str) -> Option<&'static str> {
+    let did = session.strip_prefix("a2a:")?.split('#').next()?;
+    let known: BTreeMap<String, Seen> = remembered(bundle_root, A2A);
+    peers(bundle_root)
+        .iter()
+        .find(|p| p.did == did)
+        .and_then(|p| known.get(&p.name))
+        .map_or(Billing::Unknown, |seen| seen.billing)
+        .line()
+}
+
 /// What the watch last saw of one peer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Seen {
@@ -311,6 +363,8 @@ pub struct Seen {
     pub machine: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
+    #[serde(default)]
+    pub billing: Billing,
     /// The agent was told that only the link to it is broken: its daemon runs.
     #[serde(default)]
     pub link_broken: bool,
@@ -1937,6 +1991,7 @@ pub fn check(
                     wake: seen.wake.clone(),
                     machine: seen.machine.clone(),
                     agent: seen.agent.clone(),
+                    billing: seen.billing,
                     doctor: seen.doctor.clone(),
                     recovery_due: seen.recovery_due || seen.dark || seen.link_broken,
                     ..Seen::default()
@@ -1948,6 +2003,7 @@ pub fn check(
                 seen.machine = machine.and_then(machine_name);
                 let agent = card["name"].as_str().filter(|n| plain(n).is_some());
                 seen.agent = agent.map(str::to_string);
+                seen.billing = Billing::on(card);
                 let due = |at: Option<u64>| {
                     at.is_none_or(|at| now_ms.saturating_sub(at) >= READ_EVERY.as_millis() as u64)
                 };
