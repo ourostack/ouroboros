@@ -44,7 +44,9 @@ use ouro_arc::{
 use ouro_core::outside::mark;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
-use ouro_core::{ContentBlock, Message, OsRng, Role, ToolCall, ToolContext, random_hex};
+use ouro_core::{
+    CancelToken, ContentBlock, Message, OsRng, Role, ToolCall, ToolContext, random_hex,
+};
 use ouro_hands::jobs::START_AS;
 use ouro_hands::{JobError, JobManager};
 use ouro_mind::now::NEWS_PREFIX;
@@ -118,7 +120,6 @@ pub fn scan(daemon: &Daemon, now_ms: u64) -> Scan {
 
 fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
     let mut scan = Scan::default();
-    let up_since_ms = *daemon.first_scan_ms.get_or_init(|| now_ms);
     if !bundle_db_path(daemon.bundle().root()).exists() {
         return Ok(scan);
     }
@@ -145,6 +146,7 @@ fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
         }
     }
     if !daemon.is_paused() {
+        let up_since_ms = *daemon.first_scan_ms.get_or_init(|| now_ms);
         let quiet = daemon.bundle().agent.scheduler.detached_turn_idle_minutes;
         let quiet_ms = quiet.saturating_mul(60_000);
         let (host, redactor) = (daemon.sense_host(), daemon.redactor());
@@ -1257,12 +1259,13 @@ pub(super) fn scanning() -> MutexGuard<'static, ()> {
 }
 
 struct RunningTurn {
+    token: CancelToken,
     began_ms: u64,
     /// The [`wake_head`] of each wake it has been shown.
     shown: HashSet<String>,
 }
 
-type RunningTurns = HashMap<(PathBuf, String), RunningTurn>;
+type RunningTurns = HashMap<(PathBuf, String), Vec<RunningTurn>>;
 
 /// The turns running in this process, by their bundle's database and session.
 fn running_turns() -> MutexGuard<'static, RunningTurns> {
@@ -1276,17 +1279,25 @@ pub(super) fn turn_key(arc: &ArcStore, session: &str) -> (PathBuf, String) {
     (db, session.to_string())
 }
 
-/// Whether its starting turn still runs, or its scheduled session is being retried.
-/// A wake for a chat keeps its own turn, which runs again until it is delivered there.
-fn starter_still_runs(arc: &ArcStore, monitor: &JobMonitor, task: &ScheduledTask) -> bool {
-    own_session(monitor, task).is_some_and(|session| {
-        let began = running_turns()
-            .get(&turn_key(arc, session))
-            .map(|turn| turn.began_ms);
-        began.is_some_and(|began| {
-            session.starts_with("scheduled:") || task.created_at_ms.is_some_and(|at| at >= began)
+/// The latest live turn that began before the job; a scheduled retry also owns its earlier jobs.
+fn starter(arc: &ArcStore, monitor: &JobMonitor, task: &ScheduledTask) -> Option<CancelToken> {
+    let session = own_session(monitor, task)?;
+    let running = running_turns();
+    running
+        .get(&turn_key(arc, session))?
+        .iter()
+        .filter(|turn| {
+            !turn.token.is_abandoned()
+                && (session.starts_with("scheduled:")
+                    || task.created_at_ms.is_some_and(|at| at >= turn.began_ms))
         })
-    })
+        .max_by_key(|turn| turn.began_ms)
+        .map(|turn| turn.token.clone())
+}
+
+/// Whether its starting turn still runs, or its scheduled session is being retried.
+fn starter_still_runs(arc: &ArcStore, monitor: &JobMonitor, task: &ScheduledTask) -> bool {
+    starter(arc, monitor, task).is_some()
 }
 
 fn own_session<'a>(monitor: &JobMonitor, task: &'a ScheduledTask) -> Option<&'a str> {
@@ -1349,9 +1360,12 @@ pub(super) fn wake_is_out(arc: &ArcStore, monitor: &JobMonitor, task: &Scheduled
 /// Whether a turn in this bundle still runs and has been shown the wake that begins `head`.
 fn shown_to_turn(arc: &ArcStore, head: &str) -> bool {
     let db = turn_key(arc, "").0;
-    running_turns()
-        .iter()
-        .any(|((turn_db, _), turn)| turn_db == &db && turn.shown.contains(head))
+    running_turns().iter().any(|((turn_db, _), turns)| {
+        turn_db == &db
+            && turns
+                .iter()
+                .any(|turn| !turn.token.is_abandoned() && turn.shown.contains(head))
+    })
 }
 
 /// A running turn's hold on the wakes of the jobs it starts, until it is dropped.
@@ -1359,6 +1373,7 @@ pub(crate) struct OwnJobs<'a> {
     arc: &'a ArcStore,
     redactor: &'a SecretRedactor,
     key: (PathBuf, String),
+    turn: CancelToken,
     /// A fallback watch turn reads the other pending wakes of its starting session too.
     fallback: Option<ScheduledTask>,
 }
@@ -1368,14 +1383,19 @@ impl<'a> OwnJobs<'a> {
         arc: &'a ArcStore,
         redactor: &'a SecretRedactor,
         session: &str,
+        turn: &CancelToken,
         now_ms: u64,
     ) -> Self {
         let key = turn_key(arc, session);
-        let turn = RunningTurn {
+        let running = RunningTurn {
+            token: turn.clone(),
             began_ms: now_ms,
             shown: HashSet::new(),
         };
-        running_turns().insert(key.clone(), turn);
+        running_turns()
+            .entry(key.clone())
+            .or_default()
+            .push(running);
         let fallback = session.strip_prefix("scheduled:").and_then(|id| {
             let monitor = of(arc, id)?;
             let task = arc.get_scheduled_task(id).ok()??.body;
@@ -1386,6 +1406,7 @@ impl<'a> OwnJobs<'a> {
             arc,
             redactor,
             key,
+            turn: turn.clone(),
             fallback,
         }
     }
@@ -1395,7 +1416,11 @@ impl<'a> OwnJobs<'a> {
         let mut news = Vec::new();
         for (id, monitor, wake, task) in self.held() {
             let head = wake_head(&id, &monitor);
-            if let Some(turn) = running_turns().get_mut(&self.key) {
+            if let Some(turn) = running_turns().get_mut(&self.key).and_then(|turns| {
+                turns
+                    .iter_mut()
+                    .find(|turn| turn.token.shares_mailbox(&self.turn))
+            }) {
                 turn.shown.insert(head.clone());
             }
             match answered(history, &head) {
@@ -1432,11 +1457,18 @@ impl<'a> OwnJobs<'a> {
             let mine = own_session(&monitor, &task).is_some()
                 && task.status == TASK_WATCHING
                 && ((task.created_by_session.as_deref() == Some(self.key.1.as_str())
-                    && starter_still_runs(self.arc, &monitor, &task))
-                    || self
-                        .fallback
-                        .as_ref()
-                        .is_some_and(|host| same_batch(host, &task)));
+                    && starter(self.arc, &monitor, &task)
+                        .is_some_and(|turn| turn.shares_mailbox(&self.turn)))
+                    || self.fallback.as_ref().is_some_and(|host| {
+                        same_batch(host, &task)
+                            && running_turns().get(&self.key).is_some_and(|turns| {
+                                turns
+                                    .iter()
+                                    .rev()
+                                    .find(|turn| !turn.token.is_abandoned())
+                                    .is_some_and(|turn| turn.token.shares_mailbox(&self.turn))
+                            })
+                    }));
             mine.then_some((rec.id, monitor, wake, task))
         });
         held.collect()
@@ -1507,7 +1539,13 @@ fn answered(history: &[Message], head: &str) -> Option<bool> {
 
 impl Drop for OwnJobs<'_> {
     fn drop(&mut self) {
-        running_turns().remove(&self.key);
+        let mut running = running_turns();
+        if let Some(turns) = running.get_mut(&self.key) {
+            turns.retain(|turn| !turn.token.shares_mailbox(&self.turn));
+            if turns.is_empty() {
+                running.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -2022,4 +2060,142 @@ fn still_watching(
         ));
     }
     text
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod turn_tests {
+    use super::*;
+
+    /// A store in which `chat` started a watched job at 20, whose wake waits to be told.
+    fn job_with_news() -> (tempfile::TempDir, ArcStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let mut task = arc.wake_task(
+            "watch".into(),
+            "Watch".into(),
+            "Report the result.".into(),
+            "family",
+            20,
+        );
+        task.status = TASK_WATCHING.into();
+        task.created_by_session = Some("chat".into());
+        task.created_at_ms = Some(20);
+        let task = serde_json::to_value(task).unwrap();
+        arc.put_record(KIND_SCHEDULED_TASKS, "watch", &task)
+            .unwrap();
+        let monitor = json!({
+            "job_id": "job-1", "command": "true", "cwd": "/", "wake_on": "exit",
+            "expires_at_ms": 1_000_000, "max_wakes": 1, "wakes": 1,
+            "wake": {"reason": "exited", "exit_code": 0, "last": true, "at_ms": 30},
+        });
+        arc.put_record(KIND_JOB_MONITORS, "watch", &monitor)
+            .unwrap();
+        (dir, arc)
+    }
+
+    fn waits_for_its_turn(arc: &ArcStore) -> bool {
+        let task = arc.get_scheduled_task("watch").unwrap().unwrap().body;
+        starter_still_runs(arc, &of(arc, "watch").unwrap(), &task)
+    }
+
+    #[test]
+    fn an_older_turn_ending_leaves_the_newer_one_its_jobs_news() {
+        let (_dir, arc) = job_with_news();
+        let redactor = SecretRedactor::new();
+        let older = OwnJobs::of_turn(&arc, &redactor, "chat", &CancelToken::new(), 5);
+        let newer = OwnJobs::of_turn(&arc, &redactor, "chat", &CancelToken::new(), 10);
+        assert_eq!(
+            running_turns().get(&turn_key(&arc, "chat")).unwrap().len(),
+            2
+        );
+        assert!(newer.news(&[]).concat().contains("Report the result."));
+        drop(older);
+        assert_eq!(
+            running_turns().get(&turn_key(&arc, "chat")).unwrap().len(),
+            1
+        );
+        assert!(waits_for_its_turn(&arc));
+        let monitor = of(&arc, "watch").unwrap();
+        assert!(shown_to_turn(&arc, &wake_head("watch", &monitor)));
+        assert!(newer.news(&[]).concat().contains("Report the result."));
+        drop(newer);
+        assert!(!waits_for_its_turn(&arc));
+        assert!(!running_turns().contains_key(&turn_key(&arc, "chat")));
+    }
+
+    #[test]
+    fn a_turn_left_behind_for_dead_holds_none_of_its_jobs_news() {
+        let (_dir, arc) = job_with_news();
+        let redactor = SecretRedactor::new();
+        let stuck = CancelToken::new();
+        let older = OwnJobs::of_turn(&arc, &redactor, "chat", &stuck, 10);
+        assert!(waits_for_its_turn(&arc));
+        assert!(!older.news(&[]).is_empty());
+        let monitor = of(&arc, "watch").unwrap();
+        let task = arc.get_scheduled_task("watch").unwrap().unwrap().body;
+        assert!(wake_is_out(&arc, &monitor, &task));
+        stuck.abandon();
+        assert!(!waits_for_its_turn(&arc));
+        assert!(!shown_to_turn(&arc, &wake_head("watch", &monitor)));
+        assert!(!wake_is_out(&arc, &monitor, &task));
+        // The job began before this one did, so its wake gets a turn of its own.
+        let newer = OwnJobs::of_turn(&arc, &redactor, "chat", &CancelToken::new(), 25);
+        assert!(!waits_for_its_turn(&arc));
+        assert!(older.news(&[]).is_empty() && newer.news(&[]).is_empty());
+    }
+
+    #[test]
+    fn only_the_latest_eligible_turn_reads_the_news_even_when_start_times_match() {
+        let (_dir, arc) = job_with_news();
+        let redactor = SecretRedactor::new();
+        let older = OwnJobs::of_turn(&arc, &redactor, "chat", &CancelToken::new(), 10);
+        let newer = OwnJobs::of_turn(&arc, &redactor, "chat", &CancelToken::new(), 10);
+        assert!(older.news(&[]).is_empty());
+        assert_eq!(newer.news(&[]).len(), 1);
+    }
+
+    #[test]
+    fn scheduled_retries_keep_earlier_jobs_without_an_abandoned_turn_holding_them() {
+        let (_dir, arc) = job_with_news();
+        let redactor = SecretRedactor::new();
+        let record = arc.get_scheduled_task("watch").unwrap().unwrap();
+        let mut task = record.body;
+        task.created_by_session = Some("scheduled:work".into());
+        arc.cas_update(
+            KIND_SCHEDULED_TASKS,
+            "watch",
+            record.generation,
+            &serde_json::to_value(task).unwrap(),
+        )
+        .unwrap();
+        let older = OwnJobs::of_turn(&arc, &redactor, "scheduled:work", &CancelToken::new(), 25);
+        let cancel = CancelToken::new();
+        let newer = OwnJobs::of_turn(&arc, &redactor, "scheduled:work", &cancel, 30);
+        assert!(older.news(&[]).is_empty());
+        drop(older);
+        assert!(waits_for_its_turn(&arc));
+        assert_eq!(newer.news(&[]).len(), 1);
+        cancel.abandon();
+        assert!(!waits_for_its_turn(&arc));
+        assert!(newer.news(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_late_or_abandoned_fallback_turn_cannot_hold_the_newer_turns_shown_news() {
+        let (_dir, arc) = job_with_news();
+        let redactor = SecretRedactor::new();
+        let older = OwnJobs::of_turn(&arc, &redactor, "scheduled:watch", &CancelToken::new(), 25);
+        let cancel = CancelToken::new();
+        let newer = OwnJobs::of_turn(&arc, &redactor, "scheduled:watch", &cancel, 30);
+        assert!(older.news(&[]).is_empty());
+        assert_eq!(newer.news(&[]).len(), 1);
+        drop(older);
+        let monitor = of(&arc, "watch").unwrap();
+        let task = arc.get_scheduled_task("watch").unwrap().unwrap().body;
+        assert!(wake_is_out(&arc, &monitor, &task));
+        cancel.abandon();
+        assert!(newer.news(&[]).is_empty());
+        assert!(!wake_is_out(&arc, &monitor, &task));
+    }
 }

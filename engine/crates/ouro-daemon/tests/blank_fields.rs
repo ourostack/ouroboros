@@ -24,6 +24,7 @@ fn calls() -> Vec<(&'static str, Value)> {
             // Only notes: this chat's own log quotes the call.
             json!({"pattern": "Keep the wor[k]", "glob": "*.md", "context_lines": 2}),
         ),
+        ("keep_secret", json!({"secret": "a made-up word"})),
         ("list_scheduled_tasks", json!({})),
         ("list_skills", json!({})),
         (

@@ -9,6 +9,8 @@ mod patience;
 mod plugins;
 #[cfg(unix)]
 mod private_files;
+#[cfg(target_os = "macos")]
+mod process_identity;
 mod shell_results;
 mod skills_tools;
 mod tool_ergonomics;

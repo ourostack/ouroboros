@@ -487,7 +487,11 @@ impl View<'_> {
             let list = match accepted_by(&entry) {
                 Some(owner) if owner == self.session => &mut problems.mine,
                 Some(_) => continue,
-                None if entry["offer"]["issue_url"].is_string() => &mut problems.filed,
+                None if entry["offer"]["issue_url"].is_string()
+                    || entry["same_fault_as"].is_string() =>
+                {
+                    &mut problems.filed
+                }
                 None => &mut problems.unclaimed,
             };
             let title = entry["offer"]["title"]

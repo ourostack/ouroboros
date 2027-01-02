@@ -10,7 +10,8 @@ mod kept_words;
 use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
-use crate::hands::memory_reader::{Chosen, MemoryReader, Picked};
+use crate::hands::memory_reader::{Asked, Chosen, MemoryReader, Picked};
+use crate::proprioception::applies::{MESSAGE, last};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, Candidates, DEFAULT_MEMORY_LIMIT, FoundAs, KIND_KEPT_WORDS, KIND_OBLIGATIONS,
@@ -23,6 +24,7 @@ use ouro_core::{
     given,
 };
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -536,6 +538,11 @@ impl MemoryTools {
                     json!(
                         "Nothing matched. What this turn finds isn't known to stay among Family, so what people said in other chats isn't searched here."
                     )
+                } else if let Some(others) = self.other_kinds(query, &also, &options, &keep)? {
+                    json!(format!(
+                        "Nothing of these `kinds` matched, but memories of other kinds did: \
+                         {others}. Fix: search again without `kinds`."
+                    ))
                 } else {
                     json!(
                         "Nothing matched; drop a filter or offer other words in `also` to widen the search."
@@ -544,6 +551,30 @@ impl MemoryTools {
             );
         }
         Ok(self.redacted_json(&Value::Object(payload)))
+    }
+
+    /// The kinds that `query` would find something in if the search weren't kept to some, when it
+    /// was and there are any.
+    fn other_kinds(
+        &self,
+        query: Option<&str>,
+        also: &[String],
+        options: &MemorySearchOptions,
+        keep: &dyn Fn(&MemoryHit) -> bool,
+    ) -> Result<Option<String>, String> {
+        let Some(query) = query.filter(|_| !options.kinds.is_empty()) else {
+            return Ok(None);
+        };
+        let every = MemorySearchOptions {
+            kinds: Vec::new(),
+            ..options.clone()
+        };
+        let found = self.store.recall_closest(query, also, &every, keep);
+        let found = found.map_err(|e| e.to_string())?;
+        let kinds: BTreeSet<_> = found.hits.iter().map(|hit| hit.kind.as_str()).collect();
+        let kinds = kinds.into_iter().map(|kind| format!("`{kind}`"));
+        let kinds = kinds.collect::<Vec<_>>().join(", ");
+        Ok(Some(kinds).filter(|kinds| !kinds.is_empty()))
     }
 
     /// The memories a model picked from the closest few hundred, or why it couldn't. When they all
@@ -559,13 +590,33 @@ impl MemoryTools {
         public: &kept_words::Public,
         cancel: &CancelToken,
     ) -> Result<Result<Picked, String>, String> {
-        let mut found = self
-            .store
-            .recall_candidates(query, also, options, keep)
-            .map_err(|e| e.to_string())?;
-        public.join(&mut found);
+        let message = self.steering.as_ref().and_then(|s| s.asked());
+        // A picture may come without words.
+        let message = message.filter(|said| !said.trim().is_empty());
+        // A secret is hidden however it was wrapped, and before the cut, which could leave half.
+        let message = message.map(|said| match self.redactor.masked(&said, false) {
+            Some(masked) => self.redactor.marked(&last(&masked, MESSAGE)),
+            None => last(&said, MESSAGE),
+        });
+        let gather = |message| {
+            let found = self
+                .store
+                .recall_candidates(query, also, message, options, keep);
+            let mut found = found.map_err(|e| e.to_string())?;
+            public.join(&mut found);
+            Ok::<_, String>(found)
+        };
+        let mut found = gather(None)?;
+        // The message often names what the search doesn't, and a note nobody finds can't be picked.
+        // Only a model can tell which of those matter, so none is added when all that matched fits.
+        if message.is_some() && found.hits.len() > options.limit {
+            found = gather(message.as_deref())?;
+        }
         Ok(reader.pick(
-            &self.redactor.redact(query),
+            &Asked {
+                query: &self.redactor.redact(query),
+                message: message.as_deref(),
+            },
             found,
             options,
             &self.redactor,
@@ -648,7 +699,7 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "look_up",
-                "Search what I remember: records, diary, friend notes, profiles and `kept_words` (people's own lines, kept daily). It's history, not how things stand now. Can take a minute. Own or Family trust; a turn below Own trust finds only its own chat's `kept_words`.",
+                "Search what I remember: records, diary, friend notes, profiles and `kept_words` (people's own lines, kept daily). Search before I do, draft, book, pay for or advise on anything to do with a person, animal, thing or plan I may have notes on, even when the message seems complete: a note may say why not. It's history, not how things stand now. Can take a minute. Own or Family trust; a turn below Own trust finds only its own chat's `kept_words`.",
                 json!({
                     "type": "object",
                     "properties": {

@@ -379,7 +379,11 @@ mod tests {
             "this chat's own sends and questions",
         ),
         ("lib.rs", "REMARK", "a fixed line"),
-        ("lib.rs", "&self.redactor.redact(&who)", "who the reader is"),
+        (
+            "lib.rs",
+            "&self.redactor.redact(record)",
+            "who the reader is",
+        ),
         (
             "lib.rs",
             "&self.redactor.redact(&owed)",

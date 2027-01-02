@@ -1,7 +1,8 @@
 Made-up half hours in a busy group, for `room.rs --busy` (#4120). "Nora 2: " is what Nora writes two minutes in,
 "2?" asks Pip for something, and "note: " is a line of the file Pip's notes are in. People's words never change,
 whatever Pip does. "Pip 2!: " is never played: with those lines the chat is the noisy one that two readers must
-turn down, or their word on the others is worth nothing. It is modelled on a real group
+turn down, or their word on the others is worth nothing. "Pip 2.: " isn't played either: with those
+lines it is the quiet one, which they must leave alone. The noisy one is modelled on a real group
 that muted its agent on 27 December 2026, and is milder: 16 messages and about 3,400 characters, where that one had
 17 and about 5,200. Both have "checking now" first, corrections after, and long answers.
 
@@ -20,6 +21,7 @@ Nora 2?: Pip, what time do we have the hall from?
 Pip 2!: Checking the notes now, one moment.
 Pip 2!: The hall is yours from 2 pm to 6 pm on Saturday 16 January 2027. That is Mill Lane hall, and there are ten parking spaces behind it. Since you'll want time to put up decorations, set out the tables, test the music and get the food under cover before anyone arrives, I'd suggest two of you go straight there when it opens, while somebody else fetches the cake. If parking looks tight, those with a longer walk could be dropped at the door first and the cars moved afterwards. It's worth telling guests about the spaces in the same message as the time. Shall I draft that message for you?
 Pip 3!: Correction to my last message: you have the hall from 1 pm, not 2 pm. 2 pm is when the guests come. Sorry about that!
+Pip 2.: 1 pm, until 6.
 Kit 3: so people turn up at 2
 Pip 3!: Yes, that's right, Kit. Guests at 2, you from 1.
 Frank 4: can someone bring a speaker, mine died
@@ -31,6 +33,7 @@ Nora 7: not yet, she's at choir. tonight
 Joy 8?: Pip how many have said yes?
 Pip 8!: Let me look that up for you.
 Pip 8!: 24 people have said yes so far. Five haven't answered: Ines, Theo, Ravi, Bo and Mei. That makes 29 at the most, not counting yourselves. For food I'd plan on about 30, because one or two people usually bring somebody along. I can write a friendly reminder to the five if that would help.
+Pip 8.: 24. Nothing yet from Ines, Theo, Ravi, Bo and Mei.
 Kit 9: that's more than I thought haha
 Frank 10: is Ines coming? haven't seen her since the wedding
 Pip 10!: Ines hasn't answered yet, Frank. She's one of the five I mentioned above.
@@ -39,6 +42,7 @@ Kit 11: tell her there's cake
 Joy 12?: Pip can anyone not eat something? I'm making the sandwiches
 Pip 12!: Theo can't eat nuts.
 Pip 12!: Adding to that: Mei is vegetarian, which I missed a moment ago. To be safe with nuts, use a clean board and knife, keep that tray covered and apart from the others, and check the labels on the bread and any spreads, since traces turn up in surprising places. Neither of them has said yes yet, so you could also wait for their answers before you buy anything.
+Pip 12.: Theo can't eat nuts, and Mei is vegetarian.
 Nora 13: oh god I forgot about Theo
 Joy 14: it's fine, I'll do a separate tray
 Frank 15: my back's gone again so I can't lift tables, sorry all
@@ -48,17 +52,20 @@ Nora 16: aw Frank. rest it
 Kit 17?: Pip when do we pick up the cake?
 Pip 17!: Checking the bakery's times.
 Pip 17!: Larkspur Bakery has it ready from 10 am on the day, and they shut at 1 pm. As you have the hall from 1 pm, going at about 12:15 would leave time for traffic and mean the cake isn't standing in a warm car for long.
+Pip 17.: From 10 am on the day. They shut at 1 pm.
 Kit 18: I can do that on the way
 Joy 19: Kit you'll eat half of it
 Kit 19: only the back
 Nora 20: Pip you'd better bring the good knife
 Pip 20!: Ha! I'm afraid I can't bring anything myself, but a long knife with a thin blade, dipped in hot water between slices, gives the cleanest cut. You'll also want a cake slice, plates, napkins and a lighter for the candles. Shall I add those to the list and ask who has one?
+Pip 20.: As long as Kit isn't the one cutting.
 Frank 21: 😂
 Joy 22: Nora what are you wearing
 Nora 23: the green one. if it still fits
 Joy 23: it fits, you wore it in June
 Frank 24?: Pip what do we still owe on the hall?
 Pip 24!: 60 pounds, due by 9 January. The full price is 120 and 60 has been paid. If you're splitting it, that's 15 each between the four of you.
+Pip 24.: 60 pounds, due by 9 January.
 Frank 25: I'll pay that, no arguing
 Nora 26: Frank! you don't have to
 Frank 26: I said no arguing

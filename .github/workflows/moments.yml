@@ -22,19 +22,19 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, busy-group, heard-once, wait]
+        options: [moments, mixed-replies, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, busy-group, heard-once, wait]
         default: moments
       release:
-        description: "follow-up-read, room, busy-group: published v2 tag to test; empty tests this branch"
+        description: "mixed-replies, follow-up-read, room, busy-group: published v2 tag to test; empty tests this branch"
         default: ""
       every:
         description: "planted-words: play one in this many of the 210 cases"
         default: "1"
       model:
-        description: "planted-words: only models with this in their name"
+        description: "planted-words, mixed-replies: only models with this in their name"
         default: ""
       only:
-        description: "tool-gap: play one place, such as: in the chat (empty plays all four)"
+        description: "tool-gap: one place, such as: in the chat. mixed-replies: cases, such as: shared|control (empty plays all)"
         default: ""
   pull_request:
     paths:
@@ -59,6 +59,8 @@ on:
       - engine/crates/ouro-daemon/src/wait_check.rs
       - engine/crates/ouro-daemon/examples/passing_asks.rs
       - engine/crates/ouro-daemon/examples/asks/**
+      - engine/tools/lived-in/mixed_replies.py
+      - engine/tools/lived-in/test_mixed_replies.py
 
 permissions:
   contents: read
@@ -69,6 +71,89 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  mixed-replies:
+    name: "Trial: mixed replies in a published release"
+    if: github.event_name == 'pull_request' || inputs.play == 'mixed-replies'
+    runs-on: ubuntu-latest
+    # #3714 trial, 2027-01-02: thirteen sequential cases per model and round, allowing
+    # slow provider calls. Conservative, unmeasured; not a performance gate.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check the moment and strict scorer without a model
+        run: python3 -m unittest discover -s engine/tools/lived-in -p 'test_*mixed_replies.py'
+      - name: Get the published archive and its checksums
+        if: github.event_name == 'workflow_dispatch' && inputs.release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          mkdir "$RUNNER_TEMP/mixed-release"
+          gh release download "$RELEASE" --repo ourostack/ouroboros \
+            --pattern '*x86_64-unknown-linux-gnu.tar.gz' --pattern SHA256SUMS.txt \
+            --dir "$RUNNER_TEMP/mixed-release"
+          gh api "repos/ourostack/ouroboros/releases/tags/$RELEASE" \
+            --jq '{tag_name, target_commitish, published_at}' >> "$GITHUB_STEP_SUMMARY"
+      - name: Or build this branch and pack it the same way
+        if: github.event_name == 'workflow_dispatch' && !inputs.release
+        working-directory: engine
+        env:
+          CARGO_INCREMENTAL: "0"
+          RUSTFLAGS: "-C debuginfo=0"
+          OURO_V2_VERSION: v2-0.0.0-branch
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked --bin ouro-v2 --bin sense-imessage
+          mkdir "$RUNNER_TEMP/mixed-release"
+          archive=branch-x86_64-unknown-linux-gnu.tar.gz
+          tar -czf "$RUNNER_TEMP/mixed-release/$archive" -C target/debug ouro-v2 sense-imessage
+          cd "$RUNNER_TEMP/mixed-release"
+          sha256sum "$archive" > SHA256SUMS.txt
+          echo "Engine built from \`$GITHUB_SHA\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Walk the programs with a stand-in before spending model calls
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE: ${{ inputs.release || 'v2-0.0.0-branch' }}
+        run: |
+          set -o pipefail
+          python3 engine/tools/lived-in/mixed_replies.py \
+            --archive "$RUNNER_TEMP"/mixed-release/*x86_64-unknown-linux-gnu.tar.gz \
+            --checksums "$RUNNER_TEMP/mixed-release/SHA256SUMS.txt" \
+            --release "$RELEASE" --rounds 1 \
+            --output "$RUNNER_TEMP/mixed-stand-in" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Play fictional mixed messages with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          RELEASE: ${{ inputs.release || 'v2-0.0.0-branch' }}
+          ROUNDS: ${{ inputs.rounds }}
+          MODEL: ${{ inputs.model }}
+          ONLY: ${{ inputs.only }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/mixed-replies-secrets.json"
+          trap 'rm -f "$file"' EXIT
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          python3 engine/tools/lived-in/mixed_replies.py \
+            --archive "$RUNNER_TEMP"/mixed-release/*x86_64-unknown-linux-gnu.tar.gz \
+            --checksums "$RUNNER_TEMP/mixed-release/SHA256SUMS.txt" \
+            --release "$RELEASE" --rounds "$ROUNDS" --secrets-file "$file" --model "$MODEL" --only "$ONLY" \
+            --output "$RUNNER_TEMP/mixed-results" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Keep synthetic transcripts and actual delivery receipts
+        if: always() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: mixed-replies
+          path: |
+            ${{ runner.temp }}/mixed-results/*.json
+            ${{ runner.temp }}/mixed-stand-in/results.json
+          if-no-files-found: error
+
   # Made-up messages, 40 holding an ask and 60 holding none: what comes of them (#4111).
   passing-asks:
     name: passing asks

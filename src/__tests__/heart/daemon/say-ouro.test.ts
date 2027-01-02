@@ -51,6 +51,11 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     ["ouro-v2 doctor --probe --all", "ouro doctor --probe --all"],
     ["ouro-v2 doctor --help", "ouro doctor --help"],
     ["ouro-v2 down --help", "ouro stop --help"],
+    ["ouro-v2 rollback", "ouro rollback v2"],
+    ["ouro-v2 update --version v2-2.0.1", "ouro rollback v2-2.0.1"],
+    ["ouro-v2 update --version <v2-tag>", "ouro update"],
+    ["ouro-v2 connect-messages --for", "ouro connect-messages --for"],
+    ["ouro-v2 connect-messages --from ann", "ouro connect-messages --from ann"],
     ["ouro-v2 doctor --all --tell bo --json", "ouro doctor --all --tell bo --json"],
     ["ouro-v2 doctor --tell bo", "ouro doctor --tell bo"],
     ["ouro-v2 doctor --agent bo --in-hand senses --owner ops/fix --until 2099-01-31T18:00Z", "ouro doctor --agent bo --in-hand senses --owner ops/fix --until 2099-01-31T18:00Z"],
@@ -63,14 +68,14 @@ describe("saying ouro-v2's commands as ouro ones", () => {
   })
 
   it.each([
+    "ouro-v2 connect-messages --for a b",
+    "ouro-v2 update --version v2-2.0.1 --install-dir /x",
     "ouro-v2 doctor --all --tell",
     "ouro-v2 mcp serve",
-    "ouro-v2 update --version v2-alpha.80",
     "ouro-v2 up --foreground",
     "ouro-v2 chat --session pay",
     "ouro-v2 hatch",
     "ouro-v2 hatch --answers '/a b/hatch.json' --sign-in",
-    "ouro-v2 rollback",
     "ouro-v2 restart --bundle",
     "ouro-v2 restart --bundle /b/bo.ouro",
     "ouro-v2 --version",
@@ -123,6 +128,16 @@ describe("saying ouro-v2's commands as ouro ones", () => {
   it("says ouro-v2's own words in a JSON answer, and leaves what others wrote as it is", () => {
     const title = "try `ouro-v2 restart` tonight"
     expect(sayOuroIn({ ok: false, n: 1, none: null, title, lines: [{ fix: "run `ouro-v2 restart`", repair: "`ouro-v2 doctor`" }] }, "ada")).toEqual({ ok: false, n: 1, none: null, title, lines: [{ fix: "run `ouro restart --agent ada`", repair: "`ouro doctor --agent ada`" }] })
+  })
+
+  it("says a plain update where ouro-v2 has to be told which release and which folder", () => {
+    expect(sayOuro("run `ouro-v2 update --check --json`, install data.latest_version with `ouro-v2 update --version <tag> --install-dir <daemon directory>`, which restarts the daemon and senses", "")).toBe("run `ouro update`, which restarts the daemon and senses")
+    const there = "run `ouro-v2 update --check --json`, install data.latest_version with `ouro-v2 update --version <tag> --install-dir <daemon directory>` (on attic)"
+    expect(sayOuro(there, "")).toBe(there)
+  })
+
+  it("says a provider has to be named for a sign-in", () => {
+    expect(sayOuro("store it again with `ouro-v2 auth`", "ada")).toBe("store it again with `ouro auth --agent ada --provider <provider>`")
   })
 
   it("says to name an agent instead of its folder", () => {
@@ -212,6 +227,22 @@ describe("what ouro passes on from ouro-v2", () => {
     fs.writeFileSync(path.join(folder, "answer"), was)
     const said = await passedOn("doctor --all", ["doctor", "--all", "--json"], `cat '${folder}/answer'; exit 3`)
     expect(said).toMatchObject({ out: answer("`ouro restart --agent bo`", "ouro doctor --agent bo --probe --json"), exitCode: 3 })
+  })
+
+  it.skipIf(process.platform === "win32")("names ouro in how to see a found message whole, and leaves what people wrote", async () => {
+    const wrote = "      try `ouro-v2 restart`"
+    const search = ["memory", "search", "x", "--bundle", "/b/ada.ouro"]
+    const plain = await passedOn("memory search", search, `echo '${wrote}'; echo '      whole: ouro-v2 sessions --message k1 --bundle /b/ada.ouro'`)
+    expect(plain.out).toBe(`${wrote}\n      whole: ouro sessions --message k1 --agent ada\n`)
+    const json = await passedOn("memory search", [...search, "--json"], `echo '{"message":"${wrote}","whole":"ouro-v2 sessions --message k1 --bundle /b/ada.ouro"}'`)
+    expect(json.out).toBe(`{"message":"${wrote}","whole":"ouro sessions --message k1 --agent ada"}\n`)
+  })
+
+  it.skipIf(process.platform === "win32").each([
+    ["rollback", ["rollback"], "`ouro-v2 rollback` again undoes it", "`ouro rollback v2` again undoes it"],
+    ["undo-later", ["undo-later", "x", "--bundle", "/b/ada.ouro"], "run `ouro-v2 undo-later keep 3 --bundle /b/ada.ouro`. \"try `ouro-v2 restart`\" is undone", "run `ouro undo-later keep 3 --agent ada`. \"try `ouro-v2 restart`\" is undone"],
+  ])("names ouro commands in what %s answers", async (name, args, said, expected) => {
+    expect((await passedOn(name, args, `echo '${said}'`)).out).toBe(`${expected}\n`)
   })
 
   // Its output goes straight to this process's own, so there is nothing for the stand-ins to see.

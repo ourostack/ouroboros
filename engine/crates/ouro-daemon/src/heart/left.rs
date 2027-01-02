@@ -44,9 +44,11 @@ const STARTER_GONE_LOOKS: u8 = 6;
 /// before the first look.
 pub(crate) type Starters = Option<BTreeMap<String, u8>>;
 
-/// Whether the task `id` is such a turn, as [`super::untold::is_turn`].
+/// Whether the task `id` is such a turn, as [`super::untold::is_turn`]. One that says what a chat's
+/// turn left out begins with `left-out-`.
 pub(super) fn is_turn(id: &str) -> bool {
-    id.starts_with(TASK)
+    id.strip_prefix(TASK)
+        .is_some_and(|rest| !rest.starts_with("out-"))
 }
 
 /// Where Desk's work starter keeps what it knows, as its `workHome` has it.
@@ -279,7 +281,13 @@ fn prompt(left: &Left, had: usize) -> String {
     let mut prompt = format!(
         "{what}: {}\n\n\
          Read the card and its log first, as they are now. If the step is settled, or somebody \
-         is at it after all, stop and leave it to them.\n\n",
+         is at it after all, stop and leave it to them.\n\n\
+         If the step or a chat shows that its question was handed to that chat, look there for \
+         what came of it, and don't send it there again. If they have answered, go on with the \
+         step now. If the step was only to tell them and the chat did, settle it. If they were \
+         asked and haven't answered, or nothing shows what the chat did, \
+         leave the step `blocked`, say so on it, and take its `Look again by:` off. If the chat \
+         decided not to ask, go by its reason.\n\n",
         about
     );
     prompt.push_str(match left.asks {
@@ -287,8 +295,8 @@ fn prompt(left: &Left, had: usize) -> String {
             "Find the question, and look in the chat of the person it is for. If it was asked \
              there and they haven't answered, don't ask again: say on the step when and where it \
              was asked, and leave it `blocked`. If they have answered, go on with the step now. \
-             If it was never asked, ask it there now with `send_message`, in your own words and \
-             with what they need to answer it. Then say on the step when and where you asked.\n\n\
+             If it was never asked or handed over, ask it there now with `send_message`, in your \
+             own words and with what they need to answer it. Then say so on the step, as below.\n\n\
              If you can settle it without them, don't ask: do that and go on with the step."
         }
         false => {
@@ -304,13 +312,21 @@ fn prompt(left: &Left, had: usize) -> String {
         "\n\nA note on the card wakes nobody, so before you stop, leave the step in one of \
          these ways:\n\
          - Finished: settle it, with what shows it. If the card has no step for telling the \
-         person, tell them.\n\
+         person, tell them, unless it says not to send them a separate message. If the result of \
+         `send_message` says `handed`, they haven't been told yet: that chat decides what to say. \
+         So if this step is to tell them, leave it `pending` instead, say on it when you handed \
+         it to which chat, and add `Look again by:` and a time about an hour from now. What the \
+         step or a chat shows was handed over already, don't send again: look in that chat and settle the \
+         step with what came of it.\n\
          - Waiting for something that will happen: set a watch or a scheduled task whose words \
          name `{}`, and say on the step what it waits for. If you can only look again later, \
          write `Look again by:` and a time such as 2027-01-05T10:00Z on the step: a turn starts \
          then.\n\
          - Needing the person: ask them in their chat in this same turn, then set the step to \
-         `blocked` with the question and when and where you asked it.\n\
+         `blocked` with the question and when and where you asked it. If the result of \
+         `send_message` says `handed`, they haven't been asked yet: that chat decides what to say. \
+         Then say on the step when you handed it to which chat instead, with `Look again by:` and \
+         a time about an hour from now.\n\
          - Not possible for you: open an issue where it can be fixed, link it on the step, set \
          the step to `dropped` with why, and tell the person once.",
         left.id
@@ -325,7 +341,10 @@ fn prompt(left: &Left, had: usize) -> String {
         prompt.push_str(
             " This is the last one that starts by itself, whatever time the step names, until \
              another step is settled or they ask for more. So don't put it off again: finish it, \
-             ask the person for what only they can decide or must approve, or open the issue.",
+             ask the person for what only they can decide or must approve, or open the issue. If \
+             what you ask or tell them is only handed to a chat, set the step to `blocked` with \
+             what you handed over, when and to which chat, and leave `Look again by:` out: one \
+             more turn then looks what came of it.",
         );
     }
     prompt

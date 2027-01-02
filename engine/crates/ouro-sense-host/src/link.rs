@@ -61,7 +61,7 @@ impl LinkError {
             }
     }
 
-    pub(crate) fn imessage_refused(&self) -> bool {
+    pub(crate) fn refused_whole(&self) -> bool {
         // `not_sent` on older senses describes just the last post, not the batch.
         matches!(self, Self::Rejected(r) if r.code != code::UNCONFIRMED
             && r.is_nothing_sent() && self.partial().is_none())
@@ -69,7 +69,7 @@ impl LinkError {
 
     /// Nothing was sent, only because the message it is for couldn't be looked up just then.
     pub(crate) fn target_not_looked_up(&self) -> bool {
-        self.imessage_refused()
+        self.refused_whole()
             && matches!(self, Self::Rejected(r) if r.code == code::RETRYABLE
                 && r.data.as_ref().is_some_and(|d| d["target_not_looked_up"] == true))
     }
@@ -341,7 +341,7 @@ impl SenseLink {
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(LinkError::Disconnected),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(LinkError::Timeout),
         };
-        if original.is_ok() || original.as_ref().is_err_and(|e| e.imessage_refused()) {
+        if original.is_ok() || original.as_ref().is_err_and(|e| e.refused_whole()) {
             return original;
         }
         let checking = Instant::now();
@@ -358,7 +358,7 @@ impl SenseLink {
         lock(&self.pending).remove(&id);
         let conflict = match (&original, &checked) {
             (Ok(a), Ok(b)) => a != b,
-            (Ok(_), Err(e)) | (Err(e), Ok(_)) => e.imessage_refused(),
+            (Ok(_), Err(e)) | (Err(e), Ok(_)) => e.refused_whole(),
             _ => false,
         };
         if conflict {
@@ -371,7 +371,7 @@ impl SenseLink {
             (Ok(v), _) | (_, Ok(v)) => Ok(v),
             (Err(first), Err(check))
                 if first.partial().is_none()
-                    && (check.imessage_refused() || check.partial().is_some()) =>
+                    && (check.refused_whole() || check.partial().is_some()) =>
             {
                 Err(check)
             }
@@ -715,7 +715,7 @@ mod tests {
             let mut refused = RpcError::new(code::RETRYABLE, "nothing went");
             refused.data = Some(json!({"nothing_sent": true}));
             link.complete(text, Err(refused));
-            assert!(matches!(sending.join(), Ok(Err(e)) if e.imessage_refused()));
+            assert!(matches!(sending.join(), Ok(Err(e)) if e.refused_whole()));
         });
         link.complete(upload, Ok(json!({})));
         assert!(lock(&link.pending).is_empty());

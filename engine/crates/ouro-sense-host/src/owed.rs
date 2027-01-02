@@ -21,8 +21,8 @@ use super::{APART_META, Ctx, Host, conv_key, lock, outside, reply_target};
 use crate::friends::FriendDirectory;
 use crate::runner::Wrote;
 use ouro_arc::{
-    InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
-    ReplayTurn, TurnStatus,
+    InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_NOT_SENT,
+    REPLY_UNCONFIRMED, ReplayTurn, TurnStatus,
 };
 use ouro_core::telemetry::Level;
 use ouro_sense_sdk::InboundParams;
@@ -294,6 +294,8 @@ impl Host {
                 " (you replied, but it may not have arrived; delivery unconfirmed)"
             } else if unconfirmed {
                 " (you replied, but it may not have arrived; if it still matters, say again what didn't)"
+            } else if m.last_error.as_deref() == Some(REPLY_NOT_SENT) {
+                " (you replied, but the chat app refused it, so they have none of it)"
             } else {
                 ""
             };
@@ -619,6 +621,19 @@ impl Host {
         Ok(owed)
     }
 
+    /// Whether the reply of `turn`, in `p`'s chat, was refused and its message gets another. It may
+    /// while that can't be read.
+    pub(super) fn writes_again(&self, p: &InboundParams, turn: &str) -> bool {
+        let (store, build) = (&self.inner.store, &self.inner.config.build);
+        let Ok(owed) = self.owed_to_answer(p, turn) else {
+            return true;
+        };
+        owed.last().is_some_and(|m| {
+            m.last_error.as_deref() == Some(REPLY_NOT_SENT)
+                && !matches!(store.left_unanswered(build, &m.inbound_key), Ok(true))
+        })
+    }
+
     /// For a recovery turn: the message that failed and the chat's other owed messages. A
     /// replay of owed messages has no message of its own, so the one it answers stands in. If
     /// that had a reply, it stays among the owed ones too, which are quoted with theirs.
@@ -893,7 +908,8 @@ impl Host {
                 }
                 // What it said may have arrived, so it is never said again.
                 if tried.is_some()
-                    && (self.answered(&key) || self.has_unresolved_approval_outbound(&key))
+                    && (self.answered(&key) && newest.last_error.as_deref() != Some(REPLY_NOT_SENT)
+                        || self.has_unresolved_approval_outbound(&key))
                 {
                     continue;
                 }

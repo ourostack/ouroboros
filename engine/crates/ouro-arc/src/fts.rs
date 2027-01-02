@@ -1932,10 +1932,12 @@ const CANDIDATES: Places = Places {
 
 /// Recall in three parts: entries that have every word, warnings about whoever or whatever the
 /// query names, then the closest lines. Warnings keep up to a third of the places.
+#[allow(clippy::too_many_arguments)]
 fn worded_recall(
     tx: &Tx<'_>,
     query: &str,
     also: &[String],
+    message: Option<&str>,
     kinds: &[String],
     places: Places,
     now_ms: u64,
@@ -1976,6 +1978,7 @@ fn worded_recall(
     for offered in also {
         shown_words.extend(extract_alnum_tokens(&offered.to_lowercase()));
     }
+    let message_words = query_words(message.unwrap_or_default());
 
     let hit_of = |found: &Match, found_as: FoundAs| -> Result<Option<MemoryHit>> {
         let (Some(line), Some(text)) = (
@@ -2007,6 +2010,7 @@ fn worded_recall(
             .and_then(|alarm| lines::position(&whole, alarm))
             .map(|at| around(&whole, at))
             .or_else(|| around_match(&whole, &shown_words))
+            .or_else(|| around_match(&whole, &message_words))
             .unwrap_or_else(|| clean_snippet(&whole, "", &text.title));
         if let Some(above) = found.above.and_then(|at| lines.get(at)) {
             let above = whole_words(above.text, MAX_ABOVE_CHARS);
@@ -2016,7 +2020,11 @@ fn worded_recall(
         Ok(Some(hit))
     };
 
-    let ranked = lines::rank(&lines, query, also, now_ms);
+    let offered: Vec<String> = (also.iter().map(String::as_str))
+        .chain(message)
+        .map(Into::into)
+        .collect();
+    let ranked = lines::rank(&lines, query, &offered, now_ms);
     let mut warnings: Vec<(usize, MemoryHit)> = Vec::new();
     for found in &ranked.warnings {
         if warnings.len() >= places.warnings {
@@ -2327,7 +2335,12 @@ impl ArcStore {
             let mut receipt = MemorySyncReceipt::default();
             let mut seen: HashSet<String> = HashSet::with_capacity(docs.len());
 
-            for doc in docs {
+            for mut doc in docs {
+                doc.doc_id = self.hide_chat_text(&doc.doc_id)?;
+                doc.title = self.hide_chat_text(&doc.title)?;
+                doc.body = self.hide_chat_text(&doc.body)?;
+                doc.content_sha256 =
+                    sha256_hex(format!("{}\0{}\0{}", doc.kind, doc.title, doc.body).as_bytes());
                 if !seen.insert(doc.doc_id.clone()) {
                     continue;
                 }
@@ -2467,22 +2480,33 @@ impl ArcStore {
         let warnings = warning_places(limit);
         let places = Places { limit, warnings };
         self.read_transaction(|tx| {
-            worded_recall(tx, query, also, &kinds, places, options.now_ms, keep)
+            worded_recall(tx, query, also, None, &kinds, places, options.now_ms, keep)
         })
     }
 
     /// The hits [`ArcStore::look_up_worded`] would choose from, in its order: far more than
     /// anybody should be shown, for a model to read and pick from. `options.limit` is ignored.
+    /// The words of `message`, which the search is made to answer, find lines as `also` does.
     pub fn recall_candidates(
         &self,
         query: &str,
         also: &[String],
+        message: Option<&str>,
         options: &MemorySearchOptions,
         keep: &dyn Fn(&MemoryHit) -> bool,
     ) -> Result<Candidates> {
         let kinds = normalize_kinds(&options.kinds)?;
         self.read_transaction(|tx| {
-            worded_recall(tx, query, also, &kinds, CANDIDATES, options.now_ms, keep)
+            worded_recall(
+                tx,
+                query,
+                also,
+                message,
+                &kinds,
+                CANDIDATES,
+                options.now_ms,
+                keep,
+            )
         })
     }
 }

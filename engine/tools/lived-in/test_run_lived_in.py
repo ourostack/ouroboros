@@ -366,6 +366,23 @@ class ModelMockTests(unittest.TestCase):
         self.assertTrue(entry["capabilities"]["supports"]["vision"])
         self.assertTrue(entry["capabilities"]["supports"]["tool_calls"])
 
+    def test_a_revoked_sign_in_is_refused_everywhere_and_another_is_not(self) -> None:
+        model = self.start()
+        model.revoked = "old"
+        for path, body in (("/models", None), ("/chat/completions", self.ask("hi", stream=False))):
+            for token, status in (("old", 401), ("new", 200)):
+                request = urllib.request.Request(
+                    model.url + path, headers={"Authorization": f"Bearer {token}"},
+                    data=None if body is None else json.dumps(body).encode())
+                try:
+                    with urllib.request.urlopen(request, timeout=10) as answer:
+                        got = answer.status
+                except urllib.error.HTTPError as refused:
+                    with refused:
+                        got = refused.code
+                self.assertEqual(got, status, f"{path} with the {token} sign-in")
+        self.assertEqual((model.refusals, len(model.requests)), (2, 1))
+
     def test_the_quick_question_about_a_chat_is_answered_apart_from_the_turns(self) -> None:
         model = self.start()
         model.add_rule("plan", li.when_user_says("plan?"), li.Reply(text="The plan."))
@@ -706,6 +723,14 @@ class ModelRequestTests(unittest.TestCase):
                                                                      "content": first}])))
         self.assertFalse(li.when_user_ends_with(reply)(self.request(
             [{"role": "user", "content": reply}, {"role": "tool", "content": reply}])))
+
+    def test_a_rule_for_a_message_sees_past_what_became_of_its_key(self) -> None:
+        ask = "The vendor key is made-up."
+        note = li.KEY_NOT_SAVED + " Tell them what happened briefly."
+        self.assertTrue(li.when_user_ends_with(ask)(self.request(
+            [{"role": "user", "content": ask + note}])))
+        self.assertFalse(li.when_user_ends_with(ask)(self.request(
+            [{"role": "user", "content": f"{ask}\nAnd one more thing.{note}"}])))
 
     def test_a_rule_for_a_message_sees_it_join_a_running_turn(self) -> None:
         older, newer = "Is the archive copied?", "what time's the van?"

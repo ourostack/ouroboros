@@ -1,0 +1,1 @@
+When a backup model answers a chat, its token count is no longer taken for the usual model's. That count could switch off the cap on what loads before a person's first word, show `ouro-v2 doctor` green at the same time, and misjudge how long a chat had become.

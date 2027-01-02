@@ -1,0 +1,1 @@
+A model you rule out with `neverStandIn` while a turn waits for your yes is no longer asked to go on with that turn or to sum it up, and a change to `neverStandIn` now applies from the next turn without a restart. When the usual model finishes a turn itself, because its stand-in couldn't be reached, no summary of that turn is written any more.

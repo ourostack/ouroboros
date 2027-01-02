@@ -1,0 +1,1 @@
+Asked how everything is going, your agent now gets the list of what you have open also when it sends its answer and ends its turn in one step, and when a slower backup model has to write that list. Both used to leave it without the list, and the answer missed much of what was open.

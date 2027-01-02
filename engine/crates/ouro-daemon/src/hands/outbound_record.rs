@@ -94,6 +94,10 @@ pub(crate) fn is_unconfirmed(receipt: &Value) -> bool {
     receipt["confirmed"] == false || receipt["delivered_at"] == ouro_sense_sdk::DELIVERY_UNCONFIRMED
 }
 
+/// Said with the receipt, when it matters, and not in the tool's description, which every chat
+/// carries before anyone's first word.
+const SUBMISSION_MEANS: &str = "The receiver accepted it or a relay queued it. That doesn't say it was read or done. `sent_message_status` with this `message_id` says how far it got.";
+
 pub(crate) fn report_a2a_submission(receipt: &mut Value) {
     if receipt["sense"].as_str().map(str::trim) != Some("a2a") || receipt["delivered"] != true {
         return;
@@ -109,6 +113,7 @@ pub(crate) fn report_a2a_submission(receipt: &mut Value) {
         }
         fields.insert("sense".into(), json!("a2a"));
         fields.insert("submission".into(), json!(submission.as_str()));
+        fields.insert("submission_means".into(), json!(SUBMISSION_MEANS));
     }
 }
 
@@ -1147,6 +1152,22 @@ mod tests {
             note: false,
             tracks_note_id: false,
         }
+    }
+
+    #[test]
+    fn an_a2a_receipt_says_that_it_isnt_completion_and_where_to_look() {
+        let receipt = |sense: &str| {
+            let id = "direct:made-up";
+            let mut out = json!({"sense": sense, "delivered": true, "message_id": id});
+            report_a2a_submission(&mut out);
+            out
+        };
+        let sent = receipt("a2a");
+        assert_eq!(sent["submission"], "receiver_accepted");
+        let means = sent["submission_means"].as_str().unwrap();
+        assert!(means.contains("doesn't say it was read or done"), "{means}");
+        assert!(means.contains("`sent_message_status`"), "{means}");
+        assert_eq!(receipt("teams")["submission_means"], Value::Null);
     }
 
     #[test]

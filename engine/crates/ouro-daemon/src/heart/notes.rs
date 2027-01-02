@@ -409,7 +409,9 @@ fn drop_line(root: &Path, file: &Path, line: &str, why: &str, now_ms: u64) -> st
             format_iso8601_utc(now_ms)
         );
         // The line is in the bundle's git history too.
-        let _ = DeskRecord::new(root).append(DeskKind::Diary, &day_from_ms(now_ms), &said);
+        let _ = ouro_arc::with_hidden_history(&root.join("state"), &said, |said| {
+            DeskRecord::new(root).append(DeskKind::Diary, &day_from_ms(now_ms), said)
+        });
     }
     Ok(())
 }

@@ -1,0 +1,1 @@
+When somebody sends a message in a reply thread and an ordinary one right after each other, the agent is now told to answer the ordinary one in the main chat. A smaller model sometimes started a new thread on it instead.

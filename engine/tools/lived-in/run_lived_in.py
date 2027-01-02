@@ -76,14 +76,21 @@ CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 SECOND_SENSE = "ahp"
 SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
                 "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE", "AF",
-                "AG", "AH", "AI")
+                "AG", "AH", "AI", "AJ", "AK")
 # Scenarios that mostly wait run on a thread of their own, beside the others, each in worlds of its
-# own (`run`): N lets a look-up run for minutes, V waits for one copy to take over another, and AI
-# waits for a restart, as AG does.
-ALONGSIDE = frozenset({"N", "V", "AI"})
+# own (`run`): N lets a look-up run for minutes, V waits for one copy to take over another, AI
+# waits for a restart, as AG does, and AK waits for timers to come due while no daemon runs.
+ALONGSIDE = frozenset({"N", "V", "AI", "AK"})
 # The provider token in the world's credential file: the fake model ignores it, but no command,
 # report or reply may ever show it.
 PROVIDER_TOKEN = "lived-in-synthetic-token"
+# Scenario AJ: the sign-in its provider starts refusing, and the one the owner stores instead. A
+# waiting turn asks again by itself only every 60 s (`ASK_AGAIN` in ouro-daemon's
+# refused_sign_in.rs), so an answer well inside that came from being told of the new one.
+# 30 s: ouroboros-host-card-e972b7aea662 on 2027-01-02 (ouroboros#3800), a guess: half of that.
+OLD_SIGN_IN = "lived-in-first-sign-in"
+NEW_SIGN_IN = "lived-in-second-sign-in"
+SIGNED_IN_AGAIN_SECONDS = 30.0
 
 EDIT_STALL_SECONDS = 20.0
 GRACE_SECONDS = 3.0
@@ -984,6 +991,11 @@ SECOND_LOOK_ENDS = "If nothing is missing, call rest.]"
 # The harness's news when nothing anybody wrote comes after it (`ouro_mind::now::NEWS_PREFIX`).
 NEWS_LAST = re.compile(r"\n\[harness: now\][ \n](?:(?!\[message ).*(?:\n|\Z))*\Z")
 
+# What follows a pasted key's message when the vault can't save it (`Host::inbound`, custody).
+KEY_NOT_SAVED = "\n[harness: chat secret custody] The vault is unavailable. " \
+    "I haven't hidden the only copy; it is still usable here."
+CUSTODY_LAST = re.compile(r"\n\[harness: chat secret custody\] .*\Z")
+
 
 def when_user_says(fragment: str) -> Callable[[ModelRequest], bool]:
     return lambda r: r.final_role() == "user" and fragment in r.final_text()
@@ -992,9 +1004,10 @@ def when_user_says(fragment: str) -> Callable[[ModelRequest], bool]:
 def when_user_ends_with(text: str) -> Callable[[ModelRequest], bool]:
     """Matches a user turn that ends with `text`. An inline reply's turn opens with a quote of the
     message it answers, so a rule for that earlier message must not match the reply's turn too.
-    One that joins a turn already running is followed by the harness's news, which isn't theirs."""
+    One that joins a turn already running is followed by the harness's news, and one with a key in
+    it by what became of the key. Neither is theirs."""
     return lambda r: r.final_role() == "user" \
-        and NEWS_LAST.sub("", r.final_text()).rstrip().endswith(text)
+        and CUSTODY_LAST.sub("", NEWS_LAST.sub("", r.final_text()).rstrip()).endswith(text)
 
 
 def when_asked_for_a_word(request: ModelRequest) -> bool:
@@ -1112,6 +1125,9 @@ class ModelMock:
         self.requests: List[ModelRequest] = []
         self.quick_questions: List[ModelRequest] = []
         self.second_looks: List[ModelRequest] = []
+        # The sign-in it refuses with a 401 from now on, and how often it did.
+        self.revoked: Optional[str] = None
+        self.refusals = 0
         self.lock = threading.Lock()
         self.server = LoopbackServer(self)
 
@@ -1172,6 +1188,12 @@ class ModelMock:
 
     def handle(self, h: _Handler, method: str) -> None:
         path = urllib.parse.urlsplit(h.path).path
+        if self.revoked is not None \
+                and h.headers.get("Authorization") == f"Bearer {self.revoked}":
+            read_request_body(h)
+            with self.lock:
+                self.refusals += 1
+            return h.send_json(401, {"error": {"message": "Bad credentials"}})
         if method == "GET" and path.endswith("/models"):
             return h.send_json(200, model_catalog())
         if method != "POST" or not path.endswith("/chat/completions"):
@@ -1973,6 +1995,8 @@ class World:
         # Where the programs run from, once `install_release_before` or `install_this_build` has put
         # a build there.
         self.installed: Optional[Path] = None
+        # Whether the daemon reads the sign-in `sign_in` stored, as an installed agent does.
+        self.signed_in = False
 
     # -- lifecycle ---------------------------------------------------------------------------
 
@@ -2140,9 +2164,29 @@ class World:
         self.shut_down()
         self.start()
 
+    def sign_in(self, token: str) -> Tuple[int, str]:
+        """The owner stores a Copilot sign-in with `ouro-v2 auth`, and each `start_daemon` from now
+        on reads that one. It goes where this machine has no other: on macOS the world's throwaway
+        keychain, elsewhere a file in the world's HOME, as `secret-tool` refuses to keep it."""
+        if sys.platform == "darwin":
+            self.make_keychain()
+        elif not self.signed_in:
+            tool = self.home / ".local" / "bin" / "secret-tool"
+            tool.write_text("#!/bin/sh\necho 'Cannot autolaunch D-Bus without X11 $DISPLAY' >&2\n"
+                            "exit 1\n")
+            tool.chmod(0o755)
+            self.env["PATH"] = f"{tool.parent}{os.pathsep}{self.env.get('PATH', os.defpath)}"
+        self.signed_in = True
+        self.credential_file.write_text(json.dumps(
+            {"token": token, "base_url": self.model.url}) + "\n")
+        code, _, said = self.run_cli("auth", "--provider", "github-copilot",
+                                     "--credential-file", str(self.credential_file))
+        return code, said
+
     def start_daemon(self, timeout: float = START_SECONDS) -> None:
+        given = [] if self.signed_in else ["--credential-file", str(self.credential_file)]
         self.daemon = self._spawn("ouro-v2", ["up", "--foreground", "--bundle", str(self.bundle),
-                                               "--credential-file", str(self.credential_file)])
+                                               *given])
         if not wait_until(self._daemon_ready, timeout):
             raise HarnessError(f"ouro-v2 did not become healthy:\n{self.log_tail('ouro-v2')}")
         token = self.state / "sense-tokens" / "imessage.token"
@@ -2560,6 +2604,11 @@ class World:
                 out.append(receipt)
         return sorted(out, key=lambda r: r.get("ran_at_ms", 0))
 
+    def scheduled_tasks(self) -> List[Dict[str, Any]]:
+        """Every timer and watch as the store keeps it (its JSON body)."""
+        return [json.loads(body) for (body,) in self.db_rows("SELECT body FROM scheduled_tasks")
+                if body]
+
     def habit_row(self, habit_id: str) -> Optional[Dict[str, Any]]:
         """The habit as the store keeps it (its JSON body), or None when it has no row."""
         try:
@@ -2599,6 +2648,8 @@ class World:
         found = {"BlueBubbles password": self.password_file.read_text().strip(),
                  "webhook secret": self.webhook_secret,
                  "provider token": PROVIDER_TOKEN}
+        if self.signed_in:
+            found.update({"refused sign-in": OLD_SIGN_IN, "new sign-in": NEW_SIGN_IN})
         desc = self.descriptor() or {}
         if isinstance(desc.get("token"), str):
             found["control token"] = desc["token"]
@@ -4598,12 +4649,13 @@ def scenario_s(ctx: Context) -> ScenarioResult:
             and session.get("last_role") == "assistant" and session.get("last_message") == PROMISE
         shown_ok = shown["exit"] == 0 and shown["data"].get("session") == IMESSAGE_SESSION \
             and len(messages) == 2 and messages[0][0] == "user" \
-            and str(messages[0][1]).endswith(PROMISE_ASK.format(key=REDACTED_KEY)) \
+            and PROMISE_ASK.format(key=REDACTED_KEY) + KEY_NOT_SAVED in str(messages[0][1]) \
             and messages[1] == ("assistant", PROMISE)
         r.check("sessions_lists_the_conversation", listed_ok and shown_ok,
                 f"sessions --json listed one session, `{IMESSAGE_SESSION}` (its canonical id, "
                 "not its file's stand-in), with the promise as its last words, past the second look; sessions --show "
-                f"showed the friend's message with the key as {REDACTED_KEY}, and no look"
+                f"showed the friend's message with the key as {REDACTED_KEY}, that the vault couldn't "
+                "save it, and no look"
                 if listed_ok and shown_ok
                 else f"sessions --json exited {listed['exit']} listing "
                      f"{json.dumps(sessions)[:400]}; sessions --show exited {shown['exit']} "
@@ -6381,6 +6433,204 @@ def scenario_ah(ctx: Context) -> ScenarioResult:
     return r
 
 
+def scenario_aj(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("AJ", TITLES["AJ"])
+    first, first_answer = "Is the bakery open today?", "Yes, until six."
+    ask, answer = "Can you order two loaves for Saturday?", "Two loaves are ordered for Saturday."
+    key = imessage_turn_key("li-aj-2")
+    # A silent request gets one for a first word beside it. Both wait, and either may go on first.
+    word = "Asking them now."
+    with World("AJ", ctx) as w:
+        w.model.add_rule("word", when_asked_for_a_word, Reply(text=f"MORE: {word}"))
+        w.model.add_rule("loaves", when_user_ends_with(ask), Reply(text=answer))
+        w.model.add_rule("bakery", when_user_ends_with(first), Reply(text=first_answer))
+        code, said = w.sign_in(OLD_SIGN_IN)
+        if code != 0:
+            raise HarnessError(f"`ouro-v2 auth` exited {code}: {said}")
+        w.start()
+        daemon = w.daemon.pid
+        w.deliver("li-aj-1", first)
+        before = w.wait_reply("li-aj-1", first_answer) \
+            and w.wait_chat_settled(imessage_turn_key("li-aj-1"))
+
+        # GitHub ends the sign-in while the agent runs.
+        w.model.revoked = OLD_SIGN_IN
+        w.deliver("li-aj-2", ask)
+
+        def waits() -> List[Dict[str, Any]]:
+            return w.control("GET", "/v1/status")[1].get("credential_waits") or []
+
+        waited = wait_until(waits, 30)
+        # Long enough for an apology, a failure note or a second try that gives up.
+        time.sleep(GRACE_SECONDS)
+        status = w.control("GET", "/v1/status")[1]
+        meanwhile = {"turn": w.turn(key), "sees": w.visible_reply("li-aj-2"),
+                     "refusals": w.model.refusals, "waits": waits(),
+                     "can_answer": status.get("can_answer"),
+                     "reason": (status.get("cannot_answer") or {}).get("reason")}
+
+        # The owner signs in again, and touches nothing else.
+        code, said = w.sign_in(NEW_SIGN_IN)
+        since = time.monotonic()
+        answered = wait_until(lambda: w.bb.agent_bubbles_with(answer), SIGNED_IN_AGAIN_SECONDS)
+        took = round(time.monotonic() - since, 1)
+        w.wait_chat_settled(key)
+        time.sleep(GRACE_SECONDS)
+        sees = [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"]
+        turn, asked = w.turn(key), len(w.model.asked(ask))
+        after = w.control("GET", "/v1/status")[1]
+        r.metrics.update({"while_refused": meanwhile, "answered_after_s": took, "turn": turn,
+                          "auth": said.strip()[:400]})
+        r.check("worked_until_it_was_refused", before and meanwhile["refusals"] > 0,
+                f"answered with the first sign-in: {before}; then refused "
+                f"{meanwhile['refusals']} request(s)")
+        r.check("the_message_waits_for_a_sign_in", waited and meanwhile["waits"]
+                and meanwhile["turn"] == {"status": "running", "attempts": 1},
+                f"while refused the turn was {meanwhile['turn']}, and status listed "
+                f"{meanwhile['waits']}")
+        r.check("the_friend_is_shown_no_error", sees and sees[0] == first_answer
+                and not meanwhile["sees"], f"while refused the friend saw {meanwhile['sees']!r}")
+        r.check("the_owner_can_see_why", meanwhile["can_answer"] is False
+                and meanwhile["reason"] == "sign_in",
+                f"status said can_answer={meanwhile['can_answer']}, reason={meanwhile['reason']}")
+        r.check("answered_once_signed_in", code == 0 and answered and w.daemon.pid == daemon
+                and w.daemon.poll() is None,
+                f"`auth` exited {code}; the same daemon answered: {answered}, after {took}s")
+        r.check("answered_exactly_once", asked and sees in (
+                [first_answer, answer], [first_answer, word, answer])
+                and turn == {"status": "completed", "attempts": 1},
+                f"the friend saw {sees!r}; {asked} model run(s) with the new sign-in; the turn is "
+                f"{turn}")
+        r.check("nothing_waits_any_more", after.get("can_answer") is True
+                and not after.get("credential_waits"),
+                f"status says can_answer={after.get('can_answer')}, "
+                f"waits={after.get('credential_waits')}")
+    return r
+
+
+def scenario_ak(ctx: Context) -> ScenarioResult:
+    """Two outages. In the first, two timers and a watch come due; in the second the friend writes
+    three texts. Were they one, a reminder could reach the chat while its turn runs, and that turn
+    would rightly be given it to say."""
+    r = ScenarioResult("AK", TITLES["AK"])
+    work, watching = "Tell Alex once the photos are copied.", "I'll be woken when the copy ends."
+    ask, both_set = "Remind me about the bread, and note the oven.", "Both are set."
+    bread, oven, photos = "Bread timer", "Oven note", "Watch"  # how ouro-v2 starts a watch's title
+    bread_text, photos_text = "Time to take the bread out.", "Your 12 photos are copied."
+    oven_done, sent = "Oven note written down for myself.", "I told them."
+    texts = {"li-ak-2": "The guests come at seven.", "li-ak-3": "Make that half past seven.",
+             "li-ak-4": "And there are five of us."}
+    late_answers = ["Seven, noted.", "Half past seven, noted.", "Five guests at half past seven."]
+    to_friend = {"target_sense": "imessage", "target_conversation_id": CHAT_GUID}
+
+    def says(text: str) -> Reply:
+        return Reply(tool_name="send_message", tool_args={
+            "sense": "imessage", "conversation_id": CHAT_GUID, "text": text})
+
+    def wakes(title: str) -> Callable[[ModelRequest], bool]:
+        return lambda q: q.final_role() == "user" and \
+            f"[Scheduled Task: {title}" in q.final_text()
+
+    with World("AK", ctx) as w:
+        def statuses() -> Dict[str, Any]:
+            return {title: task.get("status") for task in w.scheduled_tasks()
+                    for title in (bread, oven, photos) if task["title"].startswith(title)}
+
+        def runs() -> Dict[str, int]:
+            return {title: len(w.model.requests_where(wakes(title)))
+                    for title in (bread, oven, photos)}
+
+        def shown(text: str) -> int:
+            return len(w.bb.agent_bubbles_with(text))
+
+        go, ended = w.root / "copy", w.root / "copied"
+        chat_open = threading.Event()
+        for text, said in zip(texts.values(), late_answers):
+            w.model.add_rule("late", when_user_ends_with(text), Reply(text=said))
+        w.model.add_rule("bread", wakes(bread), says(bread_text))
+        w.model.add_rule("oven", wakes(oven), Reply(text=oven_done, hold=chat_open,
+                                                     hold_s=60))
+        w.model.add_rule("photos", wakes(photos), says(photos_text))
+        w.model.add_rule("watch", when_user_ends_with(work), Reply(tool_name="shell", tool_args={
+            "command": f"until [ -e '{go}' ]; do sleep 0.2; done; echo 12 photos copied; "
+                       f"touch '{ended}'",
+            "wake_on": "exit", "prompt": "Tell Alex the photos are copied.", **to_friend}))
+        w.model.add_rule("timer", when_user_ends_with(ask), Reply(
+            tool_name="schedule_task",
+            tool_args={"title": bread, "prompt": "Tell Alex to take the bread out.",
+                       "in_minutes": 1, **to_friend}))
+        w.model.add_rule("timer-2", when_tool_returns(f'"title":"{bread}"'), Reply(
+            tool_name="schedule_task", tool_args={
+                "title": oven, "prompt": "Note that the oven is hot.", "in_minutes": 1}))
+        w.model.add_rule("timers-set", when_tool_returns(f'"title":"{oven}"'), Reply(text=both_set))
+        w.model.add_sequence("done", when_tool_returned(), [Reply(text=watching), Reply(text=sent)])
+        w.bb.history = []
+        w.start()
+        # The sense notes its place in the message list 10 s after its first start ever.
+        if not wait_until((w.staging_dir / "catch-up.json").exists, 45):
+            raise HarnessError("sense-imessage never noted its place in the message list")
+        w.stream_turn({"session": STREAM_SESSION, "message": work, "inbound_key": "lived-in-ak-work",
+                       "trust": "family"})
+        ready = w.wait_turn_settled("lived-in-ak-work")
+        w.deliver("li-ak-1", ask)
+        ready = w.wait_reply("li-ak-1", both_set) \
+            and w.wait_chat_settled(imessage_turn_key("li-ak-1")) and ready
+        w.shut_down()
+        pending = statuses()
+
+        # While no daemon runs the copy finishes and both timers come due.
+        go.touch()
+        copied = wait_until(ended.exists, 15)
+        due = max((task.get("next_run_ms") or 0) for task in w.scheduled_tasks()) / 1000
+        early = time.time() < due
+        time.sleep(max(0.0, due + 1 - time.time()))
+        w.start_daemon()
+        # Said any sooner, the oven note couldn't reach the chat even if it were sent there.
+        wait_until(lambda: w.sense_connected("imessage") is True, 60)
+        chat_open.set()
+        # A reminder that comes before the sense is back is refused, and tries again in a minute.
+        wait_until(lambda: shown(bread_text) and shown(photos_text) and runs()[oven], 150)
+        wait_until(lambda: statuses() == dict.fromkeys((bread, oven, photos), "completed"), 30)
+        over, times = statuses(), runs()
+
+        # The scheduler looks as soon as it starts, so a run that wasn't ticked off comes again.
+        w.shut_down()
+        refused = [w.deliver(guid, text) for guid, text in texts.items()]
+        w.start_daemon()
+        read = wait_until(lambda: shown(late_answers[-1]), 90)
+        time.sleep(GRACE_SECONDS)
+        later = runs()
+        sees = [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"]
+        last = w.model.requests_where(lambda q: all(
+            any(text in seen for seen in q.all_texts()) for text in texts.values()))
+        told = "\n".join(last[-1].all_texts()) if last else ""
+        places = [told.find(text) for text in texts.values()]
+        r.metrics.update({"pending_at_stop": pending, "runs": times, "runs_after_restart": later,
+                          "friend_sees": sees,
+                          "webhook_status_while_down": refused, "tasks": statuses()})
+        r.check("all_came_due_while_it_was_down", ready and copied and early
+                and pending == {bread: "active", oven: "active", photos: "watching"},
+                f"when it stopped the timers and the watch were {pending}, with the timers still to "
+                f"come: {early}; the copy then ended: {copied}")
+        for check, title, text in (("a_missed_timer_runs_once", bread, bread_text),
+                                   ("a_missed_watch_wakes_once", photos, photos_text)):
+            r.check(check, over.get(title) == "completed"
+                    and later[title] == times[title] and sees.count(text) == 1,
+                    f"the friend heard {sees.count(text)} time(s) in {times[title]} turn(s), and "
+                    f"the next restart brought {later[title] - times[title]} more, when it "
+                    f"had ended as {over.get(title)}")
+        r.check("the_texts_arrive_in_order", refused == [503] * 3 and read and -1 not in places
+                and places == sorted(places) and sees.count(late_answers[-1]) == 1,
+                f"sense-imessage answered the texts with HTTP {refused}; the model read them at "
+                f"{places} (-1 is never), and the friend got the last answer "
+                f"{sees.count(late_answers[-1])} time(s)")
+        allowed = [both_set, bread_text, photos_text, *late_answers]
+        r.check("what_a_timer_says_to_itself_stays_out_of_the_chat", later[oven] == 1
+                and all(text in allowed for text in sees) and len(set(sees)) == len(sees),
+                f"the timer with nobody to tell ran {later[oven]} time(s); the friend saw {sees!r}")
+    return r
+
+
 def _tool_result(text: str) -> Dict[str, Any]:
     try:
         value = json.loads(text)
@@ -6430,6 +6680,8 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "AG": scenario_ag,
     "AH": scenario_ah,
     "AI": scenario_ai,
+    "AJ": scenario_aj,
+    "AK": scenario_ak,
 }
 TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
@@ -6466,6 +6718,8 @@ TITLES = {
     "AG": "A release installed in the middle of two turns loses neither, and no message",
     "AH": "A restart leaves a sense and its connections alone unless something of it changed",
     "AI": "The next release, installed over this build in the middle of two turns, loses nothing",
+    "AJ": "A message whose sign-in is refused waits, and is answered once the owner signs in again",
+    "AK": "Timers, a watch and texts that come while the agent is down are each dealt with once",
 }
 
 

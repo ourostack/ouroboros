@@ -4,7 +4,7 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::NullSink;
 use ouro_core::{
     CancelToken, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
-    ModelRequest, ModelStream, StopReason, Trust,
+    ModelRequest, ModelStream, OsRng, StopReason, Trust,
 };
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager, MemoryKeychain};
 use ouro_daemon::providers::build_lane_executor;
@@ -12,7 +12,7 @@ use ouro_daemon::{Daemon, TurnRequest};
 use ouro_mind::{Bundle, LaneName};
 use ouro_providers::{
     FailoverChain, FailoverEntry, FakeResponse, FakeTransport, HttpRequest, HttpResponse,
-    HttpTransport, TransportError,
+    HttpTransport, RetryPolicy, RetryingExecutor, ThreadSleeper, TransportError,
 };
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -31,6 +31,10 @@ struct Model {
     out: Mutex<Option<ModelError>>,
     next: Mutex<VecDeque<(&'static str, StopReason)>>,
     sent: Mutex<Vec<ModelRequest>>,
+    /// What it counts each request as, 0 for a model that doesn't say.
+    counts: u64,
+    /// It counts the request and says a word, then its connection ends.
+    breaks: Mutex<bool>,
 }
 
 impl Model {
@@ -69,6 +73,17 @@ impl ModelExecutor for Model {
             events.push(ModelEvent::Block(ContentBlock::tool_use(
                 "r", call.0, call.1,
             )));
+        }
+        if self.counts > 0 {
+            let usage = ouro_core::Usage {
+                input_tokens: self.counts,
+                ..Default::default()
+            };
+            events.push(ModelEvent::Usage(usage));
+        }
+        if *self.breaks.lock().unwrap() {
+            let broke = Err(ModelError::Unavailable("made-up break".into()));
+            return Ok(Box::new(events.into_iter().take(1).map(Ok).chain([broke])));
         }
         events.push(ModelEvent::Stop(stop));
         Ok(Box::new(events.into_iter().map(Ok)))
@@ -145,6 +160,101 @@ impl Kit {
         request.inbound_key = Some(format!("message-{}", self.main.sent.lock().unwrap().len()));
         self.daemon.run_turn(&request, &self.chain).unwrap().text
     }
+}
+
+/// What a model counts says how long the next chat is and how much of a turn's context fits. Two
+/// models count the same text differently.
+#[test]
+fn a_stand_ins_count_is_not_kept_as_the_usual_models() {
+    // Also the same model, from someone else who counts it another way.
+    for (backup_model, sense) in [
+        ("small", "cli"),
+        ("synthetic-1", "cli"),
+        ("small", "imessage"),
+    ] {
+        keeps_only_its_own_count(backup_model, sense);
+    }
+}
+
+fn keeps_only_its_own_count(backup_model: &str, sense: &str) {
+    let counts = |n| {
+        Arc::new(Model {
+            counts: n,
+            ..Model::default()
+        })
+    };
+    let (main, backup) = (counts(19_000), counts(12_000));
+    let kit = kit();
+    let entry = |provider: &str, model: &str, with: &Arc<Model>| {
+        FailoverEntry::new("outward", provider, model, with.clone())
+    };
+    let entries = vec![
+        entry("first", "synthetic-1", &main),
+        entry("second", backup_model, &backup),
+    ];
+    let chain =
+        FailoverChain::new("outward", entries, Arc::new(NullSink), kit.clock.clone()).unwrap();
+    // As a lane asks it: a chat's request runs on a thread of its own.
+    let model = RetryingExecutor::new(
+        Arc::new(chain),
+        RetryPolicy::default(),
+        kit.clock.clone(),
+        Arc::new(OsRng),
+        Arc::new(ThreadSleeper),
+        Arc::new(NullSink),
+    );
+    let own_chat = format!("{sense}:own");
+    let kept = |file: &str| -> Option<Value> {
+        let text = std::fs::read_to_string(kit.root.join("state").join(file)).ok()?;
+        serde_json::from_str(&text).ok()
+    };
+    let asks = |session: &str, key: &str| {
+        let mut request = TurnRequest::new(session, "How are you?");
+        request.trust = Trust::Family;
+        request.inbound_key = Some(key.into());
+        if sense == "imessage" {
+            request.transport = Some(sense.into());
+            request.friend_id = Some("frank".into());
+            request.reply_to = Some(ouro_sense_host::runner::ReplyTo {
+                sense: sense.into(),
+                conversation_id: session.into(),
+                message_id: None,
+                in_reply_to: None,
+            });
+        }
+        kit.daemon.run_turn(&request, &model).unwrap();
+    };
+    asks(&own_chat, "1");
+    let own = kept("opening.json").unwrap();
+    assert_eq!(own["model"], "synthetic-1");
+    let chat = || {
+        let dir = std::fs::read_dir(kit.root.join("state/session-usage")).unwrap();
+        let of = dir.map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap());
+        of.collect::<Vec<_>>()
+    };
+    let chats = chat();
+    assert_eq!(chats.len(), 1);
+
+    let out = ModelError::Unavailable("made-up outage".into());
+    for (key, partway) in [("2", false), ("3", true)] {
+        main.set((!partway).then(|| out.clone()));
+        *main.breaks.lock().unwrap() = partway;
+        for session in [own_chat.clone(), format!("{sense}:short-{key}")] {
+            asks(&session, &format!("{key} {session}"));
+        }
+        assert_eq!(
+            kept("opening.json").unwrap(),
+            own,
+            "{backup_model} {sense}, partway: {partway}"
+        );
+        assert_eq!(chat(), chats, "{backup_model} {sense}, partway: {partway}");
+    }
+    assert_eq!(backup.sent.lock().unwrap().len(), 4);
+
+    main.set(None);
+    *main.breaks.lock().unwrap() = false;
+    asks(&own_chat, "4");
+    assert_ne!(chat(), chats, "its own count is kept");
 }
 
 #[test]

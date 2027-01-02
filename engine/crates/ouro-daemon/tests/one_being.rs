@@ -11,12 +11,14 @@
 //! taps it with `steer_session`; the group's turn sees the hold before its next step.
 
 use ouro_arc::{InboundEvent, SideEffectAttempt};
+use ouro_core::telemetry::NullSink;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, ModelStream, StopReason, Trust,
 };
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::{TURN_CONTEXT_CLOSE, turn_context_of};
+use ouro_providers::{FailoverChain, FailoverEntry};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4251,7 +4253,8 @@ fn a_line_from_a_cards_log_keeps_its_date_and_condition_and_a_template_is_never_
     assert!(seen.contains(shown), "{seen}");
 }
 
-/// 2,300: Ari 2026-12-31, about 20k before a person's first word; this is the chat's share; guess
+/// 2,300, counted as prose: Ari 2026-12-31, about 20k before a person's first word; this is the
+/// chat's share; guess
 const CHAT_TOKENS: f64 = 2_300.0;
 
 /// What a turn of `chat` is given while six others run, with cards, sends to `chats`, rests,
@@ -4260,6 +4263,18 @@ const CHAT_TOKENS: f64 = 2_300.0;
 /// counts of it: the fixed part, then the turn's context. `said` replaces
 /// what Pat said on the open card.
 fn busy_chat(chat: &str, chats: usize, own: f64, counted: bool, said: &str) -> (String, f64, f64) {
+    busy_chat_after(chat, chats, own, counted, said, |_| {})
+}
+
+/// The same, with `before` run once the model's count is known.
+fn busy_chat_after(
+    chat: &str,
+    chats: usize,
+    own: f64,
+    counted: bool,
+    said: &str,
+    before: impl Fn(&Daemon),
+) -> (String, f64, f64) {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     desk(&root);
@@ -4345,6 +4360,7 @@ fn busy_chat(chat: &str, chats: usize, own: f64, counted: bool, said: &str) -> (
         serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
     opening["scale"] = json!(counted.then_some(COUNTED));
     std::fs::write(&saved, opening.to_string()).unwrap();
+    before(&d);
     let lanes: Vec<_> = (0..6).map(|_| drafting()).collect();
     let (models, signals): (Vec<_>, Vec<_>) =
         lanes.into_iter().map(|(m, s, r)| (m, (s, r))).unzip();
@@ -4470,6 +4486,99 @@ fn what_can_wait_takes_only_the_room_that_the_rest_of_a_turn_leaves() {
     }
 }
 
+/// Where every chat is long, no count says yet what the model takes for a token. Such an agent
+/// opened at 22,172 on 2027-01-02.
+#[test]
+fn an_agent_with_only_long_chats_still_has_its_cap() {
+    let chat = "imessage:chat-owner";
+    let (all, least, _) = busy_chat(chat, 21, 1_000.0, false, "");
+    assert!(!all.contains("- not shown, for room"), "{all}");
+    let (_, more, _) = busy_chat(chat, 21, 2_000.0, false, "");
+    let own = 1_000.0 + 1_000.0 * (17_200.0 - least) / (more - least);
+    let (seen, fixed, context) = busy_chat(chat, 21, own, false, "");
+    assert!((17_190.0..=17_210.0).contains(&fixed), "{fixed}");
+    assert!(seen.contains("- not shown, for room"), "{seen}");
+    assert!(fixed + context <= 19_705.0, "{}: {seen}", fixed + context);
+    assert!(seen.contains(NO_CALLS), "{seen}");
+}
+
+/// A release before this one could save a stand-in's count as the usual model's.
+#[test]
+fn a_count_that_no_build_is_named_for_does_not_loosen_the_cap() {
+    use ouro_daemon::nerves::opening::{Kind, Opening};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let long = || {
+        asked(&d, OWNER_CHAT, Trust::Family, &"x".repeat(200_000));
+        Opening::read(&root).unwrap()
+    };
+    let usual = long();
+    let saved = root.join("state/opening.json");
+    let mut old = serde_json::to_value(&usual).unwrap();
+    old["scale"] = json!(0.74);
+    old.as_object_mut().unwrap().remove("engine");
+    std::fs::write(&saved, old.to_string()).unwrap();
+    let next = long();
+    let engine = |o: &Opening| -> u64 {
+        let own = o.parts.iter().filter(|p| p.kind == Kind::Engine);
+        own.map(|p| p.tokens).sum()
+    };
+    assert_eq!((next.scale, engine(&next)), (None, engine(&usual)));
+}
+
+/// A turn of 10,570 bytes on 2027-01-02 was 4,184 tokens, and was taken for 3,487.
+#[test]
+fn a_context_full_of_ids_is_not_counted_as_prose() {
+    let counted = ouro_daemon::nerves::opening::context_tokens(10_570) * 1.129;
+    assert!((4_184.0..4_400.0).contains(&counted), "{counted}");
+    let (seen, _, context) = busy_chat("imessage:chat-owner", 3, 10.0, true, "");
+    let by_bytes = ouro_daemon::nerves::opening::context_tokens(seen.len()) * COUNTED;
+    assert!((by_bytes - context).abs() < 50.0, "{context}, {by_bytes}");
+}
+
+/// A stand-in that counts the same text as half as many tokens once left a turn all it asked for,
+/// as if the usual model had counted so.
+#[test]
+fn the_cap_still_holds_after_a_stand_in_answered_a_short_chat() {
+    struct StandIn;
+    impl ModelExecutor for StandIn {
+        fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            let usage = ouro_core::Usage {
+                input_tokens: 8_000,
+                ..Default::default()
+            };
+            let said = [
+                ModelEvent::TextDelta("Fine.".into()),
+                ModelEvent::Usage(usage),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ];
+            Ok(Box::new(said.into_iter().map(Ok)))
+        }
+    }
+    struct Out;
+    impl ModelExecutor for Out {
+        fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            Err(ModelError::Unavailable("made-up outage".into()))
+        }
+    }
+    let usual = FailoverEntry::new("outward", "synthetic", "synthetic-1", Arc::new(Out));
+    let backup = FailoverEntry::new("outward", "other", "stand-in-1", Arc::new(StandIn));
+    let clock = Arc::new(ManualClock::new(T1430));
+    let chain =
+        FailoverChain::new("outward", vec![usual, backup], Arc::new(NullSink), clock).unwrap();
+    let chat = "imessage:chat-owner";
+    let (_, least, _) = busy_chat(chat, 21, 1_000.0, true, "");
+    let own = 17_200.0 - (least - 1_000.0);
+    let (seen, fixed, context) = busy_chat_after(chat, 21, own, true, "", |d| {
+        let mut req = TurnRequest::new("cli:short", "How are you?");
+        req.trust = Trust::Family;
+        d.run_turn(&req, &chain).unwrap();
+    });
+    assert!(seen.contains("- not shown, for room"), "{seen}");
+    assert!(fixed + context <= 19_705.0, "{}: {seen}", fixed + context);
+}
+
 /// A person's newest words are shown however long they are, and the sends give way to them too.
 #[test]
 fn the_sends_give_back_the_room_that_a_persons_long_newest_words_take() {
@@ -4480,7 +4589,7 @@ fn the_sends_give_back_the_room_that_a_persons_long_newest_words_take() {
     let newest = quote(7, "Everybody") + &quote(8, "Nobody");
     let chat = "imessage:chat-owner";
     let (_, least, _) = busy_chat(chat, 21, 1_000.0, true, &newest);
-    let own = 16_256.0 - (least - 1_000.0);
+    let own = 15_700.0 - (least - 1_000.0);
     let (seen, fixed, context) = busy_chat(chat, 21, own, true, &newest);
     assert!(
         seen.contains("Everybody went") && seen.contains("Nobody went"),
@@ -4531,6 +4640,10 @@ fn a_long_open_card_and_thirty_changed_ones_share_a_budget_and_none_goes_unnamed
     for n in 0..30 {
         card(&id(n), &next(n), "");
     }
+    // A model that counts what the estimate says, so the cards get all of their share.
+    let counted = json!({"at_ms": 0, "model": "synthetic-1", "own_front": false, "engine": "1",
+        "scale": 1.0, "parts": []});
+    write(&root, "state/opening.json", &counted.to_string());
     let d = Daemon::open(&root).unwrap();
     let context = |text: &str| turn_context(&asked(&d, OWNER_CHAT, Trust::Family, text)[0]);
     // The one named last was talked about last.
@@ -4540,9 +4653,9 @@ fn a_long_open_card_and_thirty_changed_ones_share_a_budget_and_none_goes_unnamed
         ids.join(", ")
     ));
     let cards = of_cards(&seen);
-    let tokens = ouro_daemon::nerves::opening::prose_tokens(cards.len());
+    let tokens = ouro_daemon::nerves::opening::context_tokens(cards.len());
     println!("The cards of a turn: {tokens:.0} tokens");
-    assert!(tokens <= 600.0, "{tokens:.0} tokens: {cards}");
+    assert!(tokens <= 740.0, "{tokens:.0} tokens: {cards}");
     assert!(cards.contains(ruling), "{cards}");
     assert!(
         cards.contains("Calibrate the telescope lens by hand."),
@@ -4561,8 +4674,8 @@ fn a_long_open_card_and_thirty_changed_ones_share_a_budget_and_none_goes_unnamed
     let mut shown = seen.clone();
     for _ in 0..8 {
         let seen = context("ok");
-        let tokens = ouro_daemon::nerves::opening::prose_tokens(of_cards(&seen).len());
-        assert!(tokens <= 600.0, "{tokens:.0} tokens: {seen}");
+        let tokens = ouro_daemon::nerves::opening::context_tokens(of_cards(&seen).len());
+        assert!(tokens <= 740.0, "{tokens:.0} tokens: {seen}");
         shown.push_str(&seen);
     }
     for n in 0..30 {
@@ -4575,9 +4688,8 @@ const COUNTED: f64 = 1.25;
 const STOP: &str = "Pat: \"stop, leave it until Monday\".";
 
 /// The cards of a busy turn, and the whole opening as doctor then counts it, for an agent with
-/// `own` tokens in its own file. Its model counts [`COUNTED`] for each estimated token, or has
-/// counted nothing yet.
-fn busy_opening(own: f64, counted: bool) -> (String, f64) {
+/// `own` tokens in its own file. Its model counts [`COUNTED`] for each estimated token.
+fn busy_opening(own: f64) -> (String, f64) {
     use ouro_daemon::nerves::opening::{Opening, prose_tokens};
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
@@ -4627,7 +4739,7 @@ fn busy_opening(own: f64, counted: bool) -> (String, f64) {
     let saved = root.join("state/opening.json");
     let mut opening: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
-    opening["scale"] = json!(counted.then_some(COUNTED));
+    opening["scale"] = json!(COUNTED);
     std::fs::write(&saved, opening.to_string()).unwrap();
     let ids: Vec<String> = (0..14).map(|n| format!("errands/job-{n}")).collect();
     let seen = say(&format!(
@@ -4640,49 +4752,45 @@ fn busy_opening(own: f64, counted: bool) -> (String, f64) {
     }
     assert!(cards.contains(STOP), "{cards}");
     let opening = Opening::read(&root).unwrap();
-    assert_eq!(opening.scale, counted.then_some(COUNTED));
+    assert_eq!(opening.scale, Some(COUNTED));
     (cards, opening.total() as f64)
 }
 
 /// On 2027-01-01 a busy chat opened at 20,472 tokens, 737 of them from cards.
 #[test]
 fn the_cards_take_only_the_room_that_the_rest_of_a_turn_leaves() {
-    let tokens = |cards: &str| ouro_daemon::nerves::opening::prose_tokens(cards.len()) * COUNTED;
-    let (cards, total) = busy_opening(1_000.0, true);
+    let tokens = |cards: &str| ouro_daemon::nerves::opening::context_tokens(cards.len()) * COUNTED;
+    let (cards, total) = busy_opening(1_000.0);
     let others = total - tokens(&cards) - 1_000.0;
     println!(
         "With room: {:.0} tokens of cards, {total:.0} in all",
         tokens(&cards)
     );
-    assert!((400.0..=600.0).contains(&tokens(&cards)), "{cards}");
+    assert!((400.0..=740.0).contains(&tokens(&cards)), "{cards}");
 
-    // What the same turn has with no count yet, as every turn had before.
-    let whole = tokens(&busy_opening(1_000.0, false).0);
-    assert!(whole > 600.0 && whole <= 600.0 * COUNTED, "{whole}");
-
-    let (cards, total) = busy_opening(19_700.0 - 450.0 - others, true);
+    let (cards, total) = busy_opening(19_700.0 - 500.0 - others);
     println!(
-        "450 left: {:.0} tokens of cards, {total:.0} in all",
+        "500 left: {:.0} tokens of cards, {total:.0} in all",
         tokens(&cards)
     );
     assert!(total <= 19_705.0, "{total}: {cards}");
 
     // What Pat said on the card takes some of what is kept to spare.
-    let (cards, total) = busy_opening(19_700.0 - 300.0 - others, true);
+    let (cards, total) = busy_opening(19_700.0 - 300.0 - others);
     println!(
         "300 left: {:.0} tokens of cards, {total:.0} in all",
         tokens(&cards)
     );
     assert!(total <= 20_000.0, "{total}: {cards}");
 
-    let (least, total) = busy_opening(25_000.0, true);
+    let (least, total) = busy_opening(25_000.0);
     println!(
         "None left: {:.0} tokens of cards, {total:.0} in all",
         tokens(&least)
     );
     assert!(total > 20_000.0);
     // What Pat said on the card stays, and so do the ids.
-    assert!(tokens(&least) < 500.0, "{least}");
+    assert!(tokens(&least) < 600.0, "{least}");
 }
 
 /// The older words that fit are the ones the message is about, and the newer may have changed them.
@@ -4751,8 +4859,8 @@ fn a_persons_words_that_fit_come_before_the_agents_own_notes() {
     let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, ask)[0]);
     let cards = of_cards(&seen);
     assert!(cards.contains(words), "{seen}");
-    let tokens = ouro_daemon::nerves::opening::prose_tokens(cards.len());
-    assert!(tokens <= 600.0, "{tokens:.0} tokens: {cards}");
+    let tokens = ouro_daemon::nerves::opening::context_tokens(cards.len());
+    assert!(tokens <= 740.0, "{tokens:.0} tokens: {cards}");
     assert!(
         cards.contains(
             "[cut; 2 more on this: read desk/home/slipway/log.md and desk/home/slipway/task.md]"
@@ -5562,6 +5670,11 @@ fn a_peer_only_a_relay_reaches_says_in_its_messages_how_it_is_billed() {
         seen.contains(BY_USE) && !seen.contains(BILLING_UNKNOWN),
         "{seen}"
     );
+    let seen = recipient_says(&d, OWNER_CHAT, Trust::Family);
+    assert!(
+        seen.contains(&format!("somebody pays for: {PEER}.")),
+        "{seen}"
+    );
     // A line somebody else handed to its chat isn't its own word.
     let handed = json!({"modelBilling": "plan", "relay": {"from": "cli"}});
     in_peer_chat(&d, "2", handed);
@@ -5615,6 +5728,72 @@ fn a_peers_card_says_how_it_is_billed_before_its_messages_do() {
     let card = json!({"metadata": {"ouro": {"modelBilling": "plan"}}});
     let seen = peer_chat_after(&d, Ok(card));
     assert!(!seen.contains("billed by use"), "{seen}");
+}
+
+/// What a turn outside the peers' own chats reads where `send_message` takes its recipient.
+fn recipient_says(d: &Daemon, session: &str, trust: Trust) -> String {
+    let seen = asked(d, session, trust, "Tell Biscuit the boat is booked.");
+    let send = seen[0].tools.iter().find(|t| t.name == "send_message");
+    let recipient = &send.unwrap().input_schema["properties"]["conversation_id"];
+    recipient["description"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_peer_billed_by_use_is_shown_to_whoever_picks_it_from_another_chat_or_a_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = watched_peer(&root);
+    let listed = json!([
+        {"name": "Biscuit", "did": PEER, "url": "http://biscuit.example.ts.net:9"},
+        {"name": "Anchor", "did": "did:key:zPlan", "url": "http://anchor.example.ts.net:9"},
+    ]);
+    write(&root, "state/senses/a2a/peers.json", &listed.to_string());
+    let turns = [
+        (OWNER_CHAT, Trust::Family),
+        ("chat-sam", Trust::Friend),
+        ("scheduled:task-boat", Trust::Own),
+    ];
+    let says = |biscuit: &str| {
+        peer_chat_once_asked(&d, &|p| {
+            let billing = if p.did == PEER { biscuit } else { "plan" };
+            Ok(json!({"metadata": {"ouro": {"modelBilling": billing}}}))
+        });
+        turns.map(|(session, trust)| recipient_says(&d, session, trust))
+    };
+
+    for seen in says("by-use") {
+        assert!(
+            seen.contains(&format!("somebody pays for: {PEER}.")),
+            "{seen}"
+        );
+        assert!(
+            !seen.contains("zPlan") && !seen.contains("isn't known"),
+            "{seen}"
+        );
+        assert!(
+            !seen.contains("Biscuit"),
+            "a friend's turn reads it too: {seen}"
+        );
+    }
+    for seen in says("unknown") {
+        assert!(seen.contains("A plan covers: did:key:zPlan."), "{seen}");
+        assert!(
+            seen.contains("It isn't known whether any other peer's model"),
+            "{seen}"
+        );
+        assert!(!seen.contains("somebody pays for"), "{seen}");
+    }
+    for seen in says("plan") {
+        assert!(!seen.contains("billed by use"), "{seen}");
+    }
+    // One reached only through a relay has no card to read, and says it in its messages.
+    let relayed = json!([{"name": "Biscuit", "did": "did:key:zRelayed"}]);
+    write(&root, "state/senses/a2a/peers.json", &relayed.to_string());
+    let seen = recipient_says(&d, OWNER_CHAT, Trust::Family);
+    assert!(
+        seen.contains("It isn't known whether a peer's model"),
+        "{seen}"
+    );
 }
 
 /// Only the words of people both agents serve cross, and nothing else on the line they are on.

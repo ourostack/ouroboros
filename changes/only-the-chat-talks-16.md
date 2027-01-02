@@ -1,0 +1,1 @@
+- **A reply that certainly wasn't sent goes out later by itself.** When a chat app says that nothing of a reply was sent, the agent is asked again at the next try, until the reply goes out, without the person having to write first and also after a restart. It hears that they have none of it. One that may have arrived is left to the agent to judge, as before.

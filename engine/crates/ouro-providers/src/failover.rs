@@ -353,8 +353,9 @@ impl Iterator for FailoverStream {
                     self.done = true;
                     return None;
                 }
-                Some(Ok(event)) => {
-                    match &event {
+                Some(Ok(mut event)) => {
+                    match &mut event {
+                        ModelEvent::Usage(usage) => usage.by_another |= self.index > 0,
                         ModelEvent::TextDelta(t) => self.emitted_text.push_str(t),
                         ModelEvent::Block(ContentBlock::ToolUse { name, .. }) => {
                             self.emitted_tool_use = true;

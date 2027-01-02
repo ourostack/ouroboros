@@ -1,0 +1,1 @@
+- For whoever changes how an agent behaves in a group: the trial that plays a busy half hour of group chat now waits out a rate limit as an installed agent does, where one refusal used to throw the whole half hour away. Two models read each chat five times instead of once, and a quiet chat they should leave alone now stands beside the noisy one they should mute.

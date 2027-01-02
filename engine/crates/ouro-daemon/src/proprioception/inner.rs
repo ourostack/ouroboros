@@ -2,6 +2,7 @@
 
 pub(crate) mod fix;
 mod own;
+mod same_fault;
 
 use crate::heart::notes::{self, Past};
 use crate::proprioception::now_board::View;

@@ -63,7 +63,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 // The host's own store of approvals and the decisions turns made on them.
@@ -441,6 +441,11 @@ const JOINED_APART: &str = "[This message's reply_to is not the one this turn op
 /// [`JOINED_APART`] for the messages of a burst, said under the last of them.
 const BURST_APART: &str = "[These messages have different reply_to addresses. Answer at each address with its own send_message, and keep each topic out of the other.]";
 
+/// [`BURST_APART`] when one of them was written in the main chat: without the middle part Sonnet
+/// started a thread on that one in 4 of 10. Said of two threads, it sent a thread's answer to the
+/// main chat in 6 of 20 (ourostack/ouroboros#3714).
+const BURST_APART_MAIN: &str = "[These messages have different reply_to addresses. Answer at each address with its own send_message, leave in_reply_to out where its reply_to has none, and keep each topic out of the other.]";
+
 fn is_heading(line: &str) -> bool {
     line.ends_with(']')
         && ["[message ", "[edited", "[replying to "]
@@ -462,8 +467,8 @@ pub fn split_headings(text: &str) -> (Vec<String>, String) {
                 .iter()
                 .any(|start| line.starts_with(start))
     };
-    let heading =
-        |line: &&str| [JOINED_APART, BURST_APART].contains(line) || is_heading(line) || note(line);
+    let apart = [JOINED_APART, BURST_APART, BURST_APART_MAIN];
+    let heading = |line: &&str| apart.contains(line) || is_heading(line) || note(line);
     let (headings, words): (Vec<_>, Vec<_>) = text.lines().partition(heading);
     let ids = headings.iter().filter_map(|h| h.strip_prefix("[message "));
     let ids = ids.filter_map(|h| h.split([',', ']']).next().map(str::to_string));
@@ -1575,6 +1580,13 @@ pub struct HostParts {
     pub telemetry: Arc<dyn TelemetrySink>,
 }
 
+#[derive(Default)]
+struct ChatCleanup {
+    running: bool,
+    /// Something came in since the last look.
+    asked: bool,
+}
+
 struct Inner {
     config: HostConfig,
     auth: Authenticator,
@@ -1599,6 +1611,8 @@ struct Inner {
     left_read: Mutex<HashSet<String>>,
     direct_answers: Mutex<Vec<DirectAnswer>>,
     active_keys: Mutex<HashSet<String>>,
+    chat_custody: Mutex<()>,
+    chat_cleanup: Arc<(Mutex<ChatCleanup>, Condvar)>,
     /// How many threads read the files of follow-ups, and the messages waiting for one.
     readers: Mutex<(usize, VecDeque<(String, Job)>)>,
     queued: AtomicUsize,
@@ -2005,7 +2019,12 @@ const LOOKS: &str = "#look";
 
 /// Whether the turn `key` is a second look at what a person wrote.
 pub fn is_look(key: &str) -> bool {
-    key.ends_with(LOOKS)
+    looked_at(key).is_some()
+}
+
+/// The turn that the second look `key` comes after.
+pub fn looked_at(key: &str) -> Option<&str> {
+    key.strip_suffix(LOOKS)
 }
 
 /// Where a second look's relay mark keeps the key of the message it starts at.
@@ -2084,6 +2103,10 @@ fn digest_of(v: &Value) -> String {
 }
 
 impl Host {
+    pub fn chat_secret_vault(&self) -> Option<Arc<dyn crate::chat_secrets::ChatSecretVault>> {
+        self.inner.config.chat_vault.clone()
+    }
+
     /// A host on `parts.store`, with the approvals an earlier host left open there open again.
     pub fn new(parts: HostParts) -> Self {
         let notices = NoticeRouter::new(parts.store.clone(), &parts.config);
@@ -2106,6 +2129,8 @@ impl Host {
                 left_read: Mutex::default(),
                 direct_answers: Mutex::new(Vec::new()),
                 active_keys: Mutex::new(HashSet::new()),
+                chat_custody: Mutex::new(()),
+                chat_cleanup: Arc::default(),
                 readers: Mutex::default(),
                 queued: AtomicUsize::new(0),
                 copies: OnceLock::new(),
@@ -2135,10 +2160,93 @@ impl Host {
                 outage_at: AtomicU64::new(0),
             }),
         };
+        if !host
+            .inner
+            .store
+            .chat_secret_items()
+            .is_ok_and(|items| items.is_empty())
+        {
+            host.restore_chat_secrets();
+        }
         host.retry_saved_receipts();
         host.restore_decisions();
         host.restore_peer_sends();
         host
+    }
+
+    /// Loads the secrets saved from chats and hides their stored copies, apart from startup and
+    /// from taking messages, which neither a slow vault nor a big store may hold up. One thread,
+    /// which goes on until it is done and starts at once when there is a new one.
+    pub fn restore_chat_secrets(&self) {
+        let cleanup = self.inner.chat_cleanup.clone();
+        {
+            let mut state = lock(&cleanup.0);
+            state.asked = true;
+            cleanup.1.notify_all();
+            if std::mem::replace(&mut state.running, true) {
+                return;
+            }
+        }
+        let host = Arc::downgrade(&self.inner);
+        let first = self.inner.config.chat_vault_retry;
+        // The #6108 worker, 2027-01-02: a starting guess; a copy that can't be hidden for days
+        // isn't worth reading every backup for more often.
+        let longest = std::time::Duration::from_secs(24 * 60 * 60);
+        let ended = self.inner.chat_cleanup.clone();
+        let started = std::thread::Builder::new()
+            .name("ouro-chat-secrets".into())
+            .spawn(move || {
+                let (mut told, mut again) = (None, first);
+                while let Some(inner) = host.upgrade() {
+                    let host = Host { inner };
+                    lock(&cleanup.0).asked = false;
+                    let done = crate::chat_secrets::restore(
+                        &host.inner.store,
+                        &host.inner.config.redactor,
+                        host.inner.config.chat_vault.as_deref(),
+                        &CancelToken::new(),
+                    );
+                    if let Err(why) = &done
+                        && told.as_ref() != Some(why)
+                    {
+                        host.alert(
+                            "chat_secret_restore_incomplete",
+                            "chat-secrets",
+                            &why.to_string(),
+                        );
+                        told = Some(why.clone());
+                    }
+                    drop(host);
+                    let finished =
+                        matches!(done, Ok(()) | Err(crate::chat_secrets::Unrestored::Gone(_)));
+                    let mut state = lock(&cleanup.0);
+                    if state.asked {
+                        again = first;
+                        continue;
+                    }
+                    if finished {
+                        state.running = false;
+                        return;
+                    }
+                    let (state, _) = cleanup
+                        .1
+                        .wait_timeout_while(state, again, |state| !state.asked)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    again = if state.asked {
+                        first
+                    } else {
+                        (again * 2).min(longest)
+                    };
+                }
+            });
+        if let Err(e) = started {
+            lock(&ended.0).running = false;
+            self.alert(
+                "chat_secret_restore_incomplete",
+                "chat-secrets",
+                &e.to_string(),
+            );
+        }
     }
 
     fn record_returned_receipt(&self, key: &str, receipt: &Value) -> ouro_arc::Result<()> {
@@ -3689,11 +3797,13 @@ impl Host {
             return true;
         }
         let tries_again = |turn: &String| {
-            let turn = store.turn_attempt(turn).ok().flatten();
-            turn.is_some_and(|turn| turn.status == TurnStatus::Pending)
+            let attempt = store.turn_attempt(turn).ok().flatten();
+            attempt.is_some_and(|turn| turn.status == TurnStatus::Pending)
+                || self.writes_again(&job.params, turn)
         };
         // A send still being tried may land with the words in it, and a failed turn goes on from
-        // steps that still ask it to say them. Judge once that is over, however long it takes.
+        // steps that still ask it to say them. So may the next try at a message whose reply was
+        // refused. Judge once that is over, however long it takes.
         if elsewhere == Say::Wait
             || says(&sent("j.status = 'attempted'"))
             || turn.as_ref().is_some_and(tries_again)
@@ -3729,7 +3839,10 @@ impl Host {
         }
         // Nothing sends an `unknown` one again, and it may have arrived. The person's message can
         // be owed again for it, but no turn for that is sure to come ([`Self::replay_owed`]).
-        let lost = sent("j.status = 'unknown'");
+        let lost = sent(
+            "j.status = 'unknown' AND NOT EXISTS (SELECT 1 FROM control_flags \
+             WHERE name = 'never-went:' || j.idempotency_key AND value = 1)",
+        );
         let mut unsure = says(&lost);
         // It may have said it in other words, in a message that may not have arrived.
         let wrote = |turn: &String| !landed.is_empty() || !lost.is_empty() || self.answered(turn);
@@ -4889,18 +5002,120 @@ impl Host {
     fn admit(
         &self,
         sense_id: &str,
-        p: InboundParams,
+        mut p: InboundParams,
         bound_approval: Option<InboundApprovalBinding>,
         unknown: bool,
         from: Option<&identity::BoundSender>,
     ) -> Result<Option<u64>, String> {
         let key = inbound_key(sense_id, &p);
+        let text = serde_json::to_value(&p).map_err(|e| e.to_string())?;
+        let mut secrets = Vec::new();
+        fn collect(
+            value: &Value,
+            redactor: &SecretRedactor,
+            found: &mut Vec<String>,
+            human_text: bool,
+        ) {
+            match value {
+                Value::String(text) if human_text => {
+                    for secret in redactor.shaped_secrets(text) {
+                        if !found.contains(&secret) {
+                            found.push(secret);
+                        }
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        collect(item, redactor, found, human_text);
+                    }
+                }
+                Value::Object(items) => {
+                    for (name, item) in items {
+                        collect(
+                            item,
+                            redactor,
+                            found,
+                            matches!(
+                                name.as_str(),
+                                "text"
+                                    | "image_text"
+                                    | "ocr_text"
+                                    | "caption"
+                                    | "alt_text"
+                                    | "quoted_text"
+                            ),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        collect(&text, &self.inner.config.redactor, &mut secrets, false);
+        if unknown {
+            secrets.clear();
+        }
+        let _custody = (!secrets.is_empty()).then(|| lock(&self.inner.chat_custody));
+        if self
+            .inner
+            .store
+            .turn_attempt(&key)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let mut saved_one = false;
+        for secret in secrets {
+            let saved = crate::chat_secrets::save(
+                &self.inner.store,
+                &self.inner.config.redactor,
+                self.inner.config.chat_vault.as_deref(),
+                &secret,
+                &CancelToken::new(),
+            );
+            let note = match saved {
+                Ok(item) => {
+                    saved_one = true;
+                    format!(
+                        "Saved in the vault as `{item}`, and hidden in what I store of this chat \
+                         from now on. I'm hiding any older stored copies now; if one can't be \
+                         hidden, an alert says so. The original remains usable in this turn; use \
+                         the vault item in later turns. Their own chat app still shows it."
+                    )
+                }
+                Err(note) => note,
+            };
+            if !p
+                .content_blocks
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text } if text.contains(&secret)))
+            {
+                p.content_blocks.push(ContentBlock::Text {
+                    text: format!("Original secret from the quoted/image text (for this turn's task only): {secret}"),
+                });
+            }
+            p.content_blocks.push(ContentBlock::Text {
+                text: format!(
+                    "[harness: chat secret custody] {note} Tell them what happened briefly, \
+                     without repeating the secret."
+                ),
+            });
+        }
+        let mut recorded = p.clone();
+        recorded.transport_meta = serde_json::from_str(
+            &self
+                .inner
+                .store
+                .hide_chat_text(&p.transport_meta.to_string())
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
         // Read once, as it comes in, and journaled with it: a replay answers what was open then.
-        let mut ask = self.read_ask(sense_id, &p, bound_approval.as_ref());
+        let mut ask = self.read_ask(sense_id, &recorded, bound_approval.as_ref());
         let mut payload = json!({
             "sense_id": sense_id,
             "key": key,
-            "params": p,
+            "params": recorded,
             "bound_approval": bound_approval,
             "ask": ask,
         });
@@ -4918,8 +5133,11 @@ impl Host {
                 },
                 self.now(),
             )
-            .map_err(|e| e.to_string())?;
-        let InboundOutcome::Fresh { seq } = outcome else {
+            .map_err(|e| e.to_string());
+        if saved_one {
+            self.restore_chat_secrets();
+        }
+        let InboundOutcome::Fresh { seq } = outcome? else {
             return Ok(None);
         };
         if let Some(from) = from.filter(|_| !unknown)
@@ -5366,6 +5584,10 @@ impl Host {
         let apart = burst
             .iter()
             .any(|next| reply_target(&next.params) != target);
+        let in_main = target.is_none()
+            || burst
+                .iter()
+                .any(|next| reply_target(&next.params).is_none());
         let sense = job.sense_id.clone();
         let heading = |p: &InboundParams| match apart {
             true => self.heading_with_address(&sense, p),
@@ -5412,7 +5634,12 @@ impl Host {
             }
         }
         if apart && addressed {
-            let text = BURST_APART.into();
+            let text = if in_main {
+                BURST_APART_MAIN
+            } else {
+                BURST_APART
+            };
+            let text = text.into();
             job.params.content_blocks.push(ContentBlock::Text { text });
         }
     }
@@ -6788,7 +7015,7 @@ impl Host {
                 }
                 Err(error) => {
                     stream.failed = true;
-                    if !error.imessage_refused() {
+                    if !error.refused_whole() {
                         shown.uncertain.push(answer);
                     }
                     self.alert("outbound_uncertain", &ctx.job.key, &error.to_string());
@@ -9365,6 +9592,55 @@ impl Host {
 
     // ---- reply context -------------------------------------------------------------------
 
+    /// Hide the full source before making a quote; the live job retains its original metadata.
+    fn sense_quote(&self, p: &InboundParams) -> Option<Quote> {
+        let r = p.transport_meta.get("reply_to")?;
+        let raw = r.get("text").and_then(Value::as_str)?;
+        let text = self.quote_snippet(raw, &p.transport)?;
+        let author = if r.get("from_me").and_then(Value::as_bool) == Some(true) {
+            QuoteAuthor::Agent
+        } else if let Some(id) = r.get("sender_external_id").and_then(id_text) {
+            QuoteAuthor::Sender(id)
+        } else {
+            QuoteAuthor::Unknown
+        };
+        Some(Quote { author, text })
+    }
+
+    fn quote_snippet(&self, raw: &str, transport: &str) -> Option<String> {
+        let hidden = self
+            .inner
+            .store
+            .hide_chat_projection(raw, &self.inner.config.redactor)
+            .map_err(|error| {
+                self.emit(
+                    "chat_secret_projection_error",
+                    Level::Error,
+                    &[
+                        ("transport", json!(transport)),
+                        ("error", json!(error.to_string())),
+                    ],
+                );
+            })
+            .ok()?;
+        snippet(&hidden)
+    }
+
+    fn describe_sent(&self, out: &OutboundParams) -> Option<String> {
+        let parts =
+            std::iter::once(out.text.clone()).chain(out.attachments.iter().map(attachment_label));
+        self.quote_snippet(&parts.collect::<Vec<_>>().join(" "), &out.transport)
+    }
+
+    fn describe_heard(&self, p: &InboundParams) -> Option<String> {
+        let words = p.content_blocks.iter().filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.clone()),
+            _ => None,
+        });
+        let parts = words.chain(p.attachments.iter().map(attachment_label));
+        self.quote_snippet(&parts.collect::<Vec<_>>().join(" "), &p.transport)
+    }
+
     /// The line above a message in the turn text: its own id, which `in_reply_to` takes to
     /// answer in its thread; whether it is an edit; and the message it answers inline, with who
     /// wrote that and what it said when the sense or this host's own journals know. Where only
@@ -9374,7 +9650,7 @@ impl Host {
     pub(super) fn heading(&self, p: &InboundParams, joined: bool) -> Option<String> {
         let edited = p.transport_meta["edited"] == true;
         let answers = reply_target(p).map(|id| {
-            let quote = sense_quote(p).or_else(|| self.recall_quote(p, &id));
+            let quote = self.sense_quote(p).or_else(|| self.recall_quote(p, &id));
             if let Some(newest) = self.newest_in_thread(p, &id) {
                 let first = match quote {
                     Some(q) => self.quoted_in_thread(p, &q, &id),
@@ -9430,7 +9706,7 @@ impl Host {
         }
         if let Some(text) = self
             .recall_outbound(&bind)
-            .and_then(|out| describe_sent(&out))
+            .and_then(|out| self.describe_sent(&out))
         {
             return Some(Quote {
                 author: QuoteAuthor::Agent,
@@ -9438,7 +9714,7 @@ impl Host {
             });
         }
         let inbound = self.recall_inbound(&bind)?;
-        let text = describe_heard(&inbound)?;
+        let text = self.describe_heard(&inbound)?;
         Some(Quote {
             author: QuoteAuthor::Sender(inbound.sender_external_id),
             text,
@@ -9479,7 +9755,7 @@ impl Host {
     fn newest_in_thread(&self, p: &InboundParams, first: &str) -> Option<String> {
         let only_thread = unified_threads(&p.transport)
             && p.thread_id.as_deref().map(str::trim) == Some(first)
-            && sense_quote(p).is_none();
+            && self.sense_quote(p).is_none();
         // With no time, nothing says which messages came before it.
         if !only_thread || p.sent_at == 0 {
             return None;
@@ -9532,13 +9808,13 @@ impl Host {
         let quote = if let Some(heard) = message.get("params") {
             let heard: InboundParams = serde_json::from_value(heard.clone()).ok()?;
             Quote {
-                text: describe_heard(&heard)?,
+                text: self.describe_heard(&heard)?,
                 author: QuoteAuthor::Sender(heard.sender_external_id),
             }
         } else {
             let sent: OutboundParams = serde_json::from_value(message.clone()).ok()?;
             Quote {
-                text: describe_sent(&sent)?,
+                text: self.describe_sent(&sent)?,
                 author: QuoteAuthor::Agent,
             }
         };
@@ -10147,6 +10423,8 @@ impl Host {
         // An attempt from before this call may have got some of a streamed answer there. A sense
         // that refuses every try as too late never looked.
         let mut earlier_unknown = retry.is_some() && params.kind == OutboundKind::StreamFinal;
+        // Whether no attempt at it showed anybody any of it.
+        let mut never_went = retry.is_none();
         loop {
             let error = match self.send_journaled(link, key, params, approval.clone(), retry) {
                 Ok(()) => {
@@ -10172,6 +10450,21 @@ impl Host {
             };
             let retryable = refused.is_some_and(RpcError::is_retryable);
             earlier_unknown &= refused.is_none_or(RpcError::is_too_late);
+            never_went = match refused {
+                // The sense never looked at it, which says nothing of earlier attempts, nor of the
+                // start of a streamed answer.
+                Some(e) if e.is_too_late() || e.is_paused() => {
+                    never_went && params.kind == OutboundKind::Message
+                }
+                // A sense speaks for every attempt ([`RpcError::nothing_sent`]), unless one here
+                // got part of it there. `not_sent` on older senses describes just the last post.
+                Some(e) => {
+                    stopped_partway.is_none()
+                        && error.refused_whole()
+                        && e.data.as_ref().is_none_or(|data| data["not_sent"] != true)
+                }
+                None => false,
+            };
             if let Some(e) = refused.filter(|_| error.partial().is_some()) {
                 stopped_partway = Some(e.clone());
             }
@@ -10184,7 +10477,7 @@ impl Host {
                     && approval.is_none()
             });
             if let Some(attempt) = recovering_message
-                && error.imessage_refused()
+                && error.refused_whole()
                 // A refused reply stays unconfirmed, which keeps its question owed: recovery and
                 // older versions take a `cleared` reply for an answer.
                 && !key.starts_with("out:")
@@ -10288,6 +10581,18 @@ impl Host {
                     let detail = failure_detail(&self.inner.config.redactor, &e.message);
                     // Refused outright, none of it may have arrived: only doubt can count as out.
                     let partial = error.partial().is_some() || e.code != code::UNCONFIRMED;
+                    if never_went && key.starts_with("out:") {
+                        let store = &self.inner.store;
+                        return match store.never_went(key, retry, &detail, self.now()) {
+                            Ok(true) => self.give_up(link, params, e),
+                            Ok(false) => false,
+                            Err(error) => {
+                                let error = error.to_string();
+                                self.alert("outbound_uncertainty_not_saved", key, &error);
+                                false
+                            }
+                        };
+                    }
                     if let Some(attempt) = recovering_message {
                         return self.park_imessage(key, attempt, &detail, partial);
                     }
@@ -10565,7 +10870,17 @@ impl Host {
             let sure = refusal.code != code::UNCONFIRMED;
             self.tell_how_far(params, &refusal.message, partial, sure);
         }
+        if self.inner.store.is_never_went(key).unwrap_or(false) {
+            self.answer_never_went(key, &link.sense_id);
+        }
         true
+    }
+
+    /// Has the message that `key` answers tried again, as when its turn fails.
+    fn answer_never_went(&self, key: &str, sense_id: &str) {
+        if let Some((turn, _)) = answered_by(key) {
+            self.note_tried(turn, sense_id, true);
+        }
     }
 
     /// Leaves the agent a note, read at the top of its next turn in the conversation, that an
@@ -11463,7 +11778,7 @@ impl Host {
                                     replayed: true,
                                 });
                             }
-                            Err(e) if e.imessage_refused() => {
+                            Err(e) if e.refused_whole() => {
                                 store
                                     .refuse_unconfirmed(idempotency_key, self.now())
                                     .map_err(|e| e.to_string())?;
@@ -11696,7 +12011,7 @@ impl Host {
                 }
                 if attempt == 1
                     && (e == LinkError::BeforeWrite
-                        || (imessage && e.imessage_refused())
+                        || (imessage && e.refused_whole())
                         || (!imessage && !e.delivery_unconfirmed()))
                 {
                     match store.record_failed_send(idempotency_key, Some(attempt), &detail, self.now()) {
@@ -12434,9 +12749,14 @@ impl Host {
                     changed = true;
                 }
                 // The sense gives this verdict once, then forgets the parts that failed.
-                // A reply stays unconfirmed, so its question is still owed.
-                Err(error) if imessage && error.imessage_refused() && !key.starts_with("out:") => {
-                    store.refuse_unconfirmed(key, self.now())?;
+                Err(error) if imessage && error.refused_whole() => {
+                    if key.starts_with("out:") {
+                        let why = failure_detail(&self.inner.config.redactor, &error.to_string());
+                        store.never_went(key, None, &why, self.now())?;
+                        self.answer_never_went(key, sense);
+                    } else {
+                        store.refuse_unconfirmed(key, self.now())?;
+                    }
                     changed = true;
                 }
                 Err(error) => {
@@ -14238,21 +14558,6 @@ fn reply_target(p: &InboundParams) -> Option<String> {
     })
 }
 
-/// What the sense itself reported about the replied-to message (`transport_meta.reply_to`
-/// with `text`, and `from_me` or `sender_external_id` when it knows who wrote it).
-fn sense_quote(p: &InboundParams) -> Option<Quote> {
-    let r = p.transport_meta.get("reply_to")?;
-    let text = snippet(r.get("text").and_then(Value::as_str)?)?;
-    let author = if r.get("from_me").and_then(Value::as_bool) == Some(true) {
-        QuoteAuthor::Agent
-    } else if let Some(id) = r.get("sender_external_id").and_then(id_text) {
-        QuoteAuthor::Sender(id)
-    } else {
-        QuoteAuthor::Unknown
-    };
-    Some(Quote { author, text })
-}
-
 /// A message id as text: senses report them as strings or numbers.
 fn id_text(v: &Value) -> Option<String> {
     match v {
@@ -14260,23 +14565,6 @@ fn id_text(v: &Value) -> Option<String> {
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
-}
-
-/// What an agent's send said, attachments named.
-fn describe_sent(out: &OutboundParams) -> Option<String> {
-    let parts =
-        std::iter::once(out.text.clone()).chain(out.attachments.iter().map(attachment_label));
-    snippet(&parts.collect::<Vec<_>>().join(" "))
-}
-
-/// What an inbound message said, attachments named.
-fn describe_heard(p: &InboundParams) -> Option<String> {
-    let words = p.content_blocks.iter().filter_map(|b| match b {
-        ContentBlock::Text { text } => Some(text.clone()),
-        _ => None,
-    });
-    let parts = words.chain(p.attachments.iter().map(attachment_label));
-    snippet(&parts.collect::<Vec<_>>().join(" "))
 }
 
 fn attachment_label(a: &AttachmentRef) -> String {

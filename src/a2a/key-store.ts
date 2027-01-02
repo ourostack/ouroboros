@@ -21,7 +21,7 @@ export interface A2AKeySlot {
   kind: A2AStoreKind
   /** `macos-keychain (service bot.ouro.a2a, account default)`: public, and enough to find the key again. */
   describe: string
-  /** The seed, or null only when the store itself says it has none. With `haveCopy`, a store that doesn't answer is given up on sooner. */
+  /** The seed, or null only when the store itself says it has none. With `haveCopy`, a locked keychain throws and nobody is asked to unlock it. */
   read(options?: { haveCopy?: boolean }): string | null
   /** Keeps a seed where there is none. `haveCopy` as for `read`. */
   add(seed: string, options?: { haveCopy?: boolean }): void

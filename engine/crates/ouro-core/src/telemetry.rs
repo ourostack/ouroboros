@@ -175,7 +175,8 @@ pub enum NotesReadEnd {
 }
 
 /// Where telling a turn who wrote, what is owed to them and what limits people set spent its time.
-/// Only times.
+/// Only times. Without a roster to tell, who wrote and the picture are looked up beside the steps
+/// before it, so they can add up to more than the `evidence` step.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceParts {
     /// Who wrote.

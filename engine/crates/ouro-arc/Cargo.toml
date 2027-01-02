@@ -13,7 +13,8 @@ serde_json.workspace = true
 jiff.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-rusqlite.workspace = true
+memchr = "2"
+rusqlite = { workspace = true, features = ["functions"] }
 tempfile.workspace = true
 
 [lints]

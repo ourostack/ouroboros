@@ -859,6 +859,98 @@ fn a_job_says_which_card_it_is_for_or_that_there_is_none() {
     assert!(no_card(Trust::Family, json!("trips/lisbon")));
 }
 
+/// A card in progress that a job can be part of.
+fn lisbon(w: &World) {
+    let card = w.root.join("desk/trips/lisbon");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+}
+
+/// On 2027-01-02 a follow-up ask handed off for a card was noted in its log only, so the card stood
+/// 1,561st of 1,592 as one nobody had asked for.
+#[test]
+fn what_they_asked_goes_under_the_cards_asked_for_when_a_job_ends() {
+    const LINE: &str = "\n- **2026-12-27 17:00 UTC, <their name>:** \"Compare the trams. And book one.\"\n  - [ ] ";
+    const NEWS: &str = "[Scheduled Task: A job you handed off";
+    let w = world(ScriptedModel::new(|_, request| {
+        let prompt = newest_prompt(request);
+        let ends = |how: &str| prompt.contains(how) && !prompt.contains(NEWS);
+        match () {
+            () if ends("Cut off") => Err(ModelError::Invalid("the tram site is down".into())),
+            () if ends("Refuse") => Err(ModelError::Refused("cyber".into())),
+            () => Ok(say("Tram A.")),
+        }
+    }));
+    lisbon(&w);
+    // How much of the news has the line. No job does: an open line has Desk start a worker on it.
+    let told = |trust, change: Value| {
+        let mut job = comparison();
+        job["part_of"] = json!("trips/lisbon, getting about");
+        job["words"] = json!("Compare the trams.\n\nAnd book one.");
+        for (key, value) in change.as_object().unwrap() {
+            job[key] = value.clone();
+        }
+        let before = w.model.prompts().len();
+        let (text, is_error) = w.hand_off_as(trust, &job);
+        assert!(!is_error, "{text}");
+        w.settle_accepting("the ");
+        if job["job"] == "Cut off" {
+            // It is tried again first.
+            for _ in 0..5 {
+                w.clock.advance(30 * MINUTE);
+                w.settle_accepting("the ");
+            }
+        }
+        let prompts = w.model.prompts().split_off(before);
+        let (news, jobs): (Vec<_>, Vec<_>) = prompts.into_iter().partition(|p| p.contains(NEWS));
+        assert!(!news.is_empty() && !jobs.is_empty(), "{jobs:#?}\n{news:#?}");
+        assert!(!jobs.iter().any(|p| p.contains(LINE)), "{jobs:#?}");
+        news.iter().filter(|p| p.contains(LINE)).count()
+    };
+    assert_eq!(told(Trust::Family, json!({})), 1);
+    assert_eq!(told(Trust::Family, json!({"tries": 2})), 1);
+    // What a model refused isn't put to one again.
+    assert_eq!(told(Trust::Family, json!({"job": "Refuse"})), 0);
+    let news = w.model.prompts().pop().unwrap();
+    let item = "\n- **2026-12-27 17:00 UTC, <their name>:** what they asked in job `handoff-";
+    assert!(news.contains(item), "{news}");
+    for (trust, change) in [
+        (Trust::Friend, json!({})),
+        (Trust::Family, json!({"part_of": "trips/porto"})),
+        (Trust::Family, json!({"words": null, "answer_to": null})),
+    ] {
+        assert_eq!(told(trust, change.clone()), 0, "{change}");
+    }
+    // This model writes to nobody, so the news can come more than once.
+    assert!(told(Trust::Family, json!({"job": "Cut off"})) > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn what_they_ask_of_a_coding_tool_later_goes_on_the_card_too() {
+    let kit = Kit::new();
+    lisbon(&kit.w);
+    let mut job = kit.job();
+    job["part_of"] = json!("trips/lisbon");
+    job["words"] = json!("Compare the trams.");
+    let id = kit.w.hand_off(&job).remove(0);
+    let brief = kit.read(&id, "brief");
+    assert!(!brief.contains("## Asked for"), "{brief}");
+    let more = json!({"id": id, "say": "The metro too.", "words": "And the metro?"});
+    let (text, is_error) = kit.w.hand_off_as(Trust::Family, &more);
+    assert!(!is_error, "{text}");
+    kit.shows(&id, &json!({"state": "stopped", "text": "Tram A."}));
+    let news = kit.sent(1);
+    for words in ["Compare the trams.", "And the metro?"] {
+        let line = format!("\n- **2026-12-27 17:00 UTC, <their name>:** \"{words}\"\n  - [ ] ");
+        assert!(news.contains(&line), "{news}");
+    }
+    // It goes on, so no worker should start on those beside it.
+    let more = json!({"id": id, "say": "Trams B and C are missing."});
+    let (text, _) = kit.w.hand_off_as(Trust::Family, &more);
+    assert!(text.contains("take it off while the job goes on"), "{text}");
+}
+
 #[test]
 fn a_strand_that_asks_wakes_it_too() {
     let w = world(model(|prompt, request| {
@@ -2563,6 +2655,7 @@ fn a_try_that_waits_for_a_yes_holds_up_no_other() {
 #[test]
 fn a_refused_try_says_whether_another_one_has_the_work() {
     for first_refused in [true, false] {
+        let on_card = |text: &str| text.contains("has to stand on the card");
         let w = approval_world(model(move |_, request| {
             let first = |m: &ouro_core::Message| m.text().contains("This is try 1 of 2");
             let waits = request.messages.iter().any(first);
@@ -2575,9 +2668,19 @@ fn a_refused_try_says_whether_another_one_has_the_work() {
         }));
         let mut job = comparison();
         job["tries"] = json!(2);
-        let ids = w.hand_off(&job);
+        job["part_of"] = json!("trips/lisbon");
+        job["words"] = json!("Book a table.");
+        lisbon(&w);
+        let (text, is_error) = w.hand_off_as(Trust::Family, &job);
+        assert!(!is_error, "{text}");
+        let text: Value = serde_json::from_str(&text).unwrap();
+        let first = text["handed_off"][0].as_str().unwrap();
+        let second = &text["handed_off"][1];
+        let more = json!({"id": second, "say": "By the window.", "words": "By the window?"});
+        let (text, is_error) = w.hand_off_as(Trust::Family, &more);
+        assert!(!is_error, "{text}");
         w.settle();
-        decide(&w, &ids[0], true);
+        decide(&w, first, true);
         w.settle();
         w.settle();
         let sent = w.sent();
@@ -2591,6 +2694,14 @@ fn a_refused_try_says_whether_another_one_has_the_work() {
         };
         assert!(refusal.contains(told), "{refusal}");
         assert!(!refusal.contains("Nobody is on this job"), "{refusal}");
+        // Until the last one is over, another may still do it.
+        assert_eq!(on_card(refusal), !first_refused, "{refusal}");
+        assert_eq!(sent.iter().filter(|s| on_card(s)).count(), 1, "{sent:#?}");
+        // The try that was refused was told this, and the last news has it all the same.
+        let later = sent
+            .iter()
+            .any(|s| on_card(s) && s.contains("\"By the window?\""));
+        assert_eq!(later, first_refused, "{sent:#?}");
         assert!(sent.iter().any(|s| s.contains(other)), "{sent:#?}");
     }
 }
@@ -3662,6 +3773,168 @@ fn a_lost_reminder_of_an_asker_with_no_chat_is_on_the_board() {
     assert!(!w.board().contains(&row));
 }
 
+/// The turns the daemon begins by itself for a card's step nobody is on, for cards nobody was told
+/// of, and for a job's news.
+const BY_ITSELF: [&str; 3] = [
+    "left-0123456789abcdef-1",
+    "tell-0123456789ab-1",
+    "wake-handoff-0123456789ab-1",
+];
+
+/// A world in which [`World::runs_by_itself`] has a turn write "Pay the fare." to `to`, and that
+/// chat's turn answers it with `tell`. Nora's question gets `answer`.
+fn fare_for(
+    to: &'static str,
+    tell: impl Fn() -> Reply + Send + Sync + 'static,
+    answer: impl Fn() -> Reply + Send + Sync + 'static,
+) -> World {
+    nora_asked_with(
+        |_, _| Ok(say("Tram A is 2 euros cheaper.")),
+        move |request| {
+            let prompt = newest_prompt(request);
+            if prompt.contains("Say the fare is due") {
+                let fare =
+                    json!({"sense": "teams", "conversation_id": to, "text": "Pay the fare."});
+                return Some(Ok(match has_result(request) {
+                    true => say("Seen to."),
+                    false => call("write", "send_message", fare),
+                }));
+            }
+            if prompt.contains("2 euros cheaper") {
+                return Some(Ok(say("Tram A it is.")));
+            }
+            if prompt.contains("Pay the fare.") {
+                return Some(tell());
+            }
+            prompt.contains("Is it raining?").then(&answer)
+        },
+    )
+}
+
+impl World {
+    fn runs_by_itself(&self, id: &str, to: Option<&str>) {
+        let (arc, words) = (self.arc(), "Say the fare is due.".to_string());
+        let now = self.clock.now_ms();
+        let mut task = arc.wake_task(id.into(), "Fare".into(), words, "family", now);
+        if let Some(to) = to {
+            task.target_sense = Some("teams".into());
+            task.target_conversation_id = Some(to.into());
+        }
+        arc.create_scheduled_task(&task).unwrap();
+    }
+
+    fn turns_about(&self, words: &str) -> usize {
+        let requests = self.model.requests();
+        let opened = requests.iter().filter(|r| !has_result(r));
+        opened.filter(|r| newest_prompt(r).contains(words)).count()
+    }
+}
+
+/// One of these texted somebody in the night, from outside their chat.
+#[test]
+fn what_a_turn_the_daemon_began_by_itself_writes_is_said_by_the_chats_own_turn() {
+    for id in BY_ITSELF {
+        let w = fare_for(
+            "conv-nora",
+            || Ok(say("The fare is due today.")),
+            || panic!("nobody asked"),
+        );
+        w.run_on();
+        w.runs_by_itself(id, None);
+        w.run_on();
+        assert_eq!(
+            w.texts(),
+            ["On it.", "Tram A it is.", "The fare is due today."],
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn what_the_daemon_began_by_itself_has_for_a_busy_chat_is_said_there_once() {
+    for id in BY_ITSELF {
+        let (writing, written) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let (gone, held) = (Mutex::new(gone), AtomicBool::new(false));
+        let w = fare_for(
+            "conv-nora",
+            || Ok(say("No, it's dry. The fare is due today.")),
+            move || {
+                if !held.swap(true, Ordering::SeqCst) {
+                    writing.send(()).unwrap();
+                    gone.lock().unwrap().recv().unwrap();
+                }
+                Ok(say("No, it's dry."))
+            },
+        );
+        w.run_on();
+        w.teams().nora_sends("msg-8", "Is it raining?");
+        written.recv_timeout(Duration::from_secs(30)).unwrap();
+        w.runs_by_itself(id, None);
+        for _ in 0..3 {
+            w.clock.advance(MINUTE);
+            w.scheduler.tick();
+        }
+        go.send(()).unwrap();
+        w.run_on();
+        let texts = w.texts();
+        let fares = texts.iter().filter(|t| t.contains("fare is due")).count();
+        assert_eq!(fares, 1, "{id}: {texts:?}");
+        assert!(!texts.iter().any(|t| t == "Pay the fare."), "{id}");
+        assert!(texts.iter().any(|t| t.contains("it's dry")), "{id}");
+    }
+}
+
+/// A wake made for the chat it writes to isn't run again because that chat said nothing.
+#[test]
+fn a_chat_may_keep_to_itself_what_the_daemon_began_by_itself_had_for_it() {
+    let turns = BY_ITSELF.map(|id| (id, None)).into_iter();
+    for (id, to) in turns.chain([
+        (BY_ITSELF[2], Some("conv-nora")),
+        (BY_ITSELF[2], Some("oli-ext")),
+    ]) {
+        let quiet = || {
+            Ok(call(
+                "rest",
+                "rest",
+                json!({"reason": "It can wait until morning."}),
+            ))
+        };
+        let w = fare_for(to.unwrap_or("conv-nora"), quiet, || panic!("nobody asked"));
+        w.run_on();
+        w.runs_by_itself(id, to);
+        for _ in 0..3 {
+            w.run_on();
+            w.clock.advance(60 * MINUTE);
+        }
+        assert_eq!(w.texts(), ["On it.", "Tram A it is."], "{id} {to:?}");
+        assert_eq!(w.status(id), "completed");
+        assert_eq!(w.turns_about("Say the fare is due"), 1, "{id} {to:?}");
+        assert_eq!(w.turns_about("Pay the fare."), 1, "{id} {to:?}");
+    }
+}
+
+/// These are for somebody whose chat's own turn failed or left something out, and a person's own
+/// task isn't the daemon's.
+#[test]
+fn a_turn_for_a_chat_that_said_nothing_still_writes_there_itself() {
+    for id in [
+        "left-out-0123456789abcdef",
+        "in-doubt-0123456789abcdef",
+        "task-0123456789ab",
+    ] {
+        let w = fare_for(
+            "conv-nora",
+            || panic!("the chat's turn isn't asked"),
+            || panic!("nobody asked"),
+        );
+        w.run_on();
+        w.runs_by_itself(id, None);
+        w.run_on();
+        assert_eq!(w.texts()[2..], ["Pay the fare."], "{id}");
+    }
+}
+
 /// A reminder for Nora's chat, or for nobody's, that the model refuses. `tell` answers the chat's
 /// turn about it.
 fn refused_reminder(
@@ -4641,6 +4914,32 @@ fn a_coding_tool_that_goes_quiet_or_cannot_be_read_is_told_of_once() {
     assert!(kit.sent(2).contains("All fares are in."));
 }
 
+/// Every chat carries a tool's description before anyone's first word, so what can't work isn't in it.
+#[cfg(unix)]
+#[test]
+fn an_agent_hears_of_handing_a_job_to_a_coding_tool_only_where_one_is_set_up() {
+    let fields = |daemon: &Daemon| {
+        let tools = daemon.tool_descriptors().unwrap();
+        let hand_off = tools.into_iter().find(|t| t.name == "hand_off").unwrap();
+        ["to", "cwd"].map(|field| hand_off.input_schema["properties"][field].clone())
+    };
+    let without = world(model(|_, _| Ok(say("Done."))));
+    assert_eq!(fields(&without.daemon), [Value::Null, Value::Null]);
+    // Asked for one anyway, it learns how to have one.
+    let mut job = comparison();
+    job["to"] = json!("kit");
+    job["cwd"] = json!("/");
+    let (said, _) = without.tool(Trust::Family, "hand_off", &job);
+    assert!(said.contains("codingTools"), "{said}");
+    let kit = Kit::with(model(|_, _| Ok(say("Done."))));
+    let [to, cwd] = fields(&kit.w.daemon);
+    assert!(
+        to["description"].as_str().unwrap().contains("(kit)"),
+        "{to}"
+    );
+    assert!(cwd["description"].is_string(), "{cwd}");
+}
+
 #[cfg(unix)]
 #[test]
 fn cancelling_a_coding_tools_job_stops_the_tool_or_says_it_may_still_run() {
@@ -5262,6 +5561,63 @@ fn a_wake_refused_by_the_next_question_tells_it_unless_that_turn_fails() {
         kit.w.clock.advance(10 * MINUTE);
         kit.sent_only(1);
         assert!(!kit.file(&id, "said").exists());
+    }
+}
+
+/// What a wake put in the chat is in it though the wake then fails. Words that don't hold the
+/// question don't stand in for it.
+#[cfg(unix)]
+#[test]
+fn a_question_a_failed_wake_put_in_the_chat_is_there_once() {
+    for (wrote, times) in [
+        ("Which\nline?", 1),
+        ("One moment.", 2),
+        ("NotWhich line?", 2),
+    ] {
+        let running = Arc::new(OnceLock::<(String, PathBuf)>::new());
+        let (seen, steps) = (Arc::clone(&running), AtomicUsize::new(0));
+        let mut kit = Kit::with(ScriptedModel::new(move |_, _| {
+            let (id, status) = seen.get().unwrap();
+            let to_oli = |text: &str| {
+                let to = json!({"sense": "teams", "conversation_id": "oli-ext", "text": text});
+                Ok(call("send", "send_message", to))
+            };
+            match steps.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    let asks = json!({"state": "asking", "text": "Which line?"});
+                    std::fs::write(status, asks.to_string()).unwrap();
+                    Ok(call("year", "hand_off", json!({"id": id, "say": "2024"})))
+                }
+                1 => to_oli(wrote),
+                2 => Err(ModelError::Invalid("the tram site is down".into())),
+                3 => to_oli("Which line?"),
+                _ => Ok(say("Told them.")),
+            }
+        }));
+        nora_and_oli(
+            &mut kit.w,
+            ScriptedModel::new(|_, request| Ok(say(&format!("Oli, {}", newest_prompt(request))))),
+        );
+        let mut job = kit.job();
+        job["answer_to"] = json!({"sense": "teams", "conversation_id": "oli-ext"});
+        let id = kit.w.hand_off(&job).remove(0);
+        running.set((id.clone(), kit.file(&id, "status"))).unwrap();
+        kit.shows(&id, &json!({"state": "asking", "text": "Which year?"}));
+        for _ in 0..600 {
+            if kit.w.texts().len() >= times {
+                break;
+            }
+            kit.w.settle();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for _ in 0..10 {
+            kit.w.settle();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let sent = kit.w.texts();
+        assert_eq!(sent.len(), times, "{wrote}: {sent:#?}");
+        assert!(sent[0].contains(wrote), "{wrote}: {sent:#?}");
+        assert!(sent[0].starts_with("Oli, "), "{sent:#?}");
     }
 }
 

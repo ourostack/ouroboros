@@ -2188,6 +2188,10 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
         let apart = burst.iter().any(|(_, thread)| *thread != burst[0].1);
         let note = "\n[These messages have different reply_to addresses. ";
         assert_eq!(asked.contains(note), apart, "{asked}");
+        // Of two threads it would send a thread's answer to the main chat.
+        let in_main = burst.iter().any(|(_, thread)| thread.is_none());
+        let leave_out = asked.contains("leave in_reply_to out");
+        assert_eq!(leave_out, apart && in_main, "{asked}");
         let words = ouro_sense_host::host::split_headings(asked).1;
         assert_eq!(words, vec!["hm"; burst.len()].join("\n"), "{asked}");
         for (id, thread) in burst.iter().filter(|(_, thread)| thread.is_some()) {

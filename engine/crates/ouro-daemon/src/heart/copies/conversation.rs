@@ -12,6 +12,7 @@ use ouro_core::CancelToken;
 use ouro_core::telemetry::{NotesRead, NotesReadEnd};
 use ouro_core::{Message, Role, Trust};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+use ouro_sense_host::host::looked_at;
 use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
 use std::sync::TryLockError;
@@ -100,6 +101,9 @@ pub(super) struct Snapshot {
     /// What [`cards`] tells.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cards: Vec<cards::Told>,
+    /// Distinguishes a desk with no news from a build that shares chats but not cards.
+    #[serde(default)]
+    cards_supported: bool,
     /// Its changed cards couldn't be read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cards_unread: bool,
@@ -114,7 +118,7 @@ impl Snapshot {
 
     /// The cards it tells of, and whether it couldn't read them.
     pub(super) fn cards(&self) -> (&[cards::Told], bool) {
-        (&self.cards, self.cards_unread)
+        (&self.cards, self.cards_unread || !self.cards_supported)
     }
 }
 
@@ -243,6 +247,7 @@ fn is_group(p: &InboundParams) -> bool {
 }
 
 struct Opening {
+    /// The person's message. A second look has none of its own, and has that of the turn before it.
     first: InboundParams,
     audience: String,
     joined: Vec<(String, InboundParams)>,
@@ -251,7 +256,12 @@ struct Opening {
 /// The host may gather a burst or pass a correction to the running turn. One message with
 /// a different or unknown audience rules out quoting the entire exchange, in either direction.
 fn opening(store: &ArcStore, key: &str) -> ouro_arc::Result<Option<Opening>> {
-    let Some(first) = inbound(store, key)? else {
+    let first = match looked_at(key) {
+        // The harness wrote it, for whoever could read that turn.
+        Some(before) => opening(store, before)?.map(|o| o.first),
+        None => inbound(store, key)?,
+    };
+    let Some(first) = first else {
         return Ok(None);
     };
     let Some(place) = audience(&first) else {
@@ -570,7 +580,10 @@ impl Copies {
         if turn.is_empty() || turn.iter().any(|m| m.removed.is_some()) {
             return Ok(None);
         }
+        // What a second look read again is told with the turn before it.
+        let look = looked_at(&t.key).is_some();
         let words = std::iter::once(&p)
+            .filter(|_| !look)
             .chain(joined.iter().map(|(_, p)| p))
             .flat_map(|p| &p.content_blocks)
             .filter_map(|block| match block {
@@ -583,7 +596,10 @@ impl Copies {
         let Some(answers) = replies(&self.store, &friends, &t.key, &p, &turn)? else {
             return Ok(None);
         };
-        if words.is_empty() || (t.went_out == Some(true) && answers.is_empty()) {
+        let said = !answers.is_empty();
+        if words.is_empty() && !(look && said && joined.is_empty())
+            || (t.went_out == Some(true) && !said)
+        {
             return Ok(None);
         }
         Ok(Some(Exchange {
@@ -639,6 +655,7 @@ impl Copies {
             .snapshot(daemon)
             .map_err(|_| "can't read chat history")?;
         let cards = self.cards_to_tell(daemon, &looked.cards);
+        words.cards_supported = true;
         words.cards_unread = cards.is_none();
         words.cards = cards.unwrap_or_default();
         let bytes = serde_json::to_vec(&words).map_err(|_| "can't encode chat history")?;
@@ -1073,6 +1090,7 @@ impl Copies {
             }
             let at = format_iso8601_utc(exchange.at_ms);
             if here.is_empty()
+                && !exchange.person.is_empty()
                 && quoted_people.insert((&exchange.key, &exchange.from, &exchange.person))
             {
                 let who = exchange.from.as_ref();
