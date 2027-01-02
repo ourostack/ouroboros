@@ -7099,6 +7099,7 @@ mod machine_loss {
                 pid: 2_000_000_000,
                 pgid: None,
                 start_time_ns: 0,
+                start_unix_us: None,
                 command: "read-build".into(),
                 sandbox_profile: "none".into(),
                 log_path: w
@@ -13859,6 +13860,7 @@ mod phone {
         for part in ["Nora and Omar share this number", "this call is for Omar"] {
             assert!(purpose.contains(part), "{part} in {purpose}");
         }
+        assert_eq!(rung[0]["shared"], true, "{}", rung[0]);
     }
 
     #[test]

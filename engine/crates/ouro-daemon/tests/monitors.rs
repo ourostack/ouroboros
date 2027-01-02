@@ -355,6 +355,115 @@ fn a_read_that_goes_on_wakes_the_agent_once_it_can_have_the_answer() {
     assert_eq!(*asked.lock().unwrap(), read_so_far);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "subprocess fixture; run by process_identity_watch_does_not_start_twice"]
+fn process_identity_watch_fixture() {
+    let root = PathBuf::from(std::env::var_os("OURO_IDENTITY_WATCH").unwrap());
+    let mode = std::env::var("OURO_IDENTITY_MODE").unwrap();
+    let w = open_world(tempfile::tempdir().unwrap(), root.clone());
+    if mode.starts_with("save") {
+        let id = w
+            .monitor(
+                // 60 s: #4820 fixture, 2026-12-29; a bounded synthetic watch outlasting two scans; guess.
+                "echo started >> starts; sleep 60",
+                json!({"wake_on": "line", "match": "^not-emitted$", "prompt": "Synthetic watch"}),
+            )
+            .unwrap();
+        let job = w.job(&id);
+        if mode == "save-legacy" {
+            let ps = std::process::Command::new("/bin/ps")
+                .args(["-o", "stat=,lstart=", "-p", &job.pid.to_string()])
+                .output()
+                .unwrap();
+            let legacy = ouro_sandbox::parse_ps(&String::from_utf8_lossy(&ps.stdout)).unwrap();
+            rusqlite::Connection::open(w.arc().path())
+                .unwrap()
+                .execute(
+                    "UPDATE jobs SET start_time_ns=?1, start_unix_us=NULL",
+                    [legacy.start_token & i64::MAX as u64],
+                )
+                .unwrap();
+        }
+        std::fs::write(root.join("watch-id"), id).unwrap();
+        assert!(wait_for(
+            || std::fs::read_to_string(root.join("starts")).is_ok_and(|s| s == "started\n")
+        ));
+        std::process::exit(0);
+    }
+    let id = std::fs::read_to_string(root.join("watch-id")).unwrap();
+    let before = w.record(&id).job_id;
+    let now = parse_iso8601_utc_ms("2026-12-21T17:00:05Z").unwrap();
+    for now in [now, now + 1_000] {
+        let scanned = scan(&w.daemon, now);
+        assert!(scanned.errors.is_empty(), "{:?}", scanned.errors);
+        assert!(scanned.fired.is_empty());
+        assert_eq!(
+            w.record(&id).job_id,
+            before,
+            "the running watch started another job"
+        );
+        assert_eq!(w.job(&id).status, JobStatus::Running);
+        assert_eq!(w.arc().list_jobs(None).unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("starts")).unwrap(),
+            "started\n"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn process_identity_watch_does_not_start_twice() {
+    struct OwnedWatches(PathBuf);
+    impl Drop for OwnedWatches {
+        fn drop(&mut self) {
+            let store = ouro_arc::ArcStore::open_bundle(&self.0).unwrap();
+            for job in store.list_jobs(None).unwrap() {
+                let Ok(Some(info)) = ouro_sandbox::inspect_process(job.pid) else {
+                    continue;
+                };
+                let exit = self.0.join("state/jobs").join(&job.job_id).join("exit");
+                if info.matches_start(job.start_time_ns, job.start_unix_us, i64::MAX as u64)
+                    == Some(true)
+                    || ouro_sandbox::job_argument_matches(job.pid, &info, &exit)
+                        .ok()
+                        .flatten()
+                        == Some(true)
+                {
+                    ouro_sandbox::kill_tree(job.pid, None);
+                }
+            }
+        }
+    }
+    for mode in ["save", "save-legacy"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path());
+        let _owned = OwnedWatches(root.clone());
+        for (mode, zone, locale) in [(mode, "UTC", "C"), ("scan", "Asia/Tokyo", "fr_FR.UTF-8")] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "monitors::process_identity_watch_fixture",
+                    "--nocapture",
+                ])
+                .env("OURO_IDENTITY_WATCH", &root)
+                .env("OURO_IDENTITY_MODE", mode)
+                .env("TZ", zone)
+                .env("LC_ALL", locale)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_paused_watch_neither_runs_its_command_nor_wakes_after_restart_and_job_loss() {
@@ -3947,6 +4056,199 @@ fn a_wake_turn_restarts_a_script_that_had_ended_while_wakes_were_left() {
     assert_eq!((w.record(&id).wakes, w.record(&id).done), (2, false));
     assert_eq!(w.starts(), "old\nfixed\n");
     w.call("cancel_scheduled_task", json!({"id": id}));
+}
+
+/// A line that the script printed just before its time ran out.
+#[test]
+fn a_wake_that_comes_as_the_watch_runs_out_of_time_offers_no_restart() {
+    let w = world();
+    let input = json!({"wake_on": "line", "match": "^READY", "max_wakes": 5,
+                       "expires_in_minutes": 1});
+    let Some(id) = w.monitor("echo READY", input) else {
+        return;
+    };
+    assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+    w.clock.advance(60_000);
+    tune_in_its_own_wake(&Arc::new(w), &id, "restart", |_, step, sent| {
+        if step == 1 {
+            assert!(sent.contains("a line matched"), "{sent}");
+            assert!(!sent.contains("status `restart`"), "{sent}");
+        } else {
+            assert!(sent.contains("it has expired"), "{sent}");
+        }
+    });
+}
+
+/// #6185: a turn that had taken a step since the wake was told that the watch had ended.
+#[test]
+fn a_watch_that_is_over_starts_again_while_it_has_wakes_and_time_left() {
+    let w = world();
+    w.touch("more");
+    let Some(id) = watch_of_a_script(&w, "exit 1") else {
+        return;
+    };
+    assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+    assert_eq!(w.next_wake(&id).0, ["READY one", "READY two"]);
+    w.scheduler.tick();
+    let (over, old_job) = (w.record(&id), w.job(&id).job_id);
+    assert!(over.done);
+    w.fix_the_script();
+    let restart = json!({"id": id, "status": "restart"});
+    // It isn't another chat's to open again.
+    let (reply, failed) = w.call_in("other", Trust::Family, "tune_watch", restart.clone());
+    assert!(failed && reply.to_string().contains("has ended"), "{reply}");
+    // Nor a task's that the same chat set, which hears nothing of the watch.
+    let task = json!({"title": "Later", "prompt": "Look.", "in_minutes": 1});
+    let (made, failed) = w.call("schedule_task", task);
+    assert!(!failed, "{made}");
+    w.clock.advance(60_000);
+    let model = Arc::new(TunesItsWatch {
+        input: restart.clone(),
+        at: |step: usize, sent: &str| assert!(step == 1 || sent.contains("has ended"), "{sent}"),
+        steps: Mutex::new(0),
+    });
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&w.daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    assert_eq!(scheduler.tick().tasks_ran.len(), 1);
+    assert_eq!(*model.steps.lock().unwrap(), 2);
+    assert_eq!(w.record(&id), over);
+    let (reply, failed) = w.call("tune_watch", restart);
+    assert!(!failed && reply["status"] == "watching", "{reply}");
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    w.wait_output(&id, "end");
+    let news = (lines(&["READY three"]), lines(&["READY one"]));
+    assert_eq!(w.next_wake(&id), news);
+    let again = w.record(&id);
+    assert_eq!((again.wakes, again.max_wakes, again.done), (2, 5, false));
+    assert_eq!(again.expires_at_ms, over.expires_at_ms);
+    assert_ne!(again.job_id, old_job);
+    assert_eq!(w.starts(), "old\nfixed\n");
+
+    // Cancelled, it is over for good.
+    w.call("cancel_scheduled_task", json!({"id": id}));
+    w.scheduler.tick();
+    let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
+    assert!(failed && reply.to_string().contains("has ended"), "{reply}");
+}
+
+/// One watch's turn is told of the others its session set. Each is settled once answered.
+#[test]
+fn a_wake_turn_restarts_another_watch_it_was_told_of_a_step_ago() {
+    struct RestartsTheOther(Mutex<Vec<String>>);
+    impl ModelExecutor for RestartsTheOther {
+        fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            let mut steps = self.0.lock().unwrap();
+            let blocks = req.messages.iter().flat_map(|m| &m.content);
+            let told: String = blocks
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text, .. } => Some(text.as_str()),
+                    ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
+                    _ => None,
+                })
+                .collect();
+            steps.push(told.clone());
+            let other = told.split("woke you (watch `").nth(1);
+            let other = other.and_then(|t| t.split('`').next()).unwrap_or("none");
+            let (name, input) = match steps.len() {
+                1 => ("list_scheduled_tasks", json!({})),
+                2 => ("tune_watch", json!({"id": other, "status": "restart"})),
+                _ => {
+                    let events = [
+                        ModelEvent::TextDelta("Done.".into()),
+                        ModelEvent::Stop(StopReason::EndTurn),
+                    ];
+                    return Ok(Box::new(events.into_iter().map(Ok)));
+                }
+            };
+            let events = [
+                ModelEvent::Block(ContentBlock::tool_use(name.to_string(), name, input)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ];
+            Ok(Box::new(events.into_iter().map(Ok)))
+        }
+    }
+
+    let w = world();
+    let input = json!({"wake_on": "line", "match": "^READY", "max_wakes": 5});
+    let ids: Vec<String> = ["exit 1", "exit 2"]
+        .iter()
+        .filter_map(|command| w.monitor(command, input.clone()))
+        .collect();
+    let [one, two] = ids.as_slice() else {
+        return;
+    };
+    for id in [one, two] {
+        assert!(wait_for(|| w.job(id).status == JobStatus::Exited));
+    }
+    w.clock.advance(1_000);
+    let model = Arc::new(RestartsTheOther(Mutex::default()));
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&w.daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    assert_eq!(scheduler.tick().tasks_ran.len(), 1);
+    let steps = model.0.lock().unwrap();
+    assert!(
+        steps.last().unwrap().contains("starts again by itself"),
+        "{steps:#?}"
+    );
+}
+
+#[test]
+fn a_watch_that_could_not_move_from_another_machine_is_not_started_here() {
+    let w = world();
+    let Some(id) = watch_of_a_script(&w, "sleep 60") else {
+        return;
+    };
+    assert_eq!(w.next_wake(&id).0, ["READY one"]);
+    let saved = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    let mut body = saved.body;
+    body["copy_reason"] = json!("its computer stopped answering");
+    w.arc()
+        .cas_update(KIND_JOB_MONITORS, &id, saved.generation, &body)
+        .unwrap();
+    let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
+    assert!(
+        failed && reply.to_string().contains("can't run here"),
+        "{reply}"
+    );
+    w.call("cancel_scheduled_task", json!({"id": id}));
+}
+
+#[test]
+fn a_watch_that_is_over_and_out_of_wakes_or_time_stays_so() {
+    let w = world();
+    let ended = |input: Value| {
+        let id = w.monitor("exit 4", input)?;
+        assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+        w.clock.advance(1_000);
+        assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
+        w.scheduler.tick();
+        assert!(w.record(&id).done);
+        Some(id)
+    };
+    let refused = |id: &str, why: &str| {
+        let before = w.record(id);
+        let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
+        assert!(failed && reply.to_string().contains(why), "{reply}");
+        assert_eq!(w.record(id), before);
+    };
+    let Some(used) = ended(json!({"wake_on": "exit"})) else {
+        return;
+    };
+    refused(&used, "all its wakes used");
+    let more = json!({"id": used, "max_wakes": 3, "status": "restart"});
+    let (reply, failed) = w.call("tune_watch", more);
+    assert!(!failed && reply["max_wakes"] == 3, "{reply}");
+    w.call("cancel_scheduled_task", json!({"id": used}));
+
+    let late = ended(json!({"wake_on": "exit", "max_wakes": 3, "expires_in_minutes": 1})).unwrap();
+    w.clock.advance(60_000);
+    refused(&late, "it has expired");
 }
 
 /// Starts the job as `shell` does, and then does `race` before the watch can note the new job.

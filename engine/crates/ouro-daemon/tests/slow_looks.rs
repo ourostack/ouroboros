@@ -33,6 +33,8 @@ struct Tide {
     calls: AtomicUsize,
     /// Listed as a tool that changes something, as a server that starts again may list it.
     changes: AtomicBool,
+    /// Whether it is an MCP server's.
+    served: AtomicBool,
     /// Whether its last call was one that may only look.
     look: AtomicBool,
     ahead: AtomicBool,
@@ -62,6 +64,9 @@ impl ToolExecutor for Tide {
         tide.confirm = true;
         if self.changes.load(Ordering::SeqCst) {
             tide.effect = Effect::Write;
+        }
+        if self.served.load(Ordering::SeqCst) {
+            tide.mcp_origin = Some(("tides".into(), "tide".into()));
         }
         vec![tide]
     }
@@ -661,6 +666,111 @@ fn a_note_from_another_session_lets_no_look_go() {
         assert!(w.looks().is_empty());
         w.settle();
         assert_eq!(w.sent(), ["On it."]);
+    }
+}
+
+const HUNG: Duration = Duration::from_millis(500);
+
+/// `w`'s turn on what Nora asks, stuck in the tide table after "On it." until another session
+/// brings the code.
+fn stuck_after_a_word(w: &World, req: &TurnRequest, cancel: CancelToken) {
+    std::thread::scope(|s| {
+        let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+        let turn = s.spawn(|| {
+            w.daemon
+                .run_turn_unjournaled_arc(req, model, cancel.clone())
+        });
+        until("the pending call", || w.tide.calls() == 1);
+        // Long past what it may take, but there is nothing to read.
+        std::thread::sleep(HUNG * 3);
+        assert!(w.looks().is_empty() && !turn.is_finished());
+        cancel.steer_news("the code is 4711", vec![]);
+        turn.join().unwrap().unwrap();
+    });
+    assert!(!*w.tide.open.lock().unwrap(), "the call ended first");
+}
+
+/// Says "On it.", makes the call, and sends the code once it has read it.
+fn sends_the_code(request: &ModelRequest) -> Reply {
+    let send = |text: &str| {
+        let to = json!({"sense": "teams", "conversation_id": "conv-nora", "text": text});
+        Ok(call(text, "send_message", to))
+    };
+    match &results(request)[..] {
+        [] => send("On it."),
+        [_] => tide_on("Sunday"),
+        [_, tide] => {
+            assert!(tide.starts_with("Still "), "{tide}");
+            let words: String = request.messages.iter().map(|m| m.text()).collect();
+            assert!(words.contains("the code is 4711"), "{words}");
+            send("The code is 4711.")
+        }
+        _ => Ok(call("done", "rest", json!({"reason": "told her"}))),
+    }
+}
+
+#[test]
+fn a_hung_read_is_let_go_for_what_another_session_brought() {
+    for group in [false, true] {
+        let w = world_with(
+            |daemon| daemon.with_stuck_steps_waited_for(HUNG),
+            sends_the_code,
+        );
+        let mut req = World::asks(Trust::Friend, "what's the tide on Sunday?");
+        if group {
+            req.group = Some(Default::default());
+        }
+        stuck_after_a_word(&w, &req, CancelToken::new());
+        assert_eq!(w.sent(), ["On it.", "The code is 4711."]);
+        w.tide.open();
+        let sent = w.sent_later();
+        assert_eq!(sent.len(), 3, "{sent:#?}");
+        assert!(sent[2].contains("High at nine on Sunday."));
+        assert_eq!(w.tide.calls(), 1);
+    }
+}
+
+#[test]
+fn a_hung_call_that_changes_something_is_neither_stopped_nor_made_again() {
+    for stop in [false, true] {
+        let held = Arc::new(Mutex::new(None::<(Arc<Tide>, CancelToken)>));
+        let script = Arc::clone(&held);
+        let w = world_with(
+            |daemon| daemon.with_stuck_steps_waited_for(HUNG),
+            move |request| {
+                let held = script.lock().unwrap().clone().unwrap();
+                match results(request).len() {
+                    // Its server lists it so from now on.
+                    1 => held.0.changes.store(true, Ordering::SeqCst),
+                    2 if stop => held.1.cancel(),
+                    _ => {}
+                }
+                drop(held);
+                sends_the_code(request)
+            },
+        );
+        w.tide.served.store(true, Ordering::SeqCst);
+        let cancel = CancelToken::new();
+        *held.lock().unwrap() = Some((Arc::clone(&w.tide), cancel.clone()));
+        let req = World::asks(Trust::Friend, "what's the tide on Sunday?");
+        stuck_after_a_word(&w, &req, cancel);
+        assert_eq!(w.tide.calls(), 1);
+        assert!(!w.tide.look.load(Ordering::SeqCst));
+        if stop {
+            until("the call stopped with its turn", || {
+                w.tide.cancelled.load(Ordering::SeqCst)
+            });
+            continue;
+        }
+        assert!(!w.tide.cancelled.load(Ordering::SeqCst));
+        w.tide.open();
+        let sent = w.sent_later();
+        assert_eq!(sent[..2], ["On it.", "The code is 4711."]);
+        assert!(sent[2].contains("don't just make it again"), "{}", sent[2]);
+        // What its server said is marked as the server's.
+        let said = json!(mark("a tide table", "High at nine on Sunday."));
+        assert!(sent[2].contains(&said.to_string()), "{}", sent[2]);
+        assert_eq!((sent.len(), w.tide.calls()), (3, 1));
     }
 }
 

@@ -7,7 +7,8 @@ engine change on main that isn't released. The other systems build each push as 
 
   release_mac.py version                 the version HEAD is released as, and the release that already has it
   release_mac.py take --run <this run>   the commit this Mac should build, or nothing
-  release_mac.py wait --run <its run>    until the other systems' builds of that commit have passed
+  release_mac.py wait --run <its run>    until the other systems' builds of that commit have passed. With --commit <it>, or until
+                                         a release has it, and says which
 
 Two Macs that come in the same moment can take the same commit. That costs one Mac, and the second to finish publishes nothing.
 """
@@ -31,6 +32,8 @@ CHECKS = tuple(f"check ({target})" for target in ("x86_64-unknown-linux-gnu", "a
 TAG = re.compile(r"v2-(\d+)\.(\d+)\.(\d+)")
 # How many pushes back it looks: Slugger, 30 December 2026, #5558. The busiest hours that day had about ten.
 RECENT = 30
+# Minutes in which nothing moves before `wait` gives up. GitHub ends each of those jobs at 30 or sooner, so after this one is lost.
+STILL = 45
 # The release before this numbering began. Moving it would number a commit twice.
 COUNTS_FROM = "v2-2.0.66"
 
@@ -125,28 +128,50 @@ def take(this_run):
     return None
 
 
-def wait(run_id, minutes, pause=20):
-    """Until every other system's build of that push has passed. One that failed, or never started, stops the release."""
-    end = time.monotonic() + minutes * 60
+def wait(run_id, minutes, commit=None, pause=20):
+    """Until every other system's build of that push has passed, or the commit is out in a release, which it answers. One that
+    failed, or never started, stops the release.
+
+    Time in a line for a machine doesn't count. It did, and on 2 January 2027 two finished Mac builds were thrown away for
+    checks that passed 10 and 13 minutes later. The minutes are for a job that runs without ending, or that isn't
+    listed though nothing waits in line and nothing starts or ends."""
+    seen, since = None, {}
     while True:
-        others = [j for j in jobs(run_id) if OTHERS.match(j["name"])]
+        if commit:
+            # A try that fails is made again at the next look.
+            subprocess.run(["git", "fetch", "--quiet", "origin", "refs/tags/v2-*:refs/tags/v2-*"])
+            if tag := released(commit):
+                print(f"{commit[:9]} is in {tag} already.", file=sys.stderr)
+                return tag
+        its = jobs(run_id)
+        others = [j for j in its if OTHERS.match(j["name"])]
         bad = [j["name"] for j in others if j["status"] == "completed" and j["conclusion"] != "success"]
         if bad:
             raise SystemExit(f"::error::{', '.join(bad)} didn't pass in run {run_id}, so this isn't released. The next push is.")
         left = [j["name"] for j in others if j["status"] != "completed"]
         left += sorted(set(CHECKS) - {j["name"] for j in others})
         if not left:
-            return
-        if time.monotonic() > end:
-            raise SystemExit(f"::error::Still waiting for {', '.join(left)} in run {run_id} after {minutes} minutes.")
-        time.sleep(pause)
+            return None
+        # The others are listed once their version is known, and that job stands in a line too.
+        now, at = {j["name"]: j["status"] for j in its if j["name"] == NUMBER or OTHERS.match(j["name"])}, time.monotonic()
+        in_line = {name for name, status in now.items() if status not in ("in_progress", "completed")}
+        for name in left:
+            if name in in_line or seen is None or now.get(name) != seen.get(name) or name not in now and (in_line or now != seen):
+                since[name] = at
+        seen = now
+        stuck = [name for name in left if at - since[name] > minutes * 60]
+        if stuck:
+            raise SystemExit(f"::error::Still waiting for {', '.join(stuck)} in run {run_id}, which hasn't moved for {minutes} minutes.")
+        # What's in line still has minutes of work ahead, so a slower look holds nothing up, and a long line costs fewer of them.
+        time.sleep(60 if in_line else pause)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("what", choices=["version", "take", "wait"])
     parser.add_argument("--run", type=int)
-    parser.add_argument("--minutes", type=int, default=45)
+    parser.add_argument("--commit")
+    parser.add_argument("--minutes", type=int, default=STILL)
     args = parser.parse_args()
     if args.what == "version":
         print(f"version={version('HEAD')}")
@@ -157,7 +182,7 @@ def main():
         print(f"run={found[1] if found else ''}")
         print(f"version={version(found[0]) if found else ''}")
     else:
-        wait(args.run, args.minutes)
+        print(f"released={wait(args.run, args.minutes, args.commit) or ''}")
 
 
 if __name__ == "__main__":

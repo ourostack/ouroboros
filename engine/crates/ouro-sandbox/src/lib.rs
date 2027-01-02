@@ -60,7 +60,10 @@ pub use apart::{Apart, Asked, Ended, Stands};
 pub use container::{RealContainerProbe, args as container_args, container_path};
 /// Runs a command that a stop of this process ends, with all it started ([`stop_foreground`]).
 pub use exec::run as run_foreground;
-pub use exec::{ContainerHandle, Detached, Launch, RunOutput, exit_code, kill_tree, try_kill_tree};
+pub use exec::{
+    ContainerHandle, Detached, Launch, RunOutput, container_running, exit_code, kill_tree,
+    remove_container, try_kill_tree,
+};
 pub use landlock::{
     MAX_KNOWN_ABI, RulesetPlan, file_only, handled_fs, plan as landlock_plan, read_rights,
     write_rights,
@@ -79,7 +82,7 @@ pub use probe::{
 };
 pub use procinfo::{
     ProcInfo, boot_session_id, booted_at, holds_lock, inspect as inspect_process, inspect_exactly,
-    is_alive, kill_group, parse_linux_stat, parse_ps,
+    is_alive, job_argument_matches, kill_group, parse_linux_stat, parse_ps,
 };
 pub use seatbelt::{GUEST_PROGRAMS, profile as seatbelt_profile};
 pub use seccomp::{
@@ -87,8 +90,8 @@ pub use seccomp::{
 };
 pub use spec::*;
 pub use stop::{
-    note_foreground, stop_foreground, stop_if_told, stop_left_behind, stop_self, told_by_hand,
-    told_to_stop, watch_for_stop,
+    LeftBehind, note_foreground, stop_foreground, stop_if_told, stop_left_behind, stop_self,
+    told_by_hand, told_to_stop, watch_for_stop,
 };
 #[cfg(windows)]
 pub use winfile::{

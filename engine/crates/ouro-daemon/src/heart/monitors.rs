@@ -495,10 +495,14 @@ pub(super) fn resume(
 /// Asks for the watch's command to be started again from the top. [`follow_job`] does it, so it
 /// needs no turn, survives a restart of the daemon and reads the old job's output to its end
 /// first. The wake whose turn may be asking for this stays as it is.
+///
+/// A watch whose last wake has been told watches again: a handed-off job, or a turn that has taken
+/// a step since, gets that wake only once it is settled, and is told that it can restart it.
 pub(super) fn start_afresh(
     jobs: &JobManager,
     redactor: &SecretRedactor,
     id: &str,
+    task: &mut ScheduledTask,
     watch: &mut JobMonitor,
     now_ms: u64,
 ) -> Result<(), String> {
@@ -515,8 +519,9 @@ pub(super) fn start_afresh(
         unsaved.push(std::mem::replace(&mut next, after));
     }
     let old = unsaved.last().unwrap_or(&watch.job_id);
+    let told = has_told_its_last(task, watch);
     // A command that ended makes its wake the last, whatever wakes are left.
-    let last = watch.wake.as_ref().is_some_and(|w| w.last);
+    let last = told || watch.wake.as_ref().is_some_and(|w| w.last);
     // `exit` waits for the end itself, so that is still told. For `line` it's no news any more.
     let end_untold = watch.wake_on == WakeOn::Exit
         && !last
@@ -530,6 +535,11 @@ pub(super) fn start_afresh(
         "it waits for a slow call's answer and runs no command. Make that call again instead."
     } else if watch.wake_on == WakeOn::Event {
         "it waits for events and runs no command."
+    } else if watch.copy_reason.is_some() {
+        "its command belongs to a computer that stopped answering, so it can't run here. Check \
+         what it waited for, then set a new watch with `shell`."
+    } else if told && watch.wakes >= watch.max_wakes {
+        "it has ended, with all its wakes used. Set a new watch with `shell` to go on."
     } else if last && watch.wakes >= watch.max_wakes {
         "this wake is its last, so the watch is ending. Set a new watch with `shell` to go on."
     } else if now_ms >= watch.expires_at_ms {
@@ -538,6 +548,13 @@ pub(super) fn start_afresh(
         "the command has ended, which is what it waits for. Its wake will tell you how it ended."
     } else {
         watch.ended = None;
+        if told {
+            watch.done = false;
+            watch.wake = None;
+            task.status = TASK_WATCHING.into();
+            task.enabled = true;
+            task.next_run_ms = None;
+        }
         if let Some(wake) = watch.wake.as_mut() {
             wake.last = false;
         }
@@ -553,6 +570,32 @@ pub(super) fn start_afresh(
         return Ok(());
     };
     Err(format!("Watch `{id}` can't be restarted: {why}"))
+}
+
+/// Whether the watch of a command is over because its last wake has been told.
+pub(super) fn has_told_its_last(task: &ScheduledTask, watch: &JobMonitor) -> bool {
+    watch.wake_on != WakeOn::Event
+        && matches!(task.status.as_str(), "completed" | "rested")
+        && (watch.done || watch.wake.as_ref().is_some_and(|w| w.last))
+}
+
+/// Whether the turn of `ctx` is one that the wakes of watch `task`, now over, were for: one of the
+/// session or the handed-off job that set it, or another such watch's turn, which reads them too.
+/// Any other could open a job again that has finished and not told its result yet.
+pub(super) fn was_set_for(arc: &ArcStore, task: &ScheduledTask, ctx: &ToolContext) -> bool {
+    use super::hand_off::job_in;
+    let Some(by) = task.created_by_session.as_deref() else {
+        return false;
+    };
+    let here = ctx.starting_session();
+    let reads_for_it = |id: &str| {
+        let host = arc.get_scheduled_task(id).ok()??.body;
+        own_session(&of(arc, id)?, &host)?;
+        Some(same_batch(&host, task))
+    };
+    by == here
+        || by == ctx.session_id
+        || job_in(here).is_some_and(|id| job_in(by) == Some(id) || reads_for_it(id) == Some(true))
 }
 
 /// Stops the job of a watch that was just told to start again. One that can't be stopped now is
@@ -1882,18 +1925,24 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         task_id,
         "The watch is finished and its job stopped.",
     ));
-    if wake.last && wake.reason != "expired" && monitor.wakes < monitor.max_wakes {
+    if wake.last
+        && monitor.copy_reason.is_none()
+        && wake.at_ms < monitor.expires_at_ms
+        && monitor.wakes < monitor.max_wakes
+    {
         text.push_str(&format!(
             "That was with {} of {} wakes used. If you fix its script, call `tune_watch` with id \
-             `{task_id}` and status `restart` in this turn and it watches on; don't set a new \
+             `{task_id}` and status `restart` before {} and it watches on; don't set a new \
              watch.\n",
-            monitor.wakes, monitor.max_wakes
+            monitor.wakes,
+            monitor.max_wakes,
+            format_iso8601_utc(monitor.expires_at_ms)
         ));
     }
     text
 }
 
-/// [`wake_lines`] for a wake that is told of later: a watch that is over can't be restarted then.
+/// [`wake_lines`] for a wake whose own turn was lost: its watch can't be restarted then.
 pub(crate) fn found_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str) -> String {
     let mut monitor = monitor.clone();
     if wake.last {

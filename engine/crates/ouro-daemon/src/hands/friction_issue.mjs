@@ -51,7 +51,7 @@ async function read(route, pages = false) {
   const args = ["api", route]
   if (pages) args.push("--paginate", "--slurp")
   const response = await runner(args)
-  if (response.code !== 0) throw new Error("GitHub read failed")
+  if (response.code !== 0) throw Object.assign(new Error("GitHub read failed"), { gone: /\(HTTP (404|410)\)/u.test(response.stderr ?? "") })
   const data = JSON.parse(response.stdout)
   if (!pages) return data
   if (!data.length || !data.every(Array.isArray)) throw new Error("Incomplete GitHub listing")
@@ -84,7 +84,11 @@ const marker = /^<!-- ouro-claim(-release)?: ([\w.-]+) -->$/u
 
 async function claim({ repo, number, route }) {
   try {
-    const issue = await read(route)
+    const issue = await read(route).catch(error => {
+      if (error.gone) return { state: "gone" }
+      throw error
+    })
+    if (issue.state === "gone") return { claim: "gone", claim_note: "GitHub shows no such issue to this account. Check its link." }
     if (issue.state === "closed") return { claim: "closed" }
     if (issue.state !== "open") return unknown
     let owner, since
@@ -173,9 +177,9 @@ async function covering({ repo, number }) {
 
 async function checked(url) {
   const issue = target(url)
-  if (!issue) return unknown
+  if (!issue) return { url, claim: "gone", claim_note: "Its repository has no queue that this reads. Check its link." }
   let found = await claim(issue)
-  if (found === unknown) {
+  if (found === unknown || found.claim === "gone") {
     await signIn(issue.repo)
     found = await claim(issue)
   }

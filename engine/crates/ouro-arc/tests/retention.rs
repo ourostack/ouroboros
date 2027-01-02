@@ -143,7 +143,9 @@ fn seed_with_outcome(
     );
     if outcome == "submitted" {
         receipt.outcome = "handed".into();
-        store.record_scheduled_receipt(&key, &receipt).unwrap();
+        store
+            .record_scheduled_receipt(&key, &receipt, true, None)
+            .unwrap();
         receipt.outcome = "submitted".into();
         assert!(
             store
@@ -151,7 +153,9 @@ fn seed_with_outcome(
                 .unwrap()
         );
     } else {
-        store.record_scheduled_receipt(&key, &receipt).unwrap();
+        store
+            .record_scheduled_receipt(&key, &receipt, true, None)
+            .unwrap();
         store.complete_scheduled_task(id, "claim", outcome).unwrap();
     }
     let stem = ouro_arc::session_file_stem(&session);
@@ -331,6 +335,7 @@ fn a_completed_watch_requires_its_final_transition_and_its_own_job_to_end() {
             pid: 1,
             pgid: None,
             start_time_ns: 1,
+            start_unix_us: None,
             command: "fixture".into(),
             sandbox_profile: "default".into(),
             log_path: "fixture".into(),

@@ -918,6 +918,7 @@ struct Turn {
     /// The messages, its own among them, that its recovery is shown only the start of. Nothing it
     /// says is taken for an answer to them.
     cut: Vec<String>,
+    recovery_reads: Vec<String>,
     notes: ouro_core::SteerNotes,
     /// The keys of the waiting messages it was told of ([`Conv::overhear`]).
     overheard: HashSet<String>,
@@ -1069,6 +1070,7 @@ impl Turn {
             written_through: 0,
             spoken_through: 0,
             cut: Vec::new(),
+            recovery_reads: Vec::new(),
             goes_on: false,
             carries_on: false,
             talked_over: false,
@@ -1425,6 +1427,7 @@ impl Conv {
             ..Unseen::default()
         };
         self.turn.closed = true;
+        self.turn.recovery_reads.clear();
         let Some(mailbox) = self.turn.mailbox.take() else {
             return unseen;
         };
@@ -1530,6 +1533,9 @@ impl Conv {
             still_ms: token.map_or(taken, |token| token.still().as_millis() as u64),
             since_progress_ms: token.map_or(taken, |token| token.since_beat().as_millis() as u64),
             waits: token.is_some_and(CancelToken::waits),
+            recovery_reads: token
+                .filter(|token| !token.is_cancelled())
+                .map_or_else(Vec::new, |_| t.recovery_reads.clone()),
             queued_count: self.queue.len(),
             steerable: token.is_some_and(|token| !token.is_cancelled()),
         }
@@ -2873,9 +2879,7 @@ impl Host {
         (!first.is_empty()).then(|| {
             format!(
                 "{} and {} share this number{whose}. Any of them may pick up and hear the first \
-                 words, so find out who it is before you say anything private. If any of it is \
-                 private, a voicemail says only who you are, who it's for and to ring back, not what \
-                 it's about.",
+                 words, so find out who it is before you say anything private.",
                 first.join(", "),
                 last.name
             )
@@ -3619,7 +3623,7 @@ impl Host {
     fn send_handed(&self, ctx: &Ctx<'_>, handed: &Handed<'_>) -> bool {
         let (job, store) = (ctx.job, &self.inner.store);
         let conversation_id = &job.params.conversation_id;
-        let sent = |which| {
+        let sent = |which: &str| {
             let (since, all) = (job.params.sent_at, DEFAULT_QUERY_MAX_ROWS);
             self.recent_sends(which, &job.params.transport, conversation_id, since, all)
         };
@@ -3698,6 +3702,31 @@ impl Host {
             self.book_replay(job, ctx.attempt);
             return false;
         }
+        // The retry's private notice owns the outcome of this exact send, including one the
+        // reading turn sent itself. A second omission wake would give conflicting resend advice.
+        if job.params.transport == "a2a" {
+            let reader = match turn.as_deref() {
+                Some(turn) => format!("i.idempotency_key = {}", sql_text(turn)),
+                // Unsaved reads have no join. As for delivered words above, a send in this
+                // chat since the hand-off can cover them; its exact journal owns the notice.
+                None => format!(
+                    "json_extract(i.payload, '$.sense_id') = 'a2a' AND \
+                     json_extract(i.payload, '$.params.conversation_id') = {}",
+                    sql_text(conversation_id)
+                ),
+            };
+            let reported = format!(
+                "j.status IN ('unknown', 'cleared') AND EXISTS (SELECT 1 FROM scheduled_tasks n \
+                 WHERE n.id = 'peer-undelivered-' || j.digest) \
+                 AND (j.idempotency_key = {key} OR j.idempotency_key IN \
+                 (SELECT s.value FROM inbound_journal i, json_each(i.payload, '$.peer_sends') s \
+                 WHERE {reader}))",
+                key = sql_text(handed.key),
+            );
+            if says(&sent(&reported)) {
+                return true;
+            }
+        }
         // Nothing sends an `unknown` one again, and it may have arrived. The person's message can
         // be owed again for it, but no turn for that is sure to come ([`Self::replay_owed`]).
         let lost = sent("j.status = 'unknown'");
@@ -3717,6 +3746,11 @@ impl Host {
                 // One refused for good, as by a call that has ended, never goes under this key:
                 // its writer hears of it now.
                 Ok(Some(sent)) => {
+                    if job.params.transport == "a2a" && sent.status == SideEffectStatus::Attempted {
+                        let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
+                        self.book_replay(job, ctx.attempt);
+                        return false;
+                    }
                     sent.status == SideEffectStatus::Cleared
                         && matches!(store.refused_for_good(handed.key), Ok(false))
                 }
@@ -6450,6 +6484,13 @@ impl Host {
                 answers.push(key.into());
             }
         }
+        self.on_conv(ck, |conv| {
+            conv.turn.recovery_reads = if ctx.recovering {
+                answers.clone()
+            } else {
+                Vec::new()
+            };
+        });
         let patience = (ctx.telling.is_some())
             .then(|| Duration::from_millis(self.inner.config.tell_within_ms.max(1)));
         let req = TurnRequest {

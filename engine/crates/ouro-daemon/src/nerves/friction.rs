@@ -332,6 +332,7 @@ fn write_report(
                 "resolved_ms": existing.remove("resolved_ms"),
             });
             existing.insert("previous_resolution".into(), previous);
+            existing.remove("same_fault_as");
             existing.insert("reopened_ms".into(), json!(now_ms));
             existing.insert("previous_occurrences".into(), json!(occurrences - 1));
         }
@@ -479,6 +480,56 @@ pub(crate) fn link_issue(root: &Path, recorded: &Value, url: &str) -> Result<(),
     write_entry(&friction_dir(root), &name, &entry)
 }
 
+/// Notes on open report `fingerprint` that it is one more case of what `issue` tracks. It isn't the
+/// report's own link, which its reporter chooses and a later filing goes by, so a wrong match stops
+/// no filing. Returns whether the report was there to note it on.
+pub(crate) fn note_same_fault(root: &Path, fingerprint: &str, issue: &str) -> bool {
+    let Ok(_writer) = writer(root) else {
+        return false;
+    };
+    let Some(mut entry) = entry_named(root, fingerprint).filter(is_open) else {
+        return false;
+    };
+    entry["same_fault_as"] = json!(issue);
+    write_entry(&friction_dir(root), &format!("{fingerprint}.json"), &entry).is_ok()
+}
+
+/// Takes back [`note_same_fault`] once the issue no longer has the repair.
+pub(crate) fn drop_same_fault(root: &Path, fingerprint: &str) {
+    let Ok(_writer) = writer(root) else { return };
+    if let Some(mut entry) = entry_named(root, fingerprint)
+        && let Some(fields) = entry.as_object_mut()
+        && fields.remove("same_fault_as").is_some()
+    {
+        let _ = write_entry(&friction_dir(root), &format!("{fingerprint}.json"), &entry);
+    }
+}
+
+/// When report `fingerprint` was last closed as fixed, even if it came back since.
+pub(crate) fn fixed_at(root: &Path, fingerprint: &str) -> Option<u64> {
+    fixed_ms(&entry_named(root, fingerprint)?)
+}
+
+/// [`fixed_at`] for a report at hand. Before `fixed_ms` was kept, only the last closing said so.
+pub(crate) fn fixed_ms(entry: &Value) -> Option<u64> {
+    let closed = [entry, &entry["previous_resolution"]];
+    let resolved = closed
+        .into_iter()
+        .filter(|closed| closed["status"] == "resolved");
+    let last = resolved.filter_map(|closed| closed["resolved_ms"].as_u64());
+    last.chain(entry["fixed_ms"].as_u64()).max()
+}
+
+fn entry_named(root: &Path, fingerprint: &str) -> Option<Value> {
+    if canonical_fingerprint(Some(fingerprint), "", "") != fingerprint {
+        return None;
+    }
+    let bytes = std::fs::read(friction_dir(root).join(format!("{fingerprint}.json"))).ok()?;
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .filter(Value::is_object)
+}
+
 /// The issue closed, so it covers nothing, but a later filing still follows where it led.
 pub(crate) fn unlink_issue(root: &Path, recorded: &Value, url: &str) -> Result<(), String> {
     let _writer = writer(root)?;
@@ -584,9 +635,16 @@ pub(crate) fn close(
             missing.push(fp.clone());
             continue;
         };
+        // A later closing for another reason doesn't undo that it was fixed.
+        if let Some(fixed) = fixed_ms(&entry) {
+            entry["fixed_ms"] = json!(fixed);
+        }
         entry["status"] = json!(status);
         entry["resolution"] = json!(resolution);
         entry["resolved_ms"] = json!(now_ms);
+        if status == "resolved" {
+            entry["fixed_ms"] = json!(now_ms);
+        }
         write_entry(&dir, &file_name, &entry)?;
         closed.push(fp.clone());
     }
@@ -682,6 +740,31 @@ mod tests {
             file.try_lock(),
             Err(std::fs::TryLockError::WouldBlock)
         ));
+    }
+
+    #[test]
+    fn a_fix_from_before_it_was_kept_outlasts_a_later_drained_closing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, one) = (dir.path(), ["one".to_string()]);
+        for (saved, fixed) in [
+            (json!({"status": "resolved", "resolved_ms": 5}), 5),
+            (
+                json!({"status": "open", "previous_resolution":
+                    {"status": "resolved", "resolved_ms": 6}}),
+                6,
+            ),
+            (
+                json!({"status": "resolved", "resolved_ms": 8, "fixed_ms": 7}),
+                8,
+            ),
+        ] {
+            write_raw(root, "one.json", &saved.to_string());
+            assert_eq!(fixed_at(root, "one"), Some(fixed), "{saved}");
+            close(root, &one, "drained", "issue", 9).unwrap();
+            assert_eq!(fixed_at(root, "one"), Some(fixed), "{saved}");
+            close(root, &one, "resolved", "fix", 10).unwrap();
+            assert_eq!(fixed_at(root, "one"), Some(10));
+        }
     }
 
     #[test]

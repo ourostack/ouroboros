@@ -355,6 +355,8 @@ fn reply_from_error(err: crate::DaemonError) -> TurnReply {
             detail: err.to_string(),
         },
         crate::DaemonError::History { .. }
+        | crate::DaemonError::HistoryBusy { .. }
+        | crate::DaemonError::HistorySaveBusy { .. }
         | crate::DaemonError::Turn(ouro_core::turn::TurnError::HistoryPersist(_)) => {
             TurnReply::Failed {
                 retryable: true,
@@ -953,6 +955,30 @@ impl TurnRunner for DaemonTurnRunner {
         handed: &Handed<'_>,
     ) -> Result<(), String> {
         let recorder = self.daemon.outbound_recorder("send_message");
+        if sense == "a2a" {
+            let delivery = host.send_peer_message(
+                conversation_id,
+                handed.in_reply_to,
+                handed.text,
+                handed.key,
+                Some(ouro_sense_host::host::PeerSender {
+                    session: handed.from,
+                    turn: None,
+                }),
+            )?;
+            return match recorder.record_peer(
+                host,
+                delivery,
+                handed.text,
+                handed.key,
+                Some(handed.from),
+            )? {
+                crate::hands::outbound_record::Delivery::Sent(_) => Ok(()),
+                crate::hands::outbound_record::Delivery::Retrying(_) => {
+                    Err("the message is waiting for its busy peer; don't resend it".into())
+                }
+            };
+        }
         let sent = recorder.send_through(host, handed.key, Some(handed.from), |host| {
             let (message_id, replayed) = host.send_proactive_with_receipt(
                 sense,
@@ -1886,6 +1912,32 @@ mod observation_tests {
                 already_sent: false,
             }
         );
+    }
+
+    #[test]
+    fn a_message_whose_history_was_busy_is_answered_again() {
+        for error in [
+            crate::DaemonError::HistoryBusy {
+                path: "history.json".into(),
+                detail: "database is locked".into(),
+            },
+            crate::DaemonError::HistorySaveBusy {
+                path: "history.json".into(),
+                detail: "database is locked".into(),
+            },
+        ] {
+            let reply = reply_from_error(error);
+            assert!(
+                matches!(
+                    reply,
+                    TurnReply::Failed {
+                        retryable: true,
+                        ..
+                    }
+                ),
+                "{reply:?}"
+            );
+        }
     }
 
     #[test]

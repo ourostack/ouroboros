@@ -155,12 +155,9 @@ impl Daemon {
                 HistoryAccess::Inspect(path),
             )
             .map(|loaded| loaded.messages),
-            None => read_session_history(path),
+            None => read_session_history(path).map_err(super::HistoryLoadError::from),
         }
-        .map_err(|detail| DaemonError::History {
-            path: path.into(),
-            detail,
-        })?;
+        .map_err(|error| super::history_load_error(path.into(), error))?;
         if let Some(store) = store {
             resume::hide_refused(store, &mut messages)?;
         } else if messages.iter().any(resume::needs_journal) {

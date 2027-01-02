@@ -75,8 +75,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
     ArcError, ArcStore, DebouncedSnapshotExporter, ExportOptions, ExportReceipt,
     FencedHistoryCommit, HabitInput, ImportReceipt, InboundEvent, KIND_HABITS, KIND_OBLIGATIONS,
-    KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart, bundle_db_path, export_snapshots_with_options,
-    import_v1_arc,
+    KIND_OBLIGATIONS_INNER, SessionHistoryWriteError, TYPED_KINDS, TurnStart, bundle_db_path,
+    export_snapshots_with_options, import_v1_arc,
 };
 use ouro_core::exec::{Answering, ModelCallLog};
 use ouro_core::hooks::Hooks;
@@ -311,6 +311,11 @@ const WORD_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 /// 30 s after which a silent model is asked again, which a word would then wait for too. A guess.
 const WORD_LATE: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// How long a chat's turn waits for a silent model or a tool call once there is something for it to
+/// read.
+// 30 s: agent ouroboros 2027-01-02, as long as another session waited before it wrote past a stuck turn (#6153); fairly sure
+const LETS_GO_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
 /// mid-turn is shown to the model as how long they have waited, since `since_ms`.
 fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiting> {
@@ -336,6 +341,8 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         // A caller hears nothing written, so a call needs its own way to be told (#4434).
         word_within: (waits && to.sense != "voice").then_some(WORD_WITHIN),
         word_late: Some(WORD_LATE),
+        // A call's provider looks whether it is still wanted only when more comes.
+        lets_go_after: (chat.is_some() && to.sense != "voice").then_some(LETS_GO_AFTER),
     })
 }
 
@@ -431,6 +438,10 @@ pub enum DaemonError {
     TurnPanicked(String),
     #[error("session history at `{}` is unreadable: {detail}", path.display())]
     History { path: PathBuf, detail: String },
+    #[error("saving session history at `{}` found the store busy: {detail}", path.display())]
+    HistorySaveBusy { path: PathBuf, detail: String },
+    #[error("session history store at `{}` is busy: {detail}", path.display())]
+    HistoryBusy { path: PathBuf, detail: String },
     #[error("hooks.json is invalid: {0}")]
     Hooks(String),
     #[error("no stored history for session `{0}`, so there is nothing to approve")]
@@ -465,6 +476,8 @@ impl DaemonError {
             Self::InvalidCredential { .. } => "credential_error",
             Self::Turn(_) | Self::TurnPanicked(_) => "turn_failed",
             Self::History { .. } => "history_unreadable",
+            Self::HistorySaveBusy { .. } => "history_save_busy",
+            Self::HistoryBusy { .. } => "history_busy",
             Self::Hooks(_) => "hooks_invalid",
             Self::NoPendingApproval(_) => "approval_not_found",
             Self::ControlApi(_) | Self::ApprovalStillWaits | Self::Address(_) => {
@@ -1590,6 +1603,7 @@ pub struct Daemon {
     looks_soon: std::time::Duration,
     /// How long one more read is waited for once that is used up, or once they write again.
     looks_quick: std::time::Duration,
+    lets_go_after: std::time::Duration,
     /// Whether a [`BackgroundScheduler`] of this process wakes its sessions.
     wakes: Arc<AtomicBool>,
     commands_apart: Arc<CommandsApart>,
@@ -1730,15 +1744,31 @@ fn unique_temp_path(path: &Path) -> PathBuf {
 type BeforeFencedCommitHook = Box<dyn FnMut(&str)>;
 
 #[cfg(test)]
+type BeforeTurnCompletionHook = Box<dyn FnOnce(&str)>;
+
+#[cfg(test)]
 type BeforeOrdinarySaveHook = Box<dyn FnMut(&str, u64) -> bool>;
+
+#[cfg(test)]
+type BeforeFinalSaveHook = Box<dyn FnOnce(&str)>;
+
+#[cfg(test)]
+type AfterHistoryCheckpointHook = Box<dyn FnOnce(&str)>;
 
 #[cfg(test)]
 std::thread_local! {
     static TEST_STOP_AFTER_REFUSAL_RETIRE: Cell<bool> = const { Cell::new(false) };
     static TEST_FAIL_NEXT_HISTORY_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_FAIL_NEXT_HISTORY_READ_BUSY: Cell<bool> = const { Cell::new(false) };
+    static TEST_BEFORE_TURN_COMPLETION: std::cell::RefCell<Option<BeforeTurnCompletionHook>> =
+        const { std::cell::RefCell::new(None) };
     static TEST_BEFORE_FENCED_HISTORY_COMMIT: std::cell::RefCell<Option<BeforeFencedCommitHook>> =
         const { std::cell::RefCell::new(None) };
     static TEST_BEFORE_ORDINARY_HISTORY_SAVE: std::cell::RefCell<Option<BeforeOrdinarySaveHook>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_BEFORE_FINAL_HISTORY_SAVE: std::cell::RefCell<Option<BeforeFinalSaveHook>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_AFTER_HISTORY_CHECKPOINT: std::cell::RefCell<Option<AfterHistoryCheckpointHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1756,6 +1786,14 @@ fn run_test_before_fenced_history_commit(session: &str) {
 }
 
 #[cfg(test)]
+fn run_test_before_turn_completion(key: &str) {
+    let hook = TEST_BEFORE_TURN_COMPLETION.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook(key);
+    }
+}
+
+#[cfg(test)]
 fn run_test_before_ordinary_history_save(session: &str, expected_generation: u64) {
     let hook = TEST_BEFORE_ORDINARY_HISTORY_SAVE.with(|cell| cell.borrow_mut().take());
     if let Some(mut cb) = hook {
@@ -1765,6 +1803,22 @@ fn run_test_before_ordinary_history_save(session: &str, expected_generation: u64
                 *cell.borrow_mut() = Some(cb);
             });
         }
+    }
+}
+
+#[cfg(test)]
+fn run_test_before_final_history_save(session: &str) {
+    let hook = TEST_BEFORE_FINAL_HISTORY_SAVE.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook(session);
+    }
+}
+
+#[cfg(test)]
+fn run_test_after_history_checkpoint(session: &str) {
+    let hook = TEST_AFTER_HISTORY_CHECKPOINT.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook(session);
     }
 }
 
@@ -2035,6 +2089,46 @@ pub(crate) struct LoadedHistory {
     pub(crate) generation: u64,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum HistoryLoadError {
+    #[error("history store is busy: {0}")]
+    Busy(ArcError),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<ArcError> for HistoryLoadError {
+    fn from(error: ArcError) -> Self {
+        if error.is_busy() {
+            Self::Busy(error)
+        } else {
+            Self::Other(error.to_string())
+        }
+    }
+}
+
+impl From<String> for HistoryLoadError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<HistoryLoadError> for String {
+    fn from(error: HistoryLoadError) -> Self {
+        error.to_string()
+    }
+}
+
+fn history_load_error(path: PathBuf, error: HistoryLoadError) -> DaemonError {
+    match error {
+        HistoryLoadError::Busy(error) => DaemonError::HistoryBusy {
+            path,
+            detail: error.to_string(),
+        },
+        HistoryLoadError::Other(detail) => DaemonError::History { path, detail },
+    }
+}
+
 /// Loads authoritative session history from SQLite (`runtime_blobs`) FIRST, together with its
 /// monotonic SQLite generation (`0` when no SQLite row exists yet).
 ///
@@ -2050,7 +2144,7 @@ pub(crate) fn load_session_history_authoritative(
     arc: &ArcStore,
     session: &str,
     bundle_root: &Path,
-) -> std::result::Result<LoadedHistory, String> {
+) -> std::result::Result<LoadedHistory, HistoryLoadError> {
     session_history(arc, session, bundle_root, HistoryAccess::Reconcile)
 }
 
@@ -2065,7 +2159,7 @@ fn session_history(
     session: &str,
     bundle_root: &Path,
     access: HistoryAccess<'_>,
-) -> std::result::Result<LoadedHistory, String> {
+) -> std::result::Result<LoadedHistory, HistoryLoadError> {
     let load = |id: &str| match access {
         HistoryAccess::Inspect(path) if id == session => load_own_history(arc, id, path, access),
         _ => load_own_history(arc, id, &session_history_path(bundle_root, id), access),
@@ -2101,12 +2195,12 @@ fn load_own_history(
     session: &str,
     path: &Path,
     access: HistoryAccess<'_>,
-) -> std::result::Result<LoadedHistory, String> {
+) -> std::result::Result<LoadedHistory, HistoryLoadError> {
     const MAX_RECONCILE_ATTEMPTS: usize = 8;
     for _ in 0..MAX_RECONCILE_ATTEMPTS {
         let Some(stored) = arc
             .session_history_blob_with_generation(session)
-            .map_err(|e| e.to_string())?
+            .map_err(HistoryLoadError::from)?
         else {
             let messages = read_session_history(path)?;
             return Ok(LoadedHistory {
@@ -2148,7 +2242,8 @@ fn load_own_history(
                      session history for `{session}`; manual reconciliation required",
                     sqlite_msgs.len(),
                     disk_msgs.len()
-                ));
+                )
+                .into());
             }
         };
         if matches!(access, HistoryAccess::Inspect(_)) {
@@ -2171,7 +2266,8 @@ fn load_own_history(
     }
     Err(format!(
         "failed to reconcile legacy session history for `{session}` after concurrent updates"
-    ))
+    )
+    .into())
 }
 
 fn best_effort_write_session_history_mirror(
@@ -2213,12 +2309,15 @@ pub(crate) fn persist_session_history_cas(
     told_version: Option<&str>,
     sink: &dyn TelemetrySink,
     clock: &dyn Clock,
-) -> std::result::Result<u64, String> {
+) -> std::result::Result<u64, SessionHistoryWriteError> {
     let compacted = prepare_media_compacted_history(bundle_root, history, session, sink, clock);
-    let text = serde_json::to_string(compacted.as_ref()).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string(compacted.as_ref())
+        .map_err(|e| SessionHistoryWriteError::Other(e.to_string()))?;
     #[cfg(test)]
     if take_test_fail_next_history_write() {
-        return Err("simulated session history write failure".to_string());
+        return Err(SessionHistoryWriteError::Other(
+            "simulated session history write failure".to_string(),
+        ));
     }
     #[cfg(test)]
     run_test_before_ordinary_history_save(session, expected_generation);
@@ -2239,10 +2338,10 @@ pub(crate) fn persist_session_history_cas(
             .attr("session_id", session)
             .attr("expected_generation", expected_generation),
         );
-        return Err(format!(
+        return Err(SessionHistoryWriteError::Other(format!(
             "stale session history generation {expected_generation} for `{session}`; \
              another writer advanced history concurrently"
-        ));
+        )));
     };
     best_effort_write_session_history_mirror(path, &text, session, sink, clock);
     record_session_id_logged(bundle_root, session, sink, clock);
@@ -3394,6 +3493,7 @@ impl Daemon {
             extra_tools: Vec::new(),
             looks_soon: heart::looks::SOON,
             looks_quick: heart::looks::QUICK,
+            lets_go_after: LETS_GO_AFTER,
             commands_apart: Arc::new(CommandsApart::new(leaving.clone(), stopping.clone())),
             messages_home: ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")),
             wakes: Arc::default(),
@@ -3554,6 +3654,13 @@ impl Daemon {
     /// Waits this long for each read after that, or once they write again.
     pub fn with_quick_looks_waited_for(mut self, quick: std::time::Duration) -> Self {
         self.looks_quick = quick;
+        self
+    }
+
+    /// Lets a chat's turn go on without what is stuck after this long, once there is something for
+    /// it to read, for a caller that holds it up on purpose.
+    pub fn with_stuck_steps_waited_for(mut self, after: std::time::Duration) -> Self {
+        self.lets_go_after = after;
         self
     }
 
@@ -5323,13 +5430,13 @@ impl Daemon {
         #[cfg(windows)]
         self.recheck_foreground()?;
         let commands = self.bundle().root().join("state/foreground");
-        let stopped =
+        let leftovers =
             ouro_sandbox::stop_left_behind(&commands, hands::tools::child_registry::owner_stopped);
-        if stopped > 0 {
+        if leftovers.stopped > 0 {
             let now = self.clock.now_ms();
             self.sink.emit(
                 TelemetryEvent::new("daemon", "left_commands_stopped", Level::Warn, now)
-                    .attr("count", stopped),
+                    .attr("count", leftovers.stopped),
             );
         }
         ouro_sandbox::note_foreground(commands, hands::tools::child_registry::owner());
@@ -5355,6 +5462,7 @@ impl Daemon {
                     .as_ref()
                     .is_none_or(|turns| turns.contains_key(&t.inbound_key));
             let gone = cut_off
+                && !leftovers.blocks(&t.payload["owner"])
                 && (elsewhere(t.machine_id.as_deref()) || owner_stopped(&t.payload["owner"]));
             #[cfg(windows)]
             let gone = gone
@@ -6489,7 +6597,7 @@ impl Daemon {
         // Steps it saved hold their own clock. One with none, and those it starts, were last given a
         // time nobody knows, or none, so they get it at once.
         let clock = self.turn_clock(&req, 0);
-        let own = (base.clone(), clock.clone());
+        let own = (base.clone(), clock.clone(), None);
         let session = left.session.as_str();
         let tools = self.tools_with_subagents(asked, shared, &hooks, own, None, (&cancel, None));
         let stops = self.stops();
@@ -6983,11 +7091,18 @@ impl Daemon {
 
     fn load_history_with_generation(&self, session: &str) -> Result<LoadedHistory> {
         let path = self.history_path(session);
+        #[cfg(test)]
+        if TEST_FAIL_NEXT_HISTORY_READ_BUSY.with(|cell| cell.replace(false)) {
+            return Err(DaemonError::HistoryBusy {
+                path,
+                detail: "database is locked".into(),
+            });
+        }
         if self.state.get().is_some() || ouro_arc::bundle_db_path(self.bundle().root()).exists() {
             let shared = self.ensure_state()?;
             let mut loaded =
                 load_session_history_authoritative(&shared.arc, session, self.bundle().root())
-                    .map_err(|detail| DaemonError::History { path, detail })?;
+                    .map_err(|error| history_load_error(path, error))?;
             resume::hide_refused(&shared.arc, &mut loaded.messages)?;
             declined::mark(&shared.arc, session, &mut loaded.messages)?;
             return Ok(loaded);
@@ -7024,7 +7139,13 @@ impl Daemon {
             self.sink.as_ref(),
             self.clock.as_ref(),
         )
-        .map_err(|detail| DaemonError::History { path, detail })
+        .map_err(|error| match error {
+            SessionHistoryWriteError::Busy(error) => DaemonError::HistorySaveBusy {
+                path,
+                detail: error.to_string(),
+            },
+            SessionHistoryWriteError::Other(detail) => DaemonError::History { path, detail },
+        })
     }
 
     fn save_history_fenced(
@@ -7129,6 +7250,19 @@ impl Daemon {
                 false
             }
         }
+    }
+
+    fn final_save_failed(&self, session: &str, error: &DaemonError) {
+        self.sink.emit(
+            TelemetryEvent::new(
+                "daemon",
+                "history_final_save_failed",
+                Level::Warn,
+                self.clock.now_ms(),
+            )
+            .attr("session_id", session)
+            .attr("error", error.to_string()),
+        );
     }
 
     /// What turn `key` on `session` delivered, read from the saved history.
@@ -7766,6 +7900,11 @@ impl Daemon {
         // Part of the agent's own turns.
         let picture = (!req.trust.is_guest()).then(|| self.social_picture(req, spent));
         if let Some(pieces) = picture.flatten() {
+            let session = self.canonical_session(&req.session);
+            // Without the records nobody can say what is kept, so the picture stays away.
+            let pieces = arc_ref
+                .map(|arc| self.view(req, arc, &session).shown.picture(pieces))
+                .unwrap_or_default();
             let pieces = room_left::redacted(pieces, |text| self.redactor.redact(text));
             can_wait.push(&mut evidence, pieces);
         }
@@ -7814,6 +7953,14 @@ impl Daemon {
                 .filter(|s| !s.is_empty()),
             whole: req.trust == Trust::Family
                 && req.group.as_ref().is_none_or(|g| self.all_family(g)),
+            shown: proprioception::shown::Shown::to(
+                arc,
+                self.bundle().root(),
+                session,
+                req.friend_id.as_deref(),
+                req.group.as_ref(),
+                self.clock.now_ms(),
+            ),
             hours: self.bundle().agent.context.now_board_hours,
             no_calls: proprioception::now_board::no_calls(&self.sense_host),
         }
@@ -7880,6 +8027,14 @@ impl Daemon {
             Arc::clone(&self.clock),
             self.telemetry_sink(),
         )))
+    }
+
+    /// What the running turn `req` hears of its own cost.
+    fn own_cost<'a>(&'a self, req: &'a TurnRequest, arc: &'a ArcStore) -> costs::OwnCost<'a> {
+        let for_owner = !req.trust.is_guest()
+            && !heart::fresh_look::looks_in(&req.session)
+            && req.group.as_ref().is_none_or(|g| self.all_family(g));
+        costs::OwnCost::of_turn(arc, self.clock.as_ref(), &req.session, for_owner)
     }
 
     /// Whether `group` names who is in it and all of them are Family.
@@ -8162,7 +8317,11 @@ impl Daemon {
             ),
         )));
         if req.reply_to.is_some() {
-            cfg.waiting = waiting(req, self.asked_at(req));
+            cfg.waiting =
+                waiting(req, self.asked_at(req)).map(|chat| ouro_core::waiting::Waiting {
+                    lets_go_after: chat.lets_go_after.map(|_| self.lets_go_after),
+                    ..chat
+                });
             if let (Some(waiting), Some(chat)) = (&mut cfg.waiting, rest::Chat::of(self, req)) {
                 let redactor = Arc::clone(&self.redactor);
                 waiting.no_word_yet = Some(ouro_core::waiting::NoWordYet::new(move || {
@@ -8245,6 +8404,32 @@ impl Daemon {
         input.volatile_context = Some(&evidence);
         cfg.system = ouro_mind::assemble(&input).system;
         cfg
+    }
+
+    /// What `first_look` runs with in the turn for `req`, or `None` where it isn't offered: in a chat
+    /// or a call, somebody would wait for it. Like a handed-off job's look, it is shown no board and
+    /// no card.
+    fn first_look_config(
+        &self,
+        req: &TurnRequest,
+        turn: &TurnConfig,
+        now_ms: u64,
+    ) -> Option<TurnConfig> {
+        let sense = turn_sense(req);
+        let offered = heart::fresh_look::offered_in(&req.session)
+            && req.trust > Trust::Stranger
+            && !HANDS_OFF_IN.contains(&sense)
+            && !sense.starts_with("voice")
+            && sense != "subagent";
+        offered.then(|| {
+            let mut bare = TurnRequest::new(&req.session, "");
+            (bare.trust, bare.lane) = (req.trust, req.lane);
+            bare.friend_id.clone_from(&req.friend_id);
+            let evidence = self.volatile_context(&bare, now_ms);
+            let mut cfg = self.subagent_turn_config(&bare, turn, &evidence);
+            cfg.remind = None;
+            cfg
+        })
     }
 
     /// Runs one journaled turn: inbound journal, turn attempt, optional trim, the turn
@@ -8587,11 +8772,36 @@ impl Daemon {
                 }
                 let early = heart::scheduler::is_occurrence(&key)
                     && heart::scheduler::stopped_early(&r.status);
-                if early {
-                    let text = self.redactor.redact(&r.text);
-                    arc.complete_turn_early(&key, &json!({"status": r.status, "text": text}))?;
-                } else {
-                    arc.complete_turn(&key)?;
+                #[cfg(test)]
+                run_test_before_turn_completion(&key);
+                let complete = || {
+                    if early {
+                        let text = self.redactor.redact(&r.text);
+                        arc.complete_turn_early(&key, &json!({"status": r.status, "text": text}))
+                    } else {
+                        arc.complete_turn(&key)
+                    }
+                };
+                match complete() {
+                    Ok(()) => {}
+                    Err(error) if heart::scheduler::is_occurrence(&key) && error.is_busy() => {
+                        if let Err(retry) = complete() {
+                            if !retry.is_busy() {
+                                return Err(retry.into());
+                            }
+                            self.sink.emit(
+                                TelemetryEvent::new(
+                                    "daemon",
+                                    "turn_completion_busy",
+                                    Level::Warn,
+                                    self.clock.now_ms(),
+                                )
+                                .attr("inbound_key", key.as_str())
+                                .attr("error", retry.to_string()),
+                            );
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
                 }
                 // The journal also closes cancelled and timed-out attempts. Only an
                 // actual answer (including rest) settles a fleet warning for other copies.
@@ -8619,6 +8829,17 @@ impl Daemon {
                 if let Ok(history) = self.load_history(&req.session) {
                     let said = resume::said(&history, &key, history.len());
                     self.list_answer(arc, &key, &req.session, &said);
+                }
+                if matches!(&e, DaemonError::HistoryBusy { .. })
+                    && heart::scheduler::is_occurrence(&key)
+                {
+                    if let Err(busy) = arc.defer_waiting_turn(&key, attempt) {
+                        if !busy.is_busy() {
+                            return Err(busy.into());
+                        }
+                        arc.defer_waiting_turn(&key, attempt)?;
+                    }
+                    return Err(e);
                 }
                 // The scheduler tries again as another occurrence, never under this key.
                 let once = heart::scheduler::is_occurrence(&key);
@@ -9165,7 +9386,17 @@ impl Daemon {
                     let tools = receipts::ran(resume::own(&history, key));
                     self.steering.note_ran(&req.session, cancel, tools);
                 }
-                self.save_history_cas(&req.session, &history, loaded.generation, None)?;
+                // The answer is in the saved history already.
+                match self.save_history_cas(&req.session, &history, loaded.generation, None) {
+                    Err(error @ DaemonError::HistorySaveBusy { .. })
+                        if heart::scheduler::is_occurrence(key) =>
+                    {
+                        self.final_save_failed(&req.session, &error);
+                    }
+                    saved => {
+                        saved?;
+                    }
+                }
                 preparation.discard();
                 let mut done = report(key, "completed", &text);
                 done.delivered = resume::delivered(&history, key);
@@ -9393,6 +9624,7 @@ impl Daemon {
                             (
                                 self.subagent_turn_config(req, &cfg, &evidence),
                                 self.turn_clock(req, shown_ms),
+                                self.first_look_config(req, &cfg, shown_ms),
                             ),
                             child_model,
                             (&cancel, cfg.on_backup.clone()),
@@ -9776,6 +10008,7 @@ impl Daemon {
         }
         preparation.next(Phase::Context);
         note_ran(&history);
+        let checkpointed = RefCell::new(None);
         let before = kept.len() + trim.messages_dropped;
         let on_disk = Cell::new(chat_history::OnDisk {
             dropped: 0,
@@ -9793,6 +10026,7 @@ impl Daemon {
                 .and_then(|claim| claim.for_save(&mut saved, key, answered));
             looped.keep_untold(history, turn_opening(&mut saved, key));
             if self.checkpoint_history(&req.session, &saved, &history_gen, told) {
+                *checkpointed.borrow_mut() = Some(saved);
                 on_disk.set(chat_history::OnDisk {
                     dropped,
                     end: before + history.len(),
@@ -9805,6 +10039,8 @@ impl Daemon {
                 if answered {
                     version_claim = None;
                 }
+                #[cfg(test)]
+                run_test_after_history_checkpoint(&req.session);
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
                 let stepped = answered && !since.last().is_some_and(Message::has_tool_use);
                 if stepped {
@@ -9868,8 +10104,12 @@ impl Daemon {
             req.trust,
             &cancel,
         );
+        let mut cost = self.own_cost(req, &shared.arc);
         let mut opening = true;
         let mut news = |history: &[Message], step: &mut NewsStep| {
+            if first_look {
+                return Ok(cost.news().into_iter().collect());
+            }
             if apart {
                 return Ok(Vec::new());
             }
@@ -9887,6 +10127,7 @@ impl Daemon {
             news.extend(jobs);
             news.extend(related.into_iter().flatten());
             news.extend(own_jobs.news(history));
+            news.extend(cost.news());
             news.extend(picks.as_ref().and_then(|applies| {
                 applies.after_step(&shared.picker, history, &offered_names, &cancel)
             }));
@@ -10024,13 +10265,28 @@ impl Daemon {
                 since.iter().any(|m| m.role == Role::Assistant),
             )
         });
-        let new_gen = self
-            .save_history_cas(&req.session, &saved, history_gen.get(), told)
-            .inspect_err(|_| {
+        #[cfg(test)]
+        run_test_before_final_history_save(&req.session);
+        match self.save_history_cas(&req.session, &saved, history_gen.get(), told) {
+            Ok(new_gen) => history_gen.set(new_gen),
+            Err(error)
+                if heart::scheduler::is_occurrence(key)
+                    && matches!(outcome, TurnOutcome::Completed { .. })
+                    && (rest.decision(&hooks).is_some()
+                        || checkpointed.borrow().as_ref() == Some(&saved)
+                            && !matches!(&error, DaemonError::History { detail, .. }
+                                if detail.starts_with("stale session history generation "))) =>
+            {
                 let turn = history.get(own - trim.messages_dropped..);
                 self.keep_unsaved(&shared.arc, req, turn.unwrap_or_default());
-            })?;
-        history_gen.set(new_gen);
+                self.final_save_failed(&req.session, &error);
+            }
+            Err(error) => {
+                let turn = history.get(own - trim.messages_dropped..);
+                self.keep_unsaved(&shared.arc, req, turn.unwrap_or_default());
+                return Err(error);
+            }
+        }
         if show_failed && let TurnOutcome::AwaitingApproval(cp) = &outcome {
             shared.arc.hold_failed_turns(key, &cp.id)?;
         }
@@ -10180,6 +10436,7 @@ impl Daemon {
             asked: asked.into(),
             place: cfg.chat.clone(),
             one_waits: cfg.waiting.as_ref().is_some_and(|w| w.who.is_some()),
+            lets_go_after: cfg.waiting.as_ref().and_then(|w| w.lets_go_after),
         };
         Arc::new(heart::looks::Looks::new(
             tools,
@@ -10312,7 +10569,7 @@ impl Daemon {
         asked: AskedBy,
         shared: &Arc<SharedState>,
         hooks: &Arc<Hooks>,
-        (cfg_preview, turn_clock): (TurnConfig, ouro_core::TurnClock),
+        (cfg_preview, turn_clock, look): (TurnConfig, ouro_core::TurnClock, Option<TurnConfig>),
         child_model: Option<Arc<dyn ModelExecutor>>,
         (turn, on_backup): (&CancelToken, Option<ouro_core::BackupTeller>),
     ) -> Arc<dyn ToolExecutor> {
@@ -10344,10 +10601,18 @@ impl Daemon {
         let Some(model) = child_model else {
             return base;
         };
-        let hooks = Arc::clone(hooks);
-        let (cfg, tools) = ((cfg_preview, turn_clock), Arc::clone(&base));
-        let spawner = self.spawner(shared, hooks, cfg, model, tools, (asked, Some(turn)));
-        with_subagents(base, Arc::new(spawner))
+        let starts = |cfg: TurnConfig| {
+            let (hooks, cfg) = (Arc::clone(hooks), (cfg, turn_clock.clone()));
+            let (model, tools) = (Arc::clone(&model), Arc::clone(&base));
+            let whose = (asked.clone(), Some(turn));
+            let spawner = self.spawner(shared, hooks, cfg, model, tools, whose);
+            with_subagents(Arc::clone(&base), Arc::new(spawner))
+        };
+        let tools = starts(cfg_preview);
+        match look {
+            Some(look) => Arc::new(heart::fresh_look::FirstLook::new(tools, starts(look), base)),
+            None => tools,
+        }
     }
 
     /// What starts sub-agents for a turn with `cfg`, which run on `model` with `tools`. They stand
@@ -10695,6 +10960,7 @@ impl Daemon {
             (
                 self.subagent_turn_config(req, &cfg, &evidence),
                 self.turn_clock(req, evidence_ms),
+                self.first_look_config(req, &cfg, evidence_ms),
             ),
             child_model.filter(|_| !in_chat && !first_look),
             (mailbox.cancel_token(), cfg.on_backup.clone()),
@@ -10961,9 +11227,10 @@ impl Daemon {
         let offered_names: Vec<String> = (offered_tools(active_tools.as_ref(), cfg.trust).iter())
             .map(|tool| tool.name.clone())
             .collect();
+        let mut cost = self.own_cost(req, &shared.arc);
         let mut news = |history: &[Message], step: &mut NewsStep| {
             if first_look {
-                return Ok(Vec::new());
+                return Ok(cost.news().into_iter().collect());
             }
             let mut news = waiting(history)?;
             let said = view.news(self.clock.now_ms());
@@ -10973,6 +11240,7 @@ impl Daemon {
                 applies.after_step(&shared.picker, history, &offered_names, &cancel)
             }));
             news.extend(own_jobs.news(history));
+            news.extend(cost.news());
             news.extend(said.map(|text| self.redactor.redact(&text)));
             news.extend(self.news_clock(step, from_peer));
             news.extend(
@@ -11671,6 +11939,68 @@ mod approval_durability_tests {
         }
     }
 
+    /// A chat's turn can ask for its answer and for a first word at once, and both are refused.
+    #[test]
+    fn both_requests_of_a_turn_notice_a_new_sign_in() {
+        struct Refuses;
+        impl ModelExecutor for Refuses {
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                _: &CancelToken,
+            ) -> std::result::Result<ModelStream, ModelError> {
+                Err(ModelError::SignInRefused {
+                    provider: None,
+                    why: "revoked".into(),
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(make_test_bundle(dir.path())).unwrap();
+        daemon.serves.store(true, Ordering::SeqCst);
+        let lane = LaneName::Outward;
+        let waits = WaitsForSignIn::new(
+            &Refuses as &dyn ModelExecutor,
+            "m",
+            lane,
+            daemon.sign_ins(),
+            None,
+        );
+        let request = ModelRequest::new("outward", "m", vec![Message::user_text("hi")]);
+        let turn = CancelToken::new();
+        let refused = || {
+            let events = daemon.telemetry();
+            events
+                .iter()
+                .filter(|e| e.name == "sign_in_refused")
+                .count()
+        };
+        std::thread::scope(|s| {
+            let asked = [(); 2].map(|()| s.spawn(|| waits.complete(&request, &turn).is_ok()));
+            let patience = std::time::Duration::from_secs(20);
+            let soon = |done: &dyn Fn() -> bool| {
+                let until = std::time::Instant::now() + patience;
+                while !done() && std::time::Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                done()
+            };
+            let both_wait = soon(&|| refused() == 2);
+            {
+                let mut lanes = daemon.live_lanes.lock().unwrap();
+                let works = SuspendThenOutageModel {
+                    outage: AtomicBool::new(false),
+                };
+                *lanes = Arc::new(lanes.on_outward(Arc::new(works)));
+            }
+            let both_answer = soon(&|| asked.iter().all(|request| request.is_finished()));
+            turn.cancel();
+            assert!(both_wait);
+            assert!(both_answer, "one still waits for a sign-in it already has");
+            assert!(asked.into_iter().all(|request| request.join().unwrap()));
+        });
+    }
+
     #[test]
     fn a_later_turn_parses_only_the_cards_that_changed() {
         let dir = tempfile::tempdir().unwrap();
@@ -12151,6 +12481,48 @@ mod approval_durability_tests {
                 .len(),
             1
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_identity_unresolved_command_blocks_its_turn_until_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let daemon = Daemon::open(&root).unwrap();
+        let store = daemon.arc_store().unwrap();
+        let mut request = TurnRequest::new("desk", "synthetic");
+        request.inbound_key = Some("identity-replay".into());
+        let mut payload = json!(request);
+        let owner = json!({"boot": "synthetic-prior-owner"});
+        payload["owner"] = owner.clone();
+        store
+            .record_inbound(
+                &InboundEvent {
+                    transport: "cli",
+                    idempotency_key: "identity-replay",
+                    payload: &payload,
+                },
+                1,
+            )
+            .unwrap();
+        store.begin_turn("identity-replay", 3, 1).unwrap();
+        let commands = root.join("state/foreground");
+        std::fs::create_dir_all(&commands).unwrap();
+        let command = commands.join("synthetic.json");
+        std::fs::write(
+            &command,
+            json!({
+                "owner": owner, "pid": null, "start": 42, "container": null,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(daemon.recover_turns(|_| true).unwrap().is_empty());
+        assert!(daemon.has_turns_in_doubt());
+        // Only this test's own unresolved record is removed; no process was inspected/signalled.
+        std::fs::remove_file(&command).unwrap();
+        assert_eq!(daemon.recover_turns(|_| true).unwrap().len(), 1);
+        assert!(!daemon.has_turns_in_doubt());
     }
 
     #[cfg(windows)]

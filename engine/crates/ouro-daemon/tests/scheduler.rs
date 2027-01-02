@@ -4217,6 +4217,31 @@ mod things_somebody_goes_on_using {
     }
 
     #[test]
+    fn a_new_next_step_on_the_card_leaves_its_check_as_it_was() {
+        let desk = Desk::new();
+        // Desk puts the line at the end of a card, here inside the section.
+        let card = |next: &str| {
+            let section = format!("{DAILY}**Next step:** {next}\nand tell Nora.\n\n");
+            desk.card(LIVE, "done", "delivered", &section);
+        };
+        card("None");
+        desk.checks_in(HOUR);
+        let check = desk.running();
+        assert_eq!(check.len(), 1);
+        for next in ["Put the times right", "Ask the harbour", "None"] {
+            card(next);
+            assert_eq!(desk.checks_in(DAY), 1, "{next}");
+            assert_eq!(desk.running(), check, "{next}");
+        }
+        let prompt = desk.prompts().pop().unwrap();
+        assert!(!prompt.contains("Next step:"), "{prompt}");
+        let arc = desk.daemon.arc_store().unwrap();
+        arc.cancel_scheduled_task(&check[0]).unwrap();
+        card("Ask the harbour again");
+        assert_eq!(desk.checks_in(2 * DAY), 0);
+    }
+
+    #[test]
     fn a_check_ends_with_its_section_or_card_and_starts_again_with_it() {
         let desk = Desk::new();
         for (status, section) in [("done", ""), ("cancelled", DAILY)] {
@@ -4300,6 +4325,7 @@ mod things_somebody_goes_on_using {
             ("Every: 2027-01-05T10:00Z", 2, true),
             ("Every: 0 0 30 2 *", 2, true),
             ("How often: 2h", 2, true),
+            ("**Next step:** None\n**Every:** 12h", 4, false),
         ] {
             let desk = Desk::new();
             let section = DAILY.replace("Every: 1d", every);

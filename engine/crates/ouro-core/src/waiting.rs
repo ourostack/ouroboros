@@ -166,6 +166,9 @@ pub struct Waiting {
     /// How long after it is asked for that word may still begin. One later than that is dropped, and
     /// the turn goes straight on to its answer. `None` waits for it.
     pub word_late: Option<Duration>,
+    /// How long a model request may say nothing, or a tool call go on, before the turn goes on
+    /// without it once there is something it hasn't read. `None` waits to the end.
+    pub lets_go_after: Option<Duration>,
 }
 
 /// How long the person has waited, and when the agent last wrote to them. Kept with the turn's
@@ -510,6 +513,7 @@ mod tests {
             wrote: false,
             word_within: None,
             word_late: None,
+            lets_go_after: None,
         }
     }
 

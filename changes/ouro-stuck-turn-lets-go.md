@@ -1,0 +1,3 @@
+When your agent gets stuck in the middle of answering you, a message you send after that, or an answer another of its sessions has for you, no longer waits for the stuck part to end. Once nothing has come from the model, or a lookup has run, for about 30 seconds, your agent goes on without it, reads what came in and answers. This also holds when it had already said "on it". A model that answers very late can no longer give you a second answer in other words.
+
+A call to a connected tool that hangs is left to run, and isn't made a second time. Your agent hears how it ended and tells you if it matters.
