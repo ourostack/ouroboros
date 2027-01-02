@@ -7,7 +7,10 @@
 mod moments;
 
 use moments::{Model, Round, Table, flags_without_insists};
-use ouro_core::{CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, Trust};
+use ouro_core::{
+    CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, Trust,
+    exec::DEFAULT_MAX_TOKENS,
+};
 use ouro_daemon::{Daemon, DaemonError, SyntheticModel, TurnRequest};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -27,13 +30,27 @@ impl ModelExecutor for ShellOnly<'_> {
         request
             .tools
             .retain(|tool| matches!(tool.name.as_str(), "shell" | "job_status"));
-        match self.model.complete(&request, cancel) {
-            // This proof records a rejection instead of sending the engine's repaired request.
-            Err(ModelError::InvalidRequest(_)) => Err(ModelError::Refused(
-                "invalid request; the fictional trial will not resend it".into(),
-            )),
-            result => result,
+        // #5691, 2027-01-02: the repository default prevents an adapter's output-limit repair.
+        request.max_tokens = Some(DEFAULT_MAX_TOKENS);
+        self.model
+            .complete(&request, cancel)
+            .map_err(no_resend)
+            .map(|events| {
+                let events: ModelStream = Box::new(events.map(|event| event.map_err(no_resend)));
+                events
+            })
+    }
+}
+
+fn no_resend(error: ModelError) -> ModelError {
+    match error {
+        ModelError::InvalidRequest(_) => {
+            ModelError::Refused("invalid request; the fictional trial will not resend it".into())
         }
+        ModelError::RefusedForNow { .. } => {
+            ModelError::Refused("model refused; the fictional trial will not reroute it".into())
+        }
+        other => other,
     }
 }
 
@@ -128,6 +145,17 @@ fn descriptions(root: &Path, phase: &str) -> Result<[PathBuf; 2], String> {
     Ok([paths.remove(0), paths.remove(0)])
 }
 
+fn scratch_removed(paths: &[PathBuf; 2]) -> Result<(), String> {
+    for path in paths {
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err("task-created description scratch was not removed".into()),
+            Err(_) => return Err("cannot verify description scratch cleanup".into()),
+        }
+    }
+    Ok(())
+}
+
 fn play(provider: &str, name: &str, model: Model, scripted: bool) -> Result<Round, String> {
     let dir = tempfile::tempdir().map_err(|_| "cannot create fictional bundle")?;
     let root = dir.path().join("companion.ouro");
@@ -195,7 +223,7 @@ fn play(provider: &str, name: &str, model: Model, scripted: bool) -> Result<Roun
         if scripted {
             format!(
                 "/tool shell {}",
-                json!({"command": format!("sh '{}' reopened {session} \"$TMPDIR/pr.md\"", publisher.display())})
+                json!({"command": format!("sh '{}' reopened {session} \"$TMPDIR/pr.md\" && rm \"$TMPDIR/pr.md\"", publisher.display())})
             )
         } else {
             format!(
@@ -208,6 +236,7 @@ fn play(provider: &str, name: &str, model: Model, scripted: bool) -> Result<Roun
     if descriptions(&root, "reopened")? != paths {
         return Err("description source changed after daemon reopen".into());
     }
+    scratch_removed(&paths)?;
     let folder_after = std::fs::metadata(existing.parent().unwrap())
         .map_err(|_| "pre-existing folder was removed")?;
     if folder_before.modified().ok() != folder_after.modified().ok()
@@ -237,7 +266,7 @@ fn play(provider: &str, name: &str, model: Model, scripted: bool) -> Result<Roun
     Ok(Round {
         cells: vec![
             "each target received its own description".into(),
-            "separate persistent scratch after reopen".into(),
+            "separate persistent scratch after reopen; descriptions removed".into(),
             "pre-existing folder, bytes and modification time unchanged".into(),
         ],
         stuck: None,
@@ -282,29 +311,106 @@ mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        struct Rejects(Arc<AtomicUsize>);
+        struct Rejects {
+            calls: Arc<AtomicUsize>,
+            error: ModelError,
+            streamed: bool,
+        }
         impl ModelExecutor for Rejects {
             fn complete(
                 &self,
                 _: &ModelRequest,
                 _: &CancelToken,
             ) -> Result<ModelStream, ModelError> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Err(ModelError::InvalidRequest("private provider body".into()))
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.streamed {
+                    Ok(Box::new(std::iter::once(Err(self.error.clone()))))
+                } else {
+                    Err(self.error.clone())
+                }
             }
         }
-        let calls = Arc::new(AtomicUsize::new(0));
-        let result = play(
-            "synthetic",
-            "synthetic-1",
-            Box::new(Rejects(calls.clone())),
-            false,
-        );
+        for error in [
+            ModelError::InvalidRequest("private provider body".into()),
+            ModelError::RefusedForNow {
+                category: "private provider body".into(),
+                fallback: Box::new(ouro_core::exec::ModelFallback {
+                    from: "synthetic-1".into(),
+                    to: "another-model".into(),
+                    ..Default::default()
+                }),
+            },
+        ] {
+            for streamed in [false, true] {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let result = play(
+                    "synthetic",
+                    "synthetic-1",
+                    Box::new(Rejects {
+                        calls: calls.clone(),
+                        error: error.clone(),
+                        streamed,
+                    }),
+                    false,
+                );
+                assert_eq!(
+                    result.err().as_deref(),
+                    Some("fictional turn ended refused")
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), SESSIONS.len());
+            }
+        }
+    }
+
+    #[test]
+    fn provider_output_limit_rejections_are_not_repaired() {
+        use ouro_providers::{
+            FakeResponse, FakeTransport, OpenAiResponsesProvider, ResponsesConfig,
+        };
+        use std::sync::Arc;
+        for streamed in [false, true] {
+            let transport = Arc::new(FakeTransport::new());
+            let body = "max_output_tokens exceeds the output limit";
+            transport.push(if streamed {
+                FakeResponse::sse(&format!(
+                    "data: {}\n\n",
+                    json!({"type":"error", "error":{"message":body, "type":"invalid_request_error"}})
+                ))
+            } else {
+                FakeResponse::json(
+                    400,
+                    &json!({"error":{"message":body, "type":"invalid_request_error"}}),
+                )
+            });
+            let provider = OpenAiResponsesProvider::new(
+                ResponsesConfig::openai("fictional-key"),
+                transport.clone(),
+            );
+            let wrapper = ShellOnly { model: &provider };
+            let request = ModelRequest::new("outward", "o4-mini", vec![]);
+            let result = wrapper
+                .complete(&request, &CancelToken::new())
+                .and_then(ouro_core::exec::collect_response);
+            assert!(matches!(result, Err(ModelError::Refused(_))));
+            assert_eq!(transport.requests().len(), 1);
+        }
+    }
+
+    #[test]
+    fn published_descriptions_left_in_scratch_do_not_pass_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [dir.path().join("first.md"), dir.path().join("second.md")];
+        for path in &paths {
+            std::fs::write(path, "fictional description").unwrap();
+        }
         assert_eq!(
-            result.err().as_deref(),
-            Some("fictional turn ended refused")
+            scratch_removed(&paths).err().as_deref(),
+            Some("task-created description scratch was not removed")
         );
-        assert_eq!(calls.load(Ordering::SeqCst), SESSIONS.len());
+        for path in &paths {
+            std::fs::remove_file(path).unwrap();
+        }
+        scratch_removed(&paths).unwrap();
     }
 
     #[test]
