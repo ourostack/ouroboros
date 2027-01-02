@@ -3025,25 +3025,35 @@ mod tests {
             json!({"area": "daemon", "ok": true, "says": "", "unread": true, "unasked": ["turns"]}),
         ];
         let mut seen = Doctor::default();
-        assert_eq!(turned_red(&mut seen, &red, 0).len(), 1);
-        assert!(turned_red(&mut seen, &down, 0).is_empty());
+        assert_eq!(turned_red(&mut seen, &red, &Value::Null, 0).len(), 1);
+        assert!(turned_red(&mut seen, &down, &Value::Null, 1).is_empty());
         assert!(
-            turned_red(&mut seen, &red, 0).is_empty(),
+            turned_red(&mut seen, &red, &Value::Null, 2).is_empty(),
             "it never cleared"
         );
-        turned_red(&mut seen, &[], 0);
-        assert_eq!(turned_red(&mut seen, &red, 0).len(), 1, "it had cleared");
+        turned_red(&mut seen, &[], &Value::Null, 3);
+        let stable = STAYS_GREEN.as_millis() as u64;
+        assert_eq!(
+            turned_red(&mut seen, &red, &Value::Null, 3 + stable).len(),
+            1,
+            "it had cleared"
+        );
 
         // Only the problem it names, when it names one.
+        let mut seen = Doctor::default();
         let red = ["refused", "ends"]
             .map(|problem| json!({"area": "copilot", "ok": false, "says": "", "problem": problem}));
         let down = [
             json!({"area": "daemon", "ok": true, "says": "", "unread": true,
             "unasked": ["copilot: refused"]}),
         ];
-        assert_eq!(turned_red(&mut seen, &red, 0).len(), 2);
-        turned_red(&mut seen, &down, 0);
-        assert_eq!(turned_red(&mut seen, &red, 0).len(), 1, "only `ends` had");
+        assert_eq!(turned_red(&mut seen, &red, &Value::Null, 0).len(), 2);
+        turned_red(&mut seen, &down, &Value::Null, 1);
+        assert_eq!(
+            turned_red(&mut seen, &red, &Value::Null, 1 + stable).len(),
+            1,
+            "only `ends` had"
+        );
     }
 
     #[test]

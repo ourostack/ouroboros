@@ -2240,7 +2240,7 @@ mod tests {
         let green = read(json!({"mcp": {"servers": [
             {"name": "web", "status": "connected"}
         ]}}));
-        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
         assert_eq!(runs.sent.borrow().len(), 1);
         assert!(
             runs.sent.borrow()[0].contains("cleared"),
