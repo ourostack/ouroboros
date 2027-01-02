@@ -372,6 +372,8 @@ impl crate::Daemon {
             session: "",
             friend_id: None,
             whole: true,
+            // It only finds which cards are busy; nobody is shown its words.
+            shown: Default::default(),
             hours: 0,
             no_calls: None,
         };
