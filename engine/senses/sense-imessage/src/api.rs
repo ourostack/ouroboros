@@ -53,6 +53,8 @@ const OWN_HANDLES_LIMIT: Duration = Duration::from_secs(2);
 /// 5 s: Ouroboros 2026-12-31, #3899, as long as a turn waits to hear what the chat shows, since the
 /// answer waits behind this read; guess, not measured.
 const SENT_AFTER_LIMIT: Duration = Duration::from_secs(5);
+// 5: agent 2027-01-02, #6455, a thousand rows since one message; guess, not measured.
+const SENT_AFTER_PAGES: usize = 5;
 /// 15 s: Claude 12-24, so a BlueBubbles still starting is soon asked again; guess, not measured.
 const OWN_HANDLES_RETRY_MS: u64 = 15 * 1000;
 /// 5 min: Claude 12-24, as long as a chat's members are kept; guess, not measured.
@@ -974,16 +976,44 @@ impl BlueBubblesApi {
     }
 
     /// The words of each message sent from this account to the chat after `after_ms`, by any of its
-    /// machines, oldest first (`GET api/v1/chat/<guid>/message`).
+    /// machines, oldest first (`GET api/v1/chat/<guid>/message`). An error when not every row
+    /// since then could be read: the oldest would be missing, and a chat that seems to show nothing
+    /// gets the same message twice.
     pub fn sent_after(&self, chat_guid: &str, after_ms: u64) -> Result<Vec<String>, RpcError> {
         let path = format!("api/v1/chat/{}/message", encode_segment(chat_guid));
-        let url = format!(
-            "{}&after={after_ms}&sort=DESC&limit=50",
-            self.endpoint(&path)?
-        );
-        let body = self.get_json(&path, &url, Some(SENT_AFTER_LIMIT.min(self.timeout)))?;
+        let (base, began) = (self.endpoint(&path)?, std::time::Instant::now());
+        let mut rows: Vec<Value> = Vec::new();
+        for page in 0.. {
+            let left = SENT_AFTER_LIMIT
+                .min(self.timeout)
+                .saturating_sub(began.elapsed());
+            if page == SENT_AFTER_PAGES || left.is_zero() {
+                return Err(RpcError::new(
+                    code::UNCONFIRMED,
+                    "incomplete iMessage history",
+                ));
+            }
+            let url = format!(
+                "{base}&after={after_ms}&sort=DESC&limit={ROWS_PER_READ}&offset={}",
+                page * ROWS_PER_READ
+            );
+            let mut body = self.get_json(&path, &url, Some(left))?;
+            let Value::Array(found) = body["data"].take() else {
+                break;
+            };
+            let full = found.len() >= ROWS_PER_READ;
+            // A message that came meanwhile moves rows onto the next page, where they come again.
+            for row in found {
+                if row["guid"].is_null() || rows.iter().all(|r| r["guid"] != row["guid"]) {
+                    rows.push(row);
+                }
+            }
+            if !full {
+                break;
+            }
+        }
         // A tapback names the message it is on: it is no answer. Nor is one that never went out.
-        let sent = body["data"].as_array().into_iter().flatten().filter(|m| {
+        let sent = rows.iter().filter(|m| {
             m["isFromMe"] == true
                 && m["associatedMessageGuid"].is_null()
                 && m["dateCreated"].as_u64().is_some_and(|at| at > after_ms)

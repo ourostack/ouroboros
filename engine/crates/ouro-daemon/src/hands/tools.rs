@@ -1582,7 +1582,7 @@ impl DaemonTools {
         copies: &Copies,
         ctx: &ToolContext,
         to: &Destination<'_>,
-        said: &str,
+        (text, said): (&str, &str),
         this: &str,
         left: impl FnOnce(bool) -> Result<bool, String>,
     ) -> Result<(), String> {
@@ -1594,21 +1594,17 @@ impl DaemonTools {
         if left(there.keys.iter().any(|key| key == this))? {
             return Ok(());
         }
-        let place = format!("copy\0{}\0", sent_content(to, ""));
         {
             let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
-            // The same message again, or with words added such as that it may be a repeat.
-            let again = told.iter().any(|((from, message), known)| {
-                let held = message.strip_prefix(&place);
-                from == session
-                    && held.is_some_and(|held| said.contains(held))
+            let again = told.iter().any(|(call, known)| {
+                held_as(call, session, to, text, said)
                     && there.keys.iter().all(|key| known.contains(key))
             });
             if again {
                 return Ok(());
             }
-            let call = (session.to_string(), format!("{place}{said}"));
-            told.insert(call, there.keys.clone());
+            let held = format!("{}{}", held_at(to, text, said), text.trim());
+            told.insert((session.to_string(), held), there.keys.clone());
         }
         let shown = there.unsure_since.and_then(|since| {
             let since = since.saturating_sub(CLOCKS_APART);
@@ -1703,7 +1699,7 @@ impl DaemonTools {
                         // A copy whose turn this one took over may have left this same call.
                         let (session, key) = (&ctx.session_id, &idempotency_key);
                         let left = |this| copies.was_left(session, key, &input, this, cancel);
-                        self.not_sent_by_a_copy(copies, ctx, &to, &said, key, left)?;
+                        self.not_sent_by_a_copy(copies, ctx, &to, (text, &said), key, left)?;
                     }
                     let from = &ctx.session_id;
                     again |= copies.may_be_out(from, &idempotency_key, &input);
@@ -1828,7 +1824,7 @@ impl DaemonTools {
         let copies = told;
         if let Some(copies) = copies.filter(|_| !tried) {
             let key = &idempotency_key;
-            self.not_sent_by_a_copy(copies, ctx, &to, &said, key, |_| Ok(false))?;
+            self.not_sent_by_a_copy(copies, ctx, &to, (text, &said), key, |_| Ok(false))?;
         }
         {
             let content = sent_content(&to, text);
@@ -1857,9 +1853,8 @@ impl DaemonTools {
         if let Some(copies) = copies {
             still_stands(copies, ctx, &idempotency_key, again, cancel)?;
             // Only now, so a warning doesn't have the same send pointed out twice.
-            let pointed_out = format!("copy\0{}\0{said}", sent_content(&to, text));
             let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
-            told.remove(&(ctx.session_id.clone(), pointed_out));
+            told.retain(|call, _| !held_as(call, &ctx.session_id, &to, text, &said));
         }
         if let Some(asked) = to_job {
             let handed = host.put_in_chat(
@@ -3639,6 +3634,26 @@ pub(crate) fn sent_whole(text: &str, files: &[Value]) -> String {
         let word = |name: &str| file[name].as_str().unwrap_or_default();
         said + &sent_file(word("handle"), word("name"))
     })
+}
+
+/// Where a message held for what another copy sent is noted, before its words: the chat, and the
+/// files it has, which `said` ([`sent_whole`]) has after its `text`.
+fn held_at(to: &Destination<'_>, text: &str, said: &str) -> String {
+    let files = said.strip_prefix(text.trim()).unwrap_or_default();
+    format!("copy\0{}{files}\0\0", sent_content(to, ""))
+}
+
+/// Whether `call` is this message, held before: in the same words, or with some added, such as that
+/// it may be a repeat.
+fn held_as(
+    (from, held): &(String, String),
+    session: &str,
+    to: &Destination<'_>,
+    text: &str,
+    said: &str,
+) -> bool {
+    let words = held.strip_prefix(&held_at(to, text, said));
+    from == session && words.is_some_and(|words| text.contains(words))
 }
 
 /// Whether this machine's iMessage sense can look in Find My.
