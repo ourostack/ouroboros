@@ -1,0 +1,1 @@
+When somebody pastes a key in an ordinary message while your agent checks whether your yes still holds, the yes now counts. Before, your agent said it hadn't seen everything that was written and asked you again.
