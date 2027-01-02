@@ -350,6 +350,246 @@ fn a_later_turn_cancels_the_child_an_earlier_turn_started() {
     assert_eq!(finished["result"]["status"], "cancelled");
 }
 
+struct SteppedChild {
+    gate: Arc<Gate>,
+    waiting: AtomicBool,
+    saw_note: AtomicBool,
+}
+
+impl ModelExecutor for SteppedChild {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let child = request.messages.iter().any(|m| m.text() == "SHORT STEPS");
+        if !child
+            && request
+                .messages
+                .iter()
+                .any(|m| m.text().starts_with("/tool "))
+        {
+            return GatedModel(Arc::clone(&self.gate)).complete(request, cancel);
+        }
+        let results: Vec<_> = request
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                    ..
+                } => Some(json!({"id": tool_use_id, "content": content, "is_error": is_error})),
+                _ => None,
+            })
+            .collect();
+        let call = |id: &str, tool: &str, input: Value| -> ModelStream {
+            Box::new(
+                vec![
+                    Ok(ModelEvent::Block(ContentBlock::tool_use(id, tool, input))),
+                    Ok(ModelEvent::Stop(StopReason::ToolUse)),
+                ]
+                .into_iter(),
+            )
+        };
+        if child {
+            if results.len() == 1 {
+                self.gate.hold(cancel)?;
+            }
+            return Ok(if results.len() < 3 {
+                let n = results.len() + 1;
+                call(
+                    &format!("step-{n}"),
+                    "shell",
+                    json!({"command": format!("echo synthetic-step-{n}")}),
+                )
+            } else {
+                reply(serde_json::to_string(&results).unwrap())
+            });
+        }
+        if request.messages.iter().any(|m| {
+            let text = m.text();
+            text.contains("PARENT NOTE") || text.contains("was cancelled. Stop now")
+        }) {
+            self.saw_note.store(true, Ordering::SeqCst);
+        }
+        let spawned = results.iter().find_map(|r| {
+            let value: Value = serde_json::from_str(r["content"].as_str()?).ok()?;
+            value.get("id")?.as_str().map(str::to_string)
+        });
+        let Some(id) = spawned else {
+            return Ok(call(
+                "spawn",
+                "subagent_spawn",
+                json!({"task": "SHORT STEPS", "allowed_tools": ["shell"]}),
+            ));
+        };
+        if let Some(result) = results.iter().rev().find_map(|r| {
+            let value: Value = serde_json::from_str(r["content"].as_str()?).ok()?;
+            value["status"]
+                .as_str()
+                .is_some_and(|status| status != "running")
+                .then_some(value)
+        }) {
+            return Ok(reply(result.to_string()));
+        }
+        self.waiting.store(true, Ordering::SeqCst);
+        Ok(call(
+            &format!("wait-{}", results.len()),
+            "subagent_wait",
+            json!({"id": id, "timeout_ms": WAIT.as_secs() * 1000}),
+        ))
+    }
+}
+
+fn parent_note_during_child_steps(tool: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Arc::new(Daemon::open(synthetic_bundle(dir.path())).unwrap());
+    let (_, synthetic) = gated_model();
+    let job = call(
+        &daemon,
+        &synthetic,
+        "origin",
+        "hand_off",
+        json!({
+            "job": "Run short steps.",
+            "done_when": "All three steps finished.",
+            "words": "Run short steps."
+        }),
+    );
+    let id = job["handed_off"][0]
+        .as_str()
+        .unwrap_or_else(|| panic!("{job}"));
+    let session = format!("scheduled:{id}");
+    let gate = Arc::new(Gate::default());
+    let model = Arc::new(SteppedChild {
+        gate: Arc::clone(&gate),
+        waiting: AtomicBool::new(false),
+        saw_note: AtomicBool::new(false),
+    });
+    std::thread::scope(|scope| {
+        let parent = scope.spawn(|| {
+            let mut req = TurnRequest::new(&session, "PARENT");
+            req.trust = Trust::Family;
+            daemon.run_turn_arc(&req, model.clone()).unwrap()
+        });
+        crate::patience::until("the child finished its first short shell step", || {
+            gate.state.lock().unwrap().holding == 1
+        });
+        crate::patience::until("the parent is waiting for its child", || {
+            model.waiting.load(Ordering::SeqCst)
+        });
+        let input = match tool {
+            "steer_session" => json!({"session": session, "guidance": "PARENT NOTE"}),
+            "hand_off" => json!({"id": id, "say": "PARENT NOTE"}),
+            "cancel_scheduled_task" => json!({"id": id}),
+            _ => unreachable!(),
+        };
+        let mut req = TurnRequest::new("origin", &format!("/tool {tool} {input}"));
+        req.trust = Trust::Family;
+        let injected = daemon.run_turn_arc(&req, synthetic.clone()).unwrap();
+        assert_eq!(injected.status, "completed", "{injected:?}");
+        gate.open();
+        let report = parent.join().unwrap();
+        assert_eq!(report.status, "completed", "{report:?}");
+        assert!(model.saw_note.load(Ordering::SeqCst), "{report:?}");
+        let result: Value = serde_json::from_str(&report.text).unwrap();
+        assert_eq!(result["status"], "completed", "{result}");
+        let steps: Vec<Value> = serde_json::from_str(result["summary"].as_str().unwrap()).unwrap();
+        assert_eq!(steps.len(), 3, "{steps:?}");
+        for (i, step) in steps.iter().enumerate() {
+            let n = i + 1;
+            assert_eq!(step["id"], format!("step-{n}"));
+            let stopped = tool == "cancel_scheduled_task" && n > 1;
+            assert_eq!(step["is_error"], stopped, "{step}");
+            if stopped {
+                assert!(
+                    step["content"].as_str().unwrap().starts_with("skipped:"),
+                    "{step}"
+                );
+            } else {
+                assert!(
+                    step["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("synthetic-step-{n}")),
+                    "{step}"
+                );
+            }
+            assert!(!step["content"].as_str().unwrap().contains("PARENT NOTE"));
+        }
+        let evidence = if tool == "cancel_scheduled_task" {
+            json!(["step-1"])
+        } else {
+            json!(["step-1", "step-2", "step-3"])
+        };
+        assert_eq!(result["evidence_refs"], evidence);
+        eprintln!(
+            "synthetic walk: {tool}; parent read its news; child successful steps: {evidence}"
+        );
+    });
+}
+
+#[test]
+fn steering_the_parent_does_not_skip_its_childs_short_shell_steps() {
+    parent_note_during_child_steps("steer_session");
+}
+
+#[test]
+fn telling_the_parent_job_does_not_skip_its_childs_short_shell_steps() {
+    parent_note_during_child_steps("hand_off");
+}
+
+#[test]
+fn cancelling_the_parent_job_still_skips_its_childs_remaining_shell_steps() {
+    parent_note_during_child_steps("cancel_scheduled_task");
+}
+
+#[test]
+fn cancelling_a_child_between_short_shell_steps_still_stops_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::open(synthetic_bundle(dir.path())).unwrap();
+    let gate = Arc::new(Gate::default());
+    let model: Arc<dyn ModelExecutor> = Arc::new(SteppedChild {
+        gate: Arc::clone(&gate),
+        waiting: AtomicBool::new(false),
+        saw_note: AtomicBool::new(false),
+    });
+    let id = call(
+        &daemon,
+        &model,
+        "parent",
+        "subagent_spawn",
+        json!({"task": "SHORT STEPS", "allowed_tools": ["shell"]}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    crate::patience::until("the child finished its first short shell step", || {
+        gate.state.lock().unwrap().holding == 1
+    });
+    let cancelled = call(
+        &daemon,
+        &model,
+        "parent",
+        "subagent_cancel",
+        json!({"id": id}),
+    );
+    assert_eq!(cancelled["cancelled"], true, "{cancelled}");
+    let result = call(
+        &daemon,
+        &model,
+        "parent",
+        "subagent_wait",
+        json!({"id": id, "timeout_ms": WAIT.as_secs() * 1000}),
+    );
+    assert_eq!(result["status"], "cancelled", "{result}");
+    assert_eq!(result["evidence_refs"], json!(["step-1"]));
+    assert!(gate.saw_cancel.load(Ordering::SeqCst));
+}
+
 #[test]
 fn waiting_on_an_id_no_spawn_returned_answers_at_once() {
     let dir = tempfile::tempdir().unwrap();
