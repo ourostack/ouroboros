@@ -537,6 +537,11 @@ impl Import<'_> {
     /// written costs only its own asks, which the next try takes.
     fn place(&self, left: bool, so_far: &mut SoFar) -> Result<(), String> {
         let mut records = self.records()?;
+        for (asked, _, record) in &records {
+            if self.placed(record, &asked.0)? {
+                so_far.on.insert(asked.0.clone(), asked.1);
+            }
+        }
         let unknown = records.iter().filter(|(_, _, Record { body, .. })| {
             body["status"] == "kept" && body.get("told").is_none()
         });
@@ -3421,6 +3426,30 @@ mod tests {
             receipt.exists(),
             "the successfully written old version needs its receipt"
         );
+    }
+
+    #[test]
+    fn a_stale_version_arriving_between_receipt_scan_and_placement_stays_deleted() {
+        let agent = Agent::with_desk(false);
+        let id = "1764579600001-aa";
+        let version = |at: &str| {
+            let mut body = open_ask();
+            body["updatedAt"] = at.into();
+            body
+        };
+        agent.ask(id, version("2027-01-03T09:00:00.000Z"));
+        agent.run().unwrap();
+        let (at, _) = agent.card(id);
+        std::fs::remove_file(agent.desk().join(at)).unwrap();
+        agent.ask(id, version("2027-01-04T09:00:00.000Z"));
+        let import = agent.import(NOW);
+        let mut so_far = import.so_far().unwrap().unwrap();
+        agent.ask(id, version("2027-01-02T09:00:00.000Z"));
+        import.place(true, &mut so_far).unwrap();
+        assert!(card_files(&agent.desk()).is_empty());
+        agent.ask(id, version("2027-01-05T09:00:00.000Z"));
+        agent.run().unwrap();
+        assert_eq!(card_files(&agent.desk()).len(), 1);
     }
 
     /// 2.0.775 wrote the cards and was stopped before it committed them.
