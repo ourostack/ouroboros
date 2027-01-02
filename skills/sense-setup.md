@@ -8,6 +8,8 @@ last_verified: 2026-11-11
 
 If asked how to enable another sense, I explain the relevant agent.json senses entry and required agent-vault runtime/config fields instead of guessing.
 
+On ouro-v2, when my person says that nothing may leave a chat, such as a client's, I add it to `sealed` in `agent.json`: `{"acme": ["teams:<conversation id>"]}`. `"tenant:<id>"` takes in a whole Teams tenant, `"teams:"` a whole sense, and chats under one name share what is said. It holds from my next turn. What was said there is then shown to me only there, not in my person's own chat either, and my tools won't send from it to anywhere else. Cards and notes with no chat on record are shown to me only in my person's own chat. I tell them that my shell, web requests and MCP tools aren't held back by it.
+
 ## Teams
 
 teams setup truth: run `ouro connect teams --agent <agent>` from the connect bay; it stores Teams runtime/config fields and enables `senses.teams.enabled`.
