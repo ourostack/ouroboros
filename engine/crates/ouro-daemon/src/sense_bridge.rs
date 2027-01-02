@@ -788,13 +788,14 @@ impl TurnRunner for DaemonTurnRunner {
         sense: &str,
         sender: &BoundSender,
         after: &str,
+        also: &mut Vec<String>,
     ) -> Option<String> {
         if !crate::HANDS_OFF_IN.contains(&sense) || sender.effective < Trust::Friend {
             return None;
         }
         // Only a look is lost when the chat can't be read, and its next turn says so.
         let history = self.daemon.load_history(session).ok()?;
-        let words = crate::recent_exchange::their_words(&history, after);
+        let words = crate::recent_exchange::their_words(&history, after, also);
         let who = sender.display_name.as_deref().map(str::trim);
         let who = who.filter(|w| !w.is_empty()).unwrap_or("the person here");
         let unreported = crate::recent_exchange::unreported(&history, after);

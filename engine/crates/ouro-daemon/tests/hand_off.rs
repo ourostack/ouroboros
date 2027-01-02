@@ -3709,7 +3709,8 @@ fn a_second_look_includes_the_request_between_a_question_and_its_approval() {
             say("I'll check the fares.")
         })
     });
-    let step = ChatStep(Step(Arc::new(AtomicUsize::new(0))));
+    let effects = Arc::new(AtomicUsize::new(0));
+    let step = ChatStep(Step(Arc::clone(&effects)));
     let mut w = world_with_tool(Arc::clone(&model), Some(Arc::new(step)));
     nora_and_oli(&mut w, model);
     w.teams.take().unwrap().close(&w.daemon);
@@ -3718,6 +3719,7 @@ fn a_second_look_includes_the_request_between_a_question_and_its_approval() {
         &w.root,
         w.model.clone(),
     ));
+    w.teams().nora_writes("first", "Morning.");
     w.teams().nora_writes("ask", "File the step.");
     w.teams().nora_sends_with(
         "Compare fares. Don't buy.",
@@ -3725,15 +3727,22 @@ fn a_second_look_includes_the_request_between_a_question_and_its_approval() {
     );
     w.teams().idle();
     w.teams().nora_writes("approval", "1");
+    // The intervening turn made the pending call stale. Its recovery isn't itself reviewed.
+    assert_eq!(effects.load(Ordering::SeqCst), 0);
+    w.teams().nora_writes("next", "Any news?");
     let arc = w.arc();
     let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
     let mut row = arc
-        .find_payload(sql, &["teams:teams:approval#look"])
+        .find_payload(sql, &["teams:teams:next#look"])
         .unwrap()
-        .unwrap();
+        .expect("the next ordinary answer gets a second look");
     let params = serde_json::from_value(row["params"].take()).unwrap();
     let keys = ouro_sense_host::host::reviewed_keys(&arc, &params).unwrap();
-    assert_eq!(keys, ["teams:teams:ask", "teams:teams:fare"]);
+    assert!(keys.iter().any(|key| key == "teams:teams:fare"), "{keys:?}");
+    assert!(
+        !keys.iter().any(|key| key == "teams:teams:approval"),
+        "{keys:?}"
+    );
 }
 
 #[test]

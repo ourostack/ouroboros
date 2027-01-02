@@ -547,7 +547,14 @@ impl TurnRunner for FnRunner {
         Ok(())
     }
 
-    fn second_look(&self, _: &str, _: &str, _: &BoundSender, after: &str) -> Option<String> {
+    fn second_look(
+        &self,
+        _: &str,
+        _: &str,
+        _: &BoundSender,
+        after: &str,
+        _: &mut Vec<String>,
+    ) -> Option<String> {
         self.look.lock().unwrap().and_then(|look| look(after))
     }
     fn refusal_settled(&self, session: &str) {

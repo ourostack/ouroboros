@@ -1051,9 +1051,7 @@ fn request_words(
         if native_topic(p) {
             return p.thread_id.clone();
         }
-        text(&p.transport_meta["reply_to"], "message_id")
-            .map(str::to_owned)
-            .or_else(|| p.thread_id.clone())
+        ouro_sense_host::host::reply_target(p)
     };
     let mut messages = Vec::new();
     let mut joined =
@@ -1085,8 +1083,11 @@ fn request_words(
             if !native_topic(&next) {
                 let mut to = json!({"sense": sense, "conversation_id":chat});
                 if let Some(parent) = &first_thread {
-                    to["in_reply_to"] =
-                        json!(text(&next.transport_meta, "message_id").unwrap_or(parent));
+                    to["in_reply_to"] = json!(
+                        ouro_sense_host::host::message_id(&next)
+                            .as_ref()
+                            .unwrap_or(parent)
+                    );
                 }
                 joined_to = Some(to);
             }

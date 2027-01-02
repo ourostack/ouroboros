@@ -514,7 +514,7 @@ pub(crate) fn unreported(history: &[Message], after: &str) -> Option<Vec<String>
 /// What the person wrote in `history` since the agent last looked at it again
 /// ([`ouro_core::waiting::look_again`]), or from the turn `after` on when it never has: each message
 /// on one line, whole, in order.
-pub(crate) fn their_words(history: &[Message], after: &str) -> Vec<String> {
+pub(crate) fn their_words(history: &[Message], after: &str, also: &mut Vec<String>) -> Vec<String> {
     let Some((start, seen)) = since_last_look(history, after) else {
         return Vec::new();
     };
@@ -539,6 +539,14 @@ pub(crate) fn their_words(history: &[Message], after: &str) -> Vec<String> {
             let said = said.flat_map(str::split_whitespace);
             let said = said.collect::<Vec<_>>().join(" ");
             if !said.is_empty() {
+                // The chat can have gone idle while an approval was open. Its history still
+                // knows the turns whose requests this look reads, unlike the live mailbox.
+                if let Some(key) = turn_key(m)
+                    && key != after
+                    && !also.iter().any(|k| k == key)
+                {
+                    also.push(key.to_owned());
+                }
                 words.push(neutralize_turn_context_tags(&said).into_owned());
             }
         }
@@ -1928,6 +1936,8 @@ mod tests {
 
     #[test]
     fn their_words_are_every_message_since_the_last_look_and_only_theirs() {
+        let their_words =
+            |history: &[Message], after: &str| super::their_words(history, after, &mut Vec::new());
         let look = ouro_core::waiting::look_again("Robin", &["old".into()], None);
         let result = |more: &[&str]| {
             let mut blocks = vec![ContentBlock::tool_result("a", "a file says hi", false)];

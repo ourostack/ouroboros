@@ -62,6 +62,7 @@ impl TurnRunner for Scripted {
         _: &str,
         _: &ouro_sense_host::identity::BoundSender,
         after: &str,
+        _: &mut Vec<String>,
     ) -> Option<String> {
         self.look.and_then(|look| look(after))
     }

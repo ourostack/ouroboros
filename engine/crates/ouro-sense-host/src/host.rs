@@ -2189,9 +2189,13 @@ pub fn looked_at(p: &InboundParams) -> impl Iterator<Item = &str> {
 pub fn reviewed_keys(store: &ArcStore, p: &InboundParams) -> ouro_arc::Result<Vec<String>> {
     let mut keys = Vec::new();
     for turn in looked_at(p) {
-        keys.push(turn.to_owned());
+        if Decisions(store).decided(turn)?.is_none() {
+            keys.push(turn.to_owned());
+        }
         keys.extend(store.joined_to(turn)?);
     }
+    let mut seen = HashSet::new();
+    keys.retain(|key| seen.insert(key.clone()));
     Ok(keys)
 }
 
@@ -6530,7 +6534,8 @@ impl Host {
         let mut starts = [since.as_slice(), std::slice::from_ref(&ctx.origin.key)].into_iter();
         let look = starts.find_map(|keys| {
             let (after, also) = keys.split_first()?;
-            Some((self.second_look(ctx, after)?, after, also))
+            let mut also = also.to_vec();
+            Some((self.second_look(ctx, after, &mut also)?, after, also))
         });
         let Some((text, after, also)) = look else {
             return;
@@ -6552,9 +6557,9 @@ impl Host {
     }
 
     /// What the agent reads in a second look at what was written since the message `after`.
-    fn second_look(&self, ctx: &Ctx<'_>, after: &str) -> Option<String> {
+    fn second_look(&self, ctx: &Ctx<'_>, after: &str, also: &mut Vec<String>) -> Option<String> {
         let (session, sense) = (&ctx.session_id, &ctx.job.sense_id);
-        (self.inner.runner).second_look(session, sense, &ctx.sender, after)
+        (self.inner.runner).second_look(session, sense, &ctx.sender, after, also)
     }
 
     /// Whether the turn of `ctx` is a second look that no message of theirs joined, so nobody waits
@@ -6908,25 +6913,23 @@ impl Host {
             && ctx.afresh
         {
             // They may have written more, and had it answered, since this was queued.
-            let changed = self.on_conv(&ck, |conv| {
-                if conv.unlooked.is_empty() {
-                    return None;
-                }
-                let opening = &mut conv.turn.opening.params;
-                let mut also: Vec<_> = looked_at(opening).skip(1).map(str::to_owned).collect();
-                also.append(&mut conv.unlooked);
-                opening.transport_meta[relay::RELAY_META]["also_look"] = json!(also);
-                Some(also)
-            });
-            if let Some(also) = changed.flatten()
-                && let Err(e) = self.inner.store.note_look_sources(&ctx.job.key, &also)
-            {
-                self.alert("second_look_not_refreshed", &ctx.job.key, &e.to_string());
-                return false;
-            }
-            match self.second_look(ctx, after) {
+            let mut also: Vec<_> = looked_at(p).skip(1).map(str::to_owned).collect();
+            let saved = also.len();
+            self.on_conv(&ck, |conv| also.extend_from_slice(&conv.unlooked));
+            match self.second_look(ctx, after, &mut also) {
                 Some(now) => text = now,
                 None => return true,
+            }
+            if also.len() != saved {
+                if let Err(e) = self.inner.store.note_look_sources(&ctx.job.key, &also) {
+                    self.alert("second_look_not_refreshed", &ctx.job.key, &e.to_string());
+                    return false;
+                }
+                self.on_conv(&ck, |conv| {
+                    conv.unlooked.clear();
+                    let meta = &mut conv.turn.opening.params.transport_meta;
+                    meta[relay::RELAY_META]["also_look"] = json!(also);
+                });
             }
         }
         let has_words = p
@@ -7232,9 +7235,7 @@ impl Host {
     /// The same as [`Self::reply_to`] for the message `p` that came in through `sense`.
     fn address(&self, sense: &str, p: &InboundParams, session_id: &str) -> Option<ReplyTo> {
         let sent_to = conv_key(&self.unprompted_transport(sense), &p.conversation_id);
-        let message_id = [NEWEST_META, "message_id"]
-            .iter()
-            .find_map(|key| p.transport_meta.get(*key).and_then(id_text));
+        let message_id = message_id(p);
         let threaded = p.transport_meta[APART_META] != true && reply_target(p).is_some();
         // A text another machine brought isn't in this one's Messages, so what it answers is all
         // its answer can go under. What another session brought has no message of its own.
@@ -15254,9 +15255,16 @@ fn gives_address(words: &str) -> bool {
         .any(|line| is_heading(line) && line.ends_with("}]"))
 }
 
+/// The addressable message, including numeric ids from Telegram.
+pub fn message_id(p: &InboundParams) -> Option<String> {
+    [NEWEST_META, "message_id"]
+        .iter()
+        .find_map(|key| p.transport_meta.get(*key).and_then(id_text))
+}
+
 /// The id of the message an inbound replies to: the sense's `transport_meta.reply_to`, else,
 /// on a unified-thread transport, the thread it was sent in.
-fn reply_target(p: &InboundParams) -> Option<String> {
+pub fn reply_target(p: &InboundParams) -> Option<String> {
     let named = p
         .transport_meta
         .get("reply_to")
