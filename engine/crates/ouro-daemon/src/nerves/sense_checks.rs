@@ -117,10 +117,13 @@ pub struct SenseActivity {
     pub call_ended_replies: u64,
     /// The turn status for the latest message, or that of the running turn it waits behind or
     /// joined: `pending`, `running`, `completed`, `abandoned`,
-    /// or `failed` (it completed with an error, so nothing was said).
+    /// `failed` (it completed with an error, so nothing was said), or `unresolved` (its reader
+    /// is missing or its reader links cycle).
     pub latest_turn: Option<String>,
     /// The transport and conversation the latest message came in on.
     pub latest_chat: Option<(String, String)>,
+    /// The journal key, to match a live recovery's explicit list of messages it read.
+    pub latest_inbound_key: Option<String>,
     /// Whether a running turn has read the latest message: it opened with it, or took it in.
     pub turn_read_it: bool,
     /// Whether a side turn, which older versions ran beside a busy one, read it and rested.
@@ -180,7 +183,7 @@ const MEND: &str = "read the turn in the daemon's log (`ouro-v2 status` shows wh
 
 /// The turn whose model loop runs in the latest message's conversation, if `turns` (the status's
 /// `active_turns`) lists one. One still starting, or told to stop, isn't at work on it.
-fn turn_progress(turns: &Value, activity: &SenseActivity) -> Option<TurnProgress> {
+fn turn_progress(turns: &Value, activity: &mut SenseActivity) -> Option<TurnProgress> {
     let (transport, conversation) = activity.latest_chat.as_ref()?;
     let turn = turns.as_array()?.iter().find(|t| {
         t["transport"] == transport.as_str()
@@ -189,6 +192,14 @@ fn turn_progress(turns: &Value, activity: &SenseActivity) -> Option<TurnProgress
     })?;
     let limit = SelfHealingThresholds::default().stuck_turn_after_ms;
     let still = turn["still_ms"].as_u64()?;
+    if activity.latest_inbound_key.as_ref().is_some_and(|key| {
+        turn["recovery_reads"]
+            .as_array()
+            .is_some_and(|read| read.iter().any(|read| read.as_str() == Some(key)))
+    }) {
+        activity.turn_read_it = true;
+        activity.latest_turn = Some("running".into());
+    }
     Some(TurnProgress {
         // A daemon from before this field says only how long it has stood still.
         since_ms: turn["since_progress_ms"].as_u64().unwrap_or(still),
@@ -348,8 +359,8 @@ pub fn check(
         .filter(|(id, sc)| sc.enabled && !IN_PROCESS_SENSES.contains(&id.as_str()));
     enabled
         .map(|(id, _)| {
-            let activity = read_activity(db, id, now_ms);
-            let progress = turn_progress(turns, &activity);
+            let mut activity = read_activity(db, id, now_ms);
+            let progress = turn_progress(turns, &mut activity);
             let mut found = verdict(id, live, (&restart, &renew), activity, progress, now_ms, redactor);
             if let Some(problem) = &mut found.problem
                 && problem.code == codes::SENSE_DISCONNECTED
@@ -750,6 +761,7 @@ fn verdict(
         Some("running") => Some("its turn is still running"),
         Some("pending") => Some("its turn is still waiting to run"),
         Some("abandoned") => Some("its turn failed and was given up on"),
+        Some("unresolved") => Some("the turn that read it is missing or cannot be resolved"),
         _ => Some("no turn started for it"),
     };
     let late =
@@ -935,14 +947,18 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         "voice" => now_ms.saturating_sub(CALL_OVER_AFTER_MS),
         _ => 0,
     };
-    let ours = format!("action = 'sense.outbound' AND idempotency_key GLOB 'out:{id}:*'");
+    let ours = format!(
+        "action = 'sense.outbound' AND (idempotency_key GLOB 'out:{id}:*' \
+         OR (idempotency_key GLOB 'out:owed:*' AND instr( \
+           substr(idempotency_key, 10 + instr(substr(idempotency_key, 10), ':')), '{id}:') = 1))"
+    );
     // A late transcript, a text another machine handed over and a call the agent placed can have a
     // turn to check, but none shows that messages still arrive here. A relay is neither: another of
     // the agent's sessions wrote it.
     // The usual silence is the second longest, so one earlier outage doesn't make the next look
     // normal. It is looked for over weeks: a busy chat's last messages are all from one evening.
     let sql = format!(
-        "WITH messages AS NOT MATERIALIZED ( \
+        "WITH RECURSIVE messages AS NOT MATERIALIZED ( \
            SELECT seq, idempotency_key AS k, received_at_ms AS at, payload FROM inbound_journal \
            WHERE instr(idempotency_key, '{id}:') = 1 AND NOT EXISTS ( \
              SELECT 1 FROM json_each(COALESCE(json_extract(payload, '$.params.content_blocks'), '[]')) \
@@ -980,6 +996,17 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
              AND json_extract(p.payload, '$.conversation_id') = conv \
          ), own AS ( \
            SELECT k AS key FROM latest UNION ALL SELECT 'back:' || k FROM latest \
+         ), readers(key) AS ( \
+           SELECT k FROM latest UNION \
+           SELECT substr(f.name, instr(f.name, char(10)) + 1) FROM readers r JOIN control_flags f \
+             ON f.value = 1 AND ( \
+               (f.name > 'joined:' || r.key || char(10) AND f.name < 'joined:' || r.key || char(11)) \
+               OR (f.name > 'waited:' || r.key || char(10) AND f.name < 'waited:' || r.key || char(11))) \
+         ), reader AS ( \
+           SELECT key FROM readers r WHERE NOT EXISTS (SELECT 1 FROM control_flags f \
+             WHERE f.value = 1 AND ( \
+               (f.name > 'joined:' || r.key || char(10) AND f.name < 'joined:' || r.key || char(11)) \
+               OR (f.name > 'waited:' || r.key || char(10) AND f.name < 'waited:' || r.key || char(11)))) \
          ), told AS ( \
            SELECT MAX(wrote.at) AS at FROM wrote, latest \
            WHERE instr(sent, 'tool:send_message:' || tr || ':' || conv || ':') = 1 \
@@ -1007,19 +1034,24 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
                   AS usual_gap_ms, \
                 (SELECT MAX(at) FROM (SELECT at FROM reply UNION ALL SELECT at FROM told)) \
                   AS last_reply_ms, \
-                (SELECT CASE WHEN status = 'completed' AND EXISTS (SELECT 1 FROM control_flags f \
+                COALESCE((SELECT CASE WHEN status = 'completed' AND EXISTS (SELECT 1 FROM control_flags f \
                     WHERE f.name = 'turn-refused:' || inbound_key AND f.value = 1) THEN 'refused' \
                   WHEN status = 'completed' AND last_error IS NOT NULL THEN 'failed' \
                   WHEN status = 'pending' AND EXISTS (SELECT 1 FROM turn_attempts r \
                     JOIN inbound_journal i ON i.idempotency_key = r.inbound_key, latest \
                     WHERE r.status = 'running' AND json_extract(i.payload, '$.params.transport') = tr \
                     AND json_extract(i.payload, '$.params.conversation_id') = conv) THEN 'running' \
-                  ELSE status END FROM turn_attempts WHERE inbound_key = (SELECT k FROM latest)) \
+                  ELSE status END FROM turn_attempts WHERE inbound_key IN (SELECT key FROM reader) \
+                  ORDER BY status = 'completed', inbound_key LIMIT 1), \
+                  CASE WHEN EXISTS (SELECT 1 FROM turn_attempts WHERE inbound_key = (SELECT k FROM latest)) \
+                    THEN 'unresolved' END) \
                   AS latest_turn, \
+                (SELECT k FROM latest) AS latest_inbound_key, \
                 (SELECT tr FROM latest) AS transport, (SELECT conv FROM latest) AS conversation, \
                 (SELECT MAX(at) FROM wrote) AS last_wrote_there_ms, \
                 EXISTS (SELECT 1 FROM turn_attempts r, own WHERE r.status = 'running' \
-                  AND (r.inbound_key = key OR EXISTS (SELECT 1 FROM control_flags f WHERE f.value = 1 \
+                  AND (r.inbound_key IN (SELECT key FROM readers) OR r.inbound_key = key \
+                    OR EXISTS (SELECT 1 FROM control_flags f WHERE f.value = 1 \
                     AND f.name IN ('joined:' || key || char(10) || r.inbound_key, \
                                    'waited:' || key || char(10) || r.inbound_key)))) \
                   AS turn_read_it, \
@@ -1056,6 +1088,7 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         latest_turn: row["latest_turn"].as_str().map(str::to_string),
         latest_chat: (row["transport"].as_str().map(str::to_string))
             .zip(row["conversation"].as_str().map(str::to_string)),
+        latest_inbound_key: row["latest_inbound_key"].as_str().map(str::to_string),
         turn_read_it: ms("turn_read_it") == Some(1),
         side_rested: ms("side_rested") == Some(1),
         last_wrote_there_ms: ms("last_wrote_there_ms"),
@@ -1956,11 +1989,11 @@ mod tests {
         assert!(!check(&turn(chat, 16 * MIN, 16 * MIN, true)).ok());
         // Nor is a turn on something else at work on one whose own turn is over.
         for over in ["failed", "abandoned"] {
-            let activity = SenseActivity {
+            let mut activity = SenseActivity {
                 latest_turn: Some(over.into()),
                 ..rested.activity.clone()
             };
-            let progress = turn_progress(&moving, &activity);
+            let progress = turn_progress(&moving, &mut activity);
             assert!(progress.is_some_and(TurnProgress::at_work));
             let found = verdict(
                 "imessage",
@@ -2133,6 +2166,234 @@ mod tests {
         arc.join_turn(opening, "back:imessage:imessage:2", NOW)
             .unwrap();
         assert_eq!(read(), (true, true));
+    }
+
+    #[test]
+    fn recovery_work_on_a_given_up_message_is_not_a_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        let chat = "any;-;jordan";
+        let opening = "imessage:imessage:1";
+        let latest = "imessage:imessage:2";
+        for (key, ago) in [(opening, 40), (latest, 19)] {
+            heard(
+                &arc,
+                "imessage",
+                chat,
+                &key["imessage:".len()..],
+                NOW - ago * MIN,
+            );
+            arc.begin_turn(key, 1, NOW - ago * MIN).unwrap();
+        }
+        arc.join_turn(opening, latest, NOW - 18 * MIN).unwrap();
+        arc.leave_turn(opening, latest).unwrap();
+        for key in [opening, latest] {
+            arc.fail_turn(key, "failed", 1).unwrap();
+        }
+        let l = live(json!([connected("imessage")]), false);
+        let mut turns = json!([{"transport": "imessage", "conversation_id": chat,
+            "still_ms": 12_000, "since_progress_ms": 12_000, "steerable": true,
+            "recovery_reads": [opening, latest]}]);
+        let look = |turns: &Value| check_with(&b, Some(&l), turns, &db).remove(0);
+        let working = look(&turns);
+        assert!(working.ok(), "{}", working.says);
+        assert!(working.activity.turn_read_it);
+        assert!(working.says.contains("has read it and is working"));
+        let mut older = turns.clone();
+        older[0].as_object_mut().unwrap().remove("recovery_reads");
+        assert!(
+            !look(&older).ok(),
+            "an older daemon gives no proof of recovery reads"
+        );
+        turns[0]["steerable"] = json!(false);
+        assert!(!look(&turns).ok(), "a cancelled recovery is not at work");
+        turns[0]["steerable"] = json!(true);
+        turns[0]["waits"] = json!(true);
+        let waiting = look(&turns);
+        assert!(!waiting.ok());
+        assert!(waiting.problem.unwrap().fix.contains("only waits"));
+        turns[0]["waits"] = json!(false);
+        turns[0]["still_ms"] = json!(16 * MIN);
+        assert!(!look(&turns).ok());
+        turns[0]["still_ms"] = json!(0);
+        turns[0]["recovery_reads"] = json!([opening]);
+        assert!(
+            !look(&turns).ok(),
+            "a recovery on another message is no reader"
+        );
+        turns[0]["recovery_reads"] = json!([latest]);
+        turns[0]["transport"] = json!("teams");
+        assert!(!look(&turns).ok());
+        assert!(!look(&json!([])).ok(), "the recovery has ended");
+    }
+
+    #[test]
+    fn a_folded_message_follows_its_reader_not_its_completed_row() {
+        for resent in [false, true] {
+            for outcome in [
+                "running",
+                "waiting",
+                "stopped",
+                "failed",
+                "abandoned",
+                "completed",
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+                let (arc, db) = store(&b);
+                let chat = "any;-;jordan";
+                let reader = "imessage:imessage:1";
+                let member = "imessage:imessage:2";
+                for (key, ago) in [(reader, 40), (member, 19)] {
+                    let payload = json!({"message": "hi", "params": {
+                        "transport": "imessage", "conversation_id": chat,
+                        "content_blocks": [{"kind": "text", "text": "hi"}]}});
+                    arc.record_inbound(
+                        &InboundEvent {
+                            transport: "imessage",
+                            idempotency_key: key,
+                            payload: &payload,
+                        },
+                        NOW - ago * MIN,
+                    )
+                    .unwrap();
+                }
+                if resent {
+                    arc.begin_turn(reader, 1, NOW - 18 * MIN).unwrap();
+                    arc.join_resent(reader, NOW - 18 * MIN).unwrap();
+                } else {
+                    assert_eq!(
+                        arc.wait_together(reader, &[member], NOW - 18 * MIN)
+                            .unwrap(),
+                        [member]
+                    );
+                    arc.begin_turn(reader, 1, NOW - 18 * MIN).unwrap();
+                }
+                assert_eq!(
+                    arc.turn_attempt(member).unwrap().unwrap().status,
+                    ouro_arc::TurnStatus::Completed
+                );
+                match outcome {
+                    "failed" => {
+                        arc.note_turn_error(reader, "failed").unwrap();
+                        arc.complete_turn(reader).unwrap();
+                    }
+                    "abandoned" => {
+                        arc.fail_turn(reader, "failed", 1).unwrap();
+                    }
+                    "completed" => {
+                        arc.complete_turn(reader).unwrap();
+                    }
+                    _ => {}
+                }
+                let turns = json!([{"transport": "imessage", "conversation_id": chat,
+                    "still_ms": if outcome == "stopped" {16 * MIN} else {12_000},
+                    "since_progress_ms": 12_000, "steerable": true,
+                    "waits": outcome == "waiting"}]);
+                let l = live(json!([connected("imessage")]), false);
+                let found = check_with(&b, Some(&l), &turns, &db).remove(0);
+                assert_eq!(
+                    found.ok(),
+                    matches!(outcome, "running" | "completed"),
+                    "resent={resent}, {outcome}: {}",
+                    found.says
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_owed_replay_reply_counts_only_once_it_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        let key = "imessage:imessage:1";
+        heard(
+            &arc,
+            "imessage",
+            "any;-;jordan",
+            "imessage:1",
+            NOW - 40 * MIN,
+        );
+        arc.begin_turn(key, 1, NOW - 40 * MIN).unwrap();
+        arc.fail_turn(key, "failed", 1).unwrap();
+        let l = live(json!([connected("imessage")]), false);
+        let look = || run(&b, &db, Some(&l)).remove(0);
+        reply(
+            &arc,
+            "out:owed:old:imessage:imessage:1:0",
+            NOW - 41 * MIN,
+            true,
+        );
+        reply(&arc, "out:owed:build:teams:teams:1:0", NOW - 30 * MIN, true);
+        assert!(!look().ok());
+        let sent = "out:owed:build:imessage:imessage:1:0";
+        reply(&arc, sent, NOW - 20 * MIN, false);
+        let unconfirmed = look();
+        assert!(!unconfirmed.ok());
+        assert_eq!(unconfirmed.activity.unconfirmed_sends, 1);
+        arc.record_receipt(sent, &json!({}), NOW - 19 * MIN)
+            .unwrap();
+        let answered = look();
+        assert!(answered.ok(), "{}", answered.says);
+        assert_eq!(answered.activity.last_reply_ms, Some(NOW - 19 * MIN));
+        assert_eq!(answered.activity.latest_turn.as_deref(), Some("abandoned"));
+        heard(
+            &arc,
+            "imessage",
+            "any;-;jordan",
+            "imessage:2",
+            NOW - 11 * MIN,
+        );
+        assert!(
+            !look().ok(),
+            "the old replay does not answer a newer message"
+        );
+    }
+
+    #[test]
+    fn folded_readers_can_be_nested_but_missing_or_cyclic_readers_are_not_answers() {
+        for broken in [None, Some("missing"), Some("cycle")] {
+            let dir = tempfile::tempdir().unwrap();
+            let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+            let (arc, db) = store(&b);
+            let root = "imessage:imessage:1";
+            let middle = "imessage:imessage:2";
+            let member = "imessage:imessage:3";
+            for key in [root, middle, member] {
+                heard(
+                    &arc,
+                    "imessage",
+                    "any;-;jordan",
+                    &key["imessage:".len()..],
+                    NOW - 19 * MIN,
+                );
+                if key != root || broken.is_some() {
+                    arc.complete_turn(key).unwrap();
+                }
+            }
+            arc.join_turn(middle, member, NOW).unwrap();
+            let reader = if broken == Some("missing") {
+                "missing"
+            } else {
+                root
+            };
+            arc.join_turn(reader, middle, NOW).unwrap();
+            if broken == Some("cycle") {
+                arc.join_turn(member, root, NOW).unwrap();
+            } else if broken.is_none() {
+                arc.begin_turn(root, 3, NOW).unwrap();
+            }
+            let l = live(json!([connected("imessage")]), false);
+            let turns = json!([{"transport": "imessage", "conversation_id": "any;-;jordan",
+                "still_ms": 12_000, "since_progress_ms": 12_000, "steerable": true}]);
+            let found = check_with(&b, Some(&l), &turns, &db).remove(0);
+            assert_eq!(found.ok(), broken.is_none(), "{broken:?}: {}", found.says);
+            if broken.is_some() {
+                assert!(found.says.contains("missing or cannot be resolved"));
+            }
+        }
     }
 
     /// 2026-12-30: a side turn's answer was delivered, then the chat's own turn was given up on,

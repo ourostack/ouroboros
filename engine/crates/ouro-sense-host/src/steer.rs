@@ -94,6 +94,9 @@ pub struct ActiveTurn {
     /// Whether it only waits for something outside it, such as a refused sign-in
     /// ([`ouro_core::CancelToken::waits`]). It isn't at work then, though it hasn't stood still.
     pub waits: bool,
+    /// Journal keys explicitly given to the recovery model loop. Empty on an ordinary turn;
+    /// the journal's failed status alone cannot say whether a recovery is still working on it.
+    pub recovery_reads: Vec<String>,
     /// Messages waiting behind the turn in progress.
     pub queued_count: usize,
     /// Whether guidance reaches the turn now: true while its model loop runs and it has not
