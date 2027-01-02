@@ -4,6 +4,7 @@
 //! never what a peer says of itself.
 
 use super::peers::machine_name;
+use ouro_core::exec::OutputOnceEnded;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -183,7 +184,7 @@ fn behind_alias(ssh: &str) -> Option<String> {
     let out = std::process::Command::new("ssh")
         .args(["-G", ssh])
         .stdin(std::process::Stdio::null())
-        .output()
+        .output_once_ended()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let name = text.lines().find_map(|l| l.strip_prefix("hostname "))?;

@@ -5,7 +5,7 @@ use crate::contract::{
     EncryptedPayload, MailAuthenticationSummary, MailSenderPolicyAction, MailSenderPolicyRecord,
     PrivateMailEnvelope, mail_threading_headers, normalize_mail_address,
 };
-use ouro_sense_sdk::{RpcError, code};
+use ouro_sense_sdk::{OutputOnceEnded, RpcError, code};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -684,7 +684,7 @@ impl MailAdapter for HeyAdapter {
     fn poll_inbound(&self) -> Result<MailPoll, RpcError> {
         let out = Command::new(&self.binary)
             .args(["imbox", "--json"])
-            .output()
+            .output_once_ended()
             .map_err(|e| RpcError::new(code::RETRYABLE, format!("hey cli failed: {e}")))?;
         if !out.status.success() {
             return Err(RpcError::new(
@@ -711,7 +711,7 @@ impl MailAdapter for HeyAdapter {
                 "--body",
                 &req.text,
             ])
-            .output()
+            .output_once_ended()
             .map_err(|e| {
                 let mut error = RpcError::new(
                     code::RETRYABLE,

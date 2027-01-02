@@ -7,6 +7,8 @@
 
 #[cfg(target_os = "linux")]
 use crate::linux_keyring::LinuxKeyring;
+#[cfg(target_os = "macos")]
+use ouro_core::exec::OutputOnceEnded;
 use ouro_core::macos_keychain as mac;
 pub(crate) use ouro_core::ouro_cli::output_by;
 use ouro_core::redact::SecretRedactor;
@@ -935,7 +937,7 @@ impl KeychainBackend for OsKeychain {
             let mut remove = Command::new("security");
             remove.args(["delete-generic-password", "-s", service, "-a", account]);
             // `security` prints the removed item's record, which would land in our own `--json`.
-            let out = match remove.output() {
+            let out = match remove.output_once_ended() {
                 Ok(out) => out,
                 Err(e) => return Err(format!("the keychain's tool didn't start: {e}")),
             };

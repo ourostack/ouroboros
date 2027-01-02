@@ -39,7 +39,7 @@ use ouro_arc::{
     ArcStore, HEARD_BY_EVERY_COPY, HabitReceipt, KIND_SCHEDULED_TASKS, RecentTurn, ScheduledTask,
     answers, format_iso8601_utc,
 };
-use ouro_core::exec::{Clock, Progress};
+use ouro_core::exec::{Clock, OutputOnceEnded, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_host::host::{Copies as OtherCopies, Host, Say};
 use ouro_sense_sdk::HealthStatus;
@@ -1264,7 +1264,9 @@ fn kept_notes(place: &Place) -> Result<(Vec<Note>, Unread), String> {
 
 /// Whether this process can't start git at all: whoever started it may have a `PATH` without it.
 fn no_git() -> bool {
-    let ran = std::process::Command::new("git").arg("--version").output();
+    let ran = std::process::Command::new("git")
+        .arg("--version")
+        .output_once_ended();
     ran.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
