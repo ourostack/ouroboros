@@ -1,0 +1,1 @@
+What somebody asked your agent to keep from a person is no longer found by a search in a chat that person reads. Nor is it shown there when the agent reads its other chats or lists its scheduled tasks. In your own chat it still finds and shows you everything. In a chat that somebody else reads, the agent can't run its own database query any more.

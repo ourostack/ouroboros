@@ -277,6 +277,34 @@ pub struct HitSource {
     above: usize,
 }
 
+impl HitSource {
+    /// The record the hit is of; `None` for a diary entry, note or friend profile.
+    pub fn record(&self) -> Option<&Value> {
+        self.record.as_deref()
+    }
+}
+
+/// `body` of a `kind` document with its `held` lines blank, so the others keep their places.
+/// `None` when it has none.
+fn without_held(kind: &str, body: &str, held: &HashSet<String>) -> Option<String> {
+    if held.is_empty() || !is_bundle_kind(kind) || body.lines().all(|l| !held.contains(l.trim())) {
+        return None;
+    }
+    let kept = body.lines().map(|line| match held.contains(line.trim()) {
+        true => "",
+        false => line,
+    });
+    Some(kept.collect::<Vec<_>>().join("\n"))
+}
+
+/// The title of a document that [`without_held`] changed to `body`: a held heading names it no more.
+fn title_left(kind: &str, id: &str, title: &str, body: &str) -> String {
+    match is_file(kind) {
+        true => extract_markdown_title(body, id),
+        false => title.to_owned(),
+    }
+}
+
 impl std::fmt::Debug for HitSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("HitSource")
@@ -298,6 +326,9 @@ pub struct MemorySearchOptions {
     pub kinds: Vec<String>,
     pub limit: usize,
     pub now_ms: u64,
+    /// Lines of the diary, the notes and friends' profiles that are searched and shown as if they
+    /// weren't there, each trimmed.
+    pub held: HashSet<String>,
 }
 
 impl Default for MemorySearchOptions {
@@ -306,6 +337,7 @@ impl Default for MemorySearchOptions {
             kinds: Vec::new(),
             limit: DEFAULT_MEMORY_LIMIT,
             now_ms: 0,
+            held: HashSet::new(),
         }
     }
 }
@@ -774,16 +806,38 @@ pub fn friend_impressions(friends_dir: &Path, id: &str) -> Result<Vec<Value>> {
 /// What a friend works on and what matters to them, one line each with the day it last held.
 fn friend_world(friends_dir: &Path, id: &str) -> String {
     let kept = friend_impressions(friends_dir, id).unwrap_or_default();
-    let lines = kept.iter().filter_map(|i| {
-        let label = match i["kind"].as_str()? {
-            "works_on" => "works on",
-            "matters" => "what matters to them",
-            _ => return None,
-        };
-        let day = i["lastConfirmedAt"].as_str()?.get(..10)?;
-        Some(format!("{label} (as of {day}): {}\n", i["text"].as_str()?))
-    });
+    let lines = kept.iter().filter_map(friend_world_line);
     lines.collect()
+}
+
+/// How a friend's profile words what friends has as `impression`, for the kinds it shows.
+pub fn friend_world_line(impression: &Value) -> Option<String> {
+    let label = match impression["kind"].as_str()? {
+        "works_on" => "works on",
+        "matters" => "what matters to them",
+        _ => return None,
+    };
+    let day = impression["lastConfirmedAt"].as_str()?.get(..10)?;
+    let text = impression["text"].as_str()?;
+    Some(format!("{label} (as of {day}): {text}\n"))
+}
+
+/// Every line of the diary and the notes in `bundle_root`.
+pub(crate) fn desk_lines(bundle_root: &Path) -> HashSet<String> {
+    let mut lines = HashSet::new();
+    for folder in ["diary", "notes"] {
+        let dir = bundle_root.join("desk").join("_record").join(folder);
+        let mut files = Vec::new();
+        collect_markdown_files(&dir, &dir, &mut files);
+        for text in files
+            .iter()
+            .filter_map(|(_, path)| std::fs::read_to_string(path).ok())
+        {
+            lines.extend(text.lines().map(|line| line.trim().to_owned()));
+        }
+    }
+    lines.remove("");
+    lines
 }
 
 fn collect_bundle_docs(bundle_root: &Path) -> Vec<PendingDoc> {
@@ -1784,14 +1838,23 @@ fn fill_ranked_snippet(
     words: &[String],
     rowid: i64,
     hit: &mut MemoryHit,
+    held: &HashSet<String>,
 ) -> bool {
-    let body: String = conn
+    let mut body: String = conn
         .query_row(
             "SELECT body FROM memory_fts WHERE rowid = ?1",
             params![rowid],
             |r| r.get(0),
         )
         .unwrap_or_default();
+    if let Some(left) = without_held(&hit.kind, &body, held) {
+        let title = title_left(&hit.kind, &hit.id, &hit.title, &left);
+        // It may have matched by a held line alone.
+        if left.trim().is_empty() || !words.iter().all(|w| has_word(&title, &left, w)) {
+            return false;
+        }
+        (body, hit.title) = (left, title);
+    }
     hit.source.text = body.as_str().into();
     // FTS stems more than `lines::says` does; a word only it can see can't be placed on a line.
     let seen: Vec<&String> = words
@@ -1834,7 +1897,11 @@ fn is_file(kind: &str) -> bool {
     matches!(kind, KIND_DIARY | KIND_NOTES)
 }
 
-fn indexed_texts(conn: &Connection, kinds: &[String]) -> Result<Vec<IndexedText>> {
+fn indexed_texts(
+    conn: &Connection,
+    kinds: &[String],
+    held: &HashSet<String>,
+) -> Result<Vec<IndexedText>> {
     let mut stmt =
         conn.prepare("SELECT doc_id, kind, title, body, updated_at_ms FROM memory_fts")?;
     let rows = stmt.query_map([], |r| {
@@ -1850,6 +1917,12 @@ fn indexed_texts(conn: &Connection, kinds: &[String]) -> Result<Vec<IndexedText>
     })?;
     let mut texts = rows.collect::<std::result::Result<Vec<_>, _>>()?;
     texts.retain(|t| kinds.is_empty() || kinds.contains(&t.kind));
+    for text in &mut texts {
+        if let Some(left) = without_held(&text.kind, &text.body, held) {
+            text.title = title_left(&text.kind, &text.id, &text.title, &left);
+            text.body = left.into();
+        }
+    }
     Ok(texts)
 }
 
@@ -1940,11 +2013,12 @@ fn worded_recall(
     message: Option<&str>,
     kinds: &[String],
     places: Places,
-    now_ms: u64,
+    options: &MemorySearchOptions,
     keep: &dyn Fn(&MemoryHit) -> bool,
 ) -> Result<Candidates> {
+    let (now_ms, held) = (options.now_ms, &options.held);
     let limit = places.limit;
-    let texts = indexed_texts(tx.conn(), kinds)?;
+    let texts = indexed_texts(tx.conn(), kinds, held)?;
     let mut lines: Vec<Line<'_>> = Vec::new();
     let mut text_of: Vec<usize> = Vec::new();
     for (at, text) in texts.iter().enumerate() {
@@ -2035,7 +2109,7 @@ fn worded_recall(
         }
     }
     let room = limit - warnings.len();
-    let mut hits = every_word_recall(tx, query, kinds, room, now_ms, keep)?;
+    let mut hits = every_word_recall(tx, query, kinds, room, now_ms, keep, held)?;
     // A record is one hit; a file has one for each line worth showing.
     let same = |shown: &MemoryHit, hit: &MemoryHit, line: usize| {
         shown.kind == hit.kind
@@ -2083,7 +2157,7 @@ fn worded_recall(
     }
     // The index also matches the start of a word, which the ranker may not.
     if !more && every_word >= room {
-        let wider = every_word_recall(tx, query, kinds, limit + 1, now_ms, keep)?;
+        let wider = every_word_recall(tx, query, kinds, limit + 1, now_ms, keep, held)?;
         let shown = |hit: &MemoryHit| hits.iter().any(|h| h.kind == hit.kind && h.id == hit.id);
         more = !wider.iter().all(shown);
     }
@@ -2107,6 +2181,7 @@ fn every_word_recall(
     limit: usize,
     now_ms: u64,
     keep: &dyn Fn(&MemoryHit) -> bool,
+    held: &HashSet<String>,
 ) -> Result<Vec<MemoryHit>> {
     let conn = tx.conn();
     let words = query_words(query);
@@ -2138,7 +2213,7 @@ fn every_word_recall(
                 continue;
             }
             // A day that has the words in different lines isn't about them together.
-            if !fill_ranked_snippet(conn, fts_query, &words, row.rowid, &mut hit) {
+            if !fill_ranked_snippet(conn, fts_query, &words, row.rowid, &mut hit, held) {
                 continue;
             }
             if !keep(&hit) || (full && hit.updated_at_ms <= newest_ms) {
@@ -2174,6 +2249,7 @@ fn listed_recall(
     kinds: &[String],
     limit: usize,
     keep: &dyn Fn(&MemoryHit) -> bool,
+    held: &HashSet<String>,
 ) -> Result<Vec<MemoryHit>> {
     let conn = tx.conn();
     let wanted: Vec<&str> = if kinds.is_empty() {
@@ -2239,11 +2315,13 @@ fn listed_recall(
             .then_with(|| a.kind.cmp(&b.kind))
             .then_with(|| a.id.cmp(&b.id))
     });
-    listed.truncate(limit);
 
-    let mut hits = Vec::with_capacity(listed.len());
+    let mut hits = Vec::with_capacity(limit.min(listed.len()));
     for (mut hit, source) in listed {
-        let body = match source {
+        if hits.len() == limit {
+            break;
+        }
+        let mut body = match source {
             ListedSource::Indexed(rowid) => conn
                 .query_row(
                     "SELECT body FROM memory_fts WHERE rowid = ?1",
@@ -2259,6 +2337,13 @@ fn listed_recall(
                 .map(flatten_json_text)
                 .unwrap_or_default(),
         };
+        if let Some(left) = without_held(&hit.kind, &body, held) {
+            if left.trim().is_empty() {
+                continue;
+            }
+            hit.title = title_left(&hit.kind, &hit.id, &hit.title, &left);
+            body = left;
+        }
         hit.source.text = body.as_str().into();
         hit.snippet = clean_snippet("", &body, &hit.title);
         hits.push(hit);
@@ -2463,7 +2548,7 @@ impl ArcStore {
         }
         let kinds = normalize_kinds(&options.kinds)?;
         let limit = effective_limit(options.limit);
-        self.read_transaction(|tx| listed_recall(tx, &kinds, limit, keep))
+        self.read_transaction(|tx| listed_recall(tx, &kinds, limit, keep, &options.held))
     }
 
     /// [`ArcStore::look_up_worded`] for a query, saying whether `options.limit` left any
@@ -2480,7 +2565,7 @@ impl ArcStore {
         let warnings = warning_places(limit);
         let places = Places { limit, warnings };
         self.read_transaction(|tx| {
-            worded_recall(tx, query, also, None, &kinds, places, options.now_ms, keep)
+            worded_recall(tx, query, also, None, &kinds, places, options, keep)
         })
     }
 
@@ -2497,16 +2582,7 @@ impl ArcStore {
     ) -> Result<Candidates> {
         let kinds = normalize_kinds(&options.kinds)?;
         self.read_transaction(|tx| {
-            worded_recall(
-                tx,
-                query,
-                also,
-                message,
-                &kinds,
-                CANDIDATES,
-                options.now_ms,
-                keep,
-            )
+            worded_recall(tx, query, also, message, &kinds, CANDIDATES, options, keep)
         })
     }
 }
@@ -2626,6 +2702,7 @@ mod tests {
             kinds: kinds.iter().map(|k| (*k).to_string()).collect(),
             limit,
             now_ms: NOW,
+            ..MemorySearchOptions::default()
         }
     }
 

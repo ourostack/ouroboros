@@ -9,10 +9,12 @@ use ouro_arc::Moment;
 use ouro_core::exec::{CancelToken, Progress, WeakTurn};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink, Turn};
 use ouro_sense_host::host::Host;
+use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+type SaidReaders = (Option<String>, Option<GroupChat>);
 type TurnTools = (WeakTurn, Vec<String>);
 
 pub struct Steering {
@@ -25,6 +27,11 @@ pub struct Steering {
     read: Mutex<HashMap<(String, bool), Read>>,
     /// Whether only Family reads a session whose turn goes on after a restart, until it looks.
     resumed: Mutex<HashMap<String, bool>>,
+    /// Who each session's turn last said it answers and who reads along. Chats in a terminal or a
+    /// developer tool have no journal that says so.
+    readers: Mutex<HashMap<String, SaidReaders>>,
+    /// Who reads what this machine answers another's session, as that one said.
+    read_by: Mutex<HashMap<String, Vec<String>>>,
     /// The tools each live turn ran up to its last finished step.
     ran: Mutex<HashMap<String, Vec<TurnTools>>>,
     /// The message each live turn answers, by [`Turn::id`]: a look runs on a token of its own, and
@@ -51,6 +58,8 @@ impl Steering {
             sink,
             read: Mutex::new(HashMap::new()),
             resumed: Mutex::new(HashMap::new()),
+            readers: Mutex::new(HashMap::new()),
+            read_by: Mutex::new(HashMap::new()),
             ran: Mutex::new(HashMap::new()),
             asked: Mutex::new(HashMap::new()),
         }
@@ -125,6 +134,57 @@ impl Steering {
             .filter(|m| read.shown.insert(m.key.clone(), m.at_ms).is_none())
             .map(|m| m.key.clone())
             .collect()
+    }
+
+    /// Notes who reads `session`, when its turn says.
+    pub(crate) fn note_readers(
+        &self,
+        session: &str,
+        friend: Option<&str>,
+        group: Option<&GroupChat>,
+    ) {
+        if friend.is_some() || group.is_some() {
+            let said = (friend.map(str::to_owned), group.cloned());
+            let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+            readers.insert(session.into(), said);
+        }
+    }
+
+    /// Notes that a turn of `session` named nobody, unless an earlier one did. It settles what
+    /// [`Self::note_a_reader`] couldn't know.
+    pub(crate) fn note_nobody_named(&self, session: &str) {
+        let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        let said = readers.entry(session.into()).or_default();
+        if *said == (None, Some(GroupChat::default())) {
+            *said = SaidReaders::default();
+        }
+    }
+
+    /// Notes that somebody reads `session`, unless it is known who: an approved turn that goes on
+    /// after a restart doesn't say.
+    pub(crate) fn note_a_reader(&self, session: &str) {
+        let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        let somebody = || (None, Some(GroupChat::default()));
+        readers.entry(session.into()).or_insert_with(somebody);
+    }
+
+    /// Notes `who` reads the answer to another machine's `session`, or that it didn't say.
+    pub(crate) fn note_read_by(&self, session: &str, who: Option<Vec<String>>) {
+        let mut read_by = self.read_by.lock().unwrap_or_else(PoisonError::into_inner);
+        match who {
+            Some(who) => read_by.insert(session.into(), who),
+            None => read_by.remove(session),
+        };
+    }
+
+    pub(crate) fn read_by(&self, session: &str) -> Option<Vec<String>> {
+        let read_by = self.read_by.lock().unwrap_or_else(PoisonError::into_inner);
+        read_by.get(session).cloned()
+    }
+
+    pub(crate) fn readers(&self, session: &str) -> SaidReaders {
+        let readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        readers.get(session).cloned().unwrap_or_default()
     }
 
     /// Whether `session` last looked with words whole, for a turn that goes on from an approval:

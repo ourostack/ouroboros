@@ -171,6 +171,7 @@ fn incremental_sync_indexes_all_continuity_tables_and_bundle_files() {
                 kinds: vec![KIND_DIARY.into()],
                 limit: 5,
                 now_ms,
+                ..MemorySearchOptions::default()
             },
         )
         .unwrap();
@@ -186,6 +187,7 @@ fn incremental_sync_indexes_all_continuity_tables_and_bundle_files() {
                 kinds: vec![KIND_FRIENDS.into()],
                 limit: 5,
                 now_ms,
+                ..MemorySearchOptions::default()
             },
         )
         .unwrap();
@@ -201,6 +203,7 @@ fn incremental_sync_indexes_all_continuity_tables_and_bundle_files() {
                 kinds: vec![KIND_NOTES.into()],
                 limit: 5,
                 now_ms,
+                ..MemorySearchOptions::default()
             },
         )
         .unwrap();
@@ -248,6 +251,7 @@ fn punctuation_safe_fallback_and_bm25_recency_ranking() {
                 kinds: vec![KIND_DIARY.into()],
                 limit: 10,
                 now_ms,
+                ..MemorySearchOptions::default()
             },
         )
         .unwrap();
@@ -271,6 +275,7 @@ fn punctuation_safe_fallback_and_bm25_recency_ranking() {
                     kinds: Vec::new(),
                     limit: 10,
                     now_ms,
+                    ..MemorySearchOptions::default()
                 },
             )
             .unwrap();
@@ -290,6 +295,7 @@ fn punctuation_safe_fallback_and_bm25_recency_ranking() {
             kinds: vec!["nonexistent_kind".into()],
             limit: 5,
             now_ms,
+            ..MemorySearchOptions::default()
         },
     );
     assert!(bad_kind.is_err());
@@ -331,6 +337,7 @@ fn the_newest_entry_on_a_subject_leads_and_older_ones_say_so() {
             kinds: Vec::new(),
             limit,
             now_ms,
+            ..MemorySearchOptions::default()
         };
         store.search_memory(query, &options).unwrap()
     };
@@ -340,6 +347,7 @@ fn the_newest_entry_on_a_subject_leads_and_older_ones_say_so() {
         kinds: Vec::new(),
         limit: 1,
         now_ms,
+        ..MemorySearchOptions::default()
     };
     let found = store
         .recall_candidates("gatefold", &[], None, &options, &|_| true)
@@ -374,6 +382,7 @@ fn the_newest_entry_on_a_subject_leads_and_older_ones_say_so() {
         kinds: Vec::new(),
         limit: 25,
         now_ms,
+        ..MemorySearchOptions::default()
     };
     let early = |hit: &ouro_arc::MemoryHit| hit.updated_at_ms < 1_796_200_000_000; // 2026-12-02
     let early = store.look_up(Some("gatefold"), &options, &early);
@@ -403,6 +412,7 @@ fn recalled(day: &str, lines: &str, query: &str, also: &[&str]) -> Vec<ouro_arc:
         kinds: Vec::new(),
         limit: 3,
         now_ms,
+        ..MemorySearchOptions::default()
     };
     let also: Vec<String> = also.iter().map(|word| word.to_string()).collect();
     store
@@ -431,6 +441,7 @@ fn a_search_says_when_it_left_something_out() {
             kinds: Vec::new(),
             limit,
             now_ms,
+            ..MemorySearchOptions::default()
         };
         store
             .recall_closest(query, &[], &options, &|_| true)
@@ -585,6 +596,7 @@ fn recall_finds_a_friend_by_what_they_work_on_and_care_about() {
             kinds: vec![KIND_FRIENDS.into()],
             limit: 5,
             now_ms: 1,
+            ..MemorySearchOptions::default()
         };
         store.search_memory(query, &options).unwrap()
     };
@@ -630,6 +642,7 @@ fn a_friend_two_copies_changed_is_found_by_what_either_noted() {
             kinds: vec![KIND_FRIENDS.into()],
             limit: 5,
             now_ms: 1,
+            ..MemorySearchOptions::default()
         };
         let hits = store.search_memory(query, &options).unwrap();
         assert_eq!(hits.len(), 1, "{query}: {hits:?}");

@@ -201,6 +201,29 @@ impl TeamsHandler {
         Ok(allowed(&member["tenantId"]) && !outsider)
     }
 
+    /// Everybody in a chat but the agent, as Teams lists them now. A channel's list can leave out
+    /// people it is shared with, so a channel has no answer.
+    fn people(&self, conv_id: &str) -> Result<Value, RpcError> {
+        let no = |why: &str| RpcError::new(code::TERMINAL, why);
+        if conv_id.contains("@thread.") && !conv_id.ends_with("@thread.v2") {
+            return Err(no("Teams doesn't list everyone who reads a channel"));
+        }
+        let conv = (self.hub.conversation(conv_id))
+            .ok_or_else(|| no("nobody has written in this conversation yet"))?;
+        let members = self.api.members(conv_id, &conv)?;
+        let others = members.iter().filter(|m| m["id"] != conv.bot.id.as_str());
+        let people: Vec<Value> = others
+            .map(|m| {
+                let account = [&m["aadObjectId"], &m["objectId"], &m["id"]]
+                    .into_iter()
+                    .filter_map(Value::as_str)
+                    .find(|id| !id.trim().is_empty());
+                json!({"account": account, "name": m["name"], "tenant_id": m["tenantId"]})
+            })
+            .collect();
+        Ok(json!({"people": people}))
+    }
+
     pub fn send_health(&self) -> Arc<SendHealth> {
         self.api.send_health()
     }
@@ -971,12 +994,18 @@ impl SenseHandler for TeamsHandler {
     }
 
     fn execute_action(&self, req: &ActionRequest) -> ActionResult {
-        if req.action != ActionName::PersonVouch {
-            let e = RpcError::new(code::UNSUPPORTED, "action not supported by sense-teams");
-            return ActionResult::error(&req.request_id, e);
-        }
-        match self.knows(&req.args) {
-            Ok(known) => ActionResult::ok(&req.request_id, json!({"known": known})),
+        let answer = match req.action {
+            ActionName::PersonVouch => self.knows(&req.args).map(|known| json!({"known": known})),
+            ActionName::PlacePeople => {
+                self.people(req.args["conversation_id"].as_str().unwrap_or_default())
+            }
+            _ => {
+                let e = RpcError::new(code::UNSUPPORTED, "action not supported by sense-teams");
+                return ActionResult::error(&req.request_id, e);
+            }
+        };
+        match answer {
+            Ok(answer) => ActionResult::ok(&req.request_id, answer),
             Err(e) => {
                 emit(
                     self.telemetry.as_ref(),

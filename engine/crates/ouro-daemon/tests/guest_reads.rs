@@ -478,14 +478,12 @@ fn a_friend_who_asks_for_something_private_gets_a_way_to_it_that_works() {
             // `look_up` still searches this chat's kept lines, and finds none.
             assert_eq!(failed, *tool != "look_up", "{tool}: {said}");
             assert!(!said.contains("Robin ordered"), "{tool}: {said}");
-            // Below Friend the tool isn't there to use.
-            let named = said.contains("`family_request`");
-            assert_eq!(named, trust == Trust::Friend, "{tool} at {trust:?}: {said}");
-            if !named {
-                continue;
-            }
+            assert!(
+                said.contains("`family_request`"),
+                "{tool} at {trust:?}: {said}"
+            );
             // Every field the refusal names, and no other, is what the call takes.
-            let mut ask = json!({"step": format!("Send Sam what {tool} has")});
+            let mut ask = json!({"step": format!("Send Sam what {tool} has for {trust:?}")});
             for field in ["why", "evidence"] {
                 assert!(said.contains(&format!("`{field}`")), "{said}");
                 ask[field] = json!("Sam asked for it");
@@ -494,7 +492,11 @@ fn a_friend_who_asks_for_something_private_gets_a_way_to_it_that_works() {
             assert!(!failed && left.contains("pending"), "{left}");
         }
     }
-    assert_eq!(tick(&w, vec![]).len(), look_ups.len(), "a turn for each");
+    assert_eq!(
+        tick(&w, vec![]).len(),
+        2 * look_ups.len(),
+        "a turn for each"
+    );
 }
 
 #[test]
@@ -552,7 +554,7 @@ fn a_review_is_told_where_to_answer_by_the_records_and_not_by_the_request() {
             (&to["sense"], &to["conversation_id"]),
             (&json!("chat"), &json!("sam"))
         );
-        assert!(!to["readers"].as_str().unwrap().contains("group"), "{to}");
+        assert_eq!(to["readers"][0]["trust"], "stranger", "{to}");
     }
     for (from, chat, thread, group) in [
         ("chat:street", "street", None, true),
@@ -573,8 +575,8 @@ fn a_review_is_told_where_to_answer_by_the_records_and_not_by_the_request() {
         let to = asked_in(from, Trust::Friend);
         assert_eq!(to["conversation_id"], chat, "{from}: {to}");
         assert_eq!(to["thread"].as_str(), thread, "{from}: {to}");
-        let readers = to["readers"].as_str().unwrap();
-        assert_eq!(readers.contains("group"), group, "{from}: {to}");
+        let unlisted = (to["readers"].as_str()).is_some_and(|r| r.contains("group"));
+        assert_eq!(unlisted, group, "{from}: {to}");
     }
     assert!(asked_in("habit:night", Trust::Own).is_null());
 }
@@ -1212,7 +1214,7 @@ fn a_family_request_needs_a_private_review_and_the_first_decision_stands() {
     let report = w.daemon.run_turn(&group, &SyntheticModel).unwrap();
     assert!(report.text.contains("only Family"), "{report:?}");
     for (trust, input) in [
-        (Trust::Acquaintance, ask),
+        (Trust::Stranger, ask),
         (Trust::Friend, json!({})),
         (
             Trust::Friend,

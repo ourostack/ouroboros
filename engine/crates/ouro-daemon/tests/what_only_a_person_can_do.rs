@@ -20,7 +20,8 @@ const HANDS_OVER: [&str; 13] = [
 ];
 
 /// What makes that right: the thing is the person's to give, or no KVM reaches the machine.
-const ONLY_A_PERSON: [&str; 8] = [
+/// Whether somebody else may have what is the owner's is the owner's to say.
+const ONLY_A_PERSON: [&str; 11] = [
     "password",
     "2fa",
     "recovery code",
@@ -29,6 +30,9 @@ const ONLY_A_PERSON: [&str; 8] = [
     "must approve",
     "no kvm",
     "don't ask the person",
+    "a yes from the owner",
+    "the owner said yes to this very thing",
+    "the owner would be fine with them having",
 ];
 
 /// The texts in `source` that hand something over without saying why it has to be a person.
@@ -97,6 +101,7 @@ fn the_check_catches_the_texts_that_sent_agents_to_ari() {
     for right in [
         r#""only if it has none the person enters the password""#,
         "// ask the person",
+        r#""give nothing unless the owner said yes to this very thing; without it, ask the owner""#,
     ] {
         assert!(wrongly_handed_over(right).is_empty(), "{right}");
     }

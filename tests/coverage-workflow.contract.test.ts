@@ -45,8 +45,14 @@ describe("coverage workflow contract", () => {
       .filter(({ job }) => job
         .replace(queueAndMain, "")
         .replace(/github\.event_name == 'merge_group' && [^|\n]*\|\|/, "")
-        .includes("ubuntu-26.04"))
+        .match(/ubuntu-26\.04(?!-arm)/))
     expect(pullRequestsInTheLine.map(({ name }) => name)).toEqual([])
+
+    // A landed release's short jobs have a line that nothing else joins, the queue included: among others they waited 5 to 9 minutes
+    // (2 January 2027, ourostack/.github#922).
+    const releaseLine = everyJob.filter(({ job }) => job.replace(/^\s*#.*\n/gm, "").includes("ubuntu-26.04-arm"))
+    expect(releaseLine.map(({ name }) => name)).toEqual(["resolve-version", "release", "ahead"].map((name) => `rust-v2-release.yml ${name}`))
+    expect(releaseLine[0].job).toContain("runs-on: ${{ github.event_name == 'push' && 'ubuntu-26.04-arm' || 'ubuntu-24.04-arm' }}\n")
 
     const outsideTheLine = ["coverage.yml", "ax-xray.yml", "rust-v2-sim.yml", "v2-plugins.yml"]
       .flatMap(jobsIn)

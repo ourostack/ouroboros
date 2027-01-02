@@ -63,7 +63,8 @@ fn down_with_open_record(removed_before_down: bool) {
         let desc = read_descriptor(&root).unwrap();
         ControlClient::from_descriptor(&desc).shutdown().unwrap();
         let deadline = Instant::now() + ControlClient::DEFAULT_READ_TIMEOUT;
-        while descriptor_path.try_exists().unwrap() {
+        // A deleted file that is still held open can answer "access denied" instead of yes or no.
+        while !matches!(descriptor_path.try_exists(), Ok(false)) {
             assert!(
                 Instant::now() < deadline,
                 "daemon did not remove its record"
