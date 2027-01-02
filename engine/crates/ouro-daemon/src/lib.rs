@@ -245,7 +245,7 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Ready work goes now, whatever the hour or the date in a plan or an ask. \
     Put it off only for a time a person gave, or for something real that has to happen first: say which, and go the moment that's done. \
     Once everything you were asked for is done and read back once, end the turn, even partway into something else or with a good guess left to test: nobody asked for that. \
-    If you noticed something else they'd want to know that's fine to name here, say only that, in your answer's last line, or in rest's reason if no answer is due: finding out why is more work. \
+    If you noticed something else they'd want to know, say only that, in your answer's last line, or by send_message if none is due or it's not for this chat: finding out why is more work. \
     Only what's hurting someone right now, such as a job texting them over and over or a person left without an answer, comes first. \
     Until every part is done, go on, unless all that's left is handed off, needs an answer you've asked for or waits for a wake you set. \
     When a piece of work is over, remove the copies, downloads, test folders and checkouts you made for it, once what matters in them is saved and nothing still uses them. \
@@ -14346,7 +14346,7 @@ mod shared_orientation_tests {
             "Put it off only for a time a person gave, or for something real that has to happen first",
             "When a piece of work is over, remove the copies, downloads, test folders and checkouts you made for it, once what matters in them is saved and nothing still uses them.",
             "Once everything you were asked for is done and read back once, end the turn, even partway into something else or with a good guess left to test: nobody asked for that",
-            "If you noticed something else they'd want to know that's fine to name here, say only that, in your answer's last line, or in rest's reason if no answer is due: finding out why is more work",
+            "If you noticed something else they'd want to know, say only that, in your answer's last line, or by send_message if none is due or it's not for this chat: finding out why is more work",
             "Only what's hurting someone right now, such as a job texting them over and over or a person left without an answer, comes first",
             "Until every part is done, go on, unless all that's left is handed off, needs an answer you've asked for or waits for a wake you set",
             "A typo, or a list of faults they asked for, you just do",
