@@ -15,6 +15,7 @@ use crate::proprioception::go;
 use crate::proprioception::lessons;
 use crate::proprioception::now_board::View;
 use crate::proprioception::peer_board::{Row, boards, is_agent};
+use crate::proprioception::shown::Shown;
 use ouro_arc::ArcStore;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ContentBlock, Message, Role, Trust};
@@ -155,6 +156,8 @@ pub(crate) struct Desk {
     /// Each peer's name and the lessons it keeps.
     pub(super) taught: Vec<(String, Vec<String>)>,
     pub(super) bundle_root: PathBuf,
+    /// What of other chats this turn may be shown.
+    shown: Shown,
     /// What this turn had no room for: news of cards it was given by id, and an excerpt's lines.
     named: Mutex<HashSet<String>>,
 }
@@ -1057,6 +1060,7 @@ impl Desk {
                 peers,
                 taught,
                 bundle_root: view.bundle_root.to_path_buf(),
+                shown: view.shown.clone(),
                 named: Mutex::default(),
             }
         })
@@ -1530,7 +1534,7 @@ impl Desk {
                 &page,
                 &had,
                 &clean,
-                arc,
+                (arc, &self.shown),
                 &self.bundle_root,
                 room,
             ));

@@ -4,11 +4,15 @@
 //! hours`. The agent writes it, so a turn that works with the card is told what the journal here
 //! says of it: who sent those words and when, or that no message has them and the go is only the
 //! agent's own reading. Whose yes counts for what is the agent's to judge.
+//!
+//! A go said in a chat that is held back from whoever reads the turn isn't told there at all: the
+//! card's line has its words too.
 
 use crate::heart::untold;
 use crate::local_time;
 use crate::proprioception::peer_board::is_agent;
 use crate::proprioception::related::{Page, QUOTES, plain};
+use crate::proprioception::shown::Shown;
 use ouro_arc::{ArcStore, MomentKind, UNIFIED_THREAD_TRANSPORTS};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::Value;
@@ -69,11 +73,25 @@ impl Go {
         }
     }
 
-    /// What the journal here says of it.
-    fn check(&self, arc: &ArcStore, root: &Path) -> ouro_arc::Result<String> {
+    /// What the journal here says of it, or `None` when it rests on a chat held back here.
+    fn check(
+        &self,
+        arc: &ArcStore,
+        shown: &Shown,
+        root: &Path,
+    ) -> ouro_arc::Result<Option<String>> {
         const OWN: &str = "so this is your own reading and not their words";
+        let id = self.message();
+        let found = match id {
+            Some(id) => arc.moments_named(id, None)?,
+            None => Vec::new(),
+        };
+        let found: Vec<_> = (found.into_iter())
+            .filter(|m| m.kind == MomentKind::Received || m.kind == MomentKind::Handed)
+            .collect();
+        let kept = found.iter().any(|m| !shown.moment(arc, m));
         if self.words.trim().is_empty() {
-            return Ok(format!("it quotes nobody, {OWN}"));
+            return Ok((!kept).then(|| format!("it quotes nobody, {OWN}")));
         }
         let mut people = BundleFriends::new(root).records();
         let lead = plain(&self.lead);
@@ -82,22 +100,28 @@ impl Go {
         let whole = people.iter().filter(|f| is_in(&f.name, &lead));
         let whole: Vec<String> = whole.map(|f| plain(first_name(f))).collect();
         people.retain(|f| is_in(&f.name, &lead) || !whole.contains(&plain(first_name(f))));
-        let id = self.message();
-        let (mut named, mut newest) = (None, None);
+        let (mut named, mut newest, mut kept) = (None, None, kept);
         for person in &people {
-            let found = self.said_by(person, id, arc)?;
+            let found = self.said_by(person, id, arc, shown)?;
+            kept |= found.kept;
             named = later(named, found.named.map(|said| (person, said)));
             newest = later(newest, found.newest.map(|said| (person, said)));
         }
+        // The message it means decides. When that isn't found, any chat held back that it may come
+        // from does.
+        let meant = if id.is_some() { &named } else { &newest };
+        if meant.as_ref().map_or(kept, |(_, said)| said.kept) {
+            return Ok(None);
+        }
         if let Some((person, said)) = named {
-            return Ok(format!(
+            return Ok(Some(format!(
                 "{} said this {}",
                 person.name,
                 self.shown(root, person, &said)
-            ));
+            )));
         }
         let Some(id) = id else {
-            return Ok(match newest {
+            return Ok(Some(match newest {
                 // Short words are said often, and only an id tells which time is meant.
                 Some((person, said)) => format!(
                     "{} said this {}; that is the newest message with these words, and no id says \
@@ -108,13 +132,9 @@ impl Go {
                 None => "no message on this machine from them has these words, so nothing here \
                          shows it's their go"
                     .into(),
-            });
+            }));
         };
-        let found = arc.moments_named(id, None)?.into_iter();
-        let found: Vec<_> = found
-            .filter(|m| m.kind == MomentKind::Received || m.kind == MomentKind::Handed)
-            .collect();
-        Ok(if found.is_empty() {
+        Ok(Some(if found.is_empty() {
             // The desk reaches an agent's other machines, and its messages don't.
             format!("message {id} isn't on this machine, so nothing here shows it's their go")
         } else if let Some((person, said)) = newest {
@@ -132,7 +152,7 @@ impl Go {
             )
         } else {
             format!("message {id} doesn't have these words, {OWN}")
-        })
+        }))
     }
 
     /// The newest message from `person` with these words, and the newest that `id` names. An edit
@@ -142,6 +162,7 @@ impl Go {
         person: &FriendRecord,
         id: Option<&str>,
         arc: &ArcStore,
+        shown: &Shown,
     ) -> ouro_arc::Result<Found> {
         let mut found = Found::default();
         let mut read = HashSet::new();
@@ -151,13 +172,17 @@ impl Go {
             }
             let this = message_id(payload);
             let chat = chat(payload).unwrap_or_default();
+            let text = said(payload);
+            let has_it = self.is_said_in(&text);
+            let kept = has_it && !shown.session(arc, &chat);
+            // One changed since counts here too: the card still has its words.
+            found.kept |= kept;
             if let Some(this) = &this
                 && !read.insert((chat.clone(), this.clone()))
             {
                 return None;
             }
-            let text = said(payload);
-            if !self.is_said_in(&text) {
+            if !has_it {
                 return None;
             }
             let said = || Said {
@@ -165,6 +190,7 @@ impl Go {
                 place: format!(", in {chat}"),
                 id: this.clone(),
                 text: text.clone(),
+                kept,
             };
             found.newest.get_or_insert_with(said);
             if id.is_none() {
@@ -200,12 +226,16 @@ struct Said {
     place: String,
     id: Option<String>,
     text: String,
+    /// Whether its chat is held back from whoever reads this turn.
+    kept: bool,
 }
 
 #[derive(Default)]
 struct Found {
     named: Option<Said>,
     newest: Option<Said>,
+    /// Whether a chat held back here has the words, in a message that was changed since too.
+    kept: bool,
 }
 
 fn later<'a>(
@@ -293,7 +323,7 @@ pub(super) fn told(
     page: &Page,
     had: &str,
     clean: &dyn Fn(&str) -> String,
-    arc: &ArcStore,
+    (arc, shown): (&ArcStore, &Shown),
     root: &Path,
     most: usize,
 ) -> Vec<String> {
@@ -304,16 +334,24 @@ pub(super) fn told(
         lines.extend(new(&line).then_some(line));
     }
     let gos: Vec<Go> = page.body.lines().filter_map(Go::parse).collect();
+    // Whether every go may be told here. Which steps have none isn't said otherwise.
+    let mut all = true;
     for go in &gos {
         // told: the next step checks the others, since the history doesn't hold them
         if lines.len() >= most {
+            all &= shown.every_chat();
             break;
         }
         let says = format!("Go on {id}: {} {CHECKED}", go.line);
         if new(&says) {
-            let found = go.check(arc, root);
-            let found = found.unwrap_or_else(|e| format!("the journal can't be read: {e}"));
-            lines.push(format!("{says} {found}."));
+            let found = match go.check(arc, shown, root) {
+                Ok(found) => found,
+                Err(e) => shown
+                    .every_chat()
+                    .then(|| format!("the journal can't be read: {e}")),
+            };
+            all &= found.is_some();
+            lines.extend(found.map(|found| format!("{says} {found}.")));
         }
     }
     let whole: Vec<String> = gos.iter().map(|go| plain(&go.covers)).collect();
@@ -322,7 +360,7 @@ pub(super) fn told(
     let covers = covers.flat_map(|part| part.split(" and ").chain([part]));
     let covers = covers.map(plain);
     let covers: Vec<String> = covers.filter(|part| !part.trim().is_empty()).collect();
-    if !covers.is_empty() {
+    if all && !covers.is_empty() {
         let rows = untold::steps(&page.body).unwrap_or_default();
         let left = rows.iter().filter(|s| !s.settled() && !s.tells());
         let left = left.map(untold::Step::name);
@@ -348,6 +386,7 @@ pub(super) fn told(
 mod tests {
     use super::{plain, told};
     use crate::proprioception::related::Page;
+    use crate::proprioception::shown::Shown;
     use ouro_arc::{ArcStore, InboundEvent};
     use serde_json::{Value, json};
     use std::fs;
@@ -403,6 +442,10 @@ mod tests {
         }
 
         fn told(&self, status: &str, body: &str, had: &str) -> String {
+            self.told_to(&Shown::default(), status, body, had)
+        }
+
+        fn told_to(&self, shown: &Shown, status: &str, body: &str, had: &str) -> String {
             let page = Page::parse(&format!("---\nstatus: {status}\n---\n{body}")).unwrap();
             let clean = str::to_string;
             told(
@@ -410,7 +453,7 @@ mod tests {
                 &page,
                 had,
                 &clean,
-                &self.arc,
+                (&self.arc, shown),
                 self.root.path(),
                 6,
             )
@@ -442,6 +485,43 @@ mod tests {
         shop.hear(3, "nora", "👍");
         let thumb = shop.told("processing", "**Go:** Nora, message 3: \"👍\"", "");
         assert!(thumb.contains("Nora Vale said this"), "{thumb}");
+    }
+
+    #[test]
+    fn a_go_from_a_chat_kept_from_the_reader_is_not_told_there() {
+        let shop = Shop::new();
+        shop.hear(1, "nora", "book the cake for Omar's party");
+        shop.hear_as(2, 1, "nora", "book the big cake", json!({}));
+        shop.hear(3, "nora", "do the menu");
+        shop.hear_as(4, 4, "nora", "do the menu", json!({"conversation_id": "6"}));
+        let limit = json!([{"id": "i-1", "kind": "limit", "basis": "stated", "saidBy": "nora",
+            "about": {"person": "omar"}, "text": "not a word to Omar", "confidence": "high",
+            "evidence": [{"room": "telegram:5", "at": ouro_arc::format_iso8601_utc(AT + 60_000)}]}]);
+        fs::create_dir_all(shop.root.path().join("friends/_impressions")).unwrap();
+        let path = shop.root.path().join("friends/_impressions/limits.json");
+        fs::write(path, limit.to_string()).unwrap();
+        let (arc, root) = (&shop.arc, shop.root.path());
+        let to = |who| Shown::to(arc, root, "telegram:9", Some(who), None, AT + 600_000);
+        let omar = to("omar");
+        for go in [
+            "Nora, message 1: \"book the big cake\"",
+            "Nora: \"book the big cake\"",
+            // Words she changed since, words of the agent's own, and no words at all.
+            "Nora, message 1: \"book the cake\"",
+            "Nora: \"book the cake\"",
+            "Nora, message 1: \"cake, yes\"",
+            "Nora, message 1, wants a cake",
+            "Nora, message 3: \"do the menu\"",
+        ] {
+            let body = format!("**Go:** {go}. Covers: menu\n\n{STEPS}");
+            assert_eq!(shop.told_to(&omar, "processing", &body, ""), "", "{go}");
+            let told = shop.told_to(&to("juno"), "processing", &body, "");
+            assert!(told.contains("Checked:"), "{told}");
+        }
+        // What she said in another chat still shows.
+        let menu = "**Go:** Nora, message 4: \"do the menu\"";
+        let told = shop.told_to(&omar, "processing", menu, "");
+        assert!(told.ends_with("in telegram:6."), "{told}");
     }
 
     #[test]
