@@ -21,7 +21,7 @@ use ouro_sense_sdk::{
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1478,8 +1478,15 @@ fn an_approval_reads_the_agents_correction_in_another_thread_but_not_another_cha
 
 #[test]
 fn an_approval_requires_outgoing_files_elsewhere_in_its_chat_to_be_read() {
+    use base64::Engine as _;
     const CONTENTS: &str = "The order must now be three boxes instead of five.";
-    struct Judge(AtomicUsize);
+    const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    struct Judge {
+        questions: AtomicUsize,
+        image: bool,
+        overflow: AtomicBool,
+        pictures: Mutex<Vec<bool>>,
+    }
     impl ModelExecutor for Judge {
         fn complete(
             &self,
@@ -1487,11 +1494,24 @@ fn an_approval_requires_outgoing_files_elsewhere_in_its_chat_to_be_read() {
             cancel: &CancelToken,
         ) -> Result<ModelStream, ModelError> {
             if crate::boot::is_still_asked(request) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                assert!(
-                    request.messages.iter().any(|m| m.text().contains(CONTENTS)),
-                    "the deciding model did not see the complete file"
-                );
+                self.questions.fetch_add(1, Ordering::SeqCst);
+                if self.image {
+                    let pictured = request
+                        .messages
+                        .iter()
+                        .flat_map(ouro_core::Message::media_handles)
+                        .any(|handle| handle == format!("data:image/png;base64,{PIXEL}"));
+                    self.pictures.lock().unwrap().push(pictured);
+                    if self.overflow.swap(false, Ordering::SeqCst) {
+                        assert!(pictured, "the overflow did not exercise a real image");
+                        return Err(ModelError::ContextOverflow("too long".into()));
+                    }
+                } else {
+                    assert!(
+                        request.messages.iter().any(|m| m.text().contains(CONTENTS)),
+                        "the deciding model did not see the complete file"
+                    );
+                }
                 let events = [
                     ouro_core::ModelEvent::TextDelta("RUN".into()),
                     ouro_core::ModelEvent::Stop(ouro_core::StopReason::EndTurn),
@@ -1501,13 +1521,17 @@ fn an_approval_requires_outgoing_files_elsewhere_in_its_chat_to_be_read() {
             SyntheticModel.complete(request, cancel)
         }
     }
-    for (same_chat, caption, read) in [
-        (true, "Revised order terms.", false),
-        (true, "", false),
-        (false, "Revised order terms.", false),
-        (false, "", false),
-        (true, "Revised order terms.", true),
-        (true, "", true),
+    for (same_chat, caption, read, picture) in [
+        (true, "Revised order terms.", false, None),
+        (true, "", false, None),
+        (false, "Revised order terms.", false, None),
+        (false, "", false, None),
+        (true, "Revised order terms.", true, None),
+        (true, "", true, None),
+        (true, "", false, Some("unread")),
+        (true, "", true, Some("visible")),
+        (true, "", true, Some("unavailable")),
+        (true, "", true, Some("overflow")),
     ] {
         let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
         let world =
@@ -1523,14 +1547,29 @@ fn an_approval_requires_outgoing_files_elsewhere_in_its_chat_to_be_read() {
             .unwrap();
         let since = clock.now_ms();
         clock.advance(1_000);
-        let file = world.root.join("revised-terms.txt");
-        std::fs::write(&file, CONTENTS).unwrap();
+        let (name, mime, bytes) = if picture.is_some() {
+            (
+                "revised-terms.png",
+                "image/png",
+                base64::engine::general_purpose::STANDARD
+                    .decode(PIXEL)
+                    .unwrap(),
+            )
+        } else {
+            (
+                "revised-terms.txt",
+                "text/plain",
+                CONTENTS.as_bytes().to_vec(),
+            )
+        };
+        let file = world.root.join(name);
+        std::fs::write(&file, &bytes).unwrap();
         let conversation = if same_chat { "room" } else { "another-room" };
         let call = json!({
             "sense": "telegram",
             "conversation_id": conversation,
             "text": caption,
-            "attachments": [{"path": file, "name": "revised-terms.txt", "mime": "text/plain"}]
+            "attachments": [{"path": file, "name": name, "mime": mime}]
         });
         let mut send = TurnRequest::new(
             &format!("telegram:{conversation}"),
@@ -1552,6 +1591,7 @@ fn an_approval_requires_outgoing_files_elsewhere_in_its_chat_to_be_read() {
         let outgoing = world
             .daemon
             .arc_store()
+            .unwrap()
             .sent_messages_since("telegram", conversation, since)
             .unwrap()
             .into_iter()
@@ -1560,16 +1600,38 @@ fn an_approval_requires_outgoing_files_elsewhere_in_its_chat_to_be_read() {
         assert_eq!(outgoing.2, caption);
         assert_eq!(outgoing.3.len(), 1);
         let staged = outgoing.3[0]["path"].as_str().unwrap();
-        assert_eq!(std::fs::read_to_string(staged).unwrap(), CONTENTS);
+        assert_eq!(std::fs::read(staged).unwrap(), bytes);
         if read {
             let call = json!({"path": staged});
-            let mut open = TurnRequest::new("telegram:room#a", &format!("/tool read_file {call}"));
+            let tool = if picture.is_some() {
+                "view_image"
+            } else {
+                "read_file"
+            };
+            let mut open = TurnRequest::new("telegram:room#a", &format!("/tool {tool} {call}"));
             open.transport = Some("telegram".into());
             open.trust = Trust::Family;
             open.inbound_key = Some(world.next_key("read-file"));
             let opened = world.daemon.run_turn(&open, &SyntheticModel).unwrap();
             assert_eq!(opened.status, "completed", "{}", opened.text);
-            assert!(opened.text.contains(CONTENTS), "{}", opened.text);
+            assert!(
+                opened.text.contains(if picture.is_some() {
+                    "Loaded image"
+                } else {
+                    CONTENTS
+                }),
+                "{}",
+                opened.text
+            );
+        }
+        if picture == Some("unavailable") {
+            let stored: Vec<_> = std::fs::read_dir(world.root.join("state").join("session-media"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(std::fs::read(&stored[0]).unwrap(), bytes);
+            std::fs::remove_file(&stored[0]).unwrap();
         }
         let answer = ouro_core::policy::ApprovalAnswer {
             checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
@@ -1577,16 +1639,41 @@ fn an_approval_requires_outgoing_files_elsewhere_in_its_chat_to_be_read() {
             approved: true,
             actor_trust: Trust::Family,
         };
-        let judge = Judge(AtomicUsize::new(0));
+        let judge = Judge {
+            questions: AtomicUsize::new(0),
+            image: picture.is_some(),
+            overflow: AtomicBool::new(picture == Some("overflow")),
+            pictures: Mutex::new(Vec::new()),
+        };
         let report = world
             .daemon
             .decide_approval(&answer, None, LaneName::Outward, &judge)
             .unwrap();
         assert_eq!(
-            judge.0.load(Ordering::SeqCst),
-            usize::from(same_chat && read)
+            judge.questions.load(Ordering::SeqCst),
+            match picture {
+                Some("overflow") => 2,
+                Some("visible") => 1,
+                Some(_) => 0,
+                None => usize::from(same_chat && read),
+            }
         );
-        assert_eq!(report.call_ran, Some(!same_chat || read), "{}", report.text);
+        if picture.is_some() {
+            let shown = judge.pictures.lock().unwrap();
+            match picture {
+                Some("visible") => assert_eq!(*shown, [true]),
+                Some("overflow") => assert_eq!(*shown, [true, false]),
+                _ => assert!(shown.is_empty()),
+            }
+            assert_eq!(report.overflow_retries, 0);
+            assert_eq!(report.trimmed_messages, 0);
+        }
+        let should_run = match picture {
+            Some("visible") => true,
+            Some(_) => false,
+            None => !same_chat || read,
+        };
+        assert_eq!(report.call_ran, Some(should_run), "{}", report.text);
         assert!(
             world
                 .daemon

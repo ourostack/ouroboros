@@ -168,7 +168,7 @@ struct Shown<'a> {
     lines: Vec<String>,
     pictures: Vec<&'a str>,
     calls: Vec<(&'a str, &'a str, &'a Value)>,
-    answered: Vec<(&'a str, Option<&'a str>)>,
+    answered: Vec<(&'a str, Option<&'a str>, Vec<&'a str>)>,
 }
 
 /// The lines of `text` that say something, as they are compared. What a later turn quotes of a
@@ -205,10 +205,26 @@ impl<'a> Shown<'a> {
                     tool_use_id,
                     content,
                     is_error,
+                    media,
                     ..
-                } => shown
-                    .answered
-                    .push((tool_use_id, (!*is_error).then_some(content.as_str()))),
+                } => {
+                    let pictures = media
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::Media {
+                                handle, mime_type, ..
+                            } if !*is_error && mime_type.starts_with("image/") => {
+                                Some(handle.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    shown.answered.push((
+                        tool_use_id,
+                        (!*is_error).then_some(content.as_str()),
+                        pictures,
+                    ));
+                }
                 _ => {}
             }
         }
@@ -330,7 +346,7 @@ fn is_opened(key: &str, file: &Value, shown: &[Shown<'_>]) -> bool {
     let mut read = HashSet::new();
     let mut resolved = HashMap::new();
     for (at, message) in shown.iter().enumerate() {
-        for (id, content) in &message.answered {
+        for (id, content, pictures) in &message.answered {
             let batch = shown[..at]
                 .iter()
                 .rposition(|message| message.calls.iter().any(|(call, _, _)| call == id));
@@ -350,11 +366,13 @@ fn is_opened(key: &str, file: &Value, shown: &[Shown<'_>]) -> bool {
             let Some(content) = content else {
                 continue;
             };
-            if *name != "read_file"
-                || !input["path"]
-                    .as_str()
-                    .is_some_and(|path| paths.contains(&path))
-            {
+            let same_file = input["path"]
+                .as_str()
+                .is_some_and(|path| paths.contains(&path));
+            if *name == "view_image" && same_file && !pictures.is_empty() {
+                return true;
+            }
+            if *name != "read_file" || !same_file {
                 continue;
             }
             if let Some((start, end, lines)) = file_range(content) {
@@ -470,6 +488,40 @@ mod tests {
         assert!(holds(&[talk("n", "no 1234"), reaction], &[]));
         for words in ["1234", "no", "stop it if it rains"] {
             assert!(!holds(&[talk("n", words)], &[]), "{words}");
+        }
+    }
+
+    #[test]
+    fn a_picture_is_bound_to_its_successful_exact_view_result() {
+        for failed_first in [false, true] {
+            let calls = Message::assistant(vec![
+                ContentBlock::tool_use("same", "view_image", json!({"path": "/kept/a/terms.png"})),
+                ContentBlock::tool_use("same", "view_image", json!({"path": "/kept/b/terms.png"})),
+            ]);
+            let picture = ContentBlock::media(
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                "image/png",
+                Some("terms.png".into()),
+            );
+            let mut first = ContentBlock::tool_result("same", "metadata or failure", failed_first);
+            if failed_first && let ContentBlock::ToolResult { media, .. } = &mut first {
+                media.push(picture.clone());
+            }
+            let mut second = ContentBlock::tool_result("same", "Loaded image", false);
+            if let ContentBlock::ToolResult { media, .. } = &mut second {
+                media.push(picture);
+            }
+            let results = Message::user(vec![first, second]);
+            let shown = [
+                Shown::of(None, &calls.content),
+                Shown::of(None, &results.content),
+            ];
+            let a =
+                json!({"handle": "attachment:a", "path": "/kept/a/terms.png", "name": "terms.png"});
+            let b =
+                json!({"handle": "attachment:b", "path": "/kept/b/terms.png", "name": "terms.png"});
+            assert!(!is_opened("a", &a, &shown));
+            assert!(is_opened("b", &b, &shown));
         }
     }
 
