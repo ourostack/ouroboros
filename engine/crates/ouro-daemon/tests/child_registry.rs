@@ -153,6 +153,11 @@ impl ModelExecutor for GatedModel {
         }) {
             return Ok(reply(result));
         }
+        if last.text() == "List your tools." {
+            let mut names: Vec<_> = request.tools.iter().map(|t| t.name.as_str()).collect();
+            names.sort();
+            return Ok(reply(json!(names).to_string()));
+        }
         let held = last.content.iter().find_map(|b| match b {
             ContentBlock::Text { text, .. } if text.starts_with("HOLD") => Some(text.clone()),
             _ => None,
@@ -937,6 +942,54 @@ fn a_child_that_says_nothing_is_failed_with_its_reason() {
 }
 
 #[test]
+fn a_helpers_receipt_record_and_request_agree_on_its_named_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::open(synthetic_bundle(dir.path())).unwrap();
+    let (_gate, model) = gated_model();
+    let both = json!(["read_file", "peek_session"]);
+    for (i, (trust, requested, expected)) in [
+        (Trust::Friend, both.clone(), json!(["read_file"])),
+        (Trust::Family, both, json!(["peek_session", "read_file"])),
+        (Trust::Friend, json!(["peek_session"]), json!([])),
+        (Trust::Friend, json!([]), json!([])),
+        (
+            Trust::Acquaintance,
+            json!(["peek_session", "read_file", "schedule_task"]),
+            json!(["read_file"]),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let session = format!("chat-{i}");
+        let input = json!({"task": "List your tools.", "allowed_tools": requested});
+        let mut turn = TurnRequest::new(&session, &format!("/tool subagent_spawn {input}"));
+        turn.trust = trust;
+        let report = daemon.run_turn_arc(&turn, model.clone()).unwrap();
+        let spawned: Value = serde_json::from_str(&report.text).unwrap();
+        let id = spawned["id"].as_str().unwrap();
+        let waited = call(
+            &daemon,
+            &model,
+            &session,
+            "subagent_wait",
+            json!({"id": id}),
+        );
+        assert_eq!(waited["status"], "completed", "{waited}");
+        let sent: Value = serde_json::from_str(waited["summary"].as_str().unwrap()).unwrap();
+        assert_eq!(sent, expected, "{trust:?}");
+        assert_eq!(spawned["tools"], expected, "{trust:?}");
+        assert_eq!(record(&daemon, id)["tools"], expected, "{trust:?}");
+        for name in ["peek_session", "schedule_task"] {
+            let asked = |tools: &Value| tools.as_array().unwrap().contains(&json!(name));
+            let kept_back = asked(&requested) && !asked(&expected);
+            let told = spawned["note"].to_string().contains(name);
+            assert_eq!(told, kept_back, "{name}: {spawned}");
+        }
+    }
+}
+
+#[test]
 fn a_guest_child_spawned_without_allowed_tools_gets_the_guests_read_only_tools() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::open(synthetic_bundle(dir.path())).unwrap();
@@ -947,6 +1000,7 @@ fn a_guest_child_spawned_without_allowed_tools_gets_the_guests_read_only_tools()
     let mut read_only: Vec<String> = catalog
         .into_iter()
         .filter(|d| (d.effect == Effect::Read || d.looks_up_web) && !d.refuses_guests)
+        .filter(|d| d.needs.is_none_or(|needs| needs <= Trust::Friend))
         .map(|d| d.name)
         .collect();
     // Each turn adds this one, for its own model.
@@ -956,7 +1010,7 @@ fn a_guest_child_spawned_without_allowed_tools_gets_the_guests_read_only_tools()
     for held in ["sense_status", "web_search", "fetch_url"] {
         assert!(read_only.iter().any(|name| name == held), "{held}");
     }
-    for private in ["arc_query", "desk_search"] {
+    for private in ["arc_query", "desk_search", "peek_session"] {
         assert!(!read_only.iter().any(|name| name == private));
     }
     assert!(!read_only.iter().any(|name| name == "desk_record_write"));

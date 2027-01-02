@@ -69,7 +69,7 @@ use ouro_core::{
     AS_SAID, AS_SEEN, Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError,
     ModelExecutor, OsRng, Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner,
     SubagentSpec, SubagentState, SubagentStatus, ToolCall, ToolContext, ToolDescriptor,
-    ToolExecutor, ToolOutcome, Trust, deed, given, random_hex,
+    ToolExecutor, ToolOutcome, Trust, deed, given, helper_tools, random_hex,
 };
 use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
@@ -634,17 +634,10 @@ impl DaemonTools {
         }
         let mut others = copies.session_machines();
         if let Some(on) = on {
-            if copies.is_here(on) {
+            let Some(index) = copies.session_target(on, &others)? else {
                 return here(found?, None);
-            }
-            let names: Vec<String> = others.iter().map(|o| o.name.clone()).collect();
-            others.retain(|o| o.machine == on || o.name.eq_ignore_ascii_case(on));
-            if others.is_empty() {
-                return Err(format!(
-                    "none of your other machines is called `{on}`; they are: {}",
-                    names.join(", ")
-                ));
-            }
+            };
+            others = vec![others.swap_remove(index)];
         } else if let Ok((session, same_name)) = found {
             let (here_at, ran) = copies.last_ran(&[&session, asked]);
             others.retain(|o| ran.contains_key(&o.machine));
@@ -683,7 +676,7 @@ impl DaemonTools {
                         also_on.push(active_on(copies.name(), here_at));
                         out["also_on"] = json!(also_on);
                         if out["older"].is_object() {
-                            out["older"]["on"] = json!(to.1);
+                            out["older"]["on"] = json!(to.0);
                         }
                         if let Some(why) = out_of_date {
                             out["not_asked"] = json!([why]);
@@ -781,7 +774,7 @@ impl DaemonTools {
         }
         // The next page is there too.
         if out["older"].is_object() {
-            out["older"]["on"] = json!(to.1);
+            out["older"]["on"] = json!(to.0);
         }
         if !unasked.is_empty() {
             out["not_asked"] = json!(unasked);
@@ -1307,22 +1300,15 @@ impl DaemonTools {
     }
 
     /// What the machine `on` last told the others of its sessions.
-    fn peek_machine(&self, copies: &Copies, on: &str, may: &Shown) -> Result<String, String> {
+    fn peek_machine(&self, copies: &Copies, machine: &str, may: &Shown) -> Result<String, String> {
         let mut there = copies.elsewhere();
         if let Some(store) = &self.store {
             for there in &mut there {
                 there.lately.keep(|chat| may.session(store, chat));
             }
         }
-        let named = |t: &&There| t.machine == on || t.name.eq_ignore_ascii_case(on);
+        let named = |t: &&There| t.machine == machine;
         let told: Vec<Value> = there.iter().filter(named).map(told_by).collect();
-        if told.is_empty() {
-            let names: Vec<&str> = there.iter().map(|t| t.name.as_str()).collect();
-            return Err(format!(
-                "`{on}` is none of your other machines heard from lately; they are: {}",
-                names.join(", ")
-            ));
-        }
         let covers = "Each machine's turns in flight and its newest words to each chat, cut short, \
                       as it last told them. Add `session` to read one there.";
         let mut out = json!({"covers": covers, "machines": told});
@@ -1362,9 +1348,11 @@ impl DaemonTools {
             && let Some(on) = input["on"].as_str().map(str::trim)
             && !on.is_empty()
             && let Some(copies) = self.copies.get()
-            && !copies.is_here(on)
         {
-            return self.peek_machine(copies, on, &may);
+            let others = copies.session_machines();
+            if let Some(index) = copies.session_target(on, &others)? {
+                return self.peek_machine(copies, &others[index].machine, &may);
+            }
         }
         let call = (call_id, input);
         let (mut session, mut others, mut out_of_date) = Default::default();
@@ -1620,7 +1608,7 @@ impl DaemonTools {
             }
             // The other may be the newest by then.
             if let Some(copies) = self.copies.get().filter(|_| last_active.is_some()) {
-                out["older"]["on"] = json!(copies.name());
+                out["older"]["on"] = json!(copies.machine_id());
             }
         }
         if let Some(session) = &session {
@@ -3676,7 +3664,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .needing(Trust::Family),
             ToolDescriptor::new(
                 "mail_sender",
                 "Let someone's mail reach you, or turn it away. Mail from an address nobody has decided on waits in the Screener, and you're told who wrote. `peek_session` on `mail:owner-private:mail-screener` shows who has written, decided on or not. Let them in and each message starts a turn, those still waiting included, however old, and the answer says how many; turn them away and nothing they send does. It takes effect at once, a later decision replaces it, and repeating one is safe. Decide when family asks, or when you know who it is. Family trust.",
@@ -3720,6 +3709,7 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing(Trust::Family)
             .in_chat(),
             ToolDescriptor::new(
                 "peek_session",
@@ -3736,7 +3726,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false),
+            .with_effect(Effect::Read, false)
+            .needing(Trust::Family),
             super::shared_login::descriptor(),
             super::chat_secrets::descriptor(),
         ]
@@ -5131,10 +5122,8 @@ impl SubagentSpawner for DaemonSubagentSpawner {
                 spec.sandbox_profile
             )));
         }
-        let held: Vec<String> = self
-            .rt
-            .tools
-            .descriptors()
+        let trust = parent.trust.min(self.rt.base.trust);
+        let held: Vec<String> = helper_tools(self.rt.tools.as_ref(), trust)
             .into_iter()
             .map(|d| d.name)
             .collect();
@@ -5165,7 +5154,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         let mut cfg = self.rt.base.clone();
         cfg.bundle_id = parent.bundle_id.clone();
         cfg.session_id = format!("{}/{id}", parent.session_id);
-        cfg.trust = parent.trust.min(self.rt.base.trust);
+        cfg.trust = trust;
         cfg.subagent_depth = parent.subagent_depth + 1;
         cfg.step_budget = spec.max_steps;
         cfg.token_budget = spec.max_tokens;

@@ -3045,6 +3045,10 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
             let (tools, told) = holds(sense, trust);
             assert!(told, "{sense}");
             assert_eq!(tools, everywhere, "{sense}");
+            for name in ["peek_session", "steer_session"] {
+                let held = tools.iter().any(|t| t == name);
+                assert_eq!(held, trust == Trust::Family, "{sense} {trust:?}: {name}");
+            }
             for name in [
                 "look_up",
                 "hand_off",

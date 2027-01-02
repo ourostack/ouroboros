@@ -541,8 +541,9 @@ impl Chats {
     }
 
     /// The one chat `wanted` means: its number, its name, or the people in it. A chat of exactly
-    /// those people comes before one that has others too.
-    fn find(&self, wanted: &str, here: &str) -> Result<&Value, Why> {
+    /// those people comes before one that has others too. When `wanted` is somebody's whole name
+    /// and they have a 1:1 chat for each of their addresses, that is the newest; the rest follow.
+    fn find(&self, wanted: &str, here: &str) -> Result<(&Value, Vec<&Value>), Why> {
         let wanted = wanted.trim().to_lowercase();
         let asked: Vec<&str> = wanted
             .split(',')
@@ -550,6 +551,11 @@ impl Chats {
             .filter(|w| !w.is_empty())
             .collect();
         let named = |c: &Value| text(c, "display_name").unwrap_or_default().to_lowercase();
+        // Only a 1:1 chat has a contact name.
+        let one_person = |c: &Value| {
+            text(c, "contact_name").is_some_and(|n| n.to_lowercase() == wanted)
+                && handles(c).len() == 1
+        };
         let exactly = |c: &Value| {
             let people = handles(c);
             people.len() == asked.len()
@@ -561,9 +567,10 @@ impl Chats {
             let has = |w: &&str| people.contains(w) || handles(c).iter().any(|h| self.is(h, w));
             !asked.is_empty() && asked.iter().all(has)
         };
-        let tiers: [&dyn Fn(&Value) -> bool; 4] = [
+        let tiers: [&dyn Fn(&Value) -> bool; 5] = [
             &|c| wanted.parse::<u64>().is_ok_and(|id| c["id"] == id),
             &|c| named(c) == wanted,
+            &one_person,
             &exactly,
             &|c| has_all(c) || named(c).contains(&wanted),
         ];
@@ -573,7 +580,10 @@ impl Chats {
             .find(|found| !found.is_empty())
             .unwrap_or_default();
         match found[..] {
-            [one] => Ok(one),
+            [one] => Ok((one, Vec::new())),
+            [newest, ref rest @ ..] if one_person(newest) && named(newest) != wanted => {
+                Ok((newest, rest.to_vec()))
+            }
             [] => Err(Why::Cannot(format!(
                 "no chat {here} is called `{wanted}` or has those people. Someone with no 1:1 chat here is known only by number or email. Leave `chat` out to list the chats."
             ))),
@@ -737,11 +747,33 @@ pub struct MessagesTools {
     pub wakes: Arc<AtomicBool>,
 }
 
+/// Whether `id` is one the agent's own chats have, as the now board shows it.
+fn agent_chat_id(id: &str) -> bool {
+    let id = id.trim();
+    let guid = id.strip_prefix("imessage:").unwrap_or(id);
+    let mut parts = guid.split(';');
+    let (Some(service), Some("+" | "-"), Some(address), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    ["any", "iMessage", "SMS", "RCS"]
+        .iter()
+        .any(|s| service.eq_ignore_ascii_case(s))
+        && !address.is_empty()
+        && !address.contains(char::is_whitespace)
+}
+
 /// Refuses what no reader should be asked.
 fn check(input: &Value, trust: Trust) -> Result<(), String> {
     if trust < Trust::Family {
         return Err(format!(
             "`read_chat` reads this Mac's person's private messages, which needs Family trust; effective trust is {trust:?}"
+        ));
+    }
+    if let Some(id) = text(input, "chat").filter(|id| agent_chat_id(id)) {
+        return Err(format!(
+            "`{id}` is the id of one of your own chats, which `peek_session` reads. Your person's copy of a chat has another id: here, name the people in it, you included."
         ));
     }
     match text(input, "files") {
@@ -807,15 +839,24 @@ impl MessagesTools {
                 }),
             });
         }
-        let chat = chats
+        let (chat, same_name) = chats
             .find(&wanted, &reader.here())
             .map_err(|why| match why {
                 Why::Choose(which) if reader.login.is_some() => {
                     Why::Choose(format!("{which}\nGive that number{and_from}."))
                 }
                 why => why,
-            })?
-            .clone();
+            })?;
+        let chat = chat.clone();
+        let same_name = same_name
+            .into_iter()
+            .map(|other| {
+                format!(
+                    "Not read, though the name is the same: {}\n",
+                    chats.line(other)
+                )
+            })
+            .collect::<String>();
         let wants: Option<fn(&Value) -> bool> = match text(input, "files") {
             None => None,
             Some("voice_notes") => Some(is_voice_note),
@@ -880,7 +921,7 @@ impl MessagesTools {
             None if wants.is_some() => "No such files here.".into(),
             None => format!("No messages here. {}", self.nothing_older()),
         };
-        let mut head = format!("{fresh}\n{}\n{older}\n", chats.line(&chat));
+        let mut head = format!("{fresh}\n{}\n{older}\n{same_name}", chats.line(&chat));
         if wants.is_some() {
             let files = files_in(&messages);
             let denied = |f: &Value| {
@@ -1153,6 +1194,7 @@ impl ToolExecutor for MessagesTools {
                 }),
             )
             .with_effect(Effect::Read, false)
+            .needing(Trust::Family)
             .with_outside("a chat in your person's Messages app"),
         ]
     }
@@ -2334,6 +2376,53 @@ mod tests {
             let several = mac.call(json!({ "chat": unsure })).unwrap_err();
             assert!(several.contains("fits 3 chats"), "{several}");
         }
+    }
+
+    #[test]
+    fn someone_with_two_addresses_is_read_at_the_newest() {
+        let chat = |id: u64, name: &str, address: &str, day: &str| {
+            json!({"id": id, "contact_name": name, "participants": [address], "identifier": address,
+                "last_message_at": format!("{day}T09:00:00Z")})
+        };
+        let mac = Mac::new(json!({
+            "chats.list": {"result": {"chats": [
+                chat(4, "Sam Lee", "samlee@example.com", "2026-12-22"),
+                chat(5, "Sam", "sam@example.com", "2026-12-21"),
+                chat(6, "Sam", "+15550143", "2026-12-20"),
+            ]}},
+            "messages.history": {"result": {"messages": [
+                {"created_at": "2026-12-21T09:00:00Z", "sender_name": "Sam", "text": "Meet at the orchard."}
+            ]}},
+        }));
+        let read = mac.call(json!({"chat": "sam"})).unwrap();
+        let asked = mac.asked.lock().unwrap();
+        let history = asked.iter().find(|q| q["method"] == "messages.history");
+        assert_eq!(history.unwrap()["params"]["chat_id"], 5);
+        assert!(
+            read.contains("Not read, though the name is the same: chat 6: Sam (+15550143)"),
+            "{read}"
+        );
+        assert!(!read.contains("Sam Lee"), "{read}");
+    }
+
+    #[test]
+    fn an_id_from_the_agents_own_chats_is_sent_to_peek_session() {
+        let mac = busy_mac();
+        for id in [
+            "any;+;c9a0",
+            "imessage:any;-;+15550142",
+            "iMessage;-;pat@example.com",
+            "imessage:SMS;+;chat42",
+        ] {
+            let why = mac.call(json!({"chat": id})).unwrap_err();
+            assert!(why.contains("`peek_session` reads"), "{why}");
+        }
+        assert!(mac.asked.lock().unwrap().is_empty());
+        // A title that only looks like one is still a title.
+        let why = mac
+            .call(json!({"chat": "Planning ;+; next week"}))
+            .unwrap_err();
+        assert!(!why.contains("peek_session"), "{why}");
     }
 
     #[test]

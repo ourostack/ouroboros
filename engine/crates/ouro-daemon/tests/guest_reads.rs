@@ -30,14 +30,17 @@ struct World {
     daemon: Arc<Daemon>,
 }
 
-/// A tool the owner must approve.
-struct SendMoney;
+/// A tool that needs approval, and this trust.
+struct SendMoney(Trust);
 
 impl ToolExecutor for SendMoney {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let takes = json!({"type": "object"});
         let tool = ToolDescriptor::new("send_money", "Send money.", takes);
-        vec![tool.with_effect(Effect::Consequential, true)]
+        vec![
+            tool.with_effect(Effect::Consequential, true)
+                .needing(self.0),
+        ]
     }
 
     fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
@@ -53,6 +56,10 @@ fn write(root: &Path, rel: &str, text: &str) -> PathBuf {
 }
 
 fn world() -> World {
+    world_with_payment(Trust::Friend)
+}
+
+fn world_with_payment(minimum: Trust) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap().join("guests.ouro");
     let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
@@ -93,7 +100,7 @@ fn world() -> World {
     );
     let clock = Arc::new(ManualClock::new(1_800_000_000_000));
     let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
-    let daemon = Arc::new(daemon.with_extra_tools(Arc::new(SendMoney)));
+    let daemon = Arc::new(daemon.with_extra_tools(Arc::new(SendMoney(minimum))));
     for (who, dir, text) in [("robin", "r1", &*note), ("sam", "s1", "Here is my list.")] {
         let path = root.join(format!("state/senses/chat-staging/{dir}/list.txt"));
         let payload = json!({"sense_id": "chat", "params": {
@@ -297,6 +304,47 @@ fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them
         );
         assert!(!failed, "{trust:?}: {said}");
     }
+}
+
+#[test]
+fn a_turn_is_shown_only_tools_that_can_answer_it() {
+    let w = world_with_payment(Trust::Family);
+    let offered = |trust: Trust| {
+        let mut turn = TurnRequest::new(&format!("chat:{}", trust.as_str()), "hello");
+        turn.trust = trust;
+        let offered = Offered::default();
+        w.daemon.run_turn(&turn, &offered).unwrap();
+        offered.0.into_inner().unwrap()
+    };
+    let has = |tools: &[ToolDescriptor], name: &str| tools.iter().any(|t| t.name == name);
+    let all = offered(Trust::Family);
+    assert!(has(&all, "peek_session"));
+    for trust in [Trust::Friend, Trust::Own] {
+        let shown = offered(trust);
+        assert!(has(&shown, "family_request"));
+        assert!(!has(&shown, "peek_session"));
+        // It answers below Family when another session put a call in this chat.
+        assert!(has(&shown, "voice_call"));
+        // The owner may approve this one, so a friend can still ask for it.
+        assert!(has(&shown, "send_money"));
+        for tool in &all {
+            if tool.confirm || tool.name == "voice_call" {
+                continue;
+            }
+            let session = format!("ask:{}", trust.as_str());
+            let (said, _) = w.call(&session, trust, &tool.name, json!({}));
+            let refused = ["needs Family trust", "needs Own or Family trust"]
+                .iter()
+                .any(|r| said.contains(r));
+            let name = &tool.name;
+            assert_eq!(has(&shown, name), !refused, "{name} at {trust:?}: {said}");
+        }
+    }
+    // Every guest is shown one list, for one cached prompt. Only a friend can ask for approval.
+    let mut friend = offered(Trust::Friend);
+    friend.retain(|tool| tool.name != "send_money");
+    let names = |tools: &[ToolDescriptor]| tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&offered(Trust::Acquaintance)), names(&friend));
 }
 
 /// Each kind of guest has a test of its own, because asking everything takes minutes on a Mac (#6323).
@@ -1132,7 +1180,7 @@ fn a_yes_cannot_run_a_step_another_session_ended_even_with_nobody_to_ask() {
                 Daemon::open(&w.root)
                     .unwrap()
                     .with_clock(w.clock.clone())
-                    .with_extra_tools(Arc::new(SendMoney)),
+                    .with_extra_tools(Arc::new(SendMoney(Trust::Friend))),
             );
             for cp in asked {
                 let yes = ApprovalAnswer {
@@ -1403,7 +1451,7 @@ fn a_guests_turn_is_not_handed_the_agents_notes_about_them() {
 
 #[test]
 fn approving_one_call_does_not_open_the_rest_of_the_turn() {
-    let w = world();
+    let w = world_with_payment(Trust::Family);
     let model = Arc::new(ScriptedModel::new(Box::new(|request, _| {
         let said = serde_json::to_string(&request.messages).unwrap();
         let done = |id: &str| said.contains(&format!("\"tool_use_id\":\"{id}\""));
@@ -1413,7 +1461,11 @@ fn approving_one_call_does_not_open_the_rest_of_the_turn() {
         let calls = [
             ("pay", "send_money", json!({})),
             ("look", "read_file", note),
-            ("ask", "subagent_spawn", json!({"task": "Say hi."})),
+            (
+                "ask",
+                "subagent_spawn",
+                json!({"task": "Say hi.", "allowed_tools": ["read_file", "peek_session"]}),
+            ),
             ("wait", "subagent_wait", helper),
         ];
         // The helper has its own history, and only answers.
@@ -1430,6 +1482,7 @@ fn approving_one_call_does_not_open_the_rest_of_the_turn() {
     let mut turn = TurnRequest::new(SAM, "Pay for my order");
     (turn.trust, turn.friend_id) = (Trust::Friend, Some("sam".into()));
     let card = w.daemon.run_turn(&turn, &*model).unwrap().approval.unwrap();
+    assert_eq!(card["min_approver_trust"], "family", "{card}");
     let answer = ApprovalAnswer {
         checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
         digest: card["digest"].as_str().unwrap().into(),
@@ -1446,6 +1499,9 @@ fn approving_one_call_does_not_open_the_rest_of_the_turn() {
     let helped = |r: &ModelRequest| !format!("{:?}", r.messages).contains("Pay for");
     assert!(model.requests().iter().any(helped), "{heard}");
     assert!(!heard.contains(PRIVATE), "{heard}");
+    let helper = model.requests().into_iter().find(helped).unwrap();
+    let held: Vec<_> = helper.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(held, ["read_file"]);
 }
 
 /// A turn in a messaging chat holds few tools, and this is where a person asks.
@@ -1715,7 +1771,7 @@ fn a_family_chat_approved_after_a_restart_still_finds_what_other_chats_said() {
     let daemon = Daemon::open(root)
         .unwrap()
         .with_clock(clock)
-        .with_extra_tools(Arc::new(SendMoney));
+        .with_extra_tools(Arc::new(SendMoney(Trust::Friend)));
     daemon
         .decide_approval(&answer, None, turn.lane, &model)
         .unwrap();
@@ -1833,7 +1889,8 @@ fn a_refusal_names_the_trust_that_would_let_the_call_through() {
 fn a_turn_is_told_its_limits_in_the_words_of_its_trust() {
     let w = world();
     let offered = Offered::default();
-    let turn = TurnRequest::new("cli", "hello");
+    let mut turn = TurnRequest::new("cli", "hello");
+    turn.trust = Trust::Family;
     w.daemon.run_turn(&turn, &offered).unwrap();
     let tools = offered.0.into_inner().unwrap();
     for (name, needs) in [
@@ -2455,7 +2512,7 @@ fn check_group_approval(family_only: bool, since: Since) {
     let daemon = Daemon::open(root)
         .unwrap()
         .with_clock(clock)
-        .with_extra_tools(Arc::new(SendMoney));
+        .with_extra_tools(Arc::new(SendMoney(Trust::Friend)));
     daemon
         .decide_approval(&answer, None, turn.lane, &model)
         .unwrap();

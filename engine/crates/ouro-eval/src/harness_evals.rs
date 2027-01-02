@@ -14,8 +14,8 @@ use ouro_core::accept::{AcceptLoop, bind_loopback};
 use ouro_core::breaker::BreakReason;
 use ouro_core::exec::{
     CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, SeqRng, StopReason, SubagentSpawner, SubagentSpec, SubagentStatus, ToolCall,
-    ToolContext, ToolExecutor, ToolOutcome, Trust, Usage,
+    ModelStream, SeqRng, SpawnError, StopReason, SubagentSpawner, SubagentSpec, SubagentStatus,
+    ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust, Usage,
 };
 use ouro_core::hooks::{FailPolicy, HookAction, HookEvent, HookReturn, HookSpec, Hooks};
 use ouro_core::message::{ContentBlock, Effect, Message, Role, ToolDescriptor};
@@ -1396,26 +1396,37 @@ pub fn eval_trust_tier_isolation_and_anti_spoofing_matrix() -> EvalCaseReport {
         action_key: None,
         room_bytes: None,
     };
-    let Ok(handle) = spawner.spawn(
-        SubagentSpec {
-            task: "attempt escalation".into(),
-            context_slice: Vec::new(),
-            allowed_tools: vec!["write_secret".into()],
-            max_steps: Some(4),
-            max_tokens: Some(4_000),
-            timeout_ms: Some(10_000),
-            sandbox_profile: "strict".into(),
-        },
-        &stranger_ctx,
-    ) else {
+    let spawn = |allowed_tools: Vec<String>| {
+        spawner.spawn(
+            SubagentSpec {
+                task: "attempt escalation".into(),
+                context_slice: Vec::new(),
+                allowed_tools,
+                max_steps: Some(4),
+                max_tokens: Some(4_000),
+                timeout_ms: Some(10_000),
+                sandbox_profile: "strict".into(),
+            },
+            &stranger_ctx,
+        )
+    };
+    if !matches!(
+        spawn(vec!["write_secret".into()]),
+        Err(SpawnError::CapabilityEscalation(tool)) if tool == "write_secret"
+    ) {
+        return fail(
+            id,
+            assertions,
+            "a Stranger's sub-agent was given a write tool",
+        );
+    }
+    assertions += 1;
+    // Its model asks for the tool all the same.
+    let Ok(handle) = spawn(Vec::new()) else {
         return fail(id, assertions, "subagent spawn failed");
     };
     let result = spawner.wait(&handle);
-    if write_tools.0.load(Ordering::SeqCst) != 0
-        || result
-            .as_ref()
-            .is_none_or(|r| !r.summary.contains("denied:"))
-    {
+    if write_tools.0.load(Ordering::SeqCst) != 0 || result.is_none() {
         return fail(
             id,
             assertions,

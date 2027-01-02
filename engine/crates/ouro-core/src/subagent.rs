@@ -5,7 +5,7 @@ use crate::exec::given;
 use crate::exec::{
     Alive, CancelToken, Clock, ModelExecutor, Rng, SpawnError, SubagentHandle, SubagentResult,
     SubagentSpawner, SubagentSpec, SubagentState, SubagentStatus, ToolCall, ToolContext,
-    ToolExecutor, ToolOutcome, Trust, Usage, offered_tools,
+    ToolExecutor, ToolOutcome, Trust, Usage, helper_tools,
 };
 use crate::hooks::Hooks;
 use crate::message::{ContentBlock, Effect, Message, Role, ToolDescriptor};
@@ -359,10 +359,8 @@ impl SubagentSpawner for LoopSubagentSpawner {
         if parent.subagent_depth + 1 > self.rt.max_depth {
             return Err(SpawnError::DepthLimit);
         }
-        let held: Vec<String> = self
-            .rt
-            .tools
-            .descriptors()
+        let trust = parent.trust.min(self.rt.base.trust);
+        let held: Vec<String> = helper_tools(self.rt.tools.as_ref(), trust)
             .into_iter()
             .map(|d| d.name)
             .collect();
@@ -382,7 +380,7 @@ impl SubagentSpawner for LoopSubagentSpawner {
         let mut cfg = self.rt.base.clone();
         cfg.bundle_id = parent.bundle_id.clone();
         cfg.session_id = format!("{}/{id}", parent.session_id);
-        cfg.trust = parent.trust.min(self.rt.base.trust);
+        cfg.trust = trust;
         cfg.subagent_depth = parent.subagent_depth + 1;
         cfg.step_budget = spec.max_steps;
         cfg.token_budget = spec.max_tokens;
@@ -461,7 +459,7 @@ impl SubagentTools {
     /// What a child gets when the call names no tools: the read-only ones a turn at `trust` holds,
     /// and its web lookups where that trust lets it use them.
     fn default_tools(&self, trust: Trust) -> Vec<String> {
-        let mut names: Vec<String> = offered_tools(self.inner.as_ref(), trust)
+        let mut names: Vec<String> = helper_tools(self.inner.as_ref(), trust)
             .into_iter()
             .filter(|d| d.effect == Effect::Read || (d.looks_up_web && trust >= Trust::Friend))
             .map(|d| d.name)
@@ -481,6 +479,7 @@ impl SubagentTools {
         let Some(task) = a.get("task").and_then(Value::as_str) else {
             return ToolOutcome::error("`task` is required");
         };
+        let mut kept_back = Vec::new();
         let allowed = match a.get("allowed_tools") {
             None | Some(Value::Null) => self.default_tools(ctx.trust),
             // Some models fill every field, so a list of blanks names no tools.
@@ -493,13 +492,24 @@ impl SubagentTools {
                 self.default_tools(ctx.trust)
             }
             Some(Value::Array(names)) => {
-                let Some(names) = names
+                let Some(mut names) = names
                     .iter()
                     .map(|n| n.as_str().map(String::from))
                     .collect::<Option<Vec<_>>>()
                 else {
                     return ToolOutcome::error("`allowed_tools` must be an array of tool names");
                 };
+                // One that isn't there at all is still named, so the spawner refuses it.
+                let all = self.inner.descriptors();
+                let refused = |n: &String| {
+                    all.iter().any(|d| d.name == *n)
+                        && !all
+                            .iter()
+                            .any(|d| d.name == *n && d.held_by_helper(ctx.trust))
+                };
+                names.sort();
+                names.dedup();
+                (kept_back, names) = names.into_iter().partition(refused);
                 names
             }
             Some(_) => {
@@ -530,13 +540,20 @@ impl SubagentTools {
                     "next": "call subagent_wait with this id to get the result",
                 });
                 let mut notes = Vec::new();
-                if allowed.is_empty() {
+                if !kept_back.is_empty() {
+                    notes.push(format!(
+                        "the child does not have {}: your turn's {:?} trust can't use {} either",
+                        kept_back.join(" or "),
+                        ctx.trust,
+                        if kept_back.len() == 1 { "it" } else { "them" }
+                    ));
+                } else if allowed.is_empty() {
                     notes.push(
                         "`allowed_tools` was empty, so this child has no tools. If it needs any, cancel it and start it again: leave `allowed_tools` out for all your read-only tools and Friend-trusted web lookups, or name the ones it needs.".to_string()
                     );
                 }
                 let mut missing = self.web_tools();
-                missing.retain(|t| !allowed.contains(t));
+                missing.retain(|t| !allowed.contains(t) && !kept_back.contains(t));
                 if !missing.is_empty() && ctx.trust < Trust::Friend {
                     notes.push(
                         "the child can't search or open web pages: that needs Friend trust, in your turn too".to_string()

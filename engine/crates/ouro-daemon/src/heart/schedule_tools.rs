@@ -2060,10 +2060,9 @@ impl ToolExecutor for ScheduleTools {
                 (Trust::Family, None) => {
                     Err("Name the permanently lost `machine` shown by doctor.".into())
                 }
-                _ => Err(
-                    "Nothing declared: only a Family turn can declare a machine permanently lost."
-                        .into(),
-                ),
+                (trust, _) => Err(format!(
+                    "Nothing declared: `declare_machine_lost` needs Family trust; this turn has {trust:?} trust."
+                )),
             },
             "run_habit_now" => self.run_habit_now(&call.input, ctx),
             "hand_off" => self.hand_off(&call.input, ctx, cancel),
