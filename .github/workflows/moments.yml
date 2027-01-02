@@ -74,7 +74,8 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.release || github.sha }}
           path: subject
-      - uses: actions/cache@v5
+      - uses: actions/cache/restore@v5
+        id: cargo
         with:
           path: |
             ~/.cargo/registry
@@ -90,6 +91,15 @@ jobs:
           cp -R "$GITHUB_WORKSPACE/proof/engine/crates/ouro-daemon/examples/moments" crates/ouro-daemon/examples/
           cargo build --locked -p ouro-daemon --example approvals
           echo "Engine: \`$(git rev-parse HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Save the compiled acceptance cache
+        if: steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            subject/engine/target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
       - name: Check the acceptance regressions
         working-directory: subject/engine
         run: cargo test --locked -p ouro-daemon --example approvals
