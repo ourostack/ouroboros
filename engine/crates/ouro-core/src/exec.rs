@@ -868,7 +868,7 @@ struct Beside {
     heard_at: Arc<Mutex<Instant>>,
     /// See [`CancelToken::lets_go_after`].
     lets_go: OnceLock<Duration>,
-    /// What became of this request alone: [`HUNG`], [`SHOWN`] and [`DONE`].
+    /// What became of this request alone: [`HUNG`], [`SHOWN`], [`DONE`] and [`HANDED_OVER`].
     own: Arc<AtomicU8>,
 }
 
@@ -878,6 +878,8 @@ const HUNG: u8 = 1;
 const SHOWN: u8 = 2;
 /// All of it is there.
 const DONE: u8 = 4;
+/// Another model answers in its place.
+const HANDED_OVER: u8 = 8;
 
 /// The first request began to answer.
 const FIRST_BEGAN: u8 = 1;
@@ -886,16 +888,31 @@ const WORD_BEGAN: u8 = 2;
 /// The first request was asked a second time, which takes the word's place.
 const ASKED_TWICE: u8 = 4;
 const FIRST_ENDED: u8 = 8;
-/// The word goes on even once the first request begins.
-const WORD_STAYS: u8 = 16;
-/// The first request wrote a whole answer that goes out, so nobody needs the word.
-const FIRST_ANSWERED: u8 = 32;
+/// What the first request says reaches them, or its model won't answer at all, so nobody needs the
+/// word.
+const FIRST_REACHES_THEM: u8 = 16;
 /// There was something to read before the first request answered, so it is asked again with that.
-const GAVE_WAY: u8 = 64;
+const GAVE_WAY: u8 = 32;
 /// The turn gave the word up as late, so it can no longer begin.
-const WORD_OVER: u8 = 128;
+const WORD_OVER: u8 = 64;
+/// The word was asked a second time.
+const WORD_TWICE: u8 = 128;
+/// The marks that end a word which hasn't begun.
+const ENDS_A_WORD: u8 = FIRST_REACHES_THEM | ASKED_TWICE;
 
 impl Beside {
+    fn new(both: Arc<AtomicU8>, is_word: bool) -> Self {
+        Self {
+            both,
+            is_word,
+            asked: Instant::now(),
+            first_byte: OnceLock::new(),
+            heard_at: Arc::new(Mutex::new(Instant::now())),
+            lets_go: OnceLock::new(),
+            own: Arc::default(),
+        }
+    }
+
     fn stands(&self) -> u8 {
         self.both.load(Ordering::SeqCst)
     }
@@ -911,12 +928,12 @@ impl Beside {
         was.is_ok() || to.load(Ordering::SeqCst) & mark != 0
     }
 
-    /// The marks that end a word which hasn't begun, as things stand `now`.
-    fn ends_a_word(now: u8) -> u8 {
-        match now & WORD_STAYS {
-            0 => FIRST_BEGAN | ASKED_TWICE,
-            _ => FIRST_ANSWERED | ASKED_TWICE,
-        }
+    /// Adds `mark` if `when` is there, and says whether it was.
+    fn mark_if(&self, mark: u8, when: u8) -> bool {
+        let add = |now| (now & when != 0).then_some(now | mark);
+        (self.both)
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, add)
+            .is_ok()
     }
 
     /// Whether it was let go before it began: a word that the first request left no room for, or a
@@ -924,7 +941,7 @@ impl Beside {
     fn let_go(&self) -> bool {
         let now = self.stands();
         match self.is_word {
-            true => now & WORD_BEGAN == 0 && now & (Self::ends_a_word(now) | GAVE_WAY) != 0,
+            true => now & WORD_BEGAN == 0 && now & (ENDS_A_WORD | GAVE_WAY) != 0,
             false => now & GAVE_WAY != 0,
         }
     }
@@ -1308,34 +1325,31 @@ impl CancelToken {
 
     /// A [`child`](Self::child) for a request that a word may be asked for beside.
     pub fn first_request(&self) -> Self {
-        self.requesting(Beside {
-            both: Arc::default(),
-            is_word: false,
-            asked: Instant::now(),
-            first_byte: OnceLock::new(),
-            heard_at: Arc::new(Mutex::new(Instant::now())),
-            lets_go: OnceLock::new(),
-            own: Arc::default(),
-        })
+        self.requesting(Beside::new(Arc::default(), false))
     }
 
     /// A [`child`](Self::child) for the word asked for beside `first`. It is cancelled once
-    /// `first` begins to answer, unless the word [began](Self::begin) before.
+    /// what `first` says [reaches them](Self::reaches_them), unless the word [began](Self::begin)
+    /// before.
     pub fn word_beside(&self, first: &Self) -> Self {
         let Some(beside) = &first.0.beside else {
             return self.child();
         };
         // This word is another than the one given up before it.
-        beside.both.fetch_and(!WORD_OVER, Ordering::SeqCst);
-        self.requesting(Beside {
-            both: Arc::clone(&beside.both),
-            is_word: true,
-            asked: Instant::now(),
-            first_byte: OnceLock::new(),
-            heard_at: Arc::new(Mutex::new(Instant::now())),
-            lets_go: OnceLock::new(),
-            own: Arc::default(),
-        })
+        (beside.both).fetch_and(!(WORD_OVER | WORD_TWICE), Ordering::SeqCst);
+        self.requesting(Beside::new(Arc::clone(&beside.both), true))
+    }
+
+    /// A [`child`](Self::child) for the turn's next request, while `word` is still on its way: the
+    /// first request beside it has ended, so what that did no longer counts. `None` when the word
+    /// has two requests out already, since a third is too many.
+    pub(crate) fn first_beside(&self, word: &Self) -> Option<Self> {
+        let both = &word.beside()?.both;
+        let words = WORD_BEGAN | WORD_OVER | WORD_TWICE;
+        let anew = |now: u8| (now & WORD_TWICE == 0).then_some(now & words);
+        both.try_update(Ordering::SeqCst, Ordering::SeqCst, anew)
+            .ok()?;
+        Some(self.requesting(Beside::new(Arc::clone(both), false)))
     }
 
     fn requesting(&self, beside: Beside) -> Self {
@@ -1408,30 +1422,45 @@ impl CancelToken {
     pub fn begin(&self) -> bool {
         !self.hung()
             && self.beside().is_none_or(|beside| match beside.is_word {
-                true => beside.mark(WORD_BEGAN, WORD_OVER | Beside::ends_a_word(beside.stands())),
+                true => beside.mark(WORD_BEGAN, WORD_OVER | ENDS_A_WORD),
                 false => beside.mark(FIRST_BEGAN, GAVE_WAY),
             })
     }
 
-    /// Keeps this word from being let go because the first request begins. False if it already was.
-    pub fn stay(&self) -> bool {
-        self.beside().is_some_and(|beside| {
-            beside.is_word && beside.mark(WORD_STAYS, FIRST_BEGAN | ASKED_TWICE)
-        })
+    /// Says that what this first request writes reaches them, which a look-up or a note doesn't.
+    pub fn reaches_them(&self) {
+        if let Some(beside) = self.beside().filter(|beside| !beside.is_word) {
+            beside.mark(FIRST_REACHES_THEM, 0);
+        }
     }
 
-    /// Says that this first request wrote a whole answer that goes out, and no call.
-    pub fn answered(&self) {
+    /// Whether that was said of this first request, or of the one this word is beside.
+    pub(crate) fn first_reaches_them(&self) -> bool {
+        self.beside()
+            .is_some_and(|beside| beside.stands() & FIRST_REACHES_THEM != 0)
+    }
+
+    /// Says that another model answers in place of this first request, and gets a word of its own
+    /// beside it. One that has begun is finished first.
+    pub(crate) fn handed_over(&self) {
         if let Some(beside) = self.beside().filter(|beside| !beside.is_word) {
-            beside.mark(FIRST_ANSWERED, 0);
+            Beside::add(&beside.own, HANDED_OVER, 0);
+            beside.mark(FIRST_BEGAN, 0);
+            beside.mark(FIRST_REACHES_THEM, WORD_BEGAN);
         }
+    }
+
+    /// Whether that was said of this request.
+    pub(crate) fn was_handed_over(&self) -> bool {
+        self.beside()
+            .is_some_and(|beside| beside.own.load(Ordering::SeqCst) & HANDED_OVER != 0)
     }
 
     /// The turn goes on without this word, even if it begins just now, and the first request may be
     /// asked twice again.
     pub fn give_up(&self) {
         if let Some(beside) = self.beside().filter(|beside| beside.is_word) {
-            let over = |now| Some((now & !(WORD_BEGAN | WORD_STAYS)) | WORD_OVER);
+            let over = |now| Some((now & !WORD_BEGAN) | WORD_OVER);
             let _ = beside
                 .both
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, over);
@@ -1470,7 +1499,7 @@ impl CancelToken {
     /// word waits until the first has ended.
     pub fn may_ask_twice(&self) -> bool {
         self.beside().is_none_or(|beside| match beside.is_word {
-            true => beside.stands() & FIRST_ENDED != 0,
+            true => beside.mark_if(WORD_TWICE, FIRST_ENDED),
             false => beside.mark(ASKED_TWICE, WORD_BEGAN),
         })
     }
@@ -1483,7 +1512,7 @@ impl CancelToken {
         {
             // Another word may be asked for, should this one come to nothing.
             if let Some(beside) = request.beside.as_ref().filter(|beside| beside.is_word) {
-                (beside.both).fetch_and(!(WORD_BEGAN | WORD_STAYS), Ordering::SeqCst);
+                (beside.both).fetch_and(!WORD_BEGAN, Ordering::SeqCst);
             }
             let tried = request.tried.lock();
             let tried = std::mem::take(&mut *tried.unwrap_or_else(PoisonError::into_inner));
@@ -1744,6 +1773,11 @@ impl CancelToken {
     /// sent anything back, were it only a refusal.
     pub fn first_byte(&self) -> Option<Duration> {
         self.beside()?.first_byte.get().copied()
+    }
+
+    /// How long ago this request, which may have another beside it, was asked.
+    pub(crate) fn ran(&self) -> Option<Duration> {
+        Some(self.beside()?.asked.elapsed())
     }
 
     /// How many times the turn has heard from a model's provider. For a request that may have
@@ -2382,7 +2416,7 @@ mod cancelled_model_tests {
         let turn = CancelToken::new();
         let first = turn.first_request();
         let model = turn.word_beside(&first).child();
-        first.begin();
+        first.reaches_them();
         let _open = model.alive_while(Alive::ModelOpen);
         model.heard();
         assert_eq!(turn.alive_inside(), Alive::Nothing);

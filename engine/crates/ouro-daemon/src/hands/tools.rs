@@ -182,8 +182,8 @@ const VOICE_CALL_WAIT: Duration = Duration::from_secs(60);
 /// agent on issue 5606 on 2026-12-31; a guess.
 const VOICE_LOST: Duration = Duration::from_secs(90);
 
-/// How often a wait on a phone call looks whether its turn was stopped.
-const PHONE_LOOK: Duration = Duration::from_millis(250);
+/// How often a wait on a sense looks whether its turn was stopped.
+const SENSE_LOOK: Duration = Duration::from_millis(250);
 
 /// A refusal that is the harness falling short, not a slip in the call, so noticing a gap and
 /// starting its fix are the same moment.
@@ -913,7 +913,7 @@ impl DaemonTools {
             ));
         }
         let (person, _) = self.person(&call.input, ctx)?;
-        let mut missed = match self.find_my(&person) {
+        let mut missed = match self.find_my(&person, cancel) {
             Ok(mut found) => {
                 found["person"] = json!(person.name);
                 return Ok(found.to_string());
@@ -970,7 +970,7 @@ impl DaemonTools {
     }
 
     /// Asks the iMessage sense where `person` is now; the error says why it can't tell.
-    fn find_my(&self, person: &FriendRecord) -> Result<Value, String> {
+    fn find_my(&self, person: &FriendRecord, cancel: &CancelToken) -> Result<Value, String> {
         let handles: Vec<&str> = person
             .external_ids
             .iter()
@@ -1002,9 +1002,16 @@ impl DaemonTools {
                 json!({"handles": handles, "name": name}),
             )
             .map_err(|e| e.to_string())?;
-        let result = host
-            .wait_action_result(&request, LOCATE_WAIT)
-            .ok_or_else(|| harness_gap("the iMessage sense didn't answer in time"))?;
+        let until = Instant::now() + LOCATE_WAIT;
+        let result = loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let found = host.wait_action_result(&request, left.min(SENSE_LOOK));
+            if found.is_some() || left.is_zero() || cancel.is_cancelled() {
+                break found;
+            }
+        };
+        let result =
+            result.ok_or_else(|| harness_gap("the iMessage sense didn't answer in time"))?;
         match (result.status, result.result) {
             (ActionStatus::Ok, Some(found)) => Ok(found),
             _ => Err(result
@@ -2574,7 +2581,7 @@ impl DaemonTools {
                     let why = "the voice sense has stopped answering, so nothing says how the call is going; it may still be on, so don't call again";
                     return Err(call.named(why));
                 }
-                std::thread::sleep(PHONE_LOOK);
+                std::thread::sleep(SENSE_LOOK);
                 continue;
             };
             heard = Instant::now();
@@ -3284,6 +3291,7 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
+            .for_nothing()
             .with_effect(Effect::Read, false)
             .refusing_guests(),
             ToolDescriptor::new(
@@ -3293,7 +3301,7 @@ impl ToolExecutor for DaemonTools {
                     "type": "object",
                     "properties": {
                         "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. Background commands: `SELECT command, status, exit_code FROM jobs`. Mutually exclusive with `table`."},
-                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings, turn boundaries and how long chat, scheduled and command turns took to get ready (`preparation`; its `host` step is waiting for a model, checking the sender, reading attachments and, on Windows, a foreground command in the session; `friends` is telling the friends server, and starting the MCP servers for it; `command` is waiting for the turn's own command that went on through a restart, and ending those of turns that are over; `notes` is what was left to wait for your other machines' notes, read beside the steps before it, and `notes_read` splits the whole read: when it `ended` as `failed`, `gave_up` or `remote_away`, you may have lacked the newest; `evidence` is finding out who wrote, what you owe and what limits people set, and `evidence_parts` splits that: its `picture_ms` and, in a group, `roster_ms` are waiting for the friends server; without a roster to tell, that goes on beside the steps before it, so `picture_ms` can be longer than `evidence`), read `daemon_events` (newest first, matched by `turn_id`). What happened in a turn says which, in which chat (`session_id`) and how many milliseconds in (`turn_ms`). It also says whether a chat had to wait so long that a short word was asked for (`first_word_due`), and whose words reached them first: `first_word_from_word_step`, `first_word_from_turn` (any other step's) or `first_word_none`. Its `word_request` says in `request` how long that request waited for its first byte and how much of the chat it read from the prompt cache. An answer that ends the turn counts once it is written; its delivery isn't checked. `first_request_asked` is when the request that was running when that word fell due was asked, and the other `first_request_` row written with it what became of it: `answered` (it began to, wanted or not), `rested` (`rest` or NO_REPLY was all the turn read of it), `stopped` (the model's service blocked it, even after its first words), `failed` (likewise), `said_nothing`, or `let_go_` and why (`let_go_turn_went_on` is also a stop by the person). For when a safety check blocked a model, read `arc_records` with kind `model_blocks`. Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
+                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings, turn boundaries and how long chat, scheduled and command turns took to get ready (`preparation`; its `host` step is waiting for a model, checking the sender, reading attachments and, on Windows, a foreground command in the session; `friends` is telling the friends server, and starting the MCP servers for it; `command` is waiting for the turn's own command that went on through a restart, and ending those of turns that are over; `notes` is what was left to wait for your other machines' notes, read beside the steps before it, and `notes_read` splits the whole read: when it `ended` as `failed`, `gave_up` or `remote_away`, you may have lacked the newest; `evidence` is finding out who wrote, what you owe and what limits people set, and `evidence_parts` splits that: its `picture_ms` and, in a group, `roster_ms` are waiting for the friends server; without a roster to tell, that goes on beside the steps before it, so `picture_ms` can be longer than `evidence`), read `daemon_events` (newest first, matched by `turn_id`). What happened in a turn says which, in which chat (`session_id`) and how many milliseconds in (`turn_ms`). It also says whether a chat had to wait so long that a short word was asked for (`first_word_due`), and whose words reached them first: `first_word_from_word_step`, `first_word_from_turn` (any other step's) or `first_word_none`. Its `word_request` says in `request` how long that request waited for its first byte and how much of the chat it read from the prompt cache; one that brought no word says instead how long it ran: `let_go_after_ms` when an answer came first, the other request was asked a second time, it came too late or the turn was stopped, `failed_after_ms` when it failed. An answer that ends the turn counts once it is written; its delivery isn't checked. `first_request_asked` is when the request that was running when that word fell due was asked, and the other `first_request_` row written with it what became of it: `answered` (it began to, wanted or not), `rested` (`rest` or NO_REPLY was all the turn read of it), `stopped` (the model's service blocked it, even after its first words), `failed` (likewise), `said_nothing`, or `let_go_` and why (`let_go_turn_went_on` is also a stop by the person). For when a safety check blocked a model, read `arc_records` with kind `model_blocks`. Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
                         "id": {"type": "string", "description": "With `table`: only the row with this id."},
                         "lane": {"type": "string", "enum": ["outward", "inner"], "description": "With `table`: only rows in this lane (`obligations`)."},
                         "kind": {"type": "string", "description": "With `table`: only rows of this kind."},
@@ -3326,6 +3334,7 @@ impl ToolExecutor for DaemonTools {
                     "properties": {}
                 }),
             )
+            .for_nothing()
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "report_friction",
@@ -3473,6 +3482,7 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
+            .for_nothing()
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "mail_sender",
@@ -3533,6 +3543,7 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
+            .for_nothing()
             .with_effect(Effect::Read, false),
             super::shared_login::descriptor(),
             super::chat_secrets::descriptor(),
@@ -3946,7 +3957,7 @@ fn wait_while_connected(
     loop {
         // Asked first: a result that came before the connection went is still there.
         let last = !host.may_answer(request) || enough() || began.elapsed() > VOICE_CALL_WAIT;
-        let look = if last { Duration::ZERO } else { PHONE_LOOK };
+        let look = if last { Duration::ZERO } else { SENSE_LOOK };
         match host.wait_action_result(request, look) {
             None if !last => {}
             done => return done,

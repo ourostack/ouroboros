@@ -225,6 +225,7 @@ impl ToolExecutor for VisionTools {
                     }
                 }),
             )
+            .for_nothing()
             .with_effect(Effect::Read, false)
             .with_outside("a picture file"),
         ]

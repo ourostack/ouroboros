@@ -1150,6 +1150,7 @@ impl ToolExecutor for MessagesTools {
                     }
                 }),
             )
+            .for_nothing()
             .with_effect(Effect::Read, false)
             .with_outside("a chat in your person's Messages app"),
         ]

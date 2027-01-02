@@ -10,9 +10,15 @@
 //!
 //! The first word is not left to the model alone, since it can't speak while it thinks. Once they
 //! have gone [`Waiting::word_within`] without one, the turn loop asks for that word beside the
-//! request that has said nothing yet ([`Waiting::ask`]). That one goes on: what it says is the
-//! turn's next step, unless the word was the whole answer. Only a word that opens with [`MORE`]
-//! isn't, so an answer never goes out twice.
+//! request that has said nothing yet ([`Waiting::ask`]). That one goes on, and so does the turn: it
+//! makes the look-ups that request asks for, and asks for the step after them, while the word is
+//! still being written. Whichever reaches the person first is what they get, and the other is let
+//! go or, when the word opens with [`MORE`], read after it. So an answer never goes out twice, and
+//! a word that never comes holds nothing back.
+//!
+//! Only a call that does no harm when nobody needs it ([`crate::ToolDescriptor::for_nothing`]) is
+//! made like that, since the word may turn out to be the whole answer. A note or a hand-off waits
+//! for a word that its provider has begun, and no longer than the person waits for one.
 
 use crate::exec::{ModelResponse, StopReason, ToolCall};
 use crate::message::{AS_SAID, ContentBlock, SILENT_REPLY};
@@ -163,8 +169,9 @@ pub struct Waiting {
     /// How long they may go without a word before the turn asks for one. `None` leaves it to the
     /// model.
     pub word_within: Option<Duration>,
-    /// How long after it is asked for that word may still begin. One later than that is dropped, and
-    /// the turn goes straight on to its answer. `None` waits for it.
+    /// How long after it is asked for that word may still begin, where the turn has nothing else to
+    /// go on with. One later than that is dropped, and the turn goes straight on to its answer.
+    /// `None` waits for it.
     pub word_late: Option<Duration>,
     /// How long a model request may say nothing, or a tool call go on, before the turn goes on
     /// without it once there is something it hasn't read. `None` waits to the end.
@@ -283,23 +290,26 @@ impl Waiting {
         )
     }
 
+    /// What the model is told in a request it is asked while the word is still being written, by
+    /// another one. It goes with that request only. Without it, it may write that line as well.
+    pub(crate) fn word_to_come(&self) -> String {
+        let who = self.who.as_deref().unwrap_or("The person");
+        format!(
+            "[While you go on, a short first line to {who} is being written in your name and goes out as soon as it's ready, unless your answer is there first. So write no such line yourself: make your next call, or write the whole answer.]"
+        )
+    }
+
     /// Takes [`MORE`] off the word in `blocks`, written out or sent. Whether it was there.
     pub(crate) fn take_more(&self, blocks: &mut [ContentBlock]) -> bool {
         let mut more = false;
         for block in blocks {
+            let sent = self.is_sent_by(block);
             let text = match block {
                 ContentBlock::Text { text, .. } => text,
-                ContentBlock::ToolUse { id, name, input } => {
-                    let call = ToolCall {
-                        id: id.clone(),
-                        name: name.clone(),
-                        input: input.clone(),
-                    };
-                    match input.get_mut("text") {
-                        Some(serde_json::Value::String(text)) if self.reaches_them(&call) => text,
-                        _ => continue,
-                    }
-                }
+                ContentBlock::ToolUse { input, .. } if sent => match input.get_mut("text") {
+                    Some(serde_json::Value::String(text)) => text,
+                    _ => continue,
+                },
                 _ => continue,
             };
             if let Some(rest) = after_more(text) {
@@ -360,6 +370,18 @@ impl Waiting {
                 id == self.conversation_id
                     || bare.and_then(|b| b.strip_prefix(':')) == Some(&self.conversation_id)
             })
+    }
+
+    /// [`Self::reaches_them`], for the call in `block`, if it is one.
+    pub(crate) fn is_sent_by(&self, block: &ContentBlock) -> bool {
+        let ContentBlock::ToolUse { id, name, input } = block else {
+            return false;
+        };
+        self.reaches_them(&ToolCall {
+            id: id.clone(),
+            name: name.clone(),
+            input: input.clone(),
+        })
     }
 
     /// The line the model sees, e.g. `Ari has waited 47 s for your reply; you last wrote to
