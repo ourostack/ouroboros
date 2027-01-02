@@ -2254,6 +2254,7 @@ mod cancellation_tests {
                 approved: false,
                 subagent_depth: 0,
                 action_key: None,
+                room_bytes: None,
             };
             if state == "lookup retry" {
                 let db = rusqlite::Connection::open(store.path()).unwrap();

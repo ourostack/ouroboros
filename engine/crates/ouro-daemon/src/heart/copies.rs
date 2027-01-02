@@ -4021,6 +4021,7 @@ fn a_daemon_paused_watch_is_held_in_both_remote_lists_until_it_resumes() {
                 approved: false,
                 subagent_depth: 0,
                 action_key: None,
+                room_bytes: None,
             },
         );
         assert!(!result.is_error, "{}", result.content);
