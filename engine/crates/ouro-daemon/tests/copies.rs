@@ -8858,7 +8858,7 @@ fn a_thread_named_by_peek_session_uses_the_bound_transport() {
             .unwrap()
     };
     let first = run();
-    let receipt = last_tool_result(&a.store, &req.session_id).unwrap();
+    let receipt = last_tool_result(&a.store, &req.session).unwrap();
     assert_eq!(receipt["conversation_id"], "a:chat");
     assert_eq!(receipt["session"], "chat-dm:a:chat");
     assert!(receipt["thread_fallback"].is_string());
