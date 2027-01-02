@@ -7,7 +7,7 @@ use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
     DecodedStream, Decoder, ask_with_room, call_input, join_url, map_stream_error, parse_json,
-    resolved_openai_effort, send_to_model, usage_with_cache,
+    resolved_openai_effort, send_to_model,
 };
 use ouro_core::exec::{
     CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
@@ -362,6 +362,10 @@ impl ResponsesDecoder {
     }
 
     pub(crate) fn usage(u: &Value) -> Option<ouro_core::Usage> {
+        Self::reported_usage(u).map(|usage| usage.budget_usage())
+    }
+
+    pub(crate) fn reported_usage(u: &Value) -> Option<ouro_core::exec::ReportedUsage> {
         if !u.is_object() {
             return None;
         }
@@ -383,13 +387,18 @@ impl ResponsesDecoder {
             "/prompt_tokens_details/cache_write_tokens",
         ]);
         // An empty object reports no measurement. An explicit zero does.
-        input.or(output).or(cached)?;
-        Some(usage_with_cache(
-            input.unwrap_or(0),
-            output.unwrap_or(0),
-            cached.unwrap_or(0),
-            written.unwrap_or(0),
-        ))
+        input.or(output).or(cached).or(written)?;
+        // Responses has no separate cache-creation charge. A gateway can report one.
+        let written = written.unwrap_or(0);
+        Some(ouro_core::exec::ReportedUsage {
+            input_tokens: input
+                .zip(cached)
+                .map(|(total, cached)| total.saturating_sub(cached).saturating_sub(written)),
+            cache_read_tokens: cached,
+            cache_write_tokens: Some(written),
+            output_tokens: output,
+            total_input_tokens: input,
+        })
     }
 }
 
@@ -402,7 +411,7 @@ impl Decoder for ResponsesDecoder {
         self.report.response(
             response["id"].as_str(),
             response["model"].as_str(),
-            Self::usage(&response["usage"]),
+            Self::reported_usage(&response["usage"]),
         );
     }
 
@@ -415,8 +424,11 @@ impl Decoder for ResponsesDecoder {
         let response = &v["response"];
         let usage = Self::usage(&response["usage"]);
         if response.is_object() {
-            self.report
-                .response(response["id"].as_str(), response["model"].as_str(), usage);
+            self.report.response(
+                response["id"].as_str(),
+                response["model"].as_str(),
+                Self::reported_usage(&response["usage"]),
+            );
         }
         let part = (v["part"]["type"] == "refusal").then(|| &v["part"]["refusal"]);
         if kind == "response.refusal.delta" || part.is_some() && !kind.ends_with(".done") {
