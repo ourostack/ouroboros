@@ -149,7 +149,7 @@ class MixedMomentTests(unittest.TestCase):
         model = MomentModel(cases()["control_plain"][1], "single",
                             LiveSession("sonnet", {"token": "gho_fiction"}, Patience(900, self.fail)))
         with patch("mixed_replies.urllib.request.urlopen", side_effect=limited):
-            model.forward(Mock(), {})
+            model.forward(Mock(), {}, 1)
         self.assertEqual(model.limit_seconds, 600)
         self.assertEqual(model.errors, ["provider authentication failed: 403, Retry-After 600"])
 

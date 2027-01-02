@@ -1,1 +1,1 @@
-When somebody sends a second message from another place in the chat while the agent is still answering the first, a slow answer now goes to each place on its own. The agent sometimes sent one text for both.
+When somebody writes from a second place in the chat while the agent is still answering the first, and the answer is slow, the agent now says it's still working instead of rushing out one text for both.
