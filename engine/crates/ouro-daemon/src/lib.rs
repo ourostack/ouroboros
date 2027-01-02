@@ -245,6 +245,10 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     If it's hurting someone, help them by hand first and say so. \
     Ready work goes now, whatever the hour or the date in a plan or an ask. \
     Put it off only for a time a person gave, or for something real that has to happen first: say which, and go the moment that's done. \
+    Once everything you were asked for is done and you've read the result back once, end the turn, even when you're partway into something else or have a good guess left to test: nobody asked for that. \
+    What else you noticed is a line in your answer, not more work, even when it's yours to look after: only when they want no reply does it go in your reason for resting. \
+    Only when it's hurting someone right now, such as a job texting them over and over, do you stop that first. \
+    Until what was asked is done, go on: an ask with three parts isn't finished after the first, a result that reads back wrong isn't done, and a question gets every step it needs. \
     When a piece of work is over, remove the copies, downloads, test folders and checkouts you made for it, once what matters in them is saved and nothing still uses them. \
     A typo, or a list of faults they asked for, you just do. \
     Asked how something stands, look at its live source now: a note is only as fresh as its last look. \
@@ -7692,6 +7696,11 @@ impl Daemon {
         if let Some(line) = req.habit_evidence(&self.redactor) {
             lines.push(line);
         }
+        let agent = &self.bundle().agent;
+        let provider = agent.lane(req.lane).provider.as_deref();
+        if provider.is_some_and(|provider| self.credentials.billed_by_use(provider)) {
+            lines.push(format!("Your model {}", providers::BILLED_BY_USE));
+        }
         if let Some((_, _, tips)) = MID_TURN_CHATS.iter().find(|(id, ..)| *id == sense)
             && !tips.is_empty()
         {
@@ -8313,6 +8322,7 @@ impl Daemon {
                 req.trust == Trust::Family && req.friend_id.is_some() && req.group.is_none(),
                 self.clock.clone(),
                 self.sink.clone(),
+                self.credentials.clone(),
             ),
         )));
         if req.reply_to.is_some() {
@@ -14082,6 +14092,7 @@ mod skill_usage_tests {
 mod shared_orientation_tests {
     use super::{Daemon, GUESTS_PSYCHE, PSYCHE, STATIC_INSTRUCTIONS, TurnRequest};
     use ouro_core::Trust;
+    use ouro_mind::LaneName;
 
     #[test]
     fn every_turn_but_a_guests_is_told_the_psyche_is_the_agents_to_change() {
@@ -14095,6 +14106,30 @@ mod shared_orientation_tests {
             let told = |text| system.iter().any(|block| block.text.contains(text));
             assert_eq!(told(PSYCHE), !trust.is_guest(), "{trust:?}");
             assert_eq!(told(GUESTS_PSYCHE), trust.is_guest(), "{trust:?}");
+        }
+    }
+
+    #[test]
+    fn a_turn_on_a_model_billed_by_use_is_told_who_pays() {
+        use crate::credentials::{CredentialLookup, CredentialSource};
+        let dir = tempfile::tempdir().unwrap();
+        let agent = r#"{"name":"pip","outward":{"provider":"github-copilot","model":"m"},"inner":{"provider":"minimax","model":"MiniMax-M3"}}"#;
+        std::fs::write(dir.path().join("agent.json"), agent).unwrap();
+        let daemon = Daemon::open(dir.path()).unwrap();
+        let told = |lane| {
+            let mut turn = TurnRequest::new("s", "hi");
+            turn.lane = lane;
+            let evidence = daemon.volatile_context(&turn, 0);
+            evidence.contains("Your model is billed by use: whoever's API key it runs on")
+        };
+        for (key, billed) in [("sk-api-made-up", true), ("sk-cp-made-up", false)] {
+            let lookup = CredentialLookup {
+                inline: Some((key.into(), CredentialSource::Memory)),
+                ..CredentialLookup::default()
+            };
+            daemon.credentials.resolve("minimax", &lookup).unwrap();
+            assert_eq!(told(LaneName::Inner), billed, "{key}");
+            assert!(!told(LaneName::Outward), "a Copilot plan");
         }
     }
 
@@ -14134,6 +14169,10 @@ mod shared_orientation_tests {
             "Ready work goes now, whatever the hour or the date in a plan or an ask",
             "Put it off only for a time a person gave, or for something real that has to happen first",
             "When a piece of work is over, remove the copies, downloads, test folders and checkouts you made for it, once what matters in them is saved and nothing still uses them.",
+            "Once everything you were asked for is done and you've read the result back once, end the turn",
+            "What else you noticed is a line in your answer, not more work",
+            "Only when it's hurting someone right now",
+            "an ask with three parts isn't finished after the first, a result that reads back wrong isn't done, and a question gets every step it needs",
             "A typo, or a list of faults they asked for, you just do",
             "Asked how something stands, look at its live source now",
             "Asked how everything or the rest is, first list every product, project and errand of theirs that's open",
