@@ -322,6 +322,7 @@ fn single_use_call_tokens_and_control_actions() {
             opening: Some("Hi, it's me.".into()),
             key: Some("k".into()),
             follow: false,
+            shared: false,
         }
     );
     // Following one takes the call, and an answer that names its question.

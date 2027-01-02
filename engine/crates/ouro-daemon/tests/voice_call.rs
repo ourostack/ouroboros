@@ -1331,6 +1331,7 @@ fn a_call_to_somebody_with_a_chat_goes_in_it_and_its_turn_rings() {
     assert_eq!(rung.len(), 1, "{rung:?}");
     assert_eq!(rung[0]["opening"], "Hi Nora, it's me.");
     assert_eq!(rung[0]["purpose"], "to settle dinner");
+    assert_eq!(rung[0].get("shared"), None, "only she has it");
     assert_eq!(k.texts.0.lock().unwrap().len(), 2);
 }
 
@@ -1600,6 +1601,7 @@ fn a_call_to_a_number_two_people_share_says_who_it_is_for() {
         }
     };
     told(&asked[0], "for Omar");
+    assert_eq!(asked[0]["shared"], true, "{}", asked[0]);
 
     k.sends_as(
         "omar@example.com",

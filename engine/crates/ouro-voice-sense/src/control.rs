@@ -43,13 +43,15 @@ pub enum VoiceControlCommand {
     /// call takes. `purpose` is why the agent is calling, handed to the turn the answer starts;
     /// `opening` is said as soon as they've said hello, before any turn; `key` makes a retried
     /// request reuse the call it already placed; with `follow` the caller will send
-    /// [`Self::VoiceFollow`], so the voice may hold the call by itself.
+    /// [`Self::VoiceFollow`], so the voice may hold the call by itself; `shared` when several people
+    /// have the number.
     VoicePlaceCall {
         to: String,
         purpose: Option<String>,
         opening: Option<String>,
         key: Option<String>,
         follow: bool,
+        shared: bool,
     },
     /// Give the voice the agent's `answer`, or wait for the next question or the end of the call.
     VoiceFollow {
@@ -195,6 +197,7 @@ pub fn decode_control_request(req: &ActionRequest) -> Result<VoiceControlCommand
             opening: optional_str(&req.args, "opening"),
             key: optional_str(&req.args, "key"),
             follow: req.args["follow"].as_bool().unwrap_or(false),
+            shared: req.args["shared"].as_bool().unwrap_or(false),
         }),
         ActionName::VoiceFollow => Ok(VoiceControlCommand::VoiceFollow {
             call: match optional_str(&req.args, "key") {
