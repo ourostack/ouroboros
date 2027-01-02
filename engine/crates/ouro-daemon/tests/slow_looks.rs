@@ -7,9 +7,11 @@ use crate::lanes_reminders_checkpoints::{
 use crate::patience::{PATIENCE, until, until_some};
 use ouro_core::outside::{mark, unmarked};
 use ouro_core::telemetry::Turn;
+use ouro_core::waiting::STUCK;
 use ouro_core::{
     Alive, CancelToken, ContentBlock, Effect, ManualClock, Message, ModelError, ModelExecutor,
-    ModelRequest, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    ModelRequest, ModelStream, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    ToolOutcome, Trust,
 };
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, TurnReport, TurnRequest};
 use ouro_sense_host::runner::ReplyTo;
@@ -771,6 +773,76 @@ fn a_hung_call_that_changes_something_is_neither_stopped_nor_made_again() {
         let said = json!(mark("a tide table", "High at nine on Sunday."));
         assert!(sent[2].contains(&said.to_string()), "{}", sent[2]);
         assert_eq!((sent.len(), w.tide.calls()), (3, 1));
+    }
+}
+
+/// A model that hangs for good. Nora writes again during the first request of a turn.
+struct Hangs {
+    turn: CancelToken,
+    asked: AtomicUsize,
+    /// Whether she has been told, in this turn.
+    told: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Whether she should be.
+    tells: bool,
+}
+
+impl ModelExecutor for Hangs {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let last = request.messages.last().map(Message::text);
+        if last.is_some_and(|text| text.contains(FIRST_LINE)) {
+            return Err(ModelError::Unavailable("no first line".into()));
+        }
+        if self.asked.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.turn.steer_said("anyone there?", Vec::new(), 0);
+            until("the hung request let go", || cancel.is_cancelled());
+            return Err(ModelError::Cancelled);
+        }
+        match self.tells {
+            true => until("the line that it is stuck", || (self.told)()),
+            false => std::thread::sleep(HUNG * 4),
+        }
+        Err(ModelError::Unavailable("gone".into()))
+    }
+}
+
+/// Every try at one message tells her once. What she asks next has a line of its own, also while
+/// the first is still owed an answer.
+#[test]
+fn she_is_told_once_for_each_message_that_the_model_is_stuck() {
+    let w = world_with(
+        |daemon| daemon.with_stuck_steps_waited_for(HUNG),
+        |_| unreachable!(),
+    );
+    let lines = |sent: Vec<String>| sent.iter().filter(|text| *text == STUCK).count();
+    let mut told = 0;
+    for (key, answers, clean, tells) in [
+        ("m1", &["m1"][..], false, true),
+        ("m1", &["m1"], true, false),
+        ("owed:b1:m1", &["m1"], false, false),
+        ("owed:b2:m1", &["m1"], true, false),
+        ("m2", &["m2", "m1"], false, true),
+        ("owed:b2:m2", &["m2", "m1"], false, false),
+    ] {
+        let mut req = World::asks(Trust::Friend, "what's the tide on Sunday?");
+        req.inbound_key = Some(key.into());
+        req.answers = answers.iter().map(|key| (*key).into()).collect();
+        req.clean_context = clean;
+        let turn = CancelToken::new();
+        let sent = w.teams.as_ref().unwrap().texts();
+        let model = Arc::new(Hangs {
+            turn: turn.clone(),
+            asked: AtomicUsize::new(0),
+            told: Box::new(move || lines(sent()) > told),
+            tells,
+        });
+        let ran = w.daemon.run_turn_unjournaled_arc(&req, model, turn);
+        assert!(ran.is_err(), "{ran:?}");
+        told += usize::from(tells);
+        assert_eq!(lines(w.sent()), told, "{key}, afresh: {clean}");
     }
 }
 
