@@ -1207,32 +1207,37 @@ mod tests {
 
     #[test]
     fn history_read_retries_a_busy_database_within_its_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ouro.db");
-        let store = ArcStore::open(&path).unwrap();
-        store
-            .lock()
-            .execute_batch("PRAGMA journal_mode = DELETE")
-            .unwrap();
-        let writer = Connection::open(&path).unwrap();
-        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        for status_scope in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ouro.db");
+            let store = ArcStore::open(&path).unwrap();
+            store
+                .lock()
+                .execute_batch("PRAGMA journal_mode = DELETE")
+                .unwrap();
+            let writer = Connection::open(&path).unwrap();
+            writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+            let _budget = status_scope.then(|| {
+                crate::ReadBudget::enter(crate::read_budget::DAEMON_STATUS_READ_LIMIT, || false)
+            });
 
-        let read = |budget| {
-            store.retry_history_read(budget, |tx| {
-                tx.conn()
-                    .query_row("SELECT count(*) FROM runtime_blobs", [], |row| {
-                        row.get::<_, i64>(0)
-                    })
-                    .map_err(ArcError::from)
-            })
-        };
-        assert!(read(Duration::ZERO).unwrap_err().is_busy());
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            writer.execute_batch("COMMIT").unwrap();
-        });
-        assert_eq!(read(Duration::from_secs(1)).unwrap(), 0);
-        release.join().unwrap();
+            let read = |budget| {
+                store.retry_history_read(budget, |tx| {
+                    tx.conn()
+                        .query_row("SELECT count(*) FROM runtime_blobs", [], |row| {
+                            row.get::<_, i64>(0)
+                        })
+                        .map_err(ArcError::from)
+                })
+            };
+            assert!(read(Duration::ZERO).unwrap_err().is_busy());
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                writer.execute_batch("COMMIT").unwrap();
+            });
+            assert_eq!(read(Duration::from_secs(1)).unwrap(), 0);
+            release.join().unwrap();
+        }
     }
 
     #[test]
