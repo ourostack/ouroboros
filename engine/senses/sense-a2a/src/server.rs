@@ -19,7 +19,7 @@ use crate::crypto::{
 use crate::handoff::KEY_HANDOFFS_FIELD;
 use crate::program::DaemonProgram;
 use crate::seen::SeenLedger;
-use crate::sense::A2AHandler;
+use crate::sense::{A2AHandler, MODEL_BILLING_FIELD};
 use crate::{MAX_A2A_REQUEST_BYTES, TRANSPORT, attachments};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
@@ -29,7 +29,6 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -205,7 +204,6 @@ pub struct ServerContext {
     pub public_url: Option<String>,
     pub intake: Arc<Intake>,
     daemon_program: Arc<DaemonProgram>,
-    agent_file: Option<PathBuf>,
     limiter: Mutex<RateLimiter>,
 }
 
@@ -222,21 +220,6 @@ pub struct ServerStartParams {
     pub rate_limit: RateLimitConfig,
     pub intake: Arc<Intake>,
     pub daemon_program: Arc<DaemonProgram>,
-    pub agent_file: Option<PathBuf>,
-}
-
-/// Whether this agent's model is billed by use, as its own `agent.json` says now. Only these words
-/// reach the card, whatever the file holds.
-fn model_billing(agent_file: Option<&Path>) -> &'static str {
-    let agent = agent_file
-        .and_then(|file| std::fs::read(file).ok())
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .unwrap_or_default();
-    match agent["senses"]["a2a"]["modelBilling"].as_str() {
-        Some("by-use") => "by-use",
-        Some("plan") => "plan",
-        _ => "unknown",
-    }
 }
 
 impl A2AHttpServer {
@@ -252,7 +235,6 @@ impl A2AHttpServer {
             public_url: params.public_url,
             intake: params.intake,
             daemon_program: params.daemon_program,
-            agent_file: params.agent_file,
             limiter: Mutex::new(RateLimiter::new(params.rate_limit)),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -415,6 +397,7 @@ fn verify_message(
             "friends_kind": opened.friends_kind.as_str(),
             "on_behalf_of": opened.envelope.get("onBehalfOf"),
             "board": opened.envelope.get("board"),
+            MODEL_BILLING_FIELD: opened.envelope.get(MODEL_BILLING_FIELD),
             KEY_HANDOFFS_FIELD: opened.envelope.get(KEY_HANDOFFS_FIELD),
         }),
     };
@@ -494,7 +477,7 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
                     // This sense outlives its daemon, and peers watch the agent by this card.
                     "daemonAnswers": daemon_answers,
                     // Each message to this agent starts a turn that somebody may pay for.
-                    "modelBilling": model_billing(ctx.agent_file.as_deref()),
+                    "modelBilling": ctx.intake.handler.model_billing(),
                 }}
             });
             if daemon_answers {

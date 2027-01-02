@@ -628,6 +628,15 @@ impl ArcStore {
         })
     }
 
+    /// What the newest signed message from the A2A peer `did` says of how its model is paid for, in
+    /// the peer's own words: empty when that one doesn't say, `None` when none has come.
+    pub fn peer_billing(&self, did: &str) -> Result<Option<String>> {
+        self.read_transaction(|tx| {
+            let said = tx.conn().query_row(PEER_BILLING_SQL, [did], |r| r.get(0));
+            Ok(said.optional()?)
+        })
+    }
+
     /// Whether a chat has one person in it, going by every message kept from it: a reaction may not
     /// say what kind of chat it came from. `false` when any says it's a group, or when none says.
     pub fn is_one_to_one(&self, transport: &str, conversation_id: &str) -> Result<bool> {
@@ -719,6 +728,18 @@ const PEER_BOARDS_SQL: &str = "WITH heard AS (
     SELECT h.peer, i.received_at_ms, json_extract(i.payload, '$.params.transport_meta.board'),
            h.newest, h.heard_ms
     FROM heard h JOIN inbound_journal i ON i.seq = h.newest";
+/// Reads the chat from its newest message back through the index `inbound_chat`. What a peer
+/// signed has a `binding_id`, and a line somebody else handed to its chat has `relay`.
+/// The words of a file that took long to read come under an older message's `binding_id`.
+const PEER_BILLING_SQL: &str = "\
+SELECT iif(json_type(payload, '$.params.transport_meta.modelBilling') = 'text',
+           json_extract(payload, '$.params.transport_meta.modelBilling'), '')
+FROM inbound_journal
+WHERE transport = 'a2a' AND json_extract(payload, '$.params.conversation_id') = ?1
+  AND json_type(payload, '$.params.transport_meta.binding_id') = 'text'
+  AND json_type(payload, '$.params.transport_meta.relay') IS NULL
+  AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NOT 1
+ORDER BY seq DESC LIMIT 1";
 const PREVIOUS_MESSAGE_SQL: &str = "SELECT received_at_ms, transport,
         json_extract(payload, '$.friend_id'), json_extract(payload, '$.params.sender_external_id'),
         coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'),

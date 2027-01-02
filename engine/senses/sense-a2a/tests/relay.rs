@@ -561,6 +561,40 @@ fn the_relay_sender_list_preserves_text_when_file_digests_do_not_fit() {
 }
 
 #[test]
+fn a_message_through_a_relay_says_how_its_senders_model_is_billed() {
+    let relay = FakeRelay::start();
+    let (a, b) = (
+        A2AIdentity::generate().unwrap(),
+        A2AIdentity::generate().unwrap(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("agent.json");
+    let alice = agent_with(&a, vec![named(&b, "bob")], Some(relay.join(&a)), |cfg| {
+        cfg.agent_file = Some(file.clone());
+    });
+    let bob = agent(&b, vec![named(&a, "alice")], Some(relay.join(&b)));
+    let listed = |did: &str| relay.state.lock().unwrap().boxes[did].senders.len() == 1;
+    until("both say who may send", || listed(&a.did) && listed(&b.did));
+
+    // The file is read for each message, and only the known words leave.
+    for (key, set, told) in [
+        ("a-1", "by-use", "by-use"),
+        ("a-2", "plan", "plan"),
+        ("a-3", "my private note", "unknown"),
+    ] {
+        let agent = json!({"senses": {"a2a": {"modelBilling": set}}});
+        std::fs::write(&file, agent.to_string()).unwrap();
+        alice.say(&b, key, "hello").unwrap();
+        assert_eq!(bob.heard()["transport_meta"]["modelBilling"], told);
+    }
+    bob.say(&a, "b-1", "hello").unwrap();
+    assert_eq!(alice.heard()["transport_meta"]["modelBilling"], "unknown");
+
+    alice.sense.stop();
+    bob.sense.stop();
+}
+
+#[test]
 fn two_agents_that_never_had_a_direct_route_talk_even_while_one_is_off() {
     let relay = FakeRelay::start();
     let (a, b) = (

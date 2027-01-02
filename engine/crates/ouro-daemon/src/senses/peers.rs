@@ -43,7 +43,7 @@
 //! into is only not read, which doctor's `peers` line says.
 //!
 //! A card also says whether the peer's model is billed by use, which a turn in a chat with it is
-//! shown ([`billing_line`]).
+//! shown ([`billing_line`]). So does each message from a peer, for one with no card to ask.
 //!
 //! The agent's own doctor on this machine is run too, peers or none ([`watch_own`]).
 //!
@@ -305,11 +305,11 @@ pub struct Peer {
     pub host: String,
 }
 
-/// How a peer's own model is paid for, as its last good card said.
+/// How a peer's own model is paid for, as its last good card said or, without one, its last message.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Billing {
-    /// Its card doesn't say, or no card was read.
+    /// It doesn't say, or nothing it says was read.
     #[default]
     Unknown,
     ByUse,
@@ -318,7 +318,11 @@ pub enum Billing {
 
 impl Billing {
     fn on(card: &Value) -> Self {
-        match card["metadata"]["ouro"]["modelBilling"].as_str() {
+        Self::said(card["metadata"]["ouro"]["modelBilling"].as_str())
+    }
+
+    fn said(word: Option<&str>) -> Self {
+        match word {
             Some("by-use") => Self::ByUse,
             Some("plan") => Self::Plan,
             _ => Self::Unknown,
@@ -343,10 +347,22 @@ impl Billing {
 }
 
 /// What the chat `session` shows of its peer's billing, if it is a chat with another agent.
-pub(crate) fn billing_line(bundle_root: &Path, session: &str) -> Option<&'static str> {
+pub(crate) fn billing_line(daemon: &Daemon, session: &str) -> Option<&'static str> {
     let did = session.strip_prefix("a2a:")?.split('#').next()?;
-    let known: BTreeMap<String, Billing> = remembered(bundle_root, BILLING);
-    known.get(did).copied().unwrap_or_default().line()
+    let cards: BTreeMap<String, Billing> = remembered(daemon.bundle().root(), BILLING);
+    // The watch reads a card every minute, so that is the newer word. A peer that only a relay
+    // reaches has none, and says it in each message.
+    let billing = cards.get(did).copied().unwrap_or_else(|| {
+        let said = || {
+            let arc = daemon.arc_store().ok()?;
+            // One that changed its key may not have written with the new one yet.
+            let past = ouro_sense_sdk::past_dids(&daemon.bundle().root().join("friends"), did);
+            let mut dids = std::iter::once(did).chain(past.iter().map(String::as_str));
+            dids.find_map(|did| arc.peer_billing(did).ok()?)
+        };
+        Billing::said(said().as_deref())
+    });
+    billing.line()
 }
 
 /// What the watch last saw of one peer.
