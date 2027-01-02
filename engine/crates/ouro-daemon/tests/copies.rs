@@ -10064,7 +10064,7 @@ fn conversation_keeps_what_a_turn_sent_before_it_was_cut_off_and_went_on() {
     assert!(!asked.contains("history may be missing"), "{asked}");
 }
 
-fn quotes_outlast_an_approval(chat: &Value) {
+fn quotes_outlast_an_approval(chat: &Value, actor_trust: Trust) {
     let mut w = World::new();
     w.pays = true;
     for machine in ["mini", "studio"] {
@@ -10085,14 +10085,19 @@ fn quotes_outlast_an_approval(chat: &Value) {
         checkpoint_id: waiting[0].id.clone(),
         digest: waiting[0].digest.clone(),
         approved: true,
-        actor_trust: Trust::Family,
+        actor_trust,
     };
+    write_card(&w, "mini", "Book the violet van");
+    a.copies.beat();
     let model = Heard(Mutex::default());
     b.daemon
         .decide_approval(&answer, None, LaneName::Outward, &model)
         .unwrap();
     let heard = model.0.lock().unwrap().clone();
     assert!(heard.contains("paid"), "{heard}");
+    let whole = actor_trust == Trust::Family && chat["conversation_type"] == "personal";
+    assert_eq!(heard.contains("Book the violet van"), whole, "{heard}");
+    assert_eq!(heard.contains("home/van"), whole, "{heard}");
     assert_eq!(
         heard.matches("the blue one").count(),
         2,
@@ -10102,15 +10107,26 @@ fn quotes_outlast_an_approval(chat: &Value) {
 
 #[test]
 fn conversation_is_still_there_after_a_tool_waited_for_a_yes() {
-    quotes_outlast_an_approval(&json!({"conversation_type":"personal"}));
+    quotes_outlast_an_approval(&json!({"conversation_type":"personal"}), Trust::Family);
 }
 
 #[test]
 fn conversation_is_still_there_after_a_yes_in_a_group_with_a_guest() {
-    quotes_outlast_an_approval(&json!({
-        "conversation_type":"groupChat", "is_group":true,
-        "participants":["aad-ari", "blue"], "participant_count":2
-    }));
+    quotes_outlast_an_approval(
+        &json!({
+            "conversation_type":"groupChat", "is_group":true,
+            "participants":["aad-ari", "blue"], "participant_count":2
+        }),
+        Trust::Family,
+    );
+}
+
+#[test]
+fn cards_are_not_shown_after_an_approval_by_someone_outside_family() {
+    quotes_outlast_an_approval(
+        &json!({"conversation_type":"personal"}),
+        Trust::Acquaintance,
+    );
 }
 
 #[test]
@@ -15690,6 +15706,162 @@ fn an_older_version_of_a_card_is_not_news() {
     let asked = in_teams_chat(&w, &b, &there, "other", "what is open?");
     assert!(!asked.contains("changed on another copy"), "{asked}");
     assert!(!asked.contains(CARDS_MISSING), "{asked}");
+}
+
+#[test]
+fn an_uncommitted_older_card_is_not_presented_as_news_after_sync() {
+    let w = World::new();
+    asker_is_family(&w);
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let there = w.teams_on(&b);
+    write_card(&w, "mini", "Book the violet van");
+    a.copies.beat();
+    write_card(&w, "mini", "Collect the green van");
+    assert_eq!(
+        say_stopped_from(
+            w.place_of("mini", "mini", "host-mini"),
+            a.store.clone(),
+            w.clock.clone(),
+            &|| true
+        ),
+        Ok(true)
+    );
+    write_card(&w, "studio", "Collect the green van");
+    b.copies.beat();
+    let asked = in_teams_chat(&w, &b, &there, "other", "what is open?");
+    assert!(!asked.contains("Book the violet van"), "{asked}");
+    assert!(asked.contains(CARDS_MISSING), "{asked}");
+    assert!(
+        asked.contains("home/van") && asked.contains("order is unknown"),
+        "{asked}"
+    );
+}
+
+#[test]
+fn a_fresh_checkout_does_not_resurrect_an_old_archived_card() {
+    for committed in [false, true] {
+        let w = World::new();
+        asker_is_family(&w);
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let there = w.teams_on(&b);
+        for machine in ["mini", "studio"] {
+            write_card(&w, machine, "Book the violet van");
+        }
+        let root = w.root("studio");
+        let old_commit = || {
+            git(&root, &["add", "desk"]);
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["-c", "user.name=twin", "commit", "-qm", "card"])
+                .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+                .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        if committed {
+            old_commit();
+        }
+        let archive = root.join("desk/_archive/home");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::rename(root.join("desk/home/van"), archive.join("van")).unwrap();
+        if committed {
+            old_commit();
+            // Its archived contents changed too; only the old history knows the live version.
+            std::fs::write(archive.join("van/task.md"), "status: done\n").unwrap();
+        }
+        // Fresh file times on the still-live copy, as after a clone.
+        a.copies.beat();
+        b.copies.beat();
+        let asked = in_teams_chat(&w, &b, &there, "other", "what is open?");
+        assert!(
+            !asked.contains("Book the violet van"),
+            "{committed}: {asked}"
+        );
+        assert!(!asked.contains(CARDS_MISSING), "{committed}: {asked}");
+    }
+}
+
+#[test]
+fn three_copy_card_versions_are_not_ordered_by_checkout_times() {
+    let w = World::new();
+    w.bundle("third");
+    asker_is_family(&w);
+    let (a, b, c) = (w.start("mini"), w.start("studio"), w.start("third"));
+    let there = w.teams_on(&b);
+    write_card(&w, "mini", "Collect the green van");
+    write_card(&w, "third", "Book the violet van");
+    // A checkout gave the older version a newer file time.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(w.root("mini").join("desk/home/van/task.md"))
+        .unwrap();
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    let another = w.root("third").join("desk/home/boat");
+    std::fs::create_dir_all(&another).unwrap();
+    std::fs::write(
+        another.join("task.md"),
+        "status: processing\nPaint the boat",
+    )
+    .unwrap();
+    a.copies.beat();
+    c.copies.beat();
+    b.copies.beat();
+    let asked = in_teams_chat(&w, &b, &there, "other", "what is open?");
+    assert!(!asked.contains("Book the violet van"), "{asked}");
+    assert!(!asked.contains("Collect the green van"), "{asked}");
+    assert!(asked.contains("Paint the boat"), "{asked}");
+    assert!(asked.contains(CARDS_MISSING), "{asked}");
+    assert!(
+        asked.contains("home/van") && asked.contains("order is unknown"),
+        "{asked}"
+    );
+    assert!(!asked.contains("newest first"), "{asked}");
+}
+
+#[test]
+fn a_chat_only_build_is_not_evidence_of_a_desk_with_no_news() {
+    use sha2::{Digest, Sha256};
+
+    for supported in [None, Some(false)] {
+        let w = World::new();
+        asker_is_family(&w);
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let there = w.teams_on(&b);
+        a.copies.beat();
+        let mut note = note_of(&w, "mini");
+        let words = format!("refs/ouro/words/{}", note["conversation"].as_str().unwrap());
+        let handed = w.handed.as_ref().unwrap();
+        let sealed = handed.lock().unwrap()[&words].1.clone();
+        let sealed = BASE64.decode(sealed).unwrap();
+        let (nonce, text) = sealed.split_at(24);
+        let key = XChaCha20Poly1305::new(&[0; 32].into());
+        let mut snapshot: Value =
+            serde_json::from_slice(&key.decrypt(XNonce::from_slice(nonce), text).unwrap()).unwrap();
+        snapshot.as_object_mut().unwrap().remove("cards_supported");
+        snapshot.as_object_mut().unwrap().remove("cards");
+        snapshot.as_object_mut().unwrap().remove("cards_unread");
+        if let Some(supported) = supported {
+            snapshot["cards_supported"] = json!(supported);
+        }
+        let nonce = [8; 24];
+        let text = key
+            .encrypt(XNonce::from_slice(&nonce), snapshot.to_string().as_bytes())
+            .unwrap();
+        let sealed = BASE64.encode([&nonce[..], &text].concat());
+        let id = format!("{:x}", Sha256::digest(&sealed));
+        handed
+            .lock()
+            .unwrap()
+            .insert(format!("refs/ouro/words/{id}"), (0, sealed));
+        note["conversation"] = json!(id);
+        say_as(&w, "mini", &note);
+        b.copies.beat();
+        let asked = in_teams_chat(&w, &b, &there, "other", "what is open?");
+        assert!(asked.contains(CARDS_MISSING), "{supported:?}: {asked}");
+    }
 }
 
 /// A chat's last turn can end between a daemon's last note and the signal that ends it.

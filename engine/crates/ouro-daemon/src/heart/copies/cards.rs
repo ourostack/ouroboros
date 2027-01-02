@@ -208,13 +208,31 @@ impl Copies {
 
     /// Takes out of `told` the versions that this copy's desk has, or once had: one changed here
     /// since, moved or finished is still in the history. `false` when git couldn't say.
-    fn leave_out_known(&self, told: &mut Vec<(Told, bool)>) -> bool {
+    fn leave_out_known(
+        &self,
+        told: &mut Vec<(Told, bool)>,
+        uncertain: &mut BTreeSet<String>,
+    ) -> bool {
         let until = Instant::now() + LOOK_LIMIT;
         let path = |card: &Told| format!("desk/{}/task.md", card.id);
-        let files: HashSet<_> = told.iter().map(|(card, _)| path(card)).collect();
+        let paths = |card: &Told| {
+            let (track, slug) = card.id.split_once('/').unwrap_or_default();
+            let desk = self.place.bundle.join("desk");
+            [
+                desk.join(track).join(slug).join("task.md"),
+                desk.join(track).join("_archive").join(slug).join("task.md"),
+                desk.join("_archive").join(track).join(slug).join("task.md"),
+                desk.join("_archive")
+                    .join(track)
+                    .join("_archive")
+                    .join(slug)
+                    .join("task.md"),
+            ]
+        };
+        let files: HashSet<_> = told.iter().flat_map(|(card, _)| paths(card)).collect();
         let files: Vec<_> = (files.iter())
-            .map(|path| self.place.bundle.join(path))
             .filter(|file| file.is_file())
+            .cloned()
             .collect();
         let files: Vec<_> = files.iter().map(PathBuf::as_path).collect();
         let Some(here) = self.versions(&files, until) else {
@@ -227,13 +245,23 @@ impl Copies {
         let mut git = git_in(&self.place.bundle);
         // `--branches`, so that a bundle with no commit yet has an empty history and not an error.
         git.args(["log", "--format=", "--raw", "--no-abbrev", "-m"])
-            .args(["--full-history", "--since=8.days", "--branches", "--"])
+            .args(["--full-history", "--branches", "--"])
             .args(told.iter().map(|(card, _)| path(card)));
         let left = until.saturating_duration_since(Instant::now());
         let Ok(log) = run_until(git, None, left, &self.stop) else {
             return false;
         };
         told.retain(|(card, _)| !log.contains(&card.version));
+        // An uncommitted version may never have entered the history. A different file here
+        // proves neither that the reported version is new nor that this one is newer.
+        told.retain(|(card, _)| {
+            if paths(card).iter().any(|file| file.exists()) {
+                uncertain.insert(card.id.clone());
+                false
+            } else {
+                true
+            }
+        });
         true
     }
 
@@ -269,7 +297,7 @@ impl Copies {
             }
             (gap, told)
         };
-        told.sort_by(|(a, _), (b, _)| b.at_ms.cmp(&a.at_ms).then_with(|| a.id.cmp(&b.id)));
+        told.sort_by(|(a, _), (b, _)| a.id.cmp(&b.id).then_with(|| a.version.cmp(&b.version)));
         let mut seen = HashSet::new();
         told.retain(|(card, _)| {
             let plain = |part: &str| !part.is_empty() && !part.starts_with('.');
@@ -278,11 +306,19 @@ impl Copies {
                 plain(track) && plain(slug) && !slug.contains(['/', '\\'])
             }) && seen.insert((card.id.clone(), card.version.clone()))
         });
-        if !told.is_empty() && !self.leave_out_known(&mut told) {
+        let mut uncertain = BTreeSet::new();
+        if !told.is_empty() && !self.leave_out_known(&mut told, &mut uncertain) {
             // They may be old ones, so they aren't news.
             told.clear();
             gap = true;
         }
+        let mut versions = HashMap::new();
+        for (card, _) in &told {
+            if versions.insert(&card.id, &card.version).is_some() {
+                uncertain.insert(card.id.clone());
+            }
+        }
+        told.retain(|(card, _)| !uncertain.contains(&card.id));
         let mut lines = Vec::new();
         let (mut room, mut named) = (CARDS_BYTES, Vec::new());
         for (card, _) in &told {
@@ -290,7 +326,11 @@ impl Copies {
                 Some(text) => {
                     room -= text.len();
                     let at = format_iso8601_utc(card.at_ms);
-                    lines.push(format!("- {}, changed {at}: {}", card.id, json!(text)));
+                    lines.push(format!(
+                        "- {}, reported file time {at}: {}",
+                        card.id,
+                        json!(text)
+                    ));
                 }
                 None => named.push(card.id.as_str()),
             }
@@ -302,7 +342,14 @@ impl Copies {
             ));
         }
         if !lines.is_empty() {
-            lines.insert(0, "Cards of yours that changed on another copy and aren't on this desk yet (quoted, newest first). They are your own work and promises. When someone asks what is open, count those that are, by their status, and don't make the same card again:".into());
+            lines.insert(0, "Cards of yours reported by another copy and not known on this desk yet (quoted, ordered by id; file times do not establish which version is newer). They are your own work and promises. When someone asks what is open, count those that are, by their status, and don't make the same card again:".into());
+        }
+        if !uncertain.is_empty() {
+            gap = true;
+            lines.push(format!(
+                "Differing versions of these cards were not shown because their order is unknown: {}.",
+                uncertain.into_iter().collect::<Vec<_>>().join(", ")
+            ));
         }
         // While its copy is up, a card told of by name only comes with the next sync.
         gap |= told
