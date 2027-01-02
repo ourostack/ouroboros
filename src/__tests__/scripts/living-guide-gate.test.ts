@@ -18,6 +18,10 @@ describe("living guide gate", () => {
     expect(guideProblems(guide(`Write again. ${cite("AD", "Two messages reach the next step")} ${cite("C", "A reply stays in its chat")}`), titles)).toEqual([])
   })
 
+  it("reads the titles in a checkout with Windows line endings", () => {
+    expect(scenarioTitles('TITLES = {\r\n    "C": "A reply stays in its chat",\r\n}\r\n')).toEqual(new Map([["C", "A reply stays in its chat"]]))
+  })
+
   it("fails a claim that names no scenario", () => {
     expect(guideProblems(guide("Write again."), titles)).toEqual([expect.stringContaining("docs/living-with-it.md:7: this claim names no scenario")])
   })
