@@ -14,7 +14,8 @@ One build's tests are cut into pieces (PIECES), and each Mac takes a piece, so a
 passed when every piece has. queue_macos_tests.sh says what's in a piece.
 
 A Mac that has come keeps going, because the next test then needs no wait, and little to compile. With nothing to test it waits for
-the next build, as long as no more than one build's worth of Macs do. It stops a test whose build has left the queue. What it goes by is on GitHub, and it asks each time: nothing is reserved. Two Macs that take the same
+the next build, as long as no more than one build's worth of Macs do. A Mac that is new, or had to make room, compiles first and
+takes a piece after that, so a Mac that is ready can take it meanwhile. It stops a test whose build has left the queue. What it goes by is on GitHub, and it asks each time: nothing is reserved. Two Macs that take the same
 piece waste one of them.
 """
 
@@ -488,6 +489,18 @@ def wait(builds):
     return True
 
 
+def make_ready(commit):
+    for left in (3, 2, 1, 0):
+        try:
+            clean(commit)
+            return
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"couldn't get this Mac ready: {getattr(error, 'stderr', '') or error}", file=sys.stderr)
+            if not left:  # this run ends, so its piece is free for another
+                raise
+            time.sleep(20)
+
+
 def work(minutes, command):
     # A run asked for before this tool cut builds into pieces has main's newest tool, but the steps it was asked for with.
     if not shutil.which("cargo-nextest"):
@@ -500,7 +513,7 @@ def work(minutes, command):
         return
     end = time.monotonic() + minutes * 60
     log = os.path.join(os.environ["RUNNER_TEMP"], "tests.log")
-    awake = False
+    awake = compiled = just_compiled = False
     while True:
         builds, found, stay = insist(look, awake)
         if time.monotonic() > end:
@@ -514,22 +527,27 @@ def work(minutes, command):
             awake = wait(builds)
             continue
         show(builds)
-        if shutil.disk_usage(".").free < 10 * 2**30:
+        # Not straight after compiling, or a Mac with too little room would do nothing else.
+        if shutil.disk_usage(".").free < 10 * 2**30 and not just_compiled:
             shutil.rmtree("engine/target", ignore_errors=True)
+            compiled = False
+        just_compiled = False
         b, part = builds[found[0]], f"{found[1] + 1}/{PIECES}"
         name = f"#{b['number']}" if b["number"] else "main"
+        # 7 of 14 first pieces took 611 to 759 seconds, and none of the 16 after them over 507 (2 January 2027, #6323). The last piece
+        # compiles less than the others, and took 530 and 547 seconds as a Mac's first.
+        if not compiled and found[1] + 1 < PIECES:
+            print(f"::group::{name}, {b['commit']}, compiling before this Mac takes a piece", flush=True)
+            make_ready(b["commit"])
+            # When it doesn't compile, the piece says so.
+            compiled = test(b["commit"], command, log, f"0/{PIECES}") is not None
+            awake = just_compiled = True
+            print("::endgroup::", flush=True)
+            continue
         job = insist(this_job)
         check = insist(post, b["commit"], MAC, "in_progress", title=f"Piece {part} is on a Mac now", job=job, piece=f":{part}")
         print(f"::group::{name}, {b['commit']}, piece {part}", flush=True)
-        for left in (3, 2, 1, 0):
-            try:
-                clean(b["commit"])
-                break
-            except (OSError, subprocess.SubprocessError) as error:
-                print(f"couldn't get this Mac ready: {getattr(error, 'stderr', '') or error}", file=sys.stderr)
-                if not left:  # this run ends, so its piece is free for another
-                    raise
-                time.sleep(20)
+        make_ready(b["commit"])
         passed = test(b["commit"], command, log, part)
         awake = True
         print(f"::endgroup::\n{name}, {b['commit'][:9]}, piece {part}: {'left the queue' if passed is None else 'passed' if passed else 'failed'}", flush=True)

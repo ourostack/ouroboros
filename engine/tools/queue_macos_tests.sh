@@ -27,7 +27,7 @@ export RUST_TEST_THREADS=12
 rustup show active-toolchain || rustup toolchain install
 # PIECE is k/n: queue_macos.py cuts one build's tests into n pieces, so n Macs share them. cargo-nextest cuts the ordinary tests by
 # each test's name, so together the others run every one of them once. The last piece is the lived-in gate alone, which waits five
-# minutes for an agent's own clocks. What else isn't an ordinary test goes to the pieces whose ordinary
+# minutes for an agent's own clocks. Piece 0 only compiles what the others test. What else isn't an ordinary test goes to the pieces whose ordinary
 # tests took the least time in all on 2 January 2027 (#6323). Without PIECE this runs it all, and needs cargo-nextest as well.
 # Clippy for a Mac isn't here: Linux runs it on the same build (rust-v2.yml's mac-code, #6323).
 doc_tests() { cargo test --locked --workspace --doc; }
@@ -62,6 +62,8 @@ if [ -z "$piece" ] || [ "$piece" = 1/1 ]; then  # one piece is all of them
   sqlite_test
   gate
   keychain_tests
+elif [ "${piece%/*}" = 0 ]; then
+  cargo nextest run --workspace --locked --no-run
 elif [ "${piece%/*}" = "${piece#*/}" ]; then
   gate
 else

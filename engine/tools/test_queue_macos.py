@@ -466,6 +466,8 @@ class Pieces(unittest.TestCase):
             for piece in None, "1/1", *[f"{k + 1}/{q.PIECES}" for k in range(q.PIECES)]:
                 said = subprocess.run(["bash", "engine/tools/queue_macos_tests.sh"], cwd=root, env=env | ({"PIECE": piece} if piece else {}), capture_output=True, text=True, check=True).stdout
                 ran[piece] = [line for line in said.splitlines() if line.startswith(("RAN cargo", "RAN python3"))]
+            compiles = subprocess.run(["bash", "engine/tools/queue_macos_tests.sh"], cwd=root, env=env | {"PIECE": f"0/{q.PIECES}"}, capture_output=True, text=True, check=True).stdout
+            self.assertEqual([line for line in compiles.splitlines() if line.startswith("RAN cargo")], ["RAN cargo nextest run --workspace --locked --no-run"])
             # The gate's failure is the piece's (#6164).
             failed = subprocess.run(["bash", "engine/tools/queue_macos_tests.sh"], cwd=root, env=env | {"PIECE": f"{q.PIECES}/{q.PIECES}", "BREAKS": "run_lived_in"}, capture_output=True, text=True)
         self.assertEqual(ran["1/1"], ran[None])
@@ -662,14 +664,41 @@ class Say(unittest.TestCase):
     def test_only_tests_that_passed_say_so(self):
         said = {}
         for passed in True, False, None:
-            posted, places = [], iter([(1, 0), None])
+            posted, places = [], iter([(1, 0), (1, 0), None])
             with mock.patch.multiple(q, read=lambda: [build(0, "e0", "P"), build(1, "e1")], show=lambda *_: None, reconcile=lambda *_: None, clean=lambda _: None, share=lambda *_: (next(places), False), own_title=lambda: q.TITLE, this_job=lambda: 7,
-                                     test=lambda *_: passed, post=lambda commit, name, status, conclusion=None, *more, **also: posted.append((commit, name, conclusion))), \
+                                     test=lambda *args: passed if args[-1] != f"0/{q.PIECES}" else True, post=lambda commit, name, status, conclusion=None, *more, **also: posted.append((commit, name, conclusion))), \
                     mock.patch("shutil.which", lambda _: "there"), mock.patch("shutil.disk_usage", lambda *_: mock.Mock(free=2**40)), tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, RUNNER_TEMP=temp, GITHUB_RUN_ID="7"):
                 open(os.path.join(temp, "tests.log"), "w").close()
                 q.work(1, ["tests"])
             said[passed] = posted[-1]
         self.assertEqual(said, {True: ("c1", q.MAC, "success"), False: ("c1", q.MAC, "neutral"), None: ("c1", q.MAC, "cancelled")})
+
+    def works(self, places, free=2**40, answers=lambda piece: True):
+        """What a Mac does with the pieces it's offered, one after another."""
+        did, places = [], iter([*places, None])
+        def test(commit, command, log, piece):
+            did.append(piece.split("/")[0])
+            return answers(piece)
+        with mock.patch.multiple(q, look=lambda _: ([build(0, "e0", "P"), build(1, "e1")], next(places), False), show=lambda *_: None, clean=lambda _: None, own_title=lambda: q.TITLE, this_job=lambda: 7, test=test,
+                                 post=lambda commit, name, status, *_, **__: did.append("takes") if status == "in_progress" else None), \
+                mock.patch("shutil.which", lambda _: "there"), mock.patch("shutil.rmtree", lambda *_, **__: did.append("clears")), mock.patch("shutil.disk_usage", lambda *_: mock.Mock(free=free)), \
+                tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, RUNNER_TEMP=temp):
+            open(os.path.join(temp, "tests.log"), "w").close()
+            q.work(1, ["tests"])
+            return did[:]
+
+    def test_a_new_mac_compiles_before_it_takes_a_piece(self):
+        self.assertEqual(self.works([(1, 0), (1, 2), (1, 3)]), ["0", "takes", "3", "takes", "4"])
+        last = str(q.PIECES)
+        self.assertEqual(self.works([(1, q.PIECES - 1), (1, 0), (1, 0)]), ["takes", last, "0", "takes", "1"])
+        # Its build left the queue before it was compiled.
+        left = iter([None, True, True])
+        self.assertEqual(self.works([(1, 0)] * 3, answers=lambda _: next(left)), ["0", "0", "takes", "1"])
+        # The piece says that it doesn't compile.
+        self.assertEqual(self.works([(1, 0)] * 2, answers=lambda _: False), ["0", "takes", "1"])
+
+    def test_a_mac_with_too_little_room_still_takes_pieces(self):
+        self.assertEqual(self.works([(1, 0)] * 4, free=0), ["clears", "0", "takes", "1", "clears", "0", "takes", "1"])
 
     def test_the_tests_decide_and_dont_get_the_token(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(q, "clean", lambda _: None), mock.patch.dict(os.environ, GH_TOKEN="made-up", GITHUB_TOKEN="made-up"):
