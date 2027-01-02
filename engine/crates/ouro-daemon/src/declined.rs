@@ -544,6 +544,10 @@ impl Declined {
         let keys: Vec<&str> = keys.into_iter().collect();
         let session = self.redactor.redact(&self.session);
         let declined = self.store.stood_in_keys(&session, &keys)?;
+        // Steps began to say who wrote them at some point in the chat. The records, which can only
+        // be matched by time, are for the turns before it.
+        let unsaid = self.history.iter().take_while(|m| m.stand_in.is_none());
+        let unsaid: BTreeSet<&str> = unsaid.filter_map(resume::turn_key).collect();
         let parts = kept(&self.store, &self.session)?.map_or_else(Vec::new, |(parts, _)| parts);
         let mut earlier: Vec<String> = Vec::new();
         for key in self.history.iter().rev().filter_map(resume::turn_key) {
@@ -556,13 +560,12 @@ impl Declined {
             if messages.iter().all(|m| m.removed.is_some()) || finished_reply(&messages).is_none() {
                 continue;
             }
-            // Each step says who wrote it. A turn saved before steps did has only the records.
             let wrote = messages.iter().filter(|m| m.role == Role::Assistant);
             let wrote: Vec<bool> = wrote.map(|m| m.stand_in.is_some()).collect();
             let stood_in = if wrote.contains(&true) {
                 wrote.ends_with(&[true])
             } else {
-                declined.contains(key)
+                unsaid.contains(key) && declined.contains(key)
             };
             if !stood_in {
                 break;

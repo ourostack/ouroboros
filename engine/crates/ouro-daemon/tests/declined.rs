@@ -775,6 +775,37 @@ fn earlier_declined_turns_get_a_summary_where_the_chat_or_the_records_tell() {
 }
 
 #[test]
+fn another_turns_block_does_not_count_against_a_turn_the_usual_model_answered() {
+    let w = World::new();
+    w.stops(true);
+    w.turn("k1", "Question k1");
+    w.tries(0, 1);
+    w.stops(false);
+    w.turn("k2", "Question k2");
+    // As when k1 had waited for an approval and its rest ran while k2 was starting: its block then
+    // fits only k2's start.
+    let arc = w.daemon.arc_store().unwrap();
+    let turns = arc.recent_turns(0, 9).unwrap();
+    let started = turns.iter().find(|t| t.key == "k2").unwrap().started_ms;
+    let block = arc.list(ouro_arc::KIND_MODEL_BLOCKS).unwrap().remove(0);
+    let mut body = block.body.clone();
+    body["at_ms"] = started.unwrap().into();
+    body["turn_ms"] = (-2_000).into();
+    arc.cas_update(
+        ouro_arc::KIND_MODEL_BLOCKS,
+        &block.id,
+        block.generation,
+        &body,
+    )
+    .unwrap();
+    let found = arc.stood_in_keys(CHAT, &["k1", "k2"]).unwrap();
+    assert!(found.contains("k2") && found.len() == 1, "{found:?}");
+    w.stops(true);
+    w.turn("k3", "Question k3");
+    assert_eq!(w.tries(1, 1), ["turn 1 summary 2"], "only of k3");
+}
+
+#[test]
 fn a_turn_declined_while_another_is_summarized_gets_a_summary_of_its_own() {
     let w = World::new();
     w.stops(true);
