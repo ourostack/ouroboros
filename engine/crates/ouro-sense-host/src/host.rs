@@ -5093,6 +5093,7 @@ impl Host {
             own_whole: false,
             recovery_failed: false,
             refusal_settled: false,
+            copy_waiting: false,
             wrote: false,
             rested: false,
             echoed: false,
@@ -6026,7 +6027,8 @@ impl Host {
         }
     }
 
-    fn wait_for_copy_decision(&self, ctx: &Ctx<'_>) -> bool {
+    fn wait_for_copy_decision(&self, ctx: &mut Ctx<'_>) -> bool {
+        ctx.copy_waiting = true;
         if let Err(error) = self
             .inner
             .store
@@ -6222,9 +6224,11 @@ impl Host {
                 };
                 // The last anybody does to tell them is on its way before its turn is over, so a
                 // crash in between can't lose it. Nothing refused is in that turn, so it may run again.
-                let line_first = says_line && ctx.job.tells_refused();
-                if line_first {
+                if says_line {
                     self.deliver_refusal(ctx, kind, stream_id.clone(), &text);
+                    if ctx.copy_waiting {
+                        return false;
+                    }
                 }
                 let reason = ouro_core::ModelError::refusal_category(&reason).unwrap_or("refusal");
                 let (mut joined, notes): (Vec<String>, _) = lock(&self.inner.convs)
@@ -6261,9 +6265,7 @@ impl Host {
                 again.extend(tell);
                 self.queue_first(ck, again);
                 // A send already confirmed in this chat must not acquire a second answer.
-                if says_line && !line_first {
-                    self.deliver_refusal(ctx, kind, stream_id, &text);
-                } else if !says_line && let Some(id) = stream_id {
+                if !says_line && let Some(id) = stream_id {
                     self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
                 }
                 true
@@ -11736,6 +11738,7 @@ struct Ctx<'a> {
     began: Option<Instant>,
     origin: ApprovalOrigin,
     refusal_settled: bool,
+    copy_waiting: bool,
     link: &'a Arc<SenseLink>,
     job: &'a Job,
     session_id: String,

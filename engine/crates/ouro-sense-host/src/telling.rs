@@ -399,20 +399,24 @@ impl Host {
             | TurnReply::Failed { .. }
             | TurnReply::Refused { .. } => {}
         }
-        self.leave_off(ctx, ck, reply);
         self.emit(
             "told_by_fixed_line",
             Level::Warn,
             &[("key", json!(ctx.job.key)), ("wrote", json!(wrote))],
         );
         if wrote {
+            self.leave_off(ctx, ck, reply);
             self.note_unsure(ck, &ctx.job.key, &line);
             if let Some(id) = stream_id {
                 self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
             }
             return Some(true);
         }
-        Some(self.send_line(ctx, ck, stream_id, &line))
+        let sent = self.send_line(ctx, ck, stream_id, &line);
+        if !ctx.copy_waiting {
+            self.leave_off(ctx, ck, reply);
+        }
+        Some(sent)
     }
 
     /// Lets go of a turn that didn't tell them. What they wrote meanwhile gets a turn of its own,
