@@ -2197,6 +2197,10 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
         }
     }
 
+    // A session saved before the note said when to leave in_reply_to out.
+    let saved = "[message m1]\nhm\n[These messages have different reply_to addresses. Answer at each address with its own send_message, and keep each topic out of the other.]";
+    assert_eq!(ouro_sense_host::host::split_headings(saved).1, "hm");
+
     // One another machine brought isn't here to answer, so the answer goes under what it answers.
     for (key, thread) in [("m9", Some("a1")), ("m10", None)] {
         let mut message = dm(key, "hm");
