@@ -367,7 +367,7 @@ jobs:
 
       # Windows's slice 1 came close to ten minutes, so slices with time to spare run this and the database opening below (#6620).
       - name: Format
-        if: matrix.slice == (matrix.os == 'windows-latest' && 3 || 1)
+        if: matrix.slice == (matrix.os == 'windows-latest' && 7 || 1)
         run: cargo fmt --all --check
 
       # Windows's runs on Linux, below.
@@ -473,15 +473,16 @@ jobs:
           python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
           test -z "$(grep -E '^source =' Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)"
 
+      # The slice that opens databases at once, above, or that test's own target folder would be missing from the cache.
       - name: Leave out of the cache what no run can use
-        if: github.ref == 'refs/heads/main' && matrix.slice == 1 && steps.cargo.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && matrix.slice == (matrix.os == 'windows-latest' && 5 || 1) && steps.cargo.outputs.cache-hit != 'true'
         shell: bash # a Mac has only python3
         run: $(command -v python3 || command -v python) tools/trim_cargo_cache.py
 
       # The repository's caches share 10 GB. When every pull request and queue build saved its own, they pushed out
       # main's within minutes, and only main's can be read by all of them (#3074).
       - name: Save main's cargo cache
-        if: github.ref == 'refs/heads/main' && matrix.slice == 1 && steps.cargo.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && matrix.slice == (matrix.os == 'windows-latest' && 5 || 1) && steps.cargo.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
