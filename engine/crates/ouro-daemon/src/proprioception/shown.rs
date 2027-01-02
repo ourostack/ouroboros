@@ -531,7 +531,8 @@ mod tests {
                 } else if path.extension().is_some_and(|ext| ext == "rs") {
                     let file = path.strip_prefix(&src).unwrap().to_str().unwrap();
                     let file = file.replace('\\', "/");
-                    let words = added(&std::fs::read_to_string(&path).unwrap());
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    let words = added(&source.replace("\r\n", "\n"));
                     found.extend(words.into_iter().map(|words| (file.clone(), words)));
                 }
             }
