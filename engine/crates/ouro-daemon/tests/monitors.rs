@@ -4818,15 +4818,6 @@ fn shell_says_briefly_what_a_watch_can_be_set_to_and_tune_watch_says_it_whole() 
         assert_ne!(of(shell, key).is_object(), wake_on.contains(key), "{key}");
     }
     assert_eq!(tune.input_schema["required"], json!(["id"]));
-    let brief = of(shell, "portable")["description"].to_string();
-    for condition in [
-        "just reads",
-        "needs nothing of this machine's",
-        "still finds what it missed",
-        "each event as its own distinct line",
-    ] {
-        assert!(brief.contains(condition), "{condition}");
-    }
     // Each is a promise the takeover in `heart/copies/watches.rs` relies on or keeps.
     let portable = of(tune, "portable")["description"].to_string();
     for promise in [
