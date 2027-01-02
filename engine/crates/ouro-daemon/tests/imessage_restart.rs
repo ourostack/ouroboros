@@ -1073,6 +1073,7 @@ fn live_send_with_context(
         chat
     });
     let sense = connect_with_timeout(&root, port, &host, Some(WAIT));
+    std::thread::sleep(Duration::from_secs(31));
     let input = json!({
         "sense":"imessage", "conversation_id":CHAT, "in_reply_to":"original",
         "text":"Map attached.", "attachments":[file]
