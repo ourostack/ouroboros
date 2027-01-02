@@ -1532,14 +1532,8 @@ fn a_slow_picture_of_the_room_is_measured_as_that_part_of_what_a_turn_is_told() 
     let part = |name: &str| parts[name].as_u64().unwrap();
     let slow = SLOW_TO_HEAR.as_millis() as u64;
     assert!(part("picture_ms") >= slow, "{attrs:?}");
-    let names = [
-        "sender_ms",
-        "owed_ms",
-        "roster_ms",
-        "picture_ms",
-        "sends_ms",
-        "limits_ms",
-    ];
+    // The others are looked up beside the steps before it.
+    let names = ["owed_ms", "sends_ms", "limits_ms"];
     let all: u64 = names.iter().map(|name| part(name)).sum();
     assert!(
         all <= attrs["phases_ms"]["evidence"].as_u64().unwrap(),

@@ -41,6 +41,7 @@ pub mod synthetic;
 mod version_notice;
 pub mod wait_check;
 mod waiting;
+mod who_wrote;
 
 #[cfg(test)]
 mod chat_attempt_tests;
@@ -7839,14 +7840,16 @@ impl Daemon {
         now_ms: u64,
         spent: &mut EvidenceParts,
     ) -> String {
-        self.turn_evidence(req, now_ms, spent, &mut CanWait::default())
+        self.turn_evidence(req, now_ms, None, spent, &mut CanWait::default())
     }
 
-    /// [`Self::turn_evidence_at`], with what of it can wait in `can_wait`.
+    /// [`Self::turn_evidence_at`], with what of it can wait in `can_wait`. `who` was begun for it
+    /// while the notes were read.
     fn turn_evidence(
         &self,
         req: &TurnRequest,
         now_ms: u64,
+        who: Option<who_wrote::Ahead>,
         spent: &mut EvidenceParts,
         can_wait: &mut CanWait,
     ) -> String {
@@ -7863,6 +7866,10 @@ impl Daemon {
                 opened_arc.as_ref()
             }
         };
+        let who = who_wrote::Lookup::of(self, req).at_last(who, spent);
+        if let Some(record) = &who.record {
+            push_line(&mut evidence, &self.redactor.redact(record));
+        }
         let friend = req
             .friend_id
             .as_deref()
@@ -7871,12 +7878,6 @@ impl Daemon {
         if let Some(friend_id) = friend {
             // What is owed to others is the agent's own.
             let own = arc_ref.filter(|_| !req.trust.is_guest());
-            let who = timed(&mut spent.sender_ms, || {
-                build_friend_context(self.bundle().root(), friend_id)
-            });
-            if let Some(who) = who {
-                push_line(&mut evidence, &self.redactor.redact(&who));
-            }
             let owed = timed(&mut spent.owed_ms, || {
                 own.and_then(|arc| self.owed_for_owner(arc, friend_id))
             });
@@ -7897,9 +7898,7 @@ impl Daemon {
         {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
-        // Part of the agent's own turns.
-        let picture = (!req.trust.is_guest()).then(|| self.social_picture(req, spent));
-        if let Some(pieces) = picture.flatten() {
+        if let Some(pieces) = self.social_picture(req, &who) {
             let session = self.canonical_session(&req.session);
             // Without the records nobody can say what is kept, so the picture stays away.
             let pieces = arc_ref
@@ -8064,48 +8063,17 @@ impl Daemon {
     }
 
     /// friends' picture of the room this turn happened in, when the bundle runs a `friends` server.
-    fn social_picture(&self, req: &TurnRequest, spent: &mut EvidenceParts) -> Option<Vec<Piece>> {
+    fn social_picture(&self, req: &TurnRequest, who: &who_wrote::Who) -> Option<Vec<Piece>> {
+        let (result, asked_ms) = who.picture.as_ref()?;
         let room = friends_living::room_of(req)?;
-        timed(&mut spent.roster_ms, || self.tell_roster(req, &room));
-        let args = json!({ "room": room, "self": self.bundle().agent.name, "parts": true });
-        // Before the call: read after a slow one, a refused message would seem newer than its refusal.
-        let now_ms = self.clock.now_ms();
-        let result = timed(&mut spent.picture_ms, || {
-            self.mcp_tools
-                .call(friends_living::FRIENDS_SERVER, "perceive", args)
-        })?
-        .ok()?;
         let reply = req.reply_to.as_ref()?;
         let transport = req.transport.as_deref().unwrap_or(&reply.sense);
         let arc = self.arc_store().ok();
         // With no answer from the records, any message may be the refused one.
         let refused = arc
             .and_then(|arc| arc.last_refusal(transport, &reply.conversation_id).ok())
-            .unwrap_or(Some(now_ms));
-        friends_living::picture(&result, &room, refused, now_ms)
-    }
-
-    /// Tells friends everyone who is in the group `req` came from, so its picture has the people who
-    /// haven't spoken. A friends from before 0.1.0-alpha.68 has no way to hear it without raising
-    /// strangers' trust, so it isn't told.
-    fn tell_roster(&self, req: &TurnRequest, room: &str) {
-        use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
-        let friends = BundleFriends::new(self.bundle().root()).records();
-        let Some(args) = friends_living::roster(req, room, &friends) else {
-            return;
-        };
-        let replaces = self.mcp_tools.listed_tools().iter().any(|tool| {
-            tool.server == friends_living::FRIENDS_SERVER
-                && tool.name == "upsert_group"
-                && tool.input_schema["properties"]
-                    .get("replaceMembers")
-                    .is_some()
-        });
-        if replaces {
-            let _ = self
-                .mcp_tools
-                .call(friends_living::FRIENDS_SERVER, "upsert_group", args);
-        }
+            .unwrap_or(Some(*asked_ms));
+        friends_living::picture(result, &room, refused, *asked_ms)
     }
 
     /// Tells friends what the person said in a sense turn's room, one event for each message.
@@ -9435,6 +9403,8 @@ impl Daemon {
             let _ = told.recv();
             notes = self.read_notes(req);
         }
+        // Beside the notes, and only now that friends has heard what an earlier attempt wrote.
+        let who = (!apart).then(|| who_wrote::Lookup::of(self, req).ahead());
         // Asked first, so most of its wait passes while the turn is made ready.
         let asked = (cut_off.is_none())
             .then(|| self.ask_the_room(&history, req))
@@ -9483,7 +9453,13 @@ impl Daemon {
         let mut evidence = if apart {
             self.volatile_context(req, shown_ms)
         } else {
-            self.turn_evidence(req, shown_ms, preparation.evidence_parts(), &mut can_wait)
+            self.turn_evidence(
+                req,
+                shown_ms,
+                who,
+                preparation.evidence_parts(),
+                &mut can_wait,
+            )
         };
         mailbox.beat();
         // The trust the stored history is read at, for what the model is sent and what it was told.
