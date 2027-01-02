@@ -523,6 +523,18 @@ fn a_page_is_read_by_the_paragraph_and_goes_back_together() {
 }
 
 #[test]
+fn a_wait_cannot_hide_the_lesson_after_its_continuation() {
+    let wait = "Drop this line once owner/repo#12 merges, until then wait.\n  Keep this hold until then.\n";
+    for wait in [wait.to_owned(), wait.replace('\n', "\r\n")] {
+        let page = format!("{wait}Short one.\n");
+        let found = paragraphs(&page);
+        assert_eq!(found.len(), 1);
+        assert_eq!(&page[found[0].clone()], "Short one.");
+        assert_eq!(without(&page, &found[0]), wait);
+    }
+}
+
+#[test]
 fn protected_classifications_survive_every_removal_path() {
     for (lesson, topic) in [
         (
