@@ -707,6 +707,11 @@ struct StandIn;
 impl ModelExecutor for StandIn {
     fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         let call = |name: &str, input: Value| {
+            // As a model, it can't call what its request doesn't show.
+            let shown = |t: &ToolDescriptor| t.name == name && !t.defer_loading;
+            if !request.tools.iter().any(shown) {
+                return Ok(stream(None, &format!("I have no {name} here.")));
+            }
             let id = format!("{name}-{}", request.messages.len());
             Ok(stream(Some(ContentBlock::tool_use(id, name, input)), ""))
         };
@@ -831,7 +836,9 @@ fn bundle(root: &Path, provider: &str, model: &str) {
     write(".gitignore", "state/\n");
     write(
         "agent.json",
-        &json!({"name": "pip", "outward": lane, "inner": lane,
+        // Without this, the engine loads only a few tools and leaves the agent to find the rest,
+        // and `find_tools` isn't in `PIPS`.
+        &json!({"name": "pip", "outward": lane, "inner": lane, "frontTools": PIPS,
             "senses": {"cli": {"enabled": true}, "imessage": {"enabled": true}}})
         .to_string(),
     );
