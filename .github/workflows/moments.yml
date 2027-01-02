@@ -63,6 +63,11 @@ on:
 permissions:
   contents: read
 
+# A newer commit stops its pull request's older run. A run by hand has a group of their own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Made-up messages, 40 holding an ask and 60 holding none: what comes of them (#4111).
   passing-asks:
