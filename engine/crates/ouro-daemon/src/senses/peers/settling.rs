@@ -4,17 +4,42 @@
 use super::{READ_EVERY, SETTLES, TOLD};
 use crate::senses::events::{remember, remembered};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+/// What a doctor's report says of how long its daemon has run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Uptime {
+    /// How long it had been up, by its own machine's clock. `None` when it doesn't run, or is an
+    /// older build, which doesn't say.
+    pub up_ms: Option<u64>,
+    /// Which run there last stayed up for [`SETTLES`]: when it started, by that machine's clock, so
+    /// it is only compared with what the same machine said before. 0 for none. `None` when it
+    /// doesn't say.
+    pub settled_run: Option<u64>,
+}
+
+impl Uptime {
+    /// From the `data` of a report.
+    pub fn of(data: &Value) -> Self {
+        Self {
+            up_ms: data["up_ms"].as_u64(),
+            settled_run: data["settled_run"].as_u64(),
+        }
+    }
+}
+
 /// How much longer, in milliseconds, such lines are left alone for a daemon that says it has been
-/// up for `up_ms`. 0 when they are to be told, as for an older build, which doesn't say. `since` is
+/// up for `up.up_ms`. 0 when they are to be told, as for an older build, which doesn't say. `since` is
 /// when they were first left alone, and is cleared once that wait no longer counts: a daemon that
-/// keeps restarting gets no new one. `read_ms` is when the daemon's doctor was last read.
+/// keeps restarting gets no new one. `settled` is the run that had last settled when that wait began,
+/// so a later one shows that the daemon stayed up in between, also when nobody read it then. `read_ms` is when the daemon's doctor was last read.
 pub(super) fn left(
     since: &mut Option<u64>,
+    settled: &mut Option<u64>,
     read_ms: Option<u64>,
-    up_ms: Option<u64>,
+    up: Uptime,
     now_ms: u64,
 ) -> u64 {
     let most = SETTLES.as_millis() as u64;
@@ -22,15 +47,22 @@ pub(super) fn left(
     // dark, or this machine asleep) the last wait was about an earlier start.
     let long_ago = 2 * READ_EVERY.as_millis() as u64;
     let another_start = read_ms.is_none_or(|at| now_ms.saturating_sub(at) > long_ago);
-    let young = up_ms.filter(|up| *up < most);
+    let young = up.up_ms.filter(|up| *up < most);
     // One that is down between two starts has no time up. That doesn't end its wait, unless it has
     // been long enough for the next start to be another matter.
-    let over = match up_ms {
+    let over = match up.up_ms {
         Some(_) => young.is_none(),
         None => since.is_some_and(|at| now_ms.saturating_sub(at) > long_ago),
     };
-    if another_start || over {
+    // Only a later start counts, so a record that was lost or a clock set back gives no new wait.
+    let settled_since = settled
+        .zip(up.settled_run)
+        .is_some_and(|(was, is)| is > was);
+    if another_start || over || settled_since {
         *since = None;
+    }
+    if since.is_none() || settled.is_none() {
+        *settled = up.settled_run;
     }
     let waited = since.map_or(0, |at| now_ms.saturating_sub(at));
     young.map_or(0, |up| most - up.max(waited.min(most)))
@@ -55,6 +87,9 @@ pub struct Waits(BTreeMap<String, Wait>);
 struct Wait {
     since_ms: u64,
     read_ms: u64,
+    /// Which run had last settled when it began. A wait an older build saved doesn't say.
+    #[serde(default)]
+    settled_run: Option<u64>,
 }
 
 const WAITS: &str = "doctor-settling";
@@ -68,16 +103,22 @@ impl Waits {
         remember(root, WAITS, &self.0)
     }
 
-    /// Whether the daemon `name` still gets time at `now_ms`, when its doctor said `up_ms`.
+    /// Whether the daemon `name` still gets time at `now_ms`, when its doctor said `up`.
     /// `settling` is whether it has lines to leave alone, which starts the wait.
-    pub fn leaves(&mut self, name: &str, up_ms: Option<u64>, settling: bool, now_ms: u64) -> bool {
+    pub fn leaves(&mut self, name: &str, up: Uptime, settling: bool, now_ms: u64) -> bool {
         let was = self.0.remove(name);
         let mut since = was.map(|wait| wait.since_ms);
-        let left = left(&mut since, was.map(|wait| wait.read_ms), up_ms, now_ms);
+        let mut settled_run = was.and_then(|wait| wait.settled_run);
+        let read_ms = was.map(|wait| wait.read_ms);
+        let left = left(&mut since, &mut settled_run, read_ms, up, now_ms);
         let leaves = settling && left > 0;
         if let Some(since_ms) = since.or(leaves.then_some(now_ms)) {
-            let read_ms = now_ms;
-            self.0.insert(name.into(), Wait { since_ms, read_ms });
+            let wait = Wait {
+                since_ms,
+                read_ms: now_ms,
+                settled_run,
+            };
+            self.0.insert(name.into(), wait);
         }
         leaves
     }

@@ -202,7 +202,7 @@ pub(crate) fn ran_out(
         ..Line::default()
     });
     if let Some(line) = lines.first_mut() {
-        line.up_ms = said["found"]["up_ms"].as_u64();
+        line.up = Some(ouro_daemon::senses::peers::Uptime::of(&said["found"]));
     }
     lines
 }
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn a_partial_report_keeps_the_daemons_uptime_for_startup_settling() {
-        let found = json!({"up_ms": 120_000, "senses": [{
+        let found = json!({"up_ms": 120_000, "settled_run": 7, "senses": [{
             "sense": "mail", "ok": false, "code": "sense_disconnected",
             "says": "connecting", "fix": "wait", "actor": "agent-runnable"
         }]});
@@ -295,7 +295,13 @@ mod tests {
             Some((said, Duration::ZERO)),
             None,
         );
-        assert_eq!(lines.iter().find_map(|line| line.up_ms), Some(120_000));
+        assert_eq!(
+            lines.iter().find_map(|line| line.up),
+            Some(ouro_daemon::senses::peers::Uptime {
+                up_ms: Some(120_000),
+                settled_run: Some(7),
+            })
+        );
         assert!(lines.iter().any(|line| line.area == "mail" && line.settles));
     }
 }

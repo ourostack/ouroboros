@@ -2,6 +2,7 @@
 //! (`ouro-v2 mind`) to read when it can't answer `/v1/health` in time. Processor time wouldn't do:
 //! a busy loop burns it, and a daemon starved of it that waits its turn has almost none.
 
+use crate::senses::peers::SETTLES;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +21,7 @@ pub(crate) struct Progress {
     moves: AtomicU64,
     answered_ms: AtomicU64,
     ticked_ms: AtomicU64,
+    settled_run: AtomicU64,
 }
 
 /// One writing of it. The times are the daemon's clock's, and 0 before the first.
@@ -35,6 +37,10 @@ pub struct Written {
     pub ticked_ms: u64,
     /// When this was written.
     pub written_ms: u64,
+    /// The start of the last run before this one that [`settled_run`] counts, or 0. An older build
+    /// doesn't write it.
+    #[serde(default)]
+    pub settled_run: u64,
 }
 
 impl Progress {
@@ -60,6 +66,13 @@ impl Progress {
         (at > 0).then(|| now_ms.saturating_sub(at))
     }
 
+    /// Keeps which run last settled here, which only the record of the run before this one says.
+    /// Call it before the first writing, which replaces that record.
+    pub(crate) fn carry_settled_run(&self, bundle: &Path) {
+        let settled = settled_run(bundle).unwrap_or(0);
+        self.settled_run.store(settled, Ordering::Relaxed);
+    }
+
     /// Writes it whole or not at all, so a reader never finds half of it. `now_ms` is read last:
     /// an answer later than the writing would look like a clock set back, which stops the daemon.
     pub(crate) fn write(
@@ -73,6 +86,7 @@ impl Progress {
             moves: self.moves.load(Ordering::Relaxed),
             answered_ms: self.answered_ms.load(Ordering::Acquire),
             ticked_ms: self.ticked_ms.load(Ordering::Acquire),
+            settled_run: self.settled_run.load(Ordering::Relaxed),
             written_ms: now_ms(),
         };
         let (path, new) = (bundle.join(FILE), bundle.join("state/progress.json.new"));
@@ -87,6 +101,21 @@ pub fn read(bundle: &Path, started_at_ms: u64) -> Option<Written> {
     let text = std::fs::read(bundle.join(FILE)).ok()?;
     let written: Written = serde_json::from_slice(&text).ok()?;
     (written.started_at_ms == started_at_ms).then_some(written)
+}
+
+/// When the last daemon to run here for [`SETTLES`] had started, by this machine's clock: 0 when none
+/// has since the record began, and `None` when it can't be read. Each writing counts the run so far,
+/// so a daemon killed without warning counts too, to within [`WRITE_EVERY`].
+pub fn settled_run(bundle: &Path) -> Option<u64> {
+    let text = std::fs::read(bundle.join(FILE)).ok()?;
+    let last: Written = serde_json::from_slice(&text).ok()?;
+    let ran = last.written_ms.saturating_sub(last.started_at_ms);
+    let settled = ran >= SETTLES.as_millis() as u64;
+    Some(if settled {
+        last.started_at_ms
+    } else {
+        last.settled_run
+    })
 }
 
 #[cfg(test)]
@@ -122,10 +151,48 @@ mod tests {
             answered_ms: 30,
             ticked_ms: 40,
             written_ms: 50,
+            settled_run: 0,
         };
         assert_eq!(read(dir.path(), 7), Some(written));
         assert_eq!(read(dir.path(), 8), None);
         std::fs::write(dir.path().join(FILE), "{").unwrap();
         assert_eq!(read(dir.path(), 7), None);
+    }
+
+    /// Each run writes every ten seconds and is then killed, so it says nothing on its way out.
+    #[test]
+    fn the_last_run_to_settle_is_known_through_the_short_runs_after_it() {
+        const MINUTE: u64 = 60_000;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("state")).unwrap();
+        let run = |started: u64, minutes: u64| {
+            let progress = Progress::default();
+            progress.carry_settled_run(dir.path());
+            for at in (0..=minutes * MINUTE).step_by(WRITE_EVERY.as_millis() as usize) {
+                let now = || started + at;
+                progress.write(dir.path(), started, now).unwrap();
+            }
+            settled_run(dir.path())
+        };
+        assert_eq!(settled_run(dir.path()), None);
+        assert_eq!(run(MINUTE, 9), Some(0));
+        assert_eq!(run(20 * MINUTE, 10), Some(20 * MINUTE));
+        assert_eq!(run(41 * MINUTE, 2), Some(20 * MINUTE));
+        assert_eq!(run(43 * MINUTE, 0), Some(20 * MINUTE));
+        assert_eq!(run(50 * MINUTE, 21), Some(50 * MINUTE));
+
+        // An older build's record of a long run counts it too, and one of a short run knows of none.
+        let older = |written: u64| {
+            let record = serde_json::json!({"started_at_ms": 80 * MINUTE, "moves": 1,
+                "answered_ms": 1, "ticked_ms": 1, "written_ms": written * MINUTE});
+            std::fs::write(dir.path().join(FILE), record.to_string()).unwrap();
+            settled_run(dir.path())
+        };
+        assert_eq!(older(95), Some(80 * MINUTE));
+        // The clock was set back during it.
+        assert_eq!(older(70), Some(0));
+        std::fs::write(dir.path().join(FILE), "{").unwrap();
+        assert_eq!(settled_run(dir.path()), None);
+        assert_eq!(run(100 * MINUTE, 1), Some(0));
     }
 }

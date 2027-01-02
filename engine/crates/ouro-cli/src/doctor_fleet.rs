@@ -21,7 +21,7 @@ use crate::ax::{AxRef, OutcomeBuilder, Postcondition};
 use crate::doctor_report::{self, Line};
 pub(crate) use ouro_daemon::senses::doctor_owners::{Owner, fleet_path};
 use ouro_daemon::senses::doctor_owners::{Red, is_reference, listed_in, owners_of, take};
-use ouro_daemon::senses::peers::OWNER_DECIDES;
+use ouro_daemon::senses::peers::{OWNER_DECIDES, Uptime};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
@@ -262,7 +262,7 @@ pub(crate) fn lines_of_outcome(m: &Member, outcome: &Value) -> Vec<Line> {
     let mut lines = doctor_report::lines(data);
     if let Some(line) = lines.first_mut() {
         line.probed = data["probe"]["lanes"].is_array();
-        line.up_ms = data["up_ms"].as_u64();
+        line.up = Some(Uptime::of(data));
     }
     let did = data["fix"]["did"].as_array().into_iter().flatten();
     lines.extend(did.filter_map(|d| Some(Line::green(REPAIRED, d.as_str()?))));

@@ -814,6 +814,10 @@ impl Drop for ControlServer {
 /// Keeps `state/progress.json` up to date until the daemon stops.
 fn show_progress(shown: &Weak<ServerState>) {
     let mut failed = false;
+    if let Some(state) = shown.upgrade() {
+        let daemon = &state.daemon;
+        daemon.progress.carry_settled_run(daemon.bundle().root());
+    }
     while let Some(state) = shown.upgrade() {
         if state.stop.load(Ordering::SeqCst) {
             return;

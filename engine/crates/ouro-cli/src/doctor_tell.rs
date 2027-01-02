@@ -154,9 +154,9 @@ fn settle(results: &Read, waits: &mut peers::Waits, now: u64) -> Read {
         }
         let can_wait =
             |l: &Line| !l.ok && l.settles && !l.about_messages && !peers::each_is_new(&key("", l));
-        let up_ms = lines.iter().find_map(|l| l.up_ms);
+        let up = lines.iter().find_map(|l| l.up).unwrap_or_default();
         let name = format!("{} {}", m.agent, m.ssh.as_deref().unwrap_or_default());
-        if waits.leaves(&name, up_ms, lines.iter().any(can_wait), now) {
+        if waits.leaves(&name, up, lines.iter().any(can_wait), now) {
             for line in lines.iter_mut().filter(|l| can_wait(l)) {
                 line.ok = true;
             }
@@ -5310,8 +5310,17 @@ mod tests {
     /// A report of `m`, whose daemon has been up for `up` minutes.
     fn up(m: &Member, up: u64, mut lines: Vec<Line>) -> Read {
         lines.insert(0, line("lanes", true, "ok"));
-        lines[0].up_ms = Some(up * MINUTE);
+        lines[0].up = Some(peers::Uptime {
+            up_ms: Some(up * MINUTE),
+            settled_run: None,
+        });
         vec![(m.clone(), lines)]
+    }
+
+    /// `found`, whose daemon says that the run which started at `run` last stayed up for long.
+    fn settled(mut found: Read, run: u64) -> Read {
+        found[0].1[0].up.as_mut().unwrap().settled_run = Some(run);
+        found
     }
 
     fn connecting() -> Line {
@@ -5335,7 +5344,10 @@ mod tests {
         for value in kept.values_mut() {
             let earlier = |at: &Value| json!(at.as_u64().unwrap() - by * MINUTE);
             match value.as_object_mut() {
-                Some(times) => times.values_mut().for_each(|at| *at = earlier(at)),
+                Some(wait) => {
+                    let times = wait.iter_mut().filter(|(name, _)| name.ends_with("_ms"));
+                    times.for_each(|(_, at)| *at = earlier(at));
+                }
                 None => *value = earlier(value),
             }
         }
@@ -5466,12 +5478,56 @@ mod tests {
         }
     }
 
+    /// It ran for 20 minutes between two looks, then for two, and had just started at the second.
+    #[test]
+    fn a_daemon_that_stayed_up_between_two_looks_gets_a_new_wait() {
+        for m in own_and_peer() {
+            let red = |run| settled(up(&m, 2, vec![connecting()]), run);
+            let green = |minutes, run| settled(up(&m, minutes, vec![]), run);
+            for (clears, turns) in [(true, 0), (false, 1)] {
+                let runs = runs();
+                assert_eq!(sent(&runs, 0, &red(5)), [""; 0]);
+                assert_eq!(sent(&runs, 15, &green(6, 5)), [""; 0]);
+                assert_eq!(sent(&runs, 17, &red(7)), [""; 0]);
+                let mut end = settled(up(&m, 12, vec![connecting()]), 8);
+                if clears {
+                    end = green(12, 8);
+                }
+                assert_eq!(sent(&runs, 10, &end).len(), turns, "{}", m.agent);
+            }
+        }
+    }
+
+    /// A long run came before the first of the restarts.
+    #[test]
+    fn what_a_restarting_daemon_says_of_an_earlier_run_gives_no_second_wait() {
+        for m in own_and_peer() {
+            let red = |run| settled(up(&m, 2, vec![connecting()]), run);
+            let mut down = up(&m, 0, vec![]);
+            down[0].1[0].up = Some(peers::Uptime::default());
+            let older = up(&m, 2, vec![connecting()]);
+            // The same run, a record lost since, a clock set back, and a build that began to say.
+            for (first, then) in [
+                (red(5), red(5)),
+                (red(5), red(0)),
+                (red(5), red(4)),
+                (red(5), older.clone()),
+                (older, red(5)),
+            ] {
+                let runs = runs();
+                assert_eq!(sent(&runs, 0, &first), [""; 0]);
+                assert_eq!(sent(&runs, 6, &down), [""; 0]);
+                assert_eq!(sent(&runs, 6, &then).len(), 1, "{}", m.agent);
+            }
+        }
+    }
+
     #[test]
     fn a_daemon_found_down_between_two_starts_gets_no_second_wait() {
         for m in own_and_peer() {
             let young = up(&m, 2, vec![connecting()]);
             let mut down = up(&m, 0, vec![]);
-            down[0].1[0].up_ms = None;
+            down[0].1[0].up = Some(peers::Uptime::default());
 
             let looping = runs();
             assert_eq!(sent(&looping, 0, &young), [""; 0]);
@@ -5576,7 +5632,7 @@ mod tests {
         for m in own_and_peer() {
             let runs = runs();
             let mut found = up(&m, 1, vec![connecting()]);
-            found[0].1[0].up_ms = None;
+            found[0].1[0].up = Some(peers::Uptime::default());
             assert_eq!(sent(&runs, 0, &found).len(), 1);
         }
     }

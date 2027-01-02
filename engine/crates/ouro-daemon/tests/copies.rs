@@ -2188,7 +2188,11 @@ fn a_line_left_to_settle_that_another_copy_told_of_is_not_told_again() {
     let fleet = Path::new("no-fleet-here.json");
     let read = |copy: &Copy, up_ms: Option<u64>| {
         let lines = vec![line.clone()];
-        check_peer_doctor(copy, Ok(peers::DoctorRead { lines, up_ms }), fleet);
+        let up = peers::Uptime {
+            up_ms,
+            settled_run: None,
+        };
+        check_peer_doctor(copy, Ok(peers::DoctorRead { lines, up }), fleet);
     };
     read(&b, Some(MINUTE));
     // An older build on the other machine, say, doesn't leave it.
