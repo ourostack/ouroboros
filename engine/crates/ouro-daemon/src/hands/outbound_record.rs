@@ -328,6 +328,15 @@ impl OutboundRecorder {
         }
     }
 
+    /// What `session` holds in `arc`, as it is saved now.
+    pub(crate) fn history(&self, arc: &ArcStore, session: &str) -> Result<Vec<Message>, String> {
+        Ok(load_session_history_authoritative(arc, session, &self.bundle_root)?.messages)
+    }
+
+    pub(crate) fn bundle_root(&self) -> &Path {
+        &self.bundle_root
+    }
+
     /// Delivers `text` through `host`, then records it in the conversation it went to. Only the
     /// delivery can fail: recording is best-effort and reported in [`ProactiveSend::record`].
     /// `current_session` is the session of the turn sending it, if any.

@@ -10,6 +10,7 @@ use super::{
 use crate::runner::ApprovalPrompt;
 use crate::{compose, identity};
 use ouro_arc::{ArcStore, SideEffectStatus, TurnStatus};
+use ouro_core::CancelToken;
 use ouro_core::chat_names::{one_chat, other_name};
 use ouro_core::exec::{OsRng, Rng, Trust};
 use ouro_core::policy::ApprovalCheckpoint;
@@ -39,9 +40,17 @@ fn told_key(checkpoint_id: &str) -> String {
     format!("decisions:ask_told:{checkpoint_id}")
 }
 
+/// Holds that the chat's turn let an approved request run after more was said there.
+fn goes_key(checkpoint_id: &str) -> String {
+    format!("decisions:ask_goes:{checkpoint_id}")
+}
+
+/// What the key of a job's wait for a yes starts with, as its chat is told of it and as it's sent.
+pub(super) const ASK: &str = "ask:";
+
 /// The side-effect key a question is sent under.
 pub fn ask_send_key(checkpoint_id: &str) -> String {
-    format!("ask:{checkpoint_id}")
+    format!("{ASK}{checkpoint_id}")
 }
 
 /// The session whose turn stopped at `checkpoint_id`, once its question has been made.
@@ -97,6 +106,9 @@ pub struct Ask {
     /// What the job would run, when it is too long for `text`: the messages that go out first.
     #[serde(default)]
     pub before: Vec<String>,
+    /// Kept only to name the request its job hears about: its chat didn't ask, so it never goes out.
+    #[serde(default)]
+    pub unasked: bool,
 }
 
 impl Ask {
@@ -125,6 +137,30 @@ impl Ask {
         }
         Ok(true)
     }
+
+    /// Whether no answer to it can ever count: nobody is asked, its arguments can't be read, a part
+    /// of it isn't known to have arrived, or its chat refused one.
+    pub fn is_lost(&self, store: &ArcStore) -> Result<bool, String> {
+        if self.unasked || self.text.is_empty() {
+            return Ok(true);
+        }
+        let last = ask_send_key(&self.checkpoint_id);
+        for (key, _) in self.messages() {
+            let sent = store.get_side_effect(&key).map_err(|e| e.to_string())?;
+            use SideEffectStatus::{Cleared, Receipt, Unknown};
+            let Some(Cleared | Receipt | Unknown) = sent.map(|r| r.status) else {
+                return Ok(false);
+            };
+            let there = match key == last {
+                true => is_out(store, &key)?,
+                false => arrived(store, &key)?,
+            };
+            if !there {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// What a person answered.
@@ -132,6 +168,28 @@ impl Ask {
 pub struct AskAnswer {
     pub approved: bool,
     pub trust: Trust,
+    /// The turn of the message that says it. An older build kept none.
+    #[serde(default)]
+    pub turn: Option<String>,
+    /// Whether it is a yes, and something else was said in the chat since it was told of the
+    /// request. What was approved then runs only once the chat says it still goes.
+    #[serde(default)]
+    pub after_talk: bool,
+}
+
+impl AskAnswer {
+    /// The turn that has yet to say whether what this approves still goes.
+    pub fn held_for(&self, store: &ArcStore, checkpoint_id: &str) -> Result<Option<&str>, String> {
+        let Some(turn) = self
+            .turn
+            .as_deref()
+            .filter(|_| self.approved && self.after_talk)
+        else {
+            return Ok(None);
+        };
+        let goes = fact_in::<bool>(store, &goes_key(checkpoint_id))?;
+        Ok(goes.is_none().then_some(turn))
+    }
 }
 
 /// What a message did about its chat's questions, kept with the message in the journal.
@@ -153,6 +211,29 @@ impl AskReading {
             note: note.into(),
             ended: Vec::new(),
         }
+    }
+
+    /// Whether it is a yes that the chat has to look at again. Like an answer to a card, it gets a
+    /// turn of its own, which is told what anybody writes meanwhile.
+    pub(super) fn looks_again(&self) -> bool {
+        let answers = self.answers.as_ref();
+        answers.is_some_and(|(_, answer)| answer.after_talk)
+    }
+}
+
+/// A message by which a chat was told of a job's request, or said yes to it.
+#[derive(Debug, Deserialize)]
+pub struct Told {
+    pub key: String,
+    pub at_ms: u64,
+    sense: String,
+    params: InboundParams,
+}
+
+impl Told {
+    /// The chat it came to, whatever its thread.
+    pub fn chat(&self) -> String {
+        conv_key(&self.params.transport, &self.params.conversation_id)
     }
 }
 
@@ -279,7 +360,53 @@ impl Ask {
     }
 }
 
+fn prompt_of(checkpoint: &ApprovalCheckpoint) -> ApprovalPrompt {
+    ApprovalPrompt {
+        checkpoint_id: checkpoint.id.clone(),
+        digest: checkpoint.digest.clone(),
+        summary: format!("Run `{}`", checkpoint.tool_call.name),
+        min_trust: checkpoint.min_approver_trust,
+        expires_at_ms: checkpoint.expires_at_ms,
+    }
+}
+
 impl Host {
+    /// What a yes to `checkpoint` would run, and with what.
+    pub fn would_run(&self, checkpoint: &ApprovalCheckpoint) -> String {
+        let prompt = prompt_of(checkpoint);
+        let (before, said) = self.asked_arguments(&prompt);
+        let parts = std::iter::once(prompt.summary).chain(before).chain([said]);
+        parts.collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// What a yes to `prompt` would run, short enough to tell it from another.
+    fn in_short(&self, prompt: &ApprovalPrompt) -> String {
+        match self.told_apart_by(prompt) {
+            Some(arguments) => format!("{} with {arguments}", prompt.summary),
+            None => prompt.summary.clone(),
+        }
+    }
+
+    fn would_run_in_short(&self, ask: &Ask) -> String {
+        let kept = self
+            .inner
+            .store
+            .get_approval_with_generation(&ask.checkpoint_id);
+        match kept {
+            Ok(Some(kept)) => self.in_short(&prompt_of(&kept.checkpoint)),
+            _ => ask.summary.clone(),
+        }
+    }
+
+    /// [`Self::would_run`], or that it can't be read.
+    fn would_run_for(&self, checkpoint_id: &str) -> String {
+        let kept = self.inner.store.get_approval_with_generation(checkpoint_id);
+        match kept {
+            Ok(Some(kept)) => self.would_run(&kept.checkpoint),
+            _ => "(It can't be read.)".into(),
+        }
+    }
+
     /// The question `checkpoint` puts to `conversation`: `title` names the job. Asking again
     /// gives the same one.
     pub fn put_question(
@@ -288,17 +415,12 @@ impl Host {
         title: &str,
         sense: &str,
         conversation: &str,
+        unasked: bool,
     ) -> Result<Ask, String> {
         if let Some(ask) = self.asked(&checkpoint.id)? {
             return Ok(ask);
         }
-        let prompt = ApprovalPrompt {
-            checkpoint_id: checkpoint.id.clone(),
-            digest: checkpoint.digest.clone(),
-            summary: format!("Run `{}`", checkpoint.tool_call.name),
-            min_trust: checkpoint.min_approver_trust,
-            expires_at_ms: checkpoint.expires_at_ms,
-        };
+        let prompt = prompt_of(checkpoint);
         let minutes = checkpoint
             .expires_at_ms
             .saturating_sub(self.now())
@@ -308,11 +430,17 @@ impl Host {
         let number = self.free_number(NUMBERED_AFTER + 1, |n| {
             asked.iter().any(|ask| ask.number == n) || self.names_a_card(n)
         });
+        // What a job asks for after an earlier request may no longer be what its title says.
+        let again = (asked.iter()).any(|ask| ask.session == checkpoint.session_id);
+        let job = match again {
+            true => "A job".to_string(),
+            false => format!("\"{title}\""),
+        };
         let (before, text) = match self.stored_arguments(&prompt) {
             Some(arguments) => {
                 let (before, arguments) = whole_arguments(&arguments);
                 let text = format!(
-                    "\"{title}\" is waiting for a yes: {}\n\n{arguments}\n\n\
+                    "{job} is waiting for a yes: {}\n\n{arguments}\n\n\
                      Send \"approve {number}\" or \"deny {number}\" within {minutes} min. Without \
                      an answer it won't run.",
                     prompt.summary,
@@ -339,6 +467,7 @@ impl Host {
             expires_at_ms: prompt.expires_at_ms,
             text,
             before,
+            unasked,
         };
         let body = serde_json::to_value(&ask).map_err(|e| e.to_string())?;
         store
@@ -356,6 +485,85 @@ impl Host {
     /// What a person answered the question for `checkpoint_id`.
     pub fn ask_answer(&self, checkpoint_id: &str) -> Result<Option<AskAnswer>, String> {
         answer_in(&self.inner.store, checkpoint_id)
+    }
+
+    /// Lets what was approved for `checkpoint_id` run, though more was said since it was asked.
+    pub fn still_goes(&self, checkpoint_id: &str) -> Result<(), String> {
+        (self.inner.store)
+            .save_side_effect_payload(&goes_key(checkpoint_id), &true.into())
+            .map_err(|e| e.to_string())
+    }
+
+    /// What the chat that was told of the request for `checkpoint_id` was told it with or, with
+    /// `yes`, that message of the chat.
+    pub fn told(&self, checkpoint_id: &str, yes: Option<&str>) -> Result<Option<Told>, String> {
+        const TOLD: &str = "SELECT json_object('key', idempotency_key, 'at_ms', received_at_ms,
+             'sense', json_extract(payload, '$.sense_id'), 'params', json_extract(payload, '$.params'))
+             FROM inbound_journal WHERE idempotency_key = ?1";
+        let told = || -> ouro_arc::Result<_> {
+            let row = match yes {
+                Some(yes) => Some(yes.to_string()),
+                None => self
+                    .put_as(&ask_send_key(checkpoint_id))?
+                    .map(|(row, ..)| row),
+            };
+            let told = row.map(|row| self.inner.store.find_payload(TOLD, &[&row]));
+            Ok(told
+                .transpose()?
+                .flatten()
+                .map(serde_json::from_value)
+                .transpose()?)
+        };
+        told().map_err(|e| e.to_string())
+    }
+
+    /// What was said in the chat of `told` since, by key, for a turn that goes on elsewhere.
+    pub fn said_since(&self, told: &Told, token: &CancelToken) -> Vec<(String, String)> {
+        self.unread_in((&told.sense, &told.params), "", &told.key, false, token)
+    }
+
+    /// Whether anything but the message `key` came to `p`'s chat, or was first read there, since it
+    /// was told of the request for `checkpoint_id`, or the agent wrote there after the request. A
+    /// second look at what was written before isn't talk.
+    fn talked_since(
+        &self,
+        p: &InboundParams,
+        key: &str,
+        checkpoint_id: &str,
+    ) -> Result<bool, String> {
+        const TALK: &str = concat!(
+            "SELECT i.payload FROM inbound_journal i \
+             LEFT JOIN turn_attempts t ON t.inbound_key = i.idempotency_key \
+             LEFT JOIN inbound_journal told ON told.idempotency_key = ?4 \
+             WHERE i.transport = ?1 \
+             AND json_extract(i.payload, '$.params.transport_meta.relay.look') IS NULL \
+             AND i.idempotency_key NOT IN (?3, ?4, ?5) \
+             AND json_extract(i.payload, '$.params.conversation_id') ",
+            ouro_arc::in_chat_sql!("?2"),
+            " \
+             AND (told.seq IS NULL OR i.seq > told.seq OR t.status = 'pending' \
+                  OR t.last_started_ms > told.received_at_ms) \
+             UNION ALL \
+             SELECT p.payload FROM side_effect_journal j \
+             JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
+             JOIN side_effect_journal asked ON asked.idempotency_key = ?6 \
+             WHERE (j.rowid > asked.rowid OR j.attempted_at_ms > asked.attempted_at_ms) \
+             AND instr(j.idempotency_key, ?7) != 1 \
+             AND json_extract(p.payload, '$.transport') = ?1 \
+             AND json_extract(p.payload, '$.conversation_id') ",
+            ouro_arc::in_chat_sql!("?2"),
+            " LIMIT 1"
+        );
+        let store = &self.inner.store;
+        let asked = ask_send_key(checkpoint_id);
+        let told = self.put_as(&asked);
+        let told = told.map_err(|e| e.to_string())?;
+        let told = told.map_or(String::new(), |(row, ..)| row);
+        let alone = told.clone() + super::ALONE;
+        let (transport, chat) = (&p.transport, &p.conversation_id);
+        let bind = [transport, chat, key, &told, &alone, &asked, ASK];
+        let talk = store.find_payload(TALK, &bind);
+        Ok(talk.map_err(|e| e.to_string())?.is_some())
     }
 
     /// The message that asked the question for `checkpoint_id`: `None` when not all of it went
@@ -636,14 +844,20 @@ impl Host {
         if elsewhere {
             return Ok(None);
         }
-        let asks = open.iter().map(|o| match o.sent {
-            Some(_) => format!("a job's request ({})", o.ask.summary),
-            None => format!("one that may not have arrived ({})", o.ask.summary),
+        let asks = open.iter().map(|o| {
+            let does = self.would_run_in_short(&o.ask);
+            match o.sent {
+                Some(_) => format!("a job's request ({does})"),
+                None => format!("one that nothing confirms has arrived ({does})"),
+            }
         });
         let waiting: Vec<_> = asks
-            .chain(live.iter().map(|card| match card.delivered {
-                true => format!("the card in this chat ({})", card.prompt.summary),
-                false => "a card that may not have reached this chat yet".into(),
+            .chain(live.iter().map(|card| {
+                let does = self.in_short(&card.prompt);
+                match card.delivered {
+                    true => format!("the card in this chat ({does})"),
+                    false => format!("a card that nothing confirms has arrived ({does})"),
+                }
             }))
             .collect();
         let mut note = "[This approved and denied nothing".to_string();
@@ -655,8 +869,8 @@ impl Host {
             true => {
                 ": the request it is for isn't open here. It was answered already, ran out of \
                  time, its job was cancelled, or what it was for was settled or put on hold \
-                 elsewhere, or not all of it had arrived yet: once they can see all of it, \
-                 they can send this again."
+                 elsewhere, or nothing had confirmed that all of it arrived: once they can see \
+                 all of it, they can send this again."
             }
             false => ".",
         };
@@ -686,7 +900,7 @@ impl Host {
             );
         }
         if !waiting.is_empty() {
-            note += " If they meant one of these, ask which.";
+            note += " If they meant one of these, ask which, and say what each would do.";
         }
         // A stranger may get no reply, so nobody hears it from theirs.
         if self.trust_of(sense, p) == Trust::Stranger {
@@ -754,12 +968,35 @@ impl Host {
             true => "approved",
             false => "denied",
         };
-        AskReading {
-            answers: Some((ask.checkpoint_id.clone(), AskAnswer { approved, trust })),
-            note: format!(
+        let (key, id) = (super::inbound_key(sense, p), &ask.checkpoint_id);
+        // Unread, it counts as talk: the turn here can tell.
+        let talked = approved && self.talked_since(p, &key, id).unwrap_or(true);
+        let note = match talked {
+            true => format!(
+                "[This approved the request ({summary}) as it was put to them, and more was said \
+                 here since, so it hasn't run yet. It would run exactly this:\n\n{}\n\nRead what \
+                 was said since the request. If none of it changes whether this should run, \
+                 exactly so and now, call `ask_for_yes` with `still_goes` true and `request` \
+                 \"{id}\", and it runs in the job's own session. If they want it otherwise, later \
+                 or not at all, if it depends on something that isn't so or that you can't tell, or \
+                 if what it rests on is no longer true, don't: it then won't run, and the job hears \
+                 that. Say so here, and why.]",
+                self.would_run_for(id),
+            ),
+            false => format!(
                 "[This {did} the request ({summary}). The job that asked has the answer and \
                  goes on in its own session, so don't do it here.]"
             ),
+        };
+        let answer = AskAnswer {
+            approved,
+            trust,
+            turn: Some(key),
+            after_talk: talked,
+        };
+        AskReading {
+            answers: Some((id.clone(), answer)),
+            note,
             ended: Vec::new(),
         }
     }
@@ -854,6 +1091,8 @@ mod tests {
                 AskAnswer {
                     approved: true,
                     trust: Trust::Family,
+                    turn: None,
+                    after_talk: false,
                 },
             )),
             note: String::new(),

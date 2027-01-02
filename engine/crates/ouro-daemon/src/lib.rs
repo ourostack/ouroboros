@@ -9195,6 +9195,8 @@ impl Daemon {
         ));
         // A clean turn runs on nothing stored and is saved after it.
         let kept = if req.clean_context {
+            // So it can't say whether what was said there changes an approved request.
+            cancel.miss_words();
             std::mem::take(&mut history)
         } else {
             Vec::new()
@@ -10926,17 +10928,17 @@ impl Daemon {
             since.retain_mut(|said| {
                 said.before = said.early;
                 let one = std::slice::from_ref(said);
-                !said.early || !in_front::holds_all(one, None, &asked_in, &[], root, &clean)
+                !said.early || !in_front::holds_all(one, None, (&asked_in, None), &[], root, &clean)
             });
             // The rest of that is as new to this turn as what came after the request.
             since.iter_mut().for_each(|said| said.before = false);
             self.show_unanswered(&since, chat, read_by_host, &cancel, &mut shown);
-            let answer = answering.as_ref().map(|(_, key)| &**key);
+            let yes = answering.as_ref().map(|(_, key)| &**key);
             let (.., queued) = cancel.preview_guidance();
-            if !in_front::holds_all(&since, answer, sent, &queued, root, clean) {
+            if !in_front::holds_all(&since, yes, (sent, None), &queued, root, clean) {
                 cancel.miss_words();
             }
-            Ok(())
+            heart::asks::show_said_since(self, arc, &answer.checkpoint_id, &cancel, &mut shown)
         };
         let observer = TurnObserver {
             on_step_complete: Some(&mut saved_step),

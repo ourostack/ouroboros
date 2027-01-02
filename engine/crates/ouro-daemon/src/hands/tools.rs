@@ -34,6 +34,7 @@ use crate::hands::outbound_record::{
     sent_text,
 };
 use crate::hands::self_facts::{self, LanesNow};
+use crate::heart::asks;
 use crate::heart::copies::{
     CHAT_READ_LIMIT, Copies, For, SessionMachine, There, at_home, same_chat,
 };
@@ -347,7 +348,7 @@ fn put_there(
     if let Some(id) = to.in_reply_to {
         asked.transport_meta["reply_to"] = json!({"message_id": id});
     }
-    let about = crate::heart::hand_off::about_job_in(host.store(), from);
+    let about = crate::heart::hand_off::about_job_in(host.store(), from, false);
     let fresh = host.put_in_chat(sense, &asked, (from, trust), about, key, text, files)?;
     // The same key may have come in twice at once.
     let sha256: Vec<_> = files.iter().map(|file| file.sha256.as_str()).collect();
@@ -534,6 +535,27 @@ impl DaemonTools {
     pub fn with_steering(mut self, steering: Option<Arc<Steering>>) -> Self {
         self.steering = steering;
         self
+    }
+
+    fn ask_for_yes(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
+        let host = self.host().ok_or("no senses are running on this machine")?;
+        let now = self.clock.now_ms();
+        let by = (ctx, cancel);
+        let redact = |words: &str| self.redactor.redact(words);
+        asks::ask_for_yes(
+            host.store(),
+            &host,
+            &self.recorder(),
+            input,
+            by,
+            now,
+            redact,
+        )
     }
 
     /// Records sends, and notes to other sessions, in the conversations they went to.
@@ -2254,9 +2276,9 @@ impl DaemonTools {
         }
         // Somebody with a chat is rung only from it, so that no two of the agent's sessions talk to
         // them at once. A call that already began goes on as it did.
+        let left = || copies.is_some_and(|c| c.left_already(&ctx.session_id, &key, &input));
         let begun = |host: &Host| -> ouro_arc::Result<bool> {
-            Ok(host.store().get_side_effect(&key)?.is_some()
-                || copies.is_some_and(|c| c.left_already(&ctx.session_id, &key, &input)))
+            Ok(host.store().get_side_effect(&key)?.is_some() || left())
         };
         let host = self.host().filter(|_| made_here);
         let before = host.as_ref().map(|h| h.put_before(&key)).transpose();
@@ -2290,6 +2312,16 @@ impl DaemonTools {
                 note += &format!(". It waits there for now, since {why}");
             }
             return Ok(handed_over(&sense, &asked.conversation_id, &note).to_string());
+        }
+        // They may have written not to. Staying on a call already made waits for nothing.
+        let rung = |host: &Host| -> ouro_arc::Result<bool> {
+            let tried = host.store().get_side_effect(&key)?;
+            Ok(tried.is_some_and(|t| t.status != ouro_arc::SideEffectStatus::Cleared) || left())
+        };
+        if let Some(host) = self.host().filter(|_| cancel.has_steering())
+            && !rung(&host).map_err(|e| e.to_string())?
+        {
+            return Err("nobody was rung yet: something new was said first. Read it, then ring if that's still right".into());
         }
         if let Some(copies) = copies {
             let here = self.host().is_some_and(|h| phones(&h));
@@ -3309,6 +3341,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat()
             .checking_trust(),
             family_request::descriptor(),
+            asks::descriptor(),
             ToolDescriptor::new(
                 "steer_session",
                 "Tap another of your sessions on the shoulder with guidance (\"I told Pat you'd send the deck\"). A running turn makes the calls it has decided on, then reads it before its next step, unless you set `said_by` or `urgent`; an idle session, at the start of its next turn, which it doesn't start: for something a person is waiting for, use `send_message`. Check the returned `id` in `peek_session`: `steer_undelivered` means the model refused the turn before it read the note, so the note won't run later. Nobody in its chat sees it. Family trust.",
@@ -3467,6 +3500,7 @@ impl ToolExecutor for DaemonTools {
             "send_message" => self.send_message(&call.input, &call.id, ctx, cancel),
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "family_request" => self.family_request(&call.input, ctx),
+            asks::TOOL => self.ask_for_yes(&call.input, ctx, cancel),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
             "open_folder" => self.open_folder(&call.input, ctx),
             "peek_session" => self.peek_session(&call.input, &call.id, ctx, cancel),

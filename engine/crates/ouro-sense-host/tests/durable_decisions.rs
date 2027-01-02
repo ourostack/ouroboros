@@ -1386,12 +1386,39 @@ fn job_asks(rig: &Rig, clock: &Arc<ManualClock>, id: &str) -> String {
     cp.id = format!("job-{id}");
     ApprovalStore::put(&rig.store, &cp).unwrap();
     let chat = dm("unused", "").conversation_id;
-    let ask = rig.host.put_question(&cp, id, "chat", &chat).unwrap();
+    let ask = rig
+        .host
+        .put_question(&cp, id, "chat", &chat, false)
+        .unwrap();
     let key = ask_send_key(&cp.id);
     (rig.host)
         .send_proactive("chat", &chat, &ask.text, &key)
         .unwrap();
     cp.id
+}
+
+/// What it asks for after its first request can differ from what it was made for.
+#[test]
+fn a_job_that_asks_again_is_not_headed_by_what_it_was_made_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, _) = connected(&rig);
+    let first = job_asks(&rig, &clock, "book");
+    let asked = rig.host.asked(&first).unwrap().unwrap();
+    assert!(asked.text.starts_with("\"book\" is waiting"), "{asked:?}");
+    let mut cp = ApprovalStore::get(&rig.store, &first).unwrap().unwrap();
+    cp.id = "job-again".into();
+    ApprovalStore::put(&rig.store, &cp).unwrap();
+    let again = rig
+        .host
+        .put_question(&cp, "book", "chat", &asked.conversation, false)
+        .unwrap();
+    assert!(
+        again.text.starts_with("A job is waiting for a yes: "),
+        "{again:?}"
+    );
+    stop(rig, client);
 }
 
 fn job_approved(rig: &Rig, id: &str) -> Option<bool> {

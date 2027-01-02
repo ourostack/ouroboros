@@ -1922,8 +1922,8 @@ fn say_whole(
                  for that is up."
             }
             _ if waits_for == Some(WaitsFor::Question) => {
-                "It is about to ask them for a yes to something that doesn't reflect this. It \
-                 reads this once they have answered or the time for that is up."
+                "It waits for a yes that they haven't been asked for. What it would run doesn't \
+                 reflect this. It reads this once they have answered or the time for that is up."
             }
             _ if waits_for == Some(WaitsFor::Call) => {
                 "The call they approved runs as it was asked, before the job reads this."
@@ -2100,10 +2100,10 @@ fn about(job: &ScheduledTask, stopped: bool) -> Option<About> {
     })
 }
 
-/// [`about`] for what the job in `session` writes while it is at work.
-pub(crate) fn about_job_in(store: &ArcStore, session: &str) -> Option<About> {
+/// [`about`] for what comes from the job in `session`.
+pub(crate) fn about_job_in(store: &ArcStore, session: &str, stopped: bool) -> Option<About> {
     let job = store.get_scheduled_task(job_in(session)?).ok()??;
-    about(&job.body, false)
+    about(&job.body, stopped)
 }
 
 /// The id of the task whose turn, or a sub-agent of it, runs in `session`.

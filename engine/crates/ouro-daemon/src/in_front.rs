@@ -299,11 +299,11 @@ pub(crate) fn of_turn(history: &[Message], key: &str) -> Vec<Message> {
 /// Whether all of `since` is in `history`, or `queued` for the turn that reads it, as `clean` has
 /// people's words. `root` is the agent's bundle, or nothing when the provider takes no pictures.
 /// `answer` is the message that said yes. What came after the request can only be held by what
-/// stands there from the first of it on.
+/// stands there behind the turn `told` of it, or from the first of it on.
 pub(crate) fn holds_all(
     since: &[Said],
     answer: Option<&str>,
-    history: &[Message],
+    (history, told): (&[Message], Option<&str>),
     queued: &[ContentBlock],
     root: Option<&Path>,
     clean: impl Fn(&str) -> String,
@@ -311,7 +311,13 @@ pub(crate) fn holds_all(
     let after = since.iter().filter(|said| !said.before);
     let keys: HashSet<&str> = after.map(|said| &*said.key).collect();
     let theirs = |m: &Message| resume::turn_key(m).is_some_and(|key| keys.contains(key));
-    let first = history.iter().position(theirs).unwrap_or(history.len());
+    let told = told.and_then(|told| {
+        history
+            .iter()
+            .position(|m| resume::turn_key(m) == Some(told))
+    });
+    let first = told.or_else(|| history.iter().position(theirs));
+    let first = first.unwrap_or(history.len());
     let mut shown = Vec::new();
     let images = images_sent(history, queued, root);
     let sent = |(_, m): &(usize, &Message)| m.removed.is_none();
@@ -403,9 +409,14 @@ mod tests {
 
     fn holds(since: &[Said], history: &[Message]) -> bool {
         let root = Path::new("/nowhere");
-        holds_all(since, None, history, &[], Some(root), |words: &str| {
-            words.to_string()
-        })
+        holds_all(
+            since,
+            None,
+            (history, None),
+            &[],
+            Some(root),
+            |words: &str| words.to_string(),
+        )
     }
 
     #[test]

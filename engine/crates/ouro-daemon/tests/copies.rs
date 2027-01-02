@@ -12769,6 +12769,34 @@ mod phone {
         assert_eq!(phone.rung.lock().unwrap().len(), 1);
     }
 
+    /// Says something to the turn as its model picks the call.
+    struct SaysFirst;
+
+    impl ModelExecutor for SaysFirst {
+        fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+            c.steer("Don't ring them after all.");
+            SyntheticModel.complete(r, c)
+        }
+    }
+
+    /// The other machine's turn can't see what is said here.
+    #[test]
+    fn a_phone_call_waits_for_what_was_just_said_before_another_copy_rings() {
+        let (w, first, second, phone) = phone_on_the_first();
+        let input = json!({"to": "+15550142", "purpose": "to say it's ready", "opening": "Hi!"});
+        let mut req = TurnRequest::new("cli", &format!("/tool voice_call {input}"));
+        req.trust = Trust::Family;
+        req.inbound_key = Some("said-first".into());
+        let daemon = Arc::clone(&second.daemon);
+        let turn = std::thread::spawn(move || {
+            let _ = daemon.run_turn_arc(&req, Arc::new(SaysFirst));
+            Ok::<_, String>(Value::Null)
+        });
+        until_sent(&w, &[&first, &second], turn).unwrap();
+        assert!(phone.rung.lock().unwrap().is_empty());
+        assert_eq!(calls_left(&w), "");
+    }
+
     /// The turn that asked for it is on the other machine, so nobody could answer the voice there.
     #[test]
     fn a_phone_call_for_another_copy_is_not_the_voices_to_hold() {

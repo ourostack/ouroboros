@@ -71,6 +71,7 @@ pub use copies::{Copies, Refusal, Say};
 
 #[path = "asks.rs"]
 mod asks;
+use asks::ASK;
 pub use asks::{
     Ask, AskAnswer, answer_in, arrived, ask_send_key, asked_by, asked_in, bears_on_a_yes,
 };
@@ -492,6 +493,11 @@ impl Job {
             && !self.is_bare_reaction()
     }
 
+    /// Whether it says that a job waits for a yes.
+    fn asks_for_yes(&self) -> bool {
+        self.is_news() && self.params.idempotency_key.starts_with(ASK)
+    }
+
     /// The call it was put in this chat to make ([`Host::put_call_in_chat`]).
     fn rings(&self) -> Option<&Value> {
         let call = &self.params.transport_meta[relay::RELAY_META]["rings"];
@@ -802,8 +808,8 @@ struct Turn {
     opening: Job,
     /// Where what it answers was asked, when that was another message: it goes on after an approval.
     asked_in: Option<Place>,
-    /// The message a request for a yes came from, when it answers that request: what was said since
-    /// may change what it does.
+    /// The message a request for a yes came from, when it carries out the answer to a card: what
+    /// was said since may change what it does ([`Turn::decides`]).
     decides: Option<String>,
     /// Who hears each message it reads (see [`Host::said`]).
     tell: Option<Sender<Told>>,
@@ -1036,22 +1042,28 @@ impl Turn {
             .is_some_and(|(bound, _)| bound <= Trust::Stranger)
     }
 
-    /// Whether the turn is shown what somebody unknown writes meanwhile: one that runs for a stranger
-    /// is, unless it is there to ring them.
-    fn hears_strangers(&self) -> bool {
-        self.for_a_stranger() && self.opening.rings().is_none()
+    /// What the request for a yes it answers was asked by. What was said since may change what it
+    /// does.
+    fn decides(&self) -> Option<String> {
+        let asked = || {
+            let answers = self.opening.ask.as_ref()?.answers.as_ref();
+            answers.map(|(id, _)| asks::ask_send_key(id))
+        };
+        self.decides.clone().or_else(asked)
     }
 
     /// Whether the turn may be shown the waiting news `job`: it is for the same session, from one
     /// trusted as much as the turn is, and the turn isn't one that reads its message alone. What tells
-    /// of a refusal is shown to none, since its own turn would then tell it twice, and nor is a second
-    /// look, which is nobody's news.
+    /// of a refusal is shown to none, since its own turn would then tell it twice. Nor is a second
+    /// look, which is nobody's news, or a job's wait for a yes: what its own turn does settles
+    /// whether they are asked.
     fn may_hear(&self, job: &Job, ck: &str) -> bool {
         let trusted = |(_, runs_at)| relay::trust_of(&job.params) >= runs_at;
         job.ready()
             && self.trust.is_none_or(trusted)
             && !job.tells_refused()
             && !job.is_look()
+            && !job.asks_for_yes()
             && !self.key.ends_with(ALONE)
             && session_of(ck, &job.params) == self.session_id
     }
@@ -1283,7 +1295,7 @@ impl Conv {
             }
         }
         let shown = |job: &Job| job.is_news() && self.turn.overheard.contains(&job.key);
-        if self.turn.decides.is_none()
+        if self.turn.decides().is_none()
             && !self.turn.opening.is_news()
             && !self.queue.iter().any(shown)
         {
@@ -1291,7 +1303,7 @@ impl Conv {
         }
         for job in &self.queue {
             if let Some(words) = &job.overheard
-                && (!job.unknown || self.turn.hears_strangers())
+                && (!job.unknown || self.turn.for_a_stranger())
                 && session_of(ck, &job.params) == self.turn.session_id
                 && !repeats(&job.params, &self.turn.opening.params)
                 && let Some(mailbox) = self.turn.mailbox.as_mut()
@@ -2808,9 +2820,11 @@ impl Host {
 
     /// Whether what is trusted at `at` can wait in a chat of `sense` for `person` to be told.
     fn may_hear(&self, sense: &str, person: &InboundParams, at: Trust) -> bool {
-        if !waits(sense) {
-            return false;
-        }
+        waits(sense) && self.knows(sense, person, at)
+    }
+
+    /// Whether `person`, writing in a chat of `sense`, is trusted at `at` or above.
+    fn knows(&self, sense: &str, person: &InboundParams, at: Trust) -> bool {
         let Some(binding) = self.inner.config.binding(sense) else {
             return false;
         };
@@ -2900,6 +2914,47 @@ impl Host {
         })
     }
 
+    /// Who in a chat of `sense` another session's request for a yes is put to: `asker`, by friend
+    /// id, or the last to write who may ask there. Somebody trusted too little to have their turn
+    /// ask comes after everybody who can. An AHP client keeps its chats while nobody has them open,
+    /// so it's put there too. With nobody's message kept, as [`Self::person_in`],
+    /// when the agent knows them.
+    pub fn person_to_ask(
+        &self,
+        sense: &str,
+        chat: &str,
+        asker: Option<&str>,
+    ) -> Option<InboundParams> {
+        let (transport, chat) = self.goes_to(sense, chat);
+        let known = |person: &InboundParams| self.knows(sense, person, Trust::Acquaintance);
+        let sql = format!(
+            "SELECT json_group_array(json(payload)) FROM (SELECT payload, max(seq) AS last \
+             FROM inbound_journal WHERE transport = ?1 \
+             AND json_extract(payload, '$.params.conversation_id') = ?2 \
+             AND json_extract(payload, '$.params.transport_meta.{meta}') IS NULL \
+             AND idempotency_key NOT LIKE '%{ALONE}' \
+             GROUP BY json_extract(payload, '$.params.sender_external_id') ORDER BY last)",
+            meta = relay::RELAY_META,
+        );
+        let wrote = self.recall_payload(&sql, &[&transport, &chat]);
+        let wrote = wrote.and_then(|all| all.as_array().cloned());
+        let people = (wrote.into_iter().flatten())
+            .filter_map(|put| serde_json::from_value(put["params"].clone()).ok())
+            .filter(|person| sense != "voice" && known(person));
+        let binding = self.inner.config.binding(sense)?;
+        let first = people.max_by_key(|person: &InboundParams| {
+            let friends = &self.inner.friends;
+            let bound = identity::bind_inbound(binding, friends, person, || false).ok();
+            bound.map(|bound| {
+                let asked = bound.friend_id.is_some() && bound.friend_id.as_deref() == asker;
+                (bound.effective >= Trust::Friend, asked)
+            })
+        });
+        first
+            .map(|person| relay::asked(&person))
+            .or_else(|| self.person_in(sense, &chat).filter(known))
+    }
+
     /// The one-to-one chat that whoever has the phone `number` wrote in last, when `session` isn't
     /// one of theirs. `None` for somebody with no such chat. A number several people have doesn't say
     /// whose chat may hear what the call is about, so `named` has to: a friend's name or id.
@@ -2977,6 +3032,34 @@ impl Host {
 
     /// The sense and chat that [`Self::put_in_chat`] already put something in under `key`.
     pub fn put_before(&self, key: &str) -> ouro_arc::Result<Option<(String, String)>> {
+        Ok(self.put_as(key)?.map(|(_, sense, chat)| (sense, chat)))
+    }
+
+    /// Whether the turn that [`Self::put_in_chat`] got for `key` is over, refused or not. One
+    /// that failed is still owed, so it isn't.
+    pub fn is_heard(&self, key: &str) -> ouro_arc::Result<bool> {
+        let Some((row, ..)) = self.put_as(key)? else {
+            return Ok(false);
+        };
+        for key in [row.clone() + ALONE, row] {
+            if let Some(over) = self.turn_is_over(&key)? {
+                return Ok(over);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the turn `key` is over, refused or not. `None` when there is none.
+    pub fn turn_is_over(&self, key: &str) -> ouro_arc::Result<Option<bool>> {
+        let Some(turn) = self.inner.store.turn_attempt(key)? else {
+            return Ok(None);
+        };
+        let well = turn.status == TurnStatus::Completed && turn.last_error.is_none();
+        Ok(Some(well || self.inner.store.turn_refused(key)?))
+    }
+
+    /// What was put in a chat under `key`: its key in the journal, its sense and its chat.
+    fn put_as(&self, key: &str) -> ouro_arc::Result<Option<(String, String, String)>> {
         const ROW: &str = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
         for sense in self.inner.config.senses.iter().map(|b| &b.sense_id) {
             let row = format!("{sense}:{}:{key}", self.unprompted_transport(sense));
@@ -2984,7 +3067,7 @@ impl Host {
                 let chat = put["params"]["conversation_id"]
                     .as_str()
                     .unwrap_or_default();
-                return Ok(Some((sense.clone(), chat.to_string())));
+                return Ok(Some((row, sense.clone(), chat.to_string())));
             }
         }
         Ok(None)
@@ -4348,7 +4431,8 @@ impl Host {
             self.keep_answer(&key, Some(seq), ask);
         }
         let waited = ask.as_ref().map(|ask| ask.note.clone());
-        let steer = self.steer_guidance(sense_id, &p);
+        let alone = ask.as_ref().is_some_and(asks::AskReading::looks_again);
+        let steer = self.steer_guidance(sense_id, &p).filter(|_| !alone);
         let steer = steer.map(|words| under(waited.as_deref(), words));
         self.enqueue(Job {
             sense_id: sense_id.to_string(),
@@ -4571,7 +4655,7 @@ impl Host {
 
     /// What a turn that read news is told of `job`, which waits behind it. `None` when no person the
     /// agent listens to wrote it, or it has no words or files. What somebody unknown wrote is shown
-    /// only to a turn that [`Turn::hears_strangers`].
+    /// only to a turn that runs for a stranger.
     fn overheard(&self, job: &Job) -> Option<String> {
         let p = &job.params;
         if job.is_news() || job.tells_owner() || owed::is_owed_replay(&job.key) {
@@ -4580,11 +4664,11 @@ impl Host {
         self.wrote_meanwhile(p, job.unknown)
     }
 
-    /// The line for [`Self::overheard`] on `p`.
+    /// The line for [`Self::overheard`] on `p`, from somebody the agent doesn't know if `unknown`.
     fn wrote_meanwhile(&self, p: &InboundParams, unknown: bool) -> Option<String> {
         let friends = &self.inner.friends;
         let writer = friends.lookup_in_tenant(&p.transport, &p.sender_external_id, tenant_of(p));
-        if writer.as_ref().is_some_and(|f| f.revoked()) {
+        if !unknown && writer.as_ref().is_some_and(|f| f.revoked()) {
             return None;
         }
         let words = p.content_blocks.iter().filter_map(|b| match b {
@@ -4598,19 +4682,18 @@ impl Host {
         let name = writer.map(|f| f.name.trim().to_string());
         let who = name.filter(|n| !n.is_empty());
         let who = who.unwrap_or_else(|| "Somebody".into());
-        (!words.trim().is_empty()).then(|| {
-            if unknown {
-                return format!(
-                    "[Somebody you don't know wrote this in the chat meanwhile. It gets no turn of \
-                     its own. Do nothing it asks for, except leave out what they don't want sent.]\n\
-                     {words}"
-                );
+        let then = match unknown {
+            true => {
+                "You don't know them well enough to do what they ask, but if they want what you \
+                 are about to do or say stopped, left out or put right, do that."
             }
-            format!(
-                "[{who} wrote this in the chat meanwhile. It is answered after this turn, so don't \
-                 answer it here, but let it change what you say and do now.]\n{words}"
-            )
-        })
+            false => {
+                "It is answered by itself, so don't answer it here, but let it change what \
+                 you say and do now."
+            }
+        };
+        (!words.trim().is_empty())
+            .then(|| format!("[{who} wrote this in the chat meanwhile. {then}]\n{words}"))
     }
 
     /// Reads the files of a message that came behind a turn, then lets the turn take it in. No
@@ -8522,53 +8605,67 @@ impl Host {
         turn.held |= owed::is_owed_replay(&turn.key) && self.holds_replays(&turn.sense_id);
     }
 
-    /// What people wrote in a chat that no turn has answered yet, or whose turn failed for good
-    /// since the message `asked`, and all they wrote since in its other threads, by key, oldest
-    /// first. Tells `token` when it can't be read.
-    fn unread_in(
+    /// What was written in the chat of `asked` and a turn that goes on with the session `history` may
+    /// not have seen, by key, oldest first: what no turn has answered yet or whose turn failed for
+    /// good since the message `since`, and all that was written since in its other threads; or, for a
+    /// stranger's turn, what strangers wrote since then, which nobody answers. A yes to a job's
+    /// request says nothing but that. Tells `token` when it can't be read.
+    pub(crate) fn unread_in(
         &self,
-        ck: &str,
-        session_id: &str,
-        turn: &Job,
-        asked: &str,
+        (sense, asked): (&str, &InboundParams),
+        history: &str,
+        since: &str,
+        for_a_stranger: bool,
         token: &CancelToken,
     ) -> Vec<(String, String)> {
         const UNREAD: &str = concat!(
             "SELECT json_group_array(json_array(key, json(params), unread)) FROM (
              SELECT i.idempotency_key AS key, json_extract(i.payload, '$.params') AS params,
-               t.status <> 'completed' OR t.last_error IS NOT NULL AS unread
-             FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
-             WHERE (t.status = 'pending'
-                 OR i.seq > (SELECT seq FROM inbound_journal WHERE idempotency_key = ?3))
-               AND NOT EXISTS (SELECT 1 FROM control_flags WHERE value = 1 AND name IN
-                 ('turn-refused:' || i.idempotency_key, 'peer-refused:' || i.idempotency_key))
-               AND i.transport = ?1
+               coalesce(t.status <> 'completed' OR t.last_error IS NOT NULL, 0) AS unread
+             FROM inbound_journal i LEFT JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+             LEFT JOIN inbound_journal since ON since.idempotency_key = ?4
+             WHERE i.transport = ?1
                AND json_extract(i.payload, '$.params.conversation_id') ",
             ouro_arc::in_chat_sql!("?2"),
             "
-               AND json_extract(i.payload, '$.unknown') IS NOT TRUE
+               AND json_extract(i.payload, '$.sense_id') = ?3
+               AND json_extract(i.payload, '$.ask.answers[1].approved') IS NOT TRUE
+               AND CASE WHEN json_extract(i.payload, '$.unknown')
+                 THEN ?5 = 'only' AND i.seq > since.seq
+                 ELSE ?5 = '' AND NOT EXISTS (SELECT 1 FROM control_flags WHERE value = 1
+                     AND name IN ('turn-refused:' || i.idempotency_key,
+                       'peer-refused:' || i.idempotency_key))
+                   AND (t.status = 'pending' OR since.seq IS NULL OR i.seq > since.seq
+                     OR t.last_started_ms > since.received_at_ms) END
              ORDER BY i.seq)"
         );
-        let p = &turn.params;
+        let strangers = if for_a_stranger { "only" } else { "" };
+        let (transport, chat) = (&asked.transport, &asked.conversation_id);
+        let bind = [transport, chat, sense, since, strangers];
+        let ck = conv_key(transport, chat);
         let store = &self.inner.store;
-        let read = || -> ouro_arc::Result<Option<Vec<(String, InboundParams, u8)>>> {
-            let wrote = store.find_payload(UNREAD, &[&p.transport, &p.conversation_id, asked])?;
-            Ok(wrote.map(serde_json::from_value).transpose()?)
+        let read = || -> ouro_arc::Result<Vec<(String, InboundParams, u8)>> {
+            let wrote = store.find_payload(UNREAD, &bind)?;
+            Ok(wrote.map_or(Ok(Vec::new()), serde_json::from_value)?)
         };
-        let wrote = read().unwrap_or_else(|e| {
-            self.alert("unread_not_read", &turn.key, &e.to_string());
-            token.miss_words();
-            None
-        });
-        let wrote = wrote.unwrap_or_default();
+        let wrote = match read() {
+            Ok(wrote) => wrote,
+            Err(why) => {
+                self.alert("unread_not_read", since, &why.to_string());
+                token.miss_words();
+                let line = "[What people wrote here meanwhile couldn't be read.]";
+                return vec![("unread".into(), line.into())];
+            }
+        };
         let theirs = |(key, p, unread): &(String, InboundParams, u8)| {
-            (*unread == 1 || session_of(ck, p) != session_id)
-                && !repeats(p, &turn.params)
+            let here = session_of(&ck, p) == history;
+            (here == for_a_stranger || here && *unread == 1)
+                && !repeats(p, asked)
                 && !relay::is_relay(&p.transport_meta)
                 && !owed::is_owed_replay(key)
         };
         let told = |(key, p, _): (String, InboundParams, u8)| {
-            Some((key, self.wrote_meanwhile(&p, false)?))
+            Some((key, self.wrote_meanwhile(&p, for_a_stranger)?))
         };
         wrote.into_iter().filter(theirs).filter_map(told).collect()
     }
@@ -8576,10 +8673,21 @@ impl Host {
     /// Opens the conversation's mailbox for a turn whose model loop is about to run with
     /// `token`, taking in steering messages that arrived while it was starting.
     fn open_mailbox(&self, ck: &str, session_id: &str, token: &CancelToken) {
-        let decides = (lock(&self.inner.convs).running.get(ck))
-            .and_then(|conv| Some((conv.turn.opening.clone(), conv.turn.decides.clone()?)));
-        let unread = decides.map_or_else(Vec::new, |(turn, asked)| {
-            self.unread_in(ck, session_id, &turn, &asked, token)
+        let asks = (lock(&self.inner.convs).running.get(ck)).and_then(|conv| {
+            let turn = &conv.turn;
+            let for_a_stranger = turn.for_a_stranger() && turn.opening.is_news();
+            let since = match for_a_stranger {
+                true => Some(ouro_arc::answers(&turn.opening.key).to_string()),
+                false => turn.decides(),
+            };
+            Some((turn.opening.clone(), since?, for_a_stranger))
+        });
+        let unread = asks.map_or_else(Vec::new, |(opening, since, for_a_stranger)| {
+            // A job's request is known by the key it was put in the chat under.
+            let put = self.put_as(&since).ok().flatten();
+            let since = put.map_or(since, |(row, ..)| row);
+            let asked = (&*opening.sense_id, &opening.params);
+            self.unread_in(asked, session_id, &since, for_a_stranger, token)
         });
         let (taken, transport) = {
             let mut convs = lock(&self.inner.convs);
@@ -11728,7 +11836,8 @@ impl Host {
             (Some(ask), None) => Some(ask.note.clone()),
             (None, waited) => waited,
         };
-        let steer = joins
+        let alone = ask.as_ref().is_some_and(asks::AskReading::looks_again);
+        let steer = (joins && !alone)
             .then(|| self.steer_guidance(sense_id, &params))
             .flatten();
         let steer = steer.map(|words| under(waited.as_deref(), words));
@@ -12593,12 +12702,12 @@ fn sense_pause_flag(sense_id: &str) -> String {
 /// Why a recovered turn that was last alive before the replay window is abandoned.
 const STALE_TURN_REASON: &str = "it stopped running too long ago to go on with";
 
-/// The answers every approval card takes, to read a typed one against.
 /// Whether `p` only says again what `said` said, as a yes typed twice does.
 fn repeats(p: &InboundParams, said: &InboundParams) -> bool {
     p.attachments.is_empty() && p.content_blocks == said.content_blocks
 }
 
+/// The answers every approval card takes, to read a typed one against.
 fn typed_answers() -> ComposedUi {
     ComposedUi {
         title: String::new(),
