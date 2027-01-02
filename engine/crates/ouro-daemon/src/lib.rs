@@ -4374,6 +4374,10 @@ impl Daemon {
             Ok(receipt) => receipt,
             Err(e) => return failed(e),
         };
+        let kept = heart::copies::habit_cancels::keep(store).unwrap_or_else(|e| {
+            failed(e);
+            0
+        });
         let anchored = match store.anchor_first_habit_due(self.clock.now_ms()) {
             Ok(count) => count,
             Err(e) => return failed(e),
@@ -4391,7 +4395,7 @@ impl Daemon {
                     .attr("reason", habit.reason),
             );
         }
-        if receipt.inserted + receipt.updated > 0 || anchored > 0 || !retired.is_empty() {
+        if receipt.inserted + receipt.updated + kept > 0 || anchored > 0 || !retired.is_empty() {
             state.exporter.mark_dirty();
         }
     }

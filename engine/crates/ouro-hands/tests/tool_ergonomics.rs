@@ -821,7 +821,22 @@ fn habit_file_tools_keep_the_first_request_and_leave_other_markdown_alone() {
     let patch = "*** Begin Patch\n*** Update File: drafts/new.md\n*** Move to: habits/new.md\n@@\n-title: Draft\n+title: Moved\n*** End Patch";
     ok(&patch_tools, "apply_patch", json!({"patch":patch}));
     let moved = read("habits/new.md");
-    assert!(moved.contains(r#"{"kind":"self"}"#) && !moved.contains("fixture-first"));
+    assert!(moved.contains(r#""kind":"self""#) && !moved.contains("fixture-first"));
+
+    // Made again under the old name, it is another habit, though the same turn made both.
+    ok(
+        &fs,
+        "write_file",
+        json!({"path":"habits/new.md","content":moved}),
+    );
+    assert_eq!(read("habits/new.md"), moved);
+    std::fs::remove_file(root.join("habits/new.md")).unwrap();
+    ok(
+        &fs,
+        "write_file",
+        json!({"path":"habits/new.md","content":moved}),
+    );
+    assert_ne!(read("habits/new.md"), moved);
 
     // Another spelling of the folder, where the disk takes it for the same one.
     if root.join("Habits").exists() {

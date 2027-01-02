@@ -4,6 +4,7 @@
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
+use super::copies::habit_cancels;
 use super::{coding_tools, hand_off};
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::cards::is_card;
@@ -17,9 +18,9 @@ use crate::proprioception::shown::{READ_BY, Shown};
 use crate::proprioception::steering::Steering;
 use crate::senses::events::Coverage;
 use ouro_arc::{
-    ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
-    ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
-    parse_interval_ms, parse_iso8601_utc_ms, sync_bundle_habits_dir,
+    ArcStore, CronExpr, HABIT_ORIGIN, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS,
+    ScheduleExpr, ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status,
+    format_iso8601_utc, parse_interval_ms, parse_iso8601_utc_ms, sync_bundle_habits_dir,
 };
 use ouro_core::given;
 use ouro_core::redact::SecretRedactor;
@@ -31,7 +32,7 @@ use ouro_hands::alarms;
 use ouro_sense_host::host::Host;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const MAX_MINUTES_SCHEDULE: u64 = 525_600 * 10; // 10 years
 const MS_PER_MINUTE: u64 = 60_000;
@@ -131,7 +132,6 @@ pub struct ScheduleTools {
     event_relay: Option<crate::senses::events::Relay>,
     copies: CopiesSlot,
     jobs: Option<Arc<ouro_hands::JobManager>>,
-    habit_write: Mutex<()>,
     is_card: IsCard,
     wakes: Arc<alarms::Wakes>,
     steering: Option<Arc<Steering>>,
@@ -185,7 +185,6 @@ impl ScheduleTools {
             event_relay: None,
             copies: CopiesSlot::default(),
             jobs: None,
-            habit_write: Mutex::new(()),
             is_card: Arc::new(|_| false),
         }
     }
@@ -1518,10 +1517,43 @@ impl ScheduleTools {
                     .into(),
             );
         }
-        let _habit_write = self
-            .habit_write
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let requested_status = changes
+            .iter()
+            .find(|(key, _)| *key == "status")
+            .map(|(_, status)| status.clone());
+        let _habit_write = writing_habits();
+        if made_for_another {
+            sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
+            let here = self
+                .store
+                .get_record(KIND_HABITS, id)
+                .map_err(|e| e.to_string())?;
+            // An older copy doesn't say which habit it means.
+            if let (Some(origin), Some(here)) = (input.get(HABIT_ORIGIN), &here)
+                && here.body["frontmatter"][HABIT_ORIGIN].as_str() != origin.as_str()
+            {
+                return Err(format!(
+                    "`{id}` is another habit on this machine, made separately, so it was left as it is"
+                ));
+            }
+            if requested_status.as_deref() == Some("cancelled") {
+                let revision = text(input, HABIT_STATUS_REVISION)
+                    .filter(|revision| status_revision_parts(revision).is_some())
+                    .ok_or_else(|| {
+                        format!("forwarded habit status has no valid `{HABIT_STATUS_REVISION}`")
+                    })?;
+                // With none here there is nothing to run. Should its file still arrive, the other
+                // copy's notes say that it is cancelled.
+                if let Some(here) = here {
+                    habit_cancels::cancel_record(&self.store, here, revision)
+                        .map_err(|e| e.to_string())?;
+                    if let Some(hook) = &self.on_arc_write {
+                        hook();
+                    }
+                }
+                return Ok(json!({"id": id, "status": "cancelled"}).to_string());
+            }
+        }
         let before = match std::fs::read_to_string(&path) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1544,10 +1576,6 @@ impl ScheduleTools {
                 known.join(", ")
             )
         })?;
-        let requested_status = changes
-            .iter()
-            .find(|(key, _)| *key == "status")
-            .map(|(_, status)| status.clone());
         let mut status_revision_to_send = None;
         if requested_status.is_some() {
             let synced = sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
@@ -1589,9 +1617,7 @@ impl ScheduleTools {
                         "forwarded habit status has an invalid `{HABIT_STATUS_REVISION}`"
                     ));
                 }
-                let newly_cancelled = requested_status.as_deref() == Some("cancelled")
-                    && !current_status.eq_ignore_ascii_case("cancelled");
-                if !newly_cancelled && !status_revision_is_newer(revision, current_revision) {
+                if !status_revision_is_newer(revision, current_revision) {
                     sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
                     if let Some(hook) = &self.on_arc_write {
                         hook();
@@ -1730,6 +1756,8 @@ impl ScheduleTools {
                 _ => {}
             }
         }
+        // While no other habit can take the name.
+        habit_cancels::know(&self.store, &rec).map_err(|e| e.to_string())?;
         drop(_habit_write);
         habit_pause::describe(
             &rec.body,
@@ -1742,18 +1770,23 @@ impl ScheduleTools {
             && let Some(revision) = status_revision_to_send
             && let Some(copies) = others(&self.copies, &call.id, ctx)
         {
-            let mut update = json!({"id": id, "status": status, (HABIT_STATUS_REVISION): revision});
+            let mut update = json!({
+                "id": id,
+                "status": status,
+                (HABIT_STATUS_REVISION): revision,
+                (HABIT_ORIGIN): rec.body["frontmatter"][HABIT_ORIGIN],
+            });
             for (key, value) in pause {
                 if !value.is_empty() {
                     update[key] = value.into();
                 }
             }
-            result["also_on"] = json!(copies.tune_habit_on_others(
-                ctx.starting_session(),
-                &update,
-                ctx.trust,
-                cancel
-            )?);
+            let elsewhere =
+                copies.tune_habit_on_others(ctx.starting_session(), &update, ctx.trust, cancel)?;
+            result["also_on"] = json!(elsewhere.on);
+            if !elsewhere.to_confirm.is_empty() {
+                result["to_confirm"] = json!(elsewhere.to_confirm);
+            }
         }
         Ok(self.scrub(&result))
     }
@@ -1827,6 +1860,7 @@ impl ScheduleTools {
         // Habit files are read before a turn, so what this turn wrote in one isn't known yet.
         if let Some(root) = &self.bundle_root {
             let read = sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
+            habit_cancels::keep(&self.store).map_err(|e| e.to_string())?;
             if read.inserted + read.updated > 0
                 && let Some(hook) = &self.on_arc_write
             {
@@ -1993,7 +2027,7 @@ impl ToolExecutor for ScheduleTools {
             .needing(Trust::Family),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change a habit's rhythm (`cadence`, `after_activity`), status or `machine` in `habits/<id>.md`. To pause, give `pause_reason` and `pause_until`. You'll be asked once at the time or GitHub closure, whichever comes first. Nothing resumes automatically. Status changes reach connected copies and name any that could not confirm. `none` drops a rhythm, and a blank one leaves it unchanged. Returns the rhythm and next run. To run one now, use `run_habit_now`. Needs Family trust.",
+                "Change a habit's rhythm (`cadence`, `after_activity`), status or `machine` in `habits/<id>.md`. To pause, give `pause_reason` and `pause_until`. You'll be asked once at the time or GitHub closure, whichever comes first. Nothing resumes automatically. A status change is saved here at once and sent to your other machines; `to_confirm` names those that haven't confirmed it and may still go by the old one. One that is off cancels a cancelled habit by itself once it is back. `none` drops a rhythm, and a blank one leaves it unchanged. Returns the rhythm and next run. To run one now, use `run_habit_now`. Needs Family trust.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -2080,6 +2114,12 @@ impl ToolExecutor for ScheduleTools {
     }
 }
 
+/// Held while a habit's file is read and rewritten.
+pub(super) fn writing_habits() -> MutexGuard<'static, ()> {
+    static WRITING: Mutex<()> = Mutex::new(());
+    WRITING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub(crate) const HABIT_STATUS_REVISION: &str = "_ouro_status_revision";
 
 fn habit_status_revision(text: &str) -> Option<&str> {
@@ -2105,6 +2145,11 @@ fn status_revision_parts(revision: &str) -> Option<(u64, &str)> {
         return None;
     }
     Some((counter.parse().ok()?, event))
+}
+
+/// When the change with this `revision` was made.
+pub(super) fn revised_at_ms(revision: &str) -> Option<u64> {
+    Some(status_revision_parts(revision)?.0)
 }
 
 fn status_revision_is_newer(candidate: &str, current: Option<&str>) -> bool {

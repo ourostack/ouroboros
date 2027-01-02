@@ -1595,7 +1595,7 @@ fn a_habit_written_after_approval_keeps_the_asker_not_the_approver() {
 
 #[test]
 fn a_habit_written_after_approval_in_a_run_of_your_own_is_yours() {
-    check_habit_after_approval("habit:nightly", false, r#"{"kind":"self"}"#);
+    check_habit_after_approval("habit:nightly", false, r#""kind":"self""#);
 }
 
 #[test]

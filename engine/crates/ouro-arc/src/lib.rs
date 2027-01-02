@@ -72,8 +72,9 @@ pub use fts::{
     without_forgotten,
 };
 pub use habits::{
-    HabitInput, HabitOrigin, HabitSyncReceipt, cuts_habit_header, is_operational_habit_file,
-    is_valid_habit_definition, sync_bundle_habits_dir, with_habit_origin,
+    HABIT_ORIGIN, HabitInput, HabitOrigin, HabitSyncReceipt, cuts_habit_header,
+    is_operational_habit_file, is_valid_habit_definition, sync_bundle_habits_dir,
+    with_habit_origin,
 };
 pub use import::{
     Diagnostic, IMPORTER_VERSION, ImportReceipt, RECEIPT_NAME, find_v1_locks, import_v1_arc,

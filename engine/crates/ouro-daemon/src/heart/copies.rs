@@ -60,7 +60,7 @@ use zeroize::Zeroizing;
 mod sends;
 
 mod calls;
-pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
+pub use calls::{Call, For, HabitElsewhere, NoReceipt, SessionMachine, Watch};
 pub(crate) use calls::{FOR_ANOTHER, abroad, from_abroad, is_abroad};
 pub(crate) mod cancels;
 mod cards;
@@ -68,6 +68,7 @@ mod channels;
 pub use channels::{ChannelClaim, Claimed, claim, give_back};
 mod conversation;
 pub(crate) use conversation::{CHAT_READ_LIMIT, NotesAhead, session as chat_session};
+pub(crate) mod habit_cancels;
 mod left;
 pub(crate) mod loss;
 mod objects;
@@ -291,6 +292,12 @@ struct Note {
     /// Its build reads the others' `cancels`.
     #[serde(default)]
     takes_cancels: bool,
+    /// Habits cancelled there ([`habit_cancels`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    habit_cancels: Vec<habit_cancels::HabitCancel>,
+    /// Its build reads the others' `habit_cancels`.
+    #[serde(default)]
+    takes_habit_cancels: bool,
     /// Where people reach the agent's iMessage account, when its sense is connected there.
     #[serde(default)]
     addresses: Vec<String>,
@@ -1935,6 +1942,8 @@ impl Copies {
             cancels: cancels::ids(store).map_err(err)?.into_iter().collect(),
             refusals: store.refusals(NOTE_REFUSALS).map_err(err)?,
             takes_cancels: true,
+            habit_cancels: habit_cancels::said(store, now).map_err(err)?,
+            takes_habit_cancels: true,
             addresses: here.addresses,
             shown: self.shown_lately(now),
             sends: Some(self.sends_here(now)),
@@ -2219,6 +2228,8 @@ impl Copies {
         };
         let cancel_unsaved = unsaved("watch_cancel_not_applied");
         let _ = self.learn_cancels(&notes).map_err(cancel_unsaved);
+        let habit_unsaved = unsaved("habit_cancel_not_applied");
+        let _ = self.learn_habit_cancels(&notes).map_err(habit_unsaved);
         for note in notes.iter().filter(|n| n.machine != self.place.machine) {
             let learned = self.store.learn_refusals(&note.refusals);
             let _ = learned.map_err(unsaved("refusals_not_learned"));

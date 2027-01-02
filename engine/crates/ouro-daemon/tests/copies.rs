@@ -2981,11 +2981,11 @@ fn a_scheduled_answer_on_one_copy_applies_only_to_the_matching_pause_on_the_othe
         let send = std::thread::spawn(move || {
             copies.tune_habit_on_others(&session, &input, Trust::Family, &CancelToken::new())
         });
-        until_sent(&w, &up, send)
+        while_calls_are_made(&up, send)
     };
     let keep = json!({"id":"errand","status":"paused","pause_reason":"Replaced","pause_until":"permanent",
         "_ouro_status_revision":"00000000000000000001:aaaaaaaaaaaaaaaa"});
-    assert_eq!(answer(keep).unwrap(), ["studio"]);
+    assert_eq!(answer(keep).unwrap().on, ["studio"]);
     let stale = json!({"id":"errand","status":"active","_ouro_status_revision":"00000000000000000002:bbbbbbbbbbbbbbbb"});
     assert!(answer(stale).is_err());
     let habit = second
@@ -3063,9 +3063,11 @@ fn cancelling_a_habit(remote_revision: Option<(&str, &str)>) {
             .get_record(ouro_arc::KIND_HABITS, "pulse")
             .unwrap()
             .unwrap();
+        // A copy that already had it cancelled keeps its own spelling.
+        let status = extract_habit_status(&habit.body).to_ascii_lowercase();
         assert!(
-            extract_habit_status(&habit.body).eq_ignore_ascii_case("cancelled"),
-            "{}",
+            ["cancelled", "canceled"].contains(&status.as_str()),
+            "{}: {status}",
             copy.machine
         );
     }
@@ -3095,6 +3097,281 @@ fn cancelling_a_habit(remote_revision: Option<(&str, &str)>) {
             "{} started the cancelled habit again",
             copy.machine
         );
+    }
+}
+
+/// `tune_habit` on `pulse` by `copy`, while the calls of the copies that are `up` are answered.
+#[cfg(unix)]
+fn pulse_becomes(status: &'static str, copy: &Copy, up: &[&Copy]) -> Result<Value, String> {
+    let daemon = Arc::clone(&copy.daemon);
+    let mut input = json!({"id": "pulse", "status": status});
+    if status == "paused" {
+        input["pause_reason"] = "Pat is away".into();
+        input["pause_until"] = "permanent".into();
+    }
+    let tune = std::thread::spawn(move || tool_by(&daemon, "tune_habit", &input));
+    while_calls_are_made(up, tune)
+}
+
+/// What `asks` ends with, while the calls of the copies that are `up` are answered and the clock
+/// stands still.
+#[cfg(unix)]
+fn while_calls_are_made<T>(up: &[&Copy], asks: JoinHandle<T>) -> T {
+    let over = || {
+        up.iter().for_each(|copy| copy.copies.make_calls());
+        asks.is_finished()
+    };
+    assert!(crate::patience::eventually(over), "it still waits");
+    asks.join().unwrap()
+}
+
+#[cfg(unix)]
+fn pulse_status(copy: &Copy) -> String {
+    let habit = copy.store.get_record(ouro_arc::KIND_HABITS, "pulse");
+    extract_habit_status(&habit.unwrap().unwrap().body).to_string()
+}
+
+/// #6654: a copy that was off when a habit was cancelled ran it again until the bundle's files
+/// reached it.
+#[cfg(unix)]
+#[test]
+fn a_habit_cancelled_while_a_copy_is_away_is_cancelled_there_before_it_runs() {
+    let w = World::new();
+    w.bundle("laptop");
+    let away = w.start("mini");
+    let (by, third) = (w.start("studio"), w.start("laptop"));
+    w.pass(MINUTE, &[&away, &by, &third]);
+    w.pass(10 * MINUTE, &[&by, &third]);
+
+    // A pause can be undone, so what a copy missed of one isn't settled by the notes.
+    let paused = pulse_becomes("paused", &by, &[&by, &third]).unwrap();
+    let to_confirm = paused["to_confirm"][0].as_str().unwrap();
+    assert!(
+        to_confirm.starts_with("mini can't be reached") && to_confirm.contains("repeat the same"),
+        "{paused}"
+    );
+    let done = pulse_becomes("cancelled", &by, &[&by, &third]).unwrap();
+    assert_eq!(done["status"], "cancelled");
+    assert_eq!(done["also_on"], json!(["laptop"]));
+    let to_confirm = done["to_confirm"].as_array().unwrap();
+    assert_eq!(to_confirm.len(), 1, "{done}");
+    let mini = to_confirm[0].as_str().unwrap();
+    assert!(
+        mini.starts_with("mini can't be reached") && mini.contains("cancels the habit by itself"),
+        "{done}"
+    );
+
+    // The copy that cancelled it is gone for good; one that heard of it starts again.
+    w.pass(MINUTE, &[&by, &third]);
+    drop(by);
+    drop(third);
+    // Deleting the cancelled habit's file doesn't take the cancel back.
+    std::fs::remove_file(w.root("laptop").join("habits/pulse.md")).unwrap();
+    let remote = w.dir.path().join("remote.git");
+    git(&remote, &["update-ref", "-d", "refs/ouro/copies/studio"]);
+    let third = w.start("laptop");
+    w.pass(2 * 60 * MINUTE, &[&third]);
+    assert_eq!(pulse_status(&away), "active");
+    let ran = away.asked("Take the pulse");
+    w.pass(2 * MINUTE, &[&away, &third]);
+    assert_eq!(pulse_status(&away), "cancelled");
+    // The bundle's sync brings the file. Changed here too, it could clash with its deletion there.
+    let file = std::fs::read_to_string(w.root("mini").join("habits/pulse.md")).unwrap();
+    assert!(!file.contains("cancelled"), "{file}");
+    w.pass(2 * 60 * MINUTE, &[&away, &third]);
+    assert_eq!(away.asked("Take the pulse"), ran);
+
+    // A new habit under the old name isn't the one that was cancelled: not on a copy that never
+    // heard of the cancel, nor on one that did and never saw the old file go.
+    w.bundle("desktop");
+    let origin = r#"{"kind":"self","id":"0123456789abcdef"}"#;
+    let text = format!(
+        "---\ntitle: Pulse\ninterval: 1h\nhabit_origin: {origin}\nstatus: active\n---\nTake it anew.\n"
+    );
+    for machine in ["desktop", "mini"] {
+        std::fs::write(w.root(machine).join("habits/pulse.md"), &text).unwrap();
+    }
+    let new = w.start("desktop");
+    w.pass(2 * MINUTE, &[&away, &third, &new]);
+    assert_eq!([&new, &away].map(pulse_status), ["active", "active"]);
+}
+
+/// Two machines can each have made a habit of the same name before their files met.
+#[cfg(unix)]
+#[test]
+fn cancelling_a_habit_leaves_another_of_its_name_on_a_connected_copy_alone() {
+    let w = World::new();
+    let made = |id: &str| {
+        format!(
+            "---\ntitle: Pulse\ninterval: 1h\nhabit_origin: {{\"kind\":\"self\",\"id\":\"{id}\"}}\n---\nTake the pulse.\n"
+        )
+    };
+    for machine in ["mini", "studio"] {
+        std::fs::write(w.root(machine).join("habits/pulse.md"), made(machine)).unwrap();
+    }
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    let refused = pulse_becomes("cancelled", &first, &up).unwrap_err();
+    assert!(refused.contains("another habit"), "{refused}");
+    w.pass(2 * MINUTE, &up);
+    assert_eq!(up.map(pulse_status), ["cancelled", "active"]);
+}
+
+/// The file of a cancelled habit can come back from a copy that changed it before it heard.
+#[cfg(unix)]
+#[test]
+fn a_cancelled_habit_stays_cancelled_when_its_file_comes_back() {
+    let w = World::new();
+    let origin = r#"{"kind":"self","id":"0123456789abcdef"}"#;
+    let text =
+        format!("---\ntitle: Pulse\ninterval: 1h\nhabit_origin: {origin}\n---\nTake the pulse.\n");
+    let file = |machine: &str| w.root(machine).join("habits/pulse.md");
+    for machine in ["mini", "studio"] {
+        std::fs::write(file(machine), &text).unwrap();
+    }
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    let done = pulse_becomes("cancelled", &first, &up).unwrap();
+    assert_eq!(done["also_on"], json!(["studio"]), "{done}");
+    // The bundle's sync carries the change; made on both, it could clash with a deletion.
+    assert_eq!(std::fs::read_to_string(file("studio")).unwrap(), text);
+
+    std::fs::remove_file(file("mini")).unwrap();
+    w.pass(2 * MINUTE, &up);
+    std::fs::write(file("mini"), &text).unwrap();
+    let ran = first.asked("Take the pulse");
+    w.pass(2 * 60 * MINUTE, &up);
+    assert_eq!(up.map(pulse_status), ["cancelled", "cancelled"]);
+    assert_eq!(first.asked("Take the pulse"), ran);
+}
+
+/// A run at work when its habit is cancelled finishes, and is the last on any copy.
+#[cfg(unix)]
+#[test]
+fn a_habit_cancelled_while_another_copy_runs_it_finishes_that_run_and_no_other() {
+    let w = World::new();
+    for machine in ["mini", "studio"] {
+        let habits = w.root(machine).join("habits");
+        let pulse = "---\ntitle: Pulse\ninterval: 1h\nmachine: mini\n---\nTake the pulse.\n";
+        std::fs::write(habits.join("pulse.md"), pulse).unwrap();
+        // The built-in habits, so the call that hangs is the pulse's.
+        for id in ["heartbeat", "ax-review"] {
+            let paused = format!("---\ntitle: {id}\nstatus: paused\n---\nWait.\n");
+            std::fs::write(habits.join(format!("{id}.md")), paused).unwrap();
+        }
+    }
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let up = [&first, &second];
+    w.pass(5 * MINUTE, &up);
+    w.pass(50 * MINUTE, &up);
+    let asked = up.map(|copy| copy.asked("Take the pulse"));
+    let hangs = w.hang_next();
+    let mut steps = 0;
+    let run = loop {
+        steps += 1;
+        assert!(steps < 100, "the habit did not start");
+        w.clock.advance(15 * SECOND);
+        second.copies.beat();
+        first.copies.beat();
+        let scheduler = Arc::clone(&first.scheduler);
+        let tick = std::thread::spawn(move || scheduler.tick());
+        while !tick.is_finished() && first.asked("Take the pulse") == asked[0] {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if first.asked("Take the pulse") > asked[0] {
+            break tick;
+        }
+        assert!(tick.join().unwrap().errors.is_empty());
+    };
+    let done = pulse_becomes("cancelled", &second, &up).unwrap();
+    assert_eq!(done["also_on"], json!(["mini"]), "{done}");
+    assert!(!run.is_finished());
+    hangs.store(false, SeqCst);
+    assert!(run.join().unwrap().errors.is_empty());
+    w.pass(3 * 60 * MINUTE, &up);
+    let after = up.map(|copy| copy.asked("Take the pulse"));
+    assert_eq!(after, [asked[0] + 1, asked[1]]);
+}
+
+/// A restart in the middle of a run leaves it unfinished: a cancelled habit's isn't gone on with.
+#[cfg(unix)]
+#[test]
+fn a_cancelled_habits_run_that_a_restart_cut_off_is_not_run_again() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(MINUTE, &[&first, &second]);
+    let now = w.clock.now_ms();
+    cut_off_in(
+        &first.store,
+        "habit:pulse",
+        &format!("habit:pulse:{now}"),
+        now,
+    );
+    drop(first);
+    w.pass(10 * MINUTE, &[&second]);
+    let done = pulse_becomes("cancelled", &second, &[&second]).unwrap();
+    assert_eq!(done["to_confirm"].as_array().unwrap().len(), 1, "{done}");
+    let first = w.start("mini");
+    let up = [&first, &second];
+    let asked = |copy: &Copy| copy.asked("Take the pulse") + copy.asked("go on");
+    let before = up.map(asked);
+    w.pass(3 * 60 * MINUTE, &up);
+    assert_eq!(pulse_status(&first), "cancelled");
+    assert_eq!(up.map(asked), before);
+}
+
+/// #6654: it once held a turn for 7 minutes, for copies that are up and don't answer.
+#[cfg(unix)]
+#[test]
+fn a_habit_change_names_a_copy_that_does_not_answer_and_still_reaches_it() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    for (status, says) in [
+        ("paused", "repeat the same `tune_habit` later"),
+        ("cancelled", "cancels the habit by itself"),
+    ] {
+        let daemon = Arc::clone(&first.daemon);
+        let mut input = json!({"id": "pulse", "status": status});
+        if status == "paused" {
+            input["pause_reason"] = "Pat is away".into();
+            input["pause_until"] = "permanent".into();
+        }
+        let tune = std::thread::spawn(move || tool_by(&daemon, "tune_habit", &input));
+        // It waits for an answer, and only then does its time pass.
+        assert!(crate::patience::eventually(|| w.behind().is_some()));
+        assert!(!tune.is_finished(), "it didn't wait for the copy to answer");
+        w.clock.advance(20 * SECOND);
+        assert!(
+            crate::patience::eventually(|| tune.is_finished()),
+            "it still waits"
+        );
+        let done = tune.join().unwrap().unwrap();
+        assert_eq!(
+            (&done["status"], &done["also_on"]),
+            (&json!(status), &json!([]))
+        );
+        let to_confirm = done["to_confirm"].as_array().unwrap();
+        assert_eq!(to_confirm.len(), 1, "{done}");
+        let studio = to_confirm[0].as_str().unwrap();
+        assert!(
+            studio.starts_with("studio hasn't answered yet") && studio.contains(says),
+            "{done}"
+        );
+        assert_eq!(pulse_status(&first), status);
+        // The call is still there for a copy that gets to it late.
+        let reached = || {
+            second.copies.make_calls();
+            pulse_status(&second) == status
+        };
+        assert!(
+            crate::patience::eventually(reached),
+            "{status} never got there"
+        );
+        assert!(crate::patience::eventually(|| w.behind().is_none()));
     }
 }
 

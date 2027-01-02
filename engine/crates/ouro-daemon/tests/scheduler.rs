@@ -2726,7 +2726,10 @@ fn a_habit_made_by_a_scheduled_run_says_the_agent_made_it() {
     }));
     BackgroundScheduler::new(daemon, Arc::new(model), SchedulerConfig::default()).tick();
     let made = std::fs::read_to_string(root.join("habits/tide.md")).unwrap();
-    assert!(made.contains(r#"habit_origin: {"kind":"self"}"#), "{made}");
+    assert!(
+        made.contains("habit_origin: {") && made.contains(r#""kind":"self""#),
+        "{made}"
+    );
 }
 
 #[test]

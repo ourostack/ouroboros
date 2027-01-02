@@ -51,6 +51,10 @@ const LOOK_FOR_CALLS: Duration = Duration::from_secs(10);
 const LOOK_FOR_ANSWER: Duration = Duration::from_secs(2);
 /// How long a sender waits: until the other machine refuses the call, and [`BEAT`] for its answer.
 const WAIT: u64 = SILENT + BEAT;
+/// How long `tune_habit` waits for the copies that are up to confirm a status saved here already.
+/// 20 s: Claude 2027-01-02, #6654, one look for calls, one for the answer and the trips to the
+/// remote between them; derived from [`LOOK_FOR_CALLS`] and [`LOOK_FOR_ANSWER`], none was timed.
+const CONFIRMED_WITHIN: u64 = 20_000;
 /// The same words from the same session mean the same call while it has no receipt. After a day
 /// they are new, as an owed message is stale. Chosen by the agent that wrote this, 2026-12-23, by
 /// judgement: long enough for an agent to come back to it, short of tomorrow's "good morning".
@@ -372,6 +376,15 @@ pub struct SessionMachine {
     pub name: String,
     /// Why it can't be asked now.
     pub cant: Option<String>,
+}
+
+/// Where a habit's new status stands on the agent's other copies.
+#[derive(Debug)]
+pub struct HabitElsewhere {
+    /// The copies that took it, by name.
+    pub on: Vec<String>,
+    /// Those that haven't said so, each with why and what it does meanwhile.
+    pub to_confirm: Vec<String>,
 }
 
 /// Why another machine didn't do what it was asked.
@@ -788,78 +801,69 @@ impl Copies {
         Err(why)
     }
 
-    /// Applies a habit status change to every recent copy that can receive calls. The operation
-    /// is safe to repeat, so a missing receipt is reported for that copy without undoing changes
-    /// already acknowledged by the others.
+    /// Has every recent copy take a habit's new status, which is saved here already. Those that are
+    /// up are asked now, and have [`CONFIRMED_WITHIN`] to answer. They go on being asked after that,
+    /// as the operation is safe to repeat, and each other copy gets the change with the bundle's
+    /// files. A cancel is also in this copy's notes, for one that was away ([`habit_cancels`]).
     pub fn tune_habit_on_others(
-        &self,
+        self: &Arc<Self>,
         session: &str,
         input: &Value,
         trust: Trust,
         cancel: &CancelToken,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<HabitElsewhere, String> {
         let now = self.clock.now_ms();
-        let (targets, mut failures) = {
+        let cancels = input["status"] == "cancelled";
+        let yet = |reads: bool| {
+            if cancels && reads {
+                "it cancels the habit by itself once it reads this copy's notes, and may run it until then"
+            } else {
+                "it may go by the old status until the changed file reaches it; to be sure, repeat \
+                 the same `tune_habit` later"
+            }
+        };
+        let (targets, mut to_confirm, mut failures) = {
             let state = lock(&self.state);
-            let mut targets = Vec::new();
-            let mut failures = state
+            let (mut targets, mut failures) = (Vec::new(), Vec::new());
+            let mut to_confirm: Vec<_> = state
                 .cant_tell(now)
-                .map(|why| vec![format!("another copy can't be reached ({why})")])
-                .unwrap_or_default();
-
+                .map(|why| format!("another copy can't be reached ({why}): {}", yet(false)))
+                .into_iter()
+                .collect();
             for peer in state
                 .peers
                 .values()
                 .filter(|peer| now.saturating_sub(peer.moved_ms) < FORGOTTEN)
             {
+                let (name, reads) = (&peer.note.name, peer.note.takes_habit_cancels);
                 if !peer.alive(now) {
-                    failures.push(format!(
-                        "{} can't be reached and may still run this habit",
-                        peer.note.name
-                    ));
+                    to_confirm.push(format!("{name} can't be reached: {}", yet(reads)));
                 } else if !peer.note.takes_calls
                     || !peer.note.answers.as_ref().is_some_and(|answers| {
                         answers.iter().any(|tool| tool == For::TuneHabit.tool())
                     })
                 {
                     failures.push(format!(
-                        "{} can't receive habit changes from this Ouro; update it there",
-                        peer.note.name
+                        "{name} can't receive habit changes from this Ouro; update it there"
                     ));
                 } else {
-                    targets.push((peer.note.machine.clone(), peer.note.name.clone()));
+                    targets.push((peer.note.machine.clone(), name.clone(), reads));
                 }
             }
-            (targets, failures)
+            (targets, to_confirm, failures)
         };
+        if cancels {
+            // A copy that hears no other writes a note only now and then.
+            self.chat_news.store(true, Ordering::SeqCst);
+            self.kick();
+        }
 
-        let results = std::thread::scope(|scope| {
-            targets
-                .iter()
-                .map(|(machine, name)| {
-                    scope.spawn(move || {
-                        self.in_session_on(
-                            For::TuneHabit,
-                            (machine, name),
-                            "",
-                            session,
-                            trust,
-                            input,
-                            cancel,
-                        )
-                    })
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-                .zip(targets.iter())
-                .map(|(call, (_, name))| (name.clone(), call.join()))
-                .collect::<Vec<_>>()
-        });
-
-        let mut changed_on = Vec::new();
-        for (name, result) in results {
-            match result {
-                Ok(Ok(result))
+        let mut answers = self.ask_each_to_tune(&targets, session, input, trust, cancel);
+        let mut on = Vec::new();
+        for (machine, name, reads) in targets {
+            match answers.remove(&machine) {
+                None => to_confirm.push(format!("{name} hasn't answered yet: {}", yet(reads))),
+                Some(Ok(result))
                     if input["status"] == "paused"
                         && result["status"] == "paused"
                         && result[crate::heart::schedule_tools::HABIT_STATUS_REVISION]
@@ -869,7 +873,7 @@ impl Copies {
                         "{name} did not confirm this pause's reason and end"
                     ));
                 }
-                Ok(Ok(result))
+                Some(Ok(result))
                     if result["status"]
                         .as_str()
                         .zip(input["status"].as_str())
@@ -877,27 +881,78 @@ impl Copies {
                             actual.eq_ignore_ascii_case(requested)
                         }) =>
                 {
-                    changed_on.push(name)
+                    on.push(name)
                 }
-                Ok(Ok(result)) => failures.push(format!(
+                Some(Ok(result)) => failures.push(format!(
                     "{name} retained status `{}` instead of `{}`",
                     result["status"].as_str().unwrap_or("unknown"),
                     input["status"].as_str().unwrap_or("requested")
                 )),
-                Ok(Err(error)) => failures.push(format!("{name}: {}", error.why)),
-                Err(_) => failures.push(format!("{name} did not finish the habit change")),
+                Some(Err(error)) if error.said => failures.push(error.why),
+                Some(Err(error)) => to_confirm.push(format!("{}: {}", error.why, yet(reads))),
             }
         }
         if failures.is_empty() {
-            Ok(changed_on)
-        } else {
-            Err(format!(
-                "This copy's habit status changed, but not every other copy confirmed it: {}. \
-                 A copy that didn't confirm may still run the habit; retry the same `tune_habit` \
-                 status on each named copy.",
-                failures.join("; ")
-            ))
+            return Ok(HabitElsewhere { on, to_confirm });
         }
+        let mut said = format!(
+            "This copy's habit status changed, but not every other copy took it: {}. \
+             A copy named here may go by the old status; once that is settled, repeat the same \
+             `tune_habit`.",
+            failures.join("; ")
+        );
+        if !to_confirm.is_empty() {
+            said.push_str(&format!(" Still to confirm: {}.", to_confirm.join("; ")));
+        }
+        Err(said)
+    }
+
+    /// What each of `targets` says to `tune_habit`, by machine, without those that haven't said in
+    /// time. Each is asked on a thread of its own, which goes on after that until [`Self::ask`]
+    /// gives up, so a slow copy still gets it.
+    fn ask_each_to_tune(
+        self: &Arc<Self>,
+        targets: &[(String, String, bool)],
+        session: &str,
+        input: &Value,
+        trust: Trust,
+        cancel: &CancelToken,
+    ) -> BTreeMap<String, Result<Value, NotThere>> {
+        let limit = Duration::from_millis(WAIT) + GIT_LIMIT;
+        let _within = cancel.within(limit, Alive::WaitingFor("another machine"));
+        let (from, began) = (self.clock.now_ms(), std::time::Instant::now());
+        let (tell, hear) = std::sync::mpsc::channel();
+        for (machine, name, _) in targets {
+            let (copies, tell) = (Arc::clone(self), tell.clone());
+            let (machine, name) = (machine.clone(), name.clone());
+            let (session, input) = (session.to_string(), input.clone());
+            let ask = move || {
+                let to = (machine.as_str(), name.as_str());
+                // The turn may end first, and its cancel doesn't take the change back.
+                let own = CancelToken::new();
+                let said =
+                    copies.in_session_on(For::TuneHabit, to, "", &session, trust, &input, &own);
+                let _ = tell.send((machine, said));
+            };
+            // One that can't be asked counts as one that hasn't answered.
+            let _ = std::thread::Builder::new()
+                .name("ouro-tune".into())
+                .spawn(ask);
+        }
+        drop(tell);
+        let mut answers = BTreeMap::new();
+        while answers.len() < targets.len() && !self.ends(cancel) {
+            let late = self.clock.now_ms().saturating_sub(from) >= CONFIRMED_WITHIN
+                || self.waited(from, began);
+            match hear.recv_timeout(Duration::from_millis(if late { 0 } else { 100 })) {
+                Ok((machine, said)) => {
+                    answers.insert(machine, said);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !late => {}
+                Err(_) => break,
+            }
+        }
+        answers
     }
 
     /// The agent's other machines, and whether each can be asked about its sessions.

@@ -3148,9 +3148,10 @@ impl BackgroundScheduler {
                     continue;
                 }
                 run.owns_copy = true;
-                // Asking may have brought word that another copy just ran it.
+                // Asking may have brought word that another copy just ran it or cancelled it.
                 let due = arc.habit_due(&rec, now_ms).next_ms;
-                if due.is_none_or(|at| at > now_ms) {
+                if due.is_none_or(|at| at > now_ms) || !self.habit_unchanged_since_listed(arc, &rec)
+                {
                     continue;
                 }
                 given_up = copies.give_up_old_runs(&run_session).unwrap_or_else(|e| {
