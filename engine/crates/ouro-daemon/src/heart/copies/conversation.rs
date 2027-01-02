@@ -552,7 +552,7 @@ impl Copies {
         }
         let history = self.history(&t.chat, &t.chat, chats)?;
         let turn = resume::every_attempt(history.unwrap_or_default(), &t.key);
-        Ok(!turn.is_empty() && crate::send_calls(&turn).next().is_none())
+        Ok(!turn.is_empty() && crate::send_calls(&turn).all(|call| call.not_run))
     }
 
     /// What turn `t` may show of itself, if it can tell who was there and what went out.
