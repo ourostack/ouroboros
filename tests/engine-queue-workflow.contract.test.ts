@@ -289,7 +289,7 @@ describe("the slices of the engine's tests", () => {
 
   // A step that asks for a slice its system hasn't got never runs either. Windows shares these out to stay under ten minutes.
   it.each([
-    ["Format", [1], [1], [3]],
+    ["Format", [1], [1], [7]],
     ["Clippy", [1], [1], []],
     ["Test the examples in the documentation", [1], [], [2]],
     ["Run the default-trust shell in a disposable AppContainer", [], [], [2]],
@@ -301,6 +301,15 @@ describe("the slices of the engine's tests", () => {
     const found = ["ubuntu-latest", "macos-latest", "windows-latest"].map((os) =>
       Array.from({ length: slicesOf(os) }, (_, at) => at + 1).filter((slice) => runs({ os, slice })))
     expect(found).toEqual(where)
+  })
+
+  // That test has a target folder of its own, which only the job that runs it fills.
+  it("save main's cache from the one that opens databases at once", () => {
+    const condition = (step: string) => match(new RegExp(`\\n {6}- name: ${step}\\n {8}if: (.*)\\n`))
+    const slice = condition("Concurrent database opening with native locks and no disk syncs")
+    for (const step of ["Leave out of the cache what no run can use", "Save main's cargo cache"]) {
+      expect(condition(step)).toBe(`github.ref == 'refs/heads/main' && ${slice} && steps.cargo.outputs.cache-hit != 'true'`)
+    }
   })
 
   it("are dealt out by the numbers the jobs have", () => {
