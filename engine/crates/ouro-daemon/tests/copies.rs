@@ -14374,6 +14374,50 @@ mod reading {
     }
 
     #[test]
+    fn the_other_machine_keeps_a_chat_from_whom_it_is_kept_from() {
+        use crate::one_being::{impressions, limit, write};
+        let (w, first, second, teams) = teams_on_the_first();
+        let up = [&first, &second];
+        book_club(&w, &teams, &up);
+        let mut kept = limit("pia", "asker", "don't tell Pia about the party", None);
+        kept["evidence"] = json!([{"room": "teams:a:chat", "at": "2026-01-01T00:00:00.000Z"}]);
+        kept["secret"] = json!(true);
+        let pia = json!({"id": "pia", "name": "Pia", "trustLevel": "family",
+            "externalIds": [{"provider": "imessage", "externalId": "+15550177"}]});
+        for machine in ["mini", "studio"] {
+            let root = w.root(machine);
+            write(&root, "friends/pia.json", &pia.to_string());
+            impressions(&root, "a", json!([kept]));
+        }
+        let call_in = |chat: &str, tool: &'static str, input: Value| {
+            let daemon = Arc::clone(&second.daemon);
+            let chat = chat.to_string();
+            let read = std::thread::spawn(move || tool_in(&chat, &daemon, tool, &input));
+            until_sent(&w, &up, read)
+        };
+        let peek_in =
+            |chat: &str, session: &str| call_in(chat, "peek_session", json!({"session": session}));
+        for session in ["teams:a:chat", "teams group \"Book club\""] {
+            let out = peek_in("imessage:+15550199", session).unwrap();
+            assert!(texts(&out).contains("question one"), "{out}");
+            let why = peek_in("imessage:+15550177", session).unwrap_err();
+            let none = peek_in("imessage:+15550177", "teams:z:chat").unwrap_err();
+            assert_eq!(why, none.replace("teams:z:chat", session));
+        }
+        let task = json!({"id": "hall-key", "title": "Ring the hall", "prompt": "Ask for the key",
+            "schedule": "2030-01-01T09:00:00Z", "next_run_ms": 1_893_488_400_000_u64,
+            "last_run_ms": null, "enabled": true, "one_shot": true, "trust": "family",
+            "created_by_session": "teams:a:chat", "status": "active"});
+        let task = serde_json::from_value(task).unwrap();
+        first.store.create_scheduled_task(&task).unwrap();
+        let list_in = |chat: &str| call_in(chat, "list_scheduled_tasks", json!({"id": "hall-key"}));
+        let out = list_in("imessage:+15550199").unwrap();
+        assert!(out.to_string().contains("Ring the hall"), "{out}");
+        let why = list_in("imessage:+15550177").unwrap_err();
+        assert!(why.contains("no scheduled task"), "{why}");
+    }
+
+    #[test]
     fn a_folder_opens_only_on_the_machine_that_has_the_chat() {
         let (w, first, second, teams) = teams_on_the_first();
         book_club(&w, &teams, &[&first, &second]);

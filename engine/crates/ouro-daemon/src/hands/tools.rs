@@ -41,7 +41,7 @@ use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::moments;
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part, told_by};
 use crate::proprioception::receipts;
-use crate::proprioception::shown::Shown;
+use crate::proprioception::shown::{READ_BY, Shown};
 use crate::proprioception::steering::Steering;
 use crate::resume::Found as Before;
 use crate::sense_bridge::voice_note_transcriber;
@@ -333,8 +333,10 @@ fn open_message(
     store: &ArcStore,
     id: &str,
     session: Option<&str>,
+    may: &Shown,
 ) -> Result<(ouro_arc::Moment, bool), String> {
     let mut named = store.open_moments(id, session).map_err(|e| e.to_string())?;
+    named.retain(|(m, _)| may.moment(store, m));
     match named.len() {
         1 => Ok(named.remove(0)),
         0 => Err(no_message(id)),
@@ -578,11 +580,14 @@ impl DaemonTools {
         let on = on.as_ref().and_then(Value::as_str).map(str::trim);
         let on = on.filter(|on| !on.is_empty());
         let (from, trust) = (&ctx.session_id, ctx.trust);
+        let may = self.shown_to(ctx);
+        let read_by = may.read_by().map_or(Value::Null, |who| json!(who));
+        input[READ_BY] = read_by.clone();
         let unread = || {
             let why = "what another of your machines says can't be read here".to_string();
             copies.misses_a_note().then_some(why)
         };
-        let look = json!({"session": asked, "limit": 1});
+        let look = json!({"session": asked, "limit": 1, READ_BY: read_by});
         if let Ok((id, _)) = &found
             && tool == For::SteerSession
             && on.is_none()
@@ -800,7 +805,8 @@ impl DaemonTools {
             .as_ref()
             .ok_or_else(|| harness_gap("the store is not open"))?;
         let labels = Labels::new(store, &self.bundle_root);
-        let found = labels.resolve(session, &ctx.session_id, &self.running());
+        let may = self.shown_to(ctx);
+        let found = labels.resolve(session, &ctx.session_id, &self.running(), &may);
         // With `on`, it may be another machine's of the same id.
         if input["on"].is_null() && matches!(&found, Ok((id, _)) if *id == ctx.session_id) {
             return Err("that is this session: act on it here".into());
@@ -1204,7 +1210,8 @@ impl DaemonTools {
             true => ouro_hands::chat_of(Some(store), ctx),
             _ => {
                 let asked = required_str(input, "chat")?;
-                let (id, same_name) = labels.resolve(asked, &ctx.session_id, &self.running())?;
+                let (from, may) = (&ctx.session_id, self.shown_to(ctx));
+                let (id, same_name) = labels.resolve(asked, from, &self.running(), &may)?;
                 // `resolve` also takes part of an id, which is too little to open a folder on.
                 if !labels.is_called(&id, asked) {
                     return Err(format!(
@@ -1337,14 +1344,6 @@ impl DaemonTools {
         running.retain(|turn| may.session(store, &turn.session_id));
         let asked = input["session"].as_str().map(str::trim);
         let asked = asked.filter(|s| !s.is_empty());
-        // What a session with nothing to show answers.
-        let nothing = |session: &str| {
-            let mut out = json!({"newest_first": [], "session": session});
-            if let Some(said) = may.always_said() {
-                out["kept_from"] = json!(said);
-            }
-            Ok(out.to_string())
-        };
         if asked.is_none()
             && blank_field(&input["message"])
             && let Some(on) = input["on"].as_str().map(str::trim)
@@ -1358,19 +1357,18 @@ impl DaemonTools {
         let (mut session, mut others, mut out_of_date) = Default::default();
         let (mut last_active, mut also_on) = (None, Vec::new());
         if let Some(asked) = asked {
-            let found = labels.resolve(asked, &ctx.session_id, &running);
-            let named = found.as_ref().map_or(asked, |(id, _)| id);
-            if !may.session(store, named) {
-                return nothing(named);
-            }
+            let found = labels.resolve(asked, &ctx.session_id, &running, &may);
+            let none = found.as_ref().err().cloned();
             match self.find_session(For::PeekSession, asked, found, call, ctx, cancel)? {
                 Found::There(mut out) => {
                     if let Some(there) = out["session"].as_str()
                         && !may.session(store, there)
                     {
-                        return nothing(there);
+                        return Err(
+                            none.unwrap_or_else(|| format!("no session is called `{asked}`"))
+                        );
                     }
-                    // That machine doesn't know who reads this chat.
+                    // An older build there doesn't say it.
                     if let Some(said) = may.always_said() {
                         out["kept_from"] = json!(said);
                     }
@@ -1398,9 +1396,10 @@ impl DaemonTools {
             if let Ok(at) = ouro_arc::parse_iso8601_utc_ms(raw) {
                 return Ok(Some(Mark::at(at)));
             }
-            let named = store
+            let mut named = store
                 .moments_named(raw, session.as_deref())
                 .map_err(|e| e.to_string())?;
+            named.retain(|m| may.moment(store, m));
             match &named[..] {
                 [m] => Ok(Some(Mark {
                     at_ms: m.at_ms,
@@ -1434,13 +1433,7 @@ impl DaemonTools {
             other => return Err(format!("`message` must be a string, not {other}")),
         };
         let mut moments = match one {
-            Some(id) => {
-                let opened = open_message(store, id, session.as_deref())?;
-                if !may.moment(store, &opened.0) {
-                    return Err(no_message(id));
-                }
-                vec![opened]
-            }
+            Some(id) => vec![open_message(store, id, session.as_deref(), &may)?],
             None => {
                 let (since, until) = (mark("since")?, mark("until")?);
                 let wanted = limit.saturating_add(1);

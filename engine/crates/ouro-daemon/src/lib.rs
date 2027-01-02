@@ -4398,6 +4398,12 @@ impl Daemon {
         } else {
             &call.session
         };
+        // Nobody here has seen that chat, so what isn't said of it stays unknown.
+        let mut input = call.input.clone();
+        let read_by =
+            (input.as_object_mut()).and_then(|i| i.remove(proprioception::shown::READ_BY));
+        let read_by = read_by.and_then(|who| serde_json::from_value::<Vec<String>>(who).ok());
+        self.steering.note_read_by(session, read_by);
         let ctx = ToolContext {
             bundle_id: self.bundle().agent.name.clone(),
             session_id: session.into(),
@@ -4409,7 +4415,7 @@ impl Daemon {
         let made = ouro_core::ToolCall {
             id: call.id.clone(),
             name: call.tool.tool().into(),
-            input: call.input.clone(),
+            input,
         };
         let state = self.ensure_state().map_err(|e| e.to_string())?;
         let out = state.base_tools.execute(&made, &ctx);
@@ -8024,6 +8030,8 @@ impl Daemon {
         let friend_id = (req.friend_id.as_deref().map(str::trim)).filter(|s| !s.is_empty());
         self.steering
             .note_readers(session, friend_id, req.group.as_ref());
+        // Whoever read it last, when this turn doesn't say.
+        let (friend, group) = self.steering.readers(session);
         proprioception::now_board::View {
             arc,
             copies: self.copies(),
@@ -8037,8 +8045,8 @@ impl Daemon {
                 arc,
                 self.bundle().root(),
                 session,
-                friend_id,
-                req.group.as_ref(),
+                friend.as_deref(),
+                group.as_ref(),
                 self.clock.now_ms(),
             ),
             hours: self.bundle().agent.context.now_board_hours,
@@ -10830,6 +10838,9 @@ impl Daemon {
         self.refresh_bundle();
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
+        if req.friend_id.is_none() && req.group.is_none() {
+            self.steering.note_a_reader(&req.session);
+        }
         // ACP deliberately declines an unanswered call with an already-cancelled
         // token so durable resume records the skipped result without running tools.
         #[cfg(windows)]

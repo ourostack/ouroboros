@@ -13,7 +13,7 @@ use crate::heart::scheduler::{
     habit_cancelled, manual_habit_trust, resolve_task_trust, will_run_as_guest,
 };
 use crate::heart::{asks, monitors};
-use crate::proprioception::shown::Shown;
+use crate::proprioception::shown::{READ_BY, Shown};
 use crate::proprioception::steering::Steering;
 use crate::senses::events::Coverage;
 use ouro_arc::{
@@ -655,11 +655,20 @@ impl ScheduleTools {
             .list_scheduled_tasks()
             .map_err(|e| e.to_string())?;
         all_tasks.retain(|task| self.is_shown(task, ctx));
-        if let Some(root) = &self.bundle_root {
-            let steering = self.steering.as_deref();
-            let may = Shown::to_call(&self.store, root, steering, ctx, now_ms);
-            all_tasks.retain(|task| may.task(&self.store, &task.id));
-        }
+        let may = self
+            .bundle_root
+            .as_ref()
+            .map_or_else(Shown::default, |root| {
+                Shown::to_call(&self.store, root, self.steering.as_deref(), ctx, now_ms)
+            });
+        let mut held = std::collections::HashSet::new();
+        all_tasks.retain(|task| {
+            let shown = may.task(&self.store, task);
+            if !shown {
+                held.insert(task.id.clone());
+            }
+            shown
+        });
         all_tasks.retain(|task| hand_off::is_shown(task, ctx.trust));
         all_tasks.retain(|task| !habit_pause::awaiting_file(task));
         let woken = hand_off::woken(&self.store, &all_tasks).map_err(|e| e.to_string())?;
@@ -670,7 +679,7 @@ impl ScheduleTools {
         // A watch another machine made since is known only from its notes.
         let copies = self.copies.get().filter(|_| !ctx.trust.is_guest());
         let mut unknown_here = copies.map_or_else(Vec::new, |c| c.watches_elsewhere());
-        unknown_here.retain(|(id, ..)| all_tasks.iter().all(|t| t.id != *id));
+        unknown_here.retain(|(id, ..)| !held.contains(id) && all_tasks.iter().all(|t| t.id != *id));
         // An older build there sends them whole.
         for (_, title, _) in &mut unknown_here {
             *title = ouro_core::redact::hide_link_keys(title);
@@ -888,7 +897,9 @@ impl ScheduleTools {
 
         let mut habit_records = self.store.list(KIND_HABITS).map_err(|e| e.to_string())?;
         // They are the agent's own, and say what it did in them.
-        habit_records.retain(|_| !ctx.trust.is_guest());
+        habit_records.retain(|habit| {
+            !ctx.trust.is_guest() && may.session(&self.store, &format!("habit:{}", habit.id))
+        });
         let mut habits = Vec::new();
         for rec in habit_records {
             if asked.is_some_and(|id| id != rec.id) {
@@ -952,11 +963,18 @@ impl ScheduleTools {
                 return Ok(self.scrub(&json!({"now_ms": now_ms, "habits": [habit]})));
             }
             let none = format!("no scheduled task or habit `{id}` found");
+            let is_held = held.contains(id) || !may.session(&self.store, &format!("habit:{id}"));
             let Some(copies) = others(&self.copies, &call.id, ctx) else {
                 return Err(none);
             };
-            let (tool, from, whole) = (For::ListScheduledTasks, &ctx.session_id, json!({"id": id}));
+            let (tool, from) = (For::ListScheduledTasks, &ctx.session_id);
+            let mut whole = json!({"id": id});
+            if let Some(who) = may.read_by() {
+                whole[READ_BY] = json!(who);
+            }
             let why = match copies.ask_elsewhere(tool, from, ctx.trust, &whole, cancel) {
+                // An older build there doesn't know who reads this.
+                Ok(_) if is_held => return Err(none),
                 Ok((on, said)) => {
                     let mut said: Value = serde_json::from_str(&said).map_err(|e| e.to_string())?;
                     said["on"] = json!(on);
