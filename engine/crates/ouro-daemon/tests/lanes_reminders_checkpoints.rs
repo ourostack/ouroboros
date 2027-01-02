@@ -270,6 +270,14 @@ impl Connector for DuplexConnector {
 struct CaptureHandler(Mutex<Vec<OutboundParams>>);
 
 impl SenseHandler for CaptureHandler {
+    fn reaction(&self, _: ouro_sense_sdk::ReactionParams) -> Result<DeliveryReceipt, RpcError> {
+        Ok(DeliveryReceipt {
+            external_message_id: "tapback".into(),
+            delivered_at: 1_000,
+            other_message_ids: vec![],
+        })
+    }
+
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let mut sent = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         sent.push(p);
@@ -307,7 +315,14 @@ impl TeamsSense {
         let (_path, token) = ensure_sense_token(root, "teams").unwrap();
         let handler = Arc::new(CaptureHandler::default());
         let client = SenseClient::start(
-            ClientConfig::new("teams", token.trim(), Capabilities::default()),
+            ClientConfig::new(
+                "teams",
+                token.trim(),
+                Capabilities {
+                    reactions: true,
+                    ..Capabilities::default()
+                },
+            ),
             Arc::new(DuplexConnector(host.clone())),
             Arc::clone(&handler) as Arc<dyn SenseHandler>,
             Arc::new(NullSink),
@@ -932,11 +947,18 @@ fn a_reminder_completes_once_its_send_message_receipt_is_recorded() {
     store
         .create_scheduled_task(&reminder("rem-send", t0))
         .unwrap();
-    // Attempt 1 only talks about it; attempt 2 sends it, then wraps up.
+    // A confirmed reaction in the right chat is not the reminder.
     let model = ScriptedModel::new(|step, _| {
         Ok(match step {
-            0 => say("I'll remind them."),
-            1 => send_reminder("call-send-1"),
+            0 => call(
+                "tap",
+                "send_message",
+                json!({
+                    "sense":"teams", "conversation_id":"conv-owner", "react":"heart", "react_to":"photo"
+                }),
+            ),
+            1 => say("I'll remind them."),
+            2 => send_reminder("call-send-1"),
             _ => say("Sent the stretch reminder."),
         })
     });
@@ -949,6 +971,22 @@ fn a_reminder_completes_once_its_send_message_receipt_is_recorded() {
 
     let first = scheduler.tick();
     assert_eq!(first.tasks_ran, ["rem-send"]);
+    let requests = model.requests();
+    let ContentBlock::ToolResult {
+        content,
+        is_error: false,
+        ..
+    } = &requests[1].messages.last().unwrap().content[0]
+    else {
+        panic!("missing tapback receipt")
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(content).unwrap()["reacted"],
+        true
+    );
+    let receipt = store.latest_habit_receipt("rem-send").unwrap().unwrap();
+    println!("send_message: {content}; reminder: {}", receipt.outcome);
+    assert_eq!(receipt.outcome, "undelivered");
     assert!(sense.sent().is_empty());
     assert_eq!(task().status, "active");
 
@@ -979,7 +1017,7 @@ fn a_reminder_completes_once_its_send_message_receipt_is_recorded() {
 
     clock.advance(24 * 3_600_000);
     assert!(scheduler.tick().tasks_ran.is_empty());
-    assert_eq!(model.count(), 3);
+    assert_eq!(model.count(), 4);
     assert_eq!(sense.sent().len(), 1);
     sense.close(&daemon);
 }

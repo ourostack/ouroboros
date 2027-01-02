@@ -772,7 +772,20 @@ pub(crate) fn find_with(
                 _ => None,
             };
             results.push(match receipt {
-                Some(receipt) => ContentBlock::tool_result(id, receipt, false),
+                Some(receipt) => {
+                    let failed = name == "send_message"
+                        && matches!(tools::tapback(input), Ok(Some(_)))
+                        && serde_json::from_str::<serde_json::Value>(&receipt)
+                            .is_ok_and(|receipt| receipt["text_error"].is_string()
+                                || !ouro_core::waiting::sends_message(input) && receipt["reacted"] == false);
+                    ContentBlock::tool_result(id, receipt, failed)
+                }
+                None if name == "send_message"
+                    && !ouro_core::waiting::sends_message(input)
+                    && matches!(tools::tapback(input), Ok(Some(_))) =>
+                {
+                    ContentBlock::tool_result(id, tools::TAPBACK_UNCONFIRMED, true)
+                }
                 None if name == ouro_core::effort::SET_EFFORT => {
                     known = false;
                     let why = "interrupted: your effort didn't change. Call it again if you still want it to.";

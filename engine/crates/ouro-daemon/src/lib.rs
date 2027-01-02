@@ -4406,10 +4406,19 @@ impl Daemon {
             subagent_depth: 0,
             action_key: Some(call.id.clone()),
         };
+        let mut input = call.input.clone();
+        if call.tool == heart::copies::For::SendMessage
+            && matches!(crate::hands::tools::tapback(&input), Ok(Some(_)))
+        {
+            input["forwarded_send_key"] = json!(call.key());
+        }
+        if call.keep_back {
+            input[crate::hands::tools::KEEP_BACK] = json!(true);
+        }
         let made = ouro_core::ToolCall {
             id: call.id.clone(),
             name: call.tool.tool().into(),
-            input: call.input.clone(),
+            input,
         };
         let state = self.ensure_state().map_err(|e| e.to_string())?;
         let out = state.base_tools.execute(&made, &ctx);
@@ -13932,7 +13941,7 @@ mod waiting_tests {
     fn a_recovered_caption_only_receipt_keeps_the_warning_and_counts_no_files_in_chat() {
         let input = json!({"sense":"a2a","conversation_id":"chat-1","text":"Hi","attachments":["private.png"]});
         let receipt = json!({"external_message_id":"a2a-text-only:relay:key","delivered_at":42});
-        let answer = crate::hands::tools::said_receipt(&input, &receipt);
+        let answer = crate::hands::tools::said_receipt(&input, &receipt).to_string();
         let replay: Value = serde_json::from_str(&answer).unwrap();
         assert_eq!(replay["attachments"], json!([]));
         assert!(

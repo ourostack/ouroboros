@@ -14,8 +14,9 @@
 
 use super::*;
 use crate::hands::tools::{
-    destination, is_same_message, key_is_of, phone_key, phoned_by, replayed_elsewhere,
-    said_receipt, says_the_same, sent_key,
+    ALREADY_HANDED, TAPBACK_UNCONFIRMED, Tapback, Tried, destination, handed_over, is_same_message,
+    key_is_of, phone_key, phoned_by, replayed_elsewhere, said_receipt, says_the_same, sent_key,
+    tapback, text_receipt, text_was_handed, unconfirmed_text,
 };
 use crate::heart::monitors::ANOTHER_MACHINE;
 use crate::heart::scheduler::is_occurrence;
@@ -87,9 +88,16 @@ pub struct Call {
     at_ms: u64,
     /// When it was last left for the other machine.
     left_ms: u64,
+    /// Its tapback may already be on, so only its text goes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_back: bool,
 }
 
 impl Call {
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
     fn request_ref(&self) -> String {
         format!("{CALLS}{}/{}", self.to, self.id)
     }
@@ -188,6 +196,8 @@ pub enum For {
     ReadChat,
     ListScheduledTasks,
     SentMessageStatus,
+    /// Looks up a previous tapback on its executor. Never a request to send.
+    TapbackReceipt,
     /// No tool: [`texts`] answers it.
     TakeText,
     /// No tool: the host asks who is in a chat ([`crate::hands::contacts`]).
@@ -207,6 +217,7 @@ impl For {
             Self::ReadChat => "read_chat",
             Self::ListScheduledTasks => "list_scheduled_tasks",
             Self::SentMessageStatus => "sent_message_status",
+            Self::TapbackReceipt => "tapback_receipt",
             Self::TakeText => "take_text",
             Self::ContactCards => "contact_cards",
         }
@@ -262,7 +273,7 @@ impl For {
         }
     }
 
-    fn blocked(self, why: String) -> NoReceipt {
+    pub(crate) fn blocked(self, why: String) -> NoReceipt {
         let check = match self {
             Self::VoiceCall => "check before calling again",
             Self::TuneHabit => "retry the same `tune_habit` status there",
@@ -428,10 +439,29 @@ pub(crate) fn is_abroad(session: &str) -> bool {
 }
 
 /// The same whichever machine asks, even after a different one takes over the turn.
-fn call_id(session: &str, key: &str) -> String {
+pub(crate) fn dispatch_id(session: &str, key: &str) -> String {
     let id = Sha256::digest(format!("{session}\n{key}"));
     id[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
+
+fn is_tapback_send(key: &str, input: &Value) -> bool {
+    !matches!(tapback(input), Ok(None))
+        || (key.starts_with("tool:send_message:") || key.starts_with("tool:react:"))
+            && key.ends_with(Tapback::KEY_SUFFIX)
+}
+
+/// What became of a call with a tapback when another machine started the turn first.
+pub(crate) enum Takeover {
+    /// None did.
+    Ours,
+    /// It says what came of the call, or why it can't tell whether the text went.
+    Did(Result<String, String>),
+    /// It has no record of the call, or can't be asked.
+    Unknown,
+}
+
+/// A machine's answer when it has no record of the call it was asked about.
+const NO_RECORD: &str = "null";
 
 /// Why there is no receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1043,7 +1073,7 @@ impl Copies {
                     Some(false) => Some(false),
                     known => key_is_of(key, input).or(known),
                 },
-                said_receipt(input, receipt),
+                said_receipt(input, receipt).to_string(),
             ),
             (For::SendMessage, SENT_ELSEWHERE) => {
                 // Its digest is the receipt's own, which names the chat but not the words: those
@@ -1063,7 +1093,10 @@ impl Copies {
                         _ => json!(first),
                     };
                 }
-                (of.filter(|of| !of).or(same), replayed_elsewhere(said))
+                (
+                    of.filter(|of| !of).or(same),
+                    replayed_elsewhere(said).to_string(),
+                )
             }
             (For::VoiceCall, "voice_call") => {
                 let digest = Sha256::digest(phoned_by(input));
@@ -1120,7 +1153,7 @@ impl Copies {
         key: &str,
         input: &Value,
     ) -> Result<Option<String>, String> {
-        let id = call_id(session, key);
+        let id = dispatch_id(session, key);
         let Some(derived) = sent_key(&abroad(session), &id, input) else {
             // A phone call names a number and no chat.
             let phoned = phone_key(&abroad(session), &id, input);
@@ -1148,25 +1181,39 @@ impl Copies {
         key: &str,
         input: &Value,
         files: &[OutboundMedia],
+        keep_back: bool,
         cancel: &CancelToken,
     ) -> Result<String, NoReceipt> {
         let going_up = FILES_LIMIT * u32::from(!files.is_empty());
         let limit = going_up + Duration::from_millis(WAIT) + GIT_LIMIT;
         let _within = cancel.within(limit, Alive::WaitingFor("another machine"));
-        if let Some(receipt) = self
-            .before_handoff(tool, key, input)
-            .map_err(|why| tool.blocked(why))?
-        {
-            return Ok(receipt);
-        }
-        if let Some(receipt) = self
-            .as_receiver(session, key, input)
-            .map_err(|why| tool.blocked(why))?
-        {
-            self.settle_own(key, &receipt);
-            return Ok(receipt);
+        let reacting = tool == For::SendMessage && is_tapback_send(key, input);
+        if reacting {
+            if let Some(receipt) = self
+                .previous_tapback(session, key, input)
+                .map_err(|why| tool.blocked(why))?
+            {
+                return Ok(receipt);
+            }
+        } else {
+            if let Some(receipt) = self
+                .before_handoff(tool, key, input)
+                .map_err(|why| tool.blocked(why))?
+            {
+                return Ok(receipt);
+            }
+            if let Some(receipt) = self
+                .as_receiver(session, key, input)
+                .map_err(|why| tool.blocked(why))?
+            {
+                self.settle_own(key, &receipt);
+                return Ok(receipt);
+            }
         }
         let previous = |key: &str| {
+            if tool == For::SendMessage && is_tapback_send(key, input) {
+                return self.previous_tapback(session, key, input);
+            }
             let prior = self.before_handoff(tool, key, input)?;
             prior.map_or_else(|| self.as_receiver(session, key, input), |r| Ok(Some(r)))
         };
@@ -1199,7 +1246,7 @@ impl Copies {
             // A turn resumed here can have left its call from another machine.
             let earlier = asked
                 || !matches!(
-                    self.left_before(&call_id(session, key), false, cancel),
+                    self.left_before(&dispatch_id(session, key), false, cancel),
                     Ok(None)
                 );
             return Err(if earlier {
@@ -1212,8 +1259,9 @@ impl Copies {
         let mut call = match waiting {
             Some(call) => call,
             None => {
-                let (call, left_before) =
+                let (mut call, left_before) =
                     self.new_call(tool, sense, session, trust, key, input, now, cancel)?;
+                call.keep_back = keep_back;
                 asked = left_before;
                 let not_saved = |why: String| {
                     if asked {
@@ -1230,6 +1278,7 @@ impl Copies {
             }
         };
         call.trust = call.trust.min(trust);
+        call.keep_back |= keep_back;
         // An earlier try may have left them.
         let at = format!("{FILES}{}/{}", call.to, call.id);
         let there = match files {
@@ -1518,6 +1567,7 @@ impl Copies {
             wake: None,
             at_ms: now,
             left_ms: now,
+            keep_back: false,
         };
         let mut end = self.ask(&mut call, cancel);
         // A build too old to hand files over answers in words.
@@ -1649,6 +1699,20 @@ impl Copies {
         if receipt["sense"] == "a2a" && first && receipt["via_machine"].is_null() {
             receipt["via_machine"] = json!(call.to);
         }
+        // A busy peer's queue is not a final receipt. Keep the call so an exact retry asks
+        // the same executor for its updated journal, without making another send.
+        if call.tool == For::SendMessage
+            && is_tapback_send(&call.key, &call.input)
+            && receipt["queued"] == true
+        {
+            if call.key != key {
+                receipt["receipt_of"] = json!(OF_AN_EARLIER);
+            }
+            if let Some(fields) = receipt.as_object_mut() {
+                fields.remove("via_machine");
+            }
+            return Ok(receipt.to_string());
+        }
         Ok(self.settle(call, key, receipt))
     }
 
@@ -1775,7 +1839,7 @@ impl Copies {
                 "session": session, "wake": wake, "key": key, "input": input, "at_ms": now,
             });
             self.store
-                .put_record(KIND_DOUBTS, &call_id(session, key), &doubt)
+                .put_record(KIND_DOUBTS, &dispatch_id(session, key), &doubt)
                 .map_err(|e| e.to_string())?;
         }
         found
@@ -1850,7 +1914,7 @@ impl Copies {
         left: Vec<(String, Option<Call>)>,
     ) -> Result<Option<Call>, String> {
         let (here, now) = (&self.place.machine, self.clock.now_ms());
-        let id = call_id(session, key);
+        let id = dispatch_id(session, key);
         let mut found = Vec::new();
         for (left_as, call) in left {
             let Some(mut call) = call else {
@@ -2010,7 +2074,7 @@ impl Copies {
         }
         // One taken back before its answer came is no longer among the calls.
         let withdrawn = match insist {
-            true => self.left_before(&call_id(session, key), true, cancel),
+            true => self.left_before(&dispatch_id(session, key), true, cancel),
             false => Ok(None),
         };
         Ok(withdrawn.map_err(unknown)?.is_some())
@@ -2096,6 +2160,80 @@ impl Copies {
         tool.undone(why)
     }
 
+    /// What the machine that started `turn` before this one says of its call under `key`. It is
+    /// asked for a receipt and never to send, for a second tapback could take the first one off.
+    pub(crate) fn tapback_on_takeover(
+        &self,
+        turn: &str,
+        ctx: &ouro_core::ToolContext,
+        key: &str,
+        input: &Value,
+        cancel: &CancelToken,
+    ) -> Takeover {
+        let state = lock(&self.state);
+        let started = |t: &RecentTurn| answers(&t.key) == answers(turn) && t.started_ms.is_some();
+        let mut before = state
+            .peers
+            .values()
+            .filter(|p| p.note.turns.iter().any(started));
+        let Some(peer) = before.next() else {
+            if !state.unread.is_empty() || state.misses_word(self.clock.now_ms()) {
+                return Takeover::Unknown;
+            }
+            // Turn lists are bounded. Their silence isn't proof that no earlier copy reacted.
+            let mut peers = Vec::new();
+            for peer in state.peers.values() {
+                if !peer.alive(self.clock.now_ms())
+                    || !peer.note.answers.as_ref().is_some_and(|tools| {
+                        tools.iter().any(|tool| tool == For::TapbackReceipt.tool())
+                    })
+                {
+                    return Takeover::Unknown;
+                }
+                peers.push((peer.note.machine.clone(), peer.note.name.clone()));
+            }
+            drop(state);
+            let query = json!({"key": key, "request": input});
+            for (machine, name) in peers {
+                match self.ask_once(
+                    For::TapbackReceipt,
+                    (&machine, &name),
+                    &ctx.session_id,
+                    ctx.trust,
+                    &query,
+                    cancel,
+                ) {
+                    End::Said(Ok(said)) if said == NO_RECORD => {}
+                    End::Said(said) => return Takeover::Did(said.map_err(|e| e.why)),
+                    _ => return Takeover::Unknown,
+                }
+            }
+            return Takeover::Ours;
+        };
+        let can_say = |tools: &Vec<String>| tools.iter().any(|t| t == For::TapbackReceipt.tool());
+        if before.next().is_some()
+            || !peer.alive(self.clock.now_ms())
+            || !peer.note.answers.as_ref().is_some_and(can_say)
+        {
+            return Takeover::Unknown;
+        }
+        let to = (peer.note.machine.clone(), peer.note.name.clone());
+        drop(state);
+        let query = json!({"key": key, "request": input});
+        match self.ask_once(
+            For::TapbackReceipt,
+            (&to.0, &to.1),
+            &ctx.session_id,
+            ctx.trust,
+            &query,
+            cancel,
+        ) {
+            End::Said(Ok(said)) if said == NO_RECORD => Takeover::Unknown,
+            End::Said(said) => Takeover::Did(said.map_err(|e| e.why)),
+            _ => Takeover::Unknown,
+        }
+    }
+
     /// The call to leave, and whether another machine had left it before.
     #[allow(clippy::too_many_arguments)]
     fn new_call(
@@ -2109,7 +2247,7 @@ impl Copies {
         now: u64,
         cancel: &CancelToken,
     ) -> Result<(Call, bool), NoReceipt> {
-        let id = call_id(session, key);
+        let id = dispatch_id(session, key);
         let has = self.who_has(tool, sense, has_files(input), now);
         let before = match self.left_before(&id, has.is_ok(), cancel) {
             Ok(before) => before,
@@ -2160,6 +2298,7 @@ impl Copies {
             wake: self.wake_of(session),
             at_ms: now,
             left_ms: now,
+            keep_back: false,
         };
         Ok((call, left_before))
     }
@@ -2335,6 +2474,12 @@ impl Copies {
             Err(format!("{} didn't get to this in time", self.place.name))
         } else if let Some(said) = made_before.clone() {
             said
+        } else if call.tool == For::TapbackReceipt {
+            let session = call.session.strip_suffix(" on another machine")?;
+            let (key, request) = (call.input["key"].as_str()?, &call.input["request"]);
+            self.tapback_here(session, &call.session, key, request)
+                .map_err(|why| For::SendMessage.blocked(why).why)
+                .map(|said| said.unwrap_or_else(|| NO_RECORD.into()))
         } else if call.tool == For::TakeText && (connected || call.input["words"].is_null()) {
             self.take_text(host.as_ref(), &call.from, &call.input)
         } else if call.tool != For::TakeText && (again || connected) {
@@ -2364,6 +2509,35 @@ impl Copies {
             let was_handed = host.as_ref()?.was_handed(sense, &key).ok()?;
             Some(!was_handed && self.store.send_never_left(&key).ok()?)
         };
+        let said = if said.is_err()
+            && call.tool == For::SendMessage
+            && !ouro_core::waiting::sends_message(&call.input)
+            && let Ok(Some(tap)) = tapback(&call.input)
+            && matches!(tap.tried(&self.store, &call.id), Ok(Some(Tried::Refused)))
+        {
+            let mut receipt = json!({
+                "sense": call.input["sense"],
+                "conversation_id": call.input["conversation_id"],
+            });
+            tap.note(
+                &mut receipt,
+                Err(ouro_sense_host::host::NO_REACTIONS.into()),
+            );
+            Ok(receipt.to_string())
+        } else {
+            said
+        };
+        let said = match said {
+            Err(why)
+                if call.tool == For::SendMessage
+                    && let Ok(Some(tap)) = tapback(&call.input)
+                    && serde_json::from_str::<Value>(&why)
+                        .is_ok_and(|receipt| receipt["text_error"].is_string()) =>
+            {
+                tap.recovered(&call.input, &why)
+            }
+            said => said,
+        };
         let said = said
             .and_then(|said| {
                 if call.tool == For::SendMessage
@@ -2389,6 +2563,23 @@ impl Copies {
                     };
                 }
                 let why = why.trim_end_matches('.');
+                if call.tool == For::SendMessage
+                    && !ouro_core::waiting::sends_message(&call.input)
+                    && let Ok(Some(tap)) = tapback(&call.input)
+                {
+                    return if made_before.is_none()
+                        && matches!(
+                            tap.tried(&self.store, &call.id),
+                            Ok(None | Some(Tried::Refused))
+                        ) {
+                        call.tool.undone(why)
+                    } else {
+                        NoReceipt {
+                            why: TAPBACK_UNCONFIRMED.into(),
+                            never_sent: false,
+                        }
+                    };
+                }
                 if untried() == Some(true) {
                     // Its sender takes it back, so the key still finds the message it was for.
                     call.tool.undone(why)
@@ -2423,6 +2614,114 @@ impl Copies {
         })
     }
 
+    /// What came of a call with a tapback that this machine made before, for a turn of its own or
+    /// for another machine. The text is settled as any message is, and the tapback by its own row.
+    pub(crate) fn previous_tapback(
+        &self,
+        session: &str,
+        key: &str,
+        input: &Value,
+    ) -> Result<Option<String>, String> {
+        // Such a key is always made from the whole call, so a different chat, message, tapback or
+        // words, or no tapback at all, never finds this call's receipt.
+        let own = key
+            .rsplit(':')
+            .nth(1)
+            .and_then(|id| sent_key(session, id, input));
+        let tap = tapback(input)?.filter(|_| own.as_deref() == Some(key));
+        let tap = tap.ok_or(FOR_ANOTHER)?;
+        let to = destination(input)?;
+        let dispatch = dispatch_id(session, key);
+        let tried = tap
+            .tried(&self.store, &dispatch)
+            .map_err(|e| e.to_string())?;
+        let message = ouro_core::waiting::sends_message(input);
+        let host = self.calls.daemon().and_then(|d| d.sense_host());
+        // The receipt names the chat itself, though the call may name its session.
+        let mut bare = input.clone();
+        bare["sense"] = json!(to.sense);
+        bare["conversation_id"] = json!(to.conversation_id);
+        // Made for another machine, it was journaled under that machine's session and this id.
+        let forwarded = sent_key(&abroad(session), &dispatch, input);
+        // A build from before tapbacks sent only the text, under the key of the text alone.
+        let mut words = bare.clone();
+        if let Some(words) = words.as_object_mut() {
+            words.remove("react");
+            words.remove("react_to");
+        }
+        let before = sent_key(&abroad(session), &dispatch, &words).filter(|_| message);
+        let made = [
+            (Some(key), &bare),
+            (forwarded.as_deref(), &bare),
+            (before.as_deref(), &words),
+        ];
+        for (made, asked) in made {
+            let Some(made) = made else { continue };
+            if message
+                && let Some(said) = text_receipt(&self.store, asked, &to, None, Some(made))
+                    .map_err(|e| e.to_string())?
+            {
+                return tap.recall(&bare, said.to_string(), tried).map(Some);
+            }
+            if message
+                && (host
+                    .as_ref()
+                    .map(|host| host.was_handed(to.sense, made))
+                    .transpose()
+                    .map_err(|e| e.to_string())?
+                    == Some(true)
+                    || text_was_handed(&self.store, session, made, &to)
+                        .map_err(|e| e.to_string())?
+                    || text_was_handed(&self.store, &abroad(session), made, &to)
+                        .map_err(|e| e.to_string())?)
+            {
+                let handed = handed_over(to.sense, to.conversation_id, ALREADY_HANDED);
+                return tap.recall(&bare, handed.to_string(), tried).map(Some);
+            }
+            if let Some(said) = self.before_handoff(For::SendMessage, made, asked)? {
+                return tap.recall(&bare, said, tried).map(Some);
+            }
+        }
+        match tried {
+            None => Ok(None),
+            Some(_) if message => {
+                let mut receipt = unconfirmed_text(&to);
+                tap.replay(&mut receipt, tried);
+                Ok(Some(receipt.to_string()))
+            }
+            Some(Tried::On | Tried::Refused) => {
+                let mut receipt = json!({"sense": to.sense, "conversation_id": to.conversation_id});
+                tap.replay(&mut receipt, tried);
+                Ok(Some(receipt.to_string()))
+            }
+            Some(Tried::Unsure) => Err("tapback unconfirmed".into()),
+        }
+    }
+
+    /// [`Self::previous_tapback`], for a machine that asks: it is no answer that this one asked a
+    /// third, which hasn't said. `from` is `session` as the third knows it.
+    fn tapback_here(
+        &self,
+        session: &str,
+        from: &str,
+        key: &str,
+        input: &Value,
+    ) -> Result<Option<String>, String> {
+        let said = self.previous_tapback(session, key, input)?;
+        if said.is_none() {
+            self.not_asked(from, key, input)?;
+        }
+        Ok(said)
+    }
+
+    /// Fails when another machine was asked to make the call and hasn't said what came of it.
+    fn not_asked(&self, session: &str, key: &str, input: &Value) -> Result<(), String> {
+        match self.unanswered(session, key, input)? {
+            Some(_) => Err("another machine was already asked".into()),
+            None => Ok(()),
+        }
+    }
+
     /// What came of `call` when this machine made it for a turn of its own, which the machine that
     /// asks has taken over since.
     fn made_before(
@@ -2434,7 +2733,17 @@ impl Copies {
         if call.tool.is_safe_again() {
             return None;
         }
+        if call.tool == For::SendMessage && is_tapback_send(&call.key, &call.input) {
+            let session = call
+                .session
+                .strip_suffix(" on another machine")
+                .unwrap_or(&call.session);
+            return self
+                .tapback_here(session, &call.session, &call.key, &call.input)
+                .transpose();
+        }
         if call.tool == For::SendMessage
+            && ouro_core::waiting::sends_message(&call.input)
             && host.is_some_and(|h| h.was_handed(sense, &call.key).unwrap_or(true))
         {
             return Some(Err(
@@ -2518,7 +2827,14 @@ impl Copies {
         }
         // An answer already read remains true if its waiter was cancelled meanwhile.
         let answers = given.as_ref()?.as_ref().ok()?;
-        let ours = |a: &Answer| a.id == call.id && (a.said.is_ok() || a.left_ms == call.left_ms);
+        let ours = |a: &Answer| {
+            let queued = call.tool == For::SendMessage
+                && is_tapback_send(&call.key, &call.input)
+                && a.said.as_ref().is_ok_and(|said| {
+                    serde_json::from_str::<Value>(said).is_ok_and(|r| r["queued"] == true)
+                });
+            a.id == call.id && (a.left_ms == call.left_ms || a.said.is_ok() && !queued)
+        };
         answers.iter().find(|a| ours(a)).map(|a| a.said.clone())
     }
 
@@ -2877,7 +3193,7 @@ mod tests {
         let input = json!({"sense":"teams","conversation_id":"test-chat","text":"synthetic"});
         let key = sent_key("cli:test", "local-id", &input).unwrap();
         Call {
-            id: call_id("cli:test", &key),
+            id: dispatch_id("cli:test", &key),
             tool: For::SendMessage,
             to: "there".into(),
             to_name: "there".into(),
@@ -2891,6 +3207,7 @@ mod tests {
             digest: None,
             at_ms: 10,
             left_ms: 10,
+            keep_back: false,
         }
     }
 
@@ -2938,6 +3255,7 @@ mod tests {
             key,
             input,
             &[],
+            false,
             &CancelToken::new(),
         )
     }
@@ -2989,7 +3307,7 @@ mod tests {
         assert!(send(&call.key).unwrap_err().why.contains("paused"));
         let mut alias = call.clone();
         alias.key = "same-words-new-key".into();
-        alias.id = call_id("cli:test", &alias.key);
+        alias.id = dispatch_id("cli:test", &alias.key);
         assert!(matches!(
             copy.made_before(None, "teams", &alias),
             Some(Err(_))
@@ -3088,7 +3406,7 @@ mod tests {
             delivered.to_string()
         );
         call.key = "another-call".into();
-        call.id = call_id("cli:test", &call.key);
+        call.id = dispatch_id("cli:test", &call.key);
         let handed = json!({"handed":true,"sense":"teams","conversation_id":"test-chat","note":"Don't resend it","via":"other"});
         copy.store
             .record_sent_elsewhere(&call.key, &handed, 12)
@@ -3129,7 +3447,7 @@ mod tests {
         for owner in [None, Some("third-copy")] {
             let key = sent_key("cli:test", owner.unwrap_or("first-copy"), &call.input).unwrap();
             call.key = key.clone();
-            call.id = call_id("cli:test", &key);
+            call.id = dispatch_id("cli:test", &key);
             let id = format!("relay:{key}");
             let mut receipt = json!({
                 "sense":"a2a", "conversation_id":"test-chat", "delivered":true, "message_id":id,
@@ -3210,7 +3528,7 @@ mod tests {
             };
             let mut call = message();
             (call.tool, call.key, call.input) = (tool, key_of("turn-1"), input.clone());
-            call.id = call_id("cli:test", &call.key);
+            call.id = dispatch_id("cli:test", &call.key);
             // It has its receipt, and the daemon stopped before it forgot the call.
             let receipt = json!({
                 "delivered": true, "sense": "teams", "conversation_id": "test-chat",
@@ -3224,8 +3542,17 @@ mod tests {
             first.store.set_flag("paused", true, 12).unwrap();
             let said = |copy: &Copies, key: &str| {
                 let (family, cancel) = (Trust::Family, CancelToken::new());
-                copy.send_through_another(tool, "cli:test", family, key, &input, &[], &cancel)
-                    .map(|said| serde_json::from_str::<Value>(&said).unwrap())
+                copy.send_through_another(
+                    tool,
+                    "cli:test",
+                    family,
+                    key,
+                    &input,
+                    &[],
+                    false,
+                    &cancel,
+                )
+                .map(|said| serde_json::from_str::<Value>(&said).unwrap())
             };
             let note = |said: &Value| said["receipt_of"].as_str().unwrap_or_default().to_string();
             for key in [&*key_of("turn-3"), "chosen"] {
@@ -3478,7 +3805,7 @@ mod tests {
         let mut call = message();
         (call.from, call.to) = ("studio".into(), to.into());
         call.session = abroad("teams:test");
-        call.id = call_id("teams:test", &call.key);
+        call.id = dispatch_id("teams:test", &call.key);
         call
     }
 

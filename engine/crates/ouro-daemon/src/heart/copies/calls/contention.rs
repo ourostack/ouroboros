@@ -90,6 +90,7 @@ impl Remote {
             wake: None,
             at_ms: 20,
             left_ms: 20,
+            keep_back: false,
         }
     }
 
