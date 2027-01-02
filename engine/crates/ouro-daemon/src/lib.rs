@@ -6181,11 +6181,12 @@ impl Daemon {
             let approvals = self.approvals_snapshot()?;
             part = "composed_ui.doctor";
             let doctor = self.doctor_with_status(Some(&status));
-            if let Some(stopped) = ouro_arc::ReadBudget::stopped() {
-                return Err(stopped.into());
-            }
+            // The doctor may have recorded a genuine error before a later read stopped.
             if let Some(error) = doctor["read_error"].as_str() {
                 return Err(DaemonError::ControlApi(error.into()));
+            }
+            if let Some(stopped) = ouro_arc::ReadBudget::stopped() {
+                return Err(stopped.into());
             }
             Ok(ViewSnapshot {
                 agent: self.bundle().agent.name.clone(),

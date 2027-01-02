@@ -417,6 +417,29 @@ fn composed_status_does_not_migrate_an_uninitialized_daemon_store() {
     server.shutdown();
 }
 
+fn hide_record_body(writer: &rusqlite::Connection, kind: &str) {
+    writer
+        .execute_batch(&format!(
+            "ALTER TABLE {kind} RENAME TO synthetic_projection_error;"
+        ))
+        .unwrap();
+    let columns = writer
+        .prepare("PRAGMA table_info(synthetic_projection_error)")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .map(|column| column.unwrap())
+        .filter(|column| column != "body")
+        .map(|column| format!("\"{}\"", column.replace('\"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writer
+        .execute_batch(&format!(
+            "CREATE VIEW {kind} AS SELECT {columns} FROM synthetic_projection_error"
+        ))
+        .unwrap();
+}
+
 #[test]
 fn a_genuine_projection_failure_keeps_measured_status_and_its_error() {
     for kind in [
@@ -430,26 +453,7 @@ fn a_genuine_projection_failure_keeps_measured_status_and_its_error() {
         store.put_record(kind, "synthetic", &json!({})).unwrap();
         drop(store);
         let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
-        writer
-            .execute_batch(&format!(
-                "ALTER TABLE {kind} RENAME TO synthetic_projection_error;"
-            ))
-            .unwrap();
-        let columns = writer
-            .prepare("PRAGMA table_info(synthetic_projection_error)")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(1))
-            .unwrap()
-            .map(|column| column.unwrap())
-            .filter(|column| column != "body")
-            .map(|column| format!("\"{}\"", column.replace('\"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(", ");
-        writer
-            .execute_batch(&format!(
-                "CREATE VIEW {kind} AS SELECT {columns} FROM synthetic_projection_error"
-            ))
-            .unwrap();
+        hide_record_body(&writer, kind);
         let daemon = Arc::new(Daemon::open(&root).unwrap());
         let before = daemon.status().unwrap();
         let mcp = build_mcp_server(DaemonMcpDriver::new(
@@ -535,13 +539,14 @@ fn read_with_pinned_wal(
 
 #[test]
 fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() {
-    for (kind, projection_only) in [
-        (ouro_arc::KIND_CARES, false),
-        (ouro_arc::KIND_OBLIGATIONS, false),
-        (ouro_arc::KIND_OBLIGATIONS, true),
-        ("runtime_blobs", true),
-        (ouro_arc::KIND_HABITS, true),
-        (ouro_arc::KIND_SCHEDULED_TASKS, true),
+    for (kind, projection_only, earlier_error) in [
+        (ouro_arc::KIND_CARES, false, false),
+        (ouro_arc::KIND_OBLIGATIONS, false, false),
+        (ouro_arc::KIND_OBLIGATIONS, true, false),
+        ("runtime_blobs", true, false),
+        (ouro_arc::KIND_HABITS, true, false),
+        (ouro_arc::KIND_SCHEDULED_TASKS, true, false),
+        (ouro_arc::KIND_SCHEDULED_TASKS, true, true),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = synthetic_bundle(dir.path());
@@ -567,12 +572,20 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
                 .put_record(ouro_arc::KIND_SCHEDULED_TASKS, "synthetic-task", &json!({}))
                 .unwrap();
         }
+        if earlier_error {
+            store
+                .put_record(ouro_arc::KIND_HABITS, "synthetic-habit", &json!({}))
+                .unwrap();
+        }
         store
             .put_record(ouro_arc::KIND_CARES, "synthetic", &json!({}))
             .unwrap();
         drop(store);
         let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
         writer.busy_timeout(Duration::ZERO).unwrap();
+        if earlier_error {
+            hide_record_body(&writer, ouro_arc::KIND_HABITS);
+        }
         writer
             .execute_batch(&format!(
                 "PRAGMA wal_autocheckpoint=0; ALTER TABLE {kind} RENAME TO synthetic_slow_status;"
@@ -722,6 +735,19 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
                     .contains(&json!(part)),
                 "{reply}"
             );
+            if earlier_error {
+                for data in [status, &action["data"], &raw] {
+                    let error = data["state"]["read_error"].as_str().unwrap();
+                    assert!(error.contains("no such column"), "{data}");
+                    assert!(error.contains("the status read deadline expired"), "{data}");
+                    assert_eq!(data["state"]["records"][ouro_arc::KIND_HABITS], 1, "{data}");
+                    assert_eq!(
+                        data["state"]["records"][ouro_arc::KIND_SCHEDULED_TASKS],
+                        1,
+                        "{data}"
+                    );
+                }
+            }
             assert_eq!(client.health().unwrap()["ok"], true);
         }
         eprintln!(
