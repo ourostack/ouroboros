@@ -305,8 +305,8 @@ describe("the slices of the engine's tests", () => {
   const conditionOf = (step: string): string =>
     match(new RegExp(`\\n {6}- name: ${step}\\n {8}if: steps\\.mine\\.outputs\\.engine != 'false' && (.*)\\n`))
 
-  const slicesOf = (os: string): number => {
-    const count = match(/\n {6}SLICES: \$\{\{ (.*) \}\}\n/).replaceAll("matrix.os", JSON.stringify(os)).replaceAll("==", "===")
+  const slicesOf = (os: string, name = "SLICES"): number => {
+    const count = match(new RegExp(`\\n {6}${name}: \\$\\{\\{ (.*) \\}\\}\\n`)).replaceAll("matrix.os", JSON.stringify(os)).replaceAll("==", "===")
     return new Function(`return ${count}`)() as number
   }
 
@@ -332,9 +332,9 @@ describe("the slices of the engine's tests", () => {
   it.each([
     ["Format", [1], [1], [8]],
     ["Clippy", [], [1], []],
-    ["Test the examples in the documentation", [1], [], [2]],
-    ["Run the default-trust shell in a disposable AppContainer", [], [], [2]],
-    ["Concurrent database opening with native locks and no disk syncs", [1], [1], [7]],
+    ["Test the examples in the documentation", [1], [], [1]],
+    ["Run the default-trust shell in a disposable AppContainer", [], [], [1]],
+    ["Concurrent database opening with native locks and no disk syncs", [1], [1], [4]],
   ])("run %s where they should", (step, ...where) => {
     const condition = conditionOf(step).replaceAll("==", "===").replaceAll("!=", "!==")
     const runs = new Function("matrix", `return ${condition}`) as (matrix: { os: string; slice: number }) => boolean
@@ -343,16 +343,36 @@ describe("the slices of the engine's tests", () => {
     expect(found).toEqual(where)
   })
 
-  // That test has a target folder of its own, which only the job that runs it fills.
-  it("save main's cache from the one that opens databases at once", () => {
+  // That test has a target folder of its own, which only the job that runs it fills. A slice with only the daemon's tests
+  // compiles too little for the others.
+  it("save main's cache from the one that opens databases at once, which compiles every test", () => {
     const slice = conditionOf("Concurrent database opening with native locks and no disk syncs")
+    for (const os of ["ubuntu-latest", "windows-latest"]) {
+      const saves = new Function("matrix", `return ${slice.replaceAll("==", "===")}`) as (matrix: { os: string; slice: number }) => boolean
+      for (let at = slicesOf(os, "REST") + 1; at <= slicesOf(os); at++) expect(saves({ os, slice: at })).toBe(false)
+    }
     for (const step of ["Leave out of the cache what no run can use", "Save main's cargo cache"]) {
       expect(conditionOf(step)).toBe(`github.ref == 'refs/heads/main' && ${slice} && steps.cargo.outputs.cache-hit != 'true'`)
     }
   })
 
-  it("are dealt out by the numbers the jobs have", () => {
-    expect(match(/( cargo nextest run .*--partition.*)\n/)).toBe(' cargo nextest run --workspace --locked --partition "hash:${{ matrix.slice }}/$SLICES"')
+  // A share that no job takes would never run, and nothing would say so.
+  it.each(["ubuntu-latest", "windows-latest"])("%s deals out every share of both halves once", (os) => {
+    const bin = mkdtempSync(join(tmpdir(), "slices-"))
+    writeFileSync(join(bin, "cargo"), '#!/bin/sh\nprintf "%s\\n" "$*"\n', { mode: 0o755 })
+    const [slices, rest] = [slicesOf(os), slicesOf(os, "REST")]
+    const asked = Array.from({ length: slices }, (_, at) => execFileSync("bash", ["-euc", stepScript("rust-v2.yml", "Test")], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { PATH: `${bin}:${process.env.PATH}`, SLICE: `${at + 1}`, SLICES: `${slices}`, REST: `${rest}`, THREADS: "8" },
+    }).trim())
+    rmSync(bin, { recursive: true })
+    const shares = (tests: string, count: number): string[] => Array.from({ length: count }, (_, at) =>
+      `nextest run --workspace --locked ${tests} --partition hash:${at + 1}/${count} --test-threads 8 --no-fail-fast --no-output-indent`)
+    expect(asked).toEqual([
+      ...shares("-E not binary_id(=ouro-daemon::ouro-daemon)", rest),
+      ...shares("--test ouro-daemon -E binary_id(=ouro-daemon::ouro-daemon)", slices - rest),
+    ])
   })
 })
 
