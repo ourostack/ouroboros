@@ -2368,23 +2368,26 @@ fn a_crash_before_tool_execution_resumes_and_executes_approved_tool_once() {
     stop(second, client);
 }
 
-struct AnsweredByOtherCopy;
+struct OtherCopy(ArcStore);
 
-impl Copies for AnsweredByOtherCopy {
+impl Copies for OtherCopy {
     fn alone(&self) -> bool {
         false
     }
 
-    fn done(&self, _: &str) -> bool {
-        true
+    fn done(&self, key: &str) -> bool {
+        self.0
+            .turn_attempt(ouro_arc::answers(key))
+            .unwrap()
+            .is_some_and(|turn| turn.status == TurnStatus::Completed)
     }
 
-    fn given(&self, _: &str) -> Say {
-        Say::Done
+    fn given(&self, key: &str) -> Say {
+        if self.done(key) { Say::Done } else { Say::Act }
     }
 
-    fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
-        Say::Done
+    fn say(&self, key: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        self.given(key)
     }
 
     fn nobody_on(&self, _: &str, _: u64) -> bool {
@@ -2415,10 +2418,20 @@ fn an_approved_call_replays_when_another_copy_answers_the_same_text() {
     assert!(first.host.wait_idle(T), "{}", idle_report(&first));
     assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
     assert_eq!(imessage_turn(&first, "m2"), (TurnStatus::Pending, 1));
+    let first_store = first.store.clone();
+    let decision = first_store
+        .side_effect_payload("decisions:turn:imessage:imessage:m2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(decision["kind"], "approval");
+    assert_eq!(decision["approved"], true);
     stop(first, client);
 
     let other_dir = tempfile::tempdir().unwrap();
     let other = imessage_host_on(other_dir.path(), &clock, echo_runner());
+    other
+        .host
+        .set_copies(Arc::new(OtherCopy(first_store.clone())));
     let (other_client, other_rec) = connected_imessage(&other);
     other_client.send_inbound(&imessage_dm("m2", "1")).unwrap();
     assert!(other.host.wait_idle(T), "{}", idle_report(&other));
@@ -2427,6 +2440,16 @@ fn an_approved_call_replays_when_another_copy_answers_the_same_text() {
         .unwrap();
     assert!(other.host.wait_idle(T), "{}", idle_report(&other));
     assert_eq!(other_rec.texts(), ["echo: 1", "echo: ordinary message"]);
+    assert_eq!(imessage_turn(&other, "m2"), (TurnStatus::Completed, 1));
+    assert_eq!(imessage_turn(&other, "m3"), (TurnStatus::Completed, 1));
+    assert!(
+        other
+            .store
+            .side_effect_payload("decisions:turn:imessage:imessage:m2")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
 
     let store = ArcStore::open_bundle(dir.path()).unwrap();
     let runner = DiskCoreRunner::new(
@@ -2437,7 +2460,9 @@ fn an_approved_call_replays_when_another_copy_answers_the_same_text() {
         ResumeCrash::None,
     );
     let recovered = imessage_host_on(dir.path(), &clock, runner.clone());
-    recovered.host.set_copies(Arc::new(AnsweredByOtherCopy));
+    recovered
+        .host
+        .set_copies(Arc::new(OtherCopy(other.store.clone())));
     let (client, rec) = connected_imessage(&recovered);
     client
         .send_inbound(&imessage_dm("m3", "ordinary message"))
@@ -2452,7 +2477,89 @@ fn an_approved_call_replays_when_another_copy_answers_the_same_text() {
     assert_eq!(rec.texts(), ["Shipped: deployed v7, run 1"]);
     assert_eq!(imessage_turn(&recovered, "m2"), (TurnStatus::Completed, 2));
     assert_eq!(imessage_turn(&recovered, "m3"), (TurnStatus::Completed, 0));
+    client.send_inbound(&imessage_dm("m2", "1")).unwrap();
+    assert!(recovered.host.wait_idle(T), "{}", idle_report(&recovered));
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(rec.texts(), ["Shipped: deployed v7, run 1"]);
     stop(recovered, client);
+    stop(other, other_client);
+}
+
+#[test]
+fn an_ordinary_duplicate_is_answered_by_one_copy_only() {
+    let first_dir = tempfile::tempdir().unwrap();
+    let second_dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let first = imessage_host_on(first_dir.path(), &clock, echo_runner());
+    let second = imessage_host_on(second_dir.path(), &clock, echo_runner());
+    first
+        .host
+        .set_copies(Arc::new(OtherCopy(second.store.clone())));
+    second
+        .host
+        .set_copies(Arc::new(OtherCopy(first.store.clone())));
+    let (client, rec) = connected_imessage(&first);
+    let (other_client, other_rec) = connected_imessage(&second);
+    client.send_inbound(&imessage_dm("m1", "hello")).unwrap();
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    other_client
+        .send_inbound(&imessage_dm("m1", "hello"))
+        .unwrap();
+    wait_for("ordinary duplicate settled", || {
+        imessage_turn(&second, "m1").0 == TurnStatus::Completed
+    });
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
+    assert_eq!(rec.texts(), ["echo: hello"]);
+    assert!(other_rec.texts().is_empty());
+    assert_eq!(imessage_turn(&first, "m1"), (TurnStatus::Completed, 1));
+    assert_eq!(imessage_turn(&second, "m1"), (TurnStatus::Completed, 0));
+    stop(first, client);
+    stop(second, other_client);
+}
+
+#[test]
+fn an_unreadable_decision_keeps_a_copy_pending_without_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let other = imessage_host_on(other_dir.path(), &clock, echo_runner());
+    let (other_client, other_rec) = connected_imessage(&other);
+    other_client.send_inbound(&imessage_dm("m1", "1")).unwrap();
+    assert!(other.host.wait_idle(T), "{}", idle_report(&other));
+    assert_eq!(imessage_turn(&other, "m1"), (TurnStatus::Completed, 1));
+    assert_eq!(other_rec.texts(), ["echo: 1"]);
+
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    store
+        .save_side_effect_payload(
+            "decisions:turn:imessage:imessage:m1",
+            &json!({"kind": "approval"}),
+        )
+        .unwrap();
+    let tool = Arc::new(DeployTool::default());
+    let runner = DiskCoreRunner::new(
+        store,
+        dir.path().join("sessions"),
+        tool.clone(),
+        clock.clone(),
+        ResumeCrash::None,
+    );
+    let rig = imessage_host_on(dir.path(), &clock, runner.clone());
+    rig.host
+        .set_copies(Arc::new(OtherCopy(other.store.clone())));
+    let (client, rec) = connected_imessage(&rig);
+    client.send_inbound(&imessage_dm("m1", "1")).unwrap();
+    wait_for("uncertain copy decision reported", || {
+        host_events(&rig, "decision_store_failed")
+            .iter()
+            .any(|e| attr(e, "step") == "copy_replay")
+    });
+    assert_eq!(imessage_turn(&rig, "m1"), (TurnStatus::Pending, 0));
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
+    assert_eq!(runner.resumes(), 0);
+    assert!(rec.texts().is_empty());
+    assert!(host_events(&rig, "answered_by_another_copy").is_empty());
+    stop(rig, client);
     stop(other, other_client);
 }
 
