@@ -3122,7 +3122,7 @@ fn an_overflow_is_explained_once_and_counts_images_by_their_tool() {
     let once = request.explain_overflow(&sent, ModelError::ContextOverflow("too long".into()));
     assert_eq!(
         once.to_string(),
-        "context window exceeded: largest: screenshot images and files ~3k tokens, images and files ~1k tokens, tool definitions ~4 tokens; too long"
+        "context window exceeded: largest: screenshot images and files ~3k tokens, images and files ~1k tokens, tool definitions ~4 tokens, 2 smaller parts not shown; too long"
     );
     assert_eq!(explain(once.clone()), once.to_string());
     assert_eq!(explain(ModelError::Cancelled), "cancelled");
