@@ -18,14 +18,12 @@ pub struct ReportedUsage {
 }
 
 impl ReportedUsage {
+    /// What to price the call by, once its input and output are both known. Cache counts that
+    /// weren't reported are taken as none.
     pub fn measured(&self) -> Option<Usage> {
-        Some(Usage {
-            input_tokens: self.input_tokens?,
-            cache_read_tokens: self.cache_read_tokens?,
-            cache_write_tokens: self.cache_write_tokens?,
-            output_tokens: self.output_tokens?,
-            ..Usage::default()
-        })
+        self.output_tokens?;
+        self.input_tokens.or(self.total_input_tokens)?;
+        Some(self.budget_usage())
     }
 
     /// The existing step budget needs numbers before every field is reported. This projection
