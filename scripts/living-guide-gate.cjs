@@ -13,8 +13,8 @@ const CITED = /\[([A-Z]{1,2})\]\(\.\.\/engine\/tools\/lived-in\/README\.md#scena
 
 /** Each scenario's title by its letters, from the runner's `TITLES`. */
 function scenarioTitles(runner) {
-  const block = runner.match(/^TITLES = \{\n([\s\S]*?)^\}/m)
-  const titles = new Map([...(block?.[1] ?? "").matchAll(/^ {4}"([A-Z]+)": "(.*)",$/gm)].map(([, id, title]) => [id, title]))
+  const block = runner.match(/^TITLES = \{\r?\n([\s\S]*?)^\}/m)
+  const titles = new Map([...(block?.[1] ?? "").matchAll(/^ {4}"([A-Z]+)": "(.*)",\r?$/gm)].map(([, id, title]) => [id, title]))
   if (titles.size === 0) throw new Error(`Found no scenario titles in ${RUNNER}. If TITLES moved or changed its form, change scenarioTitles in scripts/living-guide-gate.cjs.`)
   return titles
 }
@@ -40,7 +40,7 @@ function guideProblems(guide, titles) {
   return problems
 }
 
-/* v8 ignore start -- the command line; npm run lint runs it @preserve */
+/* v8 ignore start -- the command line; scripts/quick-gates.cjs runs it @preserve */
 if (require.main === module) {
   const read = (file) => fs.readFileSync(path.join(__dirname, "..", file), "utf8")
   const problems = guideProblems(read(GUIDE), scenarioTitles(read(RUNNER)))

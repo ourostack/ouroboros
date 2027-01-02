@@ -7,7 +7,7 @@
 const { spawnSync } = require("child_process")
 const path = require("path")
 
-const QUICK_GATES = ["limit-origins-gate.cjs", "marked-cuts-gate.cjs"]
+const QUICK_GATES = ["limit-origins-gate.cjs", "marked-cuts-gate.cjs", "living-guide-gate.cjs"]
 
 /** Runs every gate, also after one fails, so that one run names all there is to fix. */
 function runQuickGates(gates = QUICK_GATES, folder = __dirname) {
