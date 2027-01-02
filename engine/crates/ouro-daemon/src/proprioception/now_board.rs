@@ -1800,13 +1800,17 @@ mod tests {
 
         // Made up: it opens nothing.
         let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
-        let task = json!({"id": "any", "title": "any", "prompt": format!("Read {link}"),
+        let task = json!({"id": "still", "title": "still", "prompt": format!("Read {link}"),
             "schedule": "once", "status": "paused", "enabled": false, "one_shot": false});
-        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "any", &task)
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "still", &task)
+            .unwrap();
+        let watch = json!({"job_id": "still", "command": "sleep 600", "cwd": "/", "wake_on": "line",
+            "pattern": "ACT", "max_wakes": 100, "expires_at_ms": now + 3_600_000});
+        arc.put_record(ouro_arc::KIND_JOB_MONITORS, "still", &watch)
             .unwrap();
         let paused = view.board(now, Some(&desk)).paused_watches;
         let shown = "Read https://plans.example/s/[REDACTED:link-key]";
-        assert_eq!(paused, [("any".into(), shown.into())]);
+        assert_eq!(paused, [("still".into(), shown.into())]);
 
         arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "bad", &json!({}))
             .unwrap();
