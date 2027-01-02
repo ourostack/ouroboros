@@ -10898,12 +10898,10 @@ impl Host {
                     .and_then(|send| send.thread_id.clone())
             })
             .flatten();
-        let thread_id = saved_thread.unwrap_or_else(|| {
-            if named_thread {
-                requested_thread
-            } else {
-                thread_id
-            }
+        let thread_id = saved_thread.unwrap_or(if named_thread {
+            requested_thread
+        } else {
+            thread_id
         });
         let mut params = OutboundParams {
             meta: SenseLink::blank_meta(),
