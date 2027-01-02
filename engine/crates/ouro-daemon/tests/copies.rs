@@ -9733,6 +9733,98 @@ mod reconnect {
         answered_once(&w, &mini, &studio);
     }
 
+    /// Two copies may connect iMessage at once. What the one reads before its own note is out needn't
+    /// show the other, and only what it reads from then on does.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_from_before_its_connection_was_told_does_not_end_the_wait() {
+        let w = World::with_remote();
+        let (mini, mut studio) = (w.start("mini"), w.start("studio"));
+        mini.sense.shutdown();
+        until_gone(&mini, "imessage");
+        w.takes_teams_for_imessage(&mut studio);
+        for _ in 0..5 {
+            w.clock.advance(MINUTE);
+            mini.copies.beat();
+            studio.copies.beat();
+        }
+        w.clock.advance(SECOND);
+        studio.sense = w.phone(studio.machine, &studio.host, &studio.sent);
+
+        let held = || tempfile::NamedTempFile::new_in(w.dir.path()).unwrap();
+        let (push, early, later) = (held(), held(), held());
+        let at = |name: &str| w.dir.path().join(name);
+        let (pushing, reading) = (at("pushing"), at("reading"));
+        let until_gone = |file: &tempfile::NamedTempFile| {
+            format!(
+                "while test -e '{}'; do sleep 0.02; done",
+                file.path().display()
+            )
+        };
+        let pushes = format!(
+            "touch '{}'; {}; exec git-receive-pack",
+            pushing.display(),
+            until_gone(&push)
+        );
+        let reads = format!(
+            "if test -e '{}'; then if mkdir '{}'; then {}; else {}; fi; fi; exec git-upload-pack",
+            pushing.display(),
+            reading.display(),
+            until_gone(&early),
+            until_gone(&later)
+        );
+        let root = w.root("studio");
+        git(&root, &["config", "remote.origin.receivepack", &pushes]);
+        git(&root, &["config", "remote.origin.uploadpack", &reads]);
+        let judge = || {
+            let chat = "imessage:chat";
+            studio.copies.say("imessage:one", chat, "imessage", None)
+        };
+        std::thread::scope(|s| {
+            // Dropped before the beat is joined, also when an assertion fails.
+            let (push, early, later) = (push, early, later);
+            s.spawn(|| studio.copies.beat());
+            wait_for("no read beside the push", || reading.exists());
+            w.clock.advance(SECOND);
+            drop(push);
+            // What shows that the early read has come in.
+            let _teams = w.teams_on(&mini);
+            mini.copies.beat();
+            wait_for("its note did not go out", || {
+                mini.copies.beat();
+                mini.copies.senses_elsewhere().contains_key("imessage")
+            });
+            assert_eq!(judge(), Say::Wait);
+            drop(early);
+            wait_for("the early read did not come in", || {
+                studio.copies.senses_elsewhere().contains_key("teams")
+            });
+            assert_eq!(judge(), Say::Wait);
+            drop(later);
+        });
+        assert_eq!(judge(), Say::Act);
+    }
+
+    /// One that starts meanwhile can read that note, and answer on the strength of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_does_not_forget_that_its_last_note_was_without_imessage() {
+        let w = World::with_remote();
+        drop(without_imessage(&w));
+        w.clock.advance(SECOND);
+        let studio = w.start("studio");
+        let pushes = |with| {
+            let setting = "remote.origin.receivepack";
+            git(&w.root("studio"), &["config", setting, with]);
+        };
+        pushes("false");
+        studio.copies.beat();
+        assert!(!studio.copies.alone_for("imessage"));
+        pushes("git-receive-pack");
+        studio.copies.beat();
+        assert!(studio.copies.alone_for("imessage"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn reconnect_during_the_first_absence_push_waits_even_if_the_push_fails() {

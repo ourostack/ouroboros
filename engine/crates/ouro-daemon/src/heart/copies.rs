@@ -2179,6 +2179,12 @@ impl Copies {
                     for (sense, ms) in &note.without {
                         let since = note.at_ms.min(now).saturating_sub(*ms);
                         state.without_since.entry(sense.clone()).or_insert(since);
+                        // Another copy may still go by this note, as when this one wrote it.
+                        let until = note.at_ms.min(now).saturating_add(FRESH_ABSENCE);
+                        if *ms >= SILENT && now < until {
+                            let absence = Absence::Pending(until);
+                            state.absences.entry(sense.clone()).or_insert(absence);
+                        }
                     }
                 }
                 continue;
@@ -2260,13 +2266,14 @@ impl Copies {
         {
             state.lose_remote(read, connected, now);
         }
-        // Only a read started with the sense back can release it. Time asleep alone
+        // Only a read started once the others can know the sense is back can release it: one of
+        // them may have connected it too, and told of it since an earlier read. Time asleep alone
         // isn't an outage, and a failed push mustn't strand a returning listener.
         for sense in connected.iter().filter(|_| latest && fetched.is_ok()) {
             let Some(absence) = state.absences.get(sense) else {
                 continue;
             };
-            let alone = state.told_ms.contains_key(sense)
+            let alone = state.told_and_read(sense, 0)
                 && state.unread.is_empty()
                 && (state.alone(now) || state.alone_hears(sense, now));
             let silent = matches!(absence, Absence::Checked { at, .. } if from.saturating_sub(*at) >= SILENT);
