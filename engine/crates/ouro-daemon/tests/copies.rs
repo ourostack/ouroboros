@@ -9888,6 +9888,33 @@ fn conversation_shows_a_gap_for_an_unconfirmed_tool_send_in_teams() {
 }
 
 #[test]
+fn conversation_has_no_gap_for_a_send_the_harness_held_back() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let (here, there) = (w.teams_on(&a), w.teams_on(&b));
+    let dm = || json!({"conversation_type": "personal"});
+    a.copies.beat();
+    b.copies.beat();
+    // The asker is an acquaintance, for whom it may not send.
+    let input = json!({"sense": "teams", "conversation_id": "a:chat", "text": UNSURE});
+    *w.tool.lock().unwrap() = Some(("send_message", input));
+    let first = "where is the spare?";
+    next_in_chat(&w, &a, &here, first, dm());
+    let saved = a.store.session_history_blob("teams:a:chat").unwrap();
+    assert!(saved.unwrap().contains("\"not_run\":true"));
+    let said = here.sent.lock().unwrap().clone();
+    assert_eq!(said.len(), 1, "{said:?}");
+    a.copies.beat();
+    b.copies.beat();
+    let asked = next_in_chat(&w, &b, &there, "say again?", dm());
+    assert!(asked.contains(first) && asked.contains(&said[0]), "{asked}");
+    assert!(
+        !asked.contains(UNSURE) && !asked.contains("history may be missing"),
+        "{asked}"
+    );
+}
+
+#[test]
 fn conversation_gap_is_explicit_even_just_after_a_good_read() {
     let w = World::with_remote();
     let (a, b) = (w.start("mini"), w.start("studio"));
