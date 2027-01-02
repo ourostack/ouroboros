@@ -6900,8 +6900,10 @@ fn drive_on<'scope>(
         let stuck_step = stuck_after
             .zip(quiet)
             .is_some_and(|(after, quiet)| quiet >= after);
-        let word_due = first_word.due(cfg.waiting.as_ref(), owed, may_ask, waited);
-        let overdue = word_due.is_some_and(|due| Instant::now() >= due);
+        // One reading of the clock, so that a word isn't late because the thread paused just here.
+        let now = Instant::now();
+        let word_due = first_word.due(cfg.waiting.as_ref(), owed, may_ask, waited, now);
+        let overdue = word_due.is_some_and(|due| now >= due);
         // The step is asked for before a word that is late, so that it needn't wait for the word to
         // start. An answer to news is asked for again before it goes out, so that one waits.
         let word_step = stuck_step
@@ -8133,6 +8135,7 @@ impl FirstWord {
         wait: Option<&Wait>,
         may_ask: bool,
         waited: Duration,
+        now: Instant,
     ) -> Option<Instant> {
         let within = w.filter(|w| w.who.is_some())?.word_within?;
         let wait = wait?;
@@ -8147,7 +8150,6 @@ impl FirstWord {
             // Set at the next request that may ask, from how long they have waited by then.
             return None;
         }
-        let now = Instant::now();
         let overdue = self.due.is_some_and(|due| now >= due);
         if overdue && may_ask && self.tries == 0 && !self.had_request {
             self.had_request = true;
@@ -8237,6 +8239,11 @@ mod claim_owner_tests {
 mod first_word_tests {
     use super::*;
 
+    fn due_now(word: &mut FirstWord, waiting: &Waiting, wait: &Wait) -> Option<Instant> {
+        let (waiting, wait) = (Some(waiting), Some(wait));
+        word.due(waiting, wait, true, Duration::ZERO, Instant::now())
+    }
+
     /// Else a restart would have them hear it twice.
     #[test]
     fn the_line_that_it_is_stuck_counts_from_every_attempt_of_this_turn_only() {
@@ -8281,18 +8288,15 @@ mod first_word_tests {
         };
         let mut word = FirstWord::default();
         let mut wait = waiting.wait;
-        let first = word.due(Some(&waiting), Some(&wait), true, Duration::ZERO);
+        let first = due_now(&mut word, &waiting, &wait);
         std::thread::sleep(Duration::from_millis(2));
         // They have waited since the first of two messages.
         wait.read(1_000);
-        assert_eq!(
-            word.due(Some(&waiting), Some(&wait), true, Duration::ZERO),
-            first
-        );
+        assert_eq!(due_now(&mut word, &waiting, &wait), first);
         // Both came during one step, so the turn first looks when they wait again.
         wait.wrote(2_000);
         wait.read(3_000);
-        assert!(word.due(Some(&waiting), Some(&wait), true, Duration::ZERO) > first);
+        assert!(due_now(&mut word, &waiting, &wait) > first);
     }
 
     /// The turn was asked first whether what it had begun to say still goes.
@@ -8306,7 +8310,9 @@ mod first_word_tests {
         };
         let wait = waiting.wait;
         let mut word = FirstWord::default();
-        let mut due = |may_ask, waited| word.due(Some(&waiting), Some(&wait), may_ask, waited);
+        let mut due = |may_ask, waited| {
+            word.due(Some(&waiting), Some(&wait), may_ask, waited, Instant::now())
+        };
         assert_eq!(due(false, Duration::from_secs(1)), None);
         assert!(due(true, Duration::from_secs(5)).unwrap() <= Instant::now() + within / 6);
     }
@@ -8322,15 +8328,12 @@ mod first_word_tests {
         };
         let wait = waiting.wait;
         let mut word = FirstWord::default();
-        word.due(Some(&waiting), Some(&wait), true, Duration::ZERO);
+        due_now(&mut word, &waiting, &wait);
         let used_up = Some(Instant::now());
         word.due = used_up;
-        assert!(word.due(Some(&waiting), Some(&wait), true, Duration::ZERO) > used_up);
+        assert!(due_now(&mut word, &waiting, &wait) > used_up);
         word.due = used_up;
-        assert_eq!(
-            word.due(Some(&waiting), Some(&wait), true, Duration::ZERO),
-            used_up
-        );
+        assert_eq!(due_now(&mut word, &waiting, &wait), used_up);
     }
 }
 
