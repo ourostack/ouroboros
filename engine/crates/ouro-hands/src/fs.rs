@@ -413,14 +413,15 @@ impl Place {
     }
 
     /// Where `ctx`'s turn keeps temporary files. Each chat with a guest has its own, since what one
-    /// person's work leaves there is theirs.
+    /// person's work leaves there is theirs. Other chats also get their own stable scratch folder.
     pub(crate) fn temp(&self, ctx: &ToolContext) -> PathBuf {
         let state = self.bundle().join("state");
         let temp = state.canonicalize().unwrap_or(state).join("tmp");
-        if !ctx.trust.is_guest() {
-            return temp;
+        if ctx.trust.is_guest() {
+            return temp.join(chat_folder(&self.chat(ctx)));
         }
-        temp.join(chat_folder(&self.chat(ctx)))
+        // #5691, 2027-01-01: 96 digest bits keep socket paths short without exposing session names.
+        temp.join(&chat_folder(&ctx.session_id)[..24])
     }
 
     /// What a walk leaves out of `ctx`'s turn: for a guest, the bundle's private files.
@@ -1475,6 +1476,81 @@ mod tests {
         for path in ["state/r/plan.pdf/x", "desk/../state/r/plan.pdf/x"] {
             assert_eq!(refusal(path), refusal("state/r/none"), "{path}");
         }
+    }
+
+    #[test]
+    fn scratch_folders_are_stable_and_scoped_to_each_non_guest_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = Place::from(dir.path());
+        let ctx = |session: &str, trust| ToolContext {
+            bundle_id: "b".into(),
+            session_id: session.into(),
+            trust,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        };
+
+        for trust in [Trust::Own, Trust::Family] {
+            let first = place.temp(&ctx("family-first", trust));
+            let second = place.temp(&ctx("family-second", trust));
+            assert_ne!(first, second, "{trust:?}");
+            assert_eq!(
+                first,
+                Place::from(dir.path()).temp(&ctx("family-first", trust)),
+                "{trust:?} changed across a daemon reopen"
+            );
+            assert_eq!(
+                first.file_name().unwrap().to_string_lossy().len(),
+                24,
+                "{trust:?} scratch path should stay short"
+            );
+            let mut child = ctx("family-first/sub-1", trust);
+            child.subagent_depth = 1;
+            let mut sibling = ctx("family-first/sub-2", trust);
+            sibling.subagent_depth = 1;
+            assert_ne!(
+                place.temp(&child),
+                first,
+                "{trust:?} child shares parent scratch"
+            );
+            assert_ne!(
+                place.temp(&child),
+                place.temp(&sibling),
+                "{trust:?} siblings share scratch"
+            );
+        }
+
+        let own = ctx("own-chat", Trust::Own);
+        let own_temp = place.temp(&own);
+        std::fs::create_dir_all(&own_temp).unwrap();
+        assert!(
+            reach(&place, &own_temp.to_string_lossy(), &own, Access::Write).is_ok(),
+            "a chat can write to its own scratch folder"
+        );
+
+        let guest = ctx("guest-chat", Trust::Friend);
+        let digest = Sha256::digest("guest-chat");
+        let legacy = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            place.temp(&guest),
+            dir.path()
+                .canonicalize()
+                .unwrap()
+                .join("state/tmp")
+                .join(legacy),
+            "keep the existing guest scratch path"
+        );
+        assert_ne!(
+            place.temp(&guest),
+            place.temp(&ctx("guest-other", Trust::Friend))
+        );
+        let mut guest_child = ctx("guest-chat/sub-1", Trust::Friend);
+        guest_child.subagent_depth = 1;
+        assert_eq!(place.temp(&guest_child), place.temp(&guest));
     }
 
     #[test]

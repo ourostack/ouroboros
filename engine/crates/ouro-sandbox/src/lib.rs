@@ -52,7 +52,7 @@ pub use appcontainer::{
 pub use winjob::{ForegroundExits, observe_foreground_exit};
 
 use ouro_core::CancelToken;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -130,17 +130,26 @@ fn native_cached() -> &'static Option<BackendReport> {
 /// The variables that send a child's temp files to `dir`. macOS programs such as `mktemp` and
 /// `xcrun` ask the system for the per-user temp folder before they read `TMPDIR`; the suffix
 /// climbs from that folder to the root, then down to `dir`. zsh reads only `TMPPREFIX`.
-fn temp_env(dir: &Path) -> Vec<(String, String)> {
+fn temp_env(dir: &Path, macos: bool) -> Vec<(String, String)> {
     let dir = dir.to_string_lossy();
     let mut env: Vec<_> = ["TMPDIR", "TMP", "TEMP"]
         .map(|key| (key.to_string(), dir.to_string()))
         .into();
     env.push(("TMPPREFIX".into(), format!("{dir}/zsh")));
-    if cfg!(target_os = "macos") {
+    if macos {
         let suffix = format!("{}{dir}", "../".repeat(16));
         env.push(("DIRHELPER_USER_DIR_SUFFIX".into(), suffix));
     }
     env
+}
+
+fn prepare_temp_dir(dir: &Path) -> Result<PathBuf, SandboxError> {
+    if let Some(there) = dir.ancestors().find(|p| p.symlink_metadata().is_ok()) {
+        paths::still_real(there)?;
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|e| SandboxError::InvalidSpec(format!("temp folder {}: {e}", dir.display())))?;
+    canonical(dir)
 }
 
 pub struct Sandbox {
@@ -224,7 +233,12 @@ impl Sandbox {
         admission: Option<(&CancelToken, Instant)>,
     ) -> Result<(Launch, bool), SandboxError> {
         if spec.unsandboxed {
-            return Ok((exec::unsandboxed(cmd), false));
+            let mut cmd = cmd.clone();
+            if let Some(dir) = &spec.temp_dir {
+                let dir = prepare_temp_dir(dir)?;
+                cmd.env.extend(temp_env(&dir, cfg!(target_os = "macos")));
+            }
+            return Ok((exec::unsandboxed(&cmd), false));
         }
         let selection = self.capabilities_for(admission).select(spec)?;
         #[cfg(windows)]
@@ -245,16 +259,9 @@ impl Sandbox {
         cmd.env
             .push(("PWD".into(), cmd.cwd.to_string_lossy().into()));
         if let Some(dir) = &spec.temp_dir {
-            // Making it must not follow a link either.
-            if let Some(there) = dir.ancestors().find(|p| p.symlink_metadata().is_ok()) {
-                paths::still_real(there)?;
-            }
-            std::fs::create_dir_all(dir).map_err(|e| {
-                SandboxError::InvalidSpec(format!("temp folder {}: {e}", dir.display()))
-            })?;
-            // A container has its own `/tmp`.
+            let dir = prepare_temp_dir(dir)?;
             if !matches!(selection.backend, BackendKind::Container { .. }) {
-                cmd.env.extend(temp_env(&canonical(dir)?));
+                cmd.env.extend(temp_env(&dir, cfg!(target_os = "macos")));
             }
         }
         let cmd = &cmd;

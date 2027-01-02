@@ -154,7 +154,6 @@ fn only_family_writes_what_acts_for_the_owner() {
         assert!(write(&bundle, Trust::Own, path).is_error, "{path}");
     }
     assert!(!write(&bundle, Trust::Own, "desk/a.md").is_error);
-    assert!(!write(&bundle, Trust::Own, "state/tmp/a.txt").is_error);
     assert!(!write(&bundle, Trust::Own, "new/a.md").is_error);
     for path in ["desk/a.md", "new/a.md", "a.txt", "state/tmp/a.txt"] {
         assert!(write(&bundle, Trust::Friend, path).is_error, "{path}");
