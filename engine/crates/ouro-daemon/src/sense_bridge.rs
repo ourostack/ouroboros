@@ -471,19 +471,19 @@ impl DaemonTurnRunner {
                 let opened = opened
                     .into_iter()
                     .map(|said| ouro_sense_host::host::Opened {
+                        inbound_key: turn.inbound_key.as_deref().unwrap_or(key).into(),
                         said,
                         read_ms: None,
                     });
                 (opened.collect(), None)
             }
         };
-        if opened
-            .iter()
-            .any(|o| crate::chat_detail::asked(&o.said.text).is_some())
-            || (reads.is_none() && crate::chat_detail::chat(turn).is_some())
-        {
-            self.daemon
-                .remember_detail(turn.inbound_key.as_deref().unwrap_or(key));
+        for message in &opened {
+            if crate::chat_detail::asked(&message.said.text).is_some()
+                || (reads.is_none() && crate::chat_detail::chat(turn).is_some())
+            {
+                self.daemon.remember_detail(&message.inbound_key);
+            }
         }
         let mut last_read = opened.last().and_then(|o| o.said.message_id.clone());
         let heard = !opened.is_empty();
@@ -559,7 +559,10 @@ impl DaemonTurnRunner {
         let mut wrote = (wrote.filter(|w| w.message_id.is_some() && w.at_ms.is_some())).peekable();
         let (mut told, mut said) = (Vec::new(), Vec::new());
         let mut last_read = None;
-        for ouro_sense_host::host::Opened { said: one, read_ms } in opened {
+        for ouro_sense_host::host::Opened {
+            said: one, read_ms, ..
+        } in opened
+        {
             // A turn reads between its steps: what it read in the same millisecond, it read after.
             while let Some(own) = wrote.next_if(|w| read_ms >= w.at_ms) {
                 if !said.is_empty() {

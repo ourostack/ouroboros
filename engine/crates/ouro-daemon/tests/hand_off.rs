@@ -6543,6 +6543,11 @@ const PLEASE: &str = "Please use hand_off with ";
 const GO_ON: &str = "Order it after all";
 const OVER: &str = "A job you handed off is over";
 
+// A worker reads a copy of the original command in the brief. Only Nora's turn executes it.
+fn lamp_request(prompt: &str) -> Option<&str> {
+    prompt.split_once("</turn_context>")?.1.strip_prefix(PLEASE)
+}
+
 fn lamps() -> Lamps {
     let shop = tempfile::tempdir().unwrap();
     let servers = json!({"mcpServers": {"shop": shop_server(shop.path())}});
@@ -6552,7 +6557,7 @@ fn lamps() -> Lamps {
     };
     let model = ScriptedModel::new(move |_, request| {
         let prompt = newest_prompt(request);
-        if let Some((_, input)) = prompt.split_once(PLEASE) {
+        if let Some(input) = lamp_request(&prompt) {
             return Ok(if has_result(request) {
                 say("On it.")
             } else {
@@ -6713,7 +6718,7 @@ fn what_a_job_orders_after_it_was_told_to_go_on_is_not_known_from_what_it_said_b
     lamps.nora(&json!({"id": id, "say": GO_ON}));
     lamps.settle();
     assert_eq!(
-        lamps.told(|p| p.contains(GO_ON) && !p.contains(PLEASE)),
+        lamps.told(|p| p.contains(GO_ON) && lamp_request(p).is_none()),
         "ordered #1"
     );
     lamps.shown_it(&lamps.order("Order a lamp, please"));
@@ -6731,7 +6736,7 @@ fn an_older_job_that_goes_on_is_shown_what_the_chat_was_told_of_since() {
     let id = lamps.id("Only look for a lamp");
     lamps.nora(&json!({"id": id, "say": GO_ON}));
     lamps.settle();
-    lamps.shown_it(&lamps.told(|p| p.contains(GO_ON) && !p.contains(PLEASE)));
+    lamps.shown_it(&lamps.told(|p| p.contains(GO_ON) && lamp_request(p).is_none()));
 }
 
 #[test]

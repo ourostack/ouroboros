@@ -1068,6 +1068,8 @@ pub struct Said {
 /// One message a turn opened with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
+    /// A burst member can still be waiting in the queue while the turn gets ready.
+    pub inbound_key: String,
     pub said: Said,
     /// When an earlier attempt of the turn, before a restart or a retry, had read it and saved
     /// its steps.
@@ -3877,12 +3879,14 @@ impl Host {
             (turn.opening.said(), read, turn.started_ms, told)
         };
         let opening = opening.map(|said| Opened {
+            inbound_key: turn_key.into(),
             said,
             read_ms: None,
         });
         let read = read.into_iter().map(|(key, said)| {
             let joined = self.inner.store.joined_at(turn_key, &key).ok().flatten();
             Opened {
+                inbound_key: key,
                 said,
                 read_ms: joined.filter(|at| *at < started_ms),
             }
