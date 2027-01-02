@@ -1067,7 +1067,7 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-26.04-arm # a line of its own: see `resolve-version`
     # It waits for a build that's still going, because that one began before any begun now: PATIENCE in release_ahead.py.
-    timeout-minutes: 60
+    timeout-minutes: 360 # the most GitHub gives a job: a line can be longer than an hour
     continue-on-error: true
     # Only main's runs get this environment, and with it the key that notarizes.
     environment: apple-notary
@@ -1098,6 +1098,21 @@ jobs:
           KEPT="$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&key=rust-v2-release-x86_64-pc-windows-msvc-" --jq .total_count || echo unknown)"
           if [ "$KEPT" = 0 ] || ! git diff --quiet "$BEFORE" HEAD -- engine/Cargo.lock engine/rust-toolchain.toml; then
             echo "libraries=changed" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Time in a line for a machine isn't time a build takes. On 2 January 2027 v2-2.0.1462 had its Mac build, and was built all over
+      # again because three checks were still in line when `find` below gave up (ourostack/.github#922). Without a Mac build there's
+      # nothing to wait for. If this fails, `find` decides as it always did.
+      - name: Wait while its builds stand in line
+        continue-on-error: true
+        timeout-minutes: 300
+        run: |
+          # What the Mac handed over, not its note on the commit: a Mac that died leaves that saying it's still going.
+          MAC="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=ahead-apple-darwin-$GITHUB_SHA&per_page=20" --jq 'any(.artifacts[]; .expired | not)')"
+          QUEUE="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rust-v2-release.yml/runs?head_sha=$GITHUB_SHA&event=merge_group&per_page=20" \
+            --jq '[.workflow_runs[] | select(.status != "completed") | .id][0] // empty')"
+          if [ "$MAC" = true ] && [ -n "$QUEUE" ]; then
+            python3 engine/tools/release_mac.py wait --run "$QUEUE" --commit "$GITHUB_SHA"
           fi
 
       - name: Find what was built ahead

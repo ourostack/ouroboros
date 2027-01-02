@@ -1,5 +1,5 @@
-import { execFileSync } from "child_process"
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs"
+import { execFileSync, spawnSync } from "child_process"
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
 import { runInNewContext } from "vm"
@@ -70,6 +70,40 @@ describe("coverage workflow contract", () => {
       "rust-v2-sim.yml sim-and-eval", // this and the next ask for ubuntu-24.04, which comes sooner
       "rust-v2-sim.yml lived-in",
     ])
+  })
+
+  it("waits for a release built ahead while its builds stand in line, and only when a Mac built it", () => {
+    const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2-release.yml"), "utf8")
+    const ahead = workflow.split("\n  ahead:\n")[1]
+    const [step] = ahead.split("      - name: Wait while its builds stand in line\n")[1].split("\n\n")
+    expect(ahead.indexOf("Wait while its builds stand in line")).toBeLessThan(ahead.indexOf("release_ahead.py find"))
+    expect(step).toContain("continue-on-error: true")
+    const script = step.split("        run: |\n")[1].replace(/^ {10}/gm, "")
+    const bin = mkdtempSync(join(tmpdir(), "ahead-waits-"))
+    try {
+      // `gh` answers from two files with the real jq, and `python3` says what it was asked.
+      writeFileSync(join(bin, "gh"), `#!/bin/bash\ncase "$2" in *name=ahead-apple-darwin-abc*) f=mac ;; *) f=queue ;; esac\njq -r "$4" "${bin}/$f"\n`)
+      writeFileSync(join(bin, "python3"), '#!/bin/bash\necho "$@"\n')
+      for (const name of ["gh", "python3"]) chmodSync(join(bin, name), 0o755)
+      const asked = (mac: object[], queue: object[]) => {
+        writeFileSync(join(bin, "mac"), JSON.stringify({ artifacts: mac }))
+        writeFileSync(join(bin, "queue"), JSON.stringify({ workflow_runs: queue }))
+        const ran = spawnSync("bash", ["-e", "-c", script], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_REPOSITORY: "o/r", GITHUB_SHA: "abc" } })
+        expect(ran.status, ran.stderr).toBe(0)
+        return ran.stdout.trim()
+      }
+      const built = { expired: false }, gone = { expired: true }
+      const inLine = { id: 7, status: "queued" }, done = { id: 8, status: "completed" }
+      const waits = "engine/tools/release_mac.py wait --run 7 --commit abc"
+      expect(asked([built], [inLine])).toBe(waits)
+      expect(asked([gone, built], [done, inLine])).toBe(waits)
+      expect(asked([gone], [inLine])).toBe("")
+      expect(asked([], [inLine])).toBe("")
+      expect(asked([built], [done])).toBe("")
+      expect(asked([built], [])).toBe("")
+    } finally {
+      rmSync(bin, { recursive: true, force: true })
+    }
   })
 
   it("builds a release, ahead and after the merge, in the line that no pull request joins", () => {

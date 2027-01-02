@@ -109,7 +109,8 @@ def take(this_run):
     fetch = lambda: run("git", "fetch", "--quiet", "--tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
     fetch()
     pushes.sort(key=lambda p: p["created_at"], reverse=True)
-    # The newest may turn out not to be built ahead, and then it's this Mac's. 25 minutes: over what release_ahead.py waits at most.
+    # The newest may turn out not to be built ahead, and then it's this Mac's. After 25 minutes it's in a line for machines
+    # (`wait`, below), and this Mac, which has come, builds an older one meanwhile.
     end = time.monotonic() + 25 * 60
     while pushes and (why_not(pushes[0], this_run) or ("", ""))[1] == LOOKING and time.monotonic() < end:
         time.sleep(30)
