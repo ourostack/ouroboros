@@ -4101,3 +4101,20 @@ fn a_suggested_command_runs_in_every_shell() {
         }
     }
 }
+
+/// Nothing on a computer that isn't a Mac can be cleared for this, so the answer names one.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn messages_are_connected_on_a_mac_and_elsewhere_the_answer_says_so() {
+    for args in [
+        &["connect-messages"][..],
+        &["connect-messages", "--for", "ada"],
+    ] {
+        let out = call(&[args, &["--json"]].concat());
+        assert_eq!(out.exit, EXIT_ERROR);
+        let error = &json_of(&out)["error"];
+        assert_eq!(error["code"], "needs_a_mac");
+        let fix = error["fix"].as_str().unwrap();
+        assert!(fix.contains("on the Mac where your person"), "{fix}");
+    }
+}

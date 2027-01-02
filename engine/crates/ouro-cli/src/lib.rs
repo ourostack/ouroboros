@@ -548,7 +548,7 @@ const COMMANDS: &[Command] = &[
                 "Run in the agent's login: the login on this Mac whose Messages `read_chat` reads too, your person's. That login lets you with `--for`. Changes nothing else",
             ),
         ],
-        refusals: &["connect_messages_failed"],
+        refusals: &["connect_messages_failed", "needs_a_mac"],
         example: "ouro-v2 connect-messages --for agent --json",
     },
     Command {
@@ -2229,9 +2229,18 @@ pub(crate) fn failure(action: &str, code: &str, problem: String, fix: String) ->
 }
 
 fn connect_messages(named: Option<&str>, from: Option<&str>) -> ExecResult {
+    if !cfg!(target_os = "macos") {
+        return refused(Box::new(failure(
+            "connect-messages",
+            "needs_a_mac",
+            "Messages chats can only be read on a Mac, and this computer isn't one".into(),
+            format!(
+                "run `{TOOL_NAME} connect-messages` on the Mac where your person is signed in to Messages, with a copy of the agent running there"
+            ),
+        )));
+    }
     let installed = user_home_dir()
-        .filter(|_| cfg!(target_os = "macos"))
-        .ok_or_else(|| "Messages chats can only be read on a Mac".to_string())
+        .ok_or_else(|| "this account has no home folder".to_string())
         .and_then(|home| {
             let run = &ouro_daemon::heart::launchd::system;
             if let Some(from) = from {
