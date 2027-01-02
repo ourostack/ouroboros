@@ -3878,7 +3878,7 @@ fn texts_during_a_change(
 }
 
 #[test]
-fn a_job_reads_what_its_chat_told_it_before_it_changes_anything() {
+fn a_job_reads_what_its_chat_told_it_while_its_sub_agent_keeps_working() {
     for by_helper in [false, true] {
         let chat = ["teams:conv-nora"];
         let (w, ran, heard) = texts_during_a_change(&chat, true, by_helper, |_, _, id, request| {
@@ -3888,7 +3888,11 @@ fn a_job_reads_what_its_chat_told_it_before_it_changes_anything() {
             let words = json!({"id": id, "say": "Don't touch the file."});
             Ok(call("tell", "hand_off", words))
         });
-        assert!(!ran.exists(), "it did what Nora had just stopped");
+        assert_eq!(
+            ran.exists(),
+            by_helper,
+            "the parent reads its news first; the child keeps working"
+        );
         let told = heard.iter().any(|h| h.contains("Don't touch the file."));
         assert!(told, "{heard:#?}");
         assert_eq!(w.sent().len(), 1);

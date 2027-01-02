@@ -3776,8 +3776,7 @@ fn told(job: &HandOff, task: &ScheduledTask) -> u64 {
 const NEWS_WAITS: u64 = 1 << 63;
 
 /// What the turn of `job` has read when something waits to be read and `read` is all it was told.
-/// It is never equal to `read`, so the turn stops before a change. Its sub-agents stop too only when
-/// its chat spoke or cancelled it, which is `u64::MAX`.
+/// It is never equal to `read`, so the turn stops before a change.
 fn unread(job: &HandOff, id: &str, read: u64, history: &[Message]) -> u64 {
     let mut said = job.said.iter().filter(|s| !s.woke);
     if read & 1 == 1 || said.any(|s| heard(history, id, s.n).is_none()) {
@@ -3787,24 +3786,9 @@ fn unread(job: &HandOff, id: &str, read: u64, history: &[Message]) -> u64 {
     }
 }
 
-/// Whether the chat of `job` said something, or cancelled it, after the job had read as far as
-/// `read` ([`told`]). What it waited for can wake it meanwhile, which says nothing against the work
-/// of its sub-agents.
-fn chat_spoke(job: &HandOff, task: &ScheduledTask, read: u64) -> bool {
-    if read == u64::MAX {
-        return true;
-    }
-    let read = read & !NEWS_WAITS;
-    let later = |n: u32| u64::from(n) > read >> 1;
-    // An older version doesn't note `chat_n`, but keeps what was said until the job has answered.
-    later(job.chat_n)
-        || job.said.iter().any(|s| !s.woke && later(s.n))
-        || told(job, task) & 1 != read & 1
-}
-
 /// Has a sub-agent that `turn` started from `session` stand still when that turn does, and heed
-/// the job's chat as the job's own turn does. It never sees what the chat says from then on, so after that it changes nothing more. Answers with how
-/// much the job had read, for [`sub_agent_heeds_again`].
+/// cancellation of the job. News belongs to the parent, not to the child's tool calls.
+/// Answers with how much the job had read, for saved steps from earlier versions.
 pub(crate) fn sub_agent_heeds(
     arc: &ArcStore,
     session: &str,
@@ -3826,17 +3810,16 @@ pub(crate) fn sub_agent_heeds(
     Some(read)
 }
 
-/// The same for one that goes on after a restart, whose job had read `read` when it started it.
+/// The same for one that goes on after a restart. Earlier saved steps include what its parent
+/// had read, but only cancellation stops the child's changes.
 pub(crate) fn sub_agent_heeds_again(
     arc: &ArcStore,
     session: &str,
-    read: u64,
+    _read: u64,
     cancel: &CancelToken,
 ) {
     if let Some(id) = job_in(session) {
-        heeds(arc, id, cancel, move |job, task| {
-            chat_spoke(job, task, read)
-        });
+        heeds(arc, id, cancel, |_, task| task.status == "cancelled");
     }
 }
 
@@ -4591,7 +4574,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sub_agent_works_on_when_its_jobs_own_watch_wakes_the_job() {
+    fn a_sub_agent_leaves_its_jobs_news_to_the_parent_but_heeds_cancellation() {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let (id, session) = ("handoff-1", "scheduled:handoff-1");
@@ -4642,7 +4625,7 @@ mod tests {
             &CancelToken::new(),
         )
         .unwrap();
-        assert!(works.has_unread_words() && started_then.has_unread_words());
+        assert!(!works.has_unread_words() && !started_then.has_unread_words());
         let job = of(&arc, id).unwrap();
         assert_eq!(unread(&job, id, 4 << 1, &[]), u64::MAX);
 
@@ -4652,6 +4635,13 @@ mod tests {
             Ok(())
         });
         old.unwrap();
-        assert!(sub_agent(2 << 1).has_unread_words());
+        let resumed = sub_agent(2 << 1);
+        assert!(!resumed.has_unread_words());
+        assert!(!sub_agent(u64::MAX).has_unread_words());
+        arc.cancel_scheduled_task(id).unwrap();
+        assert!(works.has_unread_words());
+        assert!(started_then.has_unread_words());
+        assert!(resumed.has_unread_words());
+        assert!(sub_agent(u64::MAX).has_unread_words());
     }
 }
