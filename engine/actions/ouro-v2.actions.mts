@@ -77,7 +77,7 @@ export const ouroV2Actions = defineActions("ouro", [
     when: "Use after changing the script a watch runs, or when a watch should stop temporarily or continue from a pause.",
     input: {
       id: { kind: "string", label: "Watch", description: "One watch id from list_scheduled_tasks, instead of ids.", optional: true },
-      ids: { kind: "list", of: { kind: "string", label: "Watch", description: "Watch id." }, minItems: 1, label: "Watches", description: "Watch ids to pause or resume together, instead of id.", optional: true },
+      ids: { kind: "list", of: { kind: "string", label: "Watch", description: "Watch id." }, minItems: 1, label: "Watches", description: "Watch ids to pause or resume together, instead of id.", optional: true, protocolOnly: true },
       status: { kind: "enum", values: ["restart", "paused", "watching"], label: "Status", description: "Start the command again, pause the watch or resume watching." },
       pause_reason: { kind: "string", label: "Reason", description: "One-line reason for the pause; required for a group or an agent-wide stop.", optional: true },
       pause_until: { kind: "string", label: "Look again", description: "A future time with a zone, GitHub issue or pull request, or permanent; go-ahead still reviews stop-owned watches.", optional: true },
