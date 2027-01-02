@@ -141,7 +141,7 @@ describe("ouro connect a2a on ouro-v2", () => {
     it.each(["no vault", "no machine config", "no key"])("keeps the working job and names the key to restore: %s", async (missing) => {
       agentJson({ senses, vault: missing === "no vault" ? undefined : vault })
       if (missing === "no key") store.vault = { ok: true, config: { a2a: { port: 18961 } } }
-      await refused(new RegExp(`^(?!.*lock).*key for ${published} is missing.*sense-a2a identity --identity-id ada --move-key-file`, "i"))
+      await refused(new RegExp(`^(?!.*lock).*key for ${published} is missing.*ouro a2a identity --agent ada --move-key-file`, "i"))
       if (missing === "no vault") {
         expect(refreshMachineRuntimeCredentialConfig).not.toHaveBeenCalled()
         expect(store.get).not.toHaveBeenCalled()

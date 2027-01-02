@@ -2026,6 +2026,9 @@ fn a_stand_in_keeps_the_turn_through_a_restart_unless_it_may_not_or_cannot() {
         asked(to(&from), &["claude-opus-5"], done()),
         [from.as_str()]
     );
+    let mut kimi = to(&from);
+    kimi.as_mut().unwrap().to = "kimi-k3.1-pro".into();
+    assert_eq!(asked(kimi, &["Kimi-K3-1-Pro"], done()), [from.as_str()]);
     // The agent has another model now.
     assert_eq!(asked(to("model-before"), &[], done()), [from.as_str()]);
     // Out of reach now, it would otherwise end every try of this turn.
@@ -2034,6 +2037,43 @@ fn a_stand_in_keeps_the_turn_through_a_restart_unless_it_may_not_or_cannot() {
         Ok(say("Done.")),
     ];
     assert_eq!(asked(to(&from), &[], gone), [MODELS[1], from.as_str()]);
+}
+
+#[test]
+fn who_is_asked_after_a_stand_in_depends_on_why_it_gave_no_answer() {
+    let at = |n| match blocked_at(n) {
+        Err(ModelError::RefusedForNow { fallback, .. }) => *fallback,
+        _ => unreachable!(),
+    };
+    let refused_for_now = |n| ModelError::RefusedForNow {
+        category: "cyber".into(),
+        fallback: Box::new(at(n)),
+    };
+    let missing = ModelError::SignInMissing {
+        provider: "acme".into(),
+        why: "none".into(),
+    };
+    let refused = ModelError::SignInRefused {
+        provider: None,
+        why: "401".into(),
+    };
+    for error in [
+        ModelError::Refused("cyber".into()),
+        ModelError::Cancelled,
+        missing,
+        refused,
+        // It names the one that was just asked, and one before it.
+        refused_for_now(2),
+        refused_for_now(1),
+    ] {
+        let why = format!("{error:?}");
+        assert_eq!(at(2).after(error), None, "{why}");
+    }
+    assert_eq!(at(1).after(refused_for_now(2)), Some(at(2)));
+    let gone = || ModelError::Unavailable("gone".into());
+    let next = at(1).after(gone()).unwrap();
+    assert_eq!((next.to.as_str(), next.tried.len()), (MODELS[2], 2));
+    assert_eq!(at(MODELS.len() - 1).after(gone()), None, "nobody is left");
 }
 
 /// Its first words may be on their screen, and the agent's own model would write on from there.
@@ -2199,6 +2239,44 @@ fn a_repaired_request_that_is_then_blocked_is_the_one_handed_over() {
     assert!(seen[0].thinking.is_some() && seen[1].thinking.is_none());
     assert_eq!(seen[2].messages, seen[1].messages);
     assert!(seen[2].thinking.is_none());
+}
+
+/// A picture left out before the block stays out for the older model, in later steps too.
+#[test]
+fn a_picture_left_out_before_a_block_stays_out_for_the_older_model() {
+    let rig = Rig::new(Scripted::with_replies(vec![
+        Err(ModelError::InvalidRequest("a picture it can't read".into())),
+        blocked(),
+        Ok(calls(&[("t1", "read", json!({"tag": "a"}))])),
+        Ok(say("Fine.")),
+    ]));
+    let picture = |name: &str| ContentBlock::Media {
+        handle: format!("session-media:{name}"),
+        mime_type: "image/png".into(),
+        alt_text: None,
+    };
+    let mut user = Message::user_text("Compare these.");
+    user.content.extend([picture("damaged"), picture("good")]);
+    run_turn(&rig.deps(), &cfg(), &mut Vec::new(), user).unwrap();
+    let seen = rig.model.requests();
+    let has = |i: usize, name: &str| format!("{:?}", seen[i].messages).contains(name);
+    assert!(has(0, "session-media:damaged"));
+    for i in 1..4 {
+        assert!(has(i, "session-media:good"), "request {i}");
+        assert!(!has(i, "session-media:damaged"), "request {i}");
+    }
+    let mut over = seen[2].clone();
+    assert!(over.fallback.take().is_some());
+    assert_eq!(over.messages, seen[1].messages);
+    assert_eq!(over.thinking, seen[1].thinking);
+    assert_eq!(over.tools, seen[1].tools);
+    assert!(
+        over.system
+            .last()
+            .unwrap()
+            .text
+            .contains("who is answering")
+    );
 }
 
 /// Some chats show words before a tool call as a message of their own, and others drop them, so both

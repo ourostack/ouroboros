@@ -12,7 +12,10 @@ use crate::heart::copies::Copies;
 use crate::providers::{LOOK_AGAIN, LaneExecutorRegistry, LiveLanes, parse_lane_fallbacks};
 use ouro_arc::ArcStore;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream, NotYet};
+use ouro_core::{
+    CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream, NotYet,
+    Usage,
+};
 use ouro_mind::LaneName;
 use ouro_mind::bundle::BundleWatcher;
 use std::collections::BTreeSet;
@@ -93,6 +96,9 @@ pub(crate) struct Waiter {
     pub(crate) began_ms: u64,
 }
 
+/// A model a lane moved to, and its name.
+type Moved = Option<(Arc<dyn ModelExecutor>, String)>;
+
 /// A turn's model, waited for while its provider refuses the sign-in.
 pub(crate) struct WaitsForSignIn<M> {
     model: M,
@@ -103,7 +109,7 @@ pub(crate) struct WaitsForSignIn<M> {
     sign_ins: Option<SignIns>,
     waiter: Option<Waiter>,
     /// The model the lane moved to during a wait, for the rest of the turn.
-    moved: Mutex<Option<(Arc<dyn ModelExecutor>, String)>>,
+    moved: Mutex<Moved>,
     left: AtomicBool,
 }
 
@@ -151,32 +157,33 @@ where
         self.left.load(Ordering::SeqCst)
     }
 
-    fn moved(&self) -> Option<(Arc<dyn ModelExecutor>, String)> {
+    fn moved(&self) -> Moved {
         let moved = self.moved.lock().unwrap_or_else(PoisonError::into_inner);
         moved.clone()
     }
 
-    /// Which model is asked now ([`ModelExecutor::identity`]).
-    fn asked(&self) -> *const () {
-        let moved = self.moved();
-        moved.map_or_else(|| self.model.identity(), |(model, _)| model.identity())
+    /// Which model a request asks ([`ModelExecutor::identity`]), with the lane `moved` like this.
+    fn asks(&self, moved: &Moved) -> *const () {
+        let model = moved.as_ref().map(|(model, _)| model.identity());
+        model.unwrap_or_else(|| self.model.identity())
     }
 
-    /// `answer`, once status knows what it says about the next one. That of a model the lane has
-    /// left since says nothing.
+    /// The `answer` of the model `asked`, once status knows what it says about the next one. That of
+    /// a model the lane has left since says nothing.
     fn noted(
         &self,
         sign_ins: &SignIns,
+        asked: &Moved,
         answer: Result<ModelStream, ModelError>,
     ) -> Result<ModelStream, ModelError> {
         let live = LiveLanes::current(&sign_ins.lanes);
-        let on_it = |now: Arc<dyn ModelExecutor>| now.identity() == self.asked();
+        let on_it = |now: Arc<dyn ModelExecutor>| now.identity() == self.asks(asked);
         if !live.executor(self.lane).is_none_or(on_it) {
             return answer;
         }
         let now = sign_ins.clock.now_ms();
         // `complete` tells a model that can't be asked yet as refused.
-        let unread = match (&answer, self.moved()) {
+        let unread = match (&answer, asked) {
             (Err(ModelError::SignInRefused { .. }), Some((model, _))) => model.not_yet(),
             _ => None,
         };
@@ -189,20 +196,18 @@ where
         answer
     }
 
-    /// Takes up the lane's model if it isn't the one asked last.
-    fn move_on(&self, sign_ins: &SignIns) -> bool {
+    /// Takes up the lane's model, and says whether it is another than the one this request `asked`.
+    /// A turn can have two requests waiting, and either may take it up first.
+    fn move_on(&self, sign_ins: &SignIns, asked: &Moved) -> bool {
         let live = sign_ins.live();
         let mut moved = self.moved.lock().unwrap_or_else(PoisonError::into_inner);
-        let asked = moved
-            .as_ref()
-            .map_or_else(|| self.model.identity(), |(m, _)| m.identity());
-        match (live.executor(self.lane), &live.agent.lane(self.lane).model) {
-            (Some(now), Some(name)) if now.identity() != asked => {
-                *moved = Some((self.model.hand_over(now), name.clone()));
-                true
-            }
-            _ => false,
+        if let (Some(now), Some(name)) =
+            (live.executor(self.lane), &live.agent.lane(self.lane).model)
+            && now.identity() != self.asks(&moved)
+        {
+            *moved = Some((self.model.hand_over(now), name.clone()));
         }
+        self.asks(&moved) != self.asks(asked)
     }
 
     /// Waits until the model is worth asking again. The turn beats all the while, so nothing takes
@@ -210,17 +215,18 @@ where
     fn wait(
         &self,
         sign_ins: &SignIns,
+        asked: &Moved,
         cancel: &CancelToken,
         provider: &str,
         refused_ms: u64,
     ) -> Result<(), ModelError> {
         let since = Instant::now();
-        while !self.move_on(sign_ins) {
+        while !self.move_on(sign_ins, asked) {
             // A Mac that slept has waited too, and `since` stands still meanwhile.
             let elapsed = sign_ins.clock.now_ms().saturating_sub(refused_ms);
             if since.elapsed() >= ASK_AGAIN || Duration::from_millis(elapsed) >= ASK_AGAIN {
-                self.refresh(sign_ins, cancel, provider)?;
-                self.move_on(sign_ins);
+                self.refresh(sign_ins, asked, cancel, provider)?;
+                self.move_on(sign_ins, asked);
                 break;
             }
             self.pause(LOOK_AGAIN, sign_ins, cancel)?;
@@ -233,6 +239,7 @@ where
     fn refresh(
         &self,
         sign_ins: &SignIns,
+        asked: &Moved,
         cancel: &CancelToken,
         provider: &str,
     ) -> Result<(), ModelError> {
@@ -240,7 +247,8 @@ where
         if names.is_empty() {
             return Ok(());
         }
-        let here = |names: &BTreeSet<String>| self.look_here(sign_ins, cancel, provider, names);
+        let here =
+            |names: &BTreeSet<String>| self.look_here(sign_ins, asked, cancel, provider, names);
         let Some(not_kept) = here(&names)? else {
             return Ok(());
         };
@@ -255,7 +263,7 @@ where
         while !looks.is_empty() {
             let Some(done) = looks.iter().position(|(.., look)| look.answer().is_some()) else {
                 self.pause(STOP_CHECK, sign_ins, cancel)?;
-                if self.move_on(sign_ins) {
+                if self.move_on(sign_ins, asked) {
                     return Ok(());
                 }
                 if looked.elapsed() >= LOOK_AGAIN {
@@ -286,7 +294,13 @@ where
             }
             let creds = &sign_ins.credentials;
             let found = creds.for_retry(&name, secret, CredentialSource::Vault);
-            if self.take(sign_ins, cancel, provider, vec![(name, as_of, found)])? {
+            if self.take(
+                sign_ins,
+                asked,
+                cancel,
+                provider,
+                vec![(name, as_of, found)],
+            )? {
                 return Ok(());
             }
         }
@@ -298,6 +312,7 @@ where
     fn look_here(
         &self,
         sign_ins: &SignIns,
+        asked: &Moved,
         cancel: &CancelToken,
         provider: &str,
         names: &BTreeSet<String>,
@@ -323,7 +338,7 @@ where
         });
         while !read.is_finished() {
             self.pause(STOP_CHECK, sign_ins, cancel)?;
-            if self.move_on(sign_ins) {
+            if self.move_on(sign_ins, asked) {
                 return Ok(None);
             }
         }
@@ -337,7 +352,7 @@ where
                 None => not_kept.push((name, as_of)),
             }
         }
-        let taken = self.take(sign_ins, cancel, provider, kept)?;
+        let taken = self.take(sign_ins, asked, cancel, provider, kept)?;
         Ok((!taken).then_some(not_kept))
     }
 
@@ -345,6 +360,7 @@ where
     fn take(
         &self,
         sign_ins: &SignIns,
+        asked: &Moved,
         cancel: &CancelToken,
         provider: &str,
         readings: Vec<(String, u64, Result<ResolvedCredential, CredentialError>)>,
@@ -354,7 +370,7 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.check_stop(sign_ins, cancel)?;
-        if self.move_on(sign_ins) {
+        if self.move_on(sign_ins, asked) {
             return Ok(true);
         }
         let mut taken = false;
@@ -485,8 +501,8 @@ where
         if (held || self.leaves(sign_ins)) && !cancel.is_cancelled() {
             return Err(self.leave("the daemon is about to restart"));
         }
-        let ask = || {
-            let Some((model, name)) = self.moved() else {
+        let ask = |moved: &Moved| {
+            let Some((model, name)) = moved else {
                 return self.model.complete(request, cancel);
             };
             if let Some(NotYet { provider, why }) = model.not_yet() {
@@ -495,10 +511,19 @@ where
             }
             let mut request = request.clone();
             if request.model == self.named {
-                request.may_ask(&name)?;
-                request.model = name;
+                request.may_ask(name)?;
+                request.model.clone_from(name);
             }
-            model.complete(&request, cancel)
+            let stream = model.complete(&request, cancel)?;
+            Ok(Box::new(stream.map(|event| {
+                event.map(|event| match event {
+                    ModelEvent::Usage(usage) => ModelEvent::Usage(Usage {
+                        by_another: true,
+                        ..usage
+                    }),
+                    other => other,
+                })
+            })) as ModelStream)
         };
         let tell = |event, level, why: &str| {
             let now = sign_ins.clock.now_ms();
@@ -515,7 +540,8 @@ where
         // Dropping the last look's wait only after the next one is noted keeps when it began.
         let mut waiting = None;
         loop {
-            let (provider, why) = match self.noted(sign_ins, ask()) {
+            let asked = self.moved();
+            let (provider, why) = match self.noted(sign_ins, &asked, ask(&asked)) {
                 Err(ModelError::SignInRefused { provider, why }) => (provider, why),
                 answered if waiting.is_none() => return answered,
                 answered => {
@@ -549,7 +575,7 @@ where
             };
             let noted = sign_ins.credentials.wait_for_sign_in(unread, now);
             waiting = Some((noted, cancel.waiting()));
-            self.wait(sign_ins, cancel, &provider, now)?;
+            self.wait(sign_ins, &asked, cancel, &provider, now)?;
             // Whoever gave up on the answer and asked again gets the same one.
             if let Some(waiter) = &self.waiter
                 && let Err(e) = waiter.arc.join_resent(&waiter.key, now)

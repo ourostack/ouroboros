@@ -8571,33 +8571,59 @@ async function a2aCardOnV2(command: Extract<A2ACliCommand, { kind: "a2a.card" }>
   return text
 }
 
+/** Changes, moves or copies an ouro-v2 agent's key with ouro-v2's own A2A program, which says in this terminal what to do next. */
+async function a2aKeyOnV2(command: Extract<A2AClientCliCommand, { kind: "a2a.identity" }> & { agent: string }, deps: OuroCliDeps): Promise<string> {
+  const { agent, keyAction, keyArgs = [] } = command
+  if (command.json) throw Object.assign(new Error(`--change-key has no JSON answer for an agent on ouro-v2. Nothing was changed. Run it without --json.`), { code: "usage" })
+  const root = agentBundleRoot(agent, deps)
+  const { a2aKeySteps, knownDids } = await import("./a2a-key-v2")
+  const { PUBLIC_A2A_IDENTITY_FILE } = await import("../../a2a/identity")
+  const file = path.join(root, PUBLIC_A2A_IDENTITY_FILE)
+  const known = knownDids(file)
+  if (!known) {
+    throw Object.assign(new Error(`${file} should name the DID other agents know ${agent} by, and can't be read. Nothing was changed. Restore it from the agent's Git history or a backup, then try again.`), { code: "a2a-identity-unreadable" })
+  }
+  /* v8 ignore next -- production default: tests name a home of their own @preserve */
+  const home = deps.homeDir ?? os.homedir()
+  const steps = a2aKeySteps({ known, root, home, agent, ...(keyAction ? { action: keyAction } : {}), keyArgs })
+  if (!steps) throw a2aOff(agent)
+  for (const step of steps) {
+    /* v8 ignore next -- production default: tests stand in for the program @preserve */
+    const exitCode = await (deps.runA2AProgram ?? runA2AProgram)(step)
+    if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "its A2A key can't be changed")
+    if (exitCode !== 0) {
+      deps.setExitCode?.(exitCode)
+      if (step.some((word) => word === `--expect-did`)) deps.writeStdout("If it says it doesn't know --expect-did, the programs that run agents here are older than ouro. Run ouro update, then try again.")
+      break
+    }
+  }
+  return ""
+}
+
+function a2aOff(agent: string): Error {
+  return Object.assign(new Error(`${agent} doesn't take messages from other agents yet, so it has no DID. Run: ouro connect a2a --agent ${shellArg(agent)}`), { code: "a2a-off" })
+}
+
 /** The DID an ouro-v2 agent publishes. Its key is ouro-v2's: looking for v1's would make a second one. */
 async function a2aIdentityOnV2(command: Extract<A2AClientCliCommand, { kind: "a2a.identity" }> & { agent: string }, deps: OuroCliDeps): Promise<string> {
   const { agent } = command
   const root = agentBundleRoot(agent, deps)
   const { readPublishedA2ADid } = await import("../../a2a/identity")
   const did = readPublishedA2ADid(root)
-  if (!did) throw Object.assign(new Error(`${agent} doesn't take messages from other agents yet, so it has no DID. Run: ouro connect a2a --agent ${shellArg(agent)}`), { code: "a2a-off" })
-  if (command.changeKey) {
-    const program = `sense-a2a identity --agent-name ${shellArg(agent)}`
-    /* v8 ignore next -- production default: tests name a home of their own @preserve */
-    const home = deps.homeDir ?? os.homedir()
-    // ouro-v2 changes only a key it keeps in this folder; `ouro connect a2a` leaves the key in the login keychain.
-    const movable = !fs.existsSync(path.join(home, ".ouro-cli", "a2a", "identities", `${agent}.identity`))
-    throw Object.assign(new Error([
-      `${agent} runs on ouro-v2, whose own A2A program changes the key. Nothing was changed. Run:`,
-      ...(movable ? [`${program} --keep-off-keychain ${did}`] : []),
-      `${program} --change-key ${shellArg(root)}`,
-      `Do what that prints first (an agent on a relay has to join it again), then run: ouro restart --agent ${shellArg(agent)}`,
-    ].join("\n")), { code: "runs-on-v2" })
-  }
+  if (!did) throw a2aOff(agent)
   const text = command.json ? JSON.stringify({ did, agent }) : `did: ${did}`
   deps.writeStdout(text)
   return text
 }
 
 async function executeA2AClientCommand(command: A2AClientCliCommand, deps: OuroCliDeps): Promise<string> {
-  if (command.kind === "a2a.identity" && command.agent && !command.copyForV2 && runsOnV2(command.agent, deps)) return a2aIdentityOnV2({ ...command, agent: command.agent }, deps)
+  if (command.kind === "a2a.identity" && command.agent && !command.copyForV2 && runsOnV2(command.agent, deps)) {
+    const onV2 = { ...command, agent: command.agent }
+    return command.changeKey || command.keyAction ? a2aKeyOnV2(onV2, deps) : a2aIdentityOnV2(onV2, deps)
+  }
+  if (command.kind === "a2a.identity" && (command.keyAction || command.keyArgs)) {
+    throw Object.assign(new Error(`${command.agent} runs on v1, which keeps its A2A key in its vault. Nothing was changed. To give it a new key, run: ouro a2a identity --agent ${shellArg(command.agent!)} --change-key`), { code: "needs-v2" })
+  }
   const { changeSelfA2AKey, copyA2AIdentityForV2, defaultA2AIdentityFile, loadOrMintA2AIdentityFile, loadSelfA2AIdentity } = await import("../../a2a/identity")
   if (command.kind === "a2a.identity" && command.agent && command.changeKey) {
     const changed = await changeSelfA2AKey({ agentName: command.agent })

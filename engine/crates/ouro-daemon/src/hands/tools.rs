@@ -44,6 +44,7 @@ use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
 use crate::resume::Found as Before;
 use crate::sense_bridge::voice_note_transcriber;
+use crate::senses::peers;
 use crate::signed_in::SignedIn;
 use child_calls::ChildCalls;
 use child_registry::{ChildRegistry, Left, ended};
@@ -1593,6 +1594,14 @@ impl DaemonTools {
             .unwrap_or_default()
     }
 
+    fn peer_billing(&self) -> String {
+        let host = self.host();
+        let here = host.as_ref().is_some_and(|h| h.is_connected("a2a"));
+        let copies = self.copies.get();
+        let elsewhere = copies.is_some_and(|c| c.is_elsewhere(host.as_ref(), "a2a"));
+        peers::billing_note(&self.bundle_root, self.store.as_deref(), here, elsewhere)
+    }
+
     fn host(&self) -> Option<Host> {
         self.sense_host
             .lock()
@@ -1787,15 +1796,17 @@ impl DaemonTools {
             }
         }
         let host = self.connected_host(sense)?;
-        // What a handed-off job has for a person's chat goes in that chat, for its turn to say.
+        // What a handed-off job, or a turn the daemon began by itself, has for a person's chat goes
+        // in that chat, for its turn to say.
         // One an older version sent or handed over goes on as it began.
         let unsent = || -> ouro_arc::Result<bool> {
             Ok(host.store().get_side_effect(&idempotency_key)?.is_none()
                 && !host.was_handed(sense, &idempotency_key)?)
         };
-        let to_job = if attachments.is_empty()
+        let of_job = crate::heart::hand_off::of_job(host.store(), &ctx.session_id);
+        let to_chat = if attachments.is_empty()
             && sense != receipts::PEERS
-            && crate::heart::hand_off::of_job(host.store(), &ctx.session_id)
+            && (of_job || crate::heart::began_by_itself(&ctx.session_id))
             && unsent().map_err(|e| e.to_string())?
         {
             let asked = crate::heart::hand_off::asked_in(
@@ -1804,17 +1815,18 @@ impl DaemonTools {
                 sense,
                 conversation_id,
             );
-            let mut asked = asked
-                .or_else(|| host.person_in(sense, conversation_id))
-                .ok_or_else(|| nobody_to_tell(sense, conversation_id))?;
-            if let Some(id) = to.in_reply_to {
+            let mut asked = asked.or_else(|| host.person_in(sense, conversation_id));
+            if of_job && asked.is_none() {
+                return Err(nobody_to_tell(sense, conversation_id));
+            }
+            if let Some((asked, id)) = asked.as_mut().zip(to.in_reply_to) {
                 asked.transport_meta["reply_to"] = json!({"message_id": id});
             }
-            Some(asked)
+            asked
         } else {
             None
         };
-        if to_job.is_none()
+        if to_chat.is_none()
             && sense == IMESSAGE_SENSE
             && made_here
             && ctx.subagent_depth == 0
@@ -1921,12 +1933,14 @@ impl DaemonTools {
             // Only now, so a warning doesn't have the same send pointed out twice.
             self.no_longer_held(&ctx.session_id, &to, text, &said);
         }
-        if let Some(asked) = to_job {
+        if let Some(asked) = to_chat {
             let handed = host.put_in_chat(
                 sense,
                 &asked,
                 (&ctx.session_id, ctx.trust),
-                crate::heart::hand_off::about_job_in(host.store(), &ctx.session_id),
+                of_job
+                    .then(|| crate::heart::hand_off::about_job_in(host.store(), &ctx.session_id))
+                    .flatten(),
                 &idempotency_key,
                 text,
             );
@@ -3096,15 +3110,21 @@ impl DaemonTools {
         DeskRecord::check_name(name).map_err(|e| e.to_string())?;
         if let Some(store) = &self.store {
             let source = store.tool_source(ctx, self.clock.now_ms());
-            if store.keep_line_sources(text, &source).is_ok()
+            // Kept for the line as the file will have it, and before the fence below, which holds
+            // the database.
+            let hidden = store.hide_chat_text(text).map_err(|e| e.to_string())?;
+            if store.keep_line_sources(&hidden, &source).is_ok()
                 && let Some(hook) = &self.on_arc_write
             {
                 hook();
             }
         }
-        (self.desk.append(kind, name, text))
-            .map(|p| format!("appended to {}", p.display()))
-            .map_err(|e| e.to_string())
+        ouro_arc::with_hidden_history(&self.bundle_root.join("state"), text, |hidden| {
+            self.desk.append(kind, name, hidden)
+        })
+        .map_err(|e| e.to_string())?
+        .map(|p| format!("appended to {}", p.display()))
+        .map_err(|e| e.to_string())
     }
 
     /// A note that starts with its day, today's unless it names one, so a search can tell its age.
@@ -3273,7 +3293,7 @@ impl ToolExecutor for DaemonTools {
                     "type": "object",
                     "properties": {
                         "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. Background commands: `SELECT command, status, exit_code FROM jobs`. Mutually exclusive with `table`."},
-                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings, turn boundaries and how long chat, scheduled and command turns took to get ready (`preparation`; its `host` step is waiting for a model, checking the sender, reading attachments and, on Windows, a foreground command in the session; `friends` is telling the friends server, and starting the MCP servers for it; `command` is waiting for the turn's own command that went on through a restart, and ending those of turns that are over; `notes` is what was left to wait for your other machines' notes, read beside the steps before it, and `notes_read` splits the whole read: when it `ended` as `failed`, `gave_up` or `remote_away`, you may have lacked the newest; `evidence` is finding out who wrote, what you owe and what limits people set, and `evidence_parts` splits that: its `picture_ms` and, in a group, `roster_ms` are waiting for the friends server), read `daemon_events` (newest first, matched by `turn_id`). What happened in a turn says which, in which chat (`session_id`) and how many milliseconds in (`turn_ms`). It also says whether a chat had to wait so long that a short word was asked for (`first_word_due`), and whose words reached them first: `first_word_from_word_step`, `first_word_from_turn` (any other step's) or `first_word_none`. Its `word_request` says in `request` how long that request waited for its first byte and how much of the chat it read from the prompt cache. An answer that ends the turn counts once it is written; its delivery isn't checked. `first_request_asked` is when the request that was running when that word fell due was asked, and the other `first_request_` row written with it what became of it: `answered` (it began to, wanted or not), `rested` (`rest` or NO_REPLY was all the turn read of it), `stopped` (the model's service blocked it, even after its first words), `failed` (likewise), `said_nothing`, or `let_go_` and why (`let_go_turn_went_on` is also a stop by the person). For when a safety check blocked a model, read `arc_records` with kind `model_blocks`. Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
+                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings, turn boundaries and how long chat, scheduled and command turns took to get ready (`preparation`; its `host` step is waiting for a model, checking the sender, reading attachments and, on Windows, a foreground command in the session; `friends` is telling the friends server, and starting the MCP servers for it; `command` is waiting for the turn's own command that went on through a restart, and ending those of turns that are over; `notes` is what was left to wait for your other machines' notes, read beside the steps before it, and `notes_read` splits the whole read: when it `ended` as `failed`, `gave_up` or `remote_away`, you may have lacked the newest; `evidence` is finding out who wrote, what you owe and what limits people set, and `evidence_parts` splits that: its `picture_ms` and, in a group, `roster_ms` are waiting for the friends server; without a roster to tell, that goes on beside the steps before it, so `picture_ms` can be longer than `evidence`), read `daemon_events` (newest first, matched by `turn_id`). What happened in a turn says which, in which chat (`session_id`) and how many milliseconds in (`turn_ms`). It also says whether a chat had to wait so long that a short word was asked for (`first_word_due`), and whose words reached them first: `first_word_from_word_step`, `first_word_from_turn` (any other step's) or `first_word_none`. Its `word_request` says in `request` how long that request waited for its first byte and how much of the chat it read from the prompt cache. An answer that ends the turn counts once it is written; its delivery isn't checked. `first_request_asked` is when the request that was running when that word fell due was asked, and the other `first_request_` row written with it what became of it: `answered` (it began to, wanted or not), `rested` (`rest` or NO_REPLY was all the turn read of it), `stopped` (the model's service blocked it, even after its first words), `failed` (likewise), `said_nothing`, or `let_go_` and why (`let_go_turn_went_on` is also a stop by the person). For when a safety check blocked a model, read `arc_records` with kind `model_blocks`. Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
                         "id": {"type": "string", "description": "With `table`: only the row with this id."},
                         "lane": {"type": "string", "enum": ["outward", "inner"], "description": "With `table`: only rows in this lane (`obligations`)."},
                         "kind": {"type": "string", "description": "With `table`: only rows of this kind."},
@@ -3346,14 +3366,14 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense of any of your machines. Check an unconfirmed one by its chat in `peek_session` before resending; never resend an iMessage. A2A `submission` is acceptance or relay queueing, not completion. Keep `message_id` for `sent_message_status`.",
+                "Send a message through a sense of any of your machines. Check an unconfirmed one by its chat in `peek_session` before resending; never resend an iMessage.",
                 json!({
                     "type": "object",
                     "required": [AS_SAID, "sense", "conversation_id"],
                     "properties": {
                         AS_SAID: {"type": "string", "description": "One line: how this fits what people here have said about it and want now. Asked how everything is, the whole list first."},
                         "sense": {"type": "string", "description": "Such as `teams`, `imessage`, `mail`, `a2a` or `ahp`."},
-                        "conversation_id": {"type": "string", "description": "The chat, or a session id (`<sense>:<conversation_id>`). For a2a, the peer's did:key; an agent in Family also gets your board."},
+                        "conversation_id": {"type": "string", "description": format!("The chat, or a session id (`<sense>:<conversation_id>`). For a2a, the peer's did:key; an agent in Family also gets your board.{}", self.peer_billing())},
                         "in_reply_to": {"type": "string", "description": "For a message headed `[message <id>, replying to ...]`, that first id. Any other was in the main chat: leave this out, or it starts a thread. When two wait on you, answer each in its own."},
                         "text": {"type": "string", "description": "The message, or the files' caption. Before you say something is ready, reread what they asked and open the finished thing as they will; fix what differs, or say so."},
                         "attachments": {
@@ -3515,6 +3535,7 @@ impl ToolExecutor for DaemonTools {
             )
             .with_effect(Effect::Read, false),
             super::shared_login::descriptor(),
+            super::chat_secrets::descriptor(),
         ]
     }
 
@@ -3583,6 +3604,15 @@ impl ToolExecutor for DaemonTools {
             "vouch_for" => self.vouch_for(&call.input, ctx),
             "set_time_zone" => self.set_time_zone(&call.input, ctx),
             "shared_login" => super::shared_login::run(&self.bundle_root, &call.input, ctx, cancel),
+            "keep_secret" => super::chat_secrets::run(
+                &self.bundle_root,
+                self.store.as_deref(),
+                &self.redactor,
+                self.host().as_ref(),
+                &call.input,
+                ctx,
+                cancel,
+            ),
             other => Err(format!(
                 "unknown tool `{other}` in session {}",
                 ctx.session_id

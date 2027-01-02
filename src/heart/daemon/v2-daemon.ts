@@ -179,7 +179,10 @@ export function v2AuthArgs(provider: string, from: "stdin" | "vault" | "new-in-v
  * The ouro-v2 commands whose answers are about the setup and suggest what to type next. The others print what an agent
  * said, remembers or asks approval for, which must reach the reader as it is, so only their errors are said as `ouro`'s.
  */
-const SUGGESTS = new Set(["auth", "backup", "cancel", "doctor", "models", "restart", "senses"])
+const SUGGESTS = new Set(["auth", "backup", "cancel", "connect-messages", "doctor", "models", "restart", "rollback", "senses"])
+
+/** Of those, what is about this computer or several agents, so no one agent is known. */
+const OF_NO_AGENT = new Set(["connect-messages", "doctor", "rollback"])
 
 /** What these print belongs to somebody else: the coding tool that reads it, or the tool that was called and failed. */
 const NOT_ITS_OWN = /^(?:mcp-serve|acp-serve|mcp call)(?: |$)/
@@ -190,13 +193,17 @@ interface SaysOuro {
   errorsOnly: boolean
   chat?: true
   json?: boolean
+  only?: "search" | "undo"
 }
 
 function suggestsFor(args: string[]): SaysOuro | undefined {
   if (NOT_ITS_OWN.test(args.slice(0, 2).join(" "))) return undefined
   const bundle = args.includes("--bundle") ? args[args.indexOf("--bundle") + 1] : undefined
   const agent = bundle ? path.basename(bundle, ".ouro") : ""
-  return { agent, errorsOnly: !SUGGESTS.has(args[0]!) || (agent === "" && args[0] !== "doctor"), json: args.includes("--json") }
+  const json = args.includes("--json")
+  if (agent !== "" && args[0] === "memory" && args[1] === "search") return { agent, errorsOnly: false, json, only: "search" }
+  if (agent !== "" && args[0] === "undo-later" && !json) return { agent, errorsOnly: false, only: "undo" }
+  return { agent, errorsOnly: !SUGGESTS.has(args[0]!) || (agent === "" && !OF_NO_AGENT.has(args[0]!)), json }
 }
 
 /**
@@ -318,13 +325,13 @@ async function runInTerminal(binary: string, args: string[], input?: string, say
   let answerAsOuro: ((text: string) => string) | undefined
   if (says) {
     // Loaded here because this file is part of every `ouro` start.
-    const { sayOuro, sayOuroInJson, sayOuroOfATurn } = await import("./say-ouro")
+    const { sayOuro, sayOuroInJson, sayOuroOfASearch, sayOuroOfATurn, sayOuroOfAnUndo } = await import("./say-ouro")
     const say = says.chat ? sayOuroOfATurn : sayOuro
     const { commandsHere } = await import("./hatch-prompts")
     const ouro = ouroHere()
     const words = (text: string): string => commandsHere(say(text, says.agent), ouro)
     asOuro = words
-    answerAsOuro = says.json ? (text) => sayOuroInJson(text, words) : words
+    answerAsOuro = says.only === "search" ? (text) => sayOuroOfASearch(text, words, says.json === true) : says.only === "undo" ? (text) => sayOuroOfAnUndo(text, words) : says.json ? (text) => sayOuroInJson(text, words) : words
   }
   let child: ChildProcess | undefined
   // A coding tool stops its server by signalling this process alone, and must not leave ouro-v2 behind.

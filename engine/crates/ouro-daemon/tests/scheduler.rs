@@ -3943,6 +3943,44 @@ mod steps_nobody_is_on {
         assert_eq!(desk.turns_in(DAY), 1);
     }
 
+    /// A chat that was handed the question may not ask it, so somebody has to look, and once.
+    #[test]
+    fn a_question_only_handed_to_a_chat_gets_one_look_an_hour_later() {
+        let desk = Desk::new();
+        desk.card("blocked", "Which harbour?");
+        assert_eq!(desk.turns_in(65 * MINUTE), 1);
+        let prompt = desk.model.prompts().pop().unwrap();
+        let handed = prompt.split("\n- ").find(|p| p.contains("says `handed`"));
+        assert!(handed.unwrap().contains("`Look again by:`"), "{prompt}");
+        let handed = "Which harbour? Handed to Nora's chat at 13:05.";
+        desk.card(
+            "blocked",
+            &format!("{handed} Look again by: 2026-12-10T14:05Z"),
+        );
+        assert_eq!(desk.turns_in(55 * MINUTE), 0);
+        assert_eq!(desk.turns_in(10 * MINUTE), 1);
+        let look = desk.model.prompts().pop().unwrap();
+        assert!(look.contains("don't send it there again"), "{look}");
+        desk.card(
+            "blocked",
+            &format!("{handed} She was asked there at 13:06."),
+        );
+        assert_eq!(desk.turns_in(3 * DAY), 0);
+    }
+
+    #[test]
+    fn a_question_the_last_turn_handed_to_a_chat_gets_its_look_too() {
+        let desk = Desk::new();
+        desk.card("in progress", "");
+        assert_eq!(desk.turns_in(DAY), 3);
+        let last = desk.model.prompts().pop().unwrap();
+        assert!(last.contains("leave `Look again by:` out"), "{last}");
+        desk.card("blocked", "Which harbour? Handed to Nora's chat at 15:05.");
+        assert_eq!(desk.turns_in(DAY), 1);
+        let look = desk.model.prompts().pop().unwrap();
+        assert!(look.contains("don't send it there again"), "{look}");
+    }
+
     #[test]
     fn a_need_written_without_a_question_mark_is_asked_once_too() {
         let desk = Desk::new();

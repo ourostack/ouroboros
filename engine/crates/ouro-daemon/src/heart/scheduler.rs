@@ -2104,7 +2104,7 @@ impl BackgroundScheduler {
         );
         if delivered {
             receipt.outcome = "completed".into();
-            receipt.summary = "The busy chat sent the reminder.".into();
+            receipt.summary = "The chat has the reminder.".into();
         } else if submitted {
             receipt.outcome = "submitted".into();
             receipt.summary =
@@ -2516,8 +2516,14 @@ impl BackgroundScheduler {
                 })
             })
             .collect();
+        // The chat has it now, and may decide to say nothing.
+        let in_chat = |sense: &str, conv: &str| {
+            super::began_by_itself(&run_session)
+                && (self.daemon.saved_turn_handed(&run_session, &key).iter())
+                    .any(|(s, c)| is_there((s, c), sense, conv))
+        };
         let verdict = target.as_ref().map(|(sense, conv)| {
-            if !handed && wrote_in(sense, conv) {
+            if !handed && (wrote_in(sense, conv) || in_chat(sense, conv)) {
                 return ReminderVerdict::Delivered;
             }
             // A handed reminder settles with the chat that took it, whatever else the run sent.
@@ -3214,11 +3220,13 @@ impl BackgroundScheduler {
             && scheduler_lane(&self.daemon) == LaneName::Inner
         {
             self.habit_stage(&rec.id, "the previous heartbeat's followup to finish");
+            let desk = (self.daemon.desk_home()).filter(|_| self.daemon.bundle().agent.desk);
             match crate::proprioception::inner::fix::dispatch(
                 &self.daemon,
                 arc,
                 self.lanes.executor(LaneName::Inner),
                 || admit_habit_run(remaining),
+                &|issue| crate::hands::friction_issue::check(desk.as_deref(), issue),
             ) {
                 Ok(true) => return 2,
                 Ok(false) => {}

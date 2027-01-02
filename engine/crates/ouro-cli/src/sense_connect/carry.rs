@@ -575,7 +575,8 @@ impl Connect<'_> {
             );
             Brought::new(channel, "elsewhere", text)
         };
-        match self.elsewhere() {
+        // With nothing to set it up from, waiting could only change why it isn't.
+        match self.elsewhere(record.is_some()) {
             Err(stop) => return Brought::stopped(channel, stop),
             Ok(Some(holder)) => {
                 let silent = holder.silent();
@@ -617,10 +618,14 @@ impl Connect<'_> {
             Ok(None) => {}
         }
         let Some(record) = record else {
+            let mut problem = "the agent's vault doesn't have it yet".to_string();
+            if !(self.hears)() {
+                problem += ", and another computer that can't be heard yet may have it";
+            }
             return Brought::stopped(
                 channel,
                 (
-                    "the agent's vault doesn't have it yet".into(),
+                    problem,
                     format!(
                         "run `{}` here, or run `ouro update` on the computer that had it, wait two minutes, and run `{}` here again",
                         self.command(),

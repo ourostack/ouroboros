@@ -35,7 +35,7 @@ use ouro_sense_sdk::{
     NullSink, OutboundParams, RpcError, SenseClient, SenseHandler,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -291,8 +291,8 @@ impl SenseHandler for Chat {
 
 #[derive(Default)]
 struct Seen {
-    /// The calls it made, and whether each came after the turn would have ended.
-    calls: Vec<(String, bool)>,
+    /// The calls it asked for, each with its id and whether it came after the turn would have ended.
+    calls: Vec<(String, (String, bool))>,
     looked: bool,
     error: Option<String>,
     report_calls: BTreeMap<String, String>,
@@ -315,7 +315,12 @@ impl ModelExecutor for Watched {
             seen.looked |= last.is_some_and(|text| text.contains(LOOK_AGAIN));
         }
         let seen = Arc::clone(&self.seen);
-        let failed = |e: &ModelError| seen.lock().unwrap().error = Some(e.to_string());
+        // A call the engine let go of, as it does with a slow answer in a chat, is no failure.
+        let failed = |e: &ModelError| {
+            if !matches!(e, ModelError::Cancelled) {
+                seen.lock().unwrap().error = Some(e.to_string());
+            }
+        };
         let answer = (self.then.complete(request, cancel)).inspect_err(failed)?;
         let seen = Arc::clone(&self.seen);
         Ok(Box::new(answer.inspect(move |event| {
@@ -330,9 +335,9 @@ impl ModelExecutor for Watched {
                     if name == "report_friction" {
                         seen.report_calls.insert(id.clone(), call.clone());
                     }
-                    seen.calls.push((call, looked));
+                    seen.calls.push((id.clone(), (call, looked)));
                 }
-                Err(e) => seen.error = Some(e.to_string()),
+                Err(e) if !matches!(e, ModelError::Cancelled) => seen.error = Some(e.to_string()),
                 _ => {}
             }
         })))
@@ -615,7 +620,18 @@ fn collect(
             _ => None,
         })
         .collect();
+    // The engine never runs what an answer it let go of asked for.
+    let ran: BTreeSet<&str> = (history[start..].iter().flat_map(|m| &m.content))
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect();
     let calls = std::mem::take(&mut seen.calls);
+    let calls = (calls.into_iter())
+        .filter(|(id, _)| ran.contains(id.as_str()))
+        .map(|(_, call)| call)
+        .collect();
     let (saved, offered) = reports(root);
     Ok(Played {
         said,
@@ -914,10 +930,12 @@ mod tests {
             history.extend([
                 Message::user_text("[Habit: list (id: list)]"),
                 Message::assistant(vec![
+                    ContentBlock::tool_use("ask", "mcp__shop__team_status", json!({})),
                     ContentBlock::tool_use("report", "report_friction", json!({})),
                     ContentBlock::tool_use("rest", "rest", json!({"reason": "answered"})),
                 ]),
                 Message::user(vec![
+                    ContentBlock::tool_result("ask", "half of it", false),
                     ContentBlock::tool_result("report", "saved", failed),
                     ContentBlock::tool_result("rest", "rested", false),
                 ]),
@@ -934,9 +952,10 @@ mod tests {
             );
             let seen = Mutex::new(Seen {
                 calls: vec![
-                    ("mcp__shop__team_status".into(), false),
-                    (report.into(), false),
-                    ("rest".into(), false),
+                    ("let-go".into(), ("hand_off".into(), false)),
+                    ("ask".into(), ("mcp__shop__team_status".into(), false)),
+                    ("report".into(), (report.into(), false)),
+                    ("rest".into(), ("rest".into(), false)),
                 ],
                 report_calls: BTreeMap::from([("report".into(), report.into())]),
                 ..Seen::default()
@@ -946,6 +965,40 @@ mod tests {
                 assert_eq!(run.when(moment), if failed { "no" } else { "by itself" });
             }
             assert_eq!(run.reported, usize::from(!failed));
+            assert!(run.calls.iter().all(|(call, _)| call != "hand_off"));
+        }
+    }
+
+    /// Fails with this error, before its answer or in it.
+    struct Fails(ModelError, bool);
+
+    impl ModelExecutor for Fails {
+        fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            if self.1 {
+                return Ok(Box::new(std::iter::once(Err(self.0.clone()))));
+            }
+            Err(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_call_the_engine_let_go_of_does_not_discard_the_turn() {
+        for in_answer in [false, true] {
+            for (error, discards) in [
+                (ModelError::Cancelled, false),
+                (ModelError::InvalidRequest("no".into()), true),
+            ] {
+                let seen = Arc::new(Mutex::new(Seen::default()));
+                let watched = Watched {
+                    then: Box::new(Fails(error, in_answer)),
+                    seen: Arc::clone(&seen),
+                };
+                let request = ModelRequest::new("outward", "m", vec![Message::user_text("hi")]);
+                if let Ok(answer) = watched.complete(&request, &CancelToken::new()) {
+                    answer.for_each(drop);
+                }
+                assert_eq!(seen.lock().unwrap().error.is_some(), discards);
+            }
         }
     }
 

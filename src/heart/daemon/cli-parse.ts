@@ -419,6 +419,8 @@ export function usage(): string {
     "  ouro a2a serve [--agent <name>] [--host <host>] [--port <port>] [--base-url <url>] [--path <path>]",
     "  ouro gateway serve --keys-dir <dir> [--host <host>] [--port <port>] [--state <path>] [--upstream <url>] [--cooldown-minutes <n>]",
     "  ouro a2a identity [--identity-file <path> | --agent <name> [--copy-for-v2 | --change-key]] [--json]",
+    "  ouro a2a identity --agent <name> <--change-key | --keep-off-keychain> [--identity-id <id>] [--keychain-service <name>]",
+    "  ouro a2a identity --agent <name> <--replace-lost-key | --move-key-file <path> | --copy-key-to <path>> [--identity-id <id>] [--keychain-service <name>] [--plaintext-key-dir <dir>]",
     "  ouro a2a message --to <card-url> --text <text> [--context <id>] [--delegated] [--identity-file <path>] [--json]",
     "  ouro a2a outbox list --to <card-url> [--since <cursor>] [--identity-file <path>] [--json]",
     "  ouro a2a outbox ack --to <card-url> --ids <id,id,...> [--identity-file <path>] [--json]",
@@ -2045,20 +2047,29 @@ function parseA2ACommand(args: string[]): OuroCliCommand {
   }
 
   if (sub === "identity") {
-    const usageText = "Usage: ouro a2a identity [--identity-file <path> | --agent <name> [--copy-for-v2 | --change-key]] [--json]"
+    const usageText = "Usage: ouro a2a identity [--identity-file <path> | --agent <name> [--copy-for-v2 | --change-key]] [--json] | ouro a2a identity --agent <name> <--change-key | --keep-off-keychain> [--identity-id <id>] [--keychain-service <name>] | ouro a2a identity --agent <name> <--replace-lost-key | --move-key-file <path> | --copy-key-to <path>> [--identity-id <id>] [--keychain-service <name>] [--plaintext-key-dir <dir>]"
     let identityFile: string | undefined
     let copyForV2 = false
     let changeKey = false
     let json = false
+    const keyActions: string[][] = []
+    const keyArgs: string[] = []
     for (let i = 0; i < rest.length; i += 1) {
+      const value = rest[i + 1]?.startsWith("--") ? undefined : rest[i + 1]
+      if (rest[i] === "--keep-off-keychain" || rest[i] === "--replace-lost-key") { keyActions.push([rest[i]!]); continue }
+      if (value && (rest[i] === "--move-key-file" || rest[i] === "--copy-key-to")) { keyActions.push([rest[i]!, value]); i += 1; continue }
+      if (value && ["--identity-id", "--keychain-service", "--plaintext-key-dir"].includes(rest[i]!)) { keyArgs.push(rest[i]!, value); i += 1; continue }
       if (rest[i] === "--identity-file" && rest[i + 1]) { identityFile = rest[++i]; continue }
       if (rest[i] === "--copy-for-v2") { copyForV2 = true; continue }
       if (rest[i] === "--change-key") { changeKey = true; continue }
       if (rest[i] === "--json") { json = true; continue }
       throw new Error(usageText)
     }
-    if (agent ? identityFile || (copyForV2 && changeKey) : copyForV2 || changeKey) throw new Error(usageText)
-    return { kind: "a2a.identity", ...(agent ? { agent } : {}), ...(copyForV2 ? { copyForV2: true } : {}), ...(changeKey ? { changeKey: true } : {}), ...(identityFile ? { identityFile } : {}), ...(json ? { json: true } : {}) }
+    const actions = keyActions.length + Number(copyForV2) + Number(changeKey)
+    if (agent ? identityFile || actions > 1 : actions > 0) throw new Error(usageText)
+    if ((keyActions.length > 0 && json) || (keyArgs.length > 0 && (copyForV2 || actions === 0))) throw new Error(usageText)
+    if (keyArgs.includes("--plaintext-key-dir") && (changeKey || keyActions[0]?.[0] === "--keep-off-keychain")) throw new Error(usageText)
+    return { kind: "a2a.identity", ...(agent ? { agent } : {}), ...(copyForV2 ? { copyForV2: true } : {}), ...(changeKey ? { changeKey: true } : {}), ...(keyActions[0] ? { keyAction: keyActions[0] } : {}), ...(keyArgs.length > 0 ? { keyArgs } : {}), ...(identityFile ? { identityFile } : {}), ...(json ? { json: true } : {}) }
   }
 
   if (sub === "message") {

@@ -418,6 +418,9 @@ pub struct ApprovalCheckpoint {
     /// The asker's last reading, even when the opening has since been trimmed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_clock: Option<crate::TurnClock>,
+    /// Pictures left out of this turn's requests. Never put inline image data in a checkpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_picture_ids: Vec<String>,
     /// Durable lifecycle stage across crash-restart boundaries.
     #[serde(default, skip_serializing_if = "ApprovalStage::is_pending")]
     pub stage: ApprovalStage,
@@ -505,6 +508,7 @@ impl ApprovalCheckpoint {
             made_by_backup: None,
             read_notes: Vec::new(),
             turn_clock: None,
+            refused_picture_ids: Vec::new(),
             stage: ApprovalStage::Pending,
             assistant_message: None,
             assistant_message_id: None,

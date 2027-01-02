@@ -25,13 +25,13 @@ pub(super) fn other_copy(w: &World, listener: &str) -> Value {
 pub(super) const SILENT_S: u64 = 3 * 60;
 
 /// A file that holds git up for as long as it is there, and one that shows that git got to it.
-struct Hold {
+pub(super) struct Hold {
     file: PathBuf,
     entered: PathBuf,
 }
 
 impl Hold {
-    fn new(w: &World, name: &str) -> Self {
+    pub(super) fn new(w: &World, name: &str) -> Self {
         let at = |what: &str| w.dir.path().join(format!("{name}-{what}"));
         let hold = Self {
             file: at("hold"),
@@ -43,7 +43,7 @@ impl Hold {
 
     /// Shell for the first process that gets here to wait, and any later one to go on at once. The
     /// calls between machines have git in a folder of their own, and never wait here.
-    fn first(&self) -> String {
+    pub(super) fn first(&self) -> String {
         format!(
             "if test \"${{PWD##*/}}\" = copies.git && mkdir '{}' 2>/dev/null; then echo $$ > '{}'; while test -e '{}'; do sleep 0.05; done; fi",
             self.entered.display(),
@@ -57,7 +57,7 @@ impl Hold {
     }
 
     /// Waits for the process that is held, and returns its id.
-    fn until_entered(&self) -> String {
+    pub(super) fn until_entered(&self) -> String {
         let pid = || std::fs::read_to_string(self.pid()).ok();
         let held = crate::patience::until_some("git got to where it is held", || {
             pid().filter(|pid| pid.ends_with('\n'))
@@ -65,7 +65,7 @@ impl Hold {
         held.trim().to_string()
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         let _ = std::fs::remove_file(&self.file);
     }
 }
@@ -77,14 +77,14 @@ impl Drop for Hold {
 }
 
 /// Has `machine`'s git run `first` before each `side` of the remote answers it.
-fn before(w: &World, machine: &str, side: &str, first: &str) {
+pub(super) fn before(w: &World, machine: &str, side: &str, first: &str) {
     let setting = format!("remote.origin.{}", side.replace('-', ""));
     let command = format!("{first}; exec git-{side}");
     git(&w.root(machine), &["config", &setting, &command]);
 }
 
 const PUSH: &str = "receive-pack";
-const FETCH: &str = "upload-pack";
+pub(super) const FETCH: &str = "upload-pack";
 
 /// Both copies up, each having heard the other.
 pub(super) fn met() -> (World, Copy, Copy) {

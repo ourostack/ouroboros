@@ -172,15 +172,77 @@ describe("ouro a2a identity for an agent on ouro-v2", () => {
     expect(JSON.parse(await a2a().run("identity", "--agent", "ada", "--json"))).toEqual({ did: "did:key:z1", agent: "ada" })
   })
 
-  it("names the program that changes its key, and what to do around it", async () => {
-    await expect(a2a().run("identity", "--agent", "ada", "--change-key")).rejects.toMatchObject({ code: "a2a-off" })
-    fs.writeFileSync(path.join(root, "a2a", "public-identity.json"), JSON.stringify({ did: "did:key:z1" }))
-    await expect(a2a().run("identity", "--agent", "ada", "--change-key")).rejects.toMatchObject({
-      code: "runs-on-v2",
-      message: expect.stringMatching(/Run:\nsense-a2a identity --agent-name ada --keep-off-keychain did:key:z1\nsense-a2a identity --agent-name ada --change-key .*ada\.ouro\nDo what that prints .*run: ouro restart --agent ada$/),
-    })
+  const ada = ["--identity-id", "ada"]
+  const identity = (...codes: Array<number | null>) => {
+    const runA2AProgram = vi.fn(async (_args: string[]) => codes.length > 1 ? codes.shift()! : codes[0]!)
+    const setExitCode = vi.fn()
+    const deps = { socketPath: "/tmp/ouro-test.sock", bundlesRoot: path.join(dir, "AgentBundles"), homeDir: dir, writeStdout: vi.fn(), setExitCode, runA2AProgram } as unknown as OuroCliDeps
+    const ran = () => runA2AProgram.mock.calls.map(([args]) => args)
+    return { runA2AProgram, setExitCode, ran, writeStdout: deps.writeStdout, run: (...words: string[]) => runOuroCli(["a2a", "identity", "--agent", "ada", ...words], deps) }
+  }
+  const publish = () => fs.writeFileSync(path.join(root, "a2a", "public-identity.json"), JSON.stringify({ did: "did:key:z1" }))
+
+  it("changes its key, first moving it to where ouro-v2 can change it", async () => {
+    const ok = identity(0)
+    await expect(ok.run("--change-key")).rejects.toMatchObject({ code: "a2a-off" })
+    publish()
+    await expect(ok.run("--change-key", "--json")).rejects.toMatchObject({ code: "usage" })
+    expect(ok.runA2AProgram).not.toHaveBeenCalled()
+    await ok.run("--change-key")
+    expect(ok.ran()).toEqual([["identity", "--keep-off-keychain", "did:key:z1", ...ada], ["identity", "--change-key", root, ...ada]])
     fs.mkdirSync(path.join(dir, ".ouro-cli", "a2a", "identities", "ada.identity"), { recursive: true })
-    await expect(a2a().run("identity", "--agent", "ada", "--change-key")).rejects.toMatchObject({ message: expect.not.stringContaining("--keep-off-keychain") })
+    const moved = identity(0)
+    await moved.run("--change-key")
+    await moved.run("--change-key", "--identity-id", "old")
+    expect(moved.ran()).toEqual([["identity", "--change-key", root, ...ada], ["identity", "--keep-off-keychain", "did:key:z1", "--identity-id", "old"], ["identity", "--change-key", root, "--identity-id", "old"]])
+    expect(moved.setExitCode).not.toHaveBeenCalled()
+  })
+
+  it("leaves the key as it is when it can't be moved, or the program is missing", async () => {
+    publish()
+    const failed = identity(2, 0)
+    await failed.run("--change-key")
+    expect(failed.ran()).toEqual([["identity", "--keep-off-keychain", "did:key:z1", ...ada]])
+    expect(failed.setExitCode).toHaveBeenCalledWith(2)
+    await expect(identity(null).run("--change-key")).rejects.toMatchObject({ code: "v2-missing" })
+  })
+
+  it("moves, copies and replaces the key", async () => {
+    const ok = identity(0)
+    await ok.run("--move-key-file", "/k.json", "--plaintext-key-dir", "/keys")
+    await expect(ok.run("--copy-key-to", "/copy.json")).rejects.toMatchObject({ code: "a2a-off" })
+    await ok.run("--replace-lost-key")
+    await expect(ok.run("--keep-off-keychain")).rejects.toMatchObject({ code: "a2a-off" })
+    publish()
+    await ok.run("--keep-off-keychain")
+    await ok.run("--copy-key-to", "/copy.json")
+    expect(ok.ran()).toEqual([["identity", "--move-key-file", "/k.json", ...ada, "--plaintext-key-dir", "/keys"], ["identity", "--replace-lost-key", root, ...ada], ["identity", "--keep-off-keychain", "did:key:z1", ...ada], ["identity", "--copy-key-to", "/copy.json", "--expect-did", "did:key:z1", ...ada]])
+  })
+
+  it("takes back the key of the DID it lost, and says what to do when the program is older", async () => {
+    fs.writeFileSync(path.join(root, "a2a", "public-identity.json"), JSON.stringify({ did: "did:key:z2", lostDid: "did:key:z1" }))
+    const old = identity(2)
+    await old.run("--move-key-file", "/k.json")
+    expect(old.ran()).toEqual([["identity", "--move-key-file", "/k.json", "--expect-did", "did:key:z2", "--expect-did", "did:key:z1", ...ada]])
+    expect(old.writeStdout).toHaveBeenCalledWith(expect.stringContaining("Run ouro update"))
+  })
+
+  it.each(["{", "{}"])("touches no key when the agent's own DID can't be read: %s", async (text) => {
+    fs.writeFileSync(path.join(root, "a2a", "public-identity.json"), text)
+    const ok = identity(0)
+    await expect(ok.run("--move-key-file", "/k.json")).rejects.toMatchObject({ code: "a2a-identity-unreadable" })
+    expect(ok.runA2AProgram).not.toHaveBeenCalled()
+  })
+
+  it("refuses them for an agent on v1", async () => {
+    fs.writeFileSync(path.join(root, "bundle-meta.json"), JSON.stringify({ runtimeVersion: "1.0.0" }))
+    const v1 = identity(0)
+    for (const words of [["--replace-lost-key"], ["--change-key", "--identity-id", "old"]]) await expect(v1.run(...words)).rejects.toMatchObject({ code: "needs-v2" })
+    expect(v1.runA2AProgram).not.toHaveBeenCalled()
+  })
+
+  it.each([[["--move-key-file"]], [["--copy-key-to", "--json"]], [["--replace-lost-key", "--change-key"]], [["--replace-lost-key", "--json"]], [["--identity-id", "old"]], [["--change-key", "--plaintext-key-dir", "/keys"]], [["--keep-off-keychain", "--plaintext-key-dir", "/keys"]], [["--copy-for-v2", "--identity-id", "old"]]])("refuses %j", async (words) => {
+    await expect(identity(0).run(...words)).rejects.toThrow("Usage: ouro a2a identity")
   })
 })
 

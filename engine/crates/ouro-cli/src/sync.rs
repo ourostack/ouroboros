@@ -2546,8 +2546,10 @@ exec git "$@"
                 return;
             }
             let w = copies();
+            // `git gc --auto` repacks once there are more than 6,700 loose objects, judging by one
+            // folder of them in 256.
             w.sh("cd twin.ouro && mkdir state/objects
-                  i=0; while test $i -lt 32768; do
+                  i=0; while test $i -lt 12000; do
                     echo \"synthetic object $i\" > state/objects/$i
                     echo state/objects/$i
                     i=$((i + 1))

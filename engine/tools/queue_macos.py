@@ -41,8 +41,9 @@ LANDS = 15
 # ourostack/.github's merge keeper takes a pull request out of the queue by these words (tools/rearm-merges/own-tests.mjs).
 BLAME = "The Mac tests fail with this change"
 # How many pieces one build's tests are cut into. On 31 December 2026 they ran 32 minutes on one Mac, and the slowest single test took
-# under two (#5604).
-PIECES = 8
+# under two (#5604). With 8, the one with the most to do still took 642 to 709 seconds on 2 January 2027, and each has to stay
+# under ten minutes (#6323). Each more piece compiles it all once more, 2.5 to 4.5 minutes.
+PIECES = 10
 # How many Macs to have in line at once: one for each piece of the three builds that can be of use to 15.
 IN_LINE = 3 * PIECES
 # The tests' temporary files, new for each build. Short, because a Mac's socket paths can't be long.
@@ -253,6 +254,10 @@ def macs(status, branch=None):
     branch = branch or os.environ.get("ASK_FROM") or os.environ["GITHUB_REF_NAME"]
     runs = api(f"{REPO()}/actions/workflows/rust-v2-macos.yml/runs?status={status}&event=workflow_dispatch&branch={branch}&per_page=100")["workflow_runs"]
     return [r for r in runs if r["display_title"] == TITLE]
+
+
+def own_title():
+    return api(f"{REPO()}/actions/runs/{os.environ['GITHUB_RUN_ID']}")["display_title"]
 
 
 def run_of(check):
@@ -476,6 +481,11 @@ def work(minutes, command):
     # A run asked for before this tool cut builds into pieces has main's newest tool, but the steps it was asked for with.
     if not shutil.which("cargo-nextest"):
         print("This run came from before builds were tested in pieces, so another Mac takes them.")
+        return
+    # Asked for before PIECES changed, it has the new tool and the old name, so no other Mac counts it: it would take a piece another
+    # already has, and never leave. `ask` doesn't count it either, so one with the new name is on its way.
+    if insist(own_title) != TITLE:
+        print("This run was asked for when builds were cut into another number of pieces, so another Mac takes them.")
         return
     end = time.monotonic() + minutes * 60
     log = os.path.join(os.environ["RUNNER_TEMP"], "tests.log")

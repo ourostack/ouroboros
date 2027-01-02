@@ -13,12 +13,13 @@ const alone = (build: (agent: string) => string): Translate => (rest, agent) => 
 const RENAMED: Readonly<Record<string, Translate>> = {
   "auth": (rest, agent) => {
     // A search key goes in through `ouro connect search`. GitHub Copilot signs in, so it takes no piped credential.
+    if (rest === "") return `ouro auth --agent ${agent} --provider <provider>`
     const [, provider, piped] = /^--provider (anthropic|openai-codex|github-copilot|minimax)( --credential-stdin)?$/.exec(rest) ?? []
     if (!provider || (piped && provider === "github-copilot")) return null
     return `ouro auth --agent ${agent} --provider ${provider}${piped ? " --api-key-file /dev/stdin" : ""}`
   },
   "chat": alone((agent) => `ouro chat ${agent}`),
-  "connect-messages": alone(() => "ouro connect-messages"),
+  "connect-messages": (rest) => (/^(?:--for|--from)?(?: \S+)?$/.test(rest) ? `ouro connect-messages ${rest}`.trimEnd() : null),
   "doctor": (rest, agent) => {
     if (rest === "") return `ouro doctor --agent ${agent}`
     return rest === "--fix" || rest === "--fix --probe" ? `ouro repair --agent ${agent}` : null
@@ -27,10 +28,16 @@ const RENAMED: Readonly<Record<string, Translate>> = {
   // It names its file, and an agent only inside it. `ouro hatch` has no sign-in by code.
   "hatch": (rest) => (/^--answers \S/.test(rest) && !/ --sign-in( |$)/.test(rest) ? `ouro hatch ${rest}` : null),
   "down": alone((agent) => `ouro stop --agent ${agent}`),
+  "rollback": alone(() => "ouro rollback v2"),
   "status": alone((agent) => `ouro status --agent ${agent}`),
   "time-turns": (rest) => `ouro time-turns ${rest}`.trimEnd(),
   "up": alone((agent) => `ouro up --agent ${agent}`),
-  "update": (rest) => (rest === "" || rest === "--check" ? `ouro update ${rest}`.trimEnd() : null),
+  "update": (rest) => {
+    const tag = /^--version (\S+)$/.exec(rest)?.[1]
+    // "<v2-tag>" stands for the newest release, which a plain update installs.
+    if (tag) return tag === "<v2-tag>" ? "ouro update" : `ouro rollback ${tag}`
+    return rest === "" || rest === "--check" ? `ouro update ${rest}`.trimEnd() : null
+  },
 }
 
 /** What `ouro`'s own command of that name passes on to ouro-v2 as typed (V2_ONLY_FLAGS in cli-parse.ts). */
@@ -94,9 +101,10 @@ function asOuroFor(typed: string, agent: string): string | null {
 /** `text` from ouro-v2 about `agent`, with each command it suggests given as the `ouro` one that does the same. */
 export function sayOuro(text: string, agent: string): string {
   let changed = 0
+  // A line about several agents ends with the machine when it is another one, which may have no `ouro`.
+  const elsewhere = (at: number, all: string): boolean => agent === "" && / \(on [^()\n]+\)[.;]?$/.test(all.slice(at).split("\n")[0]!)
   const swap = (whole: string, before: string, typed: string, after: string, at: number, all: string): string => {
-    // A line about several agents ends with the machine when it is another one, which may have no `ouro`.
-    if (agent === "" && / \(on [^()\n]+\)[.;]?$/.test(all.slice(at).split("\n")[0]!)) return whole
+    if (elsewhere(at, all)) return whole
     const instead = asOuro(typed, agent)
     if (instead === null) return whole
     changed += 1
@@ -118,6 +126,12 @@ export function sayOuro(text: string, agent: string): string {
       if (instead === null) return whole
       changed += 1
       return `sign in with \`${instead}\``
+    })
+    // `ouro update` finds the newest release and the daemon's folder itself.
+    .replace(/run `ouro-v2 update --check --json`, install data\.latest_version with `ouro-v2 update --version <tag> --install-dir <daemon directory>`/g, (whole, at: number, all: string) => {
+      if (elsewhere(at, all)) return whole
+      changed += 1
+      return "run `ouro update`"
     })
     // `ouro` finds the agent's folder by its name.
     .replace(/point --bundle at a \.ouro directory containing agent\.json, e\.g\. `ouro-v2 status --bundle [^`\n]+`/g, () => {
@@ -141,11 +155,25 @@ export function sayOuroOfATurn(text: string, agent: string): string {
   return sayOuro(text.replace(/, pass `--credential-stdin`, or use `--synthetic`/g, ""), agent)
 }
 
+const JSON_WORDS: ReadonlySet<string> = new Set(["fix", "repair", "says", "message", "error", "problem", "why", "command"])
+
+/** A memory search, which prints people's own words: only the command that shows a message whole is said as `ouro`'s. */
+export function sayOuroOfASearch(text: string, say: (words: string) => string, json: boolean): string {
+  if (json) return sayOuroInJson(text, say, new Set(["whole"]))
+  return text.replace(/^( {6}whole: )(ouro-v2 .+)$/gm, (_line, before: string, command: string) => `${before}${say(`\`${command}\``).slice(1, -1)}`)
+}
+
+/** What `undo-later` says, which quotes the change in the person's words: only its own command is said as `ouro`'s. */
+export function sayOuroOfAnUndo(text: string, say: (words: string) => string): string {
+  return text.replace(/`ouro-v2 undo-later keep [^`\n]+`/g, say)
+}
+
 /** ouro-v2's JSON as it printed it, with `say` applied to its own words and to the commands it suggests next. */
-export function sayOuroInJson(text: string, say: (words: string) => string): string {
-  return text.replace(/"(fix|repair|says|message|error|problem|why|command)"(\s*:\s*)("(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")/g, (whole, key: string, gap: string, value: string) => {
+export function sayOuroInJson(text: string, say: (words: string) => string, keys = JSON_WORDS): string {
+  return text.replace(/"(\w+)"(\s*:\s*)("(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")/g, (whole, key: string, gap: string, value: string) => {
+    if (!keys.has(key)) return whole
     const was = JSON.parse(value) as string
-    const now = key === "command" ? say(`\`${was}\``).slice(1, -1) : say(was)
+    const now = key === "command" || key === "whole" ? say(`\`${was}\``).slice(1, -1) : say(was)
     return now === was ? whole : `"${key}"${gap}${JSON.stringify(now)}`
   })
 }

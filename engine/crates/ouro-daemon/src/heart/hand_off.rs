@@ -3401,9 +3401,29 @@ fn sent_since_refused(arc: &ArcStore, session: &str, id: &str, job: &HandOff) ->
                 if content.starts_with(&refusal))
         })
     });
+    // What was only put in the chat counts when it holds this very question, and nothing else waits
+    // to be told with it.
+    let question = job
+        .question
+        .as_ref()
+        .filter(|q| (job.news.as_ref()).is_some_and(|news| news.text == format!("It asks: {q}")));
+    let question: Vec<_> = question.map_or(Vec::new(), |q| q.split_whitespace().collect());
+    let asks = |text: &str| {
+        let words: Vec<_> = text.split_whitespace().collect();
+        !question.is_empty() && words.windows(question.len()).any(|said| said == question)
+    };
+    let put_there = |input: &Value, result: &str| {
+        let receipt: Value = serde_json::from_str(result).unwrap_or_default();
+        receipt["handed"] == true
+            && receipt["sense"] == sense
+            && receipt["conversation_id"] == conversation
+            && input["text"].as_str().is_some_and(asks)
+    };
     refused.is_some_and(|at| {
-        let sent = crate::deliveries(&history[at + 1..]);
-        sent.iter().any(|sent| sent.is_to(sense, conversation))
+        let since = &history[at + 1..];
+        (crate::deliveries(since).iter()).any(|sent| sent.is_to(sense, conversation))
+            || crate::send_results(since)
+                .any(|(input, result, error)| !error && put_there(input, result))
     })
 }
 
@@ -3829,6 +3849,42 @@ pub(crate) fn at_work(
         job: job.job,
         id,
     })
+    .collect()
+}
+
+/// The unfinished jobs on this machine that go by `name`, as the one who claimed an issue signs it:
+/// theirs is the first `Ref` the job's words give, or they begin with the name. Another job can
+/// mention that name as well, and a guest's isn't told of the agent's own work.
+pub(crate) fn known_as(arc: &ArcStore, name: &str) -> Vec<String> {
+    let goes_by = |job: &str| {
+        let mut words = job.split_whitespace();
+        let first = words.clone().next();
+        let named = words.find(|word| *word == "Ref").and(words.next());
+        [first, named]
+            .into_iter()
+            .flatten()
+            .any(|word| word.trim_end_matches(['.', ',', ':', ';']) == name)
+    };
+    let elsewhere = arc.elsewhere();
+    let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
+    jobs.filter(|rec| {
+        let job = serde_json::from_value::<HandOff>(rec.body.clone());
+        let Ok(job) = job
+            .as_ref()
+            .map(|job| (job.done, job.tool.is_some(), &job.job))
+        else {
+            return false;
+        };
+        // One that waits for a watch has ended its last turn, and still has the work.
+        let works = |task: ScheduledTask| {
+            matches!(task.status.as_str(), "active" | "running" | "watching")
+                && resolve_task_trust(&task) == Trust::Family
+                && !elsewhere(task.machine_id.as_deref())
+        };
+        let task = || arc.get_scheduled_task(&rec.id).ok().flatten();
+        !job.0 && !job.1 && goes_by(job.2) && task().is_some_and(|task| works(task.body))
+    })
+    .map(|rec| rec.id)
     .collect()
 }
 

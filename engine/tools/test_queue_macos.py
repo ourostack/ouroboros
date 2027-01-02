@@ -177,12 +177,13 @@ class Choose(unittest.TestCase):
 class Pieces(unittest.TestCase):
     def queue(self, *texts):
         """main and a queue, one text a build, a letter for each piece: `.` not tested, `P` passed, `f` and `F` failed once and
-        twice, `g` a Mac has it. `=` alone is the same engine as the one ahead, and `x` in front is one another system failed."""
+        twice, `g` a Mac has it. `=` alone is the same engine as the one ahead, and `x` in front is one another system failed.
+        The last letter of a text stands for the pieces after it as well."""
         builds, engine = [], 0
         for i, text in enumerate(["P" * q.PIECES, *texts]):
             engine += i > 0 and text != "="
             letters = text.lstrip("x") if text != "=" else "." * q.PIECES
-            pieces = [{k: b[k] for k in ("mac_passed_at", "failed", "failed_at", "failed_last", "failed_lately", "going")} for b in line(letters.ljust(q.PIECES, "."))[1:]]
+            pieces = [{k: b[k] for k in ("mac_passed_at", "failed", "failed_at", "failed_last", "failed_lately", "going")} for b in line(letters.ljust(q.PIECES, letters[-1]))[1:]]
             builds.append({"number": i, "commit": f"c{i}", "tested": engine, "same": text == "=", "said_at": "", "pieces": pieces, "out": text[0] == "x"})
         return q.whole(builds)
 
@@ -191,7 +192,7 @@ class Pieces(unittest.TestCase):
         self.assertEqual(q.pick(self.queue(*["." * 8] * 4, "gg......")), (5, 2))
         self.assertEqual(q.pick(self.queue(*["." * 8] * 4, "gggggggg")), None)
         self.assertEqual(q.pick(self.queue(*["." * 8] * 4, "gggggggg", *["." * 8] * 5)), (10, 0))
-        self.assertEqual(len(q.picks(self.queue(*["." * 8] * 4, "gggPPP.."), 24)), 2)
+        self.assertEqual(len(q.picks(self.queue(*["." * 8] * 4, "gggPPP.."), 3 * q.PIECES)), q.PIECES - 6)
 
     def test_what_has_begun_is_finished_before_a_new_one_joins(self):
         """The fifth was tested halfway when the first landed and a sixth came."""
@@ -222,11 +223,11 @@ class Pieces(unittest.TestCase):
         """The first failed a piece twice, and meanwhile the second passed it."""
         builds = self.queue("FPPPPPPP", "PP......")
         self.assertEqual(q.pick(builds), (2, 2))
-        self.assertEqual(len(q.picks(builds, 24)), 6)
+        self.assertEqual(len(q.picks(builds, 3 * q.PIECES)), q.PIECES - 2)
 
     def test_macs_that_look_together_take_different_pieces(self):
         builds, env = self.queue(*["." * 8] * 5), {"GITHUB_RUN_ID": "12"}
-        builds[5]["mac"], builds[5]["pieces"][0]["going"] = [{"externalId": "11:1/8", "status": "IN_PROGRESS", "conclusion": None}], True
+        builds[5]["mac"], builds[5]["pieces"][0]["going"] = [{"externalId": f"11:1/{q.PIECES}", "status": "IN_PROGRESS", "conclusion": None}], True
         for b in builds[:5]:
             b["mac"] = []
         with mock.patch.object(q, "macs", lambda *_: [{"id": i} for i in (14, 12, 13, 11)]), mock.patch.dict(os.environ, env):
@@ -264,13 +265,17 @@ class Pieces(unittest.TestCase):
         def clean(_):
             tried.append(1)
             raise OSError("no room")
-        with mock.patch.multiple(q, look=lambda _: ([build(0, "e0", "P"), build(1, "e1")], (1, 0), True), show=lambda _: None, this_job=lambda: 7, post=lambda *_, **__: 1, clean=clean), \
+        with mock.patch.multiple(q, look=lambda _: ([build(0, "e0", "P"), build(1, "e1")], (1, 0), True), show=lambda _: None, own_title=lambda: q.TITLE, this_job=lambda: 7, post=lambda *_, **__: 1, clean=clean), \
                 mock.patch("time.sleep", lambda _: None), mock.patch("shutil.which", lambda _: "there"), mock.patch("shutil.disk_usage", lambda *_: mock.Mock(free=2**40)), mock.patch.dict(os.environ, RUNNER_TEMP="/tmp"):
             self.assertRaises(OSError, q.work, 1, ["tests"])
         self.assertEqual(len(tried), 4)
 
     def test_a_run_from_before_there_were_pieces_takes_none(self):
         with mock.patch("shutil.which", lambda _: None), mock.patch.object(q, "look", side_effect=AssertionError):
+            q.work(1, ["tests"])
+
+    def test_a_run_asked_for_with_another_number_of_pieces_takes_none(self):
+        with mock.patch("shutil.which", lambda _: "there"), mock.patch.object(q, "own_title", lambda: f"a Mac for the merge queue, {q.PIECES - 2} pieces"), mock.patch.object(q, "look", side_effect=AssertionError):
             q.work(1, ["tests"])
 
     def test_a_mac_that_hangs_loses_its_piece(self):
@@ -315,7 +320,7 @@ class Pieces(unittest.TestCase):
             self.assertEqual(self.asked(fifteen), (q.IN_LINE, q.IN_LINE))
             self.assertEqual(self.asked(fifteen, in_line=q.IN_LINE), (0, 0))
 
-    def test_eight_macs_land_a_full_queue_with_one_build(self):
+    def test_a_mac_for_each_piece_lands_a_full_queue_with_one_build(self):
         builds = self.queue(*["." * q.PIECES] * 15)
         for piece in builds[0]["pieces"]:
             piece["mac_passed_at"] = "01"
@@ -328,19 +333,19 @@ class Pieces(unittest.TestCase):
             piece.update(going=False, mac_passed_at="02")
         q.whole(builds)
         self.assertEqual(q.landed(builds), 15)
-        self.assertEqual(self.asked(self.queue(*["." * 8] * 5), here=[5] * 8), (0, 0))
+        self.assertEqual(self.asked(self.queue(*["." * 8] * 5), here=[5] * q.PIECES), (0, 0))
 
     def test_one_builds_worth_of_macs_is_kept_and_replaced_in_time(self):
         nothing = self.queue("PPPPPPPP")
         self.assertEqual(self.asked(nothing), (q.PIECES, q.PIECES))
-        self.assertEqual(self.asked(nothing, here=[5] * 8), (0, 0))
-        self.assertEqual(self.asked(nothing, here=[5] * 5 + [170] * 3), (3, 3))
+        self.assertEqual(self.asked(nothing, here=[5] * q.PIECES), (0, 0))
+        self.assertEqual(self.asked(nothing, here=[5] * (q.PIECES - 3) + [170] * 3), (3, 3))
 
     def test_a_piece_isnt_taken_for_the_whole_by_an_older_mac(self):
         self.assertNotEqual(q.MAC.removesuffix(" (trial)"), "rust-v2 on macOS")
 
     def play(self, seed, flaky=.02, out=0.0):
-        """Eight Macs on a made-up queue, each piece five minutes: (landed, blamed, broken, builds, minutes until that's known)."""
+        """A Mac for each piece on a made-up queue, each piece five minutes: (landed, blamed, broken, builds, minutes until that's known)."""
         dice = random.Random(seed)
         n = dice.randint(1, 20)
         builds = self.queue(*["=" if dice.random() < .2 else "." * q.PIECES for _ in range(n)])
@@ -574,9 +579,13 @@ class Say(unittest.TestCase):
         self.assertRegex(here("queue_macos_tests.sh"), r"(?m)^ *cargo test --locked --workspace$")
         self.assertRegex(here("queue_macos_tests.sh"), r"(?m)^set -euo pipefail$")
         ran, runs = (re.sub(r"\s+", " ", here(path).replace("\\\n", " ")) for path in ("../../.github/workflows/rust-v2.yml", "queue_macos_tests.sh"))
-        for whole in re.search(r"cargo --config 'env\.LIBSQLITE3.+? --exact", ran)[0], "cargo clippy --workspace --all-targets --locked -- -D warnings":
-            self.assertIn(whole, ran)
-            self.assertIn(whole, runs)
+        self.assertIn(re.search(r"cargo --config 'env\.LIBSQLITE3.+? --exact", ran)[0], runs)
+        # Linux checks a Mac's code for the queue too, so its Macs don't (#6323).
+        mac_code = re.search(r" mac-code: (.+?) steps: .+? run: (cargo clippy .+?) mac-code-at-once: (.+?) #", ran)
+        self.assertIn(" if: needs.changes.outputs.engine == 'true' ", mac_code[1])
+        self.assertEqual(mac_code[2].strip(), "cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings")
+        self.assertRegex(mac_code[3], r" if: github\.event_name == 'merge_group' .* steps: \*mac-code-steps$")
+        self.assertNotIn("cargo clippy", runs)
         # The same tests, named to cargo-nextest, which has them compiled already.
         for tests, here_named in ("-p ouro-daemon --locked sign_ins -- --ignored", "package(ouro-daemon) & test(/^sign_ins::/)"), ("-p ouro-vault --locked -- --ignored", "package(ouro-vault)"):
             self.assertIn(tests, ran)
@@ -606,7 +615,7 @@ class Say(unittest.TestCase):
         said = {}
         for passed in True, False, None:
             posted, places = [], iter([(1, 0), None])
-            with mock.patch.multiple(q, read=lambda: [build(0, "e0", "P"), build(1, "e1")], show=lambda *_: None, reconcile=lambda *_: None, clean=lambda _: None, share=lambda *_: (next(places), False), this_job=lambda: 7,
+            with mock.patch.multiple(q, read=lambda: [build(0, "e0", "P"), build(1, "e1")], show=lambda *_: None, reconcile=lambda *_: None, clean=lambda _: None, share=lambda *_: (next(places), False), own_title=lambda: q.TITLE, this_job=lambda: 7,
                                      test=lambda *_: passed, post=lambda commit, name, status, conclusion=None, *more, **also: posted.append((commit, name, conclusion))), \
                     mock.patch("shutil.which", lambda _: "there"), mock.patch("shutil.disk_usage", lambda *_: mock.Mock(free=2**40)), tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, RUNNER_TEMP=temp, GITHUB_RUN_ID="7"):
                 open(os.path.join(temp, "tests.log"), "w").close()

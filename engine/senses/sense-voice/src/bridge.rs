@@ -18,7 +18,7 @@ use crate::realtime::{
     Readback, add_to_session, append_audio_frame, read_out_only, session_update, speak_frame,
 };
 use crate::speech::{ToPhone, has_voice, sentences};
-use crate::talk::{own_id, trial_session};
+use crate::talk::{WHO_ANSWERED, own_id, trial_session};
 use crate::twilio::{CUT_SHORT, escape_xml};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -1396,6 +1396,13 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
                 "type": "function_call_output", "call_id": event["call_id"],
                 "output": "This was called off, so nobody got it and nothing was done.",
             }}));
+        }
+        return;
+    }
+    // It looks at who answered, and is no part of what is said.
+    if event["response"]["metadata"][WHO_ANSWERED].is_string() {
+        if ty == "response.done" {
+            events.on_model_event(&leg.call_id, event);
         }
         return;
     }

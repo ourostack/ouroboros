@@ -154,7 +154,7 @@ export function createBundleReader(input: { buddies: EscrowBuddy[]; bundlesRoot:
 /** The DID published in `agent`'s own bundle, and nowhere else. */
 export function readBundleDid(reader: BundleReader, agent: string): string {
   const text = reader.readFile(agent, PUBLIC_IDENTITY_PATH)
-  const next = `${agent}'s daemon publishes it when it starts (\`ouro-v2 up\` on ${agent}'s machine)`
+  const next = `${agent}'s daemon publishes it when it starts (\`ouro up --agent ${agent}\` on ${agent}'s machine)`
   if (text === null) throw new EscrowRefusal(`${agent}'s bundle has no ${PUBLIC_IDENTITY_PATH}, so there is no key of ${agent}'s to seal to`, next)
   let did: unknown
   try {
@@ -189,7 +189,7 @@ export function v2SeedSource(agent: string, input: { privateDir: string; run: Ru
         const keyFile = path.join(dir, "key.json")
         const result = run("sense-a2a", ["identity", "--agent-name", agent, "--copy-key-to", keyFile])
         if (result.error) throw new Error(`sense-a2a couldn't run (${result.error.message})`)
-        if (result.status !== 0) throw new Error(`sense-a2a failed (${lastLine(result.stderr)})`)
+        if (result.status !== 0) throw new Error(`sense-a2a failed (${lastLine(result.stderr.split("\n").filter((line) => line.startsWith("sense-a2a: ")).join("\n") || result.stderr)})`)
         const seed = (JSON.parse(fs.readFileSync(keyFile, "utf8")) as { seed?: unknown }).seed
         return typeof seed === "string" ? seed : null
       } finally {
@@ -326,7 +326,7 @@ function myDid(ctx: EscrowContext): string {
   if (typeof did === "string" && parseDidKey(did)) return did
   throw new EscrowRefusal(
     `your bundle has no published A2A DID (${PUBLIC_IDENTITY_PATH}), so no copy can be matched to your key`,
-    `start your daemon (\`ouro-v2 up\`) so it publishes your DID, then run this again`,
+    `start your daemon (\`ouro up\`) so it publishes your DID, then run this again`,
   )
 }
 

@@ -189,6 +189,14 @@ pub fn move_key_file(
     Ok(outcome)
 }
 
+/// The DID of the key in the key file at `path`, when it holds one.
+pub fn key_file_did(path: &Path) -> Result<Option<String>, KeyStoreError> {
+    Ok(match read_key_file(path)? {
+        Some(KeyFileContent::Key { did, .. }) => Some(did),
+        _ => None,
+    })
+}
+
 /// A key file's text for `seed`, in a buffer sized so it never reallocates and leaves a copy.
 /// What a key file holding `seed` says.
 fn key_file_text(seed: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {

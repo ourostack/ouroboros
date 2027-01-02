@@ -29,6 +29,7 @@ const OWN: &[&str] = &[
     "find_tools",
     "friend_note_write",
     "hand_off",
+    "keep_secret",
     "list_scheduled_tasks",
     "list_skills",
     "load_skill",

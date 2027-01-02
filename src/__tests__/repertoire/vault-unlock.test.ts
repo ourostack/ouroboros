@@ -536,13 +536,16 @@ describe("vault unlock local stores", () => {
       status: null, stdout: "", stderr: "",
       error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }),
     })) as VaultUnlockDeps["spawnSync"]
+    // Answer once, so the next request gets the long wait again.
+    const answers = () => readVaultUnlockSecret(config, { platform: "darwin", spawnSync: vi.fn((command: string) => ok(command === "osascript" ? "open" : "secret")) as VaultUnlockDeps["spawnSync"] })
     expect(() => clearVaultUnlockSecret(config, { platform: "darwin", spawnSync }))
       .toThrow("failed to clear vault unlock secret from macOS Keychain: the keychain did not respond")
     expect(spawnSync).toHaveBeenCalledWith("security", expect.arrayContaining(["delete-generic-password"]), { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" })
+    answers()
     expect(() => readVaultUnlockSecret(config, { platform: "darwin", spawnSync }))
       .toThrow("the keychain did not respond; it may be locked")
-    // Answer once, so the next test's keychain gets the long wait again.
-    readVaultUnlockSecret(config, { platform: "darwin", spawnSync: vi.fn(() => ok("secret")) as VaultUnlockDeps["spawnSync"] })
+    expect(spawnSync).toHaveBeenLastCalledWith("security", expect.arrayContaining(["find-generic-password"]), { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" })
+    answers()
   })
 
   it("renders no-agent repair guidance for missing secure stores and locked stores", () => {

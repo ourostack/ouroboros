@@ -734,8 +734,8 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro a2a card --agent <agent> --json",
   },
   "a2a identity": {
-    description: "Print this machine's own DID, or with --agent that agent's. --change-key gives the agent a new key",
-    usage: "ouro a2a identity [--identity-file <path> | --agent <name> [--copy-for-v2 | --change-key]] [--json]",
+    description: "Print this machine's own DID, or with --agent that agent's. --change-key gives the agent a new key. For an agent on ouro-v2, --keep-off-keychain keeps the key in an encrypted file instead of the keychain, which --change-key does first when needed; --copy-key-to writes a plaintext copy; --move-key-file puts one back; --replace-lost-key makes a new key when the old one is gone",
+    usage: "ouro a2a identity [--identity-file <path> | --agent <name> [--copy-for-v2 | --change-key]] [--json] | ouro a2a identity --agent <name> <--change-key | --keep-off-keychain> [--identity-id <id>] [--keychain-service <name>] | ouro a2a identity --agent <name> <--replace-lost-key | --move-key-file <path> | --copy-key-to <path>> [--identity-id <id>] [--keychain-service <name>] [--plaintext-key-dir <dir>]",
     example: "ouro a2a identity --agent <agent>",
   },
   "a2a message": {

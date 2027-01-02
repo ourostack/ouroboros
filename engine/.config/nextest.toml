@@ -8,3 +8,8 @@ priority = 50
 [[profile.default.overrides]]
 filter = 'test(=search_pile::a_big_pile_gives_up_what_matters_and_every_warning)'
 threads-required = 4
+
+# These took 72 to 196 s on the queue's Macs and ended last, alone, in pieces that came to ten minutes (#6323).
+[[profile.default.overrides]]
+filter = 'test(=sync::tests::maintenance::slow_maintenance_finishes_after_both_copies_are_saved_without_restarting) | test(=sim_host_lost_mid_run_is_finished_once_by_another_copy) | test(=client_server::a_call_outlives_its_limit_while_it_gets_on_or_waits_for_our_answer_and_no_longer)'
+priority = 60

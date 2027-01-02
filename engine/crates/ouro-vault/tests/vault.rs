@@ -50,6 +50,21 @@ fn it_reads_a_vault_ouro_wrote() {
 }
 
 #[test]
+fn a_chat_secret_is_an_ordinary_vault_item_and_never_replaces_another_value() {
+    let (home, server) = (home(), StandIn::start(EMAIL, "fixture"));
+    let vault = server.vault(home.path(), "ada");
+    let value = format!("phrase-{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+    let other = format!("other-{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+    let item = "chat-secrets/synthetic";
+    vault.save_chat_secret(item, &value).unwrap();
+    assert!(password(&vault, item).as_deref() == Some(value.as_str()));
+    assert!(vault.save_chat_secret(item, &other).is_err());
+    assert!(password(&vault, item).as_deref() == Some(value.as_str()));
+    assert!(vault.save_chat_secret("providers/other", &value).is_err());
+    assert!(vault.save_chat_secret("chat-secrets/empty", "").is_err());
+}
+
+#[test]
 fn v2_rotates_only_the_api_key_beside_a_v1_sign_in() {
     let (home, server) = (home(), StandIn::start(EMAIL, "fixture"));
     let vault = server.vault(home.path(), "ada");

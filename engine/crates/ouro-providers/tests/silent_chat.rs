@@ -252,6 +252,7 @@ impl Rig {
                 output_tokens: 7,
                 cache_read_tokens: 3,
                 cache_write_tokens: 2,
+                ..Default::default()
             }),
         );
     }

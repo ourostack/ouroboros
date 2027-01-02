@@ -85,6 +85,8 @@ struct Model {
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
     /// Asked this, it calls [`LookUp`] before it answers.
     looks_up: Option<&'static str>,
+    /// What it says when it reads a chat once more at the end of a turn.
+    rereads: Option<&'static str>,
     /// What the next answer on any copy says, instead of words of its own; it takes it.
     says: Arc<Mutex<Option<String>>>,
     /// How the next answer on any copy goes; it takes it.
@@ -221,7 +223,10 @@ impl ModelExecutor for Model {
             let words = std::iter::once(Ok(ModelEvent::TextDelta(words)));
             return Ok(Box::new(words.chain(rest)));
         }
-        if let Some(words) = self.says.lock().unwrap().take() {
+        let reread = (self.rereads)
+            .filter(|_| last.is_some_and(crate::quiet_looks::is_look))
+            .map(|words| format!("{words} ({})", self.machine));
+        if let Some(words) = reread.or_else(|| self.says.lock().unwrap().take()) {
             let events = [
                 ModelEvent::TextDelta(words),
                 ModelEvent::Stop(StopReason::EndTurn),
@@ -331,6 +336,8 @@ struct World {
     /// The tool call the next model call on any copy makes; it takes it.
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
     /// What the copies' models look up first, and how often they did.
+    /// What a copy says when it reads a chat once more at the end of a turn.
+    rereads: Option<&'static str>,
     looks_up: Option<&'static str>,
     looked_up: Arc<AtomicUsize>,
     /// See [`Model::says`].
@@ -379,6 +386,7 @@ impl World {
             hang: Arc::default(),
             tool: Arc::default(),
             looks_up: None,
+            rereads: None,
             looked_up: Arc::default(),
             says: Arc::default(),
             breaks_off: Arc::default(),
@@ -535,6 +543,7 @@ impl World {
             hung: Mutex::default(),
             tool: Arc::clone(&self.tool),
             looks_up: self.looks_up,
+            rereads: self.rereads,
             says: Arc::clone(&self.says),
             breaks_off: Arc::clone(&self.breaks_off),
             refused: AtomicBool::new(false),
@@ -560,7 +569,7 @@ impl World {
                 telemetry: daemon.telemetry_sink(),
             })
         } else {
-            let build = match self.looks {
+            let build = match self.looks || self.rereads.is_some() {
                 true => ouro_daemon::build_sense_host,
                 false => build_sense_host,
             };
@@ -7099,6 +7108,7 @@ mod machine_loss {
                 pid: 2_000_000_000,
                 pgid: None,
                 start_time_ns: 0,
+                start_unix_us: None,
                 command: "read-build".into(),
                 sandbox_profile: "none".into(),
                 log_path: w
@@ -9180,6 +9190,27 @@ fn next_in_chat(w: &World, copy: &Copy, teams: &Chatting, id: &str, meta: Value)
     copy.last_asked()
 }
 
+/// `words` joins the running `turn`, as the host has it once the turn is over.
+fn joins_in_chat(w: &World, copy: &Copy, turn: &str, words: &str, meta: Value) {
+    let p = InboundParams {
+        idempotency_key: format!("joins {turn}"),
+        content_blocks: vec![ContentBlock::Text { text: words.into() }],
+        transport_meta: meta,
+        ..w.in_teams()
+    };
+    let event = ouro_arc::InboundEvent {
+        transport: "teams",
+        idempotency_key: &p.idempotency_key,
+        payload: &json!({"sense_id":"teams", "params":p}),
+    };
+    let (turn, now) = (format!("teams:teams:teams:chat:{turn}"), w.clock.now_ms());
+    copy.store.record_inbound(&event, now).unwrap();
+    copy.store
+        .join_turn(&turn, &p.idempotency_key, now)
+        .unwrap();
+    copy.store.complete_turn(&p.idempotency_key).unwrap();
+}
+
 #[test]
 fn conversation_follows_the_guest_back_and_forth_without_copying_private_context() {
     let w = World::with_remote();
@@ -9254,6 +9285,61 @@ fn conversation_follows_the_guest_back_and_forth_without_copying_private_context
         assert!(!asked.contains(first), "{asked}");
         assert!(asked.contains("history may be missing"), "{asked}");
     }
+}
+
+/// A reread without the quotes took back what the turn had rightly answered from them (#6703).
+#[test]
+fn conversation_is_still_there_in_the_closing_reread_and_what_that_says_is_shared() {
+    let mut w = World::new();
+    w.rereads = Some("one more thing");
+    // An acquaintance's turn has no reread.
+    for machine in ["mini", "studio"] {
+        let asker = w.root(machine).join("friends/asker.json");
+        let known = std::fs::read_to_string(&asker).unwrap();
+        std::fs::write(&asker, known.replace("acquaintance", "friend")).unwrap();
+    }
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let (here, there) = (w.teams_on(&a), w.teams_on(&b));
+    let personal = |tenant: &str| json!({"conversation_type":"personal","tenant_id":tenant});
+    a.copies.beat();
+    b.copies.beat();
+    let first = "the spare is blue";
+    next_in_chat(&w, &a, &here, first, personal("one"));
+    let said = here.sent.lock().unwrap().clone();
+    assert_eq!(said.len(), 2, "{said:?}");
+    a.copies.beat();
+    b.copies.beat();
+
+    next_in_chat(&w, &b, &there, "which spare?", personal("one"));
+    {
+        let asked = b.model.asked.lock().unwrap();
+        let [turn, reread] = &asked[..] else {
+            panic!("{} requests", asked.len());
+        };
+        assert!(crate::quiet_looks::is_look(reread.last.as_ref().unwrap()));
+        for asked in [turn, reread] {
+            let asked = format!("{:?}", asked.last.as_ref().unwrap().content);
+            assert_eq!(asked.matches(", them: ").count(), 1, "{asked}");
+            assert!(asked.contains(first), "{asked}");
+            assert!(said.iter().all(|words| asked.contains(words)), "{asked}");
+            assert!(!asked.contains("history may be missing"), "{asked}");
+        }
+    }
+    let saved = b.store.session_history_blob("teams:a:chat").unwrap();
+    assert!(!saved.unwrap().contains(first), "only the requests have it");
+
+    let visitor = next_in_chat(&w, &b, &there, "which spare then?", personal("two"));
+    assert!(visitor.contains("Your turn here is over"), "{visitor}");
+    assert!(!visitor.contains(first), "{visitor}");
+    assert!(!visitor.contains(&said[1]), "{visitor}");
+
+    // A photo without a word has nothing to quote, so it is called missing.
+    next_in_chat(&w, &a, &here, "like this one", personal("one"));
+    joins_in_chat(&w, &a, "like this one#look", "", personal("one"));
+    a.copies.beat();
+    b.copies.beat();
+    let asked = next_in_chat(&w, &b, &there, "which one?", personal("one"));
+    assert!(asked.contains("history may be missing"), "{asked}");
 }
 
 #[test]
@@ -9835,36 +9921,8 @@ fn conversation_keeps_a_joined_correction_but_not_a_change_of_audience() {
     let (a, b) = (w.start("mini"), w.start("studio"));
     let (here, there) = (w.teams_on(&a), w.teams_on(&b));
     let dm = || json!({"conversation_type":"personal"});
-    let join = |copy: &Copy, turn: &str, correction: &str, meta: Value| {
-        let p = InboundParams {
-            idempotency_key: correction.into(),
-            content_blocks: vec![ContentBlock::Text {
-                text: correction.into(),
-            }],
-            transport_meta: meta,
-            ..w.in_teams()
-        };
-        copy.store
-            .record_inbound(
-                &ouro_arc::InboundEvent {
-                    transport: "teams",
-                    idempotency_key: correction,
-                    payload: &json!({"sense_id":"teams", "params":p}),
-                },
-                w.clock.now_ms(),
-            )
-            .unwrap();
-        copy.store
-            .join_turn(
-                &format!("teams:teams:teams:chat:{turn}"),
-                correction,
-                w.clock.now_ms(),
-            )
-            .unwrap();
-        copy.store.complete_turn(correction).unwrap();
-    };
     next_in_chat(&w, &a, &here, "Tuesday", dm());
-    join(&a, "Tuesday", "actually Friday", dm());
+    joins_in_chat(&w, &a, "Tuesday", "actually Friday", dm());
     a.copies.beat();
     b.copies.beat();
     let seen = next_in_chat(&w, &b, &there, "which day?", dm());
@@ -9874,7 +9932,8 @@ fn conversation_keeps_a_joined_correction_but_not_a_change_of_audience() {
             && !seen.contains("history may be missing"),
         "{seen}"
     );
-    join(
+    joins_in_chat(
+        &w,
         &b,
         "confirm",
         "someone joined",
@@ -10064,7 +10123,7 @@ fn conversation_keeps_what_a_turn_sent_before_it_was_cut_off_and_went_on() {
     assert!(!asked.contains("history may be missing"), "{asked}");
 }
 
-fn quotes_outlast_an_approval(chat: &Value) {
+fn quotes_outlast_an_approval(chat: &Value, actor_trust: Trust) {
     let mut w = World::new();
     w.pays = true;
     for machine in ["mini", "studio"] {
@@ -10085,32 +10144,71 @@ fn quotes_outlast_an_approval(chat: &Value) {
         checkpoint_id: waiting[0].id.clone(),
         digest: waiting[0].digest.clone(),
         approved: true,
-        actor_trust: Trust::Family,
+        actor_trust,
     };
+    write_card(&w, "mini", "Book the violet van");
+    a.copies.beat();
+    b.copies.beat();
     let model = Heard(Mutex::default());
-    b.daemon
-        .decide_approval(&answer, None, LaneName::Outward, &model)
-        .unwrap();
+    let resumed = b
+        .daemon
+        .decide_approval(&answer, None, LaneName::Outward, &model);
+    if actor_trust != Trust::Family {
+        assert!(format!("{:?}", resumed.unwrap_err()).contains("InsufficientTrust"));
+        assert!(model.0.lock().unwrap().is_empty());
+        return;
+    }
+    resumed.unwrap();
     let heard = model.0.lock().unwrap().clone();
     assert!(heard.contains("paid"), "{heard}");
-    assert_eq!(
-        heard.matches("the blue one").count(),
-        2,
-        "once each way: {heard}"
-    );
+    let whole = chat["conversation_type"] == "personal"
+        || chat["participants"]
+            .as_array()
+            .is_some_and(|people| people.iter().all(|p| p == "aad-ari"));
+    assert_eq!(heard.contains("Book the violet van"), whole, "{heard}");
+    assert_eq!(heard.contains("home/van"), whole, "{heard}");
+    if chat["conversation_type"] == "personal" || !whole {
+        assert_eq!(
+            heard.matches("the blue one").count(),
+            2,
+            "once each way: {heard}"
+        );
+    }
 }
 
 #[test]
 fn conversation_is_still_there_after_a_tool_waited_for_a_yes() {
-    quotes_outlast_an_approval(&json!({"conversation_type":"personal"}));
+    quotes_outlast_an_approval(&json!({"conversation_type":"personal"}), Trust::Family);
 }
 
 #[test]
 fn conversation_is_still_there_after_a_yes_in_a_group_with_a_guest() {
-    quotes_outlast_an_approval(&json!({
-        "conversation_type":"groupChat", "is_group":true,
-        "participants":["aad-ari", "blue"], "participant_count":2
-    }));
+    quotes_outlast_an_approval(
+        &json!({
+            "conversation_type":"groupChat", "is_group":true,
+            "participants":["aad-ari", "blue"], "participant_count":2
+        }),
+        Trust::Family,
+    );
+}
+
+#[test]
+fn cards_are_shown_after_an_approval_in_a_group_read_only_by_family() {
+    quotes_outlast_an_approval(
+        &json!({
+            "conversation_type":"groupChat", "is_group":true,
+            "participants":["aad-ari"], "participant_count":1
+        }),
+        Trust::Family,
+    );
+}
+
+#[test]
+fn cards_are_not_shown_after_an_approval_by_someone_outside_family() {
+    quotes_outlast_an_approval(
+        &json!({"conversation_type":"personal"}),
+        Trust::Acquaintance,
+    );
 }
 
 #[test]
@@ -10383,6 +10481,8 @@ fn a_text_cut_off_by_a_restart_is_answered_once_when_the_other_copy_has_imessage
 mod slow_git;
 #[cfg(unix)]
 mod slow_remote;
+#[cfg(unix)]
+mod who_wrote;
 
 mod reconnect {
     use super::*;
@@ -11204,6 +11304,85 @@ fn a_handed_reminder_on_another_copy_waits_past_takeover_and_settles_once() {
     );
 }
 
+/// The machine with the chat puts it there, and the one that woke takes that as its end.
+#[test]
+fn what_a_jobs_wake_sends_through_another_machine_goes_in_the_chat_once() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let up = [&first, &second];
+    w.pass(5 * MINUTE, &up);
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    crate::patience::until("the chat answered", || sent_by(&teams) == 1);
+    let input = json!({"sense":"teams","conversation_id":"a:chat","text":"Time to stretch."});
+    *w.tool.lock().unwrap() = Some(("send_message", input));
+    let id = "wake-handoff-0123456789ab-1";
+    second.remind_in(Some(("teams", "a:chat")), id, w.clock.now_ms());
+    let making = first.copies.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let over = done.clone();
+    let worker = std::thread::spawn(move || {
+        while !over.load(SeqCst) {
+            making.make_calls();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(90);
+    while second.store.latest_habit_receipt(id).unwrap().is_none() {
+        assert!(std::time::Instant::now() < until, "the wake has no end");
+        w.pass(15 * SECOND, &up);
+    }
+    w.pass(10 * MINUTE, &up);
+    done.store(true, SeqCst);
+    worker.join().unwrap();
+    assert!(first.host.wait_idle(crate::patience::PATIENCE));
+    let receipts = second.store.list_habit_receipts(Some(id)).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].outcome, "completed", "{:?}", receipts[0]);
+    assert_eq!(total(&up, &format!("remember {id}")), 1);
+    assert_eq!(first.asked("Time to stretch."), 1);
+    let sent = teams.sent.lock().unwrap();
+    assert!(!sent.iter().any(|s| s == "Time to stretch."), "{sent:?}");
+}
+
+/// The one that woke stopped before it heard that the other machine put the message in the chat.
+#[test]
+fn a_wake_that_stopped_before_it_heard_its_message_is_in_the_chat_is_not_lost() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let up = [&first, &second];
+    w.pass(5 * MINUTE, &up);
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    crate::patience::until("the chat answered", || sent_by(&teams) == 1);
+    let (id, due) = ("wake-handoff-0123456789ab-1", w.clock.now_ms());
+    second.remind_in(Some(("teams", "a:chat")), id, due);
+    second
+        .store
+        .forward_reminder(
+            &format!("scheduled:{id}:{due}"),
+            "mini",
+            "wake-send",
+            Some(due + 3 * MINUTE),
+        )
+        .unwrap();
+    let asked = first.host.person_in("teams", "a:chat").unwrap();
+    let from = format!("scheduled:{id}");
+    first
+        .host
+        .put_in_chat(
+            "teams",
+            &asked,
+            (&from, Trust::Family),
+            None,
+            "wake-send",
+            "Time to stretch.",
+        )
+        .unwrap();
+    for _ in 0..10 {
+        w.pass(MINUTE, &up);
+    }
+    let receipts = second.store.list_habit_receipts(Some(id)).unwrap();
+    let outcomes: Vec<_> = receipts.iter().map(|r| r.outcome.as_str()).collect();
+    assert_eq!(outcomes, ["completed"]);
+}
+
 #[test]
 fn a_handed_reminder_asked_about_before_the_other_copy_processes_it_waits() {
     forwarded_reminder_status("synthetic", "completed");
@@ -11560,6 +11739,18 @@ fn sent_message_status_follows_the_original_receipt_to_the_copy_that_sent_it() {
             .with_sense_host(Arc::new(Mutex::new(Some(a.host.clone()))))
             .with_copies(Arc::new(std::sync::OnceLock::from(a.copies.clone()))),
     );
+    // Neither machine has a list of peers to say who pays for this one's turns.
+    let says_who_pays = |tools: &DaemonTools| {
+        let listed = tools.descriptors();
+        let send = listed.iter().find(|t| t.name == "send_message").unwrap();
+        let recipient = &send.input_schema["properties"]["conversation_id"]["description"];
+        let recipient = recipient.as_str().unwrap();
+        assert!(
+            recipient.contains("It isn't known whether a peer's model"),
+            "{recipient}"
+        );
+    };
+    says_who_pays(&tools);
     let ctx = sending_chat("cli:receipt-owner");
     let receiving_did = receiver.did.clone();
     let sent = {
@@ -11598,6 +11789,7 @@ fn sent_message_status_follows_the_original_receipt_to_the_copy_that_sent_it() {
     let resumed = DaemonTools::new(b_root.clone(), w.clock.clone())
         .with_store(Arc::new(ArcStore::open_bundle(&b_root).unwrap()))
         .with_sense_host(Arc::new(Mutex::new(Some(b.host.clone()))));
+    says_who_pays(&resumed);
     let before = b.store.list_side_effects(None).unwrap();
     assert_eq!(
         value(call(&resumed, &ctx, "sent_message_status", input.clone())),
@@ -15691,6 +15883,162 @@ fn an_older_version_of_a_card_is_not_news() {
     let asked = in_teams_chat(&w, &b, &there, "other", "what is open?");
     assert!(!asked.contains("changed on another copy"), "{asked}");
     assert!(!asked.contains(CARDS_MISSING), "{asked}");
+}
+
+#[test]
+fn an_uncommitted_older_card_is_not_presented_as_news_after_sync() {
+    let w = World::with_remote();
+    asker_is_family(&w);
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let there = w.teams_on(&b);
+    write_card(&w, "mini", "Book the violet van");
+    a.copies.beat();
+    write_card(&w, "mini", "Collect the green van");
+    assert_eq!(
+        say_stopped_from(
+            w.place_of("mini", "mini", "host-mini"),
+            a.store.clone(),
+            w.clock.clone(),
+            &|| true
+        ),
+        Ok(true)
+    );
+    write_card(&w, "studio", "Collect the green van");
+    b.copies.beat();
+    let asked = in_teams_chat(&w, &b, &there, "other", "what is open?");
+    assert!(!asked.contains("Book the violet van"), "{asked}");
+    assert!(asked.contains(CARDS_MISSING), "{asked}");
+    assert!(
+        asked.contains("home/van") && asked.contains("order is unknown"),
+        "{asked}"
+    );
+}
+
+#[test]
+fn a_fresh_checkout_does_not_resurrect_an_old_archived_card() {
+    for committed in [false, true] {
+        let w = World::new();
+        asker_is_family(&w);
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let there = w.teams_on(&b);
+        for machine in ["mini", "studio"] {
+            write_card(&w, machine, "Book the violet van");
+        }
+        let root = w.root("studio");
+        let old_commit = || {
+            git(&root, &["add", "desk"]);
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["-c", "user.name=twin", "commit", "-qm", "card"])
+                .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+                .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        if committed {
+            old_commit();
+        }
+        let archive = root.join("desk/_archive/home");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::rename(root.join("desk/home/van"), archive.join("van")).unwrap();
+        if committed {
+            old_commit();
+            // Its archived contents changed too; only the old history knows the live version.
+            std::fs::write(archive.join("van/task.md"), "status: done\n").unwrap();
+        }
+        // Fresh file times on the still-live copy, as after a clone.
+        a.copies.beat();
+        b.copies.beat();
+        let asked = in_teams_chat(&w, &b, &there, "other", "what is open?");
+        assert!(
+            !asked.contains("Book the violet van"),
+            "{committed}: {asked}"
+        );
+        assert!(!asked.contains(CARDS_MISSING), "{committed}: {asked}");
+    }
+}
+
+#[test]
+fn three_copy_card_versions_are_not_ordered_by_checkout_times() {
+    let w = World::new();
+    w.bundle("third");
+    asker_is_family(&w);
+    let (a, b, c) = (w.start("mini"), w.start("studio"), w.start("third"));
+    let there = w.teams_on(&b);
+    write_card(&w, "mini", "Collect the green van");
+    write_card(&w, "third", "Book the violet van");
+    // A checkout gave the older version a newer file time.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(w.root("mini").join("desk/home/van/task.md"))
+        .unwrap();
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    let another = w.root("third").join("desk/home/boat");
+    std::fs::create_dir_all(&another).unwrap();
+    std::fs::write(
+        another.join("task.md"),
+        "status: processing\nPaint the boat",
+    )
+    .unwrap();
+    a.copies.beat();
+    c.copies.beat();
+    b.copies.beat();
+    let asked = in_teams_chat(&w, &b, &there, "other", "what is open?");
+    assert!(!asked.contains("Book the violet van"), "{asked}");
+    assert!(!asked.contains("Collect the green van"), "{asked}");
+    assert!(asked.contains("Paint the boat"), "{asked}");
+    assert!(asked.contains(CARDS_MISSING), "{asked}");
+    assert!(
+        asked.contains("home/van") && asked.contains("order is unknown"),
+        "{asked}"
+    );
+    assert!(!asked.contains("newest first"), "{asked}");
+}
+
+#[test]
+fn a_chat_only_build_is_not_evidence_of_a_desk_with_no_news() {
+    use sha2::{Digest, Sha256};
+
+    for supported in [None, Some(false)] {
+        let w = World::new();
+        asker_is_family(&w);
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let there = w.teams_on(&b);
+        a.copies.beat();
+        let mut note = note_of(&w, "mini");
+        let words = format!("refs/ouro/words/{}", note["conversation"].as_str().unwrap());
+        let handed = w.handed.as_ref().unwrap();
+        let sealed = handed.lock().unwrap()[&words].1.clone();
+        let sealed = BASE64.decode(sealed).unwrap();
+        let (nonce, text) = sealed.split_at(24);
+        let key = XChaCha20Poly1305::new(&[0; 32].into());
+        let mut snapshot: Value =
+            serde_json::from_slice(&key.decrypt(XNonce::from_slice(nonce), text).unwrap()).unwrap();
+        snapshot.as_object_mut().unwrap().remove("cards_supported");
+        snapshot.as_object_mut().unwrap().remove("cards");
+        snapshot.as_object_mut().unwrap().remove("cards_unread");
+        if let Some(supported) = supported {
+            snapshot["cards_supported"] = json!(supported);
+        }
+        let nonce = [8; 24];
+        let text = key
+            .encrypt(XNonce::from_slice(&nonce), snapshot.to_string().as_bytes())
+            .unwrap();
+        let sealed = BASE64.encode([&nonce[..], &text].concat());
+        let id = format!("{:x}", Sha256::digest(&sealed));
+        handed
+            .lock()
+            .unwrap()
+            .insert(format!("refs/ouro/words/{id}"), (0, sealed));
+        note["conversation"] = json!(id);
+        say_as(&w, "mini", &note);
+        b.copies.beat();
+        let asked = in_teams_chat(&w, &b, &there, "other", "what is open?");
+        assert!(asked.contains(CARDS_MISSING), "{supported:?}: {asked}");
+    }
 }
 
 /// A chat's last turn can end between a daemon's last note and the signal that ends it.

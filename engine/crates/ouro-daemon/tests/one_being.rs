@@ -11,12 +11,14 @@
 //! taps it with `steer_session`; the group's turn sees the hold before its next step.
 
 use ouro_arc::{InboundEvent, SideEffectAttempt};
+use ouro_core::telemetry::NullSink;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, ModelStream, StopReason, Trust,
 };
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::{TURN_CONTEXT_CLOSE, turn_context_of};
+use ouro_providers::{FailoverChain, FailoverEntry};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4260,6 +4262,18 @@ const CHAT_TOKENS: f64 = 2_300.0;
 /// counts of it: the fixed part, then the turn's context. `said` replaces
 /// what Pat said on the open card.
 fn busy_chat(chat: &str, chats: usize, own: f64, counted: bool, said: &str) -> (String, f64, f64) {
+    busy_chat_after(chat, chats, own, counted, said, |_| {})
+}
+
+/// The same, with `before` run once the model's count is known.
+fn busy_chat_after(
+    chat: &str,
+    chats: usize,
+    own: f64,
+    counted: bool,
+    said: &str,
+    before: impl Fn(&Daemon),
+) -> (String, f64, f64) {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     desk(&root);
@@ -4345,6 +4359,7 @@ fn busy_chat(chat: &str, chats: usize, own: f64, counted: bool, said: &str) -> (
         serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
     opening["scale"] = json!(counted.then_some(COUNTED));
     std::fs::write(&saved, opening.to_string()).unwrap();
+    before(&d);
     let lanes: Vec<_> = (0..6).map(|_| drafting()).collect();
     let (models, signals): (Vec<_>, Vec<_>) =
         lanes.into_iter().map(|(m, s, r)| (m, (s, r))).unzip();
@@ -4468,6 +4483,48 @@ fn what_can_wait_takes_only_the_room_that_the_rest_of_a_turn_leaves() {
             assert_eq!(seen.matches(left).count(), usize::from(!said.is_empty()));
         }
     }
+}
+
+/// A stand-in that counts the same text as half as many tokens once left a turn all it asked for,
+/// as if the usual model had counted so.
+#[test]
+fn the_cap_still_holds_after_a_stand_in_answered_a_short_chat() {
+    struct StandIn;
+    impl ModelExecutor for StandIn {
+        fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            let usage = ouro_core::Usage {
+                input_tokens: 8_000,
+                ..Default::default()
+            };
+            let said = [
+                ModelEvent::TextDelta("Fine.".into()),
+                ModelEvent::Usage(usage),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ];
+            Ok(Box::new(said.into_iter().map(Ok)))
+        }
+    }
+    struct Out;
+    impl ModelExecutor for Out {
+        fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            Err(ModelError::Unavailable("made-up outage".into()))
+        }
+    }
+    let usual = FailoverEntry::new("outward", "synthetic", "synthetic-1", Arc::new(Out));
+    let backup = FailoverEntry::new("outward", "other", "stand-in-1", Arc::new(StandIn));
+    let clock = Arc::new(ManualClock::new(T1430));
+    let chain =
+        FailoverChain::new("outward", vec![usual, backup], Arc::new(NullSink), clock).unwrap();
+    let chat = "imessage:chat-owner";
+    let (_, least, _) = busy_chat(chat, 21, 1_000.0, true, "");
+    let own = 17_200.0 - (least - 1_000.0);
+    let (seen, fixed, context) = busy_chat_after(chat, 21, own, true, "", |d| {
+        let mut req = TurnRequest::new("cli:short", "How are you?");
+        req.trust = Trust::Family;
+        d.run_turn(&req, &chain).unwrap();
+    });
+    assert!(seen.contains("- not shown, for room"), "{seen}");
+    assert!(fixed + context <= 19_705.0, "{}: {seen}", fixed + context);
 }
 
 /// A person's newest words are shown however long they are, and the sends give way to them too.
@@ -5562,6 +5619,11 @@ fn a_peer_only_a_relay_reaches_says_in_its_messages_how_it_is_billed() {
         seen.contains(BY_USE) && !seen.contains(BILLING_UNKNOWN),
         "{seen}"
     );
+    let seen = recipient_says(&d, OWNER_CHAT, Trust::Family);
+    assert!(
+        seen.contains(&format!("somebody pays for: {PEER}.")),
+        "{seen}"
+    );
     // A line somebody else handed to its chat isn't its own word.
     let handed = json!({"modelBilling": "plan", "relay": {"from": "cli"}});
     in_peer_chat(&d, "2", handed);
@@ -5615,6 +5677,72 @@ fn a_peers_card_says_how_it_is_billed_before_its_messages_do() {
     let card = json!({"metadata": {"ouro": {"modelBilling": "plan"}}});
     let seen = peer_chat_after(&d, Ok(card));
     assert!(!seen.contains("billed by use"), "{seen}");
+}
+
+/// What a turn outside the peers' own chats reads where `send_message` takes its recipient.
+fn recipient_says(d: &Daemon, session: &str, trust: Trust) -> String {
+    let seen = asked(d, session, trust, "Tell Biscuit the boat is booked.");
+    let send = seen[0].tools.iter().find(|t| t.name == "send_message");
+    let recipient = &send.unwrap().input_schema["properties"]["conversation_id"];
+    recipient["description"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_peer_billed_by_use_is_shown_to_whoever_picks_it_from_another_chat_or_a_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = watched_peer(&root);
+    let listed = json!([
+        {"name": "Biscuit", "did": PEER, "url": "http://biscuit.example.ts.net:9"},
+        {"name": "Anchor", "did": "did:key:zPlan", "url": "http://anchor.example.ts.net:9"},
+    ]);
+    write(&root, "state/senses/a2a/peers.json", &listed.to_string());
+    let turns = [
+        (OWNER_CHAT, Trust::Family),
+        ("chat-sam", Trust::Friend),
+        ("scheduled:task-boat", Trust::Own),
+    ];
+    let says = |biscuit: &str| {
+        peer_chat_once_asked(&d, &|p| {
+            let billing = if p.did == PEER { biscuit } else { "plan" };
+            Ok(json!({"metadata": {"ouro": {"modelBilling": billing}}}))
+        });
+        turns.map(|(session, trust)| recipient_says(&d, session, trust))
+    };
+
+    for seen in says("by-use") {
+        assert!(
+            seen.contains(&format!("somebody pays for: {PEER}.")),
+            "{seen}"
+        );
+        assert!(
+            !seen.contains("zPlan") && !seen.contains("isn't known"),
+            "{seen}"
+        );
+        assert!(
+            !seen.contains("Biscuit"),
+            "a friend's turn reads it too: {seen}"
+        );
+    }
+    for seen in says("unknown") {
+        assert!(seen.contains("A plan covers: did:key:zPlan."), "{seen}");
+        assert!(
+            seen.contains("It isn't known whether any other peer's model"),
+            "{seen}"
+        );
+        assert!(!seen.contains("somebody pays for"), "{seen}");
+    }
+    for seen in says("plan") {
+        assert!(!seen.contains("billed by use"), "{seen}");
+    }
+    // One reached only through a relay has no card to read, and says it in its messages.
+    let relayed = json!([{"name": "Biscuit", "did": "did:key:zRelayed"}]);
+    write(&root, "state/senses/a2a/peers.json", &relayed.to_string());
+    let seen = recipient_says(&d, OWNER_CHAT, Trust::Family);
+    assert!(
+        seen.contains("It isn't known whether a peer's model"),
+        "{seen}"
+    );
 }
 
 /// Only the words of people both agents serve cross, and nothing else on the line they are on.
