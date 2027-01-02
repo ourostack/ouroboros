@@ -4099,6 +4099,7 @@ mod tests {
                 trust: Some("own".into()),
                 machine_id: None,
                 peer_warnings: None,
+                cut_off_sessions: Vec::new(),
             })
             .unwrap();
         let model = Arc::new(CountingModel(AtomicUsize::new(0)));
@@ -4161,6 +4162,7 @@ mod tests {
                 trust: Some("own".into()),
                 machine_id: None,
                 peer_warnings: None,
+                cut_off_sessions: Vec::new(),
             })
             .unwrap();
         let model = Arc::new(CountingModel(AtomicUsize::new(0)));
@@ -4263,7 +4265,6 @@ mod tests {
     fn a_saved_scheduled_answer_survives_a_busy_turn_completion() {
         use rusqlite::{Connection, TransactionBehavior};
         use std::sync::mpsc;
-        use std::time::Instant;
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("busy-completion.ouro");
@@ -4292,6 +4293,7 @@ mod tests {
                 trust: Some("own".into()),
                 machine_id: None,
                 peer_warnings: None,
+                cut_off_sessions: Vec::new(),
             })
             .unwrap();
         let model = Arc::new(CountingModel(AtomicUsize::new(0)));
@@ -4318,17 +4320,12 @@ mod tests {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .unwrap();
             locked_tx.send(()).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(15);
-            while Instant::now() < deadline {
-                if observe_daemon
+            crate::patience::until("the saved turn reports its busy completion", || {
+                observe_daemon
                     .telemetry()
                     .iter()
                     .any(|e| e.component == "daemon" && e.name == "turn_completion_busy")
-                {
-                    break;
-                }
-                std::thread::yield_now();
-            }
+            });
             transaction.commit().unwrap();
         });
 
@@ -4370,7 +4367,9 @@ mod tests {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
 
-        let error = daemon.save_history_cas("busy-save", &[], 0).unwrap_err();
+        let error = daemon
+            .save_history_cas("busy-save", &[], 0, None)
+            .unwrap_err();
         transaction.commit().unwrap();
 
         assert_eq!(error.code(), "history_save_busy");
@@ -4443,6 +4442,7 @@ mod tests {
                 trust: Some("own".into()),
                 machine_id: None,
                 peer_warnings: None,
+                cut_off_sessions: Vec::new(),
             })
             .unwrap();
         let store_for_hook = store.clone();
@@ -4535,10 +4535,9 @@ mod tests {
         let daemon = Arc::clone(daemon);
         let released = std::thread::spawn(move || {
             let connection = held.recv().expect("the run never saved its history");
-            let deadline = std::time::Instant::now() + Duration::from_secs(120);
-            while count_events(&daemon, event) == 0 && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            crate::patience::until("the turn reports the busy store", || {
+                count_events(&daemon, event) != 0
+            });
             connection.execute_batch("COMMIT").unwrap();
         });
         (lock, released)
@@ -4618,6 +4617,7 @@ mod tests {
             trust: Some("family".into()),
             machine_id: None,
             peer_warnings: None,
+            cut_off_sessions: Vec::new(),
         }
     }
 
