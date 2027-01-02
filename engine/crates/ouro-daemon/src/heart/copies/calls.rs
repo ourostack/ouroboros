@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::hands::tools::{
-    destination, in_chat_already, is_same_message, key_is_of, phone_key, phoned_by,
+    Destination, destination, in_chat_already, is_same_message, key_is_of, phone_key, phoned_by,
     replayed_elsewhere, said_receipt, says_the_same, sent_key,
 };
 use crate::heart::monitors::ANOTHER_MACHINE;
@@ -2013,6 +2013,19 @@ impl Copies {
         none
     }
 
+    /// Whether a send to where `is_there` says, which the run `turn` left for another machine, has
+    /// no answer yet, so it may have been made. It may too when that can't be read.
+    pub(crate) fn awaits_answer(
+        &self,
+        turn: &str,
+        is_there: impl Fn(Destination<'_>) -> bool,
+    ) -> bool {
+        self.store.list(KIND_CALLS).map_or(true, |all| {
+            let mut its = all.iter().filter(|c| c.body["wake"] == answers(turn));
+            its.any(|c| destination(&c.body["input"]).is_ok_and(&is_there))
+        })
+    }
+
     /// The run of a habit or scheduled task that is under way in `session`, here.
     fn wake_of(&self, session: &str) -> Option<String> {
         if !has_runs(session) {
@@ -3477,6 +3490,23 @@ mod tests {
         here.clock = Arc::new(ManualClock::new(2 * WAIT + 10));
         assert!(here.take_back_finished());
         assert_eq!(left(&here), ["call-0", "call-2"]);
+    }
+
+    #[test]
+    fn only_an_unanswered_send_to_its_own_chat_keeps_a_reminder_from_running_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (copy, mut call) = (copy(dir.path()), message());
+        let run = "scheduled:stretch:10";
+        call.wake = Some(run.into());
+        let chat = call.input["conversation_id"].as_str().unwrap();
+        let awaits = |run, chat: &str| copy.awaits_answer(run, |to| to.conversation_id == chat);
+        assert!(!awaits(run, chat));
+        (copy.store.put_record(KIND_CALLS, &call.id, &json!(call))).unwrap();
+        assert!(awaits(run, chat));
+        assert!(!awaits(run, "another"), "nothing it sent there is in doubt");
+        assert!(!awaits("scheduled:stretch:20", chat));
+        copy.forget(&call);
+        assert!(!awaits(run, chat), "it has its answer");
     }
 
     #[test]

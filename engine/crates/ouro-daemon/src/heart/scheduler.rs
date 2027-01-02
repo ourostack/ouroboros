@@ -1165,6 +1165,10 @@ fn wake_once(daemon: &Daemon, arc: &ArcStore, notice: &ScheduledTask) -> ouro_ar
 /// Why a reminder stops when its message to another agent may or may not have arrived.
 const NO_PEER_RECEIPT: &str = "its message to the peer has no confirmed receipt";
 
+/// Why a reminder stops when a message it left for another machine may be in the chat. Another run
+/// could say it in other words, which nothing would know for the same message.
+const NO_ANSWER: &str = "another machine hasn't said whether it sent it";
+
 /// How a run of a reminder with a delivery target settles.
 enum ReminderVerdict {
     /// Sent to its target.
@@ -2326,12 +2330,14 @@ impl BackgroundScheduler {
             })
         };
         // The turn may still name it by the DID its notes hold.
-        let is_there = |d: &Delivered, sense: &str, conv: &str| {
-            let to = &d.conversation_id;
-            d.sense == sense && (to == conv || address(to).is_some_and(|now| now == conv))
+        let is_there = |(to_sense, to): (&str, &str), sense: &str, conv: &str| {
+            to_sense == sense && (to == conv || address(to).is_some_and(|now| now == conv))
+        };
+        let went_to = |d: &Delivered, sense: &str, conv: &str| {
+            is_there((&d.sense, &d.conversation_id), sense, conv)
         };
         let sends_to_target: Vec<_> = (target.iter())
-            .flat_map(|(sense, conv)| delivered.iter().filter(|d| is_there(d, sense, conv)))
+            .flat_map(|(sense, conv)| delivered.iter().filter(|d| went_to(d, sense, conv)))
             .collect();
         let verdict = target.as_ref().map(|(sense, conv)| {
             if !sends_to_target.is_empty() {
@@ -2394,8 +2400,12 @@ impl BackgroundScheduler {
                 let reason = choice["reason"].as_str().unwrap_or_default();
                 return ReminderVerdict::Rested(reason.to_string());
             }
+            let unanswered = self.daemon.copies().is_some_and(|c| {
+                c.awaits_answer(&key, |to| is_there((to.sense, to.conversation_id), sense, conv))
+            });
             let why = match (&waiting_on, outcome_str.as_str()) {
                 (Some(tool), _) => format!("it is waiting for approval to run `{tool}`"),
+                (None, _) if unanswered => NO_ANSWER.to_string(),
                 (None, "failed") => format!("the turn failed: {summary}"),
                 (None, "completed") => {
                     "the turn ended without a successful `send_message`".to_string()
@@ -2407,7 +2417,7 @@ impl BackgroundScheduler {
             };
             let backoff = backoff(&outcome_str);
             match backoff {
-                Some(wait_ms) if waiting_on.is_none() => ReminderVerdict::Retry {
+                Some(wait_ms) if waiting_on.is_none() && !unanswered => ReminderVerdict::Retry {
                     at_ms: finished_ms.saturating_add(wait_ms),
                     why,
                 },
@@ -2423,16 +2433,17 @@ impl BackgroundScheduler {
                             ),
                             None => "Decide it with".into(),
                         };
-                        let reached = match cut_off {
-                            true => "was cut off earlier and may or may not have reached",
-                            false => "was not delivered to",
+                        let reached = match (cut_off, unanswered) {
+                            (true, _) => "was cut off earlier and may or may not have reached",
+                            (_, true) => "may or may not have reached",
+                            _ => "was not delivered to",
                         };
                         format!(
                             "Reminder `{title}` ({id}) {reached} {sense} conversation `{conv}`: \
                              {why}. {asked} `ouro-v2 approvals`; the reminder will not run again \
                              on its own."
                         )
-                    } else if cut_off || outcome_str == GIVEN_UP {
+                    } else if cut_off || unanswered || outcome_str == GIVEN_UP {
                         format!(
                             "Reminder `{title}` ({id}) may or may not have reached {sense} \
                              conversation `{conv}`: {why}. Check that chat before it is sent again."
@@ -2471,7 +2482,9 @@ impl BackgroundScheduler {
             }
             summary = truncate_summary(&match outcome_str.as_str() {
                 GIVEN_UP => why.clone(),
-                _ if why == NO_PEER_RECEIPT => format!("Not confirmed: {why}."),
+                _ if [NO_PEER_RECEIPT, NO_ANSWER].contains(&why.as_str()) => {
+                    format!("Not confirmed: {why}.")
+                }
                 _ if cut_off => format!(
                     "An earlier run was cut off and may have sent it. This one didn't: {why}."
                 ),
@@ -2587,7 +2600,7 @@ impl BackgroundScheduler {
                 if row.0 == 1 {
                     // Without a chat to miss it, its next run reads that this one was refused.
                     let missed = chat_target(&claimed.task)
-                        .is_some_and(|(s, c)| !delivered.iter().any(|d| is_there(d, s, c)));
+                        .is_some_and(|(s, c)| !delivered.iter().any(|d| went_to(d, s, c)));
                     if !missed || in_its_chat(refusal) {
                         return Ok(());
                     }
