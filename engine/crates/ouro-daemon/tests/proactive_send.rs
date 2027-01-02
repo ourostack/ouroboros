@@ -5,7 +5,7 @@
 use crate::quiet_looks::build_sense_host;
 use crate::turn_watchdog::{self, step};
 use ouro_core::{
-    Block, CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream, Role, Trust,
+    CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream, Role, Trust,
 };
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
 use ouro_daemon::{
@@ -1531,7 +1531,7 @@ fn a_send_names_who_is_in_the_chat_it_went_to() {
                 .iter()
                 .flat_map(|m| &m.content)
                 .any(|block| {
-                    matches!(block, Block::ToolResult { content, is_error: false, .. }
+                    matches!(block, ouro_core::ContentBlock::ToolResult { content, is_error: false, .. }
                     if content.contains(r#""handed":true"#)
                         && content.contains(&format!(r#""people":{named}"#)))
                 })
