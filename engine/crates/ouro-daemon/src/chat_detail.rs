@@ -85,6 +85,7 @@ pub(crate) fn inbound(
     let mut params: ouro_sense_sdk::InboundParams =
         serde_json::from_value(payload["params"].take())?;
     if let Some(count) = payload.get("original_block_count") {
+        // told: the chat sees the file notice in the journaled turn; only the person's words belong in the quote.
         params
             .content_blocks
             .truncate(serde_json::from_value(count.clone())?);
