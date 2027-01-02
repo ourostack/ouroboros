@@ -342,7 +342,7 @@ impl Waiting {
         let line = unnamed.line(now_ms, wait, false)?;
         let line = line.trim_end_matches(']');
         Some(format!(
-            "{line} What you just wrote has reached them. If it was the whole answer, call rest; if not, go on and end with the answer.]"
+            "{line} What you just wrote has reached them. If it was the whole answer, call rest; if not, go on, and write the answer as soon as you know it.]"
         ))
     }
 
