@@ -26,12 +26,14 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// When a limit is over. Without the example, GPT kept silent in 9 of 10 answers on a real wish,
-/// though its person wrote daily, because what the wish waited for hadn't happened (2 January 2027).
-/// With it, two models saw a limit was over in 60 of 60 and kept to one that stood in 140 of 140.
-const UNTIL: &str = "until what the one who set the limit has said or done since shows it is over, \
-    as when they asked you not to write and then talk with you day after day, even if what it was \
-    waiting for hasn't happened";
+const UNTIL: &str = "until what the one who set the limit has said or done since shows it is over";
+
+/// Said after [`UNTIL`] when somebody has written since. Without it, GPT kept silent in 9 of 10
+/// answers on a real wish, though its person wrote daily, because what the wish waited for hadn't
+/// happened (2 January 2027). With it, two models saw a limit was over in 60 of 60 and kept to one
+/// that stood in 140 of 140. Where nobody has written it would only take room.
+const AS_WHEN: &str = ", as when they asked you not to write and then talk with you day after \
+     day, even if what it was waiting for hasn't happened";
 /// How many of somebody's latest messages are shown. Three, with the count, were enough in that
 /// trial. Other numbers weren't tried.
 const LATEST: usize = 3;
@@ -347,11 +349,13 @@ pub(crate) fn told(
     let limits = match (lines.is_empty(), since.is_empty()) {
         (true, true) => None,
         (true, false) => Some(format!(
-            "since the limits in the picture above were set, each of which holds {UNTIL}:{since}"
+            "since the limits in the picture above were set, each of which holds \
+             {UNTIL}{AS_WHEN}:{since}"
         )),
-        (false, _) => Some(format!(
+        (false, silent) => Some(format!(
             "limits people and agents set. Keep to them in what you send, pass on or plan for the \
-             person or agent named, whoever asked, {UNTIL}:{lines}{since}"
+             person or agent named, whoever asked, {UNTIL}{}:{lines}{since}",
+            if silent { "" } else { AS_WHEN }
         )),
     };
     let always = view.shown.always_said().map(str::to_string);
