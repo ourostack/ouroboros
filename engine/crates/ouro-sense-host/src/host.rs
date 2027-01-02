@@ -5160,12 +5160,13 @@ impl Host {
                     }
                 } else {
                     // An unanswered first identity check is not a model attempt or a stranger.
-                    if let Err(e) = self.inner.store.defer_waiting_turn(&job.key, attempt) {
-                        self.alert(
-                            "turn_not_settled",
-                            &job.key,
-                            &format!("{}: {e}", why.message),
-                        );
+                    let why = format!("{}{}", owed::UNPLACED, why.message);
+                    let store = &self.inner.store;
+                    if let Err(e) = store
+                        .defer_waiting_turn(&job.key, attempt)
+                        .and_then(|()| store.note_turn_error(&job.key, &why))
+                    {
+                        self.alert("turn_not_settled", &job.key, &format!("{why}: {e}"));
                     }
                     self.book_replay(job, attempt);
                 }
