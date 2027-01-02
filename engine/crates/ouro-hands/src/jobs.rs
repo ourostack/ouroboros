@@ -269,7 +269,7 @@ impl JobGroups {
             return JobProcess::Missing;
         }
         if !cfg!(unix)
-            || job.start_time_ns == 0
+            || (job.start_time_ns == 0 && job.start_unix_us.is_none_or(|at| at == 0))
             || job.pgid != Some(job.pid)
             || container_of(job).is_some()
         {
@@ -296,16 +296,20 @@ impl JobGroups {
         if job.status != JobStatus::Running {
             return JobProcess::Missing;
         }
+        if container_of(job).is_some() {
+            return JobProcess::Unknown;
+        }
         match inspect(job.pid) {
             Err(_) => JobProcess::Unknown,
             Ok(None) => JobProcess::Missing,
-            Ok(Some(p))
-                if p.zombie
-                    || (job.start_time_ns != 0 && token(p.start_token) != job.start_time_ns) =>
-            {
-                JobProcess::Missing
+            Ok(Some(p)) if p.zombie => JobProcess::Missing,
+            Ok(Some(p)) => {
+                match p.matches_start(job.start_time_ns, job.start_unix_us, i64::MAX as u64) {
+                    Some(true) => self.group(job),
+                    Some(false) => JobProcess::Missing,
+                    None => JobProcess::Unknown,
+                }
             }
-            Ok(Some(_)) => self.group(job),
         }
     }
 }
@@ -1580,6 +1584,58 @@ mod tests {
             assert!(warning.contains("registration failed") && warning.contains("job_status"));
             assert_eq!(jobs.recorded(id).unwrap().status, JobStatus::Running);
         }
+    }
+
+    #[test]
+    fn read_only_watch_observations_use_native_identity_and_leave_containers_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        store
+            .register_job(&NewJob {
+                job_id: "job".into(),
+                pid: 2_000_000_000,
+                pgid: Some(2_000_000_000),
+                start_time_ns: 0,
+                start_unix_us: Some(42),
+                command: "test".into(),
+                sandbox_profile: "none:test".into(),
+                log_path: "out.log".into(),
+                source: ouro_arc::Source::default(),
+            })
+            .unwrap();
+        let mut job = store.get_job("job").unwrap().unwrap();
+        let groups = JobGroups::default();
+        let table = JobGroups::groups("2000000000 2000000000 T\n").unwrap();
+        assert!(groups.0.set(Some(table)).is_ok());
+        let observed = |job: &JobRecord, native| {
+            groups.observe_with(job, |_| {
+                Ok(Some(ProcInfo {
+                    start_token: 99,
+                    start_unix_us: native,
+                    zombie: false,
+                }))
+            })
+        };
+        assert_eq!(
+            observed(&job, Some(42)),
+            if cfg!(unix) {
+                JobProcess::Frozen
+            } else {
+                JobProcess::Unknown
+            }
+        );
+        assert_eq!(observed(&job, Some(43)), JobProcess::Missing);
+        assert_eq!(observed(&job, None), JobProcess::Unknown);
+        assert_eq!(observed(&job, Some(0)), JobProcess::Unknown);
+        job.sandbox_profile = "container-docker:test".into();
+        assert_eq!(
+            groups.observe_with(&job, |_| panic!(
+                "a host client does not identify its container"
+            )),
+            JobProcess::Unknown
+        );
+        let kept = store.get_job("job").unwrap().unwrap();
+        assert_eq!((kept.status, kept.generation), (JobStatus::Running, 1));
     }
 
     #[test]
