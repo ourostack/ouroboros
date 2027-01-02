@@ -1,0 +1,1 @@
+An agent's other copy no longer presents an uncommitted older card or an archived card as fresh work. When differing versions cannot be ordered reliably, or another copy runs an older build that shares chats but not cards, the agent is told what it cannot know instead of assuming its desk is complete. Cards remain visible only to Family, including after an approval.
