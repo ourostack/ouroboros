@@ -40,6 +40,7 @@ mod launchd_check;
 mod mcp_cli;
 mod memory;
 mod memory_cli;
+mod message_cli;
 #[cfg(unix)]
 mod messages_door;
 mod minder;
@@ -1043,6 +1044,56 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 run-turn --agent default --message 'hello' --json",
     },
     Command {
+        name: "msg",
+        aliases: &[],
+        summary: message_cli::MSG_SUMMARY,
+        effect: AxEffect::Others,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "message",
+            description: "What to say; its words may stand anywhere on the line, and after `--` every word is the message",
+            required: true,
+            rest: true,
+            listed_by: None,
+        }],
+        flags: &[
+            Flag::str_req("to", "The agent's name").shown_as("agent"),
+            Flag::str_req("why", "Who asked you, and what they said").shown_as("reason"),
+            Flag::str_opt("from", "The sender's name; a label only, which grants no access").shown_as("name"),
+            Flag::str_opt("session", "The conversation to go on with (default: cli)").shown_as("id"),
+            Flag::str_opt("task", "A task the message is about").shown_as("ref"),
+            Flag::str_opt("bundle", "Path to the agent's .ouro bundle, instead of --to"),
+            Flag::bool_opt("dry-run", "Say who will see it, and do nothing"),
+        ],
+        refusals: &["usage", "unknown-flag", "needs-why", "no-agent", "turn-failed"],
+        example: "ouro-v2 msg --to me --why 'Sam asked how the trip looks' 'Is the trip still on?'",
+    },
+    Command {
+        name: "event submit",
+        aliases: &[],
+        summary: message_cli::EVENT_SUMMARY,
+        effect: AxEffect::Others,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_req("source", "Where the event is from, e.g. github"),
+            Flag::str_req("type", "What kind of event it is").shown_as("event-type"),
+            Flag::str_req("id", "The source's own id for it, so a retry adds nothing").shown_as("provider-id"),
+            Flag::str_req("why", "Where the event came from").shown_as("reason"),
+            Flag::str_opt("summary", "What happened, in a few words").shown_as("text"),
+            Flag::str_opt("evidence", "A file about it; may be given again").shown_as("path"),
+            Flag::str_opt("payload", "The event itself, in a file").shown_as("path"),
+            Flag::enum_opt("priority", &["high", "normal", "low"], "How urgent it is"),
+            Flag::bool_opt("dry-run", "Say who will see it, and do nothing"),
+        ],
+        refusals: &["usage", "unknown-flag", "extra-words", "needs-why", "no-agent", "which-agent", "v1-only-flag", "not-added"],
+        example: "ouro-v2 event submit --agent me --source github --type pr.merged --id 42 --why 'a GitHub webhook'",
+    },
+    Command {
         name: "time-turns",
         aliases: &[],
         summary: "Time the engine's own part of a reply: sends messages to a throwaway agent with the offline model, says how long they took and deletes it. No real agent is used and no model is paid; needs no bundle",
@@ -1642,7 +1693,7 @@ fn command_manifest(c: &Command) -> Value {
         "effect": c.effect.as_str(),
         "whoSees": c.effect.who_sees(),
         "readOnly": c.read_only,
-        "needsWhy": false,
+        "needsWhy": c.flags.iter().any(|f| f.name == "why" && f.required),
         "dryRun": c.flags.iter().any(|f| f.name == "dry-run"),
         "runs": true,
         "summary": c.summary,
@@ -8469,6 +8520,11 @@ pub fn run_printing(
         "\x1e"
     ));
     let json_mode = args.iter().any(|a| a == "--json" || a == "--json=true");
+    if let Some((used, out)) = message_cli::answer(args) {
+        print(&out);
+        record_cli_use(&used, out.exit, SOON);
+        return out;
+    }
     let parsed = match parse(args) {
         Ok(p) => p,
         Err((mut u, command)) => {

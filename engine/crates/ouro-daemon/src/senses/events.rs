@@ -87,6 +87,65 @@ pub fn append(bundle_root: &Path, lines: &[String]) -> std::io::Result<()> {
     file.write_all(text.as_bytes())
 }
 
+// 16 MiB: twice ROTATE_BYTES, chosen with the Node program's `ouro event submit`, so this only happens
+// where the daemon writes no events itself and the two never move the log at the same moment.
+/// [`add_once`] moves the log aside once it is this long.
+const SUBMITTED_ROTATE_BYTES: u64 = 2 * ROTATE_BYTES;
+
+/// An event somebody submitted, as one line. One that ends like a late event would wake no watch
+/// set since, so it can't.
+pub fn submitted(text: &str) -> String {
+    let mut line = String::new();
+    let mut gap = false;
+    for c in text.chars() {
+        // What JavaScript's \s matches: the Node program writes the same line for a retry.
+        let space = (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
+        if !space {
+            line.push(c);
+        } else if !gap {
+            line.push(' ');
+        }
+        gap = space;
+    }
+    line.replace("(late, from ", "(late from ")
+}
+
+/// Adds `line` to the events log unless it is already there, also in the one moved aside, as after
+/// a retry; says whether it was added. It needs no daemon: one that is down reads it when it starts.
+pub fn add_once(bundle_root: &Path, line: &str) -> std::io::Result<bool> {
+    let path = ouro_arc::events_log_path(bundle_root);
+    let aside = path.with_extension("log.1");
+    let read = |file: &Path| match std::fs::read(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        read => read,
+    };
+    let current = read(&path)?;
+    // The last piece has no line end, so it is only half a line.
+    let has = |log: &[u8]| {
+        let mut lines: Vec<_> = log.split(|b| *b == b'\n').collect();
+        lines.pop();
+        lines.contains(&line.as_bytes())
+    };
+    if has(&current) || has(&read(&aside)?) {
+        return Ok(false);
+    }
+    if let Some(dir) = path.parent() {
+        ouro_core::private_files::create_dir(dir)?;
+    }
+    if current.len() as u64 >= SUBMITTED_ROTATE_BYTES {
+        std::fs::rename(&path, &aside)?;
+    }
+    // A crash can leave half a line, which would swallow this one.
+    let half = !current.is_empty() && !current.ends_with(b"\n");
+    let text = format!("{}{line}\n", if half { "\n" } else { "" });
+    ouro_core::private_files::options()
+        .create(true)
+        .append(true)
+        .open(&path)?
+        .write_all(text.as_bytes())?;
+    Ok(true)
+}
+
 fn stored_gaps(kept: &Value) -> Vec<Value> {
     kept["gaps"].as_array().cloned().unwrap_or_else(|| {
         kept["gap"]

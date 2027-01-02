@@ -26,6 +26,7 @@ mod ends_on_panic;
 mod hatch;
 mod mcp_cli;
 mod memory_cli;
+mod message_cli;
 mod no_roster;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod process_files;
