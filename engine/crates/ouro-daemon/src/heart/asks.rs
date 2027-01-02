@@ -179,6 +179,15 @@ pub(crate) fn goes_on(key: Option<&str>) -> bool {
     key.is_some_and(|key| key.starts_with(OWED))
 }
 
+/// The original turn behind a follow-up, including after its approval was retired.
+pub(super) fn started_by(arc: &ArcStore, key: &str) -> Result<Option<String>, String> {
+    let Some(id) = key.strip_prefix(OWED).and_then(|rest| rest.rsplit_once(':').map(|(id, _)| id))
+    else {
+        return Ok(None);
+    };
+    Ok(asked_in(arc, id)?.and_then(|ask| ask.turn_key))
+}
+
 /// Whether a question of job `id` is still open or its answer still to be used, by a turn other than
 /// one that has just finished. One that can't be read counts.
 pub(super) fn is_open(arc: &ArcStore, id: &str, now: u64) -> bool {

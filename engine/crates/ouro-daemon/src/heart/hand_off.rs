@@ -2402,8 +2402,19 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
 
 /// Whether the turn with this key did the work of job `id` since `began_ms`, and wasn't started by
 /// somebody who wrote in its session.
-fn is_own_turn(key: &str, id: &str, began_ms: u64) -> bool {
-    asks::goes_on(Some(key)) || is_run(key, id, began_ms)
+fn is_own_turn(arc: &ArcStore, key: &str, id: &str, began_ms: u64) -> bool {
+    let mut key = key.to_string();
+    let mut seen = HashSet::new();
+    while seen.insert(key.clone()) {
+        if is_run(&key, id, began_ms) {
+            return true;
+        }
+        match asks::started_by(arc, &key) {
+            Ok(Some(original)) => key = original,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Whether the scheduler started the turn with this key for job `id` since `began_ms`.
@@ -2415,12 +2426,12 @@ fn is_run(key: &str, id: &str, began_ms: u64) -> bool {
 }
 
 /// The last turn of job `id` in `history` since `began_ms`.
-fn own_turn<'h>(history: &'h [Message], id: &str, began_ms: u64) -> &'h [Message] {
+fn own_turn<'h>(arc: &ArcStore, history: &'h [Message], id: &str, began_ms: u64) -> &'h [Message] {
     let mut keys = history.iter().filter_map(crate::resume::turn_key);
     let Some(first) = keys.find(|key| is_run(key, id, began_ms)) else {
         return &[];
     };
-    let last = keys.rfind(|key| is_own_turn(key, id, began_ms));
+    let last = keys.rfind(|key| is_own_turn(arc, key, id, began_ms));
     crate::resume::span(history, last.unwrap_or(first))
         .map(|(start, _, end)| &history[start..end])
         .unwrap_or_default()
@@ -2436,7 +2447,7 @@ pub(super) fn finished(arc: &ArcStore, id: &str) -> bool {
         let mut started = history.iter().rev().filter_map(crate::resume::turn_key);
         let last = started.find(|key| !asks::goes_on(Some(key)));
         let own = last.is_some_and(|key| is_run(key, id, job.began_ms));
-        let turn = own_turn(&history, id, job.began_ms);
+        let turn = own_turn(arc, &history, id, job.began_ms);
         own && (job.done || refused) || ouro_core::turn::finished_reply(turn).is_some()
     })
 }
@@ -2450,7 +2461,7 @@ pub(super) fn gave_up(arc: &ArcStore, id: &str, why: &str) -> Result<bool, Strin
     let history = saved_history(arc, &format!("scheduled:{id}"));
     update(arc, id, |job, _| {
         if !job.done && job.ended.is_none() {
-            let turn = own_turn(&history, id, job.began_ms);
+            let turn = own_turn(arc, &history, id, job.began_ms);
             job.ended = Some(ending(turn, None, Some(why.into())));
         }
         Ok(!job.done)
@@ -2915,7 +2926,7 @@ fn step(
             // that ran it. The store keeps every one-time task that didn't complete as failed, one
             // that stopped to ask among them.
             let history = saved_history(arc, &session);
-            let turn = own_turn(&history, &row.id, job.began_ms);
+            let turn = own_turn(arc, &history, &row.id, job.began_ms);
             let why = match status {
                 "failed" if ouro_core::turn::finished_reply(turn).is_some() => None,
                 "failed"
@@ -3032,7 +3043,7 @@ fn look(
         ))
     } else {
         let history = saved_history(arc, &format!("scheduled:{id}"));
-        let found = ouro_core::turn::finished_reply(own_turn(&history, id, 0));
+        let found = ouro_core::turn::finished_reply(own_turn(arc, &history, id, 0));
         match found.filter(|t| !t.trim().is_empty() && t.trim() != ouro_core::SILENT_REPLY) {
             Some(found) => fresh_look::seen(&redactor.redact(&found)),
             None => {
@@ -3885,7 +3896,7 @@ impl<'a> InTurn<'a> {
         if let Some(id) = session.strip_prefix("scheduled:") {
             // Any other turn in its session, one somebody wrote there, isn't the job's end.
             let own = |key: &String| {
-                of(self.arc, id).is_some_and(|job| is_own_turn(key, id, job.began_ms))
+                of(self.arc, id).is_some_and(|job| is_own_turn(self.arc, key, id, job.began_ms))
             };
             let goes_on = self.goes_on && self.answers.as_ref().is_some_and(own);
             let ended = match outcome {
@@ -3899,8 +3910,6 @@ impl<'a> InTurn<'a> {
                 }),
                 _ => None,
             };
-            // One it asked in another turn since may still be open.
-            let ended = ended.filter(|_| !asks::is_open(self.arc, id, now_ms));
             settle_own(self.arc, id, history, ended, refusal.as_ref());
         }
         if !refused {
@@ -4068,16 +4077,15 @@ fn settle_own(
     // Unsaved, it is told again: twice rather than never.
     let _ = update(arc, id, |job, task| {
         job.said.retain(|s| heard(history, id, s.n) != Some(true));
-        // One that runs as its own task says how it went to `went`.
-        let runs = matches!(task.status.as_str(), "active" | "running");
-        if !runs && !job.done && job.ended.is_none() {
+        // An answer can finish before the scheduler settles the turn that asked.
+        if !job.done && job.ended.is_none() {
             job.ended = ended;
             if let (Some(ended), Some(refusal)) = (&mut job.ended, refusal) {
                 // As in [`went`]: only what it is told from now on starts it again.
                 for said in &mut job.said {
                     said.held = true;
                 }
-                let turn = own_turn(history, id, job.began_ms);
+                let turn = own_turn(arc, history, id, job.began_ms);
                 ended.left = refusal.left(turn, job.said.len());
             }
         }

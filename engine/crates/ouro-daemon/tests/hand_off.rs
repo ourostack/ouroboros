@@ -2134,6 +2134,96 @@ fn a_refused_job_reports_its_real_end_after_the_wait_was_reported() {
 }
 
 #[test]
+fn an_approval_finished_before_the_scheduler_settles_keeps_its_result() {
+    let mut w = approval_world(model(|_, request| {
+        if has_result(request) {
+            Ok(say("The table is booked."))
+        } else {
+            Ok(call("reserve", "reserve", json!({})))
+        }
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let store = w.arc();
+    let task = store.get_scheduled_task(&id).unwrap().unwrap();
+    let settled = serde_json::to_value(&task.body).unwrap();
+    let mut running = settled.clone();
+    running["status"] = json!("running");
+    store.cas_update(KIND_SCHEDULED_TASKS, &id, task.generation, &running).unwrap();
+    assert_eq!(decide(&w, &id, true).text, "The table is booked.");
+    let job = store.get_record(KIND_HAND_OFFS, &id).unwrap().unwrap();
+    assert_eq!(job.body["ended"]["text"], "The table is booked.");
+    let task = store.get_scheduled_task(&id).unwrap().unwrap();
+    store.cas_update(KIND_SCHEDULED_TASKS, &id, task.generation, &settled).unwrap();
+    w.teams.take().unwrap().close(&w.daemon);
+    (w.daemon, w.scheduler) = open_with_tool(
+        &w.root,
+        &w.clock,
+        &w.model,
+        Some(Arc::new(Reserve)),
+    );
+    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    w.settle();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("It finished, and says:\nThe table is booked."), "{sent:#?}");
+    assert!(!sent[0].contains("It stopped early"), "{sent:#?}");
+}
+
+#[test]
+fn another_turns_approval_cannot_hold_back_or_replace_the_jobs_end() {
+    for refused in [false, true] {
+        let w = approval_world(model(move |prompt, request| {
+            if prompt.contains("unrelated question") {
+                return Ok(say("The separate answer."));
+            }
+            if has_result(request) || prompt.contains("session had moved on") {
+                return match refused {
+                    true => Err(ModelError::Refused("cyber".into())),
+                    false => Ok(say("The job's final result.")),
+                };
+            }
+            Ok(call("reserve", "reserve", json!({})))
+        }));
+        let id = w.hand_off(&comparison()).remove(0);
+        w.settle();
+        let approval = w.arc().list_approvals(None).unwrap().remove(0);
+        let session = format!("scheduled:{id}");
+        let mut req = TurnRequest::new(
+            &session,
+            "/tool reserve {\"seat\":99}",
+        );
+        req.inbound_key = Some("unrelated question".into());
+        req.trust = Trust::Family;
+        let other = w.daemon.run_turn(&req, &SyntheticModel).unwrap();
+        assert_eq!(other.status, "awaiting_approval");
+        let answer = ouro_core::policy::ApprovalAnswer {
+            checkpoint_id: approval.id,
+            digest: approval.digest,
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let _ = w.daemon.decide_approval(&answer, None, LaneName::Inner, w.model.as_ref());
+        w.settle();
+        w.settle();
+        let end = match refused {
+            true => "the model refused its turn",
+            false => "The job's final result.",
+        };
+        let sent = w.sent();
+        assert_eq!(sent.iter().filter(|text| text.contains(end)).count(), 1, "{sent:#?}");
+        assert_eq!(w.arc().list_approvals(None).unwrap().len(), 1);
+        let _ = decide(&w, &id, true);
+        w.settle();
+        w.settle();
+        let sent = w.sent();
+        assert_eq!(sent.iter().filter(|text| text.contains(end)).count(), 1, "{sent:#?}");
+        assert!(!sent.iter().any(|text| text.contains("The separate answer.")), "{sent:#?}");
+    }
+}
+
+#[test]
 fn a_job_refused_after_a_yes_is_not_put_to_a_model_again() {
     let refusals = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&refusals);

@@ -62,6 +62,9 @@ pub struct Ask {
     /// The job's session, and whose trust it runs with.
     pub session: String,
     pub asker_trust: Trust,
+    /// The turn that asked, kept after its checkpoint is retired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_key: Option<String>,
     pub summary: String,
     /// The whole message, kept so that a retry sends the same words. Empty when the call's
     /// arguments can't be read: nobody is asked for a yes to what they can't be shown.
@@ -227,6 +230,9 @@ impl Host {
             min_trust: prompt.min_trust,
             session: checkpoint.session_id.clone(),
             asker_trust: checkpoint.asker_trust,
+            turn_key: checkpoint.answers.clone().map(|answers| {
+                ouro_core::exec::Answering::going_on(answers).key().to_string()
+            }),
             summary: prompt.summary,
             text,
             before,
