@@ -189,13 +189,14 @@ interface SaysOuro {
   agent: string
   errorsOnly: boolean
   chat?: true
+  json?: boolean
 }
 
 function suggestsFor(args: string[]): SaysOuro | undefined {
   if (NOT_ITS_OWN.test(args.slice(0, 2).join(" "))) return undefined
   const bundle = args.includes("--bundle") ? args[args.indexOf("--bundle") + 1] : undefined
   const agent = bundle ? path.basename(bundle, ".ouro") : ""
-  return { agent, errorsOnly: !SUGGESTS.has(args[0]!) || (agent === "" && args[0] !== "doctor") || args.includes("--json") }
+  return { agent, errorsOnly: !SUGGESTS.has(args[0]!) || (agent === "" && args[0] !== "doctor"), json: args.includes("--json") }
 }
 
 /**
@@ -314,13 +315,16 @@ function passOnAsOuro(from: NodeJS.ReadableStream, to: NodeJS.WritableStream, as
 
 async function runInTerminal(binary: string, args: string[], input?: string, says?: SaysOuro): Promise<number> {
   let asOuro: ((text: string) => string) | undefined
+  let answerAsOuro: ((text: string) => string) | undefined
   if (says) {
     // Loaded here because this file is part of every `ouro` start.
-    const { sayOuro, sayOuroOfATurn } = await import("./say-ouro")
+    const { sayOuro, sayOuroInJson, sayOuroOfATurn } = await import("./say-ouro")
     const say = says.chat ? sayOuroOfATurn : sayOuro
     const { commandsHere } = await import("./hatch-prompts")
     const ouro = ouroHere()
-    asOuro = (text) => commandsHere(say(text, says.agent), ouro)
+    const words = (text: string): string => commandsHere(say(text, says.agent), ouro)
+    asOuro = words
+    answerAsOuro = says.json ? (text) => sayOuroInJson(text, words) : words
   }
   let child: ChildProcess | undefined
   // A coding tool stops its server by signalling this process alone, and must not leave ouro-v2 behind.
@@ -334,7 +338,7 @@ async function runInTerminal(binary: string, args: string[], input?: string, say
     return await new Promise<number>((resolve, reject) => {
       const errors = says ? "pipe" : "inherit"
       child = spawn(binary, args, { stdio: [input === undefined ? "inherit" : "pipe", says?.errorsOnly ? "inherit" : errors, errors] })
-      if (asOuro && !says!.errorsOnly) passOnAsOuro(child.stdout!, process.stdout, asOuro)
+      if (answerAsOuro && !says!.errorsOnly) passOnAsOuro(child.stdout!, process.stdout, answerAsOuro)
       if (asOuro) passOnAsOuro(child.stderr!, process.stderr, asOuro)
       // One that ends without reading its input says why itself, and its exit code comes back.
       child.stdin?.on("error", () => {}).end(input)
