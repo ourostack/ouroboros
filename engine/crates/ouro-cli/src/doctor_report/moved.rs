@@ -838,9 +838,12 @@ mod tests {
         data["senses"][0] = json!({"sense": "mail", "ok": true, "says": "connected"});
         // Off its connection just then, or too old to know the question: it may have one.
         let mut unknown = data.clone();
-        super::super::probe_senses(&mut unknown, "twin", |_| {
-            Ok(json!({"ok": true, "says": null}))
-        });
+        super::super::probe_senses(
+            &mut unknown,
+            "twin",
+            |_, _| (),
+            |_| Ok(json!({"ok": true, "says": null})),
+        );
         let all = abilities(&unknown, &facts(false, true));
         let mail = one(&all, "mail");
         assert_eq!(mail.state, State::Untried);
@@ -849,9 +852,12 @@ mod tests {
             "{mail:?}"
         );
 
-        super::super::probe_senses(&mut data, "twin", |_| {
-            Ok(json!({"ok": true, "says": null, "has_none": true}))
-        });
+        super::super::probe_senses(
+            &mut data,
+            "twin",
+            |_, _| (),
+            |_| Ok(json!({"ok": true, "says": null, "has_none": true})),
+        );
         let all = abilities(&data, &facts(false, true));
         let mail = one(&all, "mail");
         assert_eq!(mail.state, State::Untried);

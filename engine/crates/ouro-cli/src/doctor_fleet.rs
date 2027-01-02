@@ -395,7 +395,12 @@ fn read_apart(
         },
         Err(NoAnswer::OutOfTime(last)) => {
             let busy = crate::doctor_progress::Busy::now();
-            return Ok(crate::doctor_progress::ran_out(&m.agent, limit, last, busy.as_ref()));
+            return Ok(crate::doctor_progress::ran_out(
+                &m.agent,
+                limit,
+                last,
+                busy.as_ref(),
+            ));
         }
         Err(NoAnswer::Failed(why)) => why,
     };
@@ -406,7 +411,8 @@ fn read_apart(
             "run `ouro-v2 doctor --bundle {} --fix` and read what it prints",
             ouro_core::ouro_cli::path_word(root)
         ),
-    ).into())
+    )
+    .into())
 }
 
 /// One member's lines, with every command in them naming the member: the lines of several agents
@@ -1231,16 +1237,24 @@ mod tests {
         let (release, released) = std::sync::mpsc::channel::<()>();
         let doctor = std::thread::spawn(move || {
             let daemon = ouro_daemon::Daemon::open(&root).unwrap();
+            let sign_ins = ouro_providers::BuildContext {
+                transport: std::sync::Arc::new(ouro_providers::FakeTransport::new()),
+                clock: std::sync::Arc::new(ouro_core::ManualClock::new(1_000)),
+                sink: std::sync::Arc::new(ouro_core::telemetry::NullSink),
+            };
             doctor_report::report_with(
                 None,
                 &daemon,
                 "me",
                 true,
-                |_| Vec::new(),
-                |_| {
-                    stuck.send(()).unwrap();
-                    let _ = released.recv();
-                    Vec::new()
+                doctor_report::ProviderChecks {
+                    offers: |_: &ouro_daemon::Daemon| Vec::new(),
+                    ask_models: |_: &ouro_daemon::Daemon| {
+                        stuck.send(()).unwrap();
+                        let _ = released.recv();
+                        Vec::new()
+                    },
+                    sign_ins: &sign_ins,
                 },
                 &|_, _| Err(crate::doctor_build::NoAnswer::NotNow("offline".into())),
                 &|check, found| {

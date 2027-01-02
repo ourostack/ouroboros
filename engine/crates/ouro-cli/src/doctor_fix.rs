@@ -1423,6 +1423,7 @@ mod tests {
             restarts.set(0);
             let got = super::repairs(
                 &verdicts,
+                |_, _| (),
                 |id| panic!("{id} isn't asked"),
                 |id| panic!("restarting sense-{id} can't help"),
                 || {
