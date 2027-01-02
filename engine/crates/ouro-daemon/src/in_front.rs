@@ -3,6 +3,7 @@
 //! in another thread, a long chat is trimmed. So this looks for each message, whole, in what the
 //! decision is made from, and whatever isn't there counts as unread.
 
+use crate::one_chat::same_chat;
 use crate::{MAX_REQUEST_IMAGE_BYTES, neutralize_turn_context_tags, resume};
 use ouro_arc::{ALONE, ArcStore};
 use ouro_core::{ContentBlock, Message, Role};
@@ -94,8 +95,11 @@ impl Said {
         let p = &self.payload["params"];
         let part = |name: &str| p[name].as_str().unwrap_or_default();
         let chat = format!("{}:{}", part("transport"), part("conversation_id"));
-        (session.strip_prefix(&chat))
-            .is_some_and(|thread| matches!(thread.chars().next(), None | Some('#')))
+        let is_of = |chat: String| {
+            (session.strip_prefix(&chat))
+                .is_some_and(|thread| matches!(thread.chars().next(), None | Some('#')))
+        };
+        same_chat(&chat).is_some_and(is_of) || is_of(chat)
     }
 
     /// Whether only the chat's sense can show it to a turn of `session`, which has all else that
@@ -435,6 +439,21 @@ mod tests {
         let mut refused = says("a", "no");
         refused.removed = Some(resume::REFUSED.into());
         assert!(!holds(&both, &[refused, says("b", long)]));
+    }
+
+    #[test]
+    fn a_chat_has_what_was_said_under_either_of_its_names() {
+        let mut limit = talk("k1", "Nothing over $100.");
+        limit.payload["sense_id"] = json!("imessage");
+        limit.payload["params"]["transport"] = json!("imessage");
+        limit.payload["params"]["conversation_id"] = json!("any;-;+15550100");
+        for (session, its) in [
+            ("imessage:any;-;+15550100", true),
+            ("imessage:iMessage;-;+15550100", true),
+            ("imessage:iMessage;-;+15550199", false),
+        ] {
+            assert_eq!(limit.is_in_chat_of(session), its, "{session}");
+        }
     }
 
     #[test]

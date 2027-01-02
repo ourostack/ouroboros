@@ -4978,7 +4978,7 @@ impl Host {
         if job.is_news() || job.tells_owner() || owed::is_owed_replay(&job.key) {
             return None;
         }
-        self.wrote_meanwhile(p)
+        self.wrote_meanwhile(p, job.unknown)
     }
 
     /// The line for [`Self::overheard`] on `p`, from somebody the agent doesn't know if `unknown`.
@@ -7076,7 +7076,7 @@ impl Host {
                 let from = (ctx.session_id.as_str(), ctx.sender.effective);
                 let key = format!("card_not_shown:{checkpoint}");
                 let (sense, asked) = (&ctx.job.sense_id, &ctx.job.params);
-                self.put_in_chat(sense, asked, from, None, &key, &text)
+                self.put_in_chat(sense, asked, from, None, &key, &text, &[])
             });
         if let Err(e) = told {
             self.alert("card_not_shown", &ctx.job.key, &e);
@@ -8997,7 +8997,8 @@ impl Host {
         for_a_stranger: bool,
         token: &CancelToken,
     ) -> Vec<(String, String)> {
-        const UNREAD: &str = "SELECT json_group_array(json_array(key, json(params), unread)) FROM (
+        const UNREAD: &str = concat!(
+            "SELECT json_group_array(json_array(key, json(params), unread)) FROM (
              SELECT i.idempotency_key AS key, json_extract(i.payload, '$.params') AS params,
                coalesce(t.status <> 'completed' OR t.last_error IS NOT NULL, 0) AS unread
              FROM inbound_journal i LEFT JOIN turn_attempts t ON t.inbound_key = i.idempotency_key

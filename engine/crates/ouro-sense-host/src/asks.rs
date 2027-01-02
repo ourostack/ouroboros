@@ -329,7 +329,6 @@ pub fn bears_on_a_yes(key: &str, said: &serde_json::Value, somebody_else: bool) 
         || said["unknown"] == true
         || said["ask"]["answers"][1]["approved"] == true
         || crate::relay::is_relay(&p.transport_meta)
-        || crate::relay::Handed::of(&p).is_some()
         || super::owed::is_owed_replay(key))
 }
 
@@ -356,7 +355,8 @@ fn fact_in<T: serde::de::DeserializeOwned>(
 
 impl Ask {
     fn is_in(&self, sense: &str, p: &InboundParams) -> bool {
-        self.conversation == p.conversation_id && (self.sense == sense || self.sense == p.transport)
+        one_chat(&self.conversation, &p.conversation_id)
+            && (self.sense == sense || self.sense == p.transport)
     }
 }
 
@@ -647,7 +647,8 @@ impl Host {
             return true;
         };
         waiting.iter().any(|cp| {
-            let here = |ask: Ask| ck.ends_with(&format!(":{}", ask.conversation));
+            let chat = ck.split_once(':').map_or(ck, |(_, chat)| chat);
+            let here = |ask: Ask| one_chat(&ask.conversation, chat);
             cp.created_at_ms.unwrap_or_default() < before
                 && (self.asked(&cp.id)).map_or(true, |ask| ask.is_some_and(here))
         })
@@ -660,13 +661,17 @@ impl Host {
         Ok(asks)
     }
 
-    /// Every question ever put to a chat called `conversation`, on any sense.
+    /// Every question ever put to a chat called `conversation`, or its other name, on any sense.
     fn asks_of(&self, conversation: &str) -> Result<Vec<Ask>, String> {
         let store = &self.inner.store;
-        let asks = store.side_effect_payloads_with(&ask_key(""), "$.conversation", conversation);
-        let asks = asks.map_err(|e| e.to_string())?.into_iter();
-        asks.map(|body| serde_json::from_value(body).map_err(|e| e.to_string()))
-            .collect()
+        let mut asks = Vec::new();
+        for name in std::iter::once(conversation.to_string()).chain(other_name(conversation)) {
+            let here = store.side_effect_payloads_with(&ask_key(""), "$.conversation", &name);
+            for body in here.map_err(|e| e.to_string())? {
+                asks.push(serde_json::from_value(body).map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(asks)
     }
 
     /// The numbers of the questions put to `conversation` that may still be answered. One that
