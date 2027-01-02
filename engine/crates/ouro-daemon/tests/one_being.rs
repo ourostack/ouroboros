@@ -3942,9 +3942,12 @@ fn mid_turn_clock_only_refreshes_with_the_first_result_past_an_hour() {
         (1, false, false),
         (MIN, false, false),
     ]);
-    for step in [1, 3] {
+    // After half an hour a turn hears what it has used.
+    for (step, cost) in [(1, 1), (3, 0)] {
         let tail = seen[step].messages.last().unwrap();
-        assert_eq!(tail.content.len(), 1, "step {step}: {tail:?}");
+        let text = tail.text();
+        assert_eq!(text.matches("cost so far:").count(), cost, "{text}");
+        assert_eq!(tail.content.len(), 1 + cost, "step {step}: {tail:?}");
     }
     let step = seen[2].messages.last().unwrap().text();
     assert!(
