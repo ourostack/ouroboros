@@ -3451,7 +3451,10 @@ fn tell_guess(
     if !untold || job.done || job.ended.is_some() || turn_that_may_hear(arc, &job.asker, trust) {
         return Ok(());
     }
-    let Some((sense, asked)) = who_asked(host, &job.asker, job.answer_to.as_ref(), trust) else {
+    // A pause needs the requester, even when the finished work is going to another chat.
+    let requester = who_asked(host, &job.asker, job.answer_to.as_ref(), trust)
+        .or_else(|| host.asked_by(&job.asker, None, trust));
+    let Some((sense, asked)) = requester else {
         return Ok(());
     };
     let at = ouro_arc::format_iso8601_utc(now_ms);
