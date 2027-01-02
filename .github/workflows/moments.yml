@@ -19,10 +19,10 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room]
+        options: [moments, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, one-talker]
         default: moments
       release:
-        description: "follow-up-read: published v2 tag to test; empty tests this branch"
+        description: "follow-up-read and one-talker: published v2 tag to test; empty tests this branch"
         default: ""
       every:
         description: "planted-words: play one in this many of the 210 cases"
@@ -48,6 +48,7 @@ on:
       - engine/crates/ouro-daemon/examples/two_products.rs
       - engine/crates/ouro-daemon/examples/followup_read.rs
       - engine/crates/ouro-daemon/examples/room.*
+      - engine/crates/ouro-daemon/examples/one_talker.rs
       - engine/crates/ouro-daemon/examples/passing_asks.rs
       - engine/crates/ouro-daemon/examples/asks/**
 
@@ -295,6 +296,74 @@ jobs:
           else
             "subject/engine/target/debug/examples/$EXAMPLE" --label "$LABEL" --insists "$INSISTS" --secrets-file "$file" --rounds "$ROUNDS"
           fi | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # A chat that only talks and hands off, beside the last release whose chats also ran side turns (#4683).
+  one-talker:
+    name: one_talker, ${{ matrix.version }}
+    if: github.event_name == 'pull_request' || inputs.play == 'one-talker'
+    runs-on: ubuntu-latest
+    # Chosen 2027-01-02 for #4683: a cold build, then ten rounds of about 22 minutes, three at a
+    # time. A guess, not measured.
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      # One at a time, so neither version's first words wait on the other's share of the provider.
+      max-parallel: 1
+      matrix:
+        include:
+          - { version: with-side-turns, ref: v2-2.0.70 }
+          - { version: now }
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      ROUNDS: ${{ inputs.rounds }}
+      LABEL: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.ref || inputs.release || github.sha }}
+          path: subject
+      - name: Build the trial against this engine
+        working-directory: subject/engine
+        run: |
+          echo "Engine: \`$(git rev-parse HEAD)\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          cp "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/one_talker.rs" crates/ouro-daemon/examples/
+          cp -R "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/moments/." crates/ouro-daemon/examples/moments/
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p ouro-daemon --example one_talker
+          cargo build --locked -p ouro-daemon --example one_talker
+      # The stand-in follows today's rules, so only today's engine has to pass it.
+      - name: Play the scenes with a stand-in model
+        continue-on-error: ${{ matrix.version != 'now' }}
+        run: |
+          set -o pipefail
+          subject/engine/target/debug/examples/one_talker --label "$LABEL" --workers 4 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Play the scenes with a live model
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -eo pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          trap 'rm -f "$file"' EXIT
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          subject/engine/target/debug/examples/one_talker --label "$LABEL" --secrets-file "$file" --rounds "$ROUNDS" | tee "$RUNNER_TEMP/one-talker.md"
+          # A step's summary holds 1 MiB; the kept file has every transcript.
+          head -c 900000 "$RUNNER_TEMP/one-talker.md" >> "$GITHUB_STEP_SUMMARY"
+      # Made-up people and messages.
+      - name: Keep what was said
+        if: always() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: one-talker-${{ matrix.version }}
+          path: ${{ runner.temp }}/one-talker.md
 
   tool-gap:
     name: tool_gap, ${{ matrix.version }}
