@@ -284,34 +284,37 @@ impl OnCard {
     /// whoever reads this. With `refused`, the job whose request a model refused, it names that job
     /// instead of their words.
     fn how(&self, refused: Option<&str>) -> String {
-        let line = |(at_ms, words): &(u64, String)| {
-            let at = format_iso8601_utc(*at_ms);
-            let what = match refused {
-                Some(id) => format!("what they asked in job `{id}`"),
-                None => format!("\"{words}\""),
-            };
-            format!("- [ ] {} {} UTC: {what}\n", &at[..10], &at[11..16])
+        let line = |at_ms: u64, what: &str, parts: &str| {
+            let at = format_iso8601_utc(at_ms);
+            let (day, time) = (&at[..10], &at[11..16]);
+            format!("- **{day} {time} UTC, <their name>:** {what}\n  - [ ] {parts}\n")
         };
-        let shown = if refused.is_some() {
-            1
-        } else {
-            self.asked.len()
+        let lines: String = match (refused, self.asked.first()) {
+            (Some(id), Some((at_ms, _))) => {
+                let what = format!("what they asked in job `{id}`");
+                line(*at_ms, &what, "what is left of it")
+            }
+            _ => {
+                let asked = self.asked.iter();
+                let each = "<each thing they asked for, on a line of its own>";
+                asked
+                    .map(|(at_ms, words)| line(*at_ms, &format!("\"{words}\""), each))
+                    .collect()
+            }
         };
-        let lines: String = self.asked.iter().take(shown).map(line).collect();
         format!(
             "\nOnce you have told them, and unless this job goes on or you hand the rest off: what \
              they asked has to stand on the card this is part of ({}), or whatever is left of it \
-             waits as if nobody asked. Read that card's `## Asked for`. Each line below that asks \
+             waits as if nobody asked. Read that card's `## Asked for`. Each ask below that asks \
              for something and isn't there yet goes at the end of that section, or in a new one if \
              there is none, with `task_update` and its `replace_section`. That replaces the whole \
              section, so give it all that stands there too, without the heading. Then read the \
              card again to see that it is there.\n\
              {lines}\
-             Write `- [x]` instead for one that is all done, and tick one that stands there already \
-             once it is. If something is left, say what in the card's next step, and if the card is \
-             done or archived, bring it back to `processing`: Desk then starts a worker on it. \
-             Words that only talk something over, answer a question or ask how it stands add \
-             nothing.",
+             Write `- [x]` for what is done, and tick what stands there already once it is. If \
+             something is left, say what in the card's next step, and if the card is done or \
+             archived, bring it back to `processing`: Desk then starts a worker on it. Words that \
+             only talk something over, answer a question or ask how it stands add nothing.",
             self.cards
         )
     }
@@ -618,10 +621,9 @@ impl HandOff {
                 )
             }
         });
-        // Another try may still do it, or its result was told with this already.
-        let others_have_it = stopped && (self.has_result || news.is_some_and(|n| n.one_waits));
+        // Another try may still do it, so the news of the last one has this.
         if kind == Kind::Ended
-            && !others_have_it
+            && !news.is_some_and(|n| n.one_waits)
             && let Some(theirs) = self.on_card.as_ref().filter(|on| !on.asked.is_empty())
         {
             body.push_str(&theirs.how(refused.then_some(id)));
@@ -2810,9 +2812,19 @@ pub(crate) fn scan(
         let same_work = |r: &Row| beside.contains(&r.id) && r.job.beside.contains(&id);
         let others = || rows.iter().filter(|r| same_work(r));
         let one_waits = others().any(|r| !r.is_over());
+        // Each try may have been told more by itself, and the last of them to be over tells it all.
+        let all = || tries.iter().map(|i| &rows[*i]).chain(others());
+        let asked = all().filter_map(|r| r.job.on_card.as_ref());
+        let mut asked: Vec<_> = asked.flat_map(|on| on.asked.clone()).collect();
+        asked.sort();
+        let mut seen = HashSet::new();
+        asked.retain(|(_, words)| seen.insert(words.clone()));
         // One that ended in the same moment may not have been told of yet.
         let result = |r: &Row| r.job.ended.as_ref().is_some_and(|e| e.stopped.is_none());
         rows[at].job.has_result |= others().any(|r| r.is_over() && result(r));
+        if let Some(on_card) = &mut rows[at].job.on_card {
+            on_card.asked.clone_from(&asked);
+        }
         rows[at].job.tell(Kind::Ended, text);
         if let Some(news) = &mut rows[at].job.news {
             (news.stopped, news.refused) = (stopped, refused);
@@ -2820,6 +2832,9 @@ pub(crate) fn scan(
         }
         for row in rows.iter_mut().filter(|r| same_work(r)) {
             row.job.has_result |= !stopped;
+            if let Some(on_card) = &mut row.job.on_card {
+                on_card.asked.clone_from(&asked);
+            }
         }
         let told_with = (rows[at].id.clone(), rows[at].job.news_n);
         for i in tries {
