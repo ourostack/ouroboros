@@ -1314,7 +1314,7 @@ fn where_text_shows_as_it_is_written_the_word_is_plain_text() {
     assert_eq!(said, ["Checking the timetable.", "At 4."]);
     assert_eq!(
         lines(&ran.history)[0],
-        "[Ari has waited 0 s for your reply; you last wrote to them 0 s ago. What you just wrote has reached them. If it was the whole answer, call rest; if not, go on, and write the answer as soon as you know it.]"
+        "[Ari has waited 0 s for your reply; you last wrote to them 0 s ago. What you just wrote has reached them. If it was the whole answer, call rest; if not, go on: they still need the answer.]"
     );
 }
 

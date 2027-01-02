@@ -2798,16 +2798,13 @@ fn a_chat_that_streams_is_told_its_text_is_seen_as_written_and_others_are_not() 
     let as_written = told("They see what you write here as you write it.");
     assert_eq!(as_written, [true, true, false, false, false]);
     // There an answer is held up only by the calls written before it (#6658).
-    let before_calls = told("write it, before any call that isn't needed to answer it");
-    assert_eq!(before_calls, as_written);
-    let saved_first = told("only a record_feedback you're asked for goes first");
-    assert_eq!(saved_first, as_written);
-    let once = told("after the calls write only what's new, first any answer they don't have yet");
-    assert_eq!(once, as_written);
-    let failed = told("tell them if something you said you'd do failed");
-    assert_eq!(failed, as_written);
-    let nothing_new = told("If nothing is new, call rest.");
-    assert_eq!(nothing_new, as_written);
+    for words in [
+        "As soon as you know the answer to a question of theirs, open your reply with it, even if that reply only calls find_tools or record_feedback",
+        "End with any answer they don't have yet",
+        "write only what's new, such as something you said you'd do that failed, or call rest",
+    ] {
+        assert_eq!(told(words), as_written, "{words}");
+    }
     // Where nothing shows until the reply is whole, what is written behind an answer delays it
     // (#6584).
     let answer_first = told("send it by itself with send_message before");
