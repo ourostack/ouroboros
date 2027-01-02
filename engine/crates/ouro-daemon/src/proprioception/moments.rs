@@ -21,7 +21,7 @@ use std::path::Path;
 pub(crate) fn descriptor() -> ToolDescriptor {
     ToolDescriptor::new(
         "record_feedback",
-        "Keep what someone just corrected or loved, so you see it again when it next matters. Call it in the turn you hear it, without being asked, if it would hold another time too: their units or style, how a device works, whose something is, who decides, what they were glad you did. That is `correction` or `praise`. Just fix a slip, a change of mind or a detail of this one job. For a wrong fact you wrote down, use `fact` once every copy is right. A fault in a tool, default or check gets a local issue and no lesson. Keep this out of general instructions. Needs Friend trust, Family for a fact check.",
+        "Keep what someone just corrected or loved, so you see it again when it next matters. Call it in the turn you hear it, without being asked, whenever it would hold another time too: their units or style, how a device or tool works, whose something is, who decides, where things go, what they were glad you did. That is `correction` or `praise`. Skip it for a slip, a change of mind or a detail of this one job: just fix those. A wrong fact you wrote is `fact`, once each copy is right. A fault in a tool, default or check gets a local issue, no lesson. Needs Friend trust, Family for a fact check.",
         json!({
             "type":"object", "additionalProperties":false,
             "required":["about","kind","message","did"],

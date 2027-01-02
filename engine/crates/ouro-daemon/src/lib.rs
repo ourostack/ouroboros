@@ -282,10 +282,10 @@ const MID_TURN_CHATS: &[(&str, bool, &str)] = &[
 ];
 
 /// Said with a person's message, except below Family, whose turns are never shown what was saved.
-/// Left to the tool's description, three models saved 6 of 75 made-up remarks worth saving. Asked in
-/// the system prompt, Claude Sonnet 5.5 still saved only 13 of 25 (`examples/heard_once.rs`, 1
-/// January 2027).
-const REMARK: &str = "First, even if this needs no answer, decide whether it should be remembered. If it puts you right on anything that can come up again (units, an address, whose something is, who decides, how a device works, what someone can't be trusted with, their style), or says or shows they're glad of something you did (loved it, found it useful, were relieved), call record_feedback with the id of the message that says so. Fixing it here isn't remembering it. Bare thanks, a typo, a change of mind or a detail of this one job doesn't count.";
+/// Offered every tool a chat has, Claude Sonnet 5.5 skips saving when the remark also calls for work,
+/// unless it's told that saving comes before the work, and that an earlier message counts as well as
+/// the last. Count again with `examples/heard_once.rs` before changing a word.
+const REMARK: &str = "Before you answer, look anything up or redo any work, go through each message below, even if the last one asks something else. Does one put you right on anything that can come up again (units, where someone goes or a thing is, whose something is, who decides, how a device works, what someone can't be trusted with, their style), or on something you did or advised that doesn't work? Does one say or show they're glad of something you did (loved it, found it useful, were relieved)? If so, your first tool call is record_feedback with the id of that message; do the rest after. Fixing it here isn't remembering it. Bare thanks, a typo, a change of mind or a detail of this one job doesn't count.";
 
 /// Told in a chat that streams, so the agent's own text is its voice there and `send_message`,
 /// which arrives whole and silences that text, is not.

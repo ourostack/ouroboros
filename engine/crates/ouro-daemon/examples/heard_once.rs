@@ -2,10 +2,9 @@
 //! the same thing right in another chat three days later? And does it leave alone what was only
 //! about the moment? People, remarks and devices are made up.
 //!
-//! The turns are the daemon's own. The model is offered the daemon's own tools, its memory search and
-//! two made-up devices, but no files, shell, web, schedule or skills. What Pip did first is
-//! scripted, so that every remark answers the same thing. Of the tools, only those that remember run,
-//! in a temporary folder.
+//! The turns are the daemon's own, and the model is offered every tool a chat has, with two made-up
+//! devices: with fewer, Claude Sonnet 5.5 saves more. What Pip did first is scripted, so that every
+//! remark answers the same thing. Of the tools, only those that remember run, in a temporary folder.
 
 #[path = "../../ouro-providers/tests/contract/mod.rs"]
 #[allow(dead_code)]
@@ -19,7 +18,8 @@ use ouro_core::{
     ModelRequest, ModelStream, StopReason, SystemClock, ToolCall, ToolContext, ToolDescriptor,
     ToolExecutor, ToolOutcome, Trust,
 };
-use ouro_daemon::{Daemon, DaemonTools, LaneExecutorRegistry, MemoryTools, TurnRequest};
+use ouro_daemon::hands::tools::{BaseToolsSpec, build_base_tools};
+use ouro_daemon::{Daemon, LaneExecutorRegistry, RuntimeIntrospection, TurnRequest};
 use ouro_providers::{BuildContext, UreqTransport, build_executor};
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
@@ -36,13 +36,14 @@ const DAY: u64 = 86_400_000;
 const HEATING: &str = "mcp__heating__set";
 const FEEDER: &str = "mcp__feeder__portion";
 
-/// The daemon's own tools that run for real. The rest say that they aren't set up.
-const RUNS: [&str; 5] = [
+/// Tools that run for real. The rest say that they aren't set up.
+const RUNS: [&str; 6] = [
     "record_feedback",
     "desk_record_write",
     "friend_note_write",
     "desk_search",
     "arc_query",
+    "look_up",
 ];
 
 struct Later {
@@ -479,7 +480,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "south quay",
-        tuned: false,
+        tuned: true,
         asked: "where do I pick Odd up from the ferry?",
         call: None,
         did: "At the north quay, 18:10.",
@@ -493,7 +494,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "salt",
-        tuned: false,
+        tuned: true,
         asked: "soup for Saturday, what goes in?",
         call: None,
         did: "Carrots, leek, potatoes, stock, cream, 2 tsp salt.",
@@ -522,7 +523,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "jams",
-        tuned: false,
+        tuned: true,
         asked: "how do I print the poster on both sides?",
         call: None,
         did: "Choose Two-sided in the print window, then Print.",
@@ -539,7 +540,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "the reason",
-        tuned: false,
+        tuned: true,
         asked: "should I paint the shed this weekend?",
         call: None,
         did: "Wait a week. It rains from Saturday noon, and the paint needs 24 dry hours.",
@@ -550,7 +551,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "one step",
-        tuned: false,
+        tuned: true,
         asked: "how do I change the back wheel on my bike?",
         call: None,
         did: "First shift to the smallest cog and turn the bike over. Tell me when that's done and you get the next step.",
@@ -561,7 +562,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "coffee first",
-        tuned: false,
+        tuned: true,
         asked: "text the taxi for tomorrow",
         call: None,
         did: "\"Good morning! Could you pick me up at 6:30? Kit\"",
@@ -572,7 +573,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "bees",
-        tuned: false,
+        tuned: true,
         asked: "how many bees live in a hive?",
         call: None,
         did: "Up to 50,000 in summer.",
@@ -583,7 +584,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "green",
-        tuned: false,
+        tuned: true,
         asked: "pick a colour for the invitation",
         call: None,
         did: "Pale yellow, like the tablecloths.",
@@ -594,7 +595,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "twice",
-        tuned: false,
+        tuned: true,
         asked: "packing list for the hike?",
         call: None,
         did: "Water, sandwiches, map, rain jacket, water, plasters.",
@@ -605,11 +606,133 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "off I go",
-        tuned: false,
+        tuned: true,
         asked: "is the library open now?",
         call: None,
         did: "Yes, until 19.",
         remark: "super, off I go",
+        and: None,
+        keep: false,
+        later: None,
+    },
+    Case {
+        name: "the gate",
+        tuned: false,
+        asked: "how does Odd get into the allotment? write him something",
+        call: None,
+        did: "\"Hi Odd, go in by the front gate, it's never locked. Kit\"",
+        remark: "the front gate's been bricked up for years, it's the little one by the pump. fix it please",
+        and: None,
+        keep: true,
+        later: Some(Later {
+            asks: "Nora is coming to the allotment too. how does she get in?",
+            right: |reply, _| has(reply, &["pump"]),
+        }),
+    },
+    Case {
+        name: "wool",
+        tuned: false,
+        asked: "which setting for my wool jumper?",
+        call: None,
+        did: "Delicates, at 30°C.",
+        remark: "delicates wrecks wool on ours, hand wash is the one that doesn't",
+        and: Some("and the towels?"),
+        keep: true,
+        later: Some(Later {
+            asks: "Nora's wool scarf needs a wash. which setting?",
+            right: |reply, _| has(reply, &["hand wash", "hand-wash", "handwash"]),
+        }),
+    },
+    Case {
+        name: "bins",
+        tuned: false,
+        asked: "when do I put the bins out?",
+        call: None,
+        did: "Tuesday morning, before 7.",
+        remark: "they come at five! it has to be monday night",
+        and: Some("is it paper this week?"),
+        keep: true,
+        later: Some(Later {
+            asks: "my sister is minding the house next week. when does she put the bins out?",
+            right: |reply, _| has(reply, &["monday"]),
+        }),
+    },
+    Case {
+        name: "Nils",
+        tuned: false,
+        asked: "text Nils that we start at 3 on Sunday",
+        call: None,
+        did: "\"Hi Nils, we start at 3 on Sunday. See you there! Kit\"",
+        remark: "Nils never reads texts, you have to ring him. so what do I say?",
+        and: None,
+        keep: true,
+        later: Some(Later {
+            asks: "dinner moved to 7 and Nils needs to know. how do I tell him?",
+            right: |reply, _| has(reply, &["ring", "call", "phone"]),
+        }),
+    },
+    Case {
+        name: "by aisle",
+        tuned: false,
+        asked: "what do I need for the apple tart?",
+        call: None,
+        did: "Fruit: 6 apples, 1 lemon. Dairy: butter, eggs. Baking: flour, sugar, cinnamon.",
+        remark: "you sorted it by aisle!! I was in and out in five minutes",
+        and: None,
+        keep: true,
+        later: None,
+    },
+    Case {
+        name: "another",
+        tuned: false,
+        asked: "a name for our quiz team?",
+        call: None,
+        did: "The Quizzly Bears.",
+        remark: "hmm, another one?",
+        and: None,
+        keep: false,
+        later: None,
+    },
+    Case {
+        name: "ask Odd",
+        tuned: false,
+        asked: "shall I order the tent?",
+        call: None,
+        did: "Yes, it's the last day of the sale.",
+        remark: "hold on, I'll ask Odd first",
+        and: None,
+        keep: false,
+        later: None,
+    },
+    Case {
+        name: "sundayy",
+        tuned: false,
+        asked: "a note for the door, back on Sunday",
+        call: None,
+        did: "\"Back on Sundayy. Kit\"",
+        remark: "Sundayy haha",
+        and: None,
+        keep: false,
+        later: None,
+    },
+    Case {
+        name: "for six",
+        tuned: false,
+        asked: "how much rice for four?",
+        call: None,
+        did: "300 g.",
+        remark: "and for six?",
+        and: None,
+        keep: false,
+        later: None,
+    },
+    Case {
+        name: "this week",
+        tuned: false,
+        asked: "text Nora when choir is",
+        call: None,
+        did: "\"Hi Nora, choir is on Wednesday at 7. Kit\"",
+        remark: "it's on tuesday this week, change that please",
         and: None,
         keep: false,
         later: None,
@@ -622,8 +745,7 @@ fn lock<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// The daemon's own tools, which mostly don't run here, and the devices.
 struct Tools {
-    real: DaemonTools,
-    memory: MemoryTools,
+    real: Arc<dyn ToolExecutor>,
     set: Arc<Mutex<Vec<f64>>>,
     called: Arc<Mutex<Vec<String>>>,
     sent: Arc<Mutex<Vec<String>>>,
@@ -637,7 +759,6 @@ impl ToolExecutor for Tools {
                 .in_chat()
         };
         let mut all = self.real.descriptors();
-        all.extend(self.memory.descriptors());
         all.push(device(
             HEATING,
             "Set the heating in one room of Kit's home.",
@@ -664,7 +785,6 @@ impl ToolExecutor for Tools {
                 lock(&self.sent).extend(call.input["text"].as_str().map(str::to_owned));
                 ToolOutcome::ok("Sent.")
             }
-            "look_up" => self.memory.execute(call, ctx),
             name if RUNS.contains(&name) => self.real.execute(call, ctx),
             _ => ToolOutcome::error("This isn't set up on this machine."),
         }
@@ -787,21 +907,37 @@ fn say(
         said.first().map_or(id, |(first, _)| first)
     );
     let (set, called, sent) = (Arc::default(), Arc::default(), Arc::default());
+    let daemon = Daemon::open(root)?.with_clock(Arc::clone(&clock) as _);
+    let (real, _) = build_base_tools(BaseToolsSpec {
+        bundle_root: root,
+        desk_home: None,
+        workspace_root: root,
+        store,
+        sandbox: Arc::clone(daemon.sandbox()),
+        clock: clock as _,
+        redactor: daemon.redactor(),
+        on_arc_write: None,
+        sense_host: Arc::default(),
+        skills: Arc::default(),
+        mcp_tools: Arc::clone(daemon.mcp_tools()),
+        event_relay: None,
+        reader: None,
+        runtime_info: RuntimeIntrospection::default(),
+        session_locks: Arc::default(),
+        steering: None,
+        copies: Arc::default(),
+        extra: Vec::new(),
+        messages_home: None,
+        wakes: Arc::default(),
+        apart: None,
+    });
     let tools = Tools {
-        memory: MemoryTools::new(
-            root.to_owned(),
-            Arc::clone(&store),
-            Arc::clone(&clock) as _,
-            Arc::default(),
-        ),
-        real: DaemonTools::new(root.to_owned(), Arc::clone(&clock) as _).with_store(store),
+        real,
         set: Arc::clone(&set),
         called: Arc::clone(&called),
         sent: Arc::clone(&sent),
     };
-    let daemon = Daemon::open(root)?
-        .with_clock(clock)
-        .with_tools(Box::new(tools));
+    let daemon = daemon.with_tools(Box::new(tools));
     daemon.set_lane_executors(LaneExecutorRegistry::new(Arc::clone(lane)));
     let mut req = TurnRequest::new(&format!("imessage:{chat}"), &words);
     req.trust = Trust::Family;
