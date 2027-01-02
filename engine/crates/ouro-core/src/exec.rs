@@ -832,6 +832,8 @@ const ASKED_TWICE: u8 = 4;
 const FIRST_ENDED: u8 = 8;
 /// The word goes on even once the first request begins.
 const WORD_STAYS: u8 = 16;
+/// The first request wrote the whole answer, so nobody needs the word.
+const FIRST_ANSWERED: u8 = 32;
 
 impl Beside {
     fn stands(&self) -> u8 {
@@ -851,7 +853,7 @@ impl Beside {
     fn ends_a_word(now: u8) -> u8 {
         match now & WORD_STAYS {
             0 => FIRST_BEGAN | ASKED_TWICE,
-            _ => ASKED_TWICE,
+            _ => FIRST_ANSWERED | ASKED_TWICE,
         }
     }
 
@@ -1244,6 +1246,13 @@ impl CancelToken {
         self.beside().is_some_and(|beside| {
             beside.is_word && beside.mark(WORD_STAYS, FIRST_BEGAN | ASKED_TWICE)
         })
+    }
+
+    /// Says that this first request wrote the whole answer, and no call.
+    pub fn answered(&self) {
+        if let Some(beside) = self.beside() {
+            beside.mark(FIRST_ANSWERED, 0);
+        }
     }
 
     /// Says that the first request ended, whatever it came to.
