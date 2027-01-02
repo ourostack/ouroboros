@@ -342,7 +342,7 @@ fn the_newest_entry_on_a_subject_leads_and_older_ones_say_so() {
         now_ms,
     };
     let found = store
-        .recall_candidates("gatefold", &[], &options, &|_| true)
+        .recall_candidates("gatefold", &[], None, &options, &|_| true)
         .unwrap();
     assert_eq!(found.hits[0].kind, KIND_FRIENDS);
     assert_eq!(found.hits[found.newest.unwrap()].id, "2026-12-21.md");
