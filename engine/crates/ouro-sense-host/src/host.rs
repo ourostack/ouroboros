@@ -3922,7 +3922,8 @@ impl Host {
                     // One refused for good, as by a call that has ended, never goes under this key:
                     // its writer hears of it now.
                     Ok(Some(sent)) => {
-                        if job.params.transport == "a2a" && sent.status == SideEffectStatus::Attempted
+                        if job.params.transport == "a2a"
+                            && sent.status == SideEffectStatus::Attempted
                         {
                             let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
                             self.book_replay(job, ctx.attempt);
