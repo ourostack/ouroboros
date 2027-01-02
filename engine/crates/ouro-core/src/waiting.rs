@@ -215,16 +215,17 @@ impl Waiting {
         let who = self.who.as_deref().unwrap_or("The person");
         let waited = span(now_ms.saturating_sub(wait.since_ms));
         let open = "You haven't thought it through yet and may come out either way, so that line has no yes or no in it, no leaning, and nothing you will do, are doing or have done beyond looking";
+        let warning = "Only if somebody could be hurt by reading it a few seconds later, this line is that warning instead, saying what is wrong and what to do now; anything merely urgent can wait";
         let (word, then) = match news {
             true => (
                 format!(
-                    "one short line of your own about what they wrote, and end there. {open}. What another of your sessions handed you stays out of it, even that it came: you are asked for that straight after. Only if somebody could be hurt by reading it a few seconds later, this line is that warning instead, saying what is wrong and what to do now; anything merely urgent can wait"
+                    "one short line of your own about what they wrote, and end there. {open}. What another of your sessions handed you stays out of it, even that it came: you are asked for that straight after. {warning}"
                 ),
                 ", so start nothing else first. If they asked for no answer, call rest instead, unless somebody is in danger and doesn't know it.",
             ),
             false => (
                 format!(
-                    "the whole answer if nothing is left to weigh up, do or check, as with thanks or a fact you have. Anything else, above all what they want you to decide, agree to, do or change, gets {MORE} and then one short line of your own about what you're looking at first. {open}"
+                    "the whole answer if nothing is left to weigh up, do or check, as with thanks or a fact you have. Anything else, above all what they want you to decide, agree to, do or change, gets {MORE} and then one short line of your own about what you're looking at first. {open}. {warning}"
                 ),
                 ", without the MORE:, which only says that the answer is still to come. You go on right after, so start nothing else first. If it needs no reply, call rest.",
             ),

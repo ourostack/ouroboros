@@ -1256,6 +1256,7 @@ fn a_word_is_asked_to_settle_nothing() {
         let ask = ari(false).ask(6_000, &Wait::since(0), news);
         assert!(ask.contains("has no yes or no in it, no leaning"), "{ask}");
         assert!(ask.contains("beyond looking"), "{ask}");
+        assert!(ask.contains("could be hurt by reading it a few seconds later"));
     }
 }
 
