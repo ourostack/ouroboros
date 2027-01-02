@@ -6212,6 +6212,23 @@ fn a_look_that_could_not_open_it_says_so() {
     );
 }
 
+/// Told only to change nothing, looks at a shared list never ticked a box, so nobody learned
+/// whether Kit's ticks were kept (#6570).
+#[test]
+fn a_look_tries_what_it_can_put_back_and_asks_if_others_can_open_it_too() {
+    let w = world(looked_at(made_list, |_, _| Ok(say("All there."))));
+    w.hand_off(&packing_list());
+    w.settle();
+    let told = newest_prompt(&looks(&w)[0]);
+    for part in [
+        "Where using it changes something you can put back, such as a ticked box, do it, see \
+         whether it is kept, and put it back. Change nothing else, write to nobody,",
+        "everyone it is for can open it on their own phone or computer, not only you on this one",
+    ] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
+}
+
 #[test]
 fn a_look_that_fails_or_takes_too_long_holds_nothing_up_for_good() {
     let w = world(looked_at(made_list, |_, _| {
