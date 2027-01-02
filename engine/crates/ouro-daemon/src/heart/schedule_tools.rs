@@ -8,11 +8,11 @@ use super::{coding_tools, hand_off};
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::cards::is_card;
 use crate::heart::copies::{For, Place, Watch, abroad, home_name, machines};
-use crate::heart::habit_pause;
 use crate::heart::scheduler::{
     habit_cancelled, manual_habit_trust, resolve_task_trust, will_run_as_guest,
 };
 use crate::heart::{asks, monitors};
+use crate::heart::{habit_pause, watch_pause};
 use crate::senses::events::Coverage;
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
@@ -665,6 +665,12 @@ impl ScheduleTools {
                 continue;
             }
             let monitor = monitors.remove(&task.id);
+            let pause_details = monitor
+                .as_ref()
+                .map(|m| watch_pause::describe(&self.store, m))
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .or_else(|| copies.and_then(|c| c.watch_pause(&task.id)));
             // A watch's record here says how it is only when this machine keeps it.
             let kept_by = monitor
                 .as_ref()
@@ -753,6 +759,9 @@ impl ScheduleTools {
             if asked.is_none() {
                 let (machine, watch) = (machine.as_deref(), monitor.as_ref());
                 let mut brief = self.brief_task(&task, status, machine, watch);
+                if let Some(pause) = &pause_details {
+                    brief["pause"] = pause.clone();
+                }
                 if let Some(how) = runs_as {
                     brief["runs_as"] = json!(how);
                 }
@@ -815,6 +824,9 @@ impl ScheduleTools {
                     monitor
                 }),
             });
+            if let Some(pause) = pause_details {
+                whole["pause"] = pause;
+            }
             if !own {
                 for from_job in FROM_JOB {
                     whole[from_job] = ouro_core::redact::hide_link_keys_in(&whole[from_job]);
@@ -843,6 +855,9 @@ impl ScheduleTools {
             });
             if watch.cancelled {
                 task["job"] = json!(watch.unconfirmed());
+            }
+            if let Some(pause) = copies.and_then(|c| c.watch_pause(id)) {
+                task["pause"] = pause;
             }
             task
         };
@@ -1001,6 +1016,94 @@ impl ScheduleTools {
 
     fn tune_watch(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         ctx.needs_friend("tune_watch")?;
+        watch_pause::go_ahead(&self.store).map_err(|e| e.to_string())?;
+        let pause = watch_pause::prepare(&self.store, input, ctx, self.clock.now_ms())?;
+        if text(input, "status") == Some(TASK_PAUSED)
+            && self.store.flag("paused").map_err(|e| e.to_string())?
+            && pause.is_none()
+        {
+            return Err("A stop needs `pause_reason` and `pause_until`, as for tune_habit, so go-ahead can show what it paused.".into());
+        }
+        let _scanning = monitors::scanning();
+        let Some(raw) = input.get("ids") else {
+            return self.tune_watch_one(input, ctx, pause.as_ref(), false);
+        };
+        if input.get("id").is_some() {
+            return Err("Give `id` or `ids`, not both.".into());
+        }
+        let raw = raw
+            .as_array()
+            .filter(|ids| !ids.is_empty())
+            .ok_or("Give a non-empty array of watch ids in `ids`.")?;
+        let mut ids = Vec::new();
+        for value in raw {
+            let id = value
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or("Each `ids` entry must be a non-empty watch id.")?;
+            if ids.contains(&id) {
+                return Err(format!("Watch `{id}` occurs twice in `ids`; give it once."));
+            }
+            ids.push(id);
+        }
+        if !matches!(text(input, "status"), Some(TASK_PAUSED | TASK_WATCHING)) {
+            return Err(
+                "A group takes `status: paused` or `watching`. Restart a script by `id`.".into(),
+            );
+        }
+        if text(input, "status") == Some(TASK_PAUSED) && pause.is_none() {
+            return Err(
+                "To pause a group, give `pause_reason` and `pause_until`, as for tune_habit."
+                    .into(),
+            );
+        }
+        let one = |id: &str| {
+            let mut one = input.clone();
+            one.as_object_mut().map(|v| v.remove("ids"));
+            one["id"] = json!(id);
+            one
+        };
+        // Validate every id before saving any pause or stopping any process.
+        for id in &ids {
+            self.tune_watch_one(&one(id), ctx, pause.as_ref(), true)?;
+        }
+        let mut changed = Vec::new();
+        let mut already_paused = Vec::new();
+        let mut results = Vec::new();
+        for id in ids {
+            match self.tune_watch_one(&one(id), ctx, pause.as_ref(), false) {
+                Ok(reply) => {
+                    let reply: Value = serde_json::from_str(&reply).map_err(|e| e.to_string())?;
+                    if reply["changed"] == true {
+                        changed.push(id);
+                    } else if reply["status"] == TASK_PAUSED {
+                        already_paused.push(id);
+                    }
+                    results.push(reply);
+                }
+                Err(e) => {
+                    results.push(json!({"id":id,"error":e}));
+                    return Err(self.scrub(&json!({
+                        "changed_ids":changed,"already_paused_ids":already_paused,"results":results,
+                        "note":"The preceding results were saved. Check list_scheduled_tasks and retry only failed or unprocessed ids."
+                    })));
+                }
+            }
+        }
+        Ok(self.scrub(&json!({
+            "changed_ids":changed, "already_paused_ids":already_paused, "results":results,
+            "pause_group":pause.map(|p| p.id),
+        })))
+    }
+
+    fn tune_watch_one(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        group: Option<&watch_pause::Stop>,
+        preview: bool,
+    ) -> Result<String, String> {
         let id = text(input, "id").ok_or("pass a watch `id` from list_scheduled_tasks")?;
         let settings = ouro_hands::WatchSettings::parse(input)?;
         let (pause, restart) = match text(input, "status") {
@@ -1017,7 +1120,6 @@ impl ScheduleTools {
                 );
             }
         };
-        let _scanning = monitors::scanning();
         let elsewhere = |on: &str| format!("Watch `{id}` belongs to {on}. Run tune_watch there.");
         let Some(rec) = self
             .store
@@ -1114,30 +1216,42 @@ impl ScheduleTools {
         if restart || pause != paused || tuned {
             if pause && !paused {
                 monitors::pause(jobs, &mut task, &mut watch)?;
+                if let Some(group) = group
+                    && let Some(position) = &mut watch.paused_from
+                {
+                    position.pause_group = Some(group.id.clone());
+                }
             } else if paused && !pause {
                 monitors::resume(&mut task, &mut watch, self.clock.now_ms())?;
             }
-            if restart {
+            if restart && !preview {
                 let now_ms = self.clock.now_ms();
                 monitors::start_afresh(jobs, &self.redactor, id, &mut task, &mut watch, now_ms)?;
             }
-            monitors::save(
-                &self.store,
-                id,
-                saved.generation,
-                &watch,
-                Some((rec.generation, &task)),
-            )
-            .map_err(|e| {
-                format!("Watch `{id}` wasn't changed: {e}. Check list_scheduled_tasks and retry.")
-            })?;
-            if let Some(hook) = &self.on_arc_write {
-                hook();
+            if !preview {
+                monitors::save_with_pause(
+                    &self.store,
+                    id,
+                    saved.generation,
+                    &watch,
+                    Some((rec.generation, &task)),
+                    group.filter(|_| pause && !paused),
+                )
+                .map_err(|e| {
+                    format!(
+                        "Watch `{id}` wasn't changed: {e}. Check list_scheduled_tasks and retry."
+                    )
+                })?;
+                if let Some(hook) = &self.on_arc_write {
+                    hook();
+                }
             }
         }
         let restarts;
         let note = if restart {
-            monitors::stop_old_job(jobs, id, &watch);
+            if !preview {
+                monitors::stop_old_job(jobs, id, &watch);
+            }
             let when = if self.store.flag("paused").unwrap_or(false) {
                 "once you are unpaused; until then the old copy is stopped and nothing watches"
             } else {
@@ -1151,8 +1265,10 @@ impl ScheduleTools {
         } else if pause == paused && tuned {
             "Saved. The rest stays as it was."
         } else if pause {
-            monitors::stop_paused_job(jobs, id, &watch)
+            if !preview {
+                monitors::stop_paused_job(jobs, id, &watch)
                 .map_err(|e| format!("Pause saved, but the job may still be running: {e}. Retry tune_watch with status `paused`."))?;
+            }
             "No wakes until you set status `watching`. The expiry stays the same."
         } else if paused && self.clock.now_ms() >= watch.expires_at_ms {
             "The watch expired while paused. The scheduler will settle it without restarting its command."
@@ -1167,6 +1283,10 @@ impl ScheduleTools {
             "expires": format_iso8601_utc(watch.expires_at_ms),
             "note": note,
         });
+        if !preview {
+            reply["pause"] =
+                watch_pause::describe(&self.store, &watch).map_err(|e| e.to_string())?;
+        }
         if tuned {
             reply["max_wakes"] = json!(watch.max_wakes);
             reply["debounce_seconds"] = json!(watch.debounce_ms / 1_000);
@@ -1906,7 +2026,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. `really` says how one runs when its own runs are too long for its rhythm. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for. One another machine runs says `ended` once it is over there or its expiry has passed, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
+                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. `really` says how one runs when its own runs are too long for its rhythm. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for and `pause` naming their group, reason, since when and review condition; an older pause says `no reason saved`. One another machine runs says `ended` once it is over there or its expiry has passed, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1918,12 +2038,15 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "tune_watch",
-                "Change one watch's settings, or restart, pause or resume it, on its own machine. Give only what should change. After you change the script a watch runs, `restart` loads it in one call, also once its command has ended, from the chat or job that set it, while it has wakes and time left: same id, expiry, wakes used and prompt, so don't set a new watch. Pausing stops its job and holds wakes across restarts. Resume keeps the watch's place and expiry, starting the command afresh if needed. Use list_scheduled_tasks for the id and machine.",
+                "Change a watch by `id`, or pause/resume a group by `ids`, on their own machine. Give only what should change. A group pause needs `pause_reason` and `pause_until`, as for tune_habit; the group records when and which session paused it. Watches already paused keep their own reasons and are not adopted. During an agent-wide stop, the stop owns only the watches it newly pauses; after go-ahead you get one review of those listeners, people's and agents' words first. Nothing resumes automatically. A time or GitHub pause condition also asks once. After changing a script, `restart` by id loads it in one call, keeping its id, expiry, wakes used and prompt. Pausing stops its job and holds wakes across restarts. Resume keeps its place and expiry. Use list_scheduled_tasks for ids, pause details and machines.",
                 json!({
                     "type": "object",
-                    "required": ["id"],
                     "properties": {
                         "id": {"type": "string", "description": "Watch id, not the job id."},
+                        "ids": {"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string"},"description":"Watch ids to pause or resume together, instead of id. All are validated before any changes. Already-paused watches retain their own pause."},
+                        "pause_reason": {"type":"string","description":"Why this group is paused, in one line. Required for a group or an agent-wide stop."},
+                        "pause_until": {"type":"string","description":"As for tune_habit: a future time with a zone, owner/repo#12, a GitHub URL, or permanent. Nothing resumes automatically; go-ahead reviews watches owned by an agent-wide stop even with permanent."},
+                        "review_at": {"type":"string","description":"For a GitHub pause, when to look again if it has not closed. Same 12-hour default as tune_habit."},
                         "max_wakes": {"type": "integer", "minimum": 1, "description": "How many times it wakes you, those it has used included. Default 1; then the job is stopped."},
                         "expires_in_minutes": {"type": "integer", "minimum": 1, "description": "Counted from now. A new watch gets 1440."},
                         "debounce_seconds": {"type": "integer", "minimum": 0, "description": "Gather a burst into one wake."},

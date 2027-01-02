@@ -48,6 +48,7 @@ struct Prompts {
     context: Mutex<String>,
     refuses: AtomicBool,
     fails: AtomicBool,
+    resumes_questions: AtomicBool,
 }
 
 impl Prompts {
@@ -70,10 +71,55 @@ impl ModelExecutor for Prompts {
         let text = last.map(|m| m.text()).unwrap_or_default();
         let context = last.and_then(turn_context_of).unwrap_or_default();
         *self.context.lock().unwrap() = context.to_string();
-        self.prompts
-            .lock()
-            .unwrap()
-            .push(text.strip_prefix(context).unwrap_or(&text).to_string());
+        let review = self.resumes_questions.load(Ordering::Relaxed)
+            && text.contains("Review the watches paused for");
+        let opening = req
+            .messages
+            .last()
+            .is_some_and(|m| m.role == ouro_core::Role::User);
+        if !review || opening {
+            self.prompts
+                .lock()
+                .unwrap()
+                .push(text.strip_prefix(context).unwrap_or(&text).to_string());
+        }
+        if review && opening {
+            let ids: Vec<_> = text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|line| {
+                    line["listens_for"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("Questions from people"))
+                })
+                .map(|line| line["id"].clone())
+                .collect();
+            assert_eq!(ids.len(), 1, "{text}");
+            return Ok(Box::new(
+                [
+                    Ok(ModelEvent::Block(ContentBlock::tool_use(
+                        "resume-question-listener",
+                        "tune_watch",
+                        json!({"ids":ids,"status":"watching"}),
+                    ))),
+                    Ok(ModelEvent::Stop(StopReason::ToolUse)),
+                ]
+                .into_iter(),
+            ));
+        }
+        if self.resumes_questions.load(Ordering::Relaxed)
+            && text.contains("question Can the boat leave?")
+        {
+            return Ok(Box::new(
+                [
+                    Ok(ModelEvent::Block(ContentBlock::text(
+                        "Yes, the fictional boat can leave.",
+                    ))),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ]
+                .into_iter(),
+            ));
+        }
         if self.refuses.load(Ordering::Relaxed) {
             return Err(ModelError::Refused("not this".into()));
         }
@@ -594,6 +640,114 @@ fn a_paused_watch_neither_runs_its_command_nor_wakes_after_restart_and_job_loss(
         "start\nstart\n"
     );
     assert_eq!(w.job(&id).status, JobStatus::Killed);
+}
+
+#[test]
+fn a_stop_keeps_only_its_own_five_watch_decisions_and_asks_once_after_go_ahead() {
+    let w = world();
+    let mut ids = Vec::new();
+    for (title, pattern) in [
+        ("Questions from people", "^question "),
+        ("Build results", "^build "),
+        ("Finished work", "^finished "),
+        ("Waiting for a separate approval", "^approval "),
+        ("An older unexplained pause", "^older "),
+    ] {
+        let (reply, failed) = w.call(
+            "schedule_task",
+            json!({"title":title,"prompt":title,"on_event":pattern,"max_wakes":3}),
+        );
+        assert!(!failed, "{reply}");
+        ids.push(reply["watch_id"].as_str().unwrap().to_string());
+    }
+    let (reply, failed) = w.call(
+        "tune_watch",
+        json!({"id":ids[3],"status":"paused",
+        "pause_reason":"Waiting for a separate approval","pause_until":"permanent"}),
+    );
+    assert!(!failed, "{reply}");
+    w.tune(&ids[4], "paused");
+    w.daemon.set_paused(true).unwrap();
+    let (reply, failed) = w.call(
+        "tune_watch",
+        json!({"ids":ids,"status":"paused","pause_reason":"The person said stop",
+            "pause_until":"permanent"}),
+    );
+    assert!(!failed, "{reply}");
+    assert_eq!(reply["changed_ids"], json!(&ids[..3]));
+    assert_eq!(reply["already_paused_ids"], json!(&ids[3..]));
+    let (list, failed) = w.call("list_scheduled_tasks", json!({}));
+    assert!(!failed, "{list}");
+    let task = |id: &str| {
+        list["scheduled_tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["id"] == id)
+            .unwrap()
+    };
+    assert_eq!(
+        task(&ids[0])["pause"]["pause_reason"],
+        "The person said stop"
+    );
+    assert_eq!(
+        task(&ids[3])["pause"]["pause_reason"],
+        "Waiting for a separate approval"
+    );
+    assert_eq!(task(&ids[4])["pause"]["pause_reason"], "no reason saved");
+    ouro_daemon::senses::events::append(&w.root, &["question Can the boat leave?".into()]).unwrap();
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    assert!(w.model.all().is_empty());
+    w.model.resumes_questions.store(true, Ordering::Relaxed);
+    w.daemon.set_paused(false).unwrap();
+    w.scheduler.tick();
+    w.scheduler.tick();
+    let reviews: Vec<_> = w
+        .model
+        .all()
+        .into_iter()
+        .filter(|p| p.contains("Review the watches paused for"))
+        .collect();
+    assert_eq!(reviews.len(), 1, "{reviews:?}");
+    assert!(reviews[0].contains(&ids[0]));
+    assert!(reviews[0].find(&ids[0]) < reviews[0].find(&ids[1]));
+    assert!(!reviews[0].contains(&ids[3]) && !reviews[0].contains(&ids[4]));
+    assert_eq!(w.status(&ids[0]), "watching");
+    assert!(ids[1..].iter().all(|id| w.status(id) == "paused"));
+    w.daemon.set_paused(false).unwrap();
+    let w = restarted(w);
+    w.scheduler.tick();
+    assert_eq!(
+        w.model
+            .all()
+            .iter()
+            .filter(|p| p.contains("Review the watches paused for"))
+            .count(),
+        1
+    );
+    w.scheduler.tick();
+    w.scheduler.tick();
+    assert_eq!(
+        w.model
+            .all()
+            .iter()
+            .filter(|p| p.contains("question Can the boat leave?"))
+            .count(),
+        1
+    );
+    assert_eq!(w.status(&ids[0]), "watching");
+    assert!(ids[1..].iter().all(|id| w.status(id) == "paused"));
+    let history = w
+        .arc()
+        .session_history_blob(&format!("scheduled:{}", ids[0]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        history
+            .matches("Yes, the fictional boat can leave.")
+            .count(),
+        1
+    );
 }
 
 #[test]
