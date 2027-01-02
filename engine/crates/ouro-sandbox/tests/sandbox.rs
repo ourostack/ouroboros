@@ -594,38 +594,6 @@ fn an_unsandboxed_command_uses_its_configured_temp_folder() {
 
 #[cfg(unix)]
 #[test]
-fn an_unsandboxed_command_uses_its_configured_temp_folder() {
-    let dir = tempfile::tempdir().unwrap();
-    let temp = dir.path().canonicalize().unwrap().join("session");
-    let mut spec = SandboxSpec::unsandboxed("owner");
-    spec.temp_dir = Some(temp.clone());
-    let sandbox = Sandbox::with_capabilities(caps(HostOs::current(), None));
-    let out = run(
-        &sandbox,
-        &spec,
-        dir.path(),
-        &[
-            "/bin/sh",
-            "-c",
-            r#"printf '%s\n' "$TMPDIR|$TMP|$TEMP|$TMPPREFIX"; test -d "$TMPDIR""#,
-        ],
-    );
-
-    assert_eq!(out.exit_code, Some(0), "{out:?}");
-    assert_eq!(
-        out.stdout,
-        format!(
-            "{}|{}|{}|{}/zsh\n",
-            temp.display(),
-            temp.display(),
-            temp.display(),
-            temp.display()
-        )
-    );
-}
-
-#[cfg(unix)]
-#[test]
 fn real_host_makes_and_moves_only_plain_files_when_told_to() {
     let dir = tempfile::tempdir().unwrap();
     let (work, secret) = (dir.path().join("work"), dir.path().join("secret"));
