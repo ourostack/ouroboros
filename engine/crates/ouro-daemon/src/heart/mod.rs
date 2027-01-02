@@ -13,6 +13,7 @@ pub(crate) mod family_reviews;
 pub(crate) mod fresh_look;
 pub mod git;
 pub(crate) mod habit_pause;
+pub(crate) mod watch_pause;
 pub(crate) mod keep_checking;
 pub mod launchd;
 mod left;

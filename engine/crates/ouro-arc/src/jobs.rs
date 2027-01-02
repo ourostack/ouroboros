@@ -397,6 +397,8 @@ pub fn events_log_path(bundle_root: &std::path::Path) -> std::path::PathBuf {
 pub struct WatchPosition {
     pub status: String,
     pub next_run_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_group: Option<String>,
 }
 
 /// A background job the daemon watches with no model turn, waking the agent through a scheduled
