@@ -638,6 +638,8 @@ enum Answer {
     Fails(ModelError),
     /// Somebody stops the turn.
     IsStopped,
+    /// Panics while the turn reads it, and leaves what it was asked under.
+    Panics(Arc<Mutex<CancelToken>>),
     /// Thinks until that many words were asked for.
     OnceAsked(usize, Box<Answer>),
     /// Thinks until every word asked for has begun, and one at least.
@@ -646,8 +648,8 @@ enum Answer {
     OnceStepsBegan(usize, Box<Answer>),
 }
 use Answer::{
-    Fails, IsStopped, OnceAsked, OnceStepsBegan, OnceWordBegan, Says, SaysAsTheyWrite, SaysSlowly,
-    Silence, TakenAsTheyWrite,
+    Fails, IsStopped, OnceAsked, OnceStepsBegan, OnceWordBegan, Panics, Says, SaysAsTheyWrite,
+    SaysSlowly, Silence, TakenAsTheyWrite,
 };
 
 /// A model on real time, which answers the request for a first word apart from the turn's others.
@@ -702,6 +704,10 @@ impl Thinker {
             IsStopped => {
                 self.turn.cancel();
                 return Err(ModelError::Cancelled);
+            }
+            Panics(under) => {
+                *under.lock().unwrap() = token.clone();
+                return Ok(Box::new(std::iter::from_fn(|| panic!("while it is read"))));
             }
             Silence => {
                 think_until(&|| false)?;
@@ -1824,6 +1830,18 @@ fn the_word_and_the_request_beside_it_give_way_to_each_other() {
 
     turn.cancel();
     assert!(first.is_cancelled() && !first.is_dropped());
+}
+
+/// What waits on that request, as the silent-chat race does, would otherwise never end.
+#[test]
+fn a_panic_while_a_word_is_read_ends_its_request() {
+    for (within, steps) in [(SOON, vec![Silence]), (Duration::ZERO, vec![])] {
+        let under = Arc::new(Mutex::new(CancelToken::new()));
+        let word = vec![Panics(Arc::clone(&under))];
+        let read = std::panic::AssertUnwindSafe(|| speak(ari(false), within, word, steps));
+        assert!(std::panic::catch_unwind(read).is_err());
+        assert!(under.lock().unwrap().is_cancelled(), "{within:?}");
+    }
 }
 
 /// Its provider says more later, and the request beside it hears from its own.
