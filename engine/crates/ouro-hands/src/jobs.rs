@@ -392,10 +392,10 @@ impl JobManager {
         }
         let until_ms = limit_ms.map(|limit| SystemClock.now_ms().saturating_add(limit));
         cmd.env.push(("OURO_SESSION_ID".into(), id));
-        if let Some(notes) = self.claim_notes(ctx) {
-            cmd.env
-                .push((CLAIM_NOTES.into(), notes.to_string_lossy().into_owned()));
-        }
+        // Empty for everybody else: a daemon started from a job's command has that job's.
+        let notes = self.claim_notes(ctx).unwrap_or_default();
+        cmd.env
+            .push((CLAIM_NOTES.into(), notes.to_string_lossy().into_owned()));
         cmd.env
             .push((Trust::SHELL_ENV.into(), ctx.trust.for_shell(until_ms)));
         cmd.held = exit.is_some_and(|(_, held)| held) && !cfg!(windows);

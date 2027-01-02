@@ -108,6 +108,11 @@ impl World {
         self.job(json!({"ended": {"text": "I wait."}}));
     }
 
+    fn wakes(&self) {
+        self.task("running");
+        self.job(json!({"ended": null}));
+    }
+
     fn wakes_at(&self, ms: u64) {
         let id = "task-1700000000001-aaaa";
         self.put(
@@ -200,7 +205,11 @@ impl World {
                     "ouro-claim-reader 4\nclaimed {holder} since {} comment {} last-activity {}\n",
                     at(it.claimed_ms),
                     it.link,
-                    at(it.active_ms.max(it.waits_ms))
+                    at(if it.waits_ms > it.active_ms + 2 * HOUR {
+                        it.waits_ms
+                    } else {
+                        it.active_ms
+                    })
                 ),
                 None => "ouro-claim-reader 4\nfree no-release\n".into(),
             }),
@@ -407,7 +416,7 @@ fn a_sleeping_job_has_its_claim_say_what_it_waits_for() {
     );
     assert!(w.stands());
     // It wakes and goes on, so the claim is renewed first and then stops saying it.
-    w.task("running");
+    w.wakes();
     w.did("gh pr view 9");
     let ran = w.minutes(3);
     assert_eq!(ran[0], RENEW);
@@ -457,7 +466,7 @@ fn a_job_that_sleeps_and_wakes_with_nothing_to_show_does_not_keep_it_for_ever() 
         let now_ms = *w.now.lock().unwrap();
         w.wakes_at(now_ms + 2 * HOUR);
         w.minutes(120);
-        w.task("running");
+        w.wakes();
         w.did("cat notes.txt");
         w.minutes(3);
         if round == 11 {
@@ -506,8 +515,103 @@ fn what_the_job_says_it_waits_for_is_left_alone() {
     w.sleeps();
     w.wakes_at(START + 8 * HOUR);
     assert_eq!(w.minutes(300), Vec::<String>::new());
+    let id = "task-1700000000001-aaaa";
+    w.put(KIND_SCHEDULED_TASKS, id, &w.a_task(id, "completed", None));
     w.task("completed");
     assert_eq!(w.minutes(30), Vec::<String>::new());
+    assert!(w.github.lock().unwrap().holder.is_some());
+}
+
+#[test]
+fn a_wait_of_the_jobs_own_that_has_passed_does_not_stop_the_next_one() {
+    let w = world();
+    w.claims_it();
+    let until = to_the_minute(START + 3 * HOUR);
+    let own = format!("On branch trams.\nWaiting for #9\nLook again by: {until}");
+    w.gh(&["claim", ISSUE, "--as", NAME, "--says", &own], "job")
+        .unwrap();
+    w.minutes(175);
+    w.did("git commit -m x");
+    w.minutes(10);
+    w.sleeps();
+    w.wakes_at(START + 9 * HOUR);
+    w.minutes(300);
+    assert!(w.stands());
+    let says = w.github.lock().unwrap().says.clone();
+    assert!(
+        says.starts_with("On branch trams.\n\nWaiting for a date"),
+        "{says}"
+    );
+}
+
+#[test]
+fn a_job_that_listens_for_an_event_says_until_when() {
+    let w = world();
+    w.claims_it();
+    w.sleeps();
+    let id = "watch-1700000000001-aaaa";
+    w.put(KIND_SCHEDULED_TASKS, id, &w.a_task(id, TASK_WATCHING, None));
+    let watch = json!({
+        "job_id": "", "command": "", "cwd": "/", "wake_on": "event", "pattern": "x",
+        "expires_at_ms": START + 9 * HOUR, "max_wakes": 1, "done": false,
+    });
+    w.put(KIND_JOB_MONITORS, id, &watch);
+    w.minutes(500);
+    assert!(w.stands());
+}
+
+#[test]
+fn what_the_job_says_while_it_is_looked_up_is_not_overwritten() {
+    let w = world();
+    w.claims_it();
+    w.sleeps();
+    w.wakes_at(START + 8 * HOUR);
+    w.minutes(70);
+    w.wakes();
+    w.did("git commit -m x");
+    *w.now.lock().unwrap() += MINUTE;
+    let now_ms = *w.now.lock().unwrap();
+    let own = format!(
+        "Waiting for #9\nLook again by: {}",
+        to_the_minute(START + 20 * HOUR)
+    );
+    let gh = |args: &[&str], _: &Path| {
+        if args.contains(&"--says") && !w.github.lock().unwrap().says.contains("#9") {
+            w.gh(&["claim", ISSUE, "--as", NAME, "--says", &own], "job")?;
+        }
+        w.gh(args, "daemon")
+    };
+    let errors = pass(&w.arc, w.dir.path(), &|| now_ms, &gh);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(w.github.lock().unwrap().says, own);
+}
+
+#[test]
+fn a_job_is_told_when_its_issue_was_freed() {
+    let w = world();
+    w.claims_it();
+    w.github.lock().unwrap().holder = None;
+    w.did("git commit -m x");
+    *w.now.lock().unwrap() += HOUR;
+    w.did("git commit -m y");
+    assert_eq!(w.minutes(60), Vec::<String>::new());
+    assert!(
+        w.told()
+            .contains("nobody has https://github.com/o/r/issues/7")
+    );
+}
+
+#[test]
+fn a_job_that_pushed_and_ended_lets_go_soon() {
+    let w = world();
+    w.claims_it();
+    w.minutes(60);
+    w.did("./land.sh");
+    w.github.lock().unwrap().active_ms = *w.now.lock().unwrap();
+    w.minutes(6);
+    w.task("completed");
+    w.job(json!({"ended": {"text": "Done."}}));
+    assert_eq!(w.minutes(12).len(), 1);
 }
 
 #[test]
@@ -620,6 +724,30 @@ fn the_next_job_on_the_same_work_keeps_the_claim_when_the_first_one_ends() {
     w.job(json!({"ended": {"text": "Done."}}));
     assert_eq!(w.minutes(30), Vec::<String>::new());
     assert!(w.github.lock().unwrap().holder.is_some());
+    assert_eq!(notes_in(&second).len(), 1);
+}
+
+#[test]
+fn what_one_job_renews_stands_for_another_on_the_same_work() {
+    let w = world();
+    w.claims_it();
+    let next = "handoff-1700000000002-0a1b2c3d";
+    let moved_ms = START + 64 * MINUTE;
+    let job =
+        json!({"job": format!("Ref {NAME}. Go on."), "began_ms": START, "moved_ms": moved_ms});
+    w.put(KIND_HAND_OFFS, next, &job);
+    let mut task = w.a_task(ID, "running", None);
+    task["id"] = json!(next);
+    w.put(KIND_SCHEDULED_TASKS, next, &task);
+    let (first, second) = (notes_of(w.dir.path(), ID), notes_of(w.dir.path(), next));
+    std::fs::copy(&first, &second).unwrap();
+    w.minutes(64);
+    w.did("git commit -m x");
+    assert_eq!(w.minutes(30), [RENEW]);
+    for id in [ID, next] {
+        let kept = open_book(w.dir.path(), id).claims.remove(ISSUE);
+        assert!(kept.is_none_or(|kept| kept.over_at.is_none()), "{id}");
+    }
 }
 
 #[test]
