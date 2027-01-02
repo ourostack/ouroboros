@@ -64,7 +64,7 @@ use crate::heart::refused_sign_in::{SignIns, Waiter, WaitsForSignIn};
 use crate::heart::schedule_tools::HabitRunnerSlot;
 use crate::heart::scheduler::LiveHabitRunner;
 use crate::proprioception::applies::{Applies, Audience};
-use crate::proprioception::open_things::{OpenThings, WithOpenThings};
+use crate::proprioception::open_things::OpenThings;
 use crate::proprioception::peer_board;
 use crate::proprioception::receipts;
 use crate::proprioception::related::{self, Desk, Shelf, Topic, cards_room};
@@ -87,8 +87,9 @@ use ouro_core::telemetry::{
     EchoSink, Level, NotesRead, RedactingSink, TelemetryEvent, TelemetrySink, Turn, TurnScope,
 };
 use ouro_core::turn::{
-    ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, NewsStep, Remind, TurnConfig,
-    TurnDeps, TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
+    ApprovalDisposition, Brings, HistoryCommitError, HistoryOwnershipFence, NewsStep, Remind,
+    TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, resume_turn_durable,
+    run_turn_observed,
 };
 use ouro_core::{
     Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent,
@@ -350,9 +351,10 @@ fn hands_off(req: &TurnRequest) -> bool {
     HANDS_OFF_IN.contains(&turn_sense(req)) && req.trust >= Trust::Friend
 }
 
-/// The friend `req` is from when nobody else reads that chat, whose own asks may be named there.
+/// The Family member `req` is from when nobody else reads that chat. What the desk's cards have of
+/// theirs may be named there; below Family no turn is shown those.
 fn alone_with(req: &TurnRequest) -> Option<&str> {
-    let alone = hands_off(req) && req.group.is_none();
+    let alone = hands_off(req) && req.trust == Trust::Family && req.group.is_none();
     req.friend_id.as_deref().filter(|_| alone)
 }
 
@@ -9310,11 +9312,12 @@ impl Daemon {
         {
             push_line(&mut evidence, &text);
         }
-        let fresh = !apart && !goes_on && !cancel.is_unasked();
         // A chat that streams shows the first word without a call, so nothing brings the list there.
-        let chat = (cfg.waiting.clone()).filter(|chat| fresh && !chat.streams);
-        let open_things = alone_with(req).zip(chat).and_then(|(friend, chat)| {
-            let open = OpenThings::start(
+        let whole = cfg.waiting.as_ref().is_some_and(|chat| !chat.streams);
+        let fresh = !apart && !goes_on && !cancel.is_unasked();
+        let asks = alone_with(req).filter(|_| whole && fresh);
+        let open_things = asks.and_then(|friend| {
+            OpenThings::start(
                 Arc::clone(&shared.lister),
                 Arc::clone(&self.redactor),
                 self.bundle().root().to_path_buf(),
@@ -9322,17 +9325,9 @@ impl Daemon {
                 spoken_text(&user_message),
                 TelemetryEvent::new("daemon", "open_things", Level::Info, self.clock.now_ms())
                     .attr("session_id", req.session.as_str()),
-            )?;
-            Some((open, chat))
+            )
         });
-        let active_tools = match open_things {
-            Some((open, chat)) => Arc::new(WithOpenThings {
-                tools: active_tools,
-                open,
-                chat,
-            }),
-            None => active_tools,
-        };
+        cfg.brings = open_things.map(|open| Arc::new(open) as Arc<dyn Brings>);
         if let Some(applies) = picks.as_ref().filter(|_| !goes_on) {
             preparation.next(Phase::SaidBefore);
             let said = applies.opening(

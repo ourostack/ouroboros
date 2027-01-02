@@ -116,7 +116,7 @@ impl Pip {
             .to_string(),
         );
         for name in ["Kit Lund", "Nora"] {
-            pip.friend(name);
+            pip.friend(name, "family");
         }
         pip
     }
@@ -131,9 +131,12 @@ impl Pip {
         std::fs::write(file, text).unwrap();
     }
 
-    fn friend(&self, name: &str) {
-        let id = name.to_lowercase().replace(' ', "-");
-        let friend = json!({"id":id,"name":name,"kind":"human","trustLevel":"family"});
+    fn friend(&self, name: &str, trust: &str) {
+        let mut id = name.to_lowercase().replace(' ', "-");
+        if trust != "family" {
+            id = format!("{id}-{trust}");
+        }
+        let friend = json!({"id":id,"name":name,"kind":"human","trustLevel":trust});
         self.put(&format!("friends/{id}.json"), &friend.to_string());
     }
 
@@ -194,22 +197,15 @@ fn what_they_have_open_comes_back_with_one_text_to_them() {
     assert_eq!(last.matches("Larkspur on iPhone").count(), 1, "{last}");
 }
 
-/// A turn's tools with a list under way, and the thread that makes it.
-fn open_things(asked: bool) -> (WithOpenThings, mpsc::Sender<Listed>) {
+/// A list under way, and the thread that makes it.
+fn open_things(asked: bool) -> (OpenThings, mpsc::Sender<Listed>) {
     let (send, made) = mpsc::channel();
     let open = OpenThings {
         asked: Arc::new(AtomicBool::new(asked)),
         made: Mutex::new(Some(made)),
         asking: CancelToken::new(),
     };
-    let mut req = TurnRequest::new("imessage:kit", ASK);
-    req.reply_to = Some(to_kit());
-    let tools = WithOpenThings {
-        tools: Arc::new(Sends),
-        open,
-        chat: crate::waiting(&req, 0).unwrap(),
-    };
-    (tools, send)
+    (open, send)
 }
 
 fn listed() -> Listed {
@@ -220,60 +216,48 @@ fn listed() -> Listed {
 }
 
 #[test]
-fn only_a_text_that_reached_them_brings_the_list_and_only_once() {
-    let (tools, made) = open_things(true);
-    made.send(listed()).unwrap();
-    let ctx = ToolContext {
-        bundle_id: "pip".into(),
-        session_id: "imessage:kit".into(),
-        trust: Trust::Family,
-        approved: false,
-        subagent_depth: 0,
-        action_key: None,
-    };
-    let sent = |to: &str, text: &str, cancel: &CancelToken| {
-        let call = ToolCall {
-            id: "1".into(),
-            name: "send_message".into(),
-            input: send(to, text),
-        };
-        tools.execute_cancellable(&call, &ctx, cancel).content
-    };
+fn the_list_comes_once_and_beside_what_the_receipt_says() {
     let go = CancelToken::new();
-    assert_eq!(sent("kit", "lost", &go), "not sent");
-    assert_eq!(sent("nora", "hi", &go), r#"{"delivered":true}"#);
-    let back: Value = serde_json::from_str(&sent("kit", "looking", &go)).unwrap();
+    let (open, made) = open_things(true);
+    made.send(listed()).unwrap();
+    assert_eq!(open.with("not a receipt", &go), None);
+    let receipt = json!({"delivered": true, "note": "Don't send it again."}).to_string();
+    let back: Value = serde_json::from_str(&open.with(&receipt, &go).unwrap()).unwrap();
     assert_eq!(
         back,
-        json!({"delivered": true, "open_things": ["Larkspur"], "note": "name them"})
+        json!({
+            "delivered": true,
+            "open_things": ["Larkspur"],
+            "note": "Don't send it again. name them"
+        })
     );
-    assert_eq!(sent("kit", "more", &go), r#"{"delivered":true}"#);
+    assert_eq!(open.with(&receipt, &go), None);
 }
 
 #[test]
 fn a_turn_waits_for_the_list_only_when_they_asked_for_everything() {
     let go = CancelToken::new();
     // Not known yet: nobody waits, and a later text may still bring it.
-    let (tools, made) = open_things(false);
-    assert_eq!(tools.open.take(&go), None);
+    let (open, made) = open_things(false);
+    assert_eq!(open.take(&go), None);
     made.send(listed()).unwrap();
-    tools.open.asked.store(true, Ordering::SeqCst);
-    assert_eq!(tools.open.take(&go), Some(listed()));
+    open.asked.store(true, Ordering::SeqCst);
+    assert_eq!(open.take(&go), Some(listed()));
 
-    let (tools, made) = open_things(true);
+    let (open, made) = open_things(true);
     std::thread::scope(|s| {
-        let waits = s.spawn(|| tools.open.take(&go));
+        let waits = s.spawn(|| open.take(&go));
         made.send(listed()).unwrap();
         assert_eq!(waits.join().unwrap(), Some(listed()));
     });
 
     // None could be made, or the turn was stopped meanwhile.
-    let (tools, made) = open_things(true);
+    let (open, made) = open_things(true);
     drop(made);
-    assert_eq!(tools.open.take(&go), None);
-    let (tools, _made) = open_things(true);
+    assert_eq!(open.take(&go), None);
+    let (open, _made) = open_things(true);
     go.cancel();
-    assert_eq!(tools.open.take(&go), None);
+    assert_eq!(open.take(&go), None);
 }
 
 #[test]
@@ -307,11 +291,33 @@ fn only_their_own_open_asks_are_read() {
     for other in ["cake", "surprise", "all of this", "mend it", "not an ask"] {
         assert!(!asked.contains(other), "{other}: {asked}");
     }
+}
 
-    // With another Kit about, cards that say only Kit may mean either.
-    pip.friend("Kit Moss");
-    pip.list("kit-lund").unwrap();
-    assert!(!pip.questions()[1].contains("ship it"));
+#[test]
+fn an_ask_that_may_be_a_namesakes_is_not_theirs() {
+    let pip = Pip::new(YES, THINGS);
+    pip.card(
+        "apps/one",
+        "processing",
+        2,
+        "- **1 January, Kit:** \"ship it\"",
+    );
+    let full = "- **1 January, Kit Lund:** \"mend it\"";
+    pip.card("apps/two", "processing", 2, full);
+    let read = |friend: &str| {
+        pip.list(friend);
+        let asked = pip.questions().pop().unwrap_or_default();
+        (asked.contains("ship it"), asked.contains("mend it"))
+    };
+    // A stranger asks for nothing that a card keeps.
+    pip.friend("Kit", "stranger");
+    assert_eq!(read("kit-lund"), (true, true));
+    // Cards that say only Kit may now mean either.
+    pip.friend("Kit", "family");
+    assert_eq!(read("kit-lund"), (false, true));
+    assert_eq!(read("kit"), (false, false));
+    pip.friend("Kit Lund", "friend");
+    assert_eq!(read("kit-lund"), (false, false));
 }
 
 #[test]
@@ -353,10 +359,11 @@ fn only_somebody_alone_with_the_agent_is_listed_to() {
     let mut req = TurnRequest::new("imessage:kit", ASK);
     req.transport = Some("imessage".into());
     req.friend_id = Some("kit".into());
+    req.trust = Trust::Family;
     assert_eq!(alone_with(&req), Some("kit"));
     req.group = Some(GroupChat::default());
     assert_eq!(alone_with(&req), None);
     req.group = None;
-    req.trust = Trust::Stranger;
+    req.trust = Trust::Friend;
     assert_eq!(alone_with(&req), None);
 }

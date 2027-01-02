@@ -155,6 +155,8 @@ pub struct TurnConfig {
     pub message: Option<Arc<crate::exec::Answering>>,
     /// What was said before about a tool, asked just before each call. Sub-agents have it too.
     pub remind: Option<Arc<dyn Remind>>,
+    /// What the agent should read before it goes on from a word to who waits. Sub-agents don't.
+    pub brings: Option<Arc<dyn Brings>>,
     /// Who words what a backup model is told when it answers a step of this turn.
     pub on_backup: Option<crate::BackupTeller>,
 }
@@ -165,6 +167,14 @@ pub trait Remind: std::fmt::Debug + Send + Sync {
     /// up to the call, has them already. A call that changes something isn't run until the model
     /// has read them and made it again. A call that only reads runs, and brings them along.
     fn before(&self, call: &ToolCall, seen: &[&ContentBlock]) -> Option<String>;
+}
+
+/// What a host makes beside a turn for the agent to read once it has written to who waits on it.
+pub trait Brings: std::fmt::Debug + Send + Sync {
+    /// `result`, of a message that reached them, with what there is to read added, or `None` when
+    /// there is nothing. Asked once every call beside the message has run, so it may take a while,
+    /// but not past `cancel`.
+    fn with(&self, result: &str, cancel: &CancelToken) -> Option<String>;
 }
 
 /// The message or occurrence a turn answers, and how often it has made each call.
@@ -231,6 +241,7 @@ impl TurnConfig {
             cause: None,
             message: None,
             remind: None,
+            brings: None,
             on_backup: None,
         }
     }
@@ -7285,7 +7296,7 @@ fn drive_on<'scope>(
         };
         deps.cancel.set_unheard(waits_for_word(cfg, wait.as_ref()));
         let calls_began = Instant::now();
-        let ran = process_calls(deps, cfg, batch, &mut breaker, Some(&mut *dctx.observer)).step;
+        let mut ran = process_calls(deps, cfg, batch, &mut breaker, Some(&mut *dctx.observer)).step;
         timer.calls = Some((calls_began.elapsed(), calls.len()));
         let results = match &ran {
             Step::Done(results)
@@ -7308,6 +7319,13 @@ fn drive_on<'scope>(
         } else {
             crate::Reached::Nothing
         });
+        if let (Step::Done(results), Some(brings), Some(w)) = (&mut ran, &cfg.brings, &cfg.waiting)
+            && bring(brings.as_ref(), w, &calls, results, deps.cancel)
+            && let Some(mut first) = kept.take()
+        {
+            // It was asked before there was this to read.
+            first.let_go("first_request_let_go_more_to_read");
+        }
         match ran {
             Step::Rested(results) => {
                 history.push(Message::user(results));
@@ -7877,6 +7895,35 @@ fn spoke_to(w: &Waiting, calls: &[ToolCall], results: &[ContentBlock]) -> bool {
                 if *tool_use_id == c.id && !is_error)
         })
     })
+}
+
+/// Has the first of `results` that is of a message to them bring what there is to read. Whether it
+/// did.
+fn bring(
+    brings: &dyn Brings,
+    w: &Waiting,
+    calls: &[ToolCall],
+    results: &mut [ContentBlock],
+    cancel: &CancelToken,
+) -> bool {
+    let to_them = |id: &str| calls.iter().any(|c| c.id == id && w.reaches_them(c));
+    let sent = results.iter_mut().find_map(|result| match result {
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error: false,
+            ..
+        } if to_them(tool_use_id) => Some(content),
+        _ => None,
+    });
+    let Some(content) = sent else {
+        return false;
+    };
+    let Some(more) = brings.with(content, cancel) else {
+        return false;
+    };
+    *content = more;
+    true
 }
 
 /// Whether the last batch in `history`, an approved call's among them, wrote to them.

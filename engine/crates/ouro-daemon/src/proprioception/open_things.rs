@@ -14,10 +14,8 @@ use crate::heart::cards::{card_field, live_card_files};
 use ouro_core::cut::cut;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, Turn};
-use ouro_core::waiting::Waiting;
-use ouro_core::{
-    CancelToken, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
-};
+use ouro_core::turn::Brings;
+use ouro_core::{CancelToken, Trust};
 use ouro_mind::bundle::DeskRoots;
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
@@ -64,6 +62,7 @@ struct Listed {
 }
 
 /// The list for one turn, while it is made and until it is shown.
+#[derive(Debug)]
 pub(crate) struct OpenThings {
     /// Whether they asked how everything is, so that a list is being made.
     asked: Arc<AtomicBool>,
@@ -139,49 +138,18 @@ impl Drop for OpenThings {
     }
 }
 
-/// A turn's tools, where the first text that reaches the person comes back with what they have open.
-pub(crate) struct WithOpenThings {
-    pub(crate) tools: Arc<dyn ToolExecutor>,
-    pub(crate) open: OpenThings,
-    pub(crate) chat: Waiting,
-}
-
-impl ToolExecutor for WithOpenThings {
-    fn descriptors(&self) -> Vec<ToolDescriptor> {
-        self.tools.descriptors()
-    }
-
-    fn describe_offered(&self, tools: &mut [ToolDescriptor], trust: Trust) {
-        self.tools.describe_offered(tools, trust);
-    }
-
-    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
-        self.execute_cancellable(call, ctx, &CancelToken::new())
-    }
-
-    fn execute_cancellable(
-        &self,
-        call: &ToolCall,
-        ctx: &ToolContext,
-        cancel: &CancelToken,
-    ) -> ToolOutcome {
-        let mut outcome = self.tools.execute_cancellable(call, ctx, cancel);
-        if outcome.is_error || !self.chat.reaches_them(call) {
-            return outcome;
-        }
-        let Ok(Value::Object(mut receipt)) = serde_json::from_str(&outcome.content) else {
-            return outcome;
+impl Brings for OpenThings {
+    fn with(&self, result: &str, cancel: &CancelToken) -> Option<String> {
+        let Ok(Value::Object(mut receipt)) = serde_json::from_str(result) else {
+            return None;
         };
-        if let Some(list) = self.open.take(cancel) {
-            receipt.insert("open_things".into(), json!(list.things));
-            receipt.insert("note".into(), list.note.into());
-            outcome.content = Value::Object(receipt).to_string();
-        }
-        outcome
-    }
-
-    fn why_missing(&self, tool: &str) -> Option<String> {
-        self.tools.why_missing(tool)
+        let list = self.take(cancel)?;
+        receipt.insert("open_things".into(), json!(list.things));
+        // What the receipt says already, such as not to send it again, still counts.
+        let said = receipt.get("note").and_then(Value::as_str);
+        let note = said.map_or(list.note.clone(), |said| format!("{said} {}", list.note));
+        receipt.insert("note".into(), note.into());
+        Some(Value::Object(receipt).to_string())
     }
 }
 
@@ -343,8 +311,9 @@ fn asks(root: &Path, friend: &str) -> Asks {
     asks
 }
 
-/// What cards call `friend`, in lowercase: their name, and its first word when nobody else the agent
-/// knows has that one.
+/// What cards call `friend`, in lowercase: their name and its first word, without one that may mean
+/// another friend. Cards are only kept for friends, so a stranger's record with the same name, often
+/// the same person on another service, is no reason to leave it out.
 fn names(root: &Path, friend: &str) -> Vec<String> {
     let first = |name: &str| {
         name.split_whitespace()
@@ -356,14 +325,13 @@ fn names(root: &Path, friend: &str) -> Vec<String> {
     let Some(own) = friends.iter().find(|f| f.id == friend) else {
         return Vec::new();
     };
-    let mut names = vec![own.name.trim().to_lowercase(), first(&own.name)];
-    if friends
+    let both = |name: &str| [name.trim().to_lowercase(), first(name)];
+    let others = friends
         .iter()
-        .any(|f| f.id != friend && first(&f.name) == names[1])
-    {
-        names.pop();
-    }
-    names.retain(|name| !name.is_empty());
+        .filter(|f| f.id != friend && f.trust_level >= Trust::Friend);
+    let others: Vec<String> = others.flat_map(|f| both(&f.name)).collect();
+    let mut names = Vec::from(both(&own.name));
+    names.retain(|name| !name.is_empty() && !others.contains(name));
     names.dedup();
     names
 }
