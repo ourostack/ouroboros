@@ -10,7 +10,8 @@ use ouro_arc::{
 };
 use ouro_core::exec::{ModelCall, ModelCallLog};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_core::{CancelToken, Clock};
+use ouro_core::{CancelToken, Clock, Trust};
+use ouro_mind::now::NEWS_PREFIX;
 use ouro_providers::prices::{PRICES_READ_ON, list_price};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -32,6 +33,10 @@ const USUAL_DAYS: u64 = 35;
 /// fewest whose middle one isn't moved by one odd one. A habit or scheduled task does the same
 /// work each time, so one hour of its own is enough.
 const ENOUGH: usize = 3;
+
+/// How long a turn runs before it is told what it has used. Copilot agent, 2027-01-02, for #6520:
+/// on the day a person found the charges first, nine turns ran longer than this. A guess.
+const LONG_TURN_MS: u64 = HOUR_MS / 2;
 
 /// The job of model calls that no one session makes: reading memories, and MCP servers that think
 /// with the agent's model.
@@ -220,31 +225,55 @@ fn in_short(tokens: u64) -> String {
     }
 }
 
+/// What `calls` used, when `counted` of them have tokens and `priced` a price.
+fn used(calls: u64, (counted, tokens): (u64, u64), (priced, usd): (u64, f64)) -> String {
+    let tokens = match counted {
+        0 => "tokens unknown".into(),
+        n if n < calls => format!("at least {} tokens", in_short(tokens)),
+        _ => format!("{} tokens", in_short(tokens)),
+    };
+    let money = match priced {
+        0 => "price unknown".into(),
+        n if n < calls => format!("at least ${usd:.2} at list prices"),
+        _ => format!("${usd:.2} at list prices"),
+    };
+    format!("{tokens}, {money}")
+}
+
+fn model_calls(calls: u64) -> String {
+    format!(
+        "{calls} model {}",
+        if calls == 1 { "call" } else { "calls" }
+    )
+}
+
 impl Jump<'_> {
-    fn line(&self) -> String {
+    /// What `who` did.
+    fn what(&self, who: &str) -> String {
         let hour = self.hour;
-        let since = format_iso8601_utc(hour.hour * HOUR_MS);
-        let calls = if hour.calls == 1 { "call" } else { "calls" };
-        let tokens = match hour.counted {
-            0 => "tokens unknown".into(),
-            n if n < hour.calls => format!("at least {} tokens", in_short(hour.tokens)),
-            _ => format!("{} tokens", in_short(hour.tokens)),
-        };
-        let money = match hour.priced {
-            0 => "price unknown".into(),
-            n if n < hour.calls => format!("at least ${:.2} at list prices", hour.usd),
-            _ => format!("${:.2} at list prices", hour.usd),
-        };
         let usual = if self.others {
             "what others like it usually cost in an hour (it has no history of its own)"
         } else {
             "its usual hour"
         };
         format!(
-            "cost jump: `{}` made {} model {calls} in the hour from {since} ({tokens}, {money}), \
-             about {:.0} times {usual}. Nothing was stopped. Look at why, and tell whoever it \
-             matters to. `costs` has the totals.",
-            hour.job, hour.calls, self.times
+            "cost jump: {who} made {} in the hour from {} ({}), about {:.0} times {usual}. \
+             Nothing was stopped.",
+            model_calls(hour.calls),
+            format_iso8601_utc(hour.hour * HOUR_MS),
+            used(
+                hour.calls,
+                (hour.counted, hour.tokens),
+                (hour.priced, hour.usd)
+            ),
+            self.times
+        )
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "{} Look at why, and tell whoever it matters to. `costs` has the totals.",
+            self.what(&format!("`{}`", self.hour.job))
         )
     }
 }
@@ -252,24 +281,119 @@ impl Jump<'_> {
 /// What `session` should hear of jobs whose cost jumped in the last day. It hears of each job
 /// once a day, and every session hears it, so a habit that runs all night doesn't keep it to itself.
 pub(crate) fn jumps_untold(arc: &ArcStore, session: &str, now_ms: u64) -> Option<String> {
+    let hours = hours_to_compare(arc, now_ms)?;
+    let lines: Vec<String> = jumps(&hours, now_ms / HOUR_MS)
+        .iter()
+        .filter(|jump| is_news(arc, session, &jump.hour.job, now_ms))
+        .map(Jump::line)
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn hours_to_compare(arc: &ArcStore, now_ms: u64) -> Option<Vec<JobHour>> {
+    let back = (USUAL_DAYS + 1) * DAY_HOURS * HOUR_MS;
+    arc.job_hours_since(now_ms.saturating_sub(back)).ok()
+}
+
+/// Whether `session` hasn't heard of `job`'s jump in the last day. It counts as told from here on.
+fn is_news(arc: &ArcStore, session: &str, job: &str, now_ms: u64) -> bool {
     let day_ms = DAY_HOURS * HOUR_MS;
-    let since = now_ms.saturating_sub((USUAL_DAYS + 1) * day_ms);
-    let hours = arc.job_hours_since(since).ok()?;
     let once_a_day = NoticePolicy {
         dedup_window_ms: day_ms,
         rate_window_ms: day_ms,
         rate_limit: u32::MAX,
     };
-    let channel = format!("cost-jump:{session}");
-    let lines: Vec<String> = jumps(&hours, now_ms / HOUR_MS)
-        .iter()
-        .filter(|jump| {
-            let told = arc.admit_notice(&channel, &jump.hour.job, now_ms, &once_a_day);
-            matches!(told, Ok(NoticeDecision::Send))
-        })
-        .map(Jump::line)
-        .collect();
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    let told = arc.admit_notice(&format!("cost-jump:{session}"), job, now_ms, &once_a_day);
+    matches!(told, Ok(NoticeDecision::Send))
+}
+
+/// What a running turn hears of its own cost between its model calls: that its job's cost jumped,
+/// or, when it runs long without that, what it has used. A turn of any trust hears it, so it names
+/// no session.
+pub(crate) struct OwnCost<'a> {
+    arc: &'a ArcStore,
+    clock: &'a dyn Clock,
+    session: &'a str,
+    trust: Trust,
+    began_ms: u64,
+    /// Whether the turn's job has jumped, told now or earlier that day.
+    jumped: bool,
+    told: bool,
+}
+
+impl<'a> OwnCost<'a> {
+    pub(crate) fn of_turn(
+        arc: &'a ArcStore,
+        clock: &'a dyn Clock,
+        session: &'a str,
+        trust: Trust,
+    ) -> Self {
+        Self {
+            arc,
+            clock,
+            session,
+            trust,
+            began_ms: clock.now_ms(),
+            jumped: false,
+            told: false,
+        }
+    }
+
+    /// To call before each model call.
+    pub(crate) fn news(&mut self) -> Option<String> {
+        let now_ms = self.clock.now_ms();
+        let what = self.jump(now_ms).or_else(|| self.so_far(now_ms))?;
+        self.told = true;
+        let whom = if self.trust.is_guest() {
+            "This is for you, not for the chat."
+        } else {
+            "If it matters to your owner, say so. `costs` has the totals."
+        };
+        Some(format!(
+            "{NEWS_PREFIX} {what} Weigh what is left against what was asked: finish, find a \
+             cheaper way, or go on. {whom}"
+        ))
+    }
+
+    fn jump(&mut self, now_ms: u64) -> Option<String> {
+        if self.jumped || self.used()?.calls == 0 {
+            return None;
+        }
+        let job = job_of(self.session);
+        let hours = hours_to_compare(self.arc, now_ms)?;
+        let found = jumps(&hours, now_ms / HOUR_MS);
+        let jump = (found.iter())
+            .find(|jump| jump.hour.job == job && jump.hour.hour >= self.began_ms / HOUR_MS)?;
+        self.jumped = true;
+        is_news(self.arc, self.session, &job, now_ms).then(|| jump.what("the job of this turn"))
+    }
+
+    fn so_far(&self, now_ms: u64) -> Option<String> {
+        let ran_ms = now_ms.saturating_sub(self.began_ms);
+        if self.told || ran_ms < LONG_TURN_MS {
+            return None;
+        }
+        let spent = self.used().filter(|spent| spent.calls > 0)?;
+        let t = spent.tokens;
+        Some(format!(
+            "cost so far: this turn made {} in the last {} minutes, its sub-agents' included \
+             ({}). Nothing was stopped.",
+            model_calls(spent.calls),
+            ran_ms / 60_000,
+            used(
+                spent.calls,
+                (spent.counted, t.input + t.cached + t.cache_write + t.output),
+                (spent.priced, spent.usd)
+            )
+        ))
+    }
+
+    fn used(&self) -> Option<Spent> {
+        let spent = self.arc.spent_by_session_since(self.session, self.began_ms);
+        let mut total = Spent::default();
+        spent.ok()?.iter().for_each(|one| add(&mut total, one));
+        Some(total)
+    }
 }
 
 fn add(to: &mut Spent, one: &Spent) {

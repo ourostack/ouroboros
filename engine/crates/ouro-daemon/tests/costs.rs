@@ -4,8 +4,9 @@
 use ouro_arc::parse_iso8601_utc_ms;
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{
-    CancelToken, Clock, Effect, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage,
+    CancelToken, Clock, ContentBlock, Effect, ManualClock, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    ToolOutcome, Trust, Usage,
 };
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest, run_habit_now_on_daemon};
 use serde_json::{Value, json};
@@ -59,17 +60,95 @@ impl ModelExecutor for Metered {
     }
 }
 
-/// A tool its person must approve.
-struct SendMoney;
+/// Keeps finding one more thing to check, for `calls` calls of `minutes` each, every one reading
+/// more than the one before. A request that doesn't say `BUSY` gets the synthetic model's answer.
+struct Busy {
+    clock: Arc<ManualClock>,
+    minutes: u64,
+    calls: u64,
+    /// For each call, the minutes since the first and the cost lines its request holds.
+    heard: Mutex<Vec<(u64, Vec<String>)>>,
+}
 
-impl ToolExecutor for SendMoney {
-    fn descriptors(&self) -> Vec<ToolDescriptor> {
-        let tool = ToolDescriptor::new("send_money", "Send money.", json!({"type": "object"}));
-        vec![tool.with_effect(Effect::Consequential, true)]
+const BUSY: &str = "Keep checking";
+
+impl Busy {
+    fn new(w: &World, minutes: u64, calls: u64) -> Arc<Self> {
+        Arc::new(Self {
+            clock: w.clock.clone(),
+            minutes,
+            calls,
+            heard: Mutex::default(),
+        })
     }
 
-    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
-        ToolOutcome::ok("sent")
+    /// The cost lines of the whole turn, each with the minute it came. The turn made all its calls.
+    fn told(&self) -> Vec<(u64, String)> {
+        let heard = self.heard.lock().unwrap();
+        assert_eq!(heard.len() as u64, self.calls, "the turn was cut short");
+        let lines = &heard.last().unwrap().1;
+        let came = |n: usize| heard.iter().find(|(_, held)| held.len() > n).unwrap().0;
+        let each = lines.iter().enumerate();
+        each.map(|(n, line)| (came(n), line.clone())).collect()
+    }
+}
+
+impl ModelExecutor for Busy {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let texts: Vec<String> = (request.messages.iter())
+            .flat_map(|m| m.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        if !texts
+            .iter()
+            .any(|text| text.contains(BUSY) && !text.starts_with("/tool"))
+        {
+            return SyntheticModel.complete(request, cancel);
+        }
+        let cost = texts
+            .into_iter()
+            .filter(|text| text.starts_with("[harness: now] cost"));
+        let mut heard = self.heard.lock().unwrap();
+        let n = heard.len() as u64;
+        heard.push((n * self.minutes, cost.collect()));
+        let call = cancel.dispatch_model("claude-opus-5-6", None, Some("anthropic"));
+        self.clock.advance(self.minutes * MINUTE);
+        let (said, stop) = if n + 1 < self.calls {
+            let look = ContentBlock::tool_use(format!("look-{n}"), "look", json!({"at": n}));
+            (ModelEvent::Block(look), StopReason::ToolUse)
+        } else {
+            (
+                ModelEvent::TextDelta("All checked.".into()),
+                StopReason::EndTurn,
+            )
+        };
+        let usage = ModelEvent::Usage(used(50_000 + n * 10_000, 1_000).unwrap());
+        let events = [said, usage, ModelEvent::Stop(stop)];
+        Ok(call.stream(Box::new(events.into_iter().map(Ok))))
+    }
+}
+
+/// A tool its person must approve, and one that only looks.
+struct OwnTools;
+
+impl ToolExecutor for OwnTools {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let tool = |name, what| ToolDescriptor::new(name, what, json!({"type": "object"}));
+        vec![
+            tool("send_money", "Send money.").with_effect(Effect::Consequential, true),
+            tool("look", "Look at one more thing.").with_effect(Effect::Read, false),
+        ]
+    }
+
+    fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        ToolOutcome::ok(format!("done: {}", call.input))
     }
 }
 
@@ -89,12 +168,13 @@ fn world() -> World {
     let agent = json!({"name": "spender", "outward": lane, "inner": lane});
     std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
     std::fs::write(root.join("psyche/SOUL.md"), "I keep promises.").unwrap();
-    let habit = "---\ntitle: Tidy\ncadence: 1d\nstatus: active\n---\nTidy the notes.\n";
+    let habit =
+        "---\ntitle: Tidy\ncadence: 1d\nstatus: active\n---\nTidy the notes. Keep checking.\n";
     std::fs::write(root.join("habits/tidy.md"), habit).unwrap();
     let start = parse_iso8601_utc_ms("2026-12-10T02:31:00Z").unwrap();
     let clock = Arc::new(ManualClock::new(start));
     let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
-    let daemon = daemon.with_extra_tools(Arc::new(SendMoney));
+    let daemon = daemon.with_extra_tools(Arc::new(OwnTools));
     World {
         _dir: dir,
         clock,
@@ -284,4 +364,109 @@ fn a_cost_that_jumps_names_its_job() {
         "{:?}",
         model.told()
     );
+}
+
+#[test]
+fn a_turn_that_loops_for_an_hour_is_told_of_its_own_cost() {
+    let w = world();
+    let usual = Metered::new("anthropic", "claude-opus-5-6", used(50_000, 1_000));
+    for _ in 0..7 {
+        w.tidy(&usual);
+        w.clock.advance(DAY);
+    }
+    // One turn, and nothing else starts.
+    let busy = Busy::new(&w, 3, 60);
+    let shared = Arc::clone(&busy) as Arc<dyn ModelExecutor>;
+    let run = run_habit_now_on_daemon(&w.daemon, shared, "tidy").unwrap();
+    assert_eq!(run.status, "completed");
+    let told = busy.told();
+    let jumps: Vec<_> = (told.iter())
+        .filter(|(_, line)| line.contains("cost jump: the job of this turn made"))
+        .collect();
+    assert_eq!(jumps.len(), 1, "{told:?}");
+    assert!(jumps[0].0 <= 60, "{told:?}");
+    assert!(jumps[0].1.contains("times its usual hour"), "{told:?}");
+    // Its next turn that day isn't told again.
+    w.tidy(&usual);
+    assert_eq!(usual.told(), [""; 0]);
+}
+
+#[test]
+fn a_long_turn_that_gets_somewhere_hears_once_what_it_has_used() {
+    let w = world();
+    let chat = |session: &str, trust, text: &str, model: &Arc<Busy>| {
+        w.clock.advance(10);
+        let mut turn = TurnRequest::new(session, text);
+        turn.trust = trust;
+        let shared = Arc::clone(model) as Arc<dyn ModelExecutor>;
+        w.daemon.run_turn_arc(&turn, shared).unwrap();
+    };
+    let long = || Busy::new(&w, 10, 11);
+    // Three calls of 51,000, 61,000 and 71,000 tokens, at $4 and $20 for a million.
+    let once = |busy: &Busy| {
+        let told = busy.told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        let (minute, line) = &told[0];
+        assert_eq!(*minute, 30, "{line}");
+        for part in ["3 model calls", "30 minutes", "183K tokens, $0.78"] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+        line.clone()
+    };
+
+    let short = Busy::new(&w, 10, 3);
+    chat("quick", Trust::Family, BUSY, &short);
+    assert_eq!(short.told(), []);
+
+    let family = long();
+    chat("cli", Trust::Family, BUSY, &family);
+    assert!(once(&family).contains("`costs`"));
+
+    // Another agent's small question, at a trust that may not call `costs`.
+    let guest = long();
+    chat("peer", Trust::Friend, BUSY, &guest);
+    let line = once(&guest);
+    assert!(
+        line.contains("not for the chat") && !line.contains("`costs`"),
+        "{line}"
+    );
+
+    let child = long();
+    let spawn = format!("/tool subagent_spawn {}", json!({"task": BUSY}));
+    chat("lead", Trust::Family, &spawn, &child);
+    let id = serde_json::from_str::<Value>(&w.answer("lead")).unwrap()["id"].clone();
+    let wait = json!({"id": id, "timeout_ms": 60_000});
+    chat(
+        "lead",
+        Trust::Family,
+        &format!("/tool subagent_wait {wait}"),
+        &child,
+    );
+    once(&child);
+}
+
+#[test]
+fn a_turn_that_goes_on_after_an_approval_is_told_of_its_own_cost() {
+    let w = world();
+    let usual = Metered::new("anthropic", "claude-opus-5-6", used(50_000, 1_000));
+    for _ in 0..7 {
+        w.chat("pay", Trust::Family, BUSY, &usual);
+        w.clock.advance(DAY);
+    }
+    w.chat("pay", Trust::Family, "/tool send_money {}", &usual);
+    let asked = w.daemon.arc_store().unwrap().list_approvals(None).unwrap();
+    let yes = ApprovalAnswer {
+        checkpoint_id: asked[0].id.clone(),
+        digest: asked[0].digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    // All in one moment: the fake clock would run past the approval's lease, which renews in real
+    // time.
+    let approved = Busy::new(&w, 0, 40);
+    let lane = TurnRequest::new("pay", "").lane;
+    (w.daemon.decide_approval(&yes, None, lane, &*approved)).unwrap();
+    let told = approved.told();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].1.contains("cost jump: the job of this turn made"));
 }

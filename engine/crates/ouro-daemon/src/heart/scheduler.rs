@@ -3914,6 +3914,8 @@ impl HabitRunner for LiveHabitRunner {
             approval_id: None,
         });
         let mut first = true;
+        let mut cost =
+            crate::costs::OwnCost::of_turn(&self.store, self.clock.as_ref(), &session, trust);
         let mut news = |history: &[Message], step: &mut ouro_core::turn::NewsStep| {
             let news = view.news(self.clock.now_ms());
             let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));
@@ -3931,6 +3933,7 @@ impl HabitRunner for LiveHabitRunner {
                 applies.after_step(&self.picker, history, &offered_names, &cancel)
             }));
             news.extend(own_jobs.news(history));
+            news.extend(cost.news());
             news.extend(jobs);
             Ok(news)
         };

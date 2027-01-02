@@ -10055,6 +10055,8 @@ impl Daemon {
             req.trust,
             &cancel,
         );
+        let mut cost =
+            costs::OwnCost::of_turn(&shared.arc, self.clock.as_ref(), &req.session, req.trust);
         let mut opening = true;
         let mut news = |history: &[Message], step: &mut NewsStep| {
             if apart {
@@ -10074,6 +10076,7 @@ impl Daemon {
             news.extend(jobs);
             news.extend(related.into_iter().flatten());
             news.extend(own_jobs.news(history));
+            news.extend(cost.news());
             news.extend(picks.as_ref().and_then(|applies| {
                 applies.after_step(&shared.picker, history, &offered_names, &cancel)
             }));
@@ -11164,6 +11167,8 @@ impl Daemon {
         let offered_names: Vec<String> = (offered_tools(active_tools.as_ref(), cfg.trust).iter())
             .map(|tool| tool.name.clone())
             .collect();
+        let mut cost =
+            costs::OwnCost::of_turn(&shared.arc, self.clock.as_ref(), &req.session, req.trust);
         let mut news = |history: &[Message], step: &mut NewsStep| {
             if first_look {
                 return Ok(Vec::new());
@@ -11176,6 +11181,7 @@ impl Daemon {
                 applies.after_step(&shared.picker, history, &offered_names, &cancel)
             }));
             news.extend(own_jobs.news(history));
+            news.extend(cost.news());
             news.extend(said.map(|text| self.redactor.redact(&text)));
             news.extend(self.news_clock(step, from_peer));
             news.extend(
