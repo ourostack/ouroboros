@@ -233,7 +233,7 @@ impl Pip {
     /// A correction saved in a chat.
     fn said(&self, id: &str, said: &str) {
         let body = json!({"about":"the plan","kind":"correction","said":said,"did":"a plan",
-            "lasts":"always","until_ms":null,"at_ms":NOON,"readers":["kit"],
+            "lasts":"always","until_ms":null,"at_ms":self.clock.now_ms(),"readers":["kit"],
             "applies":{"person":["kit"],"job":[],"tool":[],"words":[]}});
         let path = self.root().join(format!("state/lessons/{id}.json"));
         write(&path, &body.to_string()).unwrap();
@@ -746,4 +746,66 @@ fn a_taken_back_ruling_is_not_left_in_the_persons_note() {
     .unwrap();
     assert!(!pip.page().contains(ruling));
     assert!(!std::fs::read_to_string(&note).unwrap().contains(ruling));
+}
+
+#[test]
+fn multiline_rulings_can_be_taken_back_or_declared_never_right() {
+    let ruling = "Nora takes tea without sugar.\nShe wants it before supper.";
+    for wrong in [false, true] {
+        let pip = Pip::new(&[ruling]);
+        pip.model
+            .sorted
+            .lock()
+            .unwrap()
+            .insert("Nora", r#"{"topic":"other","ruling_of":"Nora"}"#);
+        pip.try_all();
+        let id = id_of(&format!("- {ruling}"));
+        let input = if wrong {
+            json!({"never_right":id,"why":"Nora never said this."})
+        } else {
+            json!({"take_back":id})
+        };
+        pip.drawer(input, Trust::Own).unwrap();
+        let note =
+            std::fs::read_to_string(pip.root().join("desk/_record/notes/friend-nora.md")).unwrap();
+        assert!(!note.contains(ruling));
+        assert_eq!(pip.page().contains(ruling), !wrong);
+    }
+}
+
+#[test]
+fn an_expired_correction_still_restores_a_lesson_missed_within_the_window() {
+    let pip = Pip::new(&LESSONS[..1]);
+    pip.try_all();
+    pip.daemon.hear_of_mistakes().unwrap();
+    *pip.model.again.lock().unwrap() = LESSONS[0];
+    pip.clock.advance(89 * DAY_MS);
+    pip.said("aa11", "The language was wrong again.");
+    let path = pip.root().join("state/lessons/aa11.json");
+    let mut remark: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    remark["until_ms"] = json!(NOON + 90 * DAY_MS);
+    write(&path, &remark.to_string()).unwrap();
+    pip.clock.advance(2 * DAY_MS);
+    assert_eq!(pip.daemon.hear_of_mistakes().unwrap().back, 1);
+    assert!(pip.page().contains(LESSONS[0]));
+}
+
+#[test]
+fn identical_diary_corrections_for_two_mistakes_on_one_day_both_count() {
+    let pip = Pip::new(&LESSONS[4..5]);
+    pip.model.needs.lock().unwrap().insert(LESSONS[4]);
+    pip.try_all();
+    pip.daemon.hear_of_mistakes().unwrap();
+    *pip.model.again.lock().unwrap() = LESSONS[4];
+    for _ in 0..2 {
+        DeskRecord::new(pip.root())
+            .append(
+                DeskKind::Diary,
+                "2026-12-27",
+                "- Corrected Maren's spelling.",
+            )
+            .unwrap();
+        assert_eq!(pip.daemon.hear_of_mistakes().unwrap().failed, 1);
+    }
+    assert!(pip.page().contains("Not working:"));
 }
