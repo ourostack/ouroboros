@@ -13,6 +13,7 @@ pub(super) struct Service {
     asked: Arc<Mutex<Vec<String>>>,
     /// The number of the mailbox's key; 0 before there is a mailbox.
     key: Arc<Mutex<u32>>,
+    _http: Http,
 }
 
 impl Service {
@@ -22,7 +23,7 @@ impl Service {
         let asked = Arc::new(Mutex::new(vec![]));
         let key = Arc::new(Mutex::new(0));
         let (heard, now) = (asked.clone(), key.clone());
-        std::thread::spawn(move || {
+        let http = Http::serve(server, move |server| {
             for mut request in server.incoming_requests() {
                 let mut body = String::new();
                 request.as_reader().read_to_string(&mut body).unwrap();
@@ -66,7 +67,12 @@ impl Service {
                 let _ = request.respond(answer);
             }
         });
-        Self { at, asked, key }
+        Self {
+            at,
+            asked,
+            key,
+            _http: http,
+        }
     }
 
     pub(super) fn mac(&self) -> Mac {

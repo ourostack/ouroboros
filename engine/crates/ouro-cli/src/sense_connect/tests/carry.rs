@@ -505,7 +505,7 @@ fn only_a_channel_that_works_is_kept_and_an_older_one_never_wins() {
 fn teams_comes_with_its_organisations_and_says_what_azure_needs() {
     const OTHER: &str = "11111111-2222-3333-4444-555555555555";
     let mut old = Mac::new();
-    old.api = microsoft("botframework.com");
+    microsoft(&mut old, "botframework.com");
     let at = free();
     assert_eq!(old.teams("right~one", &bot(&at)).0, "done");
     let mut kept = old.record(&TEAMS);
