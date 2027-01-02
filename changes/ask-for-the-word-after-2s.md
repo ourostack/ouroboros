@@ -1,0 +1,1 @@
+In a one-to-one chat, the agent's first words come about 4 seconds sooner when it is still thinking. It is asked for a short line after 2 seconds of silence instead of 6, while the answer goes on being written, and an answer that begins first is still all the person gets.
