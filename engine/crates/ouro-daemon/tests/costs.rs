@@ -140,11 +140,17 @@ impl World {
 
     /// What the newest tool call in `session` answered.
     fn answer(&self, session: &str) -> String {
+        self.answer_for(session, None)
+    }
+
+    fn answer_for(&self, session: &str, call_id: Option<&str>) -> String {
         let arc = self.daemon.arc_store().unwrap();
         let saved = arc.session_history_blob(session).unwrap().unwrap();
         let history: Vec<Value> = serde_json::from_str(&saved).unwrap();
         let blocks = history.iter().rev().filter_map(|m| m["content"].as_array());
-        let answer = blocks.flatten().find(|b| b["type"] == "tool_result");
+        let answer = blocks.flatten().find(|b| {
+            b["type"] == "tool_result" && call_id.is_none_or(|id| b["tool_use_id"] == id)
+        });
         answer.unwrap()["content"].as_str().unwrap().to_owned()
     }
 }
@@ -233,7 +239,7 @@ impl ModelExecutor for WakeRequests {
 
 #[test]
 fn no_op_tool_invocations_leave_a_monitor_rested_after_reopening() {
-    for name in ["open_folder", "job_kill"] {
+    for name in ["open_folder", "job_kill", "resolve_friction"] {
         let w = world_named("fictional-fern");
         let input = if name == "job_kill" {
             let seed = Metered::new("fictional", "fictional", None);
@@ -259,6 +265,12 @@ fn no_op_tool_invocations_leave_a_monitor_rested_after_reopening() {
                 status["status"] == "exited"
             });
             json!({"job_id": job})
+        } else if name == "resolve_friction" {
+            json!({
+                "fingerprints": ["nonexistent"],
+                "status": "resolved",
+                "resolution": "fictional no-op"
+            })
         } else {
             json!({})
         };
@@ -277,6 +289,13 @@ fn no_op_tool_invocations_leave_a_monitor_rested_after_reopening() {
             fail_after_tool: false,
         };
         w.daemon.run_turn(&wake, &model).unwrap();
+        if name == "resolve_friction" {
+            let answer = w.answer_for("scheduled:fictional-monitor", Some("stand-in-effect"));
+            let result: Value =
+                serde_json::from_str(&answer).unwrap_or_else(|e| panic!("{e}: {answer}"));
+            assert_eq!(result["closed"], json!([]));
+            assert_eq!(result["missing"], json!(["nonexistent"]));
+        }
         let sql = "SELECT outcome FROM turn_attempts WHERE inbound_key='no-op-wake'";
         assert_eq!(w.query(sql)["rows"][0]["outcome"], "rested", "{name}");
         let root = w.daemon.bundle().root().to_path_buf();
@@ -286,6 +305,138 @@ fn no_op_tool_invocations_leave_a_monitor_rested_after_reopening() {
             ..w
         };
         assert_eq!(w.query(sql)["rows"][0]["outcome"], "rested", "{name}");
+    }
+}
+
+#[test]
+fn a_friction_effect_before_a_later_write_failure_keeps_the_monitor_acted() {
+    let w = world_named("fictional-fern");
+    let dir = w.daemon.bundle().root().join("desk").join("_friction");
+    std::fs::create_dir_all(&dir).unwrap();
+    // NTFS's 255-character component limit permits the record, but not its longer temporary name.
+    let long_fingerprint = "x".repeat(240);
+    for fingerprint in ["first", long_fingerprint.as_str()] {
+        let record = json!({
+            "fingerprint": fingerprint,
+            "component": "fixture",
+            "severity": "low",
+            "symptom": "fictional problem",
+            "status": "open",
+            "occurrences": 1,
+            "first_seen_ms": 1,
+            "last_seen_ms": 1
+        });
+        std::fs::write(dir.join(format!("{fingerprint}.json")), record.to_string()).unwrap();
+    }
+    let mut wake = TurnRequest::new("scheduled:fictional-monitor", "Close the stand-ins.");
+    wake.trust = Trust::Family;
+    wake.inbound_key = Some("partial-friction-wake".into());
+    let model = WakeRequests {
+        usage: used(8, 2),
+        reject_first: false,
+        skip: false,
+        tool: Some(ToolCall {
+            id: "stand-in-effect".into(),
+            name: "resolve_friction".into(),
+            input: json!({
+                "fingerprints": ["first", long_fingerprint],
+                "status": "resolved",
+                "resolution": "fictional fix"
+            }),
+        }),
+        fail_after_tool: false,
+    };
+    w.daemon.run_turn(&wake, &model).unwrap();
+    assert!(
+        w.answer_for("scheduled:fictional-monitor", Some("stand-in-effect"))
+            .contains("failed writing friction entry"),
+        "{}",
+        w.answer_for("scheduled:fictional-monitor", Some("stand-in-effect"))
+    );
+    let first: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("first.json")).unwrap()).unwrap();
+    assert_eq!(first["status"], "resolved");
+    let second: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(format!("{long_fingerprint}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(second["status"], "open");
+    let sql = "SELECT outcome FROM turn_attempts WHERE inbound_key='partial-friction-wake'";
+    assert_eq!(w.query(sql)["rows"][0]["outcome"], "acted");
+}
+
+#[test]
+fn friction_checks_and_redundant_accepts_are_rested_but_a_new_acceptance_is_acted() {
+    for (action, owner, changed) in [
+        ("check", None, false),
+        ("check", Some("fictional-other"), false),
+        ("accept", Some("fictional-family"), false),
+        ("accept", Some("fictional-other"), false),
+        ("accept", None, true),
+    ] {
+        let w = world_named("fictional-fern");
+        w.daemon
+            .arc_store()
+            .unwrap()
+            .set_machine("fictional-machine")
+            .unwrap();
+        let dir = w.daemon.bundle().root().join("desk").join("_friction");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fp1.json");
+        let record = json!({
+            "fingerprint": "fp1",
+            "component": "fixture",
+            "severity": "low",
+            "symptom": "fictional problem",
+            "status": "open",
+            "occurrences": 1,
+            "first_seen_ms": 1,
+            "last_seen_ms": 1,
+            "offer": {
+                "id": "deadbeefdeadbeef",
+                "title": "Fictional offer",
+                "machine": "fictional-machine",
+                "accepted_by": owner,
+                "accepted_ms": owner.map(|_| 1)
+            }
+        });
+        let before = record.to_string();
+        std::fs::write(&path, &before).unwrap();
+        let mut root = TurnRequest::new("fictional-family", "Inspect the stand-in offer.");
+        root.trust = Trust::Family;
+        root.inbound_key = Some("friction-offer-root".into());
+        let model = WakeRequests {
+            usage: used(8, 2),
+            reject_first: false,
+            skip: false,
+            tool: Some(ToolCall {
+                id: "stand-in-effect".into(),
+                name: "report_friction".into(),
+                input: json!({action: "deadbeefdeadbeef"}),
+            }),
+            fail_after_tool: false,
+        };
+        w.daemon.run_turn(&root, &model).unwrap();
+        let answer = w.answer_for("fictional-family", Some("stand-in-effect"));
+        let result: Value =
+            serde_json::from_str(&answer).unwrap_or_else(|e| panic!("{e}: {answer}"));
+        assert_eq!(result["occurrences"], 1);
+        let after = std::fs::read_to_string(&path).unwrap();
+        if changed {
+            let saved: Value = serde_json::from_str(&after).unwrap();
+            assert_eq!(saved["offer"]["accepted_by"], "fictional-family");
+            assert_ne!(after, before);
+        } else {
+            assert_eq!(after, before);
+        }
+        let outcome =
+            w.query("SELECT outcome FROM turn_attempts WHERE inbound_key='friction-offer-root'");
+        assert_eq!(
+            outcome["rows"][0]["outcome"],
+            if changed { "acted" } else { "rested" },
+            "{action} with owner {owner:?}"
+        );
+        println!("Fictional friction {action}, changed={changed}: {outcome}");
     }
 }
 
