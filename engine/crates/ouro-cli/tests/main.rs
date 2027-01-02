@@ -23,6 +23,7 @@ mod doctor_fleet;
 mod doctor_self_healing;
 #[cfg(unix)]
 mod ends_on_panic;
+mod habit_cli;
 mod hatch;
 mod mcp_cli;
 mod memory_cli;
