@@ -871,6 +871,7 @@ mod tests {
                 },
             )),
             note: String::new(),
+            ended: Vec::new(),
         };
         // Both were read as answers while the question was open.
         host.keep_answer("first", Some(3), &mut yes);
