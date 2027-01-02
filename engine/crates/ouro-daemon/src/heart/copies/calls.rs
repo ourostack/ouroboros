@@ -956,9 +956,49 @@ impl Copies {
         &self.place.name
     }
 
-    /// Whether people call this machine `on`, or that is its id.
-    pub fn is_here(&self, on: &str) -> bool {
-        self.place.machine == on || self.place.name.eq_ignore_ascii_case(on)
+    pub(crate) fn machine_id(&self) -> &str {
+        &self.place.machine
+    }
+
+    /// A session selector names a machine by exact id first, then by an unambiguous Mac name.
+    /// `None` is here, `Some` indexes the same snapshot the caller will ask.
+    pub(crate) fn session_target(
+        &self,
+        on: &str,
+        others: &[SessionMachine],
+    ) -> Result<Option<usize>, String> {
+        if on == self.machine_id() {
+            return Ok(None);
+        }
+        if let Some(index) = others.iter().position(|o| o.machine == on) {
+            return Ok(Some(index));
+        }
+        let local = (None, self.machine_id(), self.name());
+        let peers = others
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (Some(i), o.machine.as_str(), o.name.as_str()));
+        let matches: Vec<_> = std::iter::once(local)
+            .chain(peers)
+            .filter(|&(_, id, name)| is_home(on, id, name))
+            .collect();
+        match matches.as_slice() {
+            [(index, _, _)] => Ok(*index),
+            [] => {
+                let names: Vec<_> = others.iter().map(|o| o.name.as_str()).collect();
+                Err(format!(
+                    "none of your other machines is called `{on}`; they are: {}",
+                    names.join(", ")
+                ))
+            }
+            _ => {
+                let ids: Vec<_> = matches.iter().map(|&(_, id, _)| id).collect();
+                Err(format!(
+                    "`{on}` names several machines. Give a machine id in `on`: {}.",
+                    ids.join(", ")
+                ))
+            }
+        }
     }
 
     /// Whether the call made under `key` was already left for another machine, or may have been.

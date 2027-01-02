@@ -99,7 +99,7 @@ use ouro_core::{
     Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent,
     ModelExecutor, ModelRequest, ModelStream, OsRng, Role, SubagentSpec, SubagentState,
     SystemBlock, SystemClock, ToolContext, ToolExecutor, Trust, Usage,
-    apply_conversation_cache_checkpoint, estimate_tokens, offered_tools, random_hex,
+    apply_conversation_cache_checkpoint, estimate_tokens, helper_tools, offered_tools, random_hex,
     sort_tool_descriptors,
 };
 use ouro_hands::plugins::load_hooks;
@@ -6812,11 +6812,8 @@ impl Daemon {
         let evidence = self.turn_evidence_at(&req, turn_clock.shown_ms, &mut Default::default());
         let turn = self.lane_turn_config(&req, &model_name);
         let cfg = self.subagent_turn_config(&req, &turn, &evidence);
-        let allowed_tools: Vec<String> = shared
-            .base_tools
-            .descriptors()
+        let allowed_tools: Vec<String> = helper_tools(shared.base_tools.as_ref(), trust)
             .into_iter()
-            .filter(|d| d.name != "shell" || trust >= Trust::Friend)
             .filter(|d| {
                 read_only.is_none_or(|names| {
                     d.effect == ouro_core::Effect::Read && names.contains(&d.name.as_str())

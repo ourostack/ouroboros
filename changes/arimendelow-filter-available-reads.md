@@ -1,0 +1,3 @@
+- A turn and its helpers are no longer sent tools that would refuse every call, such as `peek_session` in a friend's chat, and older messages no longer leave the chat to make room for them. A friend can still use `family_request` and ask for a tool the owner has to approve. When a turn names tools for a helper that the turn itself can't use, the helper starts without them and the receipt says which.
+- `read_chat` given a contact's whole name opens their newest 1:1 chat when they have one for each address, and names the others. Given the id of one of the agent's own chats, it says to use `peek_session`.
+- `steer_session` and `peek_session` accept a Mac's name with or without `.local`. When two Macs share a name, they ask for the machine's id.

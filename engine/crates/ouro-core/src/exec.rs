@@ -2,7 +2,7 @@
 //! so no crate imports upward.
 
 use crate::message::{
-    ContentBlock, ESTIMATED_MEDIA_BYTES, Effect, Message, SILENT_REPLY, ToolDescriptor,
+    ContentBlock, ESTIMATED_MEDIA_BYTES, Message, SILENT_REPLY, ToolDescriptor,
     estimate_block_bytes,
 };
 use crate::outside::Words;
@@ -3950,16 +3950,16 @@ pub trait ToolExecutor: Send + Sync {
 /// friend still hears of a call that waits for approval, since the owner can approve it.
 pub fn offered_tools(tools: &dyn ToolExecutor, trust: Trust) -> Vec<ToolDescriptor> {
     let mut offered = tools.descriptors();
-    offered.retain(|d| {
-        let refused = (d.refuses_guests && trust.is_guest())
-            || d.refuses_strangers(trust)
-            || (trust < Trust::Family && d.family_requirement == crate::FamilyRequirement::Always);
-        let owner_can_approve =
-            trust >= Trust::Friend && d.effect == Effect::Consequential && d.confirm;
-        !refused || owner_can_approve
-    });
+    offered.retain(|d| d.offered_to(trust));
     tools.describe_offered(&mut offered, trust);
     offered
+}
+
+/// The ones of `tools` a helper started by a turn at `trust` may be given.
+pub fn helper_tools(tools: &dyn ToolExecutor, trust: Trust) -> Vec<ToolDescriptor> {
+    let mut held = tools.descriptors();
+    held.retain(|d| d.held_by_helper(trust));
+    held
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

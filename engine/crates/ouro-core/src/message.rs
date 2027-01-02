@@ -1193,6 +1193,29 @@ impl ToolDescriptor {
         trust == crate::Trust::Stranger && !self.checks_trust && self.name != "rest"
     }
 
+    /// Whether a turn at `trust` could use this, or ask the owner to approve it. Every guest is
+    /// shown the same tools, so that they share one cached prompt: one that only needs Friend
+    /// trust stays in an acquaintance's list, and the call is refused.
+    pub(crate) fn offered_to(&self, trust: Trust) -> bool {
+        let below = self.needs > Some(trust.max(Trust::Friend)) && !self.checks_trust;
+        let refused = below
+            || (self.refuses_guests && trust.is_guest())
+            || self.refuses_strangers(trust)
+            || (trust < Trust::Family && self.family_requirement == FamilyRequirement::Always);
+        let owner_can_approve =
+            trust >= Trust::Friend && self.effect == Effect::Consequential && self.confirm;
+        !refused || owner_can_approve
+    }
+
+    /// Whether a helper at `trust` gets this. Helpers share no cached prompt with other guests, so
+    /// a tool a turn is only shown for the cache's sake is left out.
+    pub(crate) fn held_by_helper(&self, trust: Trust) -> bool {
+        let answers = trust >= Trust::Friend
+            || self.checks_trust
+            || (self.effect == Effect::Read && self.needs <= Some(trust));
+        answers && self.offered_to(trust)
+    }
+
     pub fn refusing_guests(mut self) -> Self {
         self.refuses_guests = true;
         self.needing(Trust::Own)
