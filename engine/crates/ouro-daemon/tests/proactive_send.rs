@@ -5257,13 +5257,18 @@ impl World {
         req.inbound_key = Some(self.next_key("turn"));
         let report = self.daemon.run_turn(&req, &SyntheticModel).unwrap();
         assert!(report.text.contains("tool result: "), "{report:?}");
+        serde_json::from_str(&self.last_result(session)).unwrap()
+    }
+
+    /// The whole of what the last tool call in `session` returned.
+    fn last_result(&self, session: &str) -> String {
         let arc = self.daemon.arc_store().unwrap();
         let saved = arc.session_history_blob(session).unwrap().unwrap();
         let saved: Vec<Value> = serde_json::from_str(&saved).unwrap();
         let blocks = saved.iter().rev().filter_map(|m| m["content"].as_array());
         let mut blocks = blocks.flatten();
         let shown = blocks.find(|b| b["type"] == "tool_result").unwrap();
-        serde_json::from_str(shown["content"].as_str().unwrap()).unwrap()
+        shown["content"].as_str().unwrap().to_string()
     }
 
     fn request_as_family_reads_it(&self, id: &str) -> Value {
@@ -6144,6 +6149,16 @@ impl World {
         assert!(self.daemon.sense_host().unwrap().wait_idle(WAIT));
     }
 
+    /// A job the agent started brings its result into the chat, in the name of who last wrote.
+    fn job_brings(&self, chat: &str, text: &str) {
+        let host = self.daemon.sense_host().unwrap();
+        let asked = host.person_in("imessage", chat).unwrap();
+        let (from, key) = (("subagent:report", Trust::Family), self.next_key("brought"));
+        host.put_in_chat("imessage", &asked, from, None, &key, text)
+            .unwrap();
+        assert!(host.wait_idle(WAIT));
+    }
+
     /// The context of the turn that first answered `prompt`.
     fn context_of(&self, prompt: &str) -> String {
         let requests = self.model.requests.lock().unwrap();
@@ -6320,6 +6335,20 @@ fn the_owners_yes_in_the_room_settles_it_once() {
     assert!(result("imessage:other").contains("No such request here"));
     world.group_hears("trip", ROBIN_PHONE, &settle);
     assert!(result("imessage:trip").contains("Only Family can decide"));
+    // What the owner was asked in their own chat stays there.
+    for look in [json!({}), json!({"id": id})] {
+        world.group_hears(
+            "trip",
+            FAMILY_PHONE,
+            &format!("/tool family_request {look}"),
+        );
+        let told = world.last_result("imessage:trip");
+        assert!(told.contains("hasn't answered yet"), "{told}");
+        assert!(!told.contains(question), "{told}");
+    }
+    // A job's news comes in under the owner's name, and isn't their yes.
+    world.job_brings("trip", "The report is ready");
+    assert!(!world.context_of("The report is ready").contains(id));
     world.group_hears("trip", FAMILY_PHONE, &settle);
     let first = result("imessage:trip");
     assert!(
@@ -6331,11 +6360,24 @@ fn the_owners_yes_in_the_room_settles_it_once() {
     assert!(again.contains("settled before this call"), "{again}");
     world.group_hears("trip", FAMILY_PHONE, "thanks all");
     assert!(!world.context_of("thanks all").contains(id));
+
+    // The request's own turn may still run when the owner says yes here.
+    let sent = world.outbox.sent.lock().unwrap().len();
+    let answer = json!({"sense": "imessage", "conversation_id": "trip", "text": "Joe, 555 0199"});
+    let mut review = TurnRequest::new(
+        &format!("scheduled:family-request-{id}"),
+        &format!("/tool send_message {answer}"),
+    );
+    review.trust = Trust::Family;
+    let said = world.daemon.run_turn(&review, &SyntheticModel).unwrap();
+    assert!(said.text.contains("Nothing was sent"), "{}", said.text);
+    assert_eq!(world.outbox.sent.lock().unwrap().len(), sent);
 }
 
 #[test]
 fn an_unanswered_ask_is_brought_up_once_more() {
     let world = a_world_with_an_owner();
+    world.ari_says("Morning");
     world.inbound("guest", "Who's the plumber?");
     let chat = "imessage:guest";
     let left = world.family_request(chat, Trust::Acquaintance, ask_for_the_plumber());
@@ -6356,6 +6398,11 @@ fn an_unanswered_ask_is_brought_up_once_more() {
     world.group_hears("trip", FAMILY_PHONE, "Morning all");
     assert!(!world.context_of("Morning all").contains(question));
 
+    // Nor with what the owner didn't write.
+    world.job_brings("ari", "The report is ready");
+    let told = world.context_of("The report is ready");
+    assert!(!told.contains("nothing says they answered"), "{told}");
+
     world.ari_says("What's the weather?");
     let told = world.context_of("What's the weather?");
     assert!(told.contains("nothing says they answered"), "{told}");
@@ -6363,4 +6410,33 @@ fn an_unanswered_ask_is_brought_up_once_more() {
     world.ari_says("And tomorrow?");
     let told = world.context_of("And tomorrow?");
     assert!(!told.contains("nothing says they answered"), "{told}");
+}
+
+#[test]
+fn an_unanswered_ask_stays_with_the_message_it_came_up_with() {
+    let world = a_world_with_an_owner();
+    let left = world.family_request("imessage:guest", Trust::Acquaintance, ask_for_the_plumber());
+    let asked = json!({"id": left["id"], "status": "asked", "reason": "The plumber, ok?"});
+    world.family_request("cli", Trust::Family, asked);
+
+    let told = |text: &str, key: &str, transport: &str, answers: &[&str]| {
+        let mut req = TurnRequest::new("imessage:ari", text);
+        req.trust = Trust::Family;
+        req.friend_id = Some("friend-ari".into());
+        req.transport = Some(transport.into());
+        req.inbound_key = Some(key.into());
+        req.answers = answers.iter().map(|key| key.to_string()).collect();
+        world.daemon.run_turn(&req, &*world.model).unwrap();
+        world
+            .context_of(text)
+            .contains("nothing says they answered")
+    };
+    assert!(
+        !told("a coding tool", "k0", "mcp", &[]),
+        "signed in as the owner isn't the owner"
+    );
+    assert!(told("first try", "k1", "imessage", &[]));
+    assert!(told("owed since", "owed:build:k1", "imessage", &[]));
+    assert!(told("owed with more", "k2", "imessage", &["k1"]));
+    assert!(!told("the next one", "k3", "imessage", &[]));
 }

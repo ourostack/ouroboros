@@ -1837,6 +1837,12 @@ impl DaemonTools {
         cancel: &CancelToken,
     ) -> Result<String, String> {
         ctx.needs_friend("send_message")?;
+        // The owner may say yes in the chat it was asked in while its review still runs.
+        if let Some(store) = &self.store
+            && (store.family_review_is_over(&ctx.session_id)).map_err(|e| e.to_string())?
+        {
+            return Err("Nothing was sent: another turn settled this request meanwhile, or has it now. Send nothing more for it.".into());
+        }
         let to = destination(input)?;
         let (sense, conversation_id) = (to.sense, to.conversation_id);
         let text = match &input["text"] {

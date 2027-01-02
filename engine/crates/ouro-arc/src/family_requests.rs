@@ -166,6 +166,12 @@ impl ArcStore {
                 .unwrap_or(true)
     }
 
+    /// Whether `session` reviews a request that another session settled or gave a reason to wait, or
+    /// that is another machine's, so nothing more of it should go out.
+    pub fn family_review_is_over(&self, session: &str) -> Result<bool> {
+        self.read_transaction(|tx| review_is_over(tx, session))
+    }
+
     /// Whether `session` reviews a request that needs no further turn of it: something was
     /// recorded for it, by any session, or it is another machine's.
     pub fn family_review_is_settled(&self, session: &str) -> Result<bool> {
@@ -334,22 +340,25 @@ impl ArcStore {
         })
     }
 
-    /// The questions from this machine the owner hasn't answered, each given to one turn only:
-    /// `turn` is its key, so that a turn that starts over is given the same ones.
-    pub fn bring_up_unanswered(&self, turn: &str) -> Result<Vec<Unanswered>> {
+    /// The questions from this machine the owner hasn't answered, each brought up with one of their
+    /// messages only. `messages` are the keys of those the turn answers, its own first, so that a
+    /// turn that starts over, or answers later what an earlier one couldn't, is given the same ones.
+    pub fn bring_up_unanswered(&self, messages: &[&str]) -> Result<Vec<Unanswered>> {
+        let all = serde_json::to_string(messages)?;
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(
                 "UPDATE runtime_blobs SET body = json_set(body, '$.brought_up_in', ?1),
                      generation = generation + 1
                  WHERE key GLOB 'family_request:*' AND json_type(body, '$.decision') IS NULL
                      AND json_extract(body, '$.owner_asked_at_ms') IS NOT NULL
-                     AND coalesce(json_extract(body, '$.brought_up_in'), ?1) = ?1
+                     AND coalesce(json_extract(body, '$.brought_up_in'), ?1) IN
+                         (SELECT value FROM json_each(?2))
                      AND json_extract(body, '$.waiting_machine') IS
                          (SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = 'machine')
                  RETURNING substr(key, length('family_request:') + 1),
                      json_extract(body, '$.waiting'), json_extract(body, '$.owner_asked_at_ms')",
             )?;
-            let rows = stmt.query_map([turn], |r| {
+            let rows = stmt.query_map(params![messages.first(), all], |r| {
                 Ok(Unanswered {
                     id: r.get(0)?,
                     question: r.get(1)?,

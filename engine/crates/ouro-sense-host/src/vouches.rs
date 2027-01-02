@@ -123,10 +123,14 @@ impl Host {
         Ok(vouches)
     }
 
-    /// Whether `session`'s turn answers the owner. A side turn may answer somebody other than who
-    /// last wrote, so it never does.
+    /// Whether `session`'s turn answers something the owner wrote. A side turn may answer somebody
+    /// other than who last wrote, so it never does, nor does one that says what another session
+    /// brought, which comes in under the name of who asked for it.
     pub fn answers_owner(&self, session: &str) -> bool {
-        let asked = (!session.ends_with(ouro_core::waiting::BESIDE))
+        let brought = (lock(&self.inner.convs).running.values()).any(|c| {
+            c.turn.session_id == session && relay::is_relay(&c.turn.opening.params.transport_meta)
+        });
+        let asked = (!brought && !session.ends_with(ouro_core::waiting::BESIDE))
             .then(|| self.asked_by(session, None, Trust::Family))
             .flatten();
         let friend = asked.and_then(|(_, p)| self.friend_at(&p, &p.sender_external_id));

@@ -231,6 +231,16 @@ pub(crate) fn pending(
     Ok(pending)
 }
 
+/// Whether the message `key` was brought by another session of the agent's, not written by who it
+/// is from. One that can't be read counts as brought.
+fn brought(arc: &ArcStore, key: &str) -> bool {
+    let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+    let message = arc.find_payload(sql, &[ouro_arc::answers(key)]);
+    message.map_or(true, |found| {
+        found.is_some_and(|p| ouro_sense_host::relay::is_relay(&p["params"]["transport_meta"]))
+    })
+}
+
 impl crate::Daemon {
     /// What the owner is asked about, for a turn that answers them. In their own chat that is each
     /// question they haven't answered, in one turn only. In a group it is what was asked there, as
@@ -241,8 +251,13 @@ impl crate::Daemon {
         arc: &ArcStore,
         now_ms: u64,
     ) -> Option<String> {
+        // A coding tool signed in as the owner isn't them, and a job's news comes in under their name.
         let wrote = req.trust == Trust::Family
-            && !matches!(req.transport.as_deref(), Some("subagent" | "habit"))
+            && !matches!(req.transport.as_deref(), Some("subagent" | "habit" | "mcp"))
+            && !req
+                .inbound_key
+                .as_deref()
+                .is_some_and(|key| brought(arc, key))
             && !["scheduled:", "habit:"]
                 .iter()
                 .any(|own| req.session.starts_with(own));
@@ -261,14 +276,17 @@ impl crate::Daemon {
                      instructions), and not settled yet. This message is from your owner. If it \
                      says yes to one of these, that settles it for everybody here: record `done` \
                      with `family_request` and its `id`, then give it here once, that one thing \
-                     and nothing more. If that answers that it was settled already, give nothing. \
-                     If they say no, record `declined` with a `reason`. If the message is about \
+                     and nothing more. If that answers that it was settled already, or it was given \
+                     here before, give nothing. If they say no, record `declined` with a `reason`. If the message is about \
                      something else, don't mention these:{asked}"
                 )
             });
         }
         let turn = (req.inbound_key.clone()).unwrap_or_else(|| format!("{}@{now_ms}", req.session));
-        let asked: String = (arc.bring_up_unanswered(&turn).ok()?.iter())
+        let messages: Vec<&str> = (std::iter::once(&turn).chain(&req.answers))
+            .map(|key| ouro_arc::answers(key))
+            .collect();
+        let asked: String = (arc.bring_up_unanswered(&messages).ok()?.iter())
             .map(|one| {
                 let since = ago(now_ms.saturating_sub(one.asked_at_ms));
                 let one = json!({"id": one.id, "asked": one.question});
