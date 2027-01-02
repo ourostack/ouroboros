@@ -2971,7 +2971,9 @@ impl DaemonTools {
             if let Some(url) = result["issue_url"].as_str() {
                 result["issue"] = friction_issue::check(desk().as_deref(), url);
             } else if let Some(issue) =
-                friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref())
+                friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref(), || {
+                    cancel.acted()
+                })
             {
                 result["issue"] = issue;
             } else if let Some(issue) = friction_issue::pending(&self.bundle_root, &result) {
@@ -3036,7 +3038,9 @@ impl DaemonTools {
         if issue["url"].is_string() {
             result.as_object_mut().map(|r| r.remove("linked_issue"));
         } else if let Some(earlier) =
-            friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref())
+            friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref(), || {
+                cancel.acted()
+            })
         {
             if earlier["url"].is_string() {
                 issue = earlier;
