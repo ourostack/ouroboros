@@ -3753,8 +3753,8 @@ impl HabitRunner for LiveHabitRunner {
             crate::push_line(&mut evidence, &line);
         }
         let provider = lane_cfg.provider.as_deref();
-        if let Some(line) = provider.and_then(|p| self.credentials.who_pays(p)) {
-            crate::push_line(&mut evidence, &line);
+        if let Some(who_pays) = provider.and_then(|p| self.credentials.who_pays(p)) {
+            crate::push_line(&mut evidence, &who_pays);
         }
         if trust == Trust::Family
             && let Some(text) = crate::costs::jumps_untold(&self.store, &session, now_ms)
