@@ -134,6 +134,7 @@ pub(super) fn prepare(
         return Err("Give pause details with `status: paused`.".into());
     }
     let changes = if text(input, "pause_until") == Some(GO_AHEAD) {
+        text(input, "pause_reason").ok_or("Give a one-line `pause_reason`.")?;
         let at = match text(input, "review_at") {
             Some(at) => ouro_arc::parse_iso8601_utc_ms(at)
                 .ok()
@@ -288,6 +289,18 @@ fn live_members(arc: &ArcStore, stop: &Stop) -> ouro_arc::Result<Vec<(ScheduledT
         }
     }
     Ok(members)
+}
+
+/// How many watches `session` paused until somebody's go-ahead, and hasn't decided yet.
+pub(crate) fn waiting_here(arc: &ArcStore, session: &str) -> ouro_arc::Result<usize> {
+    let mut waiting = 0;
+    for rec in arc.list(KIND)? {
+        let stop: Stop = serde_json::from_value(rec.body)?;
+        if stop.session == session && stop.until == GO_AHEAD && !stop.ended {
+            waiting += live_members(arc, &stop)?.len();
+        }
+    }
+    Ok(waiting)
 }
 
 fn reviewer(stop: &Stop, members: &[(ScheduledTask, JobMonitor)]) -> Option<String> {
