@@ -2,14 +2,14 @@
 
 use super::MemoryTools;
 use crate::heart::hand_off;
-use crate::recent_exchange::family_alone;
+use crate::recent_exchange::only_family_reads;
 use crate::sense_bridge::transport_in;
 use ouro_arc::{
     Candidates, FoundAs, HitSource, KIND_KEPT_WORDS, MAX_MEMORY_LIMIT, MemoryHit,
     MemorySearchOptions,
 };
 use ouro_core::waiting::BESIDE;
-use ouro_core::{Message, ToolContext, Trust};
+use ouro_core::{ToolContext, Trust};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -249,33 +249,7 @@ impl MemoryTools {
         Ok((Some(chat), sent_to))
     }
 
-    /// Whether only Family reads `chat`, by its newest saved turn; `None` when that isn't known. A
-    /// thread or side turn there that others read says so for the whole chat, unless the chat's own
-    /// turn began after it.
     fn family_alone(&self, chat: &str) -> Result<Option<bool>, String> {
-        if chat.starts_with(SCHEDULED) {
-            return Ok(None);
-        }
-        let own = self.saved_alone(chat)?;
-        let alone_since = own.and_then(|(alone, began)| began.filter(|_| alone));
-        let threads = format!("{chat}#");
-        for thread in self.store.sessions().map_err(|e| e.to_string())? {
-            if thread.starts_with(&threads)
-                && let Some((false, began)) = self.saved_alone(&thread)?
-                && (began.is_none() || alone_since <= began)
-            {
-                return Ok(Some(false));
-            }
-        }
-        Ok(own.map(|(alone, _)| alone))
-    }
-
-    fn saved_alone(&self, session: &str) -> Result<Option<(bool, Option<u64>)>, String> {
-        let saved = self.store.session_history_blob(session);
-        let Some(saved) = saved.map_err(|e| e.to_string())? else {
-            return Ok(None);
-        };
-        let history: Vec<Message> = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-        Ok(family_alone(&history))
+        only_family_reads(&self.store, chat).map_err(|e| e.to_string())
     }
 }

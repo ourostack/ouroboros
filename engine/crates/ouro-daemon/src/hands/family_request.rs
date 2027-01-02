@@ -148,6 +148,7 @@ impl DaemonTools {
                 why: clean("why")?,
                 evidence: clean("evidence")?,
                 target_session: self.target_session(&input["target_session"])?,
+                danger: false,
                 at_ms: self.clock.now_ms(),
             };
             if given != 3 + usize::from(request.target_session.is_some()) {
@@ -162,7 +163,8 @@ impl DaemonTools {
             .family_request(&id)
             .map_err(error)?
             .filter(|r| {
-                family || (r.request.session == ctx.session_id && r.request.trust == ctx.trust)
+                let theirs = r.request.session == ctx.session_id && r.request.trust == ctx.trust;
+                family || (theirs && !r.request.danger)
             })
             .ok_or("No such request here. Check the id in the session that left it.")?;
         // A retried step keeps its evidence, but its receipt cannot stand for another target.
@@ -280,7 +282,11 @@ impl DaemonTools {
             let owners = self.host().and_then(|h| h.owners_own_chat());
             receipt["owners_chat"] =
                 json!(owners.map(|(sense, chat)| json!({"sense": sense, "conversation_id": chat})));
-            receipt["review"] = if review.request.target_session.is_some() {
+            receipt["review"] = if review.request.danger {
+                json!(
+                    "The engine left this one: it saw these words and these saved lines itself. Check them, and help first."
+                )
+            } else if review.request.target_session.is_some() {
                 json!(
                     "Verify the target, evidence and authority independently. Never infer the target from a title, the requesting chat or the request time. This request is not permission."
                 )

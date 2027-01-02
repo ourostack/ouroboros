@@ -113,7 +113,10 @@ impl crate::Daemon {
             arc.wake_task(
                 family_review_task(id),
                 "Review a request left for Family".into(),
-                prompt(id),
+                match arc.is_about_danger(&family_review_task(id)) {
+                    true => super::dangers::prompt(id),
+                    false => prompt(id),
+                },
                 Trust::Family.as_str(),
                 now_ms,
             )

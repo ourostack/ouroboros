@@ -9,6 +9,7 @@ pub(crate) mod cards;
 mod cares;
 pub mod copies;
 pub mod daily;
+pub mod dangers;
 pub(crate) mod family_reviews;
 pub(crate) mod fresh_look;
 pub mod git;

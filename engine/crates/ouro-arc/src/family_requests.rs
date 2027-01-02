@@ -20,6 +20,10 @@ pub struct FamilyRequest {
     pub evidence: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_session: Option<TargetSession>,
+    /// The engine left it, because what was said in `session` could badly hurt somebody. Nobody
+    /// in that chat is shown it, not even that it is there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub danger: bool,
     pub at_ms: u64,
 }
 
@@ -315,6 +319,31 @@ impl ArcStore {
         })
     }
 
+    /// The dangers found at `since_ms` or later, oldest first.
+    pub fn dangers_since(&self, since_ms: u64) -> Result<Vec<FamilyReview>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT body FROM runtime_blobs WHERE key GLOB 'family_request:*'
+                     AND json_extract(body, '$.request.danger') = 1
+                     AND json_extract(body, '$.request.at_ms') >= ?1
+                 ORDER BY json_extract(body, '$.request.at_ms'), key",
+            )?;
+            let bodies = stmt.query_map([since_ms], |r| r.get::<_, String>(0))?;
+            let mut found = Vec::new();
+            for body in bodies {
+                found.push(serde_json::from_str(&body?)?);
+            }
+            Ok(found)
+        })
+    }
+
+    /// Whether task `id` is the turn a danger started.
+    pub fn is_about_danger(&self, id: &str) -> bool {
+        let request = id.strip_prefix(TASK_PREFIX);
+        let found = request.and_then(|id| self.family_request(id).ok().flatten());
+        found.is_some_and(|found| found.request.danger)
+    }
+
     pub fn family_request(&self, id: &str) -> Result<Option<FamilyReview>> {
         let body: Option<String> = self
             .lock_conn()
@@ -367,6 +396,7 @@ mod tests {
             why: "It repeats".into(),
             evidence: "The log".into(),
             target_session: None,
+            danger: false,
             at_ms: 1,
         })
         .unwrap()
