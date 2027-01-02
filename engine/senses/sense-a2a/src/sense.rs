@@ -30,9 +30,9 @@ use crate::{MAX_A2A_REQUEST_BYTES, SENSE_ID, TRANSPORT, attachments};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{
-    A2aMessageStatus, Capabilities, ClientConfig, DeliveryReceipt, HostMeta, OffsetFile, OutboundKind,
-    OutboundParams, RpcError, SAME_KEY_RETRY, SenseClient, SenseHandler, code, current_did, now_ms,
-    past_dids,
+    A2aMessageStatus, Capabilities, ClientConfig, DeliveryReceipt, HostMeta, OffsetFile,
+    OutboundKind, OutboundParams, RpcError, SAME_KEY_RETRY, SenseClient, SenseHandler, code,
+    current_did, now_ms, past_dids,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -174,7 +174,9 @@ fn json_rpc_answer(status: u16, body: &str, id: &str) -> Option<Direct> {
             let whole_busy = status == 429
                 && code == code::BACKPRESSURE
                 && serde_json::from_str::<Value>(body).ok()
-                    == Some(json!({"jsonrpc":"2.0", "id":id, "error":{"code":code, "message":reason}}));
+                    == Some(
+                        json!({"jsonrpc":"2.0", "id":id, "error":{"code":code, "message":reason}}),
+                    );
             let told = &error["data"]["may_have_arrived"];
             let arrival = if whole_busy {
                 Arrival::No
@@ -200,11 +202,7 @@ fn json_rpc_answer(status: u16, body: &str, id: &str) -> Option<Direct> {
     }
 }
 
-pub(crate) fn rpc_result(
-    status: u16,
-    body: &str,
-    id: &str,
-) -> Option<Result<Value, Value>> {
+pub(crate) fn rpc_result(status: u16, body: &str, id: &str) -> Option<Result<Value, Value>> {
     let answer: Value = serde_json::from_str(body).ok()?;
     if answer.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return None;

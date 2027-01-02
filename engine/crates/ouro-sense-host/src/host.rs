@@ -50,8 +50,9 @@ use ouro_sense_sdk::{
     A2aInboundStatusParams, A2aMessageState, A2aMessageStatus, A2aSubmission, ActionAuthorize,
     ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn, ComposedUi,
     ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult, HealthReport,
-    HeartbeatAnswer, InboundAck, InboundParams, OutboundKind, OutboundParams, ReactionParams, RpcError,
-    SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle, UploadTimes, code, method,
+    HeartbeatAnswer, InboundAck, InboundParams, OutboundKind, OutboundParams, ReactionParams,
+    RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle, UploadTimes,
+    code, method,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -10683,13 +10684,21 @@ impl Host {
         sender_chat: Option<&str>,
     ) -> Result<(String, bool), String> {
         let (link, params) = self.prepare_proactive(
-            sense_id, conversation_id, in_reply_to, text, attachments, idempotency_key,
+            sense_id,
+            conversation_id,
+            in_reply_to,
+            text,
+            attachments,
+            idempotency_key,
         )?;
         let delivered = busy_peer::sent_now(self.send_unprompted(
             &link,
             &params,
             false,
-            sender_chat.map(|session| PeerSender { session, turn: None }),
+            sender_chat.map(|session| PeerSender {
+                session,
+                turn: None,
+            }),
         )?)?;
         let ck = conv_key(&params.transport, &params.conversation_id);
         let question = lock(&self.inner.direct_answers)
@@ -11069,8 +11078,12 @@ impl Host {
         let remembers = supports_idempotency && binding.is_some_and(|b| b.remembers_sends);
         let mut payload = serde_json::to_value(params).map_err(|e| e.to_string())?;
         if params.transport == "a2a" {
-            let kept = self.inner.store.get_side_effect_and_payload(idempotency_key)
-                .map_err(|e| format!("could not read outbound journal: {e}"))?.1;
+            let kept = self
+                .inner
+                .store
+                .get_side_effect_and_payload(idempotency_key)
+                .map_err(|e| format!("could not read outbound journal: {e}"))?
+                .1;
             let chat = match kept.as_ref() {
                 Some(sent) => sent.payload["a2a_sender_chat"].as_str(),
                 None => sender.as_ref().map(|sender| sender.session),
