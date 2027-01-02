@@ -1,0 +1,1 @@
+On a phone call, an agent that hasn't been told who it's calling for now says so when asked. It used to make somebody up, such as “my employer” or “my client”. When it does know, it gives the name, unless it was told to keep it private.
