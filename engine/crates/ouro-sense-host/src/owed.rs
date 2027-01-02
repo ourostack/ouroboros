@@ -21,8 +21,8 @@ use super::{APART_META, Ctx, Host, conv_key, lock, outside, reply_target};
 use crate::friends::FriendDirectory;
 use crate::runner::Wrote;
 use ouro_arc::{
-    InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
-    ReplayTurn, TurnStatus,
+    InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_NOT_SENT,
+    REPLY_UNCONFIRMED, ReplayTurn, TurnStatus,
 };
 use ouro_core::telemetry::Level;
 use ouro_sense_sdk::InboundParams;
@@ -294,6 +294,8 @@ impl Host {
                 " (you replied, but it may not have arrived; delivery unconfirmed)"
             } else if unconfirmed {
                 " (you replied, but it may not have arrived; if it still matters, say again what didn't)"
+            } else if m.last_error.as_deref() == Some(REPLY_NOT_SENT) {
+                " (you replied, but the chat app refused it, so they have none of it)"
             } else {
                 ""
             };
@@ -893,7 +895,8 @@ impl Host {
                 }
                 // What it said may have arrived, so it is never said again.
                 if tried.is_some()
-                    && (self.answered(&key) || self.has_unresolved_approval_outbound(&key))
+                    && (self.answered(&key) && newest.last_error.as_deref() != Some(REPLY_NOT_SENT)
+                        || self.has_unresolved_approval_outbound(&key))
                 {
                     continue;
                 }
