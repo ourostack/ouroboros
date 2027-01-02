@@ -90,6 +90,9 @@ pub(crate) fn inbound(
             .content_blocks
             .truncate(serde_json::from_value(count.clone())?);
     }
+    if params.transport == "teams" && params.transport_meta["attachment_placeholder"] == true {
+        params.content_blocks.clear();
+    }
     let sense = payload["sense_id"].as_str().unwrap_or(&params.transport);
     if !HANDS_OFF_IN.contains(&sense) {
         return Ok(None);

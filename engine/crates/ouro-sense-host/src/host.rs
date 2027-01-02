@@ -6544,6 +6544,21 @@ impl Host {
         let mut params = relay::asked(&job.params);
         params.idempotency_key = job.params.idempotency_key.clone() + LOOKS;
         params.sent_at = self.now();
+        // A look answers the request, not the earlier message the request quoted.
+        if let Some(place) = &ctx.origin.place {
+            if let Some(under) = &place.under {
+                params.transport_meta["message_id"] = json!(under);
+            }
+            if ctx.origin.key != job.key {
+                params.transport_meta["reply_to"] = place
+                    .thread
+                    .as_ref()
+                    .map_or(Value::Null, |id| json!({"message_id":id}));
+                if unified_threads(&params.transport) {
+                    params.thread_id.clone_from(&place.thread);
+                }
+            }
+        }
         params.transport_meta[relay::RELAY_META] = json!({
             "from": ctx.session_id,
             "trust": ctx.sender.effective.as_str(),

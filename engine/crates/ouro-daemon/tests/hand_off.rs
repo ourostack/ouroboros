@@ -3794,12 +3794,13 @@ fn a_backup_reporting_for_family_is_mentioned_once_across_jobs_and_chat() {
 
 #[test]
 fn a_second_look_includes_the_request_between_a_question_and_its_approval() {
-    let model = model(|prompt, request| {
+    let asked = AtomicBool::new(false);
+    let model = model(move |prompt, request| {
         Ok(if prompt.contains(ouro_core::waiting::LOOK_AGAIN) {
             call("rest", "rest", json!({"reason":"answered"}))
         } else if has_result(request) {
             say("Filed.")
-        } else if prompt.contains("File the step") {
+        } else if prompt.contains("File the step") && !asked.swap(true, Ordering::SeqCst) {
             call("step", "synthetic_step", json!({}))
         } else {
             say("I'll check the fares.")
@@ -3816,22 +3817,40 @@ fn a_second_look_includes_the_request_between_a_question_and_its_approval() {
         w.model.clone(),
     ));
     w.teams().nora_writes("first", "Morning.");
+    w.clock.advance(1_000);
     w.teams().nora_writes("ask", "File the step.");
+    w.clock.advance(1_000);
     w.teams().nora_sends_with(
         "Compare fares. Don't buy.",
         json!({"message_id":"fare","reply_to":{"message_id":"trams"}}),
     );
     w.teams().idle();
-    w.teams().nora_writes("approval", "1");
-    // The intervening turn made the pending call stale. Its recovery isn't itself reviewed.
     assert_eq!(effects.load(Ordering::SeqCst), 0);
-    w.teams().nora_writes("next", "Any news?");
+    w.clock.advance(1_000);
+    w.teams().nora_writes("approval", "approve");
+    assert_eq!(
+        w.daemon
+            .sense_host()
+            .unwrap()
+            .answered_for("teams:teams:approval")
+            .as_deref(),
+        Some("teams:teams:ask"),
+        "{:?}",
+        w.texts()
+    );
     let arc = w.arc();
     let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
     let mut row = arc
-        .find_payload(sql, &["teams:teams:next#look"])
+        .find_payload(sql, &["teams:teams:approval#look"])
         .unwrap()
-        .expect("the next ordinary answer gets a second look");
+        .unwrap_or_else(|| {
+            // A decision that didn't finish the turn leaves the review to the next answer.
+            w.clock.advance(1_000);
+            w.teams().nora_writes("next", "Any news?");
+            arc.find_payload(sql, &["teams:teams:next#look"])
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing review: {:?}", w.texts()))
+        });
     let params = serde_json::from_value(row["params"].take()).unwrap();
     let keys = ouro_sense_host::host::reviewed_keys(&arc, &params).unwrap();
     assert!(keys.iter().any(|key| key == "teams:teams:fare"), "{keys:?}");

@@ -9841,7 +9841,10 @@ impl Daemon {
         }
         cfg.message = Some(Arc::new(answering));
         let lets_go = |tools| {
-            let asked = (req.reply_to.as_ref(), req.message.as_str());
+            let asked = (
+                req.reply_to.as_ref().filter(|_| hands_off(req)),
+                req.message.as_str(),
+            );
             self.letting_slow_looks_go(req, &cfg, shared, &hooks, asked, tools)
         };
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
@@ -10680,7 +10683,7 @@ impl Daemon {
         (to, asked): (Option<&ReplyTo>, &str),
         tools: Arc<dyn ToolExecutor>,
     ) -> Arc<dyn ToolExecutor> {
-        let Some(to) = to.filter(|_| hands_off(req)) else {
+        let Some(to) = to else {
             return tools;
         };
         let chat = heart::looks::Chat {
@@ -10691,7 +10694,8 @@ impl Daemon {
             asked: asked.into(),
             place: cfg.chat.clone(),
             one_waits: cfg.waiting.as_ref().is_some_and(|w| w.who.is_some()),
-            lets_go_after: cfg.waiting.as_ref().and_then(|w| w.lets_go_after),
+            // A decision made outside chat has no waiting clock, but resumes the same chat.
+            lets_go_after: Some(self.lets_go_after),
         };
         Arc::new(heart::looks::Looks::new(
             tools,
@@ -11278,7 +11282,7 @@ impl Daemon {
             &cfg,
             shared,
             &hooks,
-            (opening_reply_to.as_ref(), &brief),
+            (opening_reply_to.as_ref().filter(|_| in_chat), &brief),
             tools,
         );
         let active_tools = self.turn_tools(

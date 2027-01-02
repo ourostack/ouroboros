@@ -50,7 +50,7 @@ use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::InboundParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -957,6 +957,7 @@ struct Asked {
     wanted: Option<Wanted>,
     since_ms: u64,
     opening: Option<Opening>,
+    also: Vec<String>,
     store: Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 }
@@ -986,15 +987,23 @@ pub(crate) fn asked_by(
         wanted: message.map(Wanted::of),
         since_ms: message.map_or(0, Answering::knows_ms),
         opening,
+        also: message.map_or_else(Vec::new, |m| m.also().to_vec()),
         store: Arc::clone(store),
         tools: Arc::clone(&tools),
     };
     Arc::new(CompositeTools::new(vec![Arc::new(asked), tools]))
 }
 
+#[derive(Debug, Default)]
+struct Request {
+    words: Option<String>,
+    to: Option<Value>,
+    dated: Vec<(u64, String)>,
+}
+
 impl Asked {
     /// Keep the request's constraints even when the job summary leaves them out.
-    fn addressed(&self, call: &ToolCall) -> Result<Option<ToolCall>, String> {
+    fn addressed(&self, call: &ToolCall) -> Result<Option<(ToolCall, Request)>, String> {
         let Some(opening) = &self.opening else {
             return Ok(None);
         };
@@ -1007,23 +1016,27 @@ impl Asked {
         if named && supplied.is_some() {
             return Ok(None);
         }
-        let (words, joined_to) = request_words(
+        let mut request = request_words(
             &self.store,
             &opening.key,
+            &self.also,
             opening.continued.as_deref(),
             named,
         )?;
-        if supplied.is_none()
-            && let Some(words) = words
-        {
+        if supplied.is_some() && supplied != request.words.as_deref() {
+            request.dated.clear();
+        } else if let Some(words) = request.words.take() {
             call.input["words"] = json!(words);
         }
         if !named
-            && let Some(to) = joined_to.or_else(|| opening.to.as_ref().map(ReplyTo::arguments))
+            && let Some(to) = request
+                .to
+                .take()
+                .or_else(|| opening.to.as_ref().map(ReplyTo::arguments))
         {
             call.input["answer_to"] = to;
         }
-        Ok(Some(call))
+        Ok(Some((call, request)))
     }
 }
 
@@ -1031,17 +1044,18 @@ impl Asked {
 fn request_words(
     store: &ArcStore,
     key: &str,
+    also: &[String],
     continued: Option<&str>,
     named: bool,
-) -> Result<(Option<String>, Option<Value>), String> {
+) -> Result<Request, String> {
     let inbound = |key: &str| crate::chat_detail::inbound(store, key).map_err(|e| e.to_string());
     let Some((sense, first)) = inbound(key)? else {
         let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1 AND json_type(payload, '$.params') IS NULL";
         let direct = store.find_payload(sql, &[key]).map_err(|e| e.to_string())?;
-        return Ok((
-            direct.and_then(|p| text(&p, "message").map(str::to_owned)),
-            None,
-        ));
+        return Ok(Request {
+            words: direct.and_then(|p| text(&p, "message").map(str::to_owned)),
+            ..Request::default()
+        });
     };
     let native_topic = |p: &InboundParams| {
         p.thread_id.is_some()
@@ -1053,10 +1067,12 @@ fn request_words(
         }
         ouro_sense_host::host::reply_target(p)
     };
-    let mut messages = Vec::new();
+    let mut messages = BTreeMap::new();
+    let sequence = |key: &str| store.inbound_sequence(key).map_err(|e| e.to_string());
     let mut joined =
         ouro_sense_host::host::reviewed_keys(store, &first).map_err(|e| e.to_string())?;
     joined.extend(store.joined_to(key).map_err(|e| e.to_string())?);
+    joined.extend_from_slice(also);
     if let Some(current) = continued.filter(|c| *c != key) {
         joined.extend(store.joined_to(current).map_err(|e| e.to_string())?);
     }
@@ -1064,7 +1080,7 @@ fn request_words(
     let mut first_thread = thread(&first);
     let chat = first.conversation_id.clone();
     if !ouro_sense_host::relay::is_relay(&first.transport_meta) {
-        messages.push(first);
+        messages.insert(sequence(key)?, first);
     }
     for other in joined {
         let Some((from, next)) = inbound(&other)? else {
@@ -1098,18 +1114,34 @@ fn request_words(
                 "Several threads are open. Give `words` and the `answer_to` shown with the request you're handing off."
             }.into());
         }
-        messages.push(next);
+        messages.insert(sequence(&other)?, next);
     }
-    let words = messages
-        .into_iter()
-        .flat_map(|p| p.content_blocks)
-        .filter_map(|block| match block {
-            ouro_sense_sdk::ContentBlock::Text { text } => Some(text),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    Ok(((!words.trim().is_empty()).then_some(words), joined_to))
+    let mut dated = Vec::new();
+    for p in messages.into_values() {
+        let words = p
+            .content_blocks
+            .into_iter()
+            .filter_map(|block| match block {
+                ouro_sense_sdk::ContentBlock::Text { text } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !words.trim().is_empty() {
+            dated.push((p.sent_at, words));
+        }
+    }
+    Ok(Request {
+        words: (!dated.is_empty()).then(|| {
+            dated
+                .iter()
+                .map(|(_, s)| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }),
+        to: joined_to,
+        dated,
+    })
 }
 
 impl ToolExecutor for Asked {
@@ -1150,7 +1182,7 @@ impl ToolExecutor for Asked {
             Ok(call) => call,
             Err(error) => return ToolOutcome::error(error),
         };
-        let call = addressed.as_ref().unwrap_or(call);
+        let call = addressed.as_ref().map_or(call, |(call, _)| call);
         let done = self.tools.execute_cancellable(call, ctx, cancel);
         // A command that isn't watched makes no job, whatever it prints.
         if call.name == "shell" && call.input["wake_on"].as_str().is_none_or(str::is_empty) {
@@ -1164,6 +1196,15 @@ impl ToolExecutor for Asked {
                 job.origin.clone_from(&self.origin);
                 job.wanted.clone_from(&self.wanted);
                 job.since_ms = self.since_ms;
+                if let (Some(card), Some((_, request))) = (&mut job.on_card, &addressed)
+                    && !request.dated.is_empty()
+                    && let Some((fallback, _)) = card.asked.first().cloned()
+                {
+                    card.asked.remove(0);
+                    for (sent, words) in &request.dated {
+                        card.add(words, if *sent == 0 { fallback } else { *sent });
+                    }
+                }
                 Ok(())
             });
         }
@@ -1630,7 +1671,7 @@ fn who_asked(
     Some((sense, asked))
 }
 
-fn set_thread(asked: &mut InboundParams, id: Option<&str>) {
+pub(crate) fn set_thread(asked: &mut InboundParams, id: Option<&str>) {
     // A relay with no reply metadata otherwise falls back to the old iMessage thread.
     asked.thread_id = None;
     if let Some(id) = id {
@@ -4744,16 +4785,16 @@ mod turn_tests {
         record("approval", "east", "Yes");
         arc.join_turn("approval", "second", 1).unwrap();
         assert_eq!(
-            request_words(&arc, "first", Some("approval"), false)
+            request_words(&arc, "first", &[], Some("approval"), false)
                 .unwrap()
-                .0
+                .words
                 .as_deref(),
             Some("Compare the fares.\nDon't buy.")
         );
         record("third", "west", "Check the bus instead.");
         arc.join_turn("first", "third", 2).unwrap();
         assert!(
-            request_words(&arc, "first", Some("approval"), false)
+            request_words(&arc, "first", &[], Some("approval"), false)
                 .unwrap_err()
                 .contains("answer_to")
         );
@@ -4774,7 +4815,7 @@ mod turn_tests {
         .unwrap();
         record("person", "west", "Compare the bus.");
         arc.join_turn("news", "person", 3).unwrap();
-        let (words, to) = request_words(&arc, "news", None, false).unwrap();
+        let Request { words, to, .. } = request_words(&arc, "news", &[], None, false).unwrap();
         assert_eq!(words.as_deref(), Some("Compare the bus."));
         assert_eq!(to.unwrap()["in_reply_to"], "west");
 
@@ -4790,7 +4831,7 @@ mod turn_tests {
         )
         .unwrap();
         assert!(
-            request_words(&arc, "first#look", None, false)
+            request_words(&arc, "first#look", &[], None, false)
                 .unwrap_err()
                 .contains("answer_to")
         );
@@ -4808,7 +4849,9 @@ mod turn_tests {
             5,
         )
         .unwrap();
-        let (words, _) = request_words(&arc, "sunday#look", None, false).unwrap();
+        let words = request_words(&arc, "sunday#look", &[], None, false)
+            .unwrap()
+            .words;
         assert_eq!(
             words.as_deref(),
             Some("Check Friday.\nActually, Sunday instead.")
@@ -4844,7 +4887,7 @@ mod turn_tests {
                 )
                 .unwrap();
             }
-            let (_, to) = request_words(&arc, &look, None, false).unwrap();
+            let to = request_words(&arc, &look, &[], None, false).unwrap().to;
             assert_eq!(to.unwrap()["in_reply_to"], expected);
         }
     }
@@ -4877,7 +4920,11 @@ mod turn_tests {
             .unwrap();
         }
         arc.join_turn("news", "question", 2).unwrap();
-        let (words, override_to) = request_words(&arc, "news", None, false).unwrap();
+        let Request {
+            words,
+            to: override_to,
+            ..
+        } = request_words(&arc, "news", &[], None, false).unwrap();
         assert_eq!(words.as_deref(), Some("Check the fare."));
         assert_eq!(override_to, None);
     }

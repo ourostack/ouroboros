@@ -1921,7 +1921,12 @@ impl DaemonTools {
                 sense,
                 conversation_id,
             );
-            let mut asked = asked.or_else(|| host.person_in(sense, conversation_id));
+            let mut asked = asked.or_else(|| {
+                // The last sender identifies the chat, not the thread this job should answer.
+                let mut person = host.person_in(sense, conversation_id)?;
+                crate::heart::hand_off::set_thread(&mut person, None);
+                Some(person)
+            });
             if of_job && asked.is_none() {
                 return Err(nobody_to_tell(sense, conversation_id));
             }
