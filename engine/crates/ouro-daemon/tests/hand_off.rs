@@ -7480,8 +7480,11 @@ fn a_first_look_is_offered_only_to_work_that_has_none() {
         guest.friend_id = Some("friend-nora".into());
         w.daemon.run_turn_arc(&guest, w.model.clone()).unwrap();
     }
+    let mut agent = text_from_nora("a2a", Trust::Family, "How long is the ferry?");
+    agent.friend_id = Some("friend-nora".into());
+    w.daemon.run_turn_arc(&agent, w.model.clone()).unwrap();
     let requests = w.model.requests();
-    assert!(requests.len() >= 6, "job, look, wake, chats and call");
+    assert!(requests.len() >= 7, "job, look, wake, chats and call");
     for request in requests {
         let told = format!("{request:?}");
         assert!(!told.contains("first_look"), "{told}");
@@ -7492,6 +7495,47 @@ fn a_first_look_is_offered_only_to_work_that_has_none() {
     let newest = w.model.requests().pop().unwrap();
     let tool = newest.tools.iter().find(|t| t.name == "first_look");
     assert!(tool.is_some_and(|t| !t.defer_loading), "loaded, not hidden");
+}
+
+#[test]
+fn a_turn_somebody_waits_for_has_no_first_look_even_after_a_yes() {
+    for (sense, offered) in [
+        ("a2a", false),
+        ("mcp", false),
+        ("voice_pstn", false),
+        ("mail", true),
+        ("cli", true),
+    ] {
+        let w = world_with_tool(
+            model(|_, request| {
+                Ok(if has_result(request) {
+                    say("Filed.")
+                } else {
+                    call("step", "synthetic_step", json!({}))
+                })
+            }),
+            Some(Arc::new(Step(Arc::default()))),
+        );
+        let asked = text_from_nora(sense, Trust::Family, "File the next step.");
+        w.daemon.run_turn_arc(&asked, w.model.clone()).unwrap();
+        let approvals = w.daemon.approvals_snapshot().unwrap();
+        let approval = &approvals["approvals"][0];
+        let answer = ouro_core::policy::ApprovalAnswer {
+            checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+            digest: approval["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        // The yes comes from somewhere else, so it doesn't say which sense the turn is in.
+        let lane = ouro_mind::LaneName::Outward;
+        let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+        w.daemon
+            .decide_approval_arc(&answer, None, lane, model)
+            .unwrap();
+        let has = |r: &ModelRequest| r.tools.iter().any(|t| t.name == "first_look");
+        let had: Vec<bool> = w.model.requests().iter().map(has).collect();
+        assert_eq!(had, [offered; 2], "{sense}, before and after the yes");
+    }
 }
 
 #[cfg(unix)]
