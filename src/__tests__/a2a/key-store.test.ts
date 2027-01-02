@@ -2,7 +2,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { localSecretPlatform, type LocalSecretDeps, type MachineIdentitySource } from "../../repertoire/local-secret-store"
+import { localSecretPlatform, openLocalSecretStore, type LocalSecretDeps, type MachineIdentitySource } from "../../repertoire/local-secret-store"
 
 vi.unmock("../../a2a/key-store")
 import { a2aKeySlot, a2aKeySlotAt } from "../../a2a/key-store"
@@ -166,7 +166,8 @@ describe("a2aKeySlot", () => {
 
   it.each([
     ["nobody answers", { status: null, error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }) }, "did not respond"],
-    ["somebody presses Cancel", { status: 128, stderr: "security: SecKeychainItemCopyContent: User canceled the operation." }, "somebody pressed Cancel or Deny when macOS asked about the keychain. Blocked by the person at this Mac. Fix: if the login keychain is locked, unlock it"],
+    ["somebody presses Cancel", { status: 128, stderr: "security: SecKeychainItemCopyContent: User canceled the operation." }, "somebody pressed Cancel or Deny when macOS asked about the keychain: security: SecKeychainItemCopyContent: User canceled the operation. Blocked by the person at this Mac. Fix: if the login keychain is locked, unlock it"],
+    ["macOS cancels without a reason", { status: 128 }, "somebody pressed Cancel or Deny when macOS asked about the keychain: exit 128. Blocked by the person at this Mac"],
     ["macOS refuses without a reason", { status: 51 }, "macOS refused access to the keychain: exit 51. Blocked by macOS"],
     ["somebody types the wrong password", { status: 51, stderr: "security: SecKeychainItemCopyContent: The user name or passphrase you entered is not correct." }, "macOS refused access to the keychain: security: SecKeychainItemCopyContent: The user name or passphrase you entered is not correct. Blocked by macOS: the password was wrong, or this item doesn't allow it. Fix: if the login keychain is locked, unlock it"],
   ] as [string, Ran, string][])("doesn't ask anyone to unlock a keychain when there is a copy, and asks only once when there is none and %s", (_how, unanswered, says) => {
@@ -192,6 +193,30 @@ describe("a2aKeySlot", () => {
     expect(ran(() => slot.add(SEED))).toEqual(refused)
     locked = false
     expect(ran(() => slot.read({ haveCopy: true }))).toEqual({ asked: true, said: SEED })
+  })
+
+  it.each(["read", "save", "remove"] as const)("keeps macOS's cancellation reason during a %s", (operation) => {
+    let canceled = false
+    const reason = "security: SecKeychainItemCopyContent: User canceled the operation."
+    const { spawnSync } = tool((args) => {
+      if (args[0] === "-l") return { status: 0, stdout: "open" }
+      if (args[0] === "default-keychain" || !canceled) return { status: 0, stdout: SEED }
+      return { status: 128, stderr: reason }
+    })
+    const deps = { platform: "darwin" as const, spawnSync }
+    const slot = a2aKeySlot("default", deps)
+    slot.read()
+    canceled = true
+    const work = operation === "read" ? () => slot.read()
+      : operation === "save" ? () => slot.add(SEED)
+        : () => openLocalSecretStore("macos-keychain", deps).remove({
+          service: "bot.ouro.a2a", account: "default", id: "cancel-test", noun: "A2A signing key",
+          label: "Disposable cancellation test", resealFix: "", noIdentityFix: "",
+        })
+    expect(work).toThrow(reason)
+    expect(work).toThrow("Blocked by the person at this Mac")
+    canceled = false
+    slot.read()
   })
 
   it("uses a Linux Secret Service that answers, with the key on standard input", () => {

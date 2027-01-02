@@ -107,7 +107,7 @@ const KEYCHAIN_REFUSALS = [
   { says: /operation not permitted|unable to obtain authorization|SecKeychainSearchCreateFromAttributes: One or more parameters/i, because: "Blocked by the sandbox this command runs in: it closes the keychain. Fix: run it in a terminal, or from the owner's own chat with the agent." },
   { says: new RegExp(`^${LOCKED}$`), because: "Blocked by macOS: it needs its password first. Fix: unlock it in Keychain Access, then try again." },
   { says: /^the keychain's lock status could not be checked/, because: "Blocked by macOS: reading it could leave a password dialog behind. Fix: unlock the login keychain in Keychain Access, then try again." },
-  { says: new RegExp(`^${CANCELED}$`), because: "Blocked by the person at this Mac. Fix: if the login keychain is locked, unlock it in Keychain Access, then try again and choose Allow if macOS asks." },
+  { says: new RegExp(`^${CANCELED}(?::|$)`), because: "Blocked by the person at this Mac. Fix: if the login keychain is locked, unlock it in Keychain Access, then try again and choose Allow if macOS asks." },
   { says: new RegExp(`^${NOT_AUTHORIZED}`), because: "Blocked by macOS: the password was wrong, or this item doesn't allow it. Fix: if the login keychain is locked, unlock it in Keychain Access. If it is open, allow `security` under the item's Access Control there. Then try again." },
   { says: /user interaction is not allowed/i, because: "Blocked by macOS: the login keychain is locked, or this process is outside the person's login session (as over ssh). Fix: run it in a terminal on this Mac while its owner is logged in." },
 ]
@@ -190,7 +190,7 @@ function security(deps: LocalSecretDeps, args: string[], haveCopy: boolean, inpu
   if (ran.timedOut || ran.status === SECURITY_CANCELED || ran.status === SECURITY_AUTH_FAILED) keychainRefused = true
   // Only success shows it is open: a locked keychain still says that an item isn't there.
   else if (ran.status === 0) keychainRefused = false
-  if (ran.status === SECURITY_CANCELED) return { ...ran, detail: CANCELED }
+  if (ran.status === SECURITY_CANCELED) return { ...ran, detail: `${CANCELED}: ${ran.detail || "exit 128"}` }
   if (ran.status === SECURITY_AUTH_FAILED) return { ...ran, detail: `${NOT_AUTHORIZED}: ${ran.detail || "exit 51"}` }
   return ran
 }
