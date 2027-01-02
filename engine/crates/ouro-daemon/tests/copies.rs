@@ -9270,6 +9270,12 @@ fn conversation_follows_the_guest_back_and_forth_without_copying_private_context
 fn conversation_is_still_there_in_the_closing_reread_and_what_that_says_is_shared() {
     let mut w = World::new();
     w.rereads = Some("one more thing");
+    // An acquaintance's turn has no reread.
+    for machine in ["mini", "studio"] {
+        let asker = w.root(machine).join("friends/asker.json");
+        let known = std::fs::read_to_string(&asker).unwrap();
+        std::fs::write(&asker, known.replace("acquaintance", "friend")).unwrap();
+    }
     let (a, b) = (w.start("mini"), w.start("studio"));
     let (here, there) = (w.teams_on(&a), w.teams_on(&b));
     let personal = |tenant: &str| json!({"conversation_type":"personal","tenant_id":tenant});
