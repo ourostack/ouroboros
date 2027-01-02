@@ -1527,6 +1527,8 @@ pub struct Daemon {
     messages_home: Option<PathBuf>,
     /// How long a chat's turn that has said nothing yet waits for its reads.
     looks_soon: std::time::Duration,
+    /// How long one more read is waited for once that is used up, or once they write again.
+    looks_quick: std::time::Duration,
     /// Whether a [`BackgroundScheduler`] of this process wakes its sessions.
     wakes: Arc<AtomicBool>,
     commands_apart: Arc<CommandsApart>,
@@ -3306,6 +3308,7 @@ impl Daemon {
             custom_tools: None,
             extra_tools: Vec::new(),
             looks_soon: heart::looks::SOON,
+            looks_quick: heart::looks::QUICK,
             commands_apart: Arc::new(CommandsApart::new(leaving.clone(), stopping.clone())),
             messages_home: ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")),
             wakes: Arc::default(),
@@ -3459,6 +3462,12 @@ impl Daemon {
     /// holds one on purpose.
     pub fn with_looks_waited_for(mut self, soon: std::time::Duration) -> Self {
         self.looks_soon = soon;
+        self
+    }
+
+    /// Waits this long for each read after that, or once they write again.
+    pub fn with_quick_looks_waited_for(mut self, quick: std::time::Duration) -> Self {
+        self.looks_quick = quick;
         self
     }
 
@@ -9898,7 +9907,7 @@ impl Daemon {
             Arc::clone(&self.redactor),
             Arc::clone(hooks),
             Arc::clone(&self.clock),
-            self.looks_soon,
+            (self.looks_soon, self.looks_quick),
         ))
     }
 
