@@ -300,6 +300,7 @@ fn stored_task(id: &str, schedule: &str, last_run: Option<&str>, next: &str) -> 
         trust: Some("family".into()),
         machine_id: None,
         peer_warnings: Default::default(),
+        cut_off_sessions: Default::default(),
     }
 }
 

@@ -1393,6 +1393,89 @@ mod sends {
         assert_eq!(heard.0.lock().unwrap().last().unwrap(), "guest-05");
     }
 
+    #[test]
+    fn the_chat_itself_says_whether_a_send_in_doubt_arrived() {
+        let asked = "teams:requester";
+        // Whether it arrived before the power went, what is sent now, and what is told.
+        for (arrived, now, trust, told) in [
+            (
+                true,
+                "Shuttle at four",
+                Trust::Family,
+                "this same message is there",
+            ),
+            (
+                true,
+                "The shuttle is at 4",
+                Trust::Family,
+                r#"["Shuttle at four"]"#,
+            ),
+            (
+                true,
+                "The shuttle is at 4",
+                Trust::Friend,
+                "not in these words",
+            ),
+            (
+                false,
+                "Shuttle at four",
+                Trust::Family,
+                "it shows nothing from you",
+            ),
+        ] {
+            let w = World::new();
+            let (a, b) = (w.start("mini"), w.start("studio"));
+            exchange(&w, &a, &b);
+            let send = |c: &Copy, trust, text: &str| {
+                let input = json!({"sense": "imessage", "conversation_id": "person", "text": text});
+                send_for(c, (asked, trust), &input, &CancelToken::new())
+            };
+            send(&a, Trust::Family, "Shuttle at four").unwrap();
+            drop(a);
+            if !arrived {
+                w.chat.lock().unwrap().clear();
+            }
+            w.pass(5 * MINUTE, &[&b]);
+            let said = send(&b, trust, now).unwrap_err();
+            assert!(said.contains(told), "{now}: {said}");
+            assert!(!said.contains("Look in the chat"), "{said}");
+            let quoted = said.contains("Shuttle at four");
+            assert_eq!(quoted, told.contains("Shuttle at four"), "{said}");
+            // It is only told, once: the same call again sends.
+            let before = w.chat.lock().unwrap().len();
+            send(&b, trust, now).unwrap();
+            assert_eq!(w.chat.lock().unwrap().len(), before + 1);
+        }
+    }
+
+    #[test]
+    fn the_task_that_tells_of_an_interruption_is_shown_what_others_sent_from_the_chats_it_cut_off()
+    {
+        let (w, a, b, _heard, _senses) = guests(World::new());
+        send_from(&b, "imessage:requester", "guest-04", "Shuttle at four").unwrap();
+        send_from(&b, "imessage:elsewhere", "guest-09", "Bring a coat").unwrap();
+        exchange(&w, &a, &b);
+        let id = "daemon-interruption-1".to_string();
+        let now = w.clock.now_ms();
+        let mut task = (a.store).wake_task(id, "Down".into(), "It was down".into(), "family", now);
+        // As it is saved, so it is there after another restart too.
+        task.cut_off_sessions = vec!["imessage:requester".into()];
+        a.store.create_scheduled_task(&task).unwrap();
+        let shown = |session: &str, trust| context(&a, session, "asker", trust, false);
+        let told = shown("scheduled:daemon-interruption-1", Trust::Family);
+        assert!(
+            told.contains("Sent from imessage:requester, which the interruption cut off, by your"),
+            "{told}"
+        );
+        assert!(
+            told.contains("teams guest-04: sent, with a receipt"),
+            "{told}"
+        );
+        assert!(!told.contains("guest-09"), "{told}");
+        let other = shown("scheduled:something-else", Trust::Family);
+        assert!(!other.contains("guest-04"), "{other}");
+    }
+
     /// Leaves a note on the remote from `machine`, written at `at_ms`, that no copy can read.
     fn unreadable_note(w: &World, machine: &str, at_ms: u64) {
         let remote = w.notes_remote();

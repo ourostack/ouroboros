@@ -7481,6 +7481,10 @@ impl Daemon {
         if let Some(text) = sends.and_then(|copies| copies.sends_from(&sessions)) {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
+        let own = arc_ref.filter(|_| !req.trust.is_guest());
+        if let Some(text) = own.and_then(|arc| self.sends_from_cut_off(arc, sessions[1])) {
+            push_line(&mut evidence, &self.redactor.redact(&text));
+        }
         if let Some(arc) = arc_ref {
             let session = self.canonical_session(&req.session);
             let view = self.view(req, arc, &session).for_board(req);

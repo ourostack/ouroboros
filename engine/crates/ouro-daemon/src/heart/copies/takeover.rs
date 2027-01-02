@@ -460,10 +460,9 @@ mod tests {
         clock.advance(SILENT);
         beats(1);
         let told = |from: &str, guest: bool| {
-            let (_, told) = here
-                .sent_elsewhere(from, guest, "teams", "guest-01", "Bins out")
-                .unwrap();
-            told
+            here.sent_elsewhere(from, guest, "teams", "guest-01", "Bins out")
+                .unwrap()
+                .instead("Bins out", None, guest)
         };
         assert!(told(chat, false).contains("leave it to that copy"));
         let mut req = request(chat, &key);

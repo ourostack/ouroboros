@@ -972,6 +972,10 @@ pub struct ScheduledTask {
     /// These travel with the task so a copy taking it over can check it before running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_warnings: Option<PeerDoctorWake>,
+    /// For the task that tells of a daemon interruption, the sessions whose turns it cut off. Its
+    /// turn is shown what other copies sent from there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut_off_sessions: Vec<String>,
 }
 
 /// How a task's trust is saved. An older build runs a one-shot task as Family when it doesn't know
@@ -1134,6 +1138,7 @@ impl ArcStore {
             trust: Some(trust.into()),
             machine_id: self.machine(),
             peer_warnings: None,
+            cut_off_sessions: Vec::new(),
         }
     }
 
@@ -2288,6 +2293,7 @@ mod tests {
             trust: Some("family".into()),
             machine_id: None,
             peer_warnings: Default::default(),
+            cut_off_sessions: Default::default(),
         };
         store.create_scheduled_task(&one_shot).unwrap();
 
@@ -2310,6 +2316,7 @@ mod tests {
             trust: Some("friend".into()),
             machine_id: None,
             peer_warnings: Default::default(),
+            cut_off_sessions: Default::default(),
         };
         store.create_scheduled_task(&recurring).unwrap();
 
@@ -2424,6 +2431,7 @@ mod tests {
             trust: None,
             machine_id: None,
             peer_warnings: Default::default(),
+            cut_off_sessions: Default::default(),
         };
         store.create_scheduled_task(&task("rem-1", true)).unwrap();
 

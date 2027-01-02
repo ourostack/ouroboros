@@ -166,6 +166,7 @@ impl World {
             trust: Some("friend".into()),
             machine_id: None,
             peer_warnings: Default::default(),
+            cut_off_sessions: Default::default(),
         };
         self.store.create_scheduled_task(&task).unwrap();
     }

@@ -226,6 +226,7 @@ fn reminder(id: &str, at_ms: u64) -> ScheduledTask {
         trust: Some("family".into()),
         machine_id: None,
         peer_warnings: Default::default(),
+        cut_off_sessions: Default::default(),
     }
 }
 
