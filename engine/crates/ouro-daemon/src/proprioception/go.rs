@@ -6,7 +6,7 @@
 //! agent's own reading. Whose yes counts for what is the agent's to judge.
 //!
 //! A go said in a chat that is held back from whoever reads the turn isn't told there at all: the
-//! card's line has its words too.
+//! card's line has its words too. Neither is one that no message here can be found for.
 
 use crate::heart::untold;
 use crate::local_time;
@@ -73,7 +73,7 @@ impl Go {
         }
     }
 
-    /// What the journal here says of it, or `None` when it rests on a chat held back here.
+    /// What the journal here says of it, or `None` when it may rest on a chat held back here.
     fn check(
         &self,
         arc: &ArcStore,
@@ -89,9 +89,11 @@ impl Go {
         let found: Vec<_> = (found.into_iter())
             .filter(|m| m.kind == MomentKind::Received || m.kind == MomentKind::Handed)
             .collect();
-        let kept = found.iter().any(|m| !shown.moment(arc, m));
+        // While a chat is held back here, a go nobody can place may come from it.
+        let placed =
+            shown.every_chat() || !found.is_empty() && found.iter().all(|m| shown.moment(arc, m));
         if self.words.trim().is_empty() {
-            return Ok((!kept).then(|| format!("it quotes nobody, {OWN}")));
+            return Ok(placed.then(|| format!("it quotes nobody, {OWN}")));
         }
         let mut people = BundleFriends::new(root).records();
         let lead = plain(&self.lead);
@@ -100,17 +102,19 @@ impl Go {
         let whole = people.iter().filter(|f| is_in(&f.name, &lead));
         let whole: Vec<String> = whole.map(|f| plain(first_name(f))).collect();
         people.retain(|f| is_in(&f.name, &lead) || !whole.contains(&plain(first_name(f))));
-        let (mut named, mut newest, mut kept) = (None, None, kept);
+        let (mut named, mut newest, mut kept) = (None, None, false);
         for person in &people {
             let found = self.said_by(person, id, arc, shown)?;
             kept |= found.kept;
             named = later(named, found.named.map(|said| (person, said)));
             newest = later(newest, found.newest.map(|said| (person, said)));
         }
-        // The message it means decides. When that isn't found, any chat held back that it may come
-        // from does.
         let meant = if id.is_some() { &named } else { &newest };
-        if meant.as_ref().map_or(kept, |(_, said)| said.kept) {
+        let may_show = match meant {
+            Some((_, said)) => !said.kept,
+            None => placed && !kept,
+        };
+        if !may_show {
             return Ok(None);
         }
         if let Some((person, said)) = named {
@@ -511,6 +515,11 @@ mod tests {
             "Nora: \"book the cake\"",
             "Nora, message 1: \"cake, yes\"",
             "Nora, message 1, wants a cake",
+            // Nothing says which message these mean.
+            "Ms Vale: \"book the big cake\"",
+            "Nora: \"cake, yes\"",
+            "Nora wants a cake",
+            "Nora, message 99: \"cake, yes\"",
             "Nora, message 3: \"do the menu\"",
         ] {
             let body = format!("**Go:** {go}. Covers: menu\n\n{STEPS}");
