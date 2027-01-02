@@ -70,15 +70,30 @@ describe("what the merge queue tests of the engine", () => {
     if (alreadyOnMain) git(origin, "branch", "-f", "main", shas[alreadyOnMain - 1])
     git(dir, "clone", "-q", "--depth=2", "--branch=queue", `file://${origin}`, checkout)
     git(checkout, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*") // as actions/checkout sets it
-    const { engine, same } = outputs(
+    const base = shas[files.length - [entries.at(-1)!].flat().length - 1]!
+    const { engine, same, at_once } = outputs(
       runStep(workflow, "Detect engine changes", {
         EVENT_NAME: "merge_group",
-        MG_BASE_SHA: shas[files.length - [entries.at(-1)!].flat().length - 1]!,
+        MG_BASE_SHA: base,
         MG_BASE_REF: "refs/heads/main",
         MG_HEAD_SHA: shas.at(-1)!,
         WATCH_PATTERN: "^engine/",
       }),
     )
+    if (workflow === "rust-v2.yml") {
+      // A job that starts at once has a checkout of its own, one commit deep. It tests exactly when `changes` leaves it to these jobs.
+      const atOnce = (BASE: string): string => {
+        rmSync(checkout, { recursive: true, force: true })
+        git(dir, "clone", "-q", "--depth=1", "--branch=queue", `file://${origin}`, checkout)
+        git(checkout, "update-ref", "-d", "refs/remotes/origin/queue")
+        git(checkout, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+        const own = outputs(runStep(workflow, "See whether the engine changed", { BASE, WATCH_PATTERN: "^engine/" }))
+        expect(git(checkout, "for-each-ref", "refs/remotes/origin/main")).toBe("")
+        return own.engine!
+      }
+      expect(atOnce(base)).toBe(String(at_once === "true"))
+      for (const unknown of ["", "0".repeat(40)]) expect(atOnce(unknown)).toBe("true")
+    }
     return { engine, same: same?.split(" ").map((sha) => files[shas.indexOf(sha)]) }
   }
 
@@ -118,6 +133,27 @@ describe("what the merge queue tests of the engine", () => {
   it("leaves no origin/main in rust-v2-sim's checkout, which the engine's build would read", () => {
     expect(detect("rust-v2-sim.yml", ["engine/a.rs"]).engine).toBe("true")
     expect(git(checkout, "branch", "-r", "--list", "origin/main")).toBe("")
+  })
+})
+
+describe("the engine tests that start at once in the merge queue", () => {
+  const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2.yml"), "utf8")
+  const jobOf = (name: string) => workflow.split(`\n  ${name}:\n`)[1]!.split(/\n {2}[a-z]/)[0]!
+
+  it.each(["rust", "install", "windows-clippy", "audit"])("%s has a twin that waits for no job and runs the same steps", (name) => {
+    expect(jobOf(name)).toContain("\n    if: needs.changes.outputs.engine == 'true' && needs.changes.outputs.at_once != 'true'\n")
+    const twin = `\n${jobOf(`${name}-at-once`)}\n`
+    expect(twin).not.toMatch(/^ {4}needs:/m)
+    expect(twin).toContain("\n    if: github.event_name == 'merge_group'\n")
+    expect(twin).toContain(`\n    steps: *${name}-steps\n`)
+  })
+
+  it.each(["rust", "install", "windows-clippy", "audit"])("every later step of %s asks whether it's needed", (name) => {
+    const steps = jobOf(name).split(/^(?= {6}- )/m).slice(1)
+    const mine = steps.findIndex((step) => /^ {6}- [&*]mine\b/.test(step))
+    expect(steps.slice(0, mine).every((step) => /^ {6}- (?:[&*]checkout|name: Checkout)\b/.test(step))).toBe(true)
+    expect(steps.length).toBeGreaterThan(mine + 1)
+    for (const step of steps.slice(mine + 1)) expect(step).toMatch(/^ {8}if: steps\.mine\.outputs\.engine != 'false'( && .+)?$/m)
   })
 })
 
@@ -264,6 +300,10 @@ describe("the slices of the engine's tests", () => {
     return found[1]!
   }
 
+  // Without the part about a job that started at once.
+  const conditionOf = (step: string): string =>
+    match(new RegExp(`\\n {6}- name: ${step}\\n {8}if: steps\\.mine\\.outputs\\.engine != 'false' && (.*)\\n`))
+
   const slicesOf = (os: string): number => {
     const count = match(/\n {6}SLICES: \$\{\{ (.*) \}\}\n/).replaceAll("matrix.os", JSON.stringify(os)).replaceAll("==", "===")
     return new Function(`return ${count}`)() as number
@@ -296,7 +336,7 @@ describe("the slices of the engine's tests", () => {
     ["Concurrent database opening with native locks and no disk syncs", [1], [1], [7]],
     ["The turn loop and the model clients build without SQLite", [1], [], []],
   ])("run %s where they should", (step, ...where) => {
-    const condition = match(new RegExp(`\\n {6}- name: ${step}\\n {8}if: (.*)\\n`)).replaceAll("==", "===").replaceAll("!=", "!==")
+    const condition = conditionOf(step).replaceAll("==", "===").replaceAll("!=", "!==")
     const runs = new Function("matrix", `return ${condition}`) as (matrix: { os: string; slice: number }) => boolean
     const found = ["ubuntu-latest", "macos-latest", "windows-latest"].map((os) =>
       Array.from({ length: slicesOf(os) }, (_, at) => at + 1).filter((slice) => runs({ os, slice })))
@@ -305,10 +345,9 @@ describe("the slices of the engine's tests", () => {
 
   // That test has a target folder of its own, which only the job that runs it fills.
   it("save main's cache from the one that opens databases at once", () => {
-    const condition = (step: string) => match(new RegExp(`\\n {6}- name: ${step}\\n {8}if: (.*)\\n`))
-    const slice = condition("Concurrent database opening with native locks and no disk syncs")
+    const slice = conditionOf("Concurrent database opening with native locks and no disk syncs")
     for (const step of ["Leave out of the cache what no run can use", "Save main's cargo cache"]) {
-      expect(condition(step)).toBe(`github.ref == 'refs/heads/main' && ${slice} && steps.cargo.outputs.cache-hit != 'true'`)
+      expect(conditionOf(step)).toBe(`github.ref == 'refs/heads/main' && ${slice} && steps.cargo.outputs.cache-hit != 'true'`)
     }
   })
 
@@ -322,8 +361,14 @@ describe("the closing job of rust-v2.yml", () => {
   const text = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2.yml"), "utf8")
   const gate = text.slice(text.indexOf("\n  failed:\n"))
 
-  const holds = (expression: string, changes: string, engine: string, results: string[], event = "merge_group"): boolean => {
+  const twins = ["rust-at-once", "windows-clippy-at-once", "install-at-once", "audit-at-once"]
+  const condition = /\n    if: >-\n((?: {6}.*\n)+)/.exec(gate)![1]!
+
+  // `atOnce` has the results of the jobs that started at once, when `changes` left the tests to them.
+  const holds = (expression: string, changes: string, engine: string, results: string[], event = "merge_group", atOnce?: string[]): boolean => {
     const values: Record<string, string> = { "changes.result": changes, "changes.outputs.engine": engine, "github.event_name": event }
+    values["changes.outputs.at_once"] = atOnce ? "true" : ""
+    twins.forEach((job, at) => (values[`${job}.result`] = atOnce?.[at] ?? "success"))
     tests.forEach((job, at) => (values[`${job}.result`] = results[at]!))
     return new Function(`return ${expression
       .replace(/(?:needs|jobs)\['([\w-]+)'\]/g, (_, job: string) => `needs.${job}`)
@@ -334,7 +379,7 @@ describe("the closing job of rust-v2.yml", () => {
 
   // Whether the job runs and, if it does, whether its step passes. GitHub counts a skipped job as a pass.
   const report = (changes: string, engine: string, results: string[], event = "merge_group"): "skipped" | "passes" | "fails" => {
-    const runs = holds(/\n    if: >-\n((?: {6}.*\n)+)/.exec(gate)![1]!, changes, engine, results, event)
+    const runs = holds(condition, changes, engine, results, event)
     // What a pull request's `rust-v2` goes by has to say the same.
     const passed = /\n      passed:\n(?:.*\n){2} +\$\{\{([^}]+)\}\}/.exec(text)?.[1]
     if (event === "pull_request") return holds(passed!, changes, engine, results, event) ? "passes" : "fails"
@@ -384,6 +429,22 @@ describe("the closing job of rust-v2.yml", () => {
     }
   })
 
+  it("goes by the jobs that started at once exactly when `changes` leaves the tests to them", () => {
+    const passed = twins.map(() => "success")
+    expect(holds(condition, "success", "true", all("skipped"), "merge_group", passed)).toBe(false)
+    for (const bad of ["failure", "cancelled", "skipped"]) {
+      expect(holds(condition, bad, "true", all("skipped"), "merge_group", passed)).toBe(true)
+      twins.forEach((_, at) => expect(holds(condition, "success", "true", all("success"), "merge_group", passed.with(at, bad))).toBe(true))
+    }
+    // Otherwise they may have passed without testing anything.
+    expect(holds(condition, "success", "true", all("skipped"))).toBe(true)
+  })
+
+  // GitHub reads a job that isn't listed as empty.
+  it("waits for every job it goes by", () => {
+    expect(/\n    needs: \[(.+)\]\n/.exec(gate)![1]!.split(", ").sort()).toEqual(["changes", ...tests, ...twins].sort())
+  })
+
   it("has a plain name, because GitHub reports a skipped job's name unevaluated", () => {
     expect(/\n    name: (.+)\n/.exec(gate)![1]).toBe("rust-v2 failed")
   })
@@ -399,7 +460,8 @@ describe("the job that waits for Linux and Windows in the merge queue", () => {
       const jobs = answer.split(", ").map((job) => {
         const [name, conclusion] = job.split(": ")
         const link = name!.startsWith("posted ") ? "https://github.com/o/r/runs/2" : "https://github.com/o/r/actions/runs/1/job/2"
-        return { name: name!.replace("posted ", ""), conclusion: conclusion === "going" ? null : conclusion, html_url: link }
+        const steps = [{ name: "Nothing to test", conclusion: name!.endsWith(" without tests") ? "success" : "skipped" }]
+        return { name: name!.replace("posted ", "").replace(" without tests", ""), steps, conclusion: conclusion === "going" ? null : conclusion, html_url: link }
       })
       const own = { name: "rust-v2 on Linux and Windows", conclusion: null, html_url: "https://github.com/o/r/actions/runs/1/job/1" }
       writeFileSync(join(dir, `answer-${at + 1}`), answer === "refused" ? "" : JSON.stringify({ jobs: [own, ...jobs] }))
@@ -423,6 +485,8 @@ exec jq -r "$2" "${dir}/answer-$n"
   it.each<[string, string[], string, number]>([
     ["passes only once GitHub has worked out that everything did", ["changes: success, slice 1: success, slice 2: going", "changes: success, slice 1: success, slice 2: success", "slice 1: success, rust-v2 failed: skipped"], "success", 3],
     ["passes when there was nothing to test", ["changes: success, rust: skipped, rust-v2 failed: skipped"], "success", 1],
+    ["passes once there's nothing to test, whoever still waits for a machine", ["rust-v2 changes: going, slice 1: going", "rust-v2 changes without tests: success, slice 1: going, rust-v2 failed: going"], "success", 2],
+    ["waits for the tests when there are some", ["rust-v2 changes: success, slice 1: going", "rust-v2 changes: success, slice 1: failure"], "failure", 2],
     ["fails at the first failure, while others go on", ["changes: success, slice 1: failure, slice 2: going"], "failure", 1],
     ["fails for one that was cancelled", ["slice 1: cancelled, rust-v2 failed: going"], "failure", 1],
     ["never passes beside a failure", ["slice 1: timed_out, rust-v2 failed: skipped"], "failure", 1],
