@@ -5947,6 +5947,8 @@ mod tests {
         std::fs::write(&program, "#!/bin/sh\necho ran\nexec sleep 60\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let plist = json!({"ProgramArguments": [program, "up", "--bundle", root]}).to_string();
+        // What it holds is the fake `plutil`'s to say, but it's only asked about one that is there.
+        std::fs::write(dir.path().join("bot.ouro.v2.keeper.plist"), "").unwrap();
         let label = format!("{}.test-{}", launchd::UPDATE_JOB, std::process::id());
         let both_looked = std::sync::Barrier::new(2);
         let launchctl = |program: &str, args: &[&str]| {
