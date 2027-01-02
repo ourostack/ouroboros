@@ -35,8 +35,8 @@ pub use ouro_sense_host::media::{MediaPolicy, brings_files};
 pub use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{HELD_BACK, Handed, IN_DOUBT, IN_DOUBT_AGAIN, LEFT_OUT_AGAIN};
 use ouro_sense_host::runner::{
-    ApprovalDecision, ApprovalPrompt, FrictionNote, Hears, NewerMessage, Omission, OmissionBatcher, ReplyTo,
-    ResumeReply, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner, Unplaced, Wrote,
+    ApprovalDecision, ApprovalPrompt, FrictionNote, Hears, NewerMessage, Omission, OmissionBatcher,
+    ReplyTo, ResumeReply, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner, Unplaced, Wrote,
 };
 pub use ouro_sense_host::transcribe::{Transcriber, Whisper};
 #[cfg(any(unix, windows))]
@@ -1211,6 +1211,7 @@ fn newest(since: &[NewerMessage]) -> String {
     for w in since.iter().rev() {
         // Hidden first: what a cut leaves of a link's key can be too short to know.
         let whole = ouro_core::redact::hide_link_keys(w.text.trim());
+        // told: the lines below say which messages and words aren't shown.
         let text: String = whole.chars().take(left).collect();
         if text.is_empty() {
             break;

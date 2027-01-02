@@ -1523,7 +1523,21 @@ fn a_send_names_who_is_in_the_chat_it_went_to() {
     world.model.wait_until_held();
     let handed = world.send_message_text("cli:owner", "trip", "The train is at noon.");
     assert!(handed.contains(r#""handed":true"#), "{handed}");
-    assert!(handed.contains(&format!(r#""people":{named}"#)), "{handed}");
+    // The synthetic final answer previews only the start of the complete tool result.
+    assert!(
+        world.model.requests.lock().unwrap().iter().any(|request| {
+            request
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .any(|block| {
+                    matches!(block, Block::ToolResult { content, is_error: false, .. }
+                    if content.contains(r#""handed":true"#)
+                        && content.contains(&format!(r#""people":{named}"#)))
+                })
+        }),
+        "{handed}"
+    );
     world.model.release();
     assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
 

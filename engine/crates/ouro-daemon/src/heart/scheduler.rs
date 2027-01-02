@@ -1719,7 +1719,6 @@ impl BackgroundScheduler {
                     self.daemon.end_unwanted_commands(&arc);
                     (cares_moved, cares_error) =
                         super::cares::move_to_page(&arc, root, &format_iso8601_utc(now_ms));
-                    self.check_waits(&arc);
                     let held = self.daemon.held_messages();
                     if let Err(error) = held.report_unanswered(&arc, root, now_ms) {
                         let name = "returned_messages_not_checked";

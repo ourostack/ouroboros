@@ -30,8 +30,9 @@ use crate::outage_replay::{Booking, Look, Replays};
 use crate::outside;
 use crate::relay::{self, HELD_BACK, HELD_END, HELD_TOLD, Handed, Relayed};
 use crate::runner::{
-    ApprovalDecision, ApprovalPrompt, FrictionNote, Hears, NewerMessage, Omission, ReplyTo, ResumeReply,
-    TurnReply, TurnRequest, TurnRunner, Unplaced, Wrote, is_already_claimed_approval_reply,
+    ApprovalDecision, ApprovalPrompt, FrictionNote, Hears, NewerMessage, Omission, ReplyTo,
+    ResumeReply, TurnReply, TurnRequest, TurnRunner, Unplaced, Wrote,
+    is_already_claimed_approval_reply,
 };
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
@@ -3741,7 +3742,7 @@ impl Host {
         }
         let sent = |which: &str| {
             let (since, all) = (job.params.sent_at, DEFAULT_QUERY_MAX_ROWS);
-            self.recent_sends(which, &job.params.transport, conversation_id, since, all)
+            self.try_recent_sends(which, &job.params.transport, conversation_id, since, all)
         };
         // Its own send is read by key: the texts below are cut when they are very long.
         let read = (store.get_side_effect(handed.key))
@@ -3878,7 +3879,7 @@ impl Host {
         let mut unsure = own_is(SideEffectStatus::Unknown) || says(&lost);
         // It may have said it in other words, in a message that may not have arrived.
         let wrote = |turn: &String| !landed.is_empty() || !lost.is_empty() || self.answered(turn);
-        if !unsure && !turn.as_ref().is_some_and(wrote) {
+        if !unsure {
             let runner = &self.inner.runner;
             // One that came back before goes as it is: it has been judged.
             let since = match handed.came_back() {
@@ -3907,40 +3908,44 @@ impl Host {
                 self.fail_handed(ctx.job, ctx.attempt, &error);
                 return false;
             }
-            let sent = runner.send_handed(self, &job.sense_id, conversation_id, handed);
-            let Err(error) = sent else {
-                // The other copies hear from this that the person has it.
-                self.confirm_reminder(job, Say::Done);
-                return true;
-            };
-            let nothing_went = match store.get_side_effect(handed.key) {
-                Ok(None) => true,
-                // One refused for good, as by a call that has ended, never goes under this key:
-                // its writer hears of it now.
-                Ok(Some(sent)) => {
-                    if job.params.transport == "a2a" && sent.status == SideEffectStatus::Attempted {
+            if !turn.as_ref().is_some_and(wrote) {
+                let sent = runner.send_handed(self, &job.sense_id, conversation_id, handed);
+                let Err(error) = sent else {
+                    // The other copies hear from this that the person has it.
+                    self.confirm_reminder(job, Say::Done);
+                    return true;
+                };
+                let nothing_went = match store.get_side_effect(handed.key) {
+                    Ok(None) => true,
+                    // One refused for good, as by a call that has ended, never goes under this key:
+                    // its writer hears of it now.
+                    Ok(Some(sent)) => {
+                        if job.params.transport == "a2a"
+                            && sent.status == SideEffectStatus::Attempted
+                        {
+                            let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
+                            self.book_replay(job, ctx.attempt);
+                            return false;
+                        }
+                        sent.status == SideEffectStatus::Cleared
+                            && matches!(store.refused_for_good(handed.key), Ok(false))
+                    }
+                    Err(_) => false,
+                };
+                if nothing_went {
+                    // It certainly didn't go out, so it can go later. A pause or a sense that left ends
+                    // when it ends, however often the sense comes back meanwhile, so it isn't a try.
+                    let held = self.check_unprompted(&job.sense_id).is_err();
+                    if held || !self.is_connected(&job.sense_id) {
                         let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
                         self.book_replay(job, ctx.attempt);
-                        return false;
+                    } else {
+                        self.fail_handed(job, ctx.attempt, &error);
                     }
-                    sent.status == SideEffectStatus::Cleared
-                        && matches!(store.refused_for_good(handed.key), Ok(false))
+                    return false;
                 }
-                Err(_) => false,
-            };
-            if nothing_went {
-                // It certainly didn't go out, so it can go later. A pause or a sense that left ends
-                // when it ends, however often the sense comes back meanwhile, so it isn't a try.
-                let held = self.check_unprompted(&job.sense_id).is_err();
-                if held || !self.is_connected(&job.sense_id) {
-                    let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
-                    self.book_replay(job, ctx.attempt);
-                } else {
-                    self.fail_handed(job, ctx.attempt, &error);
-                }
-                return false;
+                unsure = true;
             }
-            unsure = true;
         }
         if unsure && handed.in_doubt() {
             let why = "a second message with these words in it may not have arrived";
@@ -8060,9 +8065,7 @@ impl Host {
         let p = &ctx.job.params;
         self.note_unshown(p, &ctx.job.key, true);
         let ck = conv_key(&p.transport, &p.conversation_id);
-        let recent = self
-            .recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS)
-            .unwrap_or_default();
+        let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
         ctx.owes(&earlier);
         // All it read is from the one person whose message it opened with.
@@ -8297,6 +8300,23 @@ impl Host {
     /// The last `most` messages the agent sent to a conversation from `since_ms` on, of those
     /// the SQL condition `which` picks, newest first: when each went out (Unix ms) and its text.
     fn recent_sends(
+        &self,
+        which: &str,
+        transport: &str,
+        conversation_id: &str,
+        since_ms: u64,
+        most: usize,
+    ) -> Vec<(u64, String)> {
+        match self.try_recent_sends(which, transport, conversation_id, since_ms, most) {
+            Ok(sent) => sent,
+            Err(error) => {
+                self.alert("recent_sends_unread", conversation_id, &error);
+                Vec::new()
+            }
+        }
+    }
+
+    fn try_recent_sends(
         &self,
         which: &str,
         transport: &str,

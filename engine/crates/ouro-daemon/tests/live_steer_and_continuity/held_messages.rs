@@ -165,7 +165,11 @@ impl Held {
 
     /// How the message that came back ended.
     fn end(&self) -> Option<Value> {
-        let tasks = self.tasks();
+        let tasks: Vec<_> = self
+            .tasks()
+            .into_iter()
+            .filter(|task| task.id.starts_with("moved-on-"))
+            .collect();
         let [task] = &tasks[..] else {
             panic!("one message back expected, got {tasks:?}");
         };
@@ -320,10 +324,12 @@ fn a_jobs_returned_message_owes_no_result_after_an_approval() {
     };
     assert_eq!(cp.session_id, writer);
     let job_id = writer.strip_prefix("scheduled:").unwrap();
-    let mut job = store.get_record("hand_offs", job_id).unwrap().unwrap().body;
-    job["held"] = json!("wait for the fares");
-    job["waits"] = json!(1);
-    store.put_record("hand_offs", job_id, &job).unwrap();
+    let mut job = store.get_record("hand_offs", job_id).unwrap().unwrap();
+    job.body["held"] = json!("wait for the fares");
+    job.body["waits"] = json!(1);
+    store
+        .cas_update("hand_offs", job_id, job.generation, &job.body)
+        .unwrap();
     let answer = ApprovalAnswer {
         checkpoint_id: cp.id.clone(),
         digest: cp.digest.clone(),
@@ -429,7 +435,10 @@ fn a_send_that_certainly_failed_leaves_nothing_in_doubt() {
     *held.w.outbox.refusal.lock().unwrap() = Some(refused);
     held.tick();
     let told = held.read_in_terminal();
-    assert!(told.contains("iMessage refused this send"), "{told}");
+    assert!(
+        told.contains("sense `imessage` refused this send; nothing was sent: no connection"),
+        "{told}"
+    );
     let got = held.sam_got();
     assert!(
         got.contains(&"Which platform is it?".to_string()),

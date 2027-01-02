@@ -9414,7 +9414,9 @@ impl Daemon {
             // Opened early, so the turn can be stopped while it waits.
             let (cancel, listing) = self.open_mailbox(req, Some(key), mailbox);
             // Now already, so that one they had wait stands still over a restart too.
-            self.stands_still_when_told(&shared.arc, &req.session, &cancel);
+            if hands::held::task_of(key).is_none() {
+                self.stands_still_when_told(&shared.arc, &req.session, &cancel);
+            }
             self.wait_for_commands(req, shared, key, &history, &left, &cancel)?;
             notes = self.read_notes(req);
             mailbox = TurnMailbox::Caller(cancel.clone());
@@ -10155,7 +10157,9 @@ impl Daemon {
         if let Some(message) = &cfg.message {
             cancel.answers(Arc::clone(message));
         }
-        self.stands_still_when_told(&shared.arc, &req.session, &cancel);
+        if hands::held::task_of(key).is_none() {
+            self.stands_still_when_told(&shared.arc, &req.session, &cancel);
+        }
         let handed_off = InTurn::begin(
             &shared.arc,
             &self.redactor,
@@ -10990,6 +10994,11 @@ impl Daemon {
             });
         let opened = resume::opened(origin.map_or(&history[..], |i| &history[..=i]));
         let asked = history.get(opened).and_then(resume::turn_key);
+        let returned_turn = asked.and_then(hands::held::task_of).is_some()
+            || match hands::held::is_asked(&shared.arc, &answer.checkpoint_id) {
+                Ok(returned) => returned,
+                Err(error) => return early_err(error.into()),
+            };
         // A turn that has a message of the job's back runs in its session too, and owes no result.
         let owes_result = asked.and_then(hands::held::task_of).is_none()
             && (req.session.strip_prefix("scheduled:"))
@@ -11001,10 +11010,11 @@ impl Daemon {
             expects_result: req.expects_result || owes_result,
             ..req.clone()
         };
-        let (habit_origin, friend) = match self.resumed_habit_origin(&shared.arc, &req.session, asked) {
-            Ok(origin) => origin,
-            Err(err) => return early_err(err.into()),
-        };
+        let (habit_origin, friend) =
+            match self.resumed_habit_origin(&shared.arc, &req.session, asked) {
+                Ok(origin) => origin,
+                Err(err) => return early_err(err.into()),
+            };
         let original_key = history
             .get(opened)
             .and_then(resume::turn_key)
@@ -11346,10 +11356,12 @@ impl Daemon {
         if let Some(message) = &cfg.message {
             cancel.answers(Arc::clone(message));
         }
-        if let Some(hold) = hold {
-            heart::hand_off::may_go_on(&shared.arc, &req.session, hold);
+        if !returned_turn {
+            if let Some(hold) = hold {
+                heart::hand_off::may_go_on(&shared.arc, &req.session, hold);
+            }
+            self.stands_still_when_told(&shared.arc, &req.session, &cancel);
         }
-        self.stands_still_when_told(&shared.arc, &req.session, &cancel);
         let handed_off = InTurn::begin(
             &shared.arc,
             &self.redactor,

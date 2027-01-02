@@ -73,7 +73,7 @@ mod left;
 pub(crate) mod loss;
 mod objects;
 mod remote;
-pub(crate) use calls::{FOR_ANOTHER, KIND_CALLS, at_home};
+pub(crate) use calls::{KIND_CALLS, at_home};
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 mod takeover;

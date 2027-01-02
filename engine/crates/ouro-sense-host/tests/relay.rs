@@ -1944,7 +1944,16 @@ fn the_same_text_goes_again_and_the_host_knows_it_went_before() {
 /// Alice's chat while `line` waits for its turn to end, and she writes `then` meanwhile. Returns
 /// what she got since "hi", and what went back to the session that wrote the line.
 fn waited(line: &Handed<'_>, trust: Trust, then: &[&str]) -> (Vec<String>, Vec<MovedOn>) {
-    let chat = Chat::running(false, Box::new(|_, _| TurnReply::Text("done".into())));
+    waited_by(false, line, trust, then)
+}
+
+fn waited_by(
+    reads: bool,
+    line: &Handed<'_>,
+    trust: Trust,
+    then: &[&str],
+) -> (Vec<String>, Vec<MovedOn>) {
+    let chat = Chat::running(reads, Box::new(|_, _| TurnReply::Text("done".into())));
     let relayed = chat.rig.host.relay("chat", "c1", line, trust);
     assert_eq!(relayed, Ok(Relayed::Handed));
     for (n, text) in then.iter().enumerate() {
@@ -1981,6 +1990,22 @@ fn a_line_that_waited_while_they_wrote_goes_back_instead_of_out() {
         assert!(got.contains(&"done".to_string()), "{got:?}");
         assert!(!got.iter().any(|text| text.contains(ask)), "{got:?}");
         assert_eq!(back, [(ask.to_string(), trust, since)]);
+    }
+}
+
+#[test]
+fn a_read_line_omitted_after_they_wrote_returns_to_its_writer() {
+    let ask = "Which train are you on?";
+    let answer = "I'm on the 9:14";
+    for trust in [Trust::Friend, Trust::Family] {
+        let (got, back) = waited_by(true, &handed(ask, "read-then-moved"), trust, &[answer]);
+        assert!(!got.iter().any(|text| text.contains(ask)), "{got:?}");
+        let newer = if trust == Trust::Family {
+            vec![("alice".to_string(), answer.to_string())]
+        } else {
+            vec![]
+        };
+        assert_eq!(back, [(ask.to_string(), trust, newer)]);
     }
 }
 

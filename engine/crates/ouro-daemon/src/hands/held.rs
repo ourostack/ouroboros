@@ -42,6 +42,8 @@ enum Stands {
     Went,
     /// The turn running in that chat was given it to say.
     Handed,
+    /// A peer's refusal left delivery to its durable retry loop.
+    Queued,
     Going,
     Unsure,
     Failed,
@@ -52,6 +54,7 @@ impl Stands {
         match self {
             Self::Went => "it went out",
             Self::Handed => "the turn running there has it to say, or it goes out after that turn",
+            Self::Queued => "it is queued; the peer retry loop owns how it ends",
             Self::Going => "it is still going out",
             Self::Unsure => "it may have arrived, and nothing sends it again",
             Self::Failed => "it certainly didn't go out",
@@ -101,10 +104,28 @@ pub(crate) struct HeldMessages {
 /// A send for a returned message, while it goes out. Dropped, its turn has seen how it went.
 pub(crate) struct Sending<'a> {
     held: &'a HeldMessages,
-    store: &'a ArcStore,
     session: String,
     run: u64,
     key: String,
+    shown: Option<Stands>,
+}
+
+impl Sending<'_> {
+    pub(crate) fn refused(&mut self) {
+        self.shown = Some(Stands::Failed);
+    }
+
+    pub(crate) fn shown(&mut self, receipt: &Value) {
+        self.shown = Some(if receipt["handed"] == true || receipt["handed"] == 1 {
+            Stands::Handed
+        } else if receipt["queued"] == true {
+            Stands::Queued
+        } else if crate::hands::outbound_record::is_unconfirmed(receipt) {
+            Stands::Unsure
+        } else {
+            Stands::Went
+        });
+    }
 }
 
 impl Drop for Sending<'_> {
@@ -115,9 +136,8 @@ impl Drop for Sending<'_> {
             return;
         };
         back.sending = false;
-        let sent = sends(self.store, &back.id).unwrap_or_default();
-        if let Some(sent) = sent.into_iter().find(|sent| sent.key == self.key) {
-            back.shown.insert(sent.key, sent.stands);
+        if let Some(shown) = self.shown {
+            back.shown.insert(self.key.clone(), shown);
         }
     }
 }
@@ -356,8 +376,8 @@ impl HeldMessages {
     }
 
     /// Notes that a turn of `session` starts with the message task `task` brings back, having seen
-    /// nothing yet of what an earlier run sent for it. What that run left going out, no one waits
-    /// for any more: it is marked unsure, so that nothing sends those words later. The number
+    /// nothing yet of what an earlier run sent for it. An unowned send that run left going out is
+    /// marked unsure; a peer retry's durable grant still owns its outcome. The number
     /// returned is for [`Self::end`]. None while the session has another one back, unless it
     /// `goes_on` after an approval: that turn has the session, whatever is about to start there.
     pub(crate) fn begin(
@@ -442,6 +462,8 @@ impl HeldMessages {
             json!({"outcome": "sent", "by": session})
         } else if any(&[Stands::Handed]) {
             json!({"outcome": "handed", "by": session})
+        } else if any(&[Stands::Queued]) {
+            json!({"outcome": "queued", "by": session})
         } else if any(&[Stands::Unsure, Stands::Going]) {
             json!({"outcome": "not confirmed", "by": session})
         } else {
@@ -503,12 +525,20 @@ impl HeldMessages {
         if sent.iter().any(|sent| sent.key == key) {
             return Ok(None);
         }
-        if back.sending || sent.iter().any(|sent| sent.stands == Stands::Going) {
-            return Err(
-                "nothing was sent: another message for this one is still going out. Wait for how \
-                 it ends, then judge again."
-                    .into(),
-            );
+        if back.sending
+            || sent
+                .iter()
+                .any(|sent| matches!(sent.stands, Stands::Going | Stands::Queued))
+        {
+            let how = sent
+                .iter()
+                .find(|sent| sent.stands == Stands::Queued)
+                .map_or("another message for this one is still going out", |sent| {
+                    sent.stands.said()
+                });
+            return Err(format!(
+                "nothing was sent: {how}. Wait for how it ends, then judge again."
+            ));
         }
         let news: Vec<&Sent> = (sent.iter())
             .filter(|sent| back.shown.get(&sent.key) != Some(&sent.stands))
@@ -532,10 +562,10 @@ impl HeldMessages {
         back.sending = true;
         Ok(Some(Sending {
             held: self,
-            store,
             session: session.into(),
             run: back.run,
             key: key.into(),
+            shown: None,
         }))
     }
 
@@ -565,33 +595,51 @@ fn sends(store: &ArcStore, id: &str) -> ouro_arc::Result<Vec<Sent>> {
     };
     // `id` is the hex of a hash.
     let made = ask(format!(
-        "SELECT json_group_array(json_object('key', key, 'status', status, 'at', at, 'tries', tries, 'text', text, 'handed', handed)) \
-         FROM (SELECT j.idempotency_key AS key, j.status AS status, \
+        "SELECT json_group_array(json_object('key', key, 'digest', digest, 'status', status, 'at', at, 'tries', tries, 'text', text, 'handed', handed, 'receipt', json(receipt))) \
+         FROM (SELECT j.idempotency_key AS key, j.digest AS digest, j.status AS status, \
          j.attempted_at_ms AS at, j.attempts AS tries, coalesce(json_extract(p.payload, '$.text'), '') AS text, \
-         json_extract(j.receipt, '$.handed') AS handed \
+         json_extract(j.receipt, '$.handed') AS handed, json(j.receipt) AS receipt \
          FROM side_effect_journal j \
          LEFT JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
          WHERE j.idempotency_key GLOB 'tool:send_message:*:{BACK_ONCE}{id}-*' ORDER BY at, key)"
     ))?;
     let text = |row: &Value, name: &str| row[name].as_str().unwrap_or_default().to_string();
     let mut all: Vec<Sent> = (made.iter())
-        .map(|row| Sent {
-            key: text(row, "key"),
-            text: text(row, "text"),
-            stands: match row["status"].as_str() {
+        .map(|row| {
+            let key = text(row, "key");
+            let attempt = (row["tries"].as_u64())
+                .and_then(|tries| tries.try_into().ok())
+                .unwrap_or_default();
+            let mut stands = match row["status"].as_str() {
                 // Another machine's receipt can be that it gave the words to a turn there.
                 Some("receipt") if row["handed"] == 1 => Stands::Handed,
+                Some("receipt") if row["receipt"]["queued"] == true => Stands::Queued,
+                Some("receipt")
+                    if crate::hands::outbound_record::is_unconfirmed(&row["receipt"]) =>
+                {
+                    Stands::Unsure
+                }
                 Some("receipt") => Stands::Went,
                 Some("attempted") => Stands::Going,
                 Some("cleared") => Stands::Failed,
                 _ => Stands::Unsure,
-            },
-            at_ms: row["at"].as_u64().unwrap_or_default(),
-            attempt: (row["tries"].as_u64())
-                .and_then(|tries| tries.try_into().ok())
-                .unwrap_or_default(),
+            };
+            if stands == Stands::Going
+                && store
+                    .peer_wait(&text(row, "digest"))?
+                    .is_some_and(|wait| wait.key == key && wait.attempt == attempt)
+            {
+                stands = Stands::Queued;
+            }
+            Ok(Sent {
+                key,
+                text: text(row, "text"),
+                stands,
+                at_ms: row["at"].as_u64().unwrap_or_default(),
+                attempt,
+            })
         })
-        .collect();
+        .collect::<ouro_arc::Result<Vec<_>>>()?;
     let handed = ask(format!(
         "SELECT json_group_array(json_object('key', key, 'text', text, 'open', open)) FROM (\
          SELECT substr(idempotency_key, instr(idempotency_key, ':relay:') + 7) AS key, \
@@ -650,15 +698,20 @@ mod tests {
 
     /// A store with message `ab12` back from chat `c1`.
     fn with_one_back(dir: &std::path::Path) -> ArcStore {
+        with_one_back_from(dir, "", "imessage")
+    }
+
+    fn with_one_back_from(dir: &std::path::Path, from: &str, sense: &str) -> ArcStore {
         let store = ArcStore::open(&dir.join("ouro.db")).unwrap();
-        let kept = json!({"sense": "imessage", "conversation_id": "c1"});
+        let kept = json!({"sense": sense, "conversation_id": "c1", "from": from});
         store.record_held("ab12", HELD_BACK, &kept, 1).unwrap();
         store
     }
 
     /// The key of the turn's send `call`, which says so.
     fn key(held: &HeldMessages, call: &str) -> String {
-        let marked = held.call(WRITER, "imessage", "c1", call).unwrap();
+        let sense = lock(&held.back)[WRITER].last().unwrap().sense.clone();
+        let marked = held.call(WRITER, &sense, "c1", call).unwrap();
         format!("tool:send_message:{WRITER}:{marked}:00")
     }
 
@@ -772,13 +825,14 @@ mod tests {
             .unwrap();
         let why = refused(&held, &store, &second);
         assert!(why.contains("it went out"), "{why}");
-        let going = held.sending(&store, WRITER, &second).unwrap();
+        let mut going = held.sending(&store, WRITER, &second).unwrap();
         assert!(going.is_some(), "it knows now");
         assert!(refused(&held, &store, &key(&held, "s3")).contains("still going out"));
         attempt(&store, &second, "Which platform?", 22);
         store
             .record_receipt(&second, &json!({"message_id": "m2"}), 23)
             .unwrap();
+        going.as_mut().unwrap().shown(&json!({"message_id": "m2"}));
         drop(going);
         // It saw how its own send went, so nothing is news.
         assert!(
@@ -825,6 +879,123 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_peer_retry_survives_a_returned_turns_approval_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = with_one_back_from(dir.path(), "", "a2a");
+        let held = HeldMessages::default();
+        let run = begin(&held, &store, 5);
+        let first = key(&held, "s1");
+        let payload = json!({"transport": "a2a", "conversation_id": "c1", "text": "Which train?"});
+        let send = SideEffectAttempt {
+            idempotency_key: &first,
+            action: "sense.outbound",
+            digest: "d",
+            supports_idempotency: false,
+            can_reconcile: true,
+        };
+        store
+            .begin_side_effect_with_payload(&send, &payload, None, 6)
+            .unwrap();
+        let wait = ouro_arc::PeerWait {
+            key: first.clone(),
+            digest: "d".into(),
+            attempt: 1,
+            machine: store.machine(),
+            due_ms: 8,
+            until_ms: 100,
+            from_session: Some(WRITER.into()),
+            may_have_arrived: false,
+        };
+        let notice = store.wake_task(
+            ouro_arc::PeerWait::notice_id(&wait.digest),
+            "Tell if the peer stays busy".into(),
+            "The peer did not accept the message".into(),
+            "friend",
+            wait.until_ms,
+        );
+        store.wait_for_peer(&wait, &notice, 6).unwrap();
+        let stored = store
+            .get_side_effect_and_payload(&first)
+            .unwrap()
+            .1
+            .unwrap();
+        held.end(&store, TASK, WRITER, run, None, 7).unwrap();
+        drop(held);
+        drop(store);
+
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        let held = HeldMessages::default();
+        held.started(20);
+        held.begin(&store, TASK, WRITER, true, 20).unwrap().unwrap();
+        assert_eq!(
+            store.get_side_effect(&first).unwrap().unwrap().status,
+            ouro_arc::SideEffectStatus::Attempted
+        );
+        assert_eq!(store.peer_wait(&wait.digest).unwrap(), Some(wait.clone()));
+        assert!(refused(&held, &store, &key(&held, "s2")).contains("queued"));
+        let clock = ouro_core::exec::ManualClock::new(20);
+        assert!(
+            store
+                .claim_peer_retry(&wait, &stored, "The retry may have arrived", &clock)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .claim_peer_retry(&wait, &stored, "The retry may have arrived", &clock)
+                .unwrap()
+        );
+        store
+            .record_receipt(&first, &json!({"delivered": true, "message_id": "m1"}), 21)
+            .unwrap();
+        assert!(refused(&held, &store, &key(&held, "s2")).contains("it went out"));
+        assert!(
+            held.sending(&store, WRITER, &key(&held, "s2"))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(outcome(&held, &store), "sent");
+    }
+
+    #[test]
+    fn a_queued_send_result_does_not_hide_its_later_delivery_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = with_one_back_from(dir.path(), "", "a2a");
+        let held = HeldMessages::default();
+        begin(&held, &store, 5);
+        let first = key(&held, "s1");
+        let mut sending = held.sending(&store, WRITER, &first).unwrap().unwrap();
+        attempt(&store, &first, "Which train?", 6);
+        sending.shown(&json!({"delivered": false, "queued": true}));
+        store
+            .record_receipt(&first, &json!({"delivered": true, "message_id": "m1"}), 7)
+            .unwrap();
+        drop(sending);
+        assert!(refused(&held, &store, &key(&held, "s2")).contains("it went out"));
+        assert!(
+            held.sending(&store, WRITER, &key(&held, "s2"))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_queued_remote_send_is_not_called_delivered_or_abandoned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = with_one_back_from(dir.path(), &crate::heart::copies::abroad(WRITER), "a2a");
+        let held = HeldMessages::default();
+        begin(&held, &store, 5);
+        store
+            .record_sent_elsewhere(
+                &key(&held, "s1"),
+                &json!({"delivered": false, "queued": true}),
+                6,
+            )
+            .unwrap();
+        assert_eq!(outcome(&held, &store), "queued");
+        assert!(store.held("ab12", TELL).unwrap().is_none());
+    }
+
+    #[test]
     fn a_sub_agents_messages_belong_to_the_session_above_it() {
         for (session, own) in [
             ("cli:here", "cli:here"),
@@ -845,14 +1016,87 @@ mod tests {
         let held = HeldMessages::default();
         begin(&held, &store, 5);
         let first = key(&held, "s1");
-        let going = held.sending(&store, WRITER, &first).unwrap();
+        let mut going = held.sending(&store, WRITER, &first).unwrap().unwrap();
         attempt(&store, &first, "Which train?", 6);
         store.clear_side_effect(&first, 7).unwrap();
+        going.refused();
         drop(going);
         let next = held.sending(&store, WRITER, &key(&held, "s2")).unwrap();
         assert!(next.is_some());
         drop(next);
         assert_eq!(outcome(&held, &store), "dropped");
+    }
+
+    #[test]
+    fn a_hand_off_already_shown_to_the_writer_is_not_news() {
+        for handed in [json!(true), json!(1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = with_one_back(dir.path());
+            let held = HeldMessages::default();
+            begin(&held, &store, 5);
+            let first = key(&held, "s1");
+            let mut sending = held.sending(&store, WRITER, &first).unwrap().unwrap();
+            attempt(&store, &first, "Which train?", 6);
+            let receipt = json!({"handed": handed});
+            store.record_receipt(&first, &receipt, 7).unwrap();
+            sending.shown(&receipt);
+            drop(sending);
+            assert!(
+                held.sending(&store, WRITER, &key(&held, "s2"))
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(outcome(&held, &store), "handed");
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_remote_receipt_is_reported_as_uncertain_to_its_writer() {
+        for receipt in [
+            json!({"confirmed": false}),
+            json!({"delivered_at": ouro_sense_sdk::DELIVERY_UNCONFIRMED}),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let writer = "cli:peer";
+            let store = with_one_back_from(
+                dir.path(),
+                &crate::heart::copies::abroad(writer),
+                "imessage",
+            );
+            let held = HeldMessages::default();
+            begin(&held, &store, 5);
+            let first = key(&held, "s1");
+            attempt(&store, &first, "Which train?", 6);
+            store.record_receipt(&first, &receipt, 7).unwrap();
+            assert_eq!(outcome(&held, &store), "not confirmed");
+            let tell = store.held("ab12", TELL).unwrap().unwrap();
+            assert_eq!(tell["to"], writer);
+            assert!(
+                tell["guidance"]
+                    .as_str()
+                    .unwrap()
+                    .contains("may not have arrived")
+            );
+            assert!(held.has_news());
+        }
+    }
+
+    #[test]
+    fn a_receipt_after_the_send_result_is_still_news() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = with_one_back(dir.path());
+        let held = HeldMessages::default();
+        begin(&held, &store, 5);
+        let first = key(&held, "s1");
+        let mut sending = held.sending(&store, WRITER, &first).unwrap().unwrap();
+        attempt(&store, &first, "Which train?", 6);
+        store.quarantine_side_effect(&first, 7).unwrap();
+        sending.shown(&json!({"confirmed": false}));
+        store
+            .record_receipt(&first, &json!({"message_id": "m1"}), 8)
+            .unwrap();
+        drop(sending);
+        assert!(refused(&held, &store, &key(&held, "s2")).contains("it went out"));
     }
 
     /// The sense refused it, but it was handed to a chat and the host still tries. The turn hears
