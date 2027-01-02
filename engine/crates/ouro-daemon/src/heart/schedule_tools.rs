@@ -1802,7 +1802,7 @@ impl ToolExecutor for ScheduleTools {
         vec![
             ToolDescriptor::new(
                 "schedule_task",
-                "Wake with a model turn later, on repeat or on an event. Use when every wake needs judgement; to check, filter or route, run a `shell` wake_on: line script (a flight: `ouro-v2 flight XY123 2027-03-04`), which costs a turn only when it prints. Needs title, prompt and one of run_at, in_minutes, every_minutes, cron (UTC unless time_zone says) or on_event. Needs Friend, Own or Family trust; on_event needs Own or Family trust. An on_event watch hears only events sent to you; read its `warning` or `note`. Set once in a handed-off job with no target chat, it only wakes that job. Runs day or night. Hold a message only when asked: a one-shot at the time given.",
+                "Wake with a model turn later, on repeat or on an event when each wake needs judgement. To check, filter or route, use a `shell` wake_on: line script (a flight: `ouro-v2 flight XY123 2027-03-04`); a turn only when it prints. Needs title, prompt and run_at, in_minutes, every_minutes, cron (UTC unless time_zone says) or on_event. Friend, Own or Family trust; on_event needs Own or Family. Watches hear only events sent to you: read warning or note. Set once in a handed-off job with no target chat, it only wakes that job. Runs day or night. Hold a message only when asked: one-shot at the time given.",
                 json!({
                     "type": "object",
                     "required": ["title", "prompt"],
@@ -1827,7 +1827,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "hand_off",
-                "Move a job of more than a few minutes out of this chat, tell them you're on it and keep answering here. Just noting news, or that they settled or called something off, isn't a job: do it here with `desk_record_write`. It has your tools and this turn's trust. You are woken when it ends, asks something or goes quiet, so never wait for it; for a part you need before you reply, use a sub-agent. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on, and `say` \"wait\" holds one until \"go on\". A job can't hand off another. `cancel_scheduled_task` stops one.",
+                "Move a job of more than a few minutes out of this chat, tell them you're on it and keep answering here. Noting news, or that they settled or called something off, isn't a job: do it here with `desk_record_write`. It has your tools and this turn's trust. You are woken when it ends, asks or goes quiet, so never wait for it; for a part needed before you reply, use a sub-agent. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on, and `say` \"wait\" holds one until \"go on\". A job can't hand off another. `cancel_scheduled_task` stops one.",
                 json!({
                     "type": "object",
                     "properties": {
