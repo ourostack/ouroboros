@@ -3470,6 +3470,7 @@ fn check_job_recipient(chat: &'static str, threading: bool, trust: &'static str)
         .find_payload(
             "SELECT payload FROM inbound_journal WHERE json_extract(payload, '$.params.conversation_id') = ?1
              AND json_extract(payload, '$.params.transport_meta.relay') IS NOT NULL
+             AND json_extract(payload, '$.params.transport_meta.relay.look') IS NULL
              ORDER BY seq LIMIT 1",
             &[chat],
         )
