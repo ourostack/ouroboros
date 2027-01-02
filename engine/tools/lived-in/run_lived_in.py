@@ -2782,16 +2782,18 @@ def shows_friend_time(line: Optional[str], zone: str, start: float, end: float) 
     return False
 
 
-def heard_at_next_step(request: ModelRequest, result: str, follow_ups: List[str]) -> bool:
-    """The chat adapter sends the tool result, then the words that joined the step."""
+def heard_at_next_step(request: ModelRequest, result: Optional[str], follow_ups: List[str]) -> bool:
+    """The chat adapter sends the tool result, then the words that joined the step. Without a
+    `result`, the step was let go for those words and the turn opens with them."""
     messages = request.messages
-    if len(messages) < 2 or messages[-2].get("role") != "tool" \
-            or result not in message_text(messages[-2]):
+    if result is not None and (len(messages) < 2 or messages[-2].get("role") != "tool"
+                               or result not in message_text(messages[-2])):
         return False
     text = request.final_text()
     positions = [text.find(words) for words in follow_ups]
     prompt = request.all_texts()
-    return request.final_role() == "user" and TURN_CONTEXT_OPEN not in text and -1 not in positions \
+    return request.final_role() == "user" and (TURN_CONTEXT_OPEN in text) == (result is None) \
+        and -1 not in positions \
         and positions == sorted(positions) \
         and all(sum(part.count(words) for part in prompt) == 1 for words in follow_ups)
 
@@ -5832,8 +5834,10 @@ def scenario_ad(ctx: Context) -> ScenarioResult:
                              SETTLE_SECONDS)
         word_hold.set()
         requests = w.model.requests_where(lambda q: not when_asked_for_a_word(q))
+        # Words that come while a first word is being written may let the step beside it go.
+        results = [note, None] if w.model.requests_where(when_asked_for_a_word) else [note]
         r.check("next_step_heard_both_in_order", len(requests) == 2
-                and heard_at_next_step(requests[1], note, follow_ups),
+                and any(heard_at_next_step(requests[1], result, follow_ups) for result in results),
                 f"model calls: {[q.rule for q in requests]}, next message: "
                 + (repr(requests[1].final_text()[:400]) if len(requests) > 1 else "missing"))
         seen = [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"]
