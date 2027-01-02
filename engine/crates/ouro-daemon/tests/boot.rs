@@ -1508,6 +1508,83 @@ fn an_approved_call_requires_file_contents_in_the_actual_trimmed_request() {
     }
 }
 
+#[test]
+fn an_approved_call_requires_the_image_in_the_actual_deciding_request() {
+    use base64::Engine as _;
+    let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    for state in ["visible", "overflow", "unavailable"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = synthetic_bundle(
+            dir.path(),
+            &agent(json!({"context": {"maxTokens": 20_000, "contextMargin": 20}})),
+        );
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(pixel)
+            .unwrap();
+        let file = root.join("terms.png");
+        std::fs::write(&file, &bytes).unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_clock(clock.clone())
+            .with_extra_tools(Arc::new(Danger(ran.clone())));
+        let mut request = TurnRequest::new("s3", r#"/tool wire_money {"amount":5}"#);
+        request.trust = Trust::Family;
+        let card = daemon
+            .run_turn(&request, &SyntheticModel)
+            .unwrap()
+            .approval
+            .unwrap();
+        clock.advance(1_000);
+        let mut terms = TurnRequest::new("s3", "The fictional order terms are in this picture.");
+        terms.trust = Trust::Family;
+        terms.inbound_key = Some("image-terms".into());
+        terms.media = vec![ouro_sense_host::media::StagedMedia {
+            handle: "attachment:cli:image-terms".into(),
+            mime: "image/png".into(),
+            bytes: bytes.len() as u64,
+            name: Some("terms.png".into()),
+            original: file,
+            vlm_safe: true,
+        }];
+        daemon.run_turn(&terms, &SyntheticModel).unwrap();
+        let stored: Vec<_> = std::fs::read_dir(root.join("state").join("session-media"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(std::fs::read(&stored[0]).unwrap(), bytes);
+        if state == "unavailable" {
+            std::fs::remove_file(&stored[0]).unwrap();
+        }
+        let model = Asked::with("RUN");
+        *model.too_long.lock().unwrap() = state == "overflow";
+        let report = daemon
+            .resume(&request, &answer_to(&card, true), &model)
+            .unwrap();
+        let messages = model.question_messages.lock().unwrap();
+        let has_image = |messages: &[Message]| {
+            messages
+                .iter()
+                .flat_map(Message::media_handles)
+                .any(|handle| handle == format!("data:image/png;base64,{pixel}"))
+        };
+        if state == "unavailable" {
+            assert!(messages.is_empty());
+            assert!(model.last.lock().unwrap().contains("image unavailable"));
+        } else {
+            assert!(has_image(messages.first().unwrap()));
+            assert_eq!(has_image(messages.last().unwrap()), state == "visible");
+            assert_eq!(messages.len(), if state == "visible" { 1 } else { 2 });
+        }
+        assert_eq!(report.overflow_retries, 0);
+        assert_eq!(report.trimmed_messages, 0);
+        assert_eq!(ran.load(Ordering::SeqCst), usize::from(state == "visible"));
+        assert_eq!(report.call_ran, Some(state == "visible"));
+    }
+}
+
 /// Writes `words` in the chat of [`asked_to_wire`], whose turn hasn't started.
 fn waits_in(store: &ouro_arc::ArcStore, key: &str, words: &str) {
     let mut since = TurnRequest::new("s3", words);

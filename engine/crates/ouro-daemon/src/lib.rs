@@ -128,7 +128,7 @@ use sha2::{Digest, Sha256};
 use startup::{Phase, Preparation};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
@@ -2303,6 +2303,9 @@ pub(crate) struct SessionMediaExecutor<'a> {
     sink: &'a dyn TelemetrySink,
     clock: &'a dyn Clock,
     loaded: Mutex<HashMap<String, std::result::Result<String, &'static str>>>,
+    /// Bytes present in the latest foreground request, after loading and fitting. A side
+    /// request must not replace an approval's deciding view.
+    visible_images: Mutex<Option<HashSet<String>>>,
     /// The most image bytes a request carries, lowered to what a refusing provider then took.
     image_bytes: AtomicUsize,
 }
@@ -2320,6 +2323,7 @@ impl<'a> SessionMediaExecutor<'a> {
             sink,
             clock,
             loaded: Mutex::new(HashMap::new()),
+            visible_images: Mutex::new(None),
             image_bytes: AtomicUsize::new(MAX_REQUEST_IMAGE_BYTES),
         }
     }
@@ -2359,6 +2363,60 @@ impl<'a> SessionMediaExecutor<'a> {
                     *block = ContentBlock::text(format!("[image unavailable: {reason}]"));
                 }
             }
+        }
+    }
+
+    fn shown(&self, history: &[Message]) -> Vec<Message> {
+        let mut shown = history.to_vec();
+        if shown.iter().any(resume::left_out) {
+            resume::note_refused(&mut shown);
+            shown.retain(|message| !resume::left_out(message));
+        }
+        for block in shown.iter_mut().flat_map(Message::media_blocks_mut) {
+            let ContentBlock::Media { handle, .. } = block else {
+                continue;
+            };
+            let original = handle.clone();
+            self.materialize(block);
+            if let ContentBlock::Media {
+                handle,
+                mime_type,
+                alt_text,
+            } = block
+            {
+                let visible = self
+                    .visible_images
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if visible
+                    .as_ref()
+                    .is_some_and(|images| !images.contains(handle.as_str()))
+                {
+                    *block = media_note(
+                        mime_type,
+                        alt_text.as_deref(),
+                        "image absent from the latest model request",
+                    );
+                } else {
+                    *handle = original;
+                }
+            }
+        }
+        shown
+    }
+
+    fn seeing(&self, request: &ModelRequest) {
+        if !request.beside_another {
+            let images = request
+                .messages
+                .iter()
+                .flat_map(Message::media_handles)
+                .map(str::to_owned)
+                .collect();
+            *self
+                .visible_images
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(images);
         }
     }
 
@@ -2418,6 +2476,7 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
         let request = filtered.as_ref().unwrap_or(request);
         let mut handles = request.messages.iter().flat_map(Message::media_handles);
         if handles.next().is_none() {
+            self.seeing(request);
             return self
                 .inner
                 .complete(request, cancel)
@@ -2432,6 +2491,7 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
         let mut limit = self.image_bytes.load(Ordering::SeqCst);
         let mut sent = self.fit(&mut request.messages, limit);
         loop {
+            self.seeing(&request);
             let answer = self.inner.complete(&request, cancel);
             match answer.and_then(until_first_output) {
                 Err(error)
@@ -2861,7 +2921,7 @@ impl<'a> TrimmingExecutor<'a> {
         if self.viewer.0.is_guest() {
             outbound_record::hide_sessions(&mut shown, self.viewer.1);
         }
-        self.trimmed(&self.state(), &shown)
+        self.inner.shown(&self.trimmed(&self.state(), &shown))
     }
 
     /// Marks the turn's saved `opening` with a cut that no model has answered since, for the next
@@ -9702,7 +9762,7 @@ impl Daemon {
             news: Some(&mut news),
             taken_over: None,
             unheard: None,
-            turn_id: Some(preparation.turn_id()),
+            turn_id: ouro_core::telemetry::Turn::current().map(|turn| turn.id),
         };
         account_idle_notes(&cancel, &history[..mine]);
         // A clean retry drops old words from the prompt, not the receipt that
@@ -13359,6 +13419,36 @@ mod waiting_tests {
         assert!(waiting(&stranger, 0).unwrap().who.is_none());
         assert!(waiting(&TurnRequest::new("s", "hi"), 0).is_none());
         assert!(!seen_as_written(&group) && !seen_as_written(&stranger));
+    }
+
+    #[test]
+    fn a_side_request_cannot_erase_the_images_of_the_deciding_request() {
+        let (sink, clock) = (MemorySink::default(), ManualClock::new(0));
+        let dir = tempfile::tempdir().unwrap();
+        let media = SessionMediaExecutor::new(&SyntheticModel, dir.path(), &sink, &clock);
+        let image = "data:image/png;base64,iVBORw0KGgo=";
+        let request = ModelRequest::new(
+            "outward",
+            "synthetic",
+            vec![Message::user(vec![ContentBlock::media(
+                image,
+                "image/png",
+                None,
+            )])],
+        );
+        let cancel = CancelToken::new();
+        media.complete(&request, &cancel).map(drop).unwrap();
+        let mut side = ModelRequest::new("outward", "synthetic", vec![Message::user_text("News?")]);
+        side.beside_another = true;
+        media.complete(&side, &cancel).map(drop).unwrap();
+        let shown = media.shown(&request.messages);
+        assert_eq!(
+            shown
+                .iter()
+                .flat_map(Message::media_handles)
+                .collect::<Vec<_>>(),
+            [image]
+        );
     }
 
     /// Says nothing to the first request until the word beside it has been answered, which its
