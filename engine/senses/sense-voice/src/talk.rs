@@ -106,8 +106,6 @@ const THEY_LOOK: &str = "they're looking something up, or asked me to wait";
 const MORE_COMES: &str = "the rest of their answer is coming";
 /// Why it says nothing, when nobody is there.
 const RECORDED: &str = "a recording or hold music is playing";
-/// Answers `stay_quiet` for that.
-const NOBODY_THERE: &str = "All right. Keep saying nothing while it plays or you're on hold. If it's a menu and you've heard the key you need, call press_keys. If it's voicemail, say the whole message once the tone has gone. The first person who comes on hasn't heard you yet: say who you are first.";
 /// Marks the response that says who answered, with the item it is about.
 pub(crate) const WHO_ANSWERED: &str = "who_answered";
 /// Names a response asked for here, in the error that refuses it.
@@ -120,6 +118,18 @@ const SHARED_VOICEMAIL: &str = "If you get voicemail, more than one person hears
 
 const SHARED_VOICEMAIL_NOW: &str =
     "say just the words you were given for it now, and nothing of why you rang.";
+
+/// Answers `stay_quiet` while nobody is there.
+fn nobody_there(shared: bool) -> String {
+    let message = if shared {
+        "say just the words you were given for it, and nothing of why you rang,"
+    } else {
+        "say the whole message"
+    };
+    format!(
+        "All right. Keep saying nothing while it plays or you're on hold. If it's a menu and you've heard the key you need, call press_keys. If it's voicemail, {message} once the tone has gone. The first person who comes on hasn't heard you yet: say who you are first."
+    )
+}
 
 /// What the model is told for the whole call. Kept as short as the one that worked on trial calls.
 fn brief(agent_id: &str, to: &str, opening: &str, purpose: Option<&str>, shared: bool) -> String {
@@ -1006,7 +1016,7 @@ impl Talk {
                     self.before_quiet = playing.chain(running).collect();
                     let all_right = match rang_us {
                         true => "All right.",
-                        false if self.recorded => NOBODY_THERE,
+                        false if self.recorded => &nobody_there(self.shared),
                         false => ALL_RIGHT,
                     };
                     return self.output(call, all_right);
@@ -1705,7 +1715,7 @@ impl Talk {
                 "They haven't heard {unsaid}. Tell them now. Only if they've heard it already, call stay_quiet."
             ),
             _ if self.recorded => format!(
-                "The last you heard was a recording, or you're on hold, and that was {silent} seconds ago. If it was voicemail, say the whole message now. Otherwise, unless a person has talked to you since, say nothing: press the key the menu asks for, if you haven't yet, or call stay_quiet."
+                "The last you heard was a recording, or you're on hold, and that was {silent} seconds ago. If it was voicemail, {voicemail} Otherwise, unless a person has talked to you since, say nothing: press the key the menu asks for, if you haven't yet, or call stay_quiet."
             ),
             Some(_) => format!(
                 "There has been sound on the line for {silent} seconds without a pause, so it may be hold music, a recording or noise rather than somebody talking to you. If you're on hold, call stay_quiet. If not, say what you'd say now, or ask if they can hear you."
@@ -2845,7 +2855,7 @@ mod tests {
     #[test]
     fn nobody_talks_to_a_recording() {
         let now = Instant::now();
-        let mut talk = Talk::new("night-desk", "+15550142", "Hi!", None, None, now);
+        let mut talk = Talk::new("night-desk", "+15550142", "Hi!", None, false, None, now);
         talk.connected(now);
         talk.they_start("welcome", 0, now);
         talk.they_stop(now);
@@ -2864,7 +2874,7 @@ mod tests {
         let why = json!({"why": RECORDED}).to_string();
         calls(&mut talk, "stay_quiet", &why, now + SECOND);
         talk.model(&json!({"type": "response.done"}), now + SECOND);
-        assert_eq!(told(&mut talk, now + SECOND).0, NOBODY_THERE);
+        assert_eq!(told(&mut talk, now + SECOND).0, nobody_there(false));
         // It can be voicemail, which soon stops listening.
         let (said, _) = told(&mut talk, now + 8 * SECOND);
         assert!(said.contains("say the whole message now"), "{said}");
@@ -2890,9 +2900,30 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_on_a_shared_number_is_never_to_hear_why_the_agent_rang() {
+        let now = Instant::now();
+        let mut talk = Talk::new("night-desk", "+15550142", "Hi!", None, true, None, now);
+        talk.connected(now);
+        talk.meets_recording(now);
+        all(&mut talk, now + SECOND);
+        begins(&mut talk, "r1", now + SECOND);
+        let why = json!({"why": RECORDED}).to_string();
+        calls(&mut talk, "stay_quiet", &why, now + SECOND);
+        talk.model(&json!({"type": "response.done"}), now + SECOND);
+        let (quiet, _) = told(&mut talk, now + SECOND);
+        let (silent, _) = told(&mut talk, now + 60 * SECOND);
+        for said in [quiet, silent] {
+            assert!(
+                said.contains("nothing of why you rang") && !said.contains("whole message"),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
     fn a_key_is_no_goodbye_to_ask_for_from_a_recording() {
         let now = Instant::now();
-        let mut talk = Talk::new("night-desk", "+15550142", "Hi!", None, None, now);
+        let mut talk = Talk::new("night-desk", "+15550142", "Hi!", None, false, None, now);
         talk.connected(now);
         talk.meets_recording(now);
         talk.keys_sent(None, "5", None, now);
