@@ -2565,12 +2565,13 @@ pub(crate) fn count_or_unknown(value: &Value) -> String {
 /// Turns, habit runs and sense connections are only in the daemon's memory, so what this process
 /// says about them is unknown while the daemon is silent.
 fn leave_live_state_unread(status: &mut serde_json::Map<String, Value>) {
-    const IN_MEMORY: [&str; 6] = [
+    const IN_MEMORY: [&str; 7] = [
         "active_turns",
         "running_habits",
         "running_habits_elsewhere",
         "habit_workers",
         "habits_after_person",
+        "habits_held_since_ms",
         "habit_process_waits",
     ];
     for key in IN_MEMORY {
