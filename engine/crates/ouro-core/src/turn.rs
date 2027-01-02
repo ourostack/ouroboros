@@ -6290,16 +6290,18 @@ fn still_stands_in(
     Some((to.clone(), blocked))
 }
 
-/// Who answered the last turn of the chat `before` this one in the usual model's place, when that was
-/// [a moment ago](STOOD_IN_FOR_MS) and it may still do so. The check likely stops this turn too.
+/// Who answered in the usual model's place in the chat `before` this turn, when that was
+/// [a moment ago](STOOD_IN_FOR_MS) and it may still do so. The check likely stops this turn too,
+/// whoever answered since: many a turn there gets through. One it stopped that nobody stood in for
+/// leaves no mark here.
 fn stood_in_just_now(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     before: &[Message],
 ) -> Option<crate::exec::ModelFallback> {
-    let last = (before.iter()).rposition(|m| m.role == Role::Assistant && !m.proactive_outbound)?;
-    let to = before[last].stand_in.as_deref()?;
-    let asked = before[..last]
+    let (at, to) =
+        (before.iter().enumerate().rev()).find_map(|(at, m)| Some((at, m.stand_in.as_deref()?)))?;
+    let asked = before[..at]
         .iter()
         .rev()
         .find_map(|m| m.turn_clock.as_ref())?;
@@ -6422,6 +6424,10 @@ fn drive_on<'scope>(
     let opened_unasked = deps.cancel.is_unasked();
     // The request that had said nothing when a first word became due. It goes on meanwhile.
     let mut kept: Option<Running> = None;
+    // Who stood in here a moment ago, thinking beside the usual model's first request and a word, so
+    // three are asked at most. What it says is only ever read from `kept`, where [`goes_to`] puts it
+    // once the usual model was stopped.
+    let mut early: Option<(Running, String)> = None;
     // Whether they were told of an answer whose request was let go for what there is to read first.
     let mut still_owed = false;
     // Since when what it has to say is held up like that, and how many times it was asked.
@@ -6670,7 +6676,7 @@ fn drive_on<'scope>(
             .then(|| cfg.waiting.as_ref()?.word_late)
             .flatten()
             .map(|late| Instant::now() + late);
-        let mut until = if word_step { late_at } else { word_due };
+        let until = if word_step { late_at } else { word_due };
         // What a model that takes over is told of the turn so far.
         let before =
             |cut_start: bool| turn_so_far(deps, cfg, history, dctx.turn_start).told(cut_start);
@@ -6680,26 +6686,29 @@ fn drive_on<'scope>(
         // Whether this is a word that the step beside it can't cut off.
         let mut stays = false;
         let mut became;
-        // Who answered here a moment ago thinks meanwhile. It is let go once the usual model answers,
-        // or a word falls due: two at a time are enough.
-        let mut early = (breaker.steps() == 1 && !word_step && !held)
-            .then(|| stood_in_just_now(deps, cfg, &history[..dctx.turn_start]))
-            .flatten()
-            .filter(|_| until.is_some() && kept.is_none() && fallback.is_none())
-            .and_then(|to| {
+        if kept.is_none() {
+            // It was asked what the request let go was.
+            early = None;
+            if breaker.steps() == 1
+                && !word_step
+                && !held
+                && until.is_some()
+                && fallback.is_none()
+                && let Some(to) = stood_in_just_now(deps, cfg, &history[..dctx.turn_start])
+            {
                 let mut asks = request.clone();
-                append_uncached_system_note(&mut asks.system, to.note(""));
+                append_uncached_system_note(&mut asks.system, to.note_beside());
                 asks.fallback = Some(to.clone());
+                asks.beside_usual = true;
+                asks.silent_chat = None;
                 let own = deps.cancel.first_request();
-                Some((
-                    Running::start(requests, deps.model, &asks, own, !wrote)?,
-                    to.to,
-                ))
-            });
-        if early.is_some() {
-            until = until.max(Some(Instant::now() + WORD_BESIDE_STAND_IN));
-            let asked = ("early_stand_in_asked", Instant::now());
-            first_word.early.push(asked);
+                early = Running::start(requests, deps.model, &asks, own, !wrote)
+                    .map(|running| (running, to.to));
+                if early.is_some() {
+                    let asked = ("early_stand_in_asked", Instant::now());
+                    first_word.early.push(asked);
+                }
+            }
         }
         let response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
@@ -6747,7 +6756,6 @@ fn drive_on<'scope>(
                     break None;
                 }
                 Heard::Silence(mut first) => {
-                    early = None;
                     // A word may promise what it says.
                     deps.cancel.stays();
                     // Somebody already waited when the news came: it is asked about on its own.
@@ -6763,10 +6771,11 @@ fn drive_on<'scope>(
                 asking.take();
             }
             let goes_on = beside || asking.gave_way();
-            let early = early.take();
             let stream = match sent {
                 Ok(stream) => {
-                    drop(early);
+                    if !word_step {
+                        early = None;
+                    }
                     stream
                 }
                 // The older model gets the blocked request as it is or not at all.
@@ -6779,6 +6788,7 @@ fn drive_on<'scope>(
                     // Blocked next, it is this one the older model gets.
                     request = request.repaired();
                     repaired = true;
+                    early = None;
                     continue;
                 }
                 Err(error) if no_word_came(&error, goes_on) => break None,
@@ -6791,17 +6801,14 @@ fn drive_on<'scope>(
                     fallback: to,
                 }) => {
                     let mut to = *to;
-                    let early = early.filter(|(_, model)| to.starts_with(model));
+                    let ready =
+                        (early.take()).filter(|(_, model)| !cut_start && to.starts_with(model));
                     let stood_in = fallback.is_some();
                     take_over(deps, cfg, fallback, category, to, before(cut_start))?;
-                    if let Some(mut first) = kept.take() {
-                        first.let_go("first_request_let_go_turn_handed_over");
-                    }
-                    if let Some((early, _)) = early {
-                        let now = Instant::now();
-                        first_word.early.push(("early_stand_in_took_over", now));
-                        kept = Some(early);
-                    } else if stood_in && became.is_some() && until.is_none() {
+                    kept = goes_to(ready, kept, promised, first_word);
+                    if word_step && kept.is_some()
+                        || stood_in && became.is_some() && until.is_none()
+                    {
                         // Its stop ended the word too. Who is next has its own time before one is due.
                         break None;
                     }
@@ -6940,9 +6947,13 @@ fn drive_on<'scope>(
                     category,
                     fallback: to,
                 }) => {
-                    take_over(deps, cfg, fallback, category, *to, before(cut_start))?;
-                    if let Some(mut first) = kept.take() {
-                        first.let_go("first_request_let_go_turn_handed_over");
+                    let mut to = *to;
+                    let ready =
+                        (early.take()).filter(|(_, model)| !cut_start && to.starts_with(model));
+                    take_over(deps, cfg, fallback, category, to, before(cut_start))?;
+                    kept = goes_to(ready, kept, promised, first_word);
+                    if word_step && kept.is_some() {
+                        break None;
                     }
                     hand_over(&mut request, &system, fallback);
                     continue;
@@ -7051,6 +7062,7 @@ fn drive_on<'scope>(
             response.blocks.retain(|block| !is_rest(block));
         } else if let Some(first) = first.as_mut().filter(|_| says_or_does(&response)) {
             first.let_go("first_request_let_go_nothing_promised");
+            early = None;
         }
         let opening = response.blocks.iter_mut().find_map(|b| match b {
             ContentBlock::Text { text, .. } => Some(text),
@@ -7554,11 +7566,6 @@ const WORD_TRIES: u32 = 2;
 // 10 minutes: the lane of #6529, 2027-01-02, for "a few minutes" there; a guess, not measured.
 const STOOD_IN_FOR_MS: u64 = 10 * 60_000;
 
-/// How long the usual model then has before a word is asked for, which ends the other's request.
-// 6 s: the lane of #6529, 2027-01-02. In the real case there the stop came after 4.8 s, and a word
-// asked for at 2 s would throw away what the stand-in had thought by then. One case, so not sure.
-const WORD_BESIDE_STAND_IN: Duration = Duration::from_secs(6);
-
 /// The first word a turn owes the person who waits on it ([`Waiting::word_within`]).
 #[derive(Default)]
 struct FirstWord {
@@ -7852,7 +7859,7 @@ fn hand_over(request: &mut ModelRequest, system: &[SystemBlock], stand_in: &Stan
 }
 
 /// Adds the stand-in that was blocked with `why` to who was asked, when its provider left that to
-/// the turn: one [beside](crate::exec::ModelFallback::is_beside) the usual model knows only itself.
+/// the turn: one [beside](ModelRequest::beside_usual) the usual model knows only itself.
 fn tell_who_was_asked(deps: &TurnDeps, fallback: &StandIn, why: &crate::exec::Refusal) {
     let Some((to, _)) = fallback.as_ref() else {
         return;
@@ -7863,7 +7870,8 @@ fn tell_who_was_asked(deps: &TurnDeps, fallback: &StandIn, why: &crate::exec::Re
             outcome: why.to_string(),
             said: why.said().cloned(),
         };
-        deps.cancel.set_models_tried(to.clone().with_outcome(last).0);
+        deps.cancel
+            .set_models_tried(to.clone().with_outcome(last).0);
     }
 }
 
@@ -7903,6 +7911,24 @@ fn take_over(
     };
     *fallback = Some((to, blocked));
     Ok(())
+}
+
+/// What the turn goes on with now that the usual model was stopped: what `early` has been thinking
+/// since the turn began, if it is who takes over. It wasn't told of a word that `promised` an answer.
+fn goes_to(
+    early: Option<(Running, String)>,
+    let_go: Option<Running>,
+    mut promised: bool,
+    first_word: &mut FirstWord,
+) -> Option<Running> {
+    if let Some(mut first) = let_go {
+        promised |= first.promised;
+        first.let_go("first_request_let_go_turn_handed_over");
+    }
+    let (early, _) = early?;
+    let now = Instant::now();
+    first_word.early.push(("early_stand_in_took_over", now));
+    Some(if promised { early.promise() } else { early })
 }
 
 /// The line that ends a step shown as it is written, when a stand-in wrote it. Where each step is a

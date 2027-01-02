@@ -2505,7 +2505,7 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
                         answer,
                         Ok(_) | Err(ModelError::Refused(_) | ModelError::RefusedForNow { .. })
                     );
-                    if fits && sent > 0 && !request.is_beside_usual() {
+                    if fits && sent > 0 && !request.beside_usual {
                         self.image_bytes.store(limit, Ordering::SeqCst);
                     }
                     // Only here is it known which images the refused request still had.
@@ -3076,7 +3076,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         // Not under the lock: a first word is asked for while this request still says nothing.
         let mut state = self.state().clone();
         let answer = self.complete_from(&mut state, request, cancel);
-        if !cancel.is_dropped() && !request.is_beside_usual() {
+        if !cancel.is_dropped() && !request.beside_usual {
             self.state().follow(state);
         }
         answer

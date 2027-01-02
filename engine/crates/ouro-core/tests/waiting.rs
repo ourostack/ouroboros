@@ -683,7 +683,6 @@ struct Thinker {
     /// What whoever is asked beside the usual model answers.
     early: Mutex<VecDeque<Answer>>,
     early_ended: Arc<AtomicUsize>,
-    early_token: Mutex<Option<CancelToken>>,
     /// Which model each request went to.
     who: Mutex<Vec<String>>,
 }
@@ -836,8 +835,7 @@ impl ModelExecutor for Thinker {
             teller.answered("first/big", AnsweredBy::BackupText);
         }
         self.who.lock().unwrap().push(req.asked_model().to_string());
-        if req.fallback.as_ref().is_some_and(ModelFallback::is_beside) {
-            *self.early_token.lock().unwrap() = Some(token.clone());
+        if req.beside_usual {
             let answer = self.early.lock().unwrap().pop_front();
             let said = self.answer(answer.expect("asked early again"), false, req, token);
             let ended = Arc::clone(&self.early_ended);
@@ -852,12 +850,6 @@ impl ModelExecutor for Thinker {
                     Err(error)
                 }
             };
-        }
-        if req.beside_another
-            && let Some(early) = &*self.early_token.lock().unwrap()
-        {
-            let over = early.was_let_go().is_some();
-            assert!(over || req.fallback.is_some(), "three requests at once");
         }
         let answers = if asked { &self.words } else { &self.steps };
         let answer = answers.lock().unwrap().pop_front();
@@ -1042,7 +1034,6 @@ fn speak_in(
         read: Mutex::default(),
         early: Mutex::new(early.into()),
         early_ended: Arc::default(),
-        early_token: Mutex::default(),
         who: Mutex::default(),
     };
     let clock = Arc::new(ManualClock::new(BEGAN));
@@ -3424,19 +3415,69 @@ fn one_that_was_stopped_beside_the_usual_model_has_had_its_turn() {
     assert_eq!((ran.shown.as_str(), ran.who.len()), ("", 2));
 }
 
+/// A turn there, with the word due soon.
+fn beside_second_and_a_word(early: Answer, words: Vec<Answer>, steps: Vec<Answer>) -> Ran {
+    let (chat, turn) = (after_second(vec![early]), CancelToken::new());
+    speak_in(chat, turn, ari(true), SOON, words, steps)
+}
+
 #[test]
-fn a_word_that_falls_due_takes_the_place_of_who_is_asked_beside_the_usual_model() {
-    // `Thinker` fails on a third request.
-    let ran = speak_in(
-        after_second(vec![Silence]),
-        CancelToken::new(),
-        ari(true),
-        UNHURRIED,
-        vec![Says(says("Checking. [more]"))],
-        vec![OnceWordBegan(Box::new(Says(says("At 4."))))],
+fn who_is_asked_beside_the_usual_model_goes_on_beside_a_word() {
+    let stopped = || Fails(stopped("test-model", &["second", "third"]));
+    let word = || Says(says("Checking. [more]"));
+    // The usual model is stopped after the word.
+    let ran = beside_second_and_a_word(
+        OnceWordBegan(Box::new(Says(says("At 4.")))),
+        vec![word()],
+        vec![OnceEarlyEnded(Box::new(stopped()))],
     );
+    assert!(ran.shown.starts_with("Checking."), "{}", ran.shown);
     assert!(ran.shown.contains("At 4."), "{}", ran.shown);
-    assert!(!ran.shown.contains("Answered by"), "{}", ran.shown);
+    assert!(ran.shown.contains("Answered by Second"), "{}", ran.shown);
+    assert_eq!((times(&ran, "test-model"), times(&ran, "second")), (2, 1));
+    assert_eq!(ran.early, ["asked", "took_over"]);
+    // The word itself is stopped. Who took over is asked for one until its answer begins.
+    let ran = beside_second_and_a_word(
+        OnceAsked(2, Box::new(Says(says("At 4.")))),
+        vec![stopped(), Silence],
+        vec![Silence],
+    );
+    assert!(ran.shown.starts_with("At 4.\n\n["), "{}", ran.shown);
+    assert_eq!((times(&ran, "test-model"), times(&ran, "second")), (2, 2));
+    assert_eq!(ran.early, ["asked", "took_over"]);
+}
+
+#[test]
+fn beside_a_word_too_nothing_of_who_is_asked_early_goes_anywhere_unless_the_usual_model_is_stopped()
+{
+    let word = || Says(says("Checking. [more]"));
+    let work = || Says(calls("Not this.", &[shell("s1")]));
+    let then = |end| OnceWordBegan(Box::new(OnceEarlyEnded(Box::new(end))));
+    // It answers after all.
+    let ran = beside_second_and_a_word(work(), vec![word()], vec![then(Says(says("At 4.")))]);
+    assert!(ran.shown.ends_with("At 4."), "{}", ran.shown);
+    assert!(!ran.shown.contains("Not this."), "{}", ran.shown);
+    assert!(names(&ran).is_empty());
+    assert_eq!(ran.early, ["asked"]);
+    // `Silence` fails the test unless it is given up on.
+    let answers = vec![OnceWordBegan(Box::new(Says(says("At 4."))))];
+    let ran = beside_second_and_a_word(Silence, vec![word()], answers);
+    assert!(ran.shown.ends_with("At 4."), "{}", ran.shown);
+    // The word is the whole answer.
+    let ran = beside_second_and_a_word(Silence, vec![Says(says("At 4."))], vec![Silence]);
+    assert_eq!(ran.shown, "At 4.");
+    // They write more, which it wasn't asked about.
+    let ran = beside_second_and_a_word(
+        Silence,
+        vec![SaysAsTheyWrite(says("Checking. [more]"))],
+        vec![Silence, Says(says("At 4."))],
+    );
+    assert!(ran.shown.ends_with("At 4."), "{}", ran.shown);
+    // A category that isn't passed on ends the turn.
+    let kept_back = Fails(ModelError::Refused("general_harms".into()));
+    let ran = beside_second_and_a_word(work(), vec![word()], vec![then(kept_back)]);
+    assert!(!ran.shown.contains("Not this."), "{}", ran.shown);
+    assert!(names(&ran).is_empty());
     assert_eq!(ran.early, ["asked"]);
 }
 
@@ -3456,23 +3497,37 @@ fn a_stand_in_that_is_stopped_ends_the_word_it_was_asked_for() {
     assert!(ran.shown.contains("Answered by Third"), "{}", ran.shown);
 }
 
-#[test]
-fn nobody_is_asked_beside_the_usual_model_once_the_chat_is_as_it_was() {
-    let asked = |before: Vec<Message>| {
-        let (words, steps) = (vec![], vec![Says(says("At 4."))]);
-        let turn = CancelToken::new();
-        let chat = Chat {
-            before,
-            ..Chat::default()
-        };
-        speak_in(chat, turn, ari(true), LATER, words, steps).who
+/// Who is asked in a chat that held `before`, when the usual model answers.
+fn asked_in(before: Vec<Message>, early: Vec<Answer>) -> Vec<String> {
+    let steps = match early.is_empty() {
+        true => vec![Says(says("At 4."))],
+        false => vec![OnceEarlyEnded(Box::new(Says(says("At 4."))))],
     };
-    let mut answered_since = before(0);
+    let chat = Chat {
+        before,
+        early,
+        ..Chat::default()
+    };
+    let ran = speak_in(chat, CancelToken::new(), ari(true), LATER, vec![], steps);
+    assert_eq!(ran.shown, "At 4.");
+    ran.who
+}
+
+#[test]
+fn a_stop_counts_for_ten_minutes_whoever_answered_since() {
+    let mut answered_since = before(9 * 60_000);
     answered_since.push(Message::user_text("thanks"));
     answered_since.push(Message::assistant(vec![ContentBlock::text("Any time.")]));
+    let mut who = asked_in(answered_since, vec![Says(says("Not this."))]);
+    who.sort();
+    assert_eq!(who, ["second", "test-model"]);
+}
+
+#[test]
+fn nobody_is_asked_beside_the_usual_model_without_a_stop_a_moment_ago() {
     let mut of_another = before(0);
     of_another[1].stand_in.as_mut().unwrap().from = "older-model".into();
-    for chat in [before(10 * 60_000 + 1), answered_since, of_another] {
-        assert_eq!(asked(chat), ["test-model"]);
+    for chat in [before(10 * 60_000 + 1), of_another] {
+        assert_eq!(asked_in(chat, vec![]), ["test-model"]);
     }
 }

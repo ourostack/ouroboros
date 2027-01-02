@@ -61,7 +61,7 @@ impl<'a> StoodIn<'a> {
         let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
         // One asked beside the usual model counts only if the turn went on with it.
         let counts = |(request, token): &(ModelRequest, CancelToken)| {
-            !request.is_beside_usual() || token.was_let_go() == Some(false)
+            !request.beside_usual || token.was_let_go() == Some(false)
         };
         asked.take().filter(counts).map(|(request, _)| request)
     }
@@ -76,7 +76,7 @@ impl ModelExecutor for StoodIn<'_> {
         if request.fallback.is_some() {
             let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
             // One asked beside the usual model can start late, once another has stood in.
-            if asked.is_none() || !request.is_beside_usual() {
+            if asked.is_none() || !request.beside_usual {
                 *asked = Some((request.clone(), cancel.clone()));
             }
         }

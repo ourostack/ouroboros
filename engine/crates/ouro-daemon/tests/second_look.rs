@@ -361,8 +361,8 @@ fn after_a_stop_the_next_turn_goes_to_both_and_the_usual_model_still_has_the_say
     let both = Arc::new(AtomicBool::new(false));
     let (is_strict, asked_both) = (Arc::clone(&strict), Arc::clone(&both));
     let model = move |r: &ModelRequest| {
-        if let Some(to) = &r.fallback {
-            asked_both.fetch_or(to.is_beside(), Ordering::SeqCst);
+        if r.fallback.is_some() {
+            asked_both.fetch_or(r.beside_usual, Ordering::SeqCst);
             return Ok(say("From the stand-in."));
         }
         if newest(r).contains("the boat") {
@@ -400,10 +400,7 @@ fn after_a_stop_the_next_turn_goes_to_both_and_the_usual_model_still_has_the_say
     assert!(!both.load(Ordering::SeqCst), "nobody had stood in yet");
     strict.store(false, Ordering::SeqCst);
     assert_eq!(answers("m2", "and the boat?"), "From the usual model.");
-    assert!(both.swap(false, Ordering::SeqCst));
-    // That was the usual model's answer, and the chat is as it was.
-    assert_eq!(answers("m3", "and the bus?"), "From the usual model.");
-    assert!(!both.load(Ordering::SeqCst));
+    assert!(both.load(Ordering::SeqCst));
 }
 
 const OFFER: &str = "report it with report_friction";

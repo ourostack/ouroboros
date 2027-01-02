@@ -1384,8 +1384,8 @@ impl CancelToken {
             .is_none_or(|beside| beside.stands() & (FIRST_BEGAN | ASKED_TWICE) == 0)
     }
 
-    /// Whether this request may now be asked a second time beside itself, so that a turn never
-    /// has three out. The first request then takes the place of a word that hasn't begun, and a
+    /// Whether this request may now be asked a second time beside itself, so that a model never
+    /// has three out for one step. The first request then takes the place of a word that hasn't begun, and a
     /// word waits until the first has ended.
     pub fn may_ask_twice(&self) -> bool {
         self.beside().is_none_or(|beside| match beside.is_word {
@@ -2518,6 +2518,10 @@ pub struct ModelRequest {
     /// without, since the first may be stuck on just that.
     #[serde(skip)]
     pub beside_another: bool,
+    /// Whether `fallback` is asked beside the usual model, before anything stopped that: nobody
+    /// knows yet whether its answer is wanted.
+    #[serde(skip)]
+    pub beside_usual: bool,
     /// Who words what a backup model is told. Never sent or saved.
     #[serde(skip)]
     pub on_backup: Option<BackupTeller>,
@@ -2680,11 +2684,6 @@ impl ModelFallback {
         }
     }
 
-    /// Whether `to` is asked beside `from`, so nobody knows yet whether its answer is wanted.
-    pub fn is_beside(&self) -> bool {
-        self.tried.is_empty() && !self.answered
-    }
-
     /// Puts `model` before the others. False when it isn't one of those that may be asked.
     pub(crate) fn starts_with(&mut self, model: &str) -> bool {
         let is_it = |id: &String| model_name(id) == model_name(model);
@@ -2732,20 +2731,22 @@ impl ModelFallback {
         format!("You are {to}, standing in for {from}")
     }
 
+    /// What one asked [beside](ModelRequest::beside_usual) the usual model is told.
+    pub(crate) fn note_beside(&self) -> String {
+        format!(
+            "[harness: who is answering] You are {to}. {from}, this agent's usual model, is being asked this at the same time. \
+             What happened: the model provider's safety check stopped an earlier turn in this chat a few minutes ago, and you answered it. \
+             If {from} is stopped again, you stand in for it until this turn ends: what you write goes out and your calls run, \
+             with a line for whoever reads it that says who answered and why, so leave that out. \
+             If it isn't, nobody sees what you write here and none of your calls run. \
+             Judge the request yourself, as you would any other.",
+            to = model_name(&self.to),
+            from = model_name(&self.from),
+        )
+    }
+
     /// What the model that stands in is told, with what the turn said and did `before` it.
     pub fn note(&self, before: &str) -> String {
-        if self.is_beside() {
-            return format!(
-                "[harness: who is answering] You are {to}. {from}, this agent's usual model, is being asked this at the same time. \
-                 What happened: the model provider's safety check stopped an earlier turn in this chat a few minutes ago, and you answered it. \
-                 If {from} is stopped again, you stand in for it until this turn ends: what you write goes out and your calls run, \
-                 with a line for whoever reads it that says who answered and why, so leave that out. \
-                 If it isn't, nobody sees what you write here and none of your calls run. \
-                 Judge the request yourself, as you would any other.",
-                to = model_name(&self.to),
-                from = model_name(&self.from),
-            );
-        }
         let before = match before {
             "" => "What was said or done earlier in this turn still stands.",
             before => before,
@@ -2922,11 +2923,6 @@ impl ModelRequest {
         self.fallback.as_ref().is_some_and(|f| !f.answered)
     }
 
-    /// Whether this goes [beside](ModelFallback::is_beside) the usual model's own request.
-    pub fn is_beside_usual(&self) -> bool {
-        self.fallback.as_ref().is_some_and(ModelFallback::is_beside)
-    }
-
     /// The model that is to answer this: the older one, once it took over from `model`.
     pub fn asked_model(&self) -> &str {
         self.fallback.as_ref().map_or(&self.model, |f| &f.to)
@@ -3055,6 +3051,7 @@ impl ModelRequest {
             silent_chat: None,
             ends_turn: EndsTurn::default(),
             beside_another: false,
+            beside_usual: false,
             on_backup: None,
             partway: false,
         }
@@ -3086,6 +3083,7 @@ impl ModelRequest {
             silent_chat: self.silent_chat.clone(),
             ends_turn: self.ends_turn,
             beside_another: self.beside_another,
+            beside_usual: self.beside_usual,
             on_backup: self.on_backup.clone(),
             partway: self.partway,
         }

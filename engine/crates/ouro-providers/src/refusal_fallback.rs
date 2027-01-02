@@ -142,12 +142,12 @@ pub(crate) fn naming_fallback(
     let cancel = cancel.clone();
     let from = request.model.clone();
     let handed_over = request.is_handed_over();
+    let beside = request.beside_usual;
     let before = request.fallback.clone();
     let never: Vec<_> = request.never_stand_in.iter().map(|m| plain(m)).collect();
     let named = move |error| {
         let mut tried = before.as_ref().map_or_else(Vec::new, |f| f.tried.clone());
         let first = tried.first().map(|t| t.outcome.clone());
-        let beside = before.as_ref().is_some_and(ModelFallback::is_beside);
         let (outcome, said) = match (&error, &first) {
             (ModelError::Refused(why), _) => (why.to_string(), why.said().cloned()),
             (
@@ -362,6 +362,7 @@ mod tests {
         let ends = |to: &str, error: ModelError| {
             let mut request = ModelRequest::new("outward", "claude-opus-5.6", Vec::new());
             request.fallback = Some(ModelFallback::beside("claude-opus-5.6", to));
+            request.beside_usual = true;
             let cancel = CancelToken::new();
             let error = naming_fallback(Err(error), &request, Some(all()), &cancel).err();
             assert!(
