@@ -279,7 +279,8 @@ CREATE TABLE IF NOT EXISTS daemon_events (
     turn_id INTEGER,
     preparation TEXT,
     session_id TEXT,
-    turn_ms INTEGER
+    turn_ms INTEGER,
+    request TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS daemon_event_slot ON daemon_events (seq % 512);";
 
@@ -288,8 +289,8 @@ fn has_unversioned(conn: &Connection) -> Result<bool> {
     let found: usize = conn.query_row(
         "SELECT count(*) FROM pragma_table_info('jobs') j, pragma_table_info('turn_attempts') t \
          WHERE j.name = 'machine_id' AND t.name = 'machine_id' \
-         AND 3 = (SELECT count(*) FROM pragma_table_info('daemon_events') \
-                  WHERE name IN ('preparation', 'session_id', 'turn_ms')) \
+         AND 4 = (SELECT count(*) FROM pragma_table_info('daemon_events') \
+                  WHERE name IN ('preparation', 'session_id', 'turn_ms', 'request')) \
          AND 6 = (SELECT count(*) FROM sqlite_master \
                   WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_activity', 'inbound_received', \
                                                  'inbound_peer_board', 'side_effect_at', 'daemon_event_slot'))",
@@ -444,6 +445,7 @@ fn migrate_locked(
         ("preparation", "TEXT"),
         ("session_id", "TEXT"),
         ("turn_ms", "INTEGER"),
+        ("request", "TEXT"),
     ] {
         let version = SCHEMA_VERSION as usize;
         ensure_column(&tx, &mut step, version, "daemon_events", column, sql_type)?;

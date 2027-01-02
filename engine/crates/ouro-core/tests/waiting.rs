@@ -723,6 +723,7 @@ impl Thinker {
                 return self.answer(*then, asked, req, token);
             }
         };
+        token.heard();
         self.answered.lock().unwrap().push((asked, req.effort));
         let last = req.messages.last().unwrap().text();
         self.read.lock().unwrap().push(last);
@@ -858,6 +859,8 @@ struct Ran {
     ended: Vec<Reached>,
     /// What was said of the backup model and its answers, in order.
     credited: Vec<&'static str>,
+    /// What its records say of each request for a word.
+    requested: Vec<TelemetryEvent>,
 }
 
 /// Runs a turn whose first word is due after `within`.
@@ -963,7 +966,9 @@ fn speak_on(
         });
         of_this_turn.collect()
     };
+    let requested = events.iter().filter(|e| e.name == "word_request");
     Ran {
+        requested: requested.cloned().collect(),
         told: of("first_word_")
             .into_iter()
             .map(|(name, _)| name)
@@ -1024,6 +1029,35 @@ fn a_model_that_thinks_on_in_silence_is_asked_for_a_word_and_then_goes_on() {
     // At another effort, its request would lose the chat's prompt cache.
     assert_eq!(ran.answered, [WORD, STEP, STEP]);
     assert!(!ran.history.iter().any(|m| m.text().contains(ASKED)));
+}
+
+/// Whether the word is slow because its request lost the prompt cache can be looked up afterwards.
+#[test]
+fn what_each_words_request_read_from_the_cache_is_on_record() {
+    let used = Usage {
+        input_tokens: 7,
+        output_tokens: 5,
+        cache_read_tokens: 400_000,
+        cache_write_tokens: 40,
+    };
+    let word = || {
+        let mut events = says("Checking the timetable.");
+        events.insert(0, ModelEvent::Usage(used));
+        Says(events)
+    };
+    let beside = speak(ari(false), SOON, vec![word()], vec![Silence, Says(rest())]);
+    let alone = speak(ari(false), Duration::ZERO, vec![word()], vec![Says(rest())]);
+    for ran in [beside, alone] {
+        let [request] = &ran.requested[..] else {
+            panic!("{:?}", ran.requested);
+        };
+        let number = |key: &str| request.attrs[key].as_u64();
+        assert_eq!(number("input_tokens"), Some(7));
+        assert_eq!(number("cache_read_tokens"), Some(400_000));
+        assert_eq!(number("cache_write_tokens"), Some(40));
+        assert!(number("first_byte_ms").is_some());
+        assert!(request.attrs.contains_key("turn_id"));
+    }
 }
 
 /// Each word asked for has one ending on record, with the turn's own id.
@@ -1821,6 +1855,23 @@ fn the_word_and_the_request_beside_it_give_way_to_each_other() {
 
     turn.cancel();
     assert!(first.is_cancelled() && !first.is_dropped());
+}
+
+/// Its provider says more later, and the request beside it hears from its own.
+#[test]
+fn the_first_byte_of_a_request_is_its_own_and_the_first() {
+    let turn = CancelToken::new();
+    let first = turn.first_request();
+    first.heard();
+    let word = turn.word_beside(&first);
+    assert_eq!(word.first_byte(), None);
+    // As the providers do, which ask under a token of their own.
+    word.child().heard();
+    let came = word.first_byte();
+    assert!(came.is_some());
+    std::thread::sleep(Duration::from_millis(2));
+    word.child().heard();
+    assert_eq!(word.first_byte(), came);
 }
 
 fn cut_off() -> Vec<ModelEvent> {

@@ -26,7 +26,7 @@ use crate::policy::{
     StoredApproval, validate_answer_against_checkpoint,
 };
 use crate::redact::SecretRedactor;
-use crate::telemetry::{Level, TelemetryEvent, TelemetrySink, Turn, TurnScope};
+use crate::telemetry::{Level, TelemetryEvent, TelemetrySink, Turn, TurnScope, WORD_REQUEST};
 use crate::waiting::{
     NOT_SENT, StillGoes, TOLD_ALREADY, Wait, Waiting, after_more, go_ahead, is_rest,
     may_open_with_more, still_goes,
@@ -6558,6 +6558,7 @@ fn drive_on<'scope>(
             let beside = kept.as_ref().filter(|_| word_step);
             let asking = match beside {
                 Some(first) => deps.cancel.word_beside(first.cancel()),
+                None if word_step => deps.cancel.first_request(),
                 None => deps.cancel.clone(),
             };
             let beside = beside.is_some();
@@ -6739,7 +6740,12 @@ fn drive_on<'scope>(
             };
             asking.take();
             match response_res {
-                Ok(resp) => break Some(resp),
+                Ok(resp) => {
+                    if word_step {
+                        first_word.came(deps, cfg, &resp.usage, asking.first_byte());
+                    }
+                    break Some(resp);
+                }
                 Err(error) if no_word_came(&error, beside && !shown_some) => break None,
                 Err(err @ ModelError::Refused(_)) => return Err(err.into()),
                 // What it had begun to say isn't kept, as its docs ask.
@@ -7380,6 +7386,19 @@ impl FirstWord {
             self.on_record = true;
             record_at(deps, cfg, "first_word_due", Instant::now());
         }
+    }
+
+    /// What a request for it used, and how long that waited for its `first_byte`.
+    fn came(&self, deps: &TurnDeps, cfg: &TurnConfig, used: &Usage, first_byte: Option<Duration>) {
+        let mut event = event(deps, cfg, WORD_REQUEST, Level::Info)
+            .attr("turn_id", deps.cancel.turn_id())
+            .attr("input_tokens", used.input_tokens)
+            .attr("cache_read_tokens", used.cache_read_tokens)
+            .attr("cache_write_tokens", used.cache_write_tokens);
+        if let Some(ms) = first_byte.and_then(|waited| u64::try_from(waited.as_millis()).ok()) {
+            event = event.attr("first_byte_ms", ms);
+        }
+        deps.telemetry.emit(event);
     }
 
     /// How that `ended`: whose words reached them, if any did.

@@ -555,16 +555,20 @@ impl TelemetrySink for LedgerSink {
             && event.name.starts_with("first_request_");
         let preparation = event.preparation_summary();
         let tried = event.block_tried();
-        let persist =
-            of_a_turn || preparation.is_some() || tried.is_some() || event.level >= Level::Warn;
+        let request = event.request_summary();
+        let persist = of_a_turn
+            || preparation.is_some()
+            || request.is_some()
+            || tried.is_some()
+            || event.level >= Level::Warn;
         let mut summary = TelemetryEvent::new(
             label(&event.component, &self.redactor),
             label(&event.name, &self.redactor),
             event.level,
             event.ts_ms,
         );
-        if let Some(preparation) = preparation {
-            summary = preparation;
+        if let Some(numbers) = preparation.or(request) {
+            summary = numbers;
         }
         if let Some(block) = event.block_summary().or(tried) {
             summary = block;
