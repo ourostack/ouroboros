@@ -1,0 +1,1 @@
+In a chat that shows text as it's written, such as Teams or Telegram, someone who asks a question and wants something else done in the same message gets the answer first. The agent takes its notes and hands work off after that, and tells them if either failed.
