@@ -399,8 +399,8 @@ class MomentModel(ModelMock):
             return handler.send_json(404, {"error": {"message": "no fixture route"}})
         raw = read_request_body(handler)
         body = json.loads(raw)
-        request = ModelRequest(len(self.requests) + 1, handler.path, body, {}, raw=raw)
         with self.lock:
+            request = ModelRequest(len(self.requests) + 1, handler.path, body, {}, raw=raw)
             self.requests.append(request)
         text = "\n".join(request.all_texts())
         if request.is_quick_question():
@@ -465,8 +465,9 @@ class MomentModel(ModelMock):
             with patience.open(request, IN_TURN_WAIT_SECONDS - (before - patience.left)) as response:
                 raw = response.read()
                 content_type = response.headers.get("Content-Type", "text/event-stream")
-            self.responses.append(raw.decode())
-            self.replied_to.append(number)
+            with self.lock:
+                self.responses.append(raw.decode())
+                self.replied_to.append(number)
             return handler.send_body(200, raw, content_type)
         except (urllib.error.URLError, TimeoutError) as error:
             self.limit_seconds = limit_seconds(error) if hasattr(error, "code") else None
