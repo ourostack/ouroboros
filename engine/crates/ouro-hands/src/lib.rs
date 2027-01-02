@@ -32,7 +32,7 @@ pub use search::{
     SearchHttpClient, SearchHttpResponse, SearchKeyProvider, WebSearchResponse, WebSearchTools,
     parse_wikipedia_json,
 };
-pub use shell::{ApartFor, AsksApart, RunsApart, ShellTools, wait_for};
+pub use shell::{ApartFor, AsksApart, COMMAND_OUTPUT, RunsApart, ShellTools, wait_for};
 pub use skills::{LenientSkillsLoad, SkillTools, load_bundle_skills_lenient, parse_legacy_skill};
 pub use toolset::{CompositeTools, base_tools, with_subagents};
 pub use vision::VisionTools;

@@ -2988,7 +2988,7 @@ fn read(world: &World, session: &str, tool: &str, input: Value) -> Value {
     });
     let result = result.next_back().unwrap();
     let text = result.as_str().or_else(|| result[0]["text"].as_str());
-    serde_json::from_str(text.unwrap()).unwrap()
+    serde_json::from_str(ouro_core::outside::unmarked(text.unwrap())).unwrap()
 }
 
 #[test]

@@ -13,6 +13,7 @@ use crate::heart::hand_off::{answered, turn_that_may_hear};
 use crate::heart::monitors::{Scan, turn_key};
 use ouro_arc::{ArcStore, KIND_SCHEDULED_TASKS, Record};
 use ouro_core::hooks::{HookEvent, Hooks};
+use ouro_core::outside::Words;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::Turn;
 use ouro_core::turn::after_tool;
@@ -23,7 +24,7 @@ use ouro_core::{
 use ouro_mind::now::NEWS_PREFIX;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -187,8 +188,9 @@ pub(crate) struct Chat {
 pub(crate) struct Looks {
     tools: Arc<dyn ToolExecutor>,
     /// The tools that only look, as the turn last had them listed: it does so before each step's
-    /// calls, and an MCP server that starts again may list a tool differently.
-    looks: Mutex<HashSet<String>>,
+    /// calls, and an MCP server that starts again may list a tool differently. Each with where its
+    /// words come from, when that is outside.
+    looks: Mutex<HashMap<String, Option<String>>>,
     /// How long they are waited for: [`SOON`], unless the daemon was told otherwise.
     soon: Duration,
     /// How long after that: [`QUICK`], unless the daemon was told otherwise.
@@ -270,6 +272,7 @@ impl Looks {
         }
         let (tools, this) = (Arc::clone(&self.tools), Arc::clone(&running));
         let (call, ctx) = (call.clone(), ctx.clone());
+        let outside = locked(&self.looks).get(&call.name).cloned().flatten();
         let first = ouro_sandbox::alike();
         let turn = Turn::current();
         let started = std::thread::Builder::new()
@@ -280,10 +283,17 @@ impl Looks {
                 // A token of its own: once let go, the look goes on when its turn ends or is
                 // stopped.
                 let own = &this.cancel;
-                let out = ouro_core::panics::catch(|| tools.execute_cancellable(&call, &ctx, own))
-                    .unwrap_or_else(|said| {
-                        ToolOutcome::error(format!("the tool hit a bug and stopped: {said}"))
-                    });
+                let mut out =
+                    ouro_core::panics::catch(|| tools.execute_cancellable(&call, &ctx, own))
+                        .unwrap_or_else(|said| {
+                            ToolOutcome::error(format!("the tool hit a bug and stopped: {said}"))
+                        });
+                // No turn is there to say it once the look was let go.
+                if out.words.is_unsaid()
+                    && let Some(from) = outside
+                {
+                    out.words = Words::From(from);
+                }
                 let let_go = {
                     let mut slot = locked(&this.slot);
                     slot.out = Some(out.clone());
@@ -344,7 +354,7 @@ impl Looks {
                              know or that you're looking.",
                         );
                     }
-                    return ToolOutcome::ok(said);
+                    return ToolOutcome::ok(said).with_words(Words::Own);
                 }
                 until = Some(Instant::now() + self.soon);
             }
@@ -422,7 +432,7 @@ impl ToolExecutor for Looks {
         let looks = listed
             .iter()
             .filter(|d| d.effect == Effect::Read || ALSO_LOOKS.contains(&d.name.as_str()));
-        *locked(&self.looks) = looks.map(|d| d.name.clone()).collect();
+        *locked(&self.looks) = looks.map(|d| (d.name.clone(), d.outside.clone())).collect();
         listed
     }
 
@@ -440,7 +450,7 @@ impl ToolExecutor for Looks {
         if !unheard {
             *locked(&self.silence) = Silence::default();
         }
-        if ctx.approved || !locked(&self.looks).contains(&call.name) {
+        if ctx.approved || !locked(&self.looks).contains_key(&call.name) {
             let out = self.tools.execute_cancellable(call, ctx, cancel);
             // A word to them starts the next silence afresh.
             if call.name == "send_message" && !out.is_error {

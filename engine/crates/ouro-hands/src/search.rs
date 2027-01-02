@@ -653,7 +653,8 @@ impl ToolExecutor for WebSearchTools {
                 }),
             )
             .for_web_lookup()
-            .in_chat(),
+            .in_chat()
+            .with_outside("web search results"),
         ]
     }
 

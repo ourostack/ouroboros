@@ -5,6 +5,7 @@ use crate::message::{
     ContentBlock, ESTIMATED_MEDIA_BYTES, Effect, Message, SILENT_REPLY, ToolDescriptor,
     estimate_block_bytes,
 };
+use crate::outside::Words;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -3634,6 +3635,9 @@ pub struct ToolOutcome {
     pub not_run: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<ContentBlock>,
+    /// Whose words `content` holds. The turn loop marks those from outside.
+    #[serde(default, skip_serializing_if = "Words::is_unsaid")]
+    pub words: Words,
 }
 
 impl ToolOutcome {
@@ -3643,6 +3647,7 @@ impl ToolOutcome {
             is_error: false,
             not_run: false,
             media: Vec::new(),
+            words: Words::Unsaid,
         }
     }
 
@@ -3652,15 +3657,18 @@ impl ToolOutcome {
             is_error: false,
             not_run: false,
             media,
+            words: Words::Unsaid,
         }
     }
 
+    /// What went wrong, in the tool's own words.
     pub fn error(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
             is_error: true,
             not_run: false,
             media: Vec::new(),
+            words: Words::Own,
         }
     }
 
@@ -3670,6 +3678,12 @@ impl ToolOutcome {
             not_run: true,
             ..Self::error(why)
         }
+    }
+
+    /// Says whose words it holds.
+    pub fn with_words(mut self, words: Words) -> Self {
+        self.words = words;
+        self
     }
 }
 

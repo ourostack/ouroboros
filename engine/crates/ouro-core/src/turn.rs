@@ -8334,7 +8334,8 @@ struct SearchMatches<'a> {
 }
 
 /// Redacts a finished call's output, runs the post-tool hook, records telemetry and appends
-/// the result, with any context the call's hooks added after it.
+/// the result, marked when its words come from `outside` (see [`crate::outside`]), with any
+/// context the call's hooks added after it.
 fn settle(
     deps: &TurnDeps,
     cfg: &TurnConfig,
@@ -8357,6 +8358,7 @@ fn settle(
         is_error,
         not_run,
         media,
+        ..
     } = out;
     let mut usage = event(deps, cfg, "tool_call", Level::Debug)
         .attr("tool", call.name.as_str())
@@ -8396,7 +8398,9 @@ pub fn after_tool(
         mut is_error,
         not_run,
         mut media,
+        words,
     } = out;
+    let mut from = words.source(None).map(|from| redactor.redact(from));
     let mut content = redactor.redact(&content);
     let mut input =
         serde_json::json!({ "args": call.input, "content": content, "is_error": is_error });
@@ -8408,16 +8412,21 @@ pub fn after_tool(
         content = format!("blocked by hook: {reason}");
         is_error = true;
         media.clear();
+        from = None;
     } else if let Some(replaced) = post.content {
         content = redactor.redact(&replaced);
     }
     let mut context = pre_context.to_vec();
     context.extend(post.injected_context);
+    if let Some(from) = from.filter(|_| !content.trim().is_empty()) {
+        content = crate::outside::mark(&from, &content);
+    }
     ToolOutcome {
         content: with_hook_context(content, &context),
         is_error,
         not_run,
         media,
+        words: crate::outside::Words::Own,
     }
 }
 
@@ -8563,6 +8572,10 @@ fn process_calls(
             .iter()
             .find(|d| d.name == name)
             .is_none_or(|d| d.effect == Effect::Read)
+    };
+    let outside = |name: &str| {
+        let tool = descriptors.iter().find(|d| d.name == name)?;
+        tool.outside.as_deref()
     };
     let width = cfg.max_parallel_reads.max(1);
     let is_rest = |call: &ToolCall| cfg.rest_enabled && call.name == "rest";
@@ -8778,6 +8791,12 @@ fn process_calls(
             // redact model-visible output and mutate `is_error = true`: a succeeded side effect
             // whose output was redacted by a hook still executed and MUST record `Executed`.
             let raw_executor_failed = out.is_error;
+            let mut out = out;
+            if out.words.is_unsaid()
+                && let Some(from) = outside(&member.call.name)
+            {
+                out.words = crate::outside::Words::From(from.into());
+            }
             settle(
                 deps,
                 cfg,

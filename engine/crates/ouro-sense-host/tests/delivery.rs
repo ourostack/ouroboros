@@ -194,6 +194,11 @@ fn from_peer(key: &str, text: &str) -> InboundParams {
     p
 }
 
+/// `text` as the agent reads it when [`from_peer`] brings it.
+fn heard(text: &str) -> String {
+    ouro_core::outside::mark("a message from another agent, did:key:butler", text)
+}
+
 #[test]
 fn a_reused_peer_answer_binds_the_turn_before_its_different_final_reply() {
     use ouro_core::{ManualClock, Trust};
@@ -292,11 +297,11 @@ fn boundary_progress_covers_what_was_read_then_not_a_later_saved_question() {
     let gate = Arc::new(Gate::default());
     let held = gate.clone();
     let runner = FnRunner::new(move |req, _| {
-        if req.text == "begin" {
+        if req.text == heard("begin") {
             held.pass();
-            assert_eq!(req.cancel.take_steering(), ["before"]);
+            assert_eq!(req.cancel.take_steering(), [heard("before")]);
             held.pass();
-            assert_eq!(req.cancel.take_steering(), ["after"]);
+            assert_eq!(req.cancel.take_steering(), [heard("after")]);
             held.pass();
             TurnReply::Sent
         } else {
@@ -346,7 +351,7 @@ fn boundary_progress_covers_what_was_read_then_not_a_later_saved_question() {
     reopened.host.shutdown();
     assert_eq!(
         after.kinds(),
-        [(OutboundKind::Message, "echo: after".into())]
+        [(OutboundKind::Message, format!("echo: {}", heard("after")))]
     );
     assert_eq!(
         reopened
@@ -361,7 +366,7 @@ fn boundary_progress_covers_what_was_read_then_not_a_later_saved_question() {
         peer.kinds(),
         [
             (OutboundKind::Message, "progress".into()),
-            (OutboundKind::Message, "after".into())
+            (OutboundKind::Message, heard("after"))
         ]
     );
 }
@@ -396,18 +401,18 @@ fn later_question_is_answered(later: Later, busy: bool) {
     let held = gate.clone();
     let runs = AtomicUsize::new(0);
     let runner = FnRunner::new(move |req, _| {
-        if req.text == "after" {
+        if req.text == heard("after") {
             return TurnReply::Text("answer: after".into());
         }
         let first = runs.fetch_add(1, Ordering::SeqCst) == 0;
         held.pass();
         if !first {
             let read = req.cancel.take_steering();
-            assert_eq!(read.last().map(String::as_str), Some("after"), "{later:?}");
+            assert_eq!(read.last(), Some(&heard("after")), "{later:?}");
             return TurnReply::Text("not sent: the note stands in for it".into());
         }
         if matches!(later, Later::ReadByTheFirstAttempt) {
-            assert_eq!(req.cancel.take_steering(), ["after"]);
+            assert_eq!(req.cancel.take_steering(), [heard("after")]);
         }
         std::thread::sleep(T);
         TurnReply::Silent
@@ -490,11 +495,11 @@ fn a_file_does_not_silence_the_answer_to_a_question_that_runs_by_itself() {
     let gate = Arc::new(Gate::default());
     let held = gate.clone();
     let runner = FnRunner::new(move |req, _| {
-        if req.text == "after" {
+        if req.text == heard("after") {
             return TurnReply::Text("answer: after".into());
         }
         held.pass();
-        assert_eq!(req.cancel.take_steering(), ["after"]);
+        assert_eq!(req.cancel.take_steering(), [heard("after")]);
         held.pass();
         TurnReply::NeedsApproval(card())
     });
@@ -522,16 +527,16 @@ fn a_file_does_not_silence_the_answer_to_a_question_that_runs_by_itself() {
 fn an_earlier_turns_file_does_not_answer_a_question_a_later_turn_reads() {
     let gate = Arc::new(Gate::default());
     let held = gate.clone();
-    let runner = FnRunner::new(move |req, _| match req.text.as_str() {
-        "begin" => {
+    let runner = FnRunner::new(move |req, _| match &req.text {
+        text if *text == heard("begin") => {
             held.pass();
-            assert_eq!(req.cancel.take_steering(), ["after", "third"]);
+            assert_eq!(req.cancel.take_steering(), [heard("after"), heard("third")]);
             held.pass();
             TurnReply::NeedsApproval(card())
         }
-        "after" => {
+        text if *text == heard("after") => {
             held.pass();
-            assert_eq!(req.cancel.take_steering(), ["third"]);
+            assert_eq!(req.cancel.take_steering(), [heard("third")]);
             TurnReply::Text("not sent: the note stands in for it".into())
         }
         text => TurnReply::Text(format!("answer: {text}")),
@@ -560,7 +565,7 @@ fn an_earlier_turns_file_does_not_answer_a_question_a_later_turn_reads() {
     gate.release();
     assert!(rig.host.wait_idle(T));
     let said: Vec<_> = peer.kinds().into_iter().map(|(_, text)| text).collect();
-    assert_eq!(said.last().map(String::as_str), Some("answer: third"));
+    assert_eq!(said.last(), Some(&format!("answer: {}", heard("third"))));
     assert!(!said.iter().any(|text| text.starts_with("not sent")));
     client.shutdown();
     rig.host.shutdown();
@@ -612,7 +617,7 @@ fn after_a_restart_a_file_does_not_settle_a_question_before_the_turn_that_read_i
     let held = gate.clone();
     let runner = FnRunner::new(move |req, _| {
         held.pass();
-        assert_eq!(req.cancel.take_steering(), ["after"]);
+        assert_eq!(req.cancel.take_steering(), [heard("after")]);
         held.pass();
         TurnReply::Sent
     });
@@ -737,11 +742,11 @@ fn after_a_restart_a_question_is_answered_though_the_note_before_it_cannot_be_re
     let gate = Arc::new(Gate::default());
     let held = gate.clone();
     let runner = FnRunner::new(move |req, _| {
-        if req.text == "after" {
+        if req.text == heard("after") {
             return TurnReply::Sent;
         }
         held.pass();
-        assert_eq!(req.cancel.take_steering(), ["after"]);
+        assert_eq!(req.cancel.take_steering(), [heard("after")]);
         held.pass();
         TurnReply::Sent
     });
@@ -893,7 +898,7 @@ fn a_question_answered_with_a_file_is_not_answered_again_though_the_turn_died() 
     let held = gate.clone();
     let runs = AtomicUsize::new(0);
     let runner = FnRunner::new(move |req, _| {
-        assert_eq!(req.text, "begin", "the question ran again by itself");
+        assert_eq!(req.text, heard("begin"), "the question ran again by itself");
         let first = runs.fetch_add(1, Ordering::SeqCst) == 0;
         held.pass();
         let _ = req.cancel.take_steering();

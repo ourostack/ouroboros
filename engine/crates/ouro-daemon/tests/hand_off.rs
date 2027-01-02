@@ -7,6 +7,7 @@ use crate::lanes_reminders_checkpoints::{
 use crate::mcp_pays_once::shop_server;
 use crate::quiet_looks::QuietLooks;
 use ouro_arc::{ArcStore, KIND_HAND_OFFS, KIND_OBLIGATIONS, KIND_SCHEDULED_TASKS, TASK_WATCHING};
+use ouro_core::outside::unmarked;
 use ouro_core::{
     Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, Role, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
@@ -5654,7 +5655,7 @@ fn its_job(prompt: &str) -> &str {
 fn from_shop(request: &ModelRequest) -> Vec<String> {
     let blocks = request.messages.iter().flat_map(|m| m.content.iter());
     let results = blocks.filter_map(|b| match b {
-        ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+        ContentBlock::ToolResult { content, .. } => Some(unmarked(content).to_string()),
         _ => None,
     });
     results.filter(|r| r.contains("order")).collect()

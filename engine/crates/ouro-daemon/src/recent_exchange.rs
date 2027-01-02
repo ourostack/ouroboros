@@ -1322,7 +1322,7 @@ pub(crate) fn evidence_of(block: &str) -> (Option<u64>, Option<String>, Option<S
 /// [`RECENT_TEXT_CHARS`] characters.
 pub(crate) fn one_line(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    cut(&neutralize_turn_context_tags(&flat), RECENT_TEXT_CHARS)
+    ouro_core::outside::closed(cut(&neutralize_turn_context_tags(&flat), RECENT_TEXT_CHARS))
 }
 
 #[cfg(test)]

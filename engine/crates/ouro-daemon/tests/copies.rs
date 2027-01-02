@@ -5741,8 +5741,15 @@ fn a_portable_standing_watch_replays_missed_history_without_repeating_an_answere
     until_printed(&[&second], id, "READY event B");
     w.pass(MINUTE, &[&second]);
     assert_eq!(total(&[&first, &second], "remember fictional delivery"), 2);
-    assert_eq!(second.asked("Matched lines:\nREADY event A"), 0);
-    assert_eq!(second.asked("Matched lines:\nREADY event B"), 1);
+    let mark = "<outside from=\"a background command's output\">\n";
+    assert_eq!(
+        second.asked(&format!("Matched lines:\n{mark}READY event A")),
+        0
+    );
+    assert_eq!(
+        second.asked(&format!("Matched lines:\n{mark}READY event B")),
+        1
+    );
     assert_eq!(
         second
             .store
@@ -11900,7 +11907,7 @@ fn tool_for(
         .flatten()
         .find(|b| b["type"] == "tool_result")
         .unwrap();
-    let text = result["content"].as_str().unwrap();
+    let text = ouro_core::outside::unmarked(result["content"].as_str().unwrap());
     // On a slow machine a result also says how long its call took.
     let text = text
         .rsplit_once("\n\n[took ")

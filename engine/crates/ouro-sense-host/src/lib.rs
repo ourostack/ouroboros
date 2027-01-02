@@ -14,6 +14,7 @@
 //! * [`steer`]: live steering of a running turn, barge-in, and the active-turn status snapshot.
 //! * [`relay`]: one voice per chat; a message another session wants a person to get goes to the
 //!   turn in their chat.
+//! * [`outside`]: which senses bring words from outside, and the mark on them.
 //! * [`outage_replay`]: replaying a turn the model could not answer once a backoff wait is
 //!   over, while its sense stays connected.
 
@@ -31,6 +32,7 @@ mod looks;
 pub mod media;
 pub mod notice;
 pub mod outage_replay;
+pub mod outside;
 pub mod people;
 pub mod preview;
 pub mod relay;

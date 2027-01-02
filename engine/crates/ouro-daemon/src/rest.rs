@@ -6,6 +6,7 @@ use crate::{
 };
 use ouro_arc::{ArcStore, REPLY_UNCONFIRMED, SideEffectStatus};
 use ouro_core::cut::cut;
+use ouro_core::outside;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::waiting::NO_WORD_YET;
 use ouro_core::{
@@ -110,10 +111,10 @@ fn no_word_yet(left: &[Unanswered], redactor: &SecretRedactor) -> Option<String>
 fn excerpt(text: &str, chars: usize, redactor: &SecretRedactor) -> String {
     let text = redactor.redact(text);
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    cut(
+    outside::closed(cut(
         &redactor.redact(&neutralize_turn_context_tags(&flat)),
         chars,
-    )
+    ))
 }
 
 /// A reminder for this turn only. Nothing here settles the host's recovery journal.
@@ -143,13 +144,14 @@ impl Owed {
         text: &str,
     ) -> Self {
         let (joined, text) = split_headings(text);
+        let words = outside::unmarked(&text).trim();
         Self {
             message_id,
             joined,
             inbound_key,
-            text: format!("{who}: {text}"),
             // The host joins a burst with newlines.
-            ambiguous: text.trim().contains('\n') || text.matches(['?', '？']).nth(1).is_some(),
+            ambiguous: words.contains('\n') || words.matches(['?', '？']).nth(1).is_some(),
+            text: format!("{who}: {text}"),
             reply: Reply::None,
         }
     }

@@ -17,7 +17,7 @@
 //! - The owner's turns are told of any chat that has owed a message for more than
 //!   [`OWED_ORIENT_AFTER_MS`] ([`owed_orientation`]).
 
-use super::{APART_META, Ctx, Host, conv_key, lock, reply_target};
+use super::{APART_META, Ctx, Host, conv_key, lock, outside, reply_target};
 use crate::friends::FriendDirectory;
 use crate::runner::Wrote;
 use ouro_arc::{
@@ -300,7 +300,6 @@ impl Host {
             let when = ago(now, m.received_at_ms);
             out.push_str(&format!("- {when}, {who}{replied}:\n"));
             let heading = InboundParams::deserialize(params).ok();
-            let heading = heading.and_then(|p| self.heading(&p, false));
             let text = message_text(&m.payload);
             let words = if last_whole
                 && owed
@@ -311,6 +310,11 @@ impl Host {
             } else {
                 clip(&text, OWED_QUOTE_CHARS)
             };
+            let words = match &heading {
+                Some(p) => outside::marked(p, words),
+                None => words,
+            };
+            let heading = heading.and_then(|p| self.heading(&p, false));
             for line in heading.iter().map(String::as_str).chain(words.lines()) {
                 out.push_str(&format!("  > {line}\n"));
             }
@@ -627,7 +631,7 @@ impl Host {
             && let Some(newest) = owed.last()
         {
             let notes = self.take_notes(ctx, &conv_key(&p.transport, &p.conversation_id), &owed);
-            let asked = notes + &message_text(&newest.payload);
+            let asked = notes + &outside::marked(p, message_text(&newest.payload));
             if self.unconfirmed_reply(newest).is_empty() {
                 owed.pop();
             }

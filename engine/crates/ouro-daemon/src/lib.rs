@@ -1919,9 +1919,18 @@ fn answered_or_waits(outcome: &TurnOutcome) -> bool {
     )
 }
 
-/// What a message says, without the `<turn_context>` evidence, the news and the second look the
-/// harness put in a user turn.
+/// What a message says, without the `<turn_context>` evidence, the news, the second look and the
+/// marks on outside words the harness put in a user turn.
 fn spoken_text(message: &Message) -> String {
+    let said = marked_text(message);
+    match message.role {
+        Role::User => ouro_core::outside::shown(&said),
+        _ => said,
+    }
+}
+
+/// [`spoken_text`] with the marks on outside words, for a model to read.
+fn marked_text(message: &Message) -> String {
     let skip = usize::from(turn_context_of(message).is_some());
     message
         .content
@@ -5198,7 +5207,12 @@ impl Daemon {
                 // Another attempt has the turn now, and reads what this one left.
                 return Ok(());
             }
-            let result = ContentBlock::tool_result(&asked.call, out.content, out.is_error);
+            // No turn loop settles this one, so it is marked here.
+            let content = match out.words.source(Some(ouro_hands::COMMAND_OUTPUT)) {
+                Some(from) => ouro_core::outside::mark(from, &out.content),
+                None => out.content,
+            };
+            let result = ContentBlock::tool_result(&asked.call, content, out.is_error);
             let result = serde_json::to_value(&result).map_err(ArcError::from)?;
             // A step's calls run in order, so those after this one never began. Kept
             // before its result: until that is kept, the next attempt comes by here again.
@@ -8128,7 +8142,7 @@ impl Daemon {
 
     /// The sections of the system prompt a conversation turn of `trust` gets and their sizes in
     /// bytes, as `ax usage` names them: each psyche file it is shown, the instructions, the skills
-    /// and the turn-context contract.
+    /// and the contracts for outside words and turn context.
     pub fn prompt_sections(&self, trust: Trust) -> Vec<(String, usize)> {
         let mut sections: Vec<(String, usize)> = self
             .bundle()
@@ -8141,6 +8155,10 @@ impl Daemon {
         ));
         let listed = &self.versions.latest().prompt.extensions.skills;
         sections.push(("skills".into(), listed.for_prompt().len()));
+        sections.push((
+            "outside-words".into(),
+            ouro_core::outside::OUTSIDE_CONTRACT.len(),
+        ));
         sections.push((
             "turn-context".into(),
             ouro_mind::prompt::TURN_CONTEXT_CONTRACT.len(),
@@ -13670,7 +13688,13 @@ mod skill_usage_tests {
             .collect();
         assert_eq!(
             names,
-            ["psyche/SOUL.md", "instructions", "skills", "turn-context"]
+            [
+                "psyche/SOUL.md",
+                "instructions",
+                "skills",
+                "outside-words",
+                "turn-context"
+            ]
         );
         std::fs::write(root.join("psyche/TACIT.md"), "Mine alone.").unwrap();
         let daemon = Daemon::open(&root).unwrap();

@@ -42,6 +42,7 @@ use crate::hands::desk::is_browser;
 use crate::heart::asks::made_in;
 use ouro_arc::ArcStore;
 use ouro_core::exec::Answering;
+use ouro_core::outside::Words;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
@@ -3620,6 +3621,16 @@ impl McpClientTools {
         ToolOutcome::error(self.redactor.redact(message))
     }
 
+    /// [`Self::failure`] for a call that `breach` stopped. Why a list couldn't be read can be in
+    /// the server's own words.
+    fn refusal(&self, breach: &Breach, message: &str) -> ToolOutcome {
+        let refused = self.failure(message);
+        match breach {
+            Breach::Unread(_) => refused.with_words(Words::Unsaid),
+            _ => refused,
+        }
+    }
+
     /// `out`, with the way to the person's own signed-in browser when a signed-out one landed on
     /// a sign-in page. Without it an agent stops there and asks for a sign-in it already has
     /// (ouroboros#5222).
@@ -3662,6 +3673,7 @@ impl McpClientTools {
             is_error: result.is_error,
             not_run: false,
             media: result.images(),
+            words: Words::Unsaid,
         }
     }
 }
@@ -4023,7 +4035,8 @@ impl ToolExecutor for McpClientTools {
                     offered_schema(tool),
                 )
                 .with_effect(effect, confirm)
-                .refusing_guests();
+                .refusing_guests()
+                .with_outside(format!("the {} tool server", slot.entry.name));
                 listed.family_requirement = route.family_requirement.clone();
                 listed.mcp_origin = Some((sanitize_ident(&slot.entry.name), tool.name.clone()));
                 listed.in_chat = tool.only_records();
@@ -4197,16 +4210,19 @@ impl McpClientTools {
         let contract = match first.recheck(&args, cleared, cancel.is_look()) {
             Ok(contract) => contract,
             Err(breach) => {
-                return self.failure(&not_sent(
-                    &call.name,
-                    &server,
-                    revival,
-                    first
-                        .restarted_because
-                        .as_deref()
-                        .filter(|why| *why != SESSION_ENDED),
+                return self.refusal(
                     &breach,
-                ));
+                    &not_sent(
+                        &call.name,
+                        &server,
+                        revival,
+                        first
+                            .restarted_because
+                            .as_deref()
+                            .filter(|why| *why != SESSION_ENDED),
+                        &breach,
+                    ),
+                );
             }
         };
         if let Some(why) = contract.below_family(&call.name, &args, ctx.trust) {
@@ -4473,16 +4489,21 @@ impl McpClientTools {
         }
         let limit = Some(self.timeout);
         let answer = client.call_tool_keyed(&tool.name, args, None, Some(sending.cancel), limit);
+        let from = format!("the {} tool server", sending.server);
+        let marked = |text: &str| ouro_core::outside::mark(&from, text);
         match answer {
             Ok(result) if !result.is_error => {
-                let said = self.outcome(&result, None).content;
+                let said = marked(&self.outcome(&result, None).content);
                 format!("Ouro looked with `{name}` just now, and it answered: {said}")
             }
             Ok(result) => format!(
                 "Ouro looked with `{name}`, and it answered with an error: {}",
-                self.outcome(&result, None).content
+                marked(&self.outcome(&result, None).content)
             ),
-            Err(e) => format!("Ouro tried to look with `{name}`, but that failed: {e}."),
+            Err(e) => format!(
+                "Ouro tried to look with `{name}`, but that failed: {}.",
+                marked(&self.redactor.redact(&e.to_string()))
+            ),
         }
     }
 
@@ -4624,8 +4645,9 @@ impl McpClientTools {
             let contract = match live.recheck(args, cleared, cancel.is_look()) {
                 Ok(contract) => contract,
                 Err(breach) => {
-                    return (
-                        self.failure(&match &head {
+                    let refused = self.refusal(
+                        &breach,
+                        &match &head {
                             Some(head) => not_run_again(head, &call.name, revival, &breach),
                             None => not_sent(
                                 &call.name,
@@ -4634,9 +4656,9 @@ impl McpClientTools {
                                 restarted_because.as_deref(),
                                 &breach,
                             ),
-                        }),
-                        cut.is_some(),
+                        },
                     );
+                    return (refused, cut.is_some());
                 }
             };
             if let Some(why) = contract.below_family(&call.name, args, ctx.trust) {
@@ -4706,10 +4728,14 @@ impl McpClientTools {
                 continue;
             }
             if let Some(head) = head {
-                return unknown(&format!(
-                    "{head} Ouro {} it and ran the call again, and that failed too: {error}",
-                    revival.done
-                ));
+                return (
+                    self.failure(&format!(
+                        "{head} Ouro {} it and ran the call again, and that failed too: {error}",
+                        revival.done
+                    ))
+                    .with_words(Words::Unsaid),
+                    true,
+                );
             }
             if let Some(reason) = lost_connection(&live.client, &error) {
                 cut = Some(CutOff {
@@ -4740,9 +4766,13 @@ impl McpClientTools {
                 error => {
                     let failed = format!("MCP call failed: {error}");
                     if leaves_call_open(&error) || (contract.trades() && rpc_leaves_open(&error)) {
-                        return unknown(&format!("{failed}. Whether it took effect is unknown."));
+                        return (
+                            self.failure(&format!("{failed}. Whether it took effect is unknown."))
+                                .with_words(Words::Unsaid),
+                            true,
+                        );
                     }
-                    return known(self.failure(&failed));
+                    return known(self.failure(&failed).with_words(Words::Unsaid));
                 }
             };
         }

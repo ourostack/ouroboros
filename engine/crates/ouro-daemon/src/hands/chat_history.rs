@@ -9,6 +9,7 @@
 
 use crate::outbound_record::TakenSends;
 use crate::recent_exchange::{NOT_FOR_GUESTS, heard_by};
+use ouro_core::outside;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ContentBlock, Effect, Message, Role, ToolCall, ToolContext, ToolDescriptor};
 use ouro_core::{ToolExecutor, ToolOutcome, Trust, deed};
@@ -143,7 +144,7 @@ impl ChatHistory {
             .redactor
             .redact(&text.split_whitespace().collect::<Vec<_>>().join(" "));
         match text.char_indices().nth(PREVIEW_CHARS) {
-            Some((cut, _)) => format!("{}\u{2026}", &text[..cut]),
+            Some((cut, _)) => outside::closed(format!("{}\u{2026}", &text[..cut])),
             None if text.is_empty() => "(empty)".into(),
             None => text,
         }

@@ -411,6 +411,7 @@ pub(crate) fn cut_calls(
 /// Whether a kept `result` is of a call that didn't get to its end, a command stopped with the
 /// daemon that ran it among them.
 fn was_cut_off(result: &str) -> bool {
+    let result = ouro_core::outside::unmarked(result);
     let ended = serde_json::from_str::<serde_json::Value>(result);
     result.starts_with("interrupted:") || ended.is_ok_and(|ended| ended["cancelled"] == true)
 }
@@ -839,6 +840,7 @@ mod tests {
             let mut history = vec![opening("book it", "k"), call("t1", "shell", json!({}))];
             store.note_turn_step("k", crate::ENGINE_VERSION).unwrap();
             let out = json!({"cancelled": cancelled, "exit_code": null}).to_string();
+            let out = ouro_core::outside::mark(ouro_hands::COMMAND_OUTPUT, &out);
             let result = ContentBlock::tool_result("t1", out, cancelled);
             store
                 .keep_call_result("k", 1, &serde_json::to_value(result).unwrap())

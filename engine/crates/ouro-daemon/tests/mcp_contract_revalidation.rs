@@ -1750,6 +1750,11 @@ fn ping_and_do_thing_in_one_step(dir: &Path, policy: &PolicyEngine) -> (TurnOutc
     turn_with_ping_and_do_thing(&mcp, policy)
 }
 
+/// What a turn is told when the `guarded` server says `text`.
+fn from_guarded(text: &str) -> String {
+    ouro_core::outside::mark("the guarded tool server", text)
+}
+
 /// Runs a turn whose first step asks for `ping` and `do_thing` together, and whose second asks for
 /// `do_thing` again. Returns how the turn ended and what each call answered.
 fn turn_with_ping_and_do_thing(
@@ -1868,7 +1873,7 @@ fn over_http_a_newly_destructive_call_waits_for_approval_and_never_runs_before_i
         let server = MockHttpServer::start(mock);
         let mcp = http_tools(dir.path(), &server);
         let (ended, answers) = turn_with_ping_and_do_thing(&mcp, &PolicyEngine::default());
-        assert_eq!(answers, ["ping", NOW_NEEDS_APPROVAL]);
+        assert_eq!(answers, [from_guarded("ping"), NOW_NEEDS_APPROVAL.into()]);
         assert!(matches!(ended, TurnOutcome::AwaitingApproval(_)));
         assert_eq!(server.executed(), ["ping"]);
     }
@@ -1911,6 +1916,8 @@ fn a_call_is_not_sent_while_its_servers_changed_list_cannot_be_read() {
             "`mcp__guarded__do_thing` did not run, because Ouro couldn't read the current tool list of the `guarded` MCP server: ",
             "Call `mcp__guarded__do_thing` again to have Ouro try the list again.",
         );
+        // The reason is the server's, so a turn marks it.
+        assert_eq!(refused.words, ouro_core::outside::Words::Unsaid);
     }
     assert_eq!(server.executed(), ["ping"]);
 }
@@ -1925,7 +1932,7 @@ fn calls_run_without_a_prompt_when_a_new_session_lists_the_same_tools() {
         });
         let mcp = http_tools(dir.path(), &server);
         let (ended, answers) = turn_with_ping_and_do_thing(&mcp, &PolicyEngine::default());
-        assert_eq!(answers, ["ping", "do_thing", "do_thing"]);
+        assert_eq!(answers, ["ping", "do_thing", "do_thing"].map(from_guarded));
         assert!(matches!(ended, TurnOutcome::Completed { .. }));
         assert_eq!(server.executed(), ["ping", "do_thing", "do_thing"]);
     }
@@ -2230,7 +2237,10 @@ fn a_standing_grant_runs_the_call_once_the_policy_knows_it_needs_approval() {
     let (ended, answers) = ping_and_do_thing_in_one_step(dir.path(), &policy);
     assert_eq!(
         answers[1..],
-        [NOW_NEEDS_APPROVAL, r#"do_thing v2 #2: {"id":"a"}"#]
+        [
+            NOW_NEEDS_APPROVAL.to_string(),
+            from_guarded(r#"do_thing v2 #2: {"id":"a"}"#),
+        ]
     );
     assert!(matches!(ended, TurnOutcome::Completed { .. }));
     assert_eq!(

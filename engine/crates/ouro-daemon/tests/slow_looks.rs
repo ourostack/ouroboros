@@ -5,6 +5,7 @@ use crate::lanes_reminders_checkpoints::{
     Reply, ScriptedModel, TeamsSense, call, make_bundle, ms, say,
 };
 use crate::patience::{PATIENCE, until, until_some};
+use ouro_core::outside::{mark, unmarked};
 use ouro_core::telemetry::Turn;
 use ouro_core::{
     Alive, CancelToken, ContentBlock, Effect, ManualClock, Message, ModelError, ModelExecutor,
@@ -56,7 +57,8 @@ impl Tide {
 impl ToolExecutor for Tide {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let schema = json!({"type": "object", "properties": {"day": {"type": "string"}}});
-        let mut tide = ToolDescriptor::new("tide", "Looks up the tide.", schema);
+        let mut tide =
+            ToolDescriptor::new("tide", "Looks up the tide.", schema).with_outside("a tide table");
         tide.confirm = true;
         if self.changes.load(Ordering::SeqCst) {
             tide.effect = Effect::Write;
@@ -289,7 +291,8 @@ fn a_slow_look_carries_on_and_the_chat_answers_meanwhile() {
     let sent = w.sent_later();
     assert_eq!(sent.len(), 1, "{sent:#?}");
     for part in [
-        "High at nine on Sunday.",
+        // The mark is inside the JSON string that quotes it.
+        &json!(mark("a tide table", "High at nine on Sunday.")).to_string(),
         "What it opened with:\nwhen's the van, and what's the tide on Sunday?",
         "don't say any of that again",
     ] {
@@ -358,7 +361,7 @@ fn a_slow_look_after_the_agent_has_written_is_waited_for() {
         )),
         [_] => tide_on("Sunday"),
         [_, tide] => {
-            assert!(tide.starts_with("High at nine"), "{tide}");
+            assert!(unmarked(tide).starts_with("High at nine"), "{tide}");
             assert!(tide.contains("[took "), "{tide}");
             Ok(call("done", "rest", json!({"reason": "told her"})))
         }
@@ -525,7 +528,7 @@ fn a_quick_look_is_answered_in_the_turn_when_they_have_written_again() {
         gate.1.notify_all();
         until("her answer", || w.sent().len() == 2);
         assert!(
-            w.sent()[1].starts_with("High at nine on Sunday."),
+            unmarked(&w.sent()[1]).starts_with("High at nine on Sunday."),
             "already read: {delivered}: {:?}",
             w.sent()
         );
@@ -739,7 +742,7 @@ fn a_look_that_turns_out_to_change_something_is_waited_for_and_stops_with_its_tu
                 tide_on("Sunday")
             }
             [tide] => {
-                assert!(tide.starts_with("High at nine"), "{tide}");
+                assert!(unmarked(tide).starts_with("High at nine"), "{tide}");
                 Ok(say("High at nine."))
             }
             more => panic!("{more:?}"),
