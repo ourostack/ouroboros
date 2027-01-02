@@ -1938,6 +1938,21 @@ impl CredentialManager {
         Ok(None)
     }
 
+    /// Whether each call to `provider` adds to somebody's bill: an API key does, and GitHub Copilot
+    /// and MiniMax's Token Plan come with an allowance. A plan's key starts with `sk-cp-`; one that
+    /// isn't in memory counts as billed.
+    pub(crate) fn billed_by_use(&self, provider: &str) -> bool {
+        match provider {
+            "anthropic" | "openai" | "openai-compat" | "openai-codex" => true,
+            "minimax" => {
+                let memory = self.memory.read().unwrap_or_else(PoisonError::into_inner);
+                let key = memory.get(provider);
+                !key.is_some_and(|key| key.trim().starts_with("sk-cp-"))
+            }
+            _ => false,
+        }
+    }
+
     /// The providers whose credential this process holds in memory, by name only.
     pub fn held_providers(&self) -> Vec<String> {
         let mut held: Vec<String> = self

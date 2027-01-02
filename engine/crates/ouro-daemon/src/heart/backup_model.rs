@@ -1,7 +1,9 @@
 //! Tells a turn that its lane's own model is out and a backup model is answering it. Without
 //! this the agent finds out only when someone notices how it writes.
 
+use crate::credentials::CredentialManager;
 use crate::models::write_atomically;
+use crate::providers::BILLED_BY_USE;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::{AnsweredBy, Clock, ModelError, OnBackup, Reached, StandIn};
 use ouro_providers::is_sign_in_turned_away;
@@ -45,6 +47,7 @@ pub(crate) struct Notice {
     family: bool,
     clock: Arc<dyn Clock>,
     sink: Arc<dyn TelemetrySink>,
+    credentials: Arc<CredentialManager>,
     /// Whether this turn may mention it, settled by its first step on a backup.
     may_mention: Mutex<Option<bool>>,
     stood_in: Mutex<Option<StoodIn>>,
@@ -58,12 +61,14 @@ impl Notice {
         family: bool,
         clock: Arc<dyn Clock>,
         sink: Arc<dyn TelemetrySink>,
+        credentials: Arc<CredentialManager>,
     ) -> Self {
         Self {
             path: root.join("state").join(TOLD_FILE),
             family,
             clock,
             sink,
+            credentials,
             may_mention: Mutex::new(None),
             stood_in: Mutex::new(None),
             answering: Mutex::new(None),
@@ -124,9 +129,14 @@ impl OnBackup for Notice {
         } else {
             "No need to bring it up; if someone asks, say so plainly."
         };
+        let provider = stand_in.backup.split('/').next().unwrap_or_default();
+        let billed = match self.credentials.billed_by_use(provider) {
+            true => format!(" This one {BILLED_BY_USE}"),
+            false => String::new(),
+        };
         Some(format!(
             "[harness: backup model] {} is answering this step in place of your own model. Out: \
-             {}. {mention}",
+             {}. {mention}{billed}",
             stand_in.backup,
             out.join(", "),
         ))
@@ -223,12 +233,33 @@ mod tests {
     use ouro_core::ManualClock;
     use ouro_core::telemetry::NullSink;
 
+    fn credentials() -> Arc<CredentialManager> {
+        Arc::new(CredentialManager::new("kit", Arc::default()))
+    }
+
+    #[test]
+    fn a_backup_billed_by_use_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let notice = Notice::new(dir.path(), true, clock, Arc::new(NullSink), credentials());
+        let out = [("first/big".into(), ModelError::QuotaExhausted("x".into()))];
+        for (backup, billed) in [("minimax/MiniMax-M3", true), ("github-copilot/m", false)] {
+            let beside_answer = false;
+            let told = notice.standing_in(&StandIn {
+                backup,
+                out: &out,
+                beside_answer,
+            });
+            assert_eq!(told.unwrap().contains(BILLED_BY_USE), billed, "{backup}");
+        }
+    }
+
     /// One turn's answers, each by who wrote its parts and what then reached them, and what is
     /// recorded after it: nothing, or whether the outage is over.
     fn recorded(answers: &[(&[AnsweredBy], &[Reached])]) -> Option<bool> {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::new(1_800_000_000_000));
-        let notice = Notice::new(dir.path(), true, clock, Arc::new(NullSink));
+        let notice = Notice::new(dir.path(), true, clock, Arc::new(NullSink), credentials());
         for (parts, reached) in answers {
             parts
                 .iter()
@@ -255,7 +286,7 @@ mod tests {
     fn a_word_written_beside_the_answer_leaves_the_mention_to_it() {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::new(1_800_000_000_000));
-        let notice = Notice::new(dir.path(), true, clock, Arc::new(NullSink));
+        let notice = Notice::new(dir.path(), true, clock, Arc::new(NullSink), credentials());
         let out = [("first/big".into(), ModelError::QuotaExhausted("x".into()))];
         for beside_answer in [true, false] {
             let told = notice.standing_in(&StandIn {

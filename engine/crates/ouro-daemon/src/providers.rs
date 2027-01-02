@@ -34,6 +34,9 @@ pub struct FallbackTarget {
     pub model: String,
 }
 
+/// Told after the name of a model for which [`CredentialManager::billed_by_use`] holds.
+pub(crate) const BILLED_BY_USE: &str = "is billed by use: whoever's API key it runs on, most likely your person, pays for every step you take, and each step sends this whole turn again.";
+
 /// Maps a lane's provider name and a credential to adapter settings.
 /// GitHub Copilot accepts either a plain token string (auto token exchange with direct bearer
 /// fallback on 401/403/404) or a JSON credential payload `{"token"|"githubToken", "base_url"|"baseUrl",
