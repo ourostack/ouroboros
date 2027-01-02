@@ -12,6 +12,7 @@ use ouro_sense_host::relay::About;
 use ouro_sense_host::runner::{TurnReply, TurnRequest};
 use ouro_sense_sdk::{Capabilities, InboundParams, SenseClient};
 use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const FROM: &str = "scheduled:job-1";
@@ -697,6 +698,70 @@ fn news_whose_turn_failed_is_owed_and_said_to_be_the_agents_own() {
     assert!(last.contains(", another of your sessions:\n"), "{last}");
     assert!(last.contains("  > news"), "{last}");
     client.shutdown();
+}
+
+/// Closes the turn on "wait" while news waits, and gives back what ran and was said. What the
+/// closed turn ends with comes only once the next one has run. The turn `reads` the news first, or
+/// has `written` to the chat with `send_message`.
+fn closed_while_news_waits(reads: bool, written: bool) -> (Vec<Ran>, Vec<String>) {
+    let (begun, late) = (Arc::<Gate>::default(), Arc::<Gate>::default());
+    let (log, runs) = (Log::default(), AtomicUsize::new(0));
+    let (kept, started, ends) = (log.clone(), begun.clone(), late.clone());
+    let run = FnRunner::new(move |req: &TurnRequest, _| {
+        let closes = runs.fetch_add(1, Ordering::SeqCst) == 0;
+        if closes {
+            started.pass();
+        }
+        let read = match closes && !reads {
+            true => Vec::new(),
+            false => req.cancel.take_steering(),
+        };
+        kept.lock().unwrap().push(Ran {
+            asked: req.text.clone(),
+            who: req.sender.external_id.clone(),
+            trust: req.sender.effective,
+            thread: None,
+            unasked: req.cancel.is_unasked(),
+            read,
+        });
+        if closes {
+            ends.pass();
+            return TurnReply::Text("too late".into());
+        }
+        TurnReply::Text("ok".into())
+    });
+    // 10 s: Claude 12-29, ouroboros#5098. Healthy turns stood still for up to 6 s on a busy Windows
+    // machine; measured.
+    let rig = rig_with(run.clone(), |c| c.ready_stall_ms = 10_000);
+    let (client, rec) = open(&rig);
+    client.send_inbound(&dm("k1", "wait")).unwrap();
+    begun.wait_reached(1);
+    if written {
+        run.wrote.store(true, Ordering::SeqCst);
+        rig.host.turn_wrote("chat-dm:c1");
+    }
+    put(&rig, &dm("k1", ""), Trust::Family, "job:1:1", "It's done.");
+    begun.release();
+    wait_for("the next turn", || log.lock().unwrap().len() > 1);
+    late.release();
+    idle(&rig);
+    client.shutdown();
+    (ran(&log), rec.texts())
+}
+
+#[test]
+fn a_turn_closed_while_news_waits_leaves_the_question_and_the_news_to_the_next_once() {
+    for (reads, written) in [(false, false), (true, false), (false, true)] {
+        let (ran, said) = closed_while_news_waits(reads, written);
+        assert_eq!(ran.len(), 3, "{ran:?}");
+        assert_eq!(ran[0].read.len(), usize::from(reads), "{ran:?}");
+        assert_eq!(ran[1].asked, "wait", "the question is still to answer");
+        assert_eq!(ran[1].read.len(), 1, "{ran:?}");
+        assert!(ran[1].read[0].ends_with("\nIt's done."), "{ran:?}");
+        assert!(ran[2].asked.ends_with("\nIt's done."), "{ran:?}");
+        assert!(!ran[2].all().contains("wait"), "{ran:?}");
+        assert_eq!(said, ["ok", "ok"]);
+    }
 }
 
 #[test]
