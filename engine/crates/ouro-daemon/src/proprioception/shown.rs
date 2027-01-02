@@ -296,6 +296,11 @@ impl Shown {
         }
     }
 
+    /// Whether nothing said in any chat is held back here.
+    pub(crate) fn every_chat(&self) -> bool {
+        self.chats.is_empty()
+    }
+
     /// Whether what `session` said, was told or made may be shown here. One whose chat isn't known
     /// may, as before places were kept.
     pub(crate) fn session(&self, arc: &ArcStore, session: &str) -> bool {
@@ -545,6 +550,11 @@ mod tests {
             "lib.rs",
             "&cards.changed.unwrap_or_default()",
             "not yet: a card has no chat on record",
+        ),
+        (
+            "lib.rs",
+            "&gos.unwrap_or_default()",
+            "asks: go::told, by its Desk",
         ),
         (
             "lib.rs",
