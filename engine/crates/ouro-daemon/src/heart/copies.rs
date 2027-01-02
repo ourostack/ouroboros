@@ -27,7 +27,7 @@ use crate::Daemon;
 use crate::canonical_session;
 use crate::hands::messages;
 use crate::heart::asks;
-use crate::heart::git::{address, git_in, run_until, run_with_all_it_starts};
+use crate::heart::git::{Address, address, git_in, run_until, run_with_all_it_starts};
 use crate::heart::monitors::{self, Watched};
 use crate::proprioception::now_board::Lately;
 use crate::senses::peers;
@@ -42,7 +42,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{Clock, OutputOnceEnded, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
-use ouro_sense_host::host::{Copies as OtherCopies, Host, Say};
+use ouro_sense_host::host::{Copies as OtherCopies, Host, Refusal, Say};
 use ouro_sense_sdk::HealthStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,8 +62,10 @@ pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 pub(crate) use calls::{FOR_ANOTHER, abroad, from_abroad, is_abroad};
 pub(crate) mod cancels;
 mod cards;
+mod channels;
 mod conversation;
 pub(crate) use conversation::NotesAhead;
+pub use channels::{ChannelClaim, Claimed, claim, give_back};
 pub(crate) mod loss;
 mod objects;
 mod remote;
@@ -711,11 +713,19 @@ impl State {
     }
 
     /// Whether `what` holds for a turn in another copy's note that answers the message `key` does.
-    fn any_says(&self, key: &str, what: impl Fn(&RecentTurn) -> bool) -> bool {
+    fn any_says(&self, key: &str, what: impl Fn(&Note, &RecentTurn) -> bool) -> bool {
         self.peers.values().any(|p| {
             let mut turns = p.note.turns.iter();
-            turns.any(|t| answers(&t.key) == answers(key) && what(t))
+            turns.any(|t| answers(&t.key) == answers(key) && what(&p.note, t))
         })
+    }
+
+    /// Whether the turn `t` in another copy's note is done. One whose answer never left isn't once
+    /// another computer has its channel: the copy that wrote it can't send it any more.
+    fn is_done(&self, note: &Note, t: &RecentTurn) -> bool {
+        let sense = t.chat.split(':').next().unwrap_or_default();
+        t.state == "done"
+            && !(t.went_out == Some(false) && self.channels.is_elsewhere(sense, &note.machine))
     }
 
     /// Why this copy may know less than the other machines' notes say.
@@ -959,6 +969,7 @@ struct State {
     shown: Vec<texts::ShownText>,
     /// The sends this copy announced lately, by key ([`sends`]).
     sending: HashMap<String, sends::Sent>,
+    channels: channels::Channels,
 }
 
 /// Where the notes go.
@@ -1031,6 +1042,74 @@ impl Place {
     /// The notes' own repository: the bundle's would fill with old notes.
     fn repo(&self) -> PathBuf {
         self.bundle.join("state/copies.git")
+    }
+
+    /// Git in `repo`, a bare one. The bundle's own settings say how to reach and sign in to its
+    /// remote.
+    fn git_in_bundles_terms(&self, repo: &Path) -> std::process::Command {
+        let mut c = git_in(repo);
+        let config = self.bundle.join(".git/config");
+        c.arg("-c")
+            .arg(format!("include.path={}", config.display()));
+        c.args(["-c", "core.bare=true", "--git-dir=."]);
+        c
+    }
+
+    /// The address to commit under, or why git couldn't say.
+    fn address(&self, limit: Duration, stop: &AtomicBool) -> Result<Address, String> {
+        let bundle = &self.bundle;
+        let agent = bundle.file_stem().unwrap_or_default().to_string_lossy();
+        // A bundle can reach its remote by address and be in no repository. Git has nothing to say
+        // of one then, and ends as it does for a fault.
+        let missing = |dir: &Path| {
+            let found = dir.join(".git").symlink_metadata();
+            found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        };
+        if std::fs::canonicalize(bundle).is_ok_and(|real| real.ancestors().all(missing)) {
+            let email = crate::heart::git::made_up_address(&agent);
+            return Ok(Address {
+                email,
+                made_up: true,
+            });
+        }
+        let in_bundle = |args: &[&str]| {
+            let mut c = git_in(bundle);
+            c.args(args);
+            run_until(c, None, limit, stop)
+        };
+        address(in_bundle, &agent, || {
+            Ok(format!("--remotes={}", self.remote))
+        })
+    }
+
+    /// Makes the notes' repository.
+    fn open(&self) -> Result<(), String> {
+        self.open_with(GIT_LIMIT, &AtomicBool::new(false))
+    }
+
+    fn open_with(&self, limit: Duration, stop: &AtomicBool) -> Result<(), String> {
+        // The key must never reach git.
+        ouro_arc::assert_state_ignored(&self.bundle).map_err(|e| e.to_string())?;
+        let repo = self.repo();
+        if repo.join("HEAD").exists() {
+            return Ok(());
+        }
+        let init = |dir: &Path| {
+            let mut c = self.git_in_bundles_terms(dir);
+            c.args(["init", "-q", "--bare"]);
+            run_with_all_it_starts(c, None, limit, stop, &|_| {}).map(drop)
+        };
+        if repo.exists() {
+            return init(&repo);
+        }
+        // Another process must see either no repository or a complete one.
+        let making = repo.with_extension("git.new");
+        if making.exists() {
+            std::fs::remove_dir_all(&making).map_err(|e| e.to_string())?;
+        }
+        std::fs::create_dir_all(&making).map_err(|e| e.to_string())?;
+        init(&making)?;
+        std::fs::rename(&making, &repo).map_err(|e| e.to_string())
     }
 }
 
@@ -1325,6 +1404,7 @@ impl Copies {
         let began_ms = clock.now_ms();
         let state = State {
             settle_until: began_ms + SETTLE,
+            channels: channels::Channels::at_start(&place, began_ms),
             ..State::default()
         };
         Self {
@@ -1381,7 +1461,7 @@ impl Copies {
         stdin: Option<&str>,
         stop: &AtomicBool,
     ) -> Result<String, String> {
-        let mut c = self.git_in_bundles_terms(repo);
+        let mut c = self.place.git_in_bundles_terms(repo);
         if args.contains(&"commit-tree") {
             let email = self.address(stop, false)?;
             c.args(["-c", "user.name=ouro", "-c", &format!("user.email={email}")]);
@@ -1390,43 +1470,10 @@ impl Copies {
         run_with_all_it_starts(c, stdin, limit, stop, &|_| {}).map(|s| s.trim().to_string())
     }
 
-    /// Git in `repo`, a bare one. The bundle's own settings say how to reach and sign in to its
-    /// remote.
-    fn git_in_bundles_terms(&self, repo: &Path) -> std::process::Command {
-        let mut c = git_in(repo);
-        let config = self.place.bundle.join(".git/config");
-        c.arg("-c")
-            .arg(format!("include.path={}", config.display()));
-        c.args(["-c", "core.bare=true", "--git-dir=."]);
-        c
-    }
-
     /// Makes the notes' repository.
     fn open(&self) -> Result<(), String> {
         let _git = lock(&self.git);
-        self.make_repo()
-    }
-
-    /// [`Self::open`], for a caller that holds the lock on git.
-    fn make_repo(&self) -> Result<(), String> {
-        // The key must never reach git.
-        ouro_arc::assert_state_ignored(&self.place.bundle).map_err(|e| e.to_string())?;
-        let repo = self.place.repo();
-        if repo.join("HEAD").exists() {
-            return Ok(());
-        }
-        if repo.exists() {
-            return self.git(&["init", "-q", "--bare"], None).map(drop);
-        }
-        // Made beside its place and moved there whole: to another process that looks meanwhile, a
-        // folder git hasn't finished is notes that can't be read.
-        let making = repo.with_extension("git.new");
-        if making.exists() {
-            std::fs::remove_dir_all(&making).map_err(|e| e.to_string())?;
-        }
-        std::fs::create_dir_all(&making).map_err(|e| e.to_string())?;
-        self.git_at(&making, &["init", "-q", "--bare"], None, &self.stop)?;
-        std::fs::rename(&making, &repo).map_err(|e| e.to_string())
+        self.place.open_with(self.git_limit, &self.stop)
     }
 
     /// The address to commit under, or why git couldn't say. One that was found is kept, so that not
@@ -1443,23 +1490,7 @@ impl Copies {
         {
             return Ok(kept.email.clone());
         }
-        let agent = bundle.file_stem().unwrap_or_default().to_string_lossy();
-        // A bundle can reach its remote by address and be in no repository. Git has nothing to say
-        // of one then, and ends as it does for a fault.
-        let missing = |dir: &Path| {
-            let found = dir.join(".git").symlink_metadata();
-            found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        };
-        if std::fs::canonicalize(bundle).is_ok_and(|real| real.ancestors().all(missing)) {
-            return Ok(crate::heart::git::made_up_address(&agent));
-        }
-        let in_bundle = |args: &[&str]| {
-            let mut c = git_in(bundle);
-            c.args(args);
-            run_until(c, None, self.git_limit, stop)
-        };
-        let taken = || Ok(format!("--remotes={}", self.place.remote));
-        let found = address(in_bundle, &agent, taken)?;
+        let found = self.place.address(self.git_limit, stop)?;
         // One made up isn't kept: the remote may take a commit with a real one any time.
         let config = config.filter(|_| !found.made_up);
         lock(&self.state).address = config.map(|config| KeptAddress {
@@ -2065,6 +2096,11 @@ impl Copies {
         });
         let (fetched, heard, words) = match kept {
             Ok((Some(true), Some(came))) => (Ok(()), came.notes, came.words),
+            Ok((_, None)) => {
+                // Notes handed over bring no records, so there is nothing to be unsure of.
+                self.learn_owners(from, channels::Owners::default());
+                (Ok(()), self.heard(), remote::Words::new())
+            }
             Ok(_) => (Ok(()), self.heard(), remote::Words::new()),
             // Offline, what was last read still says who is around.
             Err(why) if self.has_all_that_came() => {
@@ -2634,9 +2670,12 @@ impl Copies {
     ) -> Option<Say> {
         // An answer that never left its home machine can still be given here, and one that may
         // have left can't.
-        let over = |t: &RecentTurn| match t.went_out.filter(|_| home.is_some()) {
+        let over = |state: &State, note: &Note, t: &RecentTurn| match t
+            .went_out
+            .filter(|_| home.is_some())
+        {
             Some(went_out) => went_out,
-            None => t.state == "done",
+            None => state.is_done(note, t),
         };
         let asking = sense.is_some() && {
             let here = (self.here)().asking;
@@ -2654,7 +2693,7 @@ impl Copies {
             self.unclaim(&mut state, key);
             return Some(Say::Wait);
         }
-        if state.any_says(key, over) {
+        if state.any_says(key, |note, t| over(&state, note, t)) {
             self.unclaim(&mut state, key);
             return Some(Say::Done);
         }
@@ -2936,8 +2975,11 @@ impl Copies {
         };
         if reached {
             self.stop.store(false, Ordering::SeqCst);
+            // Kept first, in case it is killed once the others have heard.
+            self.up(true);
             let _ = self.publish(true);
         }
+        self.up(reached);
     }
 
     /// Waits until the round after the one that began at `began` is to begin. It doesn't wait for a
@@ -2967,6 +3009,7 @@ impl Copies {
     /// One round. This copy speaks before it listens, so of two copies that start together at
     /// least one hears the other.
     pub fn beat(&self) {
+        self.up(false);
         let first = {
             let state = lock(&self.state);
             let first = state.noted_ms == 0;
@@ -2984,6 +3027,8 @@ impl Copies {
         } else {
             let _ = self.have_key();
         }
+        // The vault can take most of what counts as being away.
+        self.up(false);
         let here = (self.here)();
         let working = self.see_working(&here, self.clock.now_ms());
         let connected = here.senses;
@@ -3015,6 +3060,7 @@ impl Copies {
             // Company, new or back: it must hear what happened before it starts to act.
             let _ = self.publish_round();
         }
+        self.up(false);
     }
 
     /// Publishes, then reads. While the note is slow to go out, the read goes on beside it, or the
@@ -3223,7 +3269,11 @@ pub fn say_stopped_from(
     }
     let note = copies.make_ready(note, now, Vec::new(), &looked?)?;
     drop(git);
+    // As [`Copies::run`] does at its end, or the agent would start here again as one that the others
+    // never heard stop.
+    copies.up(true);
     copies.send(note, remote::Time::new(copies.git_limit, copies.git_limit))?;
+    copies.up(true);
     Ok(true)
 }
 
@@ -3256,6 +3306,10 @@ impl Drop for Beating {
 }
 
 impl OtherCopies for Copies {
+    fn refuses(&self, sense: &str) -> Option<Refusal> {
+        self.refusal(sense)
+    }
+
     fn alone(&self) -> bool {
         lock(&self.state).alone(self.clock.now_ms())
     }
@@ -3276,12 +3330,13 @@ impl OtherCopies for Copies {
     }
 
     fn done(&self, key: &str) -> bool {
-        lock(&self.state).any_says(key, |t| t.state == "done")
+        let state = lock(&self.state);
+        state.any_says(key, |note, t| state.is_done(note, t))
     }
 
     fn given(&self, key: &str) -> Say {
         let state = lock(&self.state);
-        if state.any_says(key, |t| t.went_out == Some(true)) {
+        if state.any_says(key, |_, t| t.went_out == Some(true)) {
             Say::Done
         } else if state.unsure(self.clock.now_ms()) {
             Say::Wait
@@ -3316,7 +3371,9 @@ impl OtherCopies for Copies {
     fn line(&self, key: &str, handed_ms: u64) -> Say {
         let now = self.clock.now_ms();
         let state = lock(&self.state);
-        if state.any_says(key, |t| t.state == "done" || t.went_out == Some(true)) {
+        if state.any_says(key, |note, t| {
+            state.is_done(note, t) || t.went_out == Some(true)
+        }) {
             return Say::Done;
         }
         // A copy that starts acts after `SETTLE` at the soonest, so another can have said a line
@@ -3363,6 +3420,7 @@ pub fn report_at(place: &Place, now: u64) -> Value {
     unread.retain(|(m, at)| *m != place.machine && now.saturating_sub(*at) < FORGOTTEN);
     notes.retain(|n| n.machine == place.machine || now.saturating_sub(n.at_ms) < FORGOTTEN);
     let ago = |at: u64| now.saturating_sub(at) / 1000;
+    let owners = channels::owners(place).unwrap_or_default();
     let mut copies: Vec<Value> = notes
         .iter()
         .map(|n| {
@@ -3390,6 +3448,7 @@ pub fn report_at(place: &Place, now: u64) -> Value {
                 "senses_worked": n.worked.iter().flat_map(BTreeMap::keys)
                     .filter_map(|key| key.strip_prefix(Kind::Sense.prefix()))
                     .collect::<Vec<_>>(),
+                "channels": channels::of(&owners, &n.machine),
                 "answers": n.answers,
                 "given_up": n.given_up.iter().map(|g| {
                     json!({"what": g.what, "due": format_iso8601_utc(g.due_ms)})

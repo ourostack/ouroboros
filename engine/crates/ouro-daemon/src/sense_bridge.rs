@@ -26,7 +26,7 @@ use ouro_mind::LaneName;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_digest};
 use ouro_sense_host::control::{WaitWord, wait_word};
 use ouro_sense_host::friends::BundleFriends;
-use ouro_sense_host::host::{CHECK_IMESSAGE, Host, HostParts, Said, Told};
+use ouro_sense_host::host::{CHECK_IMESSAGE, Host, HostParts, Refusal, Said, Told};
 use ouro_sense_host::identity::{BoundSender, GroupChat};
 pub use ouro_sense_host::media::{MediaPolicy, brings_files};
 pub use ouro_sense_host::preview::Ffmpeg;
@@ -1823,7 +1823,7 @@ pub(crate) fn senses_with_pauses(
                 Ok(names) => json!(names),
                 Err(_) => json!({"error":"could not read the peer retry journal"}),
             });
-        entries.push(json!({
+        let mut entry = json!({
             "id": name,
             "name": name,
             "status": status,
@@ -1833,7 +1833,13 @@ pub(crate) fn senses_with_pauses(
             "health": health,
             "model_login_rejected": refused,
             "busy_peers": busy_peers,
-        }));
+        });
+        match host.and_then(|h| h.refuses(name)) {
+            Some(Refusal::Has(machine)) => entry["moved_to"] = json!(machine),
+            Some(Refusal::Unsure) => entry["may_have_moved"] = json!(true),
+            None => {}
+        }
+        entries.push(entry);
     }
     let mut snapshot = json!({
         "paused": paused,

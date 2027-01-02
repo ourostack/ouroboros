@@ -313,7 +313,7 @@ impl Connect<'_> {
         options.extend(["--work-substrate-url", server, "--keychain", &service]);
         options.extend(ids.iter().flat_map(|id| ["--private-key-id", id]));
         options.extend(["--autonomy-policy-file", &file, "--health-listen", listen]);
-        self.start_job(&options).map_err(half)?;
+        self.start_job(&ready, &options).map_err(half)?;
 
         let writes = self.writes_to(&policy);
         let waits = format!(
