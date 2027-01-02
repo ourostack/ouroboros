@@ -23,6 +23,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from pathlib import Path
@@ -131,6 +132,16 @@ class BlueBubblesMockTests(unittest.TestCase):
         self.assertEqual((len(short["data"]), short["metadata"]["total"]), (1, 2))
         for invalid in ({"where": []}, {"limit": 0}, {"with": []}):
             self.assertEqual(post_json(url, {**query, **invalid})[0], 400)
+
+    def test_a_group_lookup_returns_its_participants_and_refuses_an_unknown_chat(self) -> None:
+        bb = self.start()
+        guid = "iMessage;+;picnic"
+        group = {"guid": guid, "participants": [{"address": "+12025550174"}]}
+        bb.chats[guid] = group
+        url = f"{bb.url}/api/v1/chat/{urllib.parse.quote(guid, safe='')}?password=pw-123&with=participants"
+        status, body = li.http_request("GET", url)
+        self.assertEqual((status, body["data"]), (200, group))
+        self.assertEqual(li.http_request("GET", f"{bb.url}/api/v1/chat/missing?password=pw-123")[0], 404)
 
     def test_the_message_list_can_be_read_and_is_empty_until_a_scenario_keeps_one(self) -> None:
         bb = self.start()

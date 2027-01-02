@@ -553,6 +553,7 @@ class BlueBubblesMock:
         self.edit_stall_s = edit_stall_s
         self.hold_sends: Optional[threading.Event] = None
         self.history: Optional[List[Dict[str, Any]]] = None
+        self.chats: Dict[str, Dict[str, Any]] = {}
         self.lock = threading.Lock()
         self.calls: List[Dict[str, Any]] = []
         self.bubbles: List[Bubble] = []
@@ -676,6 +677,12 @@ class BlueBubblesMock:
         if method == "GET" and rest == ["server", "info"]:
             return self._answer(h, call, 200, {"status": 200, "message": "Success", "data": {
                 "private_api": True, "helper_connected": True, "server_version": "synthetic"}})
+        if method == "GET" and len(rest) == 2 and rest[0] == "chat":
+            with self.lock:
+                chat = self.chats.get(rest[1])
+            if chat is None:
+                return self._answer(h, call, 404, {"status": 404, "message": "No chat"})
+            return self._answer(h, call, 200, {"status": 200, "data": chat})
         if method == "POST" and rest == ["message", "text"]:
             return self._send_text(h, call, summary if isinstance(summary, dict) else {})
         if method == "POST" and rest == ["message", "query"] and isinstance(summary, dict) \
@@ -5588,6 +5595,7 @@ def scenario_aa(ctx: Context) -> ScenarioResult:
     with World("AA", ctx) as w:
         w.set_agent_setting("desk", False)
         w.set_agent_setting("autoUpdate", False)
+        w.bb.chats[group["guid"]] = group
         folder = w.bundle / "friends" / "_impressions"
         folder.mkdir()
         (folder / f"{FRIEND_ID}.json").write_text(json.dumps([{
