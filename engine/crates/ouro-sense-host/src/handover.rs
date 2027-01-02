@@ -269,10 +269,7 @@ impl Host {
         let files = std::mem::take(&mut p.attachments);
         if !files.is_empty() {
             let names = files.iter().map(|a| a.name.as_deref().unwrap_or(&a.mime));
-            let names = names.collect::<Vec<_>>().join(", ");
-            p.content_blocks.push(ContentBlock::Text {
-                text: format!("[It came with files that can't be opened here: {names}]"),
-            });
+            payload["files_elsewhere"] = json!(names.collect::<Vec<_>>().join(", "));
         }
         payload["params"] = serde_json::to_value(&p).map_err(|e| e.to_string())?;
         payload["came_from"] = json!(from);
