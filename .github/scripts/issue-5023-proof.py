@@ -87,7 +87,8 @@ let windows = value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
 let matched = windows.filter { window in
     descendants(window).contains { element in
         [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].contains { name in
-            (value(element, name) as? String ?? "").contains(CommandLine.arguments[2])
+            (value(element, name) as? String ?? "").components(separatedBy: .whitespacesAndNewlines)
+                .joined().contains(CommandLine.arguments[2])
         }
     }
 }
@@ -146,11 +147,26 @@ def remember_prompt(child):
 
 
 def verify_dialog(window):
+    if not (evidence / f"dialog-{window['id']}-context.png").exists():
+        capture(f"dialog-{window['id']}-context")
     shot = evidence / f"dialog-{window['id']}.png"
     subprocess.run(["screencapture", "-x", "-l", str(window["id"]), str(shot)],
                    check=True, capture_output=True, timeout=10)
     text = subprocess.check_output([str(recognize), str(shot)], text=True, timeout=15)
-    check(keychain_name in text, "native dialog names only this disposable keychain")
+    check(names_keychain(text, keychain_name), "native dialog names only this disposable keychain")
+
+
+def names_keychain(text, name):
+    pattern = r"wantstousethe[\"'\u201c\u2018]" + re.escape(name) + r"[\"'\u201d\u2019]keychain"
+    return re.search(pattern, re.sub(r"\s+", "", text)) is not None
+
+
+check(names_keychain('security wants to use the "ouro-\nproof-62e3bfc1" keychain.', "ouro-proof-62e3bfc1"),
+      "recorded native line-wrap names the exact fixture keychain")
+check(not names_keychain('security wants to use the "ouro-proof-different" keychain.', "ouro-proof-62e3bfc1"),
+      "another native keychain name is not accepted")
+check(not names_keychain('ouro-proof-\n62e3bfc1', "ouro-proof-62e3bfc1"),
+      "unrelated text fragments cannot establish a native keychain name")
 
 
 def target_dialog():
