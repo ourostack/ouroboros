@@ -66,6 +66,7 @@ mod time_turns;
 mod tryout;
 mod undo;
 pub mod updater;
+mod vault_cli;
 #[cfg(unix)]
 pub use messages_door::messages_door;
 
@@ -287,6 +288,21 @@ const SERVE_MCP_FLAGS: &[Flag] = &[
 ];
 
 const SERVE_ACP_FLAGS: &[Flag] = &[BUNDLE, AGENT, LANE, TRUST, SYNTHETIC, CRED_FILE, ALLOW_ENV];
+
+const VAULT_ITEM: Flag =
+    Flag::str_req("item", "The item's path, such as travel/airline").shown_as("path");
+const VAULT_STORE: Flag = Flag::enum_opt(
+    "store",
+    &[
+        "auto",
+        "macos-keychain",
+        "windows-dpapi",
+        "linux-secret-service",
+        "plaintext-file",
+        "sealed-file",
+    ],
+    "Where this machine keeps the vault's unlock (default: auto, what fits the machine)",
+);
 
 const COMMANDS: &[Command] = &[
     Command {
@@ -1408,6 +1424,84 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 backup verify ouro-20261214T103000.123Z.db --json",
     },
     Command {
+        name: "vault status",
+        aliases: &[],
+        summary: "Show whether this machine can open the agent's credential vault, and what is saved in it, without values",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[BUNDLE, AGENT, VAULT_STORE],
+        refusals: &["agent_not_found", "bundle_unreadable", "vault_elsewhere"],
+        example: "ouro-v2 vault status --agent me --json",
+    },
+    Command {
+        name: "vault config status",
+        aliases: &[],
+        summary: "Show which runtime settings the agent's vault holds, without their values",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::enum_opt(
+                "scope",
+                &["agent", "machine", "all"],
+                "Whose settings: the agent's everywhere, this machine's, or all (default: agent)",
+            ),
+        ],
+        refusals: &["agent_not_found", "bundle_unreadable", "vault_not_configured", "vault_elsewhere"],
+        example: "ouro-v2 vault config status --agent me --scope all --json",
+    },
+    Command {
+        name: "vault item list",
+        aliases: &[],
+        summary: "List the paths of the items in the agent's vault, without their values",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt("prefix", "Only the items under this path").shown_as("path"),
+        ],
+        refusals: &["agent_not_found", "bundle_unreadable", "vault_not_configured", "vault_elsewhere", "vault_locked", "vault_read_failed"],
+        example: "ouro-v2 vault item list --agent me --prefix travel --json",
+    },
+    Command {
+        name: "vault item status",
+        aliases: &[],
+        summary: "Check that the agent's vault has an item, without its value, and how to pipe that value to a command",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[BUNDLE, AGENT, VAULT_ITEM],
+        refusals: &["agent_not_found", "bundle_unreadable", "vault_not_configured", "vault_elsewhere", "vault_locked", "vault_read_failed"],
+        example: "ouro-v2 vault item status --agent me --item travel/airline --json",
+    },
+    Command {
+        name: "vault item get",
+        aliases: &[],
+        summary: "Pipe one saved value of the agent's own ordinary vault item to the command that needs it; to nothing but a pipe, and only for the agent's login or its owner's",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: true,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            VAULT_ITEM,
+            Flag::str_opt("secret-field", "Which secret field, for an item that has several")
+                .shown_as("name"),
+        ],
+        refusals: &["agent_not_found", "private_protocol_required", "vault_item_denied", "vault_item_missing", "vault_item_field", "vault_item_format", "vault_pipe_failed", "vault_locked", "vault_read_failed"],
+        example: "ouro-v2 vault item get --agent me --item travel/airline | your-command",
+    },
+    Command {
         name: "update",
         aliases: &[],
         summary: "Check for or install a SHA-256-verified GitHub release, or build and install a commit on origin/main from source; then restart each agent still on an older build, daemon and senses together",
@@ -1744,20 +1838,19 @@ fn all_command_names() -> Vec<&'static str> {
 }
 
 fn lookup(words: &[&str]) -> Option<(&'static Command, usize)> {
-    if words.len() >= 2 {
-        let two = format!("{} {}", words[0], words[1]);
-        if let Some(c) = COMMANDS
+    (1..=words.len().min(3)).rev().find_map(|n| {
+        let name = words[..n].join(" ");
+        COMMANDS
             .iter()
-            .find(|c| c.name == two || c.aliases.contains(&two.as_str()))
-        {
-            return Some((c, 2));
-        }
-    }
-    let first = *words.first()?;
-    COMMANDS
-        .iter()
-        .find(|c| c.name == first || c.aliases.contains(&first))
-        .map(|c| (c, 1))
+            .find(|c| c.name == name || c.aliases.contains(&name.as_str()))
+            .map(|c| (c, n))
+    })
+}
+
+/// The example of the command called `name`, which is in the catalog.
+fn example_of(name: &str) -> &'static str {
+    let command = COMMANDS.iter().find(|c| c.name == name);
+    command.map_or("", |c| c.example)
 }
 
 fn unknown_command(words: &[&str]) -> Usage {
@@ -6098,6 +6191,10 @@ fn execute(
         }
         Err(Err(usage)) => return Err(usage),
     };
+    // They need nothing else of the bundle, so they work while the rest of it is broken.
+    if p.command.starts_with("vault ") {
+        return vault_cli::run(p, &bundle_dir, stdout);
+    }
     // Before the bundle is opened: a frozen daemon may hold its database.
     if p.command == "mind" {
         return Ok(minder::command(&bundle_dir, flag(p, "wait")));

@@ -6,6 +6,7 @@
 //! with.
 
 mod client;
+mod contents;
 mod crypto;
 mod error;
 mod items;
@@ -16,6 +17,7 @@ mod sign_ins;
 pub mod stand_in;
 mod unlock;
 
+pub use contents::{Contents, KeptItem, UnlockHere};
 pub use error::{VaultError, VaultErrorKind};
 pub use items::{ItemText, copies_key_is_valid, takes_api_key};
 pub use local::{LocalStore, Slot, StoreKind, WindowsCredentials};

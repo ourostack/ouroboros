@@ -38,6 +38,7 @@ mod two_machines;
 mod up_after_down;
 #[cfg(unix)]
 mod up_with_a_locked_database;
+mod vault_cli;
 #[cfg(windows)]
 mod windows_daemon_record;
 #[cfg(windows)]
