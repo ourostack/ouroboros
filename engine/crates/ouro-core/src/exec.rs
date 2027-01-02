@@ -2886,6 +2886,10 @@ pub trait OnBackup: Send + Sync {
     /// limit ends with the steps that finish it. Called as soon as something it wrote got to
     /// whoever the turn answers, because the turn may still fail.
     fn answer_ended(&self, reached: Reached);
+    /// Tool replies from this step, for a reporting job whose final text reaches nobody.
+    fn messages_sent(&self, _calls: &[ToolCall], _results: &[ContentBlock]) {}
+    /// Bytes already written by earlier models before this backup's first text in the step.
+    fn text_started(&self, _prefix_bytes: usize) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2930,6 +2934,7 @@ pub struct Credit {
     cancel: CancelToken,
     /// What to tell when it is picked. `None` from then on.
     held: Mutex<Option<Vec<(String, AnsweredBy, String)>>>,
+    prefix: Mutex<Option<usize>>,
 }
 
 impl Credit {
@@ -2938,11 +2943,21 @@ impl Credit {
             turn,
             cancel,
             held: Mutex::new(Some(Vec::new())),
+            prefix: Mutex::new(None),
         })
     }
 
     pub fn picked(&self) {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(prefix) = self
+            .prefix
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .copied()
+        {
+            self.turn.0.text_started(prefix);
+        }
         for (main, by, model) in held.take().into_iter().flatten() {
             self.turn.0.answered(&main, by, &model);
         }
@@ -2950,6 +2965,18 @@ impl Credit {
 }
 
 impl OnBackup for Credit {
+    fn text_started(&self, prefix_bytes: usize) {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut prefix = self.prefix.lock().unwrap_or_else(PoisonError::into_inner);
+        if prefix.is_some() {
+            return;
+        }
+        *prefix = Some(prefix_bytes);
+        if held.is_none() && !self.cancel.is_cancelled() {
+            self.turn.0.text_started(prefix_bytes);
+        }
+    }
+
     fn standing_in(&self, stand_in: &StandIn) -> Option<String> {
         self.turn.0.standing_in(stand_in)
     }

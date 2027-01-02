@@ -1415,6 +1415,33 @@ pub(crate) fn asked_in(
     (from == sense && asked.conversation_id == chat).then_some(asked)
 }
 
+/// A reporting job may mention a backup only to the one-to-one family chat that asked for it.
+pub(crate) fn family_report_to(
+    store: &ArcStore,
+    session: &str,
+    trust: Trust,
+) -> Option<crate::ReplyTo> {
+    if trust != Trust::Family {
+        return None;
+    }
+    let job = of(store, job_in(session)?)?;
+    let (sense, asked) = job.asked?;
+    if ouro_sense_host::identity::is_group(&asked.transport, &asked.transport_meta) {
+        return None;
+    }
+    let to = job.answer_to?;
+    let to = crate::hands::tools::destination(&to).ok()?;
+    if to.sense != sense || to.conversation_id != asked.conversation_id {
+        return None;
+    }
+    Some(crate::ReplyTo {
+        sense,
+        conversation_id: asked.conversation_id,
+        message_id: None,
+        in_reply_to: to.in_reply_to.map(str::to_owned),
+    })
+}
+
 /// Starts the coding tool on each of the jobs `ids` at once, and returns why some didn't start.
 /// When none did, nothing is left of them.
 #[allow(clippy::too_many_arguments)]
@@ -4932,6 +4959,57 @@ mod tests {
     use crate::heart::asks;
     use ouro_core::{CancelToken, Message, ToolContext, Trust};
     use serde_json::json;
+
+    #[test]
+    fn only_the_original_private_family_chat_gets_a_jobs_backup_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for (n, (sense, meta)) in [
+            ("imessage", json!({"is_group": true})),
+            ("telegram", json!({"chat_type": "supergroup"})),
+            ("teams", json!({"conversation_type": "groupChat"})),
+            ("teams", json!({})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("handoff-{n}");
+            let private = meta == json!({});
+            let job = json!({
+                "asker": format!("{sense}:fictional-family"), "job": "Compare fares.",
+                "answer_to": {"sense": sense, "conversation_id": "fictional-family"},
+                "asked": [sense, {
+                    "idempotency_key": "fictional-ask", "transport": sense,
+                    "conversation_id": "fictional-family", "sender_external_id": "fictional-person",
+                    "sent_at": 1, "content_blocks": [], "transport_meta": meta
+                }]
+            });
+            arc.put_record(KIND_HAND_OFFS, &id, &job).unwrap();
+            let gets_offer =
+                |trust| super::family_report_to(&arc, &format!("scheduled:{id}"), trust).is_some();
+            assert_eq!(gets_offer(Trust::Family), private);
+            assert!(!gets_offer(Trust::Friend));
+            assert!(!gets_offer(Trust::Stranger));
+            let mut unrelated = job.clone();
+            unrelated["answer_to"]["conversation_id"] = json!("unrelated-group");
+            let other = format!("{id}-unrelated");
+            arc.put_record(KIND_HAND_OFFS, &other, &unrelated).unwrap();
+            assert!(
+                super::family_report_to(&arc, &format!("scheduled:{other}"), Trust::Family)
+                    .is_none()
+            );
+            let mut missing = job;
+            missing.as_object_mut().unwrap().remove("asked");
+            let other = format!("{id}-missing");
+            arc.put_record(KIND_HAND_OFFS, &other, &missing).unwrap();
+            assert!(
+                super::family_report_to(&arc, &format!("scheduled:{other}"), Trust::Family)
+                    .is_none()
+            );
+        }
+        assert!(super::family_report_to(&arc, "habit:weekly", Trust::Family).is_none());
+        assert!(super::family_report_to(&arc, "scheduled:unasked", Trust::Family).is_none());
+    }
 
     #[test]
     fn what_tells_of_a_jobs_lost_wake_is_as_private_as_the_job() {

@@ -1950,9 +1950,10 @@ impl DaemonTools {
                     Err(_) => copies.after_send(&idempotency_key, true),
                 }
             }
-            handed?;
+            let turn_key = handed?;
             let note = "it goes in that chat, and what's said there is decided there";
             let mut receipt = handed_over(sense, conversation_id, note);
+            receipt["turn_key"] = json!(turn_key);
             name_people(&mut receipt, &host, ctx.trust, self.clock.now_ms());
             return Ok(send_receipt(receipt, unannounced));
         }

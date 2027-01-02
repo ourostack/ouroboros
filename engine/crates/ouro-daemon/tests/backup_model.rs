@@ -8,11 +8,17 @@ use ouro_core::{
 };
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager, MemoryKeychain};
 use ouro_daemon::providers::build_lane_executor;
-use ouro_daemon::{Daemon, TurnRequest};
+use ouro_daemon::{Daemon, TurnRequest, build_sense_host, ensure_sense_token};
 use ouro_mind::{Bundle, LaneName};
 use ouro_providers::{
     FailoverChain, FailoverEntry, FakeResponse, FakeTransport, HttpRequest, HttpResponse,
     HttpTransport, RetryPolicy, RetryingExecutor, ThreadSleeper, TransportError,
+};
+use ouro_sense_host::host::Host;
+use ouro_sense_sdk::transport::{Connection, Connector, duplex};
+use ouro_sense_sdk::{
+    Capabilities, ClientConfig, DeliveryReceipt, OutboundKind, OutboundParams, RpcError,
+    SenseClient, SenseHandler, code,
 };
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -29,6 +35,7 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 #[derive(Default)]
 struct Model {
     out: Mutex<Option<ModelError>>,
+    before_failure: Mutex<Option<&'static str>>,
     next: Mutex<VecDeque<(&'static str, StopReason)>>,
     sent: Mutex<Vec<ModelRequest>>,
     /// What it counts each request as, 0 for a model that doesn't say.
@@ -60,6 +67,11 @@ impl ModelExecutor for Model {
     fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         self.sent.lock().unwrap().push(request.clone());
         if let Some(error) = self.out.lock().unwrap().clone() {
+            if let Some(text) = *self.before_failure.lock().unwrap() {
+                return Ok(Box::new(
+                    [Ok(ModelEvent::TextDelta(text.into())), Err(error)].into_iter(),
+                ));
+            }
             return Err(error);
         }
         let next = self.next.lock().unwrap().pop_front();
@@ -115,7 +127,10 @@ struct Kit {
 }
 
 fn kit() -> Kit {
-    kit_of(&json!({}), ("second", "small"))
+    kit_of(
+        &json!({"senses": {"imessage": {"enabled": true}, "teams": {"enabled": true}}}),
+        ("second", "small"),
+    )
 }
 
 fn kit_of(more: &Value, backup_is: (&str, &str)) -> Kit {
@@ -406,10 +421,233 @@ fn a_turn_that_rests_does_not_use_up_the_mention() {
         kit.answer("frank", Trust::Family);
         assert!(kit.backup.heard().contains(MENTION));
     }
+
     kit.hears("frank", Trust::Family);
     assert!(kit.backup.heard().contains(MENTION));
     kit.hears("frank", Trust::Family);
     assert!(!kit.backup.heard().contains(MENTION));
+}
+
+#[test]
+fn a_reporting_jobs_final_text_reaches_nobody() {
+    let kit = kit();
+    let mut request = TurnRequest::new("scheduled:handoff-synthetic", "Report the result.");
+    request.trust = Trust::Family;
+    request.friend_id = Some("frank".into());
+    kit.daemon.run_turn(&request, &kit.chain).unwrap();
+    kit.hears("frank", Trust::Family);
+    assert!(kit.backup.heard().contains(MENTION));
+}
+
+struct ChatConnector(Host);
+
+impl Connector for ChatConnector {
+    fn connect(&self) -> std::io::Result<Connection> {
+        let (client, server) = duplex();
+        let host = self.0.clone();
+        std::thread::spawn(move || host.serve_connection(server));
+        Ok(client)
+    }
+}
+
+#[derive(Default)]
+struct ChatSends {
+    error: Mutex<Option<RpcError>>,
+    sent: Mutex<Vec<OutboundParams>>,
+    live: bool,
+    main_only: bool,
+    buffered: bool,
+}
+
+impl SenseHandler for ChatSends {
+    fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let visible = self.live
+            && (!self.main_only || params.text.trim_start() == "Main-only visible words.")
+            && matches!(
+                params.kind,
+                OutboundKind::StreamStart | OutboundKind::StreamUpdate
+            );
+        self.sent.lock().unwrap().push(params);
+        if !visible && let Some(error) = self.error.lock().unwrap().clone() {
+            return Err(error);
+        }
+        Ok(DeliveryReceipt {
+            external_message_id: "fictional-reply".into(),
+            delivered_at: if self.buffered && visible {
+                ouro_sense_sdk::DELIVERY_UNCONFIRMED
+            } else {
+                1_000
+            },
+            other_message_ids: vec![],
+        })
+    }
+}
+
+#[test]
+fn a_final_reply_counts_only_while_it_may_have_reached_them() {
+    for (sense, live, main_only, data, uncertain, owed) in [
+        (
+            "imessage",
+            false,
+            false,
+            json!({"nothing_sent": true}),
+            false,
+            true,
+        ),
+        (
+            "imessage",
+            false,
+            false,
+            json!({"nothing_sent": true, "partial": true}),
+            false,
+            false,
+        ),
+        (
+            "imessage",
+            false,
+            false,
+            json!({"nothing_sent": true, "not_sent": true}),
+            false,
+            false,
+        ),
+        ("imessage", false, false, json!({}), true, false),
+        ("imessage", false, false, json!({}), false, false),
+        (
+            "teams",
+            false,
+            false,
+            json!({"nothing_sent": true}),
+            false,
+            true,
+        ),
+        (
+            "teams",
+            true,
+            false,
+            json!({"nothing_sent": true}),
+            false,
+            false,
+        ),
+        (
+            "teams",
+            true,
+            true,
+            json!({"nothing_sent": true}),
+            false,
+            true,
+        ),
+        ("teams", true, false, json!({"rest": true}), false, false),
+        (
+            "teams",
+            true,
+            false,
+            json!({"leading": true, "nothing_sent": true}),
+            false,
+            false,
+        ),
+    ] {
+        let Kit {
+            _dir,
+            root,
+            daemon,
+            clock: _,
+            main,
+            backup,
+            chain,
+        } = kit();
+        std::fs::create_dir_all(root.join("friends")).unwrap();
+        std::fs::write(
+            root.join("friends/frank.json"),
+            json!({
+                "id": "frank", "name": "Frank", "kind": "human", "trustLevel": "family",
+                "externalIds": [{"provider": sense, "externalId": "fictional-frank"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let daemon = Arc::new(daemon);
+        let host =
+            build_sense_host(daemon.clone(), Arc::new(chain), LaneName::Outward, vec![]).unwrap();
+        daemon.attach_sense_host(host.clone());
+        let handler = Arc::new(ChatSends {
+            live,
+            main_only,
+            buffered: data["rest"] == true,
+            ..ChatSends::default()
+        });
+        if data["rest"] == true {
+            backup
+                .next
+                .lock()
+                .unwrap()
+                .push_back(("Fine.", StopReason::ToolUse));
+        }
+        if main_only || data["leading"] == true {
+            *main.before_failure.lock().unwrap() = Some(if data["leading"] == true {
+                "                                Main-only visible words."
+            } else {
+                "Main-only visible words."
+            });
+        }
+        if data["nothing_sent"] == true || uncertain {
+            let code = if uncertain {
+                code::UNCONFIRMED
+            } else {
+                code::TERMINAL
+            };
+            let mut error = RpcError::new(code, "synthetic send result");
+            error.data = Some(data);
+            *handler.error.lock().unwrap() = Some(error);
+        }
+        let (_, token) = ensure_sense_token(&root, sense).unwrap();
+        let client = SenseClient::start(
+            ClientConfig::new(
+                sense,
+                token.trim(),
+                Capabilities {
+                    streaming_edits: live,
+                    typing: live,
+                    ..Capabilities::default()
+                },
+            ),
+            Arc::new(ChatConnector(host.clone())),
+            handler.clone(),
+            Arc::new(NullSink),
+        );
+        assert!(client.wait_connected(crate::patience::PATIENCE));
+        let writes = |id: &str| {
+            let before = backup.sent.lock().unwrap().len();
+            let params = serde_json::from_value(json!({
+                "idempotency_key": id, "transport": sense, "conversation_id": "fictional-family",
+                "sender_external_id": "fictional-frank", "sent_at": 0,
+                "content_blocks": [{"kind": "text", "text": "How are you?"}],
+                "transport_meta": {"message_id": id}
+            }))
+            .unwrap();
+            assert!(client.send_inbound(&params).unwrap().accepted);
+            assert!(host.wait_idle(crate::patience::PATIENCE));
+            backup.sent.lock().unwrap()[before]
+                .messages
+                .iter()
+                .map(Message::text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let first = writes("first");
+        assert!(
+            first.contains(MENTION),
+            "{sense}, live={live}, main_only={main_only}, buffered={}: {first}",
+            handler.buffered
+        );
+        *handler.error.lock().unwrap() = None;
+        *main.before_failure.lock().unwrap() = None;
+        let second = writes("second");
+        assert_eq!(second.contains(MENTION), owed, "{second}");
+        assert!(!writes("third").contains(MENTION));
+        daemon.detach_sense_host();
+        client.shutdown();
+        host.shutdown();
+    }
 }
 
 /// A mention that can't be recorded is a warning in the log, never a failed turn.

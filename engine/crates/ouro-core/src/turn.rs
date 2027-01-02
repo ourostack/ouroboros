@@ -7696,6 +7696,9 @@ fn drive_on<'scope>(
             Step::OwnershipLost(_) => &[],
         };
         let sent = (cfg.waiting.as_ref()).is_some_and(|w| spoke_to(w, &calls, results));
+        if let Some(teller) = &cfg.on_backup {
+            teller.0.messages_sent(&calls, results);
+        }
         // With another call beside the word, what comes next builds on its result.
         kept = first.filter(|_| more && calls.len() == 1 && to_them(&calls[0]));
         if sent {
