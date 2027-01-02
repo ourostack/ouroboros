@@ -1705,8 +1705,8 @@ pub fn install_binaries_atomically(
     if let Some(aside) = kept_before {
         clear(&aside, install_dir);
         if let Err(e) = std::fs::remove_dir(&aside) {
-            eprintln!(
-                "The installed and kept builds were committed, but superseded backups remain in {}: {e}. Hold and restart processing will continue. Run `ouro-v2 doctor` and include this cleanup error if reporting it.",
+            crate::printing::say_err!(
+                "The installed and kept builds were committed, but superseded backups remain in {}: {e}. Hold and restart processing will continue. Run `ouro doctor` and include this cleanup error if reporting it.",
                 aside.display()
             );
         }

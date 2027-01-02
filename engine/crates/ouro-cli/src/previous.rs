@@ -530,7 +530,10 @@ mod tests {
         install(dir, "v2-alpha.47");
         let mut old = build("v2-alpha.47");
         for marker in [WAITS, bad_release::marker()] {
-            let at = old.windows(marker.len()).position(|part| part == marker).unwrap();
+            let at = old
+                .windows(marker.len())
+                .position(|part| part == marker)
+                .unwrap();
             old.drain(at..at + marker.len());
         }
         std::fs::write(dir.join(main_binary()), old).unwrap();
