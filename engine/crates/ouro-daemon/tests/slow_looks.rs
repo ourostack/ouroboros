@@ -9,8 +9,9 @@ use ouro_core::outside::{mark, unmarked};
 use ouro_core::telemetry::Turn;
 use ouro_core::waiting::STUCK;
 use ouro_core::{
-    Alive, CancelToken, ContentBlock, Effect, ManualClock, ModelError, ModelExecutor, ModelRequest,
-    Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    Alive, CancelToken, ContentBlock, Effect, ManualClock, Message, ModelError, ModelExecutor,
+    ModelRequest, ModelStream, Role, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    ToolOutcome, Trust,
 };
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, TurnReport, TurnRequest};
 use ouro_sense_host::runner::ReplyTo;
@@ -125,17 +126,6 @@ fn world_with(
     waits: impl FnOnce(Daemon) -> Daemon,
     script: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
 ) -> World {
-    let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), "tidal", json!({}));
-    std::fs::create_dir_all(root.join("friends")).unwrap();
-    std::fs::write(
-        root.join("friends/nora.json"),
-        json!({"id": "nora", "name": "Nora", "kind": "human", "trustLevel": "friend",
-            "externalIds": [{"provider": "teams", "externalId": "nora-ext"}]})
-        .to_string(),
-    )
-    .unwrap();
-    let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
     // Told of a look that came back later, it sends all it was told.
     // The chat's own turn tells her all that was brought there.
     let model = ScriptedModel::new(move |_, request| {
@@ -159,6 +149,24 @@ fn world_with(
         input["text"] = json!(prompt);
         Ok(call("send", "send_message", input))
     });
+    world_of(model, waits)
+}
+
+/// A world whose every request goes to `model`.
+fn world_of(model: Arc<ScriptedModel>, waits: impl FnOnce(Daemon) -> Daemon) -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let senses = json!({"teams": {"enabled": true}, "imessage": {"enabled": true}});
+    let root = make_bundle(dir.path(), "tidal", json!({"senses": senses}));
+    std::fs::create_dir_all(root.join("friends")).unwrap();
+    std::fs::write(
+        root.join("friends/nora.json"),
+        json!({"id": "nora", "name": "Nora", "kind": "human", "trustLevel": "friend",
+            "externalIds": [{"provider": "teams", "externalId": "nora-ext"},
+                {"provider": "imessage-handle", "externalId": "nora-ext"}]})
+        .to_string(),
+    )
+    .unwrap();
+    let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
     open(dir, root, clock, model, waits)
 }
 
@@ -734,6 +742,110 @@ fn a_hung_read_is_let_go_for_what_another_session_brought() {
         assert_eq!(sent.len(), 3, "{sent:#?}");
         assert!(sent[2].contains("High at nine on Sunday."));
         assert_eq!(w.tide.calls(), 1);
+    }
+}
+
+/// Another session's news for Nora's chat.
+fn bring_the_code(w: &World, sense: &str) {
+    let asked = json!({
+        "idempotency_key": "", "transport": sense, "conversation_id": "conv-nora",
+        "sender_external_id": "nora-ext", "sent_at": 1, "content_blocks": [],
+    });
+    let asked = serde_json::from_value(asked).unwrap();
+    let (host, from) = (w.daemon.sense_host().unwrap(), ("cli:desk", Trust::Friend));
+    let new = host.put_in_chat(sense, &asked, from, None, "n1", "the code is 4711", &[]);
+    assert!(new.unwrap().1);
+}
+
+/// A model whose request hangs where the script says it was cancelled, until it is let go or the
+/// model is well again and answers it.
+struct HangsAtNews(Arc<ScriptedModel>, AtomicUsize, Arc<AtomicBool>);
+
+impl ModelExecutor for HangsAtNews {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let reply = self.0.complete(request, cancel);
+        if matches!(reply, Err(ModelError::Cancelled)) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            let well = || self.2.load(Ordering::SeqCst);
+            until("the hung request over", || cancel.is_cancelled() || well());
+            if !cancel.is_cancelled() {
+                return self.0.complete(request, cancel);
+            }
+        }
+        reply
+    }
+}
+
+#[test]
+fn news_put_in_a_chat_lets_go_of_what_its_turn_is_stuck_in() {
+    for (sense, in_model, hangs_again) in [
+        ("teams", true, false),
+        ("teams", false, false),
+        ("teams", true, true),
+        ("imessage", true, true),
+    ] {
+        // Teams shows a reply while it is written. iMessage gets finished messages only.
+        let live = sense == "teams";
+        let well = Arc::new(AtomicBool::new(false));
+        let answers = Arc::clone(&well);
+        let model = ScriptedModel::new(move |_, request| {
+            let read = request.messages.last().unwrap().text();
+            let shown = read.contains("[This gets a turn of its own");
+            if read.contains(FIRST_LINE) {
+                Err(ModelError::Unavailable("no first line".into()))
+            } else if read.contains("[Your turn here is over.") {
+                Ok(say("NO_REPLY"))
+            } else if shown && (!hangs_again || answers.load(Ordering::SeqCst)) {
+                let words: String = request.messages.iter().map(|m| m.text()).collect();
+                assert!(words.contains("what's the tide") && words.contains("the code is 4711"));
+                Ok(say("The code is 4711."))
+            } else if read.contains("the code is 4711") && !shown {
+                Ok(say("NO_REPLY"))
+            } else if in_model {
+                Err(ModelError::Cancelled)
+            } else {
+                tide_on("Sunday")
+            }
+        });
+        let mut w = world_of(model, |daemon| daemon.with_stuck_steps_waited_for(HUNG));
+        let model = Arc::new(HangsAtNews(
+            w.model.clone(),
+            AtomicUsize::new(0),
+            Arc::clone(&well),
+        ));
+        w.teams.take().unwrap().close(&w.daemon);
+        w.teams = Some(TeamsSense::connect_as(
+            sense,
+            live,
+            &w.daemon,
+            &w.root,
+            model.clone(),
+        ));
+        let teams = w.teams.as_ref().unwrap();
+        teams.nora_sends("m1", "what's the tide on Sunday?");
+        let stuck = || model.1.load(Ordering::SeqCst) + w.tide.calls();
+        until("the step that hangs", || stuck() == 1);
+        bring_the_code(&w, sense);
+        if hangs_again {
+            until("the request after it, which hangs too", || stuck() == 2);
+            // She wrote only once. She is told once, however long it goes on.
+            until("the line that the model is stuck", || {
+                teams.screen().contains(STUCK)
+            });
+            std::thread::sleep(HUNG * 4);
+            assert_eq!(teams.screen(), STUCK);
+            well.store(true, Ordering::SeqCst);
+        }
+        // The news comes once, without her writing again. Where the line was shown in the reply, the
+        // answer takes its place.
+        let line = (hangs_again && !live).then_some(STUCK);
+        let told: Vec<_> = line.into_iter().chain(["The code is 4711."]).collect();
+        teams.idle();
+        assert_eq!(teams.screen(), told.join("\n\n"), "{sense}");
     }
 }
 

@@ -24,8 +24,8 @@ use ouro_sense_host::media::StagedMedia;
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, DeliveryReceipt, OutboundParams, RpcError, SenseClient,
-    SenseHandler,
+    Capabilities, ClientConfig, DeliveryReceipt, OutboundKind, OutboundParams, RpcError,
+    SenseClient, SenseHandler,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -281,6 +281,7 @@ impl SenseHandler for CaptureHandler {
 
 /// An in-process `teams` sense attached to a daemon, keeping what it is asked to send.
 pub(crate) struct TeamsSense {
+    sense: &'static str,
     host: Host,
     client: SenseClient,
     handler: Arc<CaptureHandler>,
@@ -301,11 +302,40 @@ impl TeamsSense {
         Self::connect_to(daemon, root, host)
     }
 
+    /// As [`Self::connect_with`], for `sense`, which shows a reply while it is written when it is
+    /// `live`, as the real Teams does and iMessage can't.
+    pub(crate) fn connect_as(
+        sense: &'static str,
+        live: bool,
+        daemon: &Arc<Daemon>,
+        root: &Path,
+        model: Arc<dyn ModelExecutor>,
+    ) -> Self {
+        // The host knows the senses that have a token when it starts.
+        ensure_sense_token(root, sense).unwrap();
+        let host = build_sense_host(Arc::clone(daemon), model, LaneName::Outward, vec![]).unwrap();
+        let can = Capabilities {
+            streaming_edits: live,
+            ..Capabilities::default()
+        };
+        Self::connect_able(sense, daemon, root, host, can)
+    }
+
     pub(crate) fn connect_to(daemon: &Arc<Daemon>, root: &Path, host: Host) -> Self {
-        let (_path, token) = ensure_sense_token(root, "teams").unwrap();
+        Self::connect_able("teams", daemon, root, host, Capabilities::default())
+    }
+
+    fn connect_able(
+        sense: &'static str,
+        daemon: &Arc<Daemon>,
+        root: &Path,
+        host: Host,
+        can: Capabilities,
+    ) -> Self {
+        let (_path, token) = ensure_sense_token(root, sense).unwrap();
         let handler = Arc::new(CaptureHandler::default());
         let client = SenseClient::start(
-            ClientConfig::new("teams", token.trim(), Capabilities::default()),
+            ClientConfig::new(sense, token.trim(), can),
             Arc::new(DuplexConnector(host.clone())),
             Arc::clone(&handler) as Arc<dyn SenseHandler>,
             Arc::new(NullSink),
@@ -313,6 +343,7 @@ impl TeamsSense {
         assert!(client.wait_connected(crate::patience::PATIENCE));
         daemon.attach_sense_host(host.clone());
         Self {
+            sense,
             host,
             client,
             handler,
@@ -333,7 +364,7 @@ impl TeamsSense {
     pub(crate) fn nora_sends_with(&self, text: &str, meta: Value) {
         let id = &meta["message_id"];
         let params = serde_json::from_value(json!({
-            "idempotency_key": id, "transport": "teams", "conversation_id": "conv-nora",
+            "idempotency_key": id, "transport": self.sense, "conversation_id": "conv-nora",
             "sender_external_id": "nora-ext", "sent_at": 0,
             "content_blocks": [{"kind": "text", "text": text}],
             "transport_meta": meta,
@@ -367,6 +398,21 @@ impl TeamsSense {
 
     pub(crate) fn sent(&self) -> Vec<OutboundParams> {
         self.handler.0.lock().unwrap().clone()
+    }
+
+    /// What the chat shows, with each reply as it was last edited.
+    pub(crate) fn screen(&self) -> String {
+        let mut shown: Vec<String> = Vec::new();
+        for post in self.sent() {
+            if matches!(
+                post.kind,
+                OutboundKind::StreamUpdate | OutboundKind::StreamFinal
+            ) {
+                shown.pop();
+            }
+            shown.push(post.text);
+        }
+        shown.join("\n\n")
     }
 
     /// `who` writes `text` in `chat`; returns once the host has it.
