@@ -562,6 +562,24 @@ fn a_database_moved_to_another_machine_writes_only_what_no_file_has() {
     );
 }
 
+/// A rebuilt database owns the file that it finds under its own name, so it can take it away when
+/// the shared file has the lines again.
+#[test]
+fn a_rebuilt_database_owns_its_machines_events_file() {
+    let b = bundle();
+    let mine = format!("arc/flight-recorder/events/{DAY}.here.jsonl");
+    write(b.path(), &mine, "{\"e\":\"mine\"}\n");
+    let s = store_in(b.path());
+    s.set_machine("here").unwrap();
+    rebuild_from_snapshots(b.path(), &s).unwrap();
+    prune(&s, b.path());
+    let shared = format!("arc/flight-recorder/events/{DAY}.jsonl");
+    write(b.path(), &shared, "{\"e\":\"mine\"}\n");
+    prune(&s, b.path());
+    assert_eq!(events_file(b.path(), &format!("{DAY}.here")), None);
+    assert!(events_file(b.path(), DAY).is_some());
+}
+
 /// Git can bring back a day's shared file from a copy that doesn't know of the secret.
 #[test]
 fn a_secret_in_the_shared_events_file_is_hidden_again() {
@@ -569,18 +587,18 @@ fn a_secret_in_the_shared_events_file_is_hidden_again() {
     let s = store_in(b.path());
     s.set_machine("here").unwrap();
     s.append_flight_event(DAY, &json!({"e": "mine"})).unwrap();
-    let secret = format!("fixture-{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+    let secret = format!("fixture-\"{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
     s.keep_chat_secret("chat-secrets/synthetic", &secret)
         .unwrap();
     let rel = format!("arc/flight-recorder/events/{DAY}.jsonl");
     write(
         b.path(),
         &rel,
-        &format!("{{\"e\":\"{secret}\"}}\nnot json\n"),
+        &format!("{}\nnot json\n", json!({"e": secret})),
     );
     prune(&s, b.path());
     let shared = events_file(b.path(), DAY).unwrap();
-    assert!(!shared.contains(&secret), "{shared}");
+    assert!(!shared.contains(&secret[9..]), "{shared}");
     assert!(shared.ends_with("\nnot json\n"), "{shared}");
 }
 

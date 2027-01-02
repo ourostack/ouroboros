@@ -155,22 +155,25 @@ impl DayEvents {
         // All of them at once, as a secret is hidden here and may not be yet in the files.
         let state = bundle.join("state");
         let (done, shows) = crate::with_hidden_history(&state, &all, |hidden| {
-            let (known, files) = (self.events.len(), shared.len());
-            let shows = all.lines().zip(hidden.lines()).skip(known).take(files);
-            let shows = shows.into_iter().any(|(text, hidden)| text != hidden);
             let mut lines = hidden.lines();
-            let mine = Vec::from_iter(lines.by_ref().take(self.events.len()));
-            let count = |lines: &mut dyn Iterator<Item = &str>| {
+            // unseen: splits the lines up again, and each part is used whole
+            let mut next = |n: usize| Vec::from_iter(lines.by_ref().take(n));
+            let mine = next(self.events.len());
+            let in_shared = next(shared.len());
+            let shows = shared.iter().zip(&in_shared).any(|(line, hidden)| {
+                serde_json::from_str::<Value>(hidden).is_ok_and(|hidden| hidden != *line)
+            });
+            let count = |lines: Vec<&str>| {
                 let mut counts: HashMap<String, usize> = HashMap::new();
                 for line in lines {
                     *counts.entry(line.to_owned()).or_default() += 1;
                 }
                 counts
             };
-            let mut shared = count(&mut lines.by_ref().take(shared.len()));
-            let mut here = count(&mut lines.by_ref().take(here.len()));
-            let mut before = count(&mut lines.by_ref().take(before.len()));
-            let mut after = count(&mut lines);
+            let mut shared = count(in_shared);
+            let mut here = count(next(here.len()));
+            let mut before = count(next(before.len()));
+            let mut after = count(next(after.len()));
             let mut keep = vec![true; mine.len()];
             for from_shared in [true, false] {
                 for (i, line) in mine.iter().enumerate() {
@@ -188,11 +191,14 @@ impl DayEvents {
             let kept = kept.map(|(line, _)| format!("{line}\n"));
             (write(&kept.collect::<String>()), shows)
         })?;
-        // No export renders the shared file again, and git can bring back a secret hidden in it.
+        // No export renders the shared file again, and git can bring back a secret hidden in it. Each
+        // line by itself, as one that isn't JSON would have the rest searched as plain text.
         if shows && let Ok(text) = std::fs::read_to_string(&shared_path) {
-            crate::with_hidden_history(&state, &text, |hidden| {
-                write_atomic(&shared_path, hidden.as_bytes())
-            })??;
+            let hide = |hidden: &str| format!("{}\n", hidden.trim_end());
+            let lines = text.lines();
+            let hidden = lines.map(|line| crate::with_hidden_history(&state, line, hide));
+            let hidden = hidden.collect::<Result<String>>()?;
+            write_atomic(&shared_path, hidden.as_bytes())?;
         }
         done
     }
