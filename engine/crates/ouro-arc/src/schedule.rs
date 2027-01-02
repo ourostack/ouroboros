@@ -1108,6 +1108,36 @@ fn parse_receipt_record(rec: Record) -> Option<HabitReceipt> {
 /// How the id of a task starts that wakes the agent for this machine's messages that failed.
 pub const UNANSWERED_WAKE: &str = "unanswered-";
 
+/// A message somebody sent the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    pub key: String,
+    pub at_ms: u64,
+    pub transport: String,
+    /// Their id on the transport.
+    pub sender: String,
+    pub tenant: Option<String>,
+    /// `<transport>:<conversation>`, without a thread.
+    pub chat: String,
+}
+
+const WRITTEN_SQL: &str = "\
+SELECT idempotency_key, received_at_ms, transport,
+       CAST(json_extract(payload, '$.params.sender_external_id') AS TEXT) AS sender,
+       coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'),
+                json_extract(payload, '$.params.transport_meta.tenantId')),
+       transport || ':' || json_extract(payload, '$.params.conversation_id') AS chat
+FROM inbound_journal
+WHERE received_at_ms > ?1 AND transport NOT IN ('mcp', 'cli')
+  AND sender IS NOT NULL AND chat IS NOT NULL
+  AND idempotency_key NOT LIKE 'owed:%'
+  AND json_type(payload, '$.params.transport_meta.relay') IS NULL
+  AND EXISTS (SELECT 1 FROM json_each(payload, '$.params.content_blocks') b
+      WHERE json_extract(b.value, '$.kind') = 'text' AND trim(json_extract(b.value, '$.text')) <> '')
+  AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.value = 1
+      AND f.name IN ('turn-refused:' || idempotency_key, 'peer-refused:' || idempotency_key))
+ORDER BY received_at_ms DESC, seq DESC";
+
 impl ArcStore {
     /// A private one-shot due on this machine now. The caller may save it in the same
     /// transaction as the event that needs the agent's attention.
@@ -1986,6 +2016,39 @@ impl ArcStore {
                 )
                 .optional()?;
             Ok(at.and_then(|v| u64::try_from(v).ok()))
+        })
+    }
+
+    /// Each message with words in it that somebody sent the agent after `since_ms`, newest first,
+    /// without the words ([`Self::words_of`] has them). Left out is what a coding session sent over
+    /// MCP or the CLI, what the agent's own sessions handed to a chat, and what a model refused.
+    pub fn written_since(&self, since_ms: u64) -> Result<Vec<Written>> {
+        let since = crate::util::to_i64(since_ms, "since_ms")?;
+        self.read_transaction(|tx| {
+            let mut rows = tx.conn().prepare(WRITTEN_SQL)?;
+            let written = rows.query_map([since], |r| {
+                Ok(Written {
+                    key: r.get(0)?,
+                    at_ms: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                    transport: r.get(2)?,
+                    sender: r.get(3)?,
+                    tenant: r.get(4)?,
+                    chat: r.get(5)?,
+                })
+            })?;
+            Ok(written.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The words of the message `key`.
+    pub fn words_of(&self, key: &str) -> Result<Option<String>> {
+        self.read_transaction(|tx| {
+            let sql = "SELECT (SELECT group_concat(json_extract(b.value, '$.text'), char(10))
+                  FROM json_each(payload, '$.params.content_blocks') b
+                  WHERE json_extract(b.value, '$.kind') = 'text')
+                FROM inbound_journal WHERE idempotency_key = ?1";
+            let words = tx.conn().query_row(sql, [key], |r| r.get(0)).optional()?;
+            Ok(words.flatten())
         })
     }
 

@@ -116,7 +116,7 @@ fn readers_of(arc: &ArcStore, root: &Path, chat: &str, at_ms: u64) -> Option<Rea
 
 /// `chat` without a thread, and as every machine writes it: Messages has one chat as
 /// `iMessage;-;+1555…` here and `any;-;+1555…` there.
-fn plain(chat: &str) -> String {
+pub(super) fn plain(chat: &str) -> String {
     let chat = chat.split_once('#').map_or(chat, |(chat, _)| chat);
     let Some((transport, conversation)) = chat.split_once(':') else {
         return chat.to_owned();
