@@ -146,6 +146,9 @@ class Model:
     def reply(self, body):
         messages = body.get("messages", [])
         at = time.time()
+        tools = [t.get("function", t).get("name") for t in body.get("tools") or []]
+        log(f"model: asked with {len(messages)} messages, {len(tools)} tools, send_message {'send_message' in tools}; "
+            f"opens {text_of(messages[0])[:90]!r}; ends {messages[-1]['role']} {text_of(messages[-1])[-90:]!r}")
         calls = [m for m in messages if m["role"] == "assistant"]
         last = (calls[-1].get("tool_calls") or [{}])[0].get("id", "") if calls else ""
         going = re.match(r"call-(\w+)-(\d+)$", last or "")
@@ -154,7 +157,8 @@ class Model:
                 name, step = going[1], int(going[2]) + 1
             else:
                 asked = [n for m in messages if m["role"] == "user" for n in re.findall(r"DO:(\w+)", re.sub(r"(?s)<turn_context.*?</turn_context>", "", text_of(m)))]
-                fresh = [n for n in asked if n in self.scripts and n not in self.begun]
+                # A side question, such as which notes to read, quotes the message too. Only the turn can send.
+                fresh = [n for n in asked if n in self.scripts and n not in self.begun and "send_message" in tools]
                 name, step = (fresh[-1], 0) if fresh else (None, 0)
                 if name:
                     self.begun.add(name)
