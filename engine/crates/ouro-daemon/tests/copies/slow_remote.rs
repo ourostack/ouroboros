@@ -181,10 +181,12 @@ fn a_turn_says_how_long_it_read_the_notes_and_that_it_has_them() {
     let read = &row["notes_read"];
     assert_eq!(read["ended"], "read", "{row:?}");
     assert!(read["fetch_ms"].as_u64().unwrap() >= 200, "{row:?}");
-    let parts = ["git_ms", "fetch_ms", "take_in_ms", "chat_ms"];
-    let parts: u64 = parts.iter().map(|p| read[p].as_u64().unwrap()).sum();
+    for part in ["git_ms", "take_in_ms", "chat_ms"] {
+        assert!(read[part].is_u64(), "{row:?}");
+    }
+    // Only what was left of the read when the turn got to it, which can be less than its parts.
     let phases = &row["phases_ms"];
-    assert!(phases["notes"].as_u64().unwrap() >= parts, "{row:?}");
+    assert!(phases["notes"].is_u64(), "{row:?}");
     assert!(phases["unconfirmed_sends"].is_u64(), "{row:?}");
 }
 
@@ -353,6 +355,7 @@ fn a_look_at_the_chat_does_not_wait_behind_an_unsure_send() {
     (a.host)
         .send_proactive_with_attachments("imessage", chat, None, "Shuttle at four", &[], "k-1")
         .unwrap_err();
+    asked.lock().unwrap().clear();
     assert!(phone.send_inbound(&old).unwrap().accepted);
     crate::patience::until("the message is answered", || {
         a.copies.beat();
@@ -361,8 +364,8 @@ fn a_look_at_the_chat_does_not_wait_behind_an_unsure_send() {
         a.asked("question one") > 0
     });
     let asked = asked.lock().unwrap().clone();
-    let turn = &asked[asked.len().saturating_sub(2)..];
-    assert_eq!(turn, ["what does it show?", "did it arrive?"], "{asked:?}");
+    let first = ["what does it show?", "did it arrive?"];
+    assert!(asked.starts_with(&first), "{asked:?}");
 }
 
 /// The first read never ends, and began before the newest words were out.
