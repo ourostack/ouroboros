@@ -517,8 +517,9 @@ public sealed class ClientAndStateTests
             ["/v1/status"] = """{"status":"partial","message":"Partly read.","agent":"companion","ready":false,"state":{"db_present":true,"records":{"obligations":7,"cares":null},"read_error":"too slow","unread":["records.cares"]}}""",
         });
         var status = await CreateClient(ouro).GetStatusAsync();
-        Assert.Equal(7, status.State!.RecordCount("obligations"));
-        Assert.Null(status.State.RecordCount("cares"));
+        var state = Assert.IsType<OuroRuntimeState>(status.State);
+        Assert.Equal(7, state.RecordCount("obligations"));
+        Assert.Null(state.RecordCount("cares"));
     }
 
     [Fact]
