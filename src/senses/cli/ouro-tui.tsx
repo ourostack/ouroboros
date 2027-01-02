@@ -45,7 +45,7 @@ function ringColor(elapsedSec: number): string {
 
 export interface CompletedMessage {
   id: string
-  role: "user" | "assistant" | "system" | "tool"
+  role: "user" | "assistant" | "system" | "tool" | "error"
   content: string
   toolCalls?: Array<{ name: string; argSummary: string; success?: boolean }>
 }
@@ -186,7 +186,7 @@ function MessageBlock({ msg }: { readonly msg: CompletedMessage }): React.ReactE
 
   return (
     <Box flexDirection="column" marginTop={1}>
-      <Text color={OURO.shadow}>{msg.content}</Text>
+      {msg.role === "error" ? <Text color={OURO.fang}>{"✗ "}{msg.content}</Text> : <Text color={OURO.shadow}>{msg.content}</Text>}
       <Box marginBottom={1}><Text>{""}</Text></Box>
     </Box>
   )
