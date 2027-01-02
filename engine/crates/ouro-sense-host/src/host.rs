@@ -6033,6 +6033,14 @@ impl Host {
         reply: TurnReply,
         stream: Option<StreamState>,
     ) -> bool {
+        let elsewhere = if matches!(reply, TurnReply::Refused { .. }) {
+            self.answered_elsewhere(ctx.job)
+        } else {
+            Say::Act
+        };
+        if elsewhere == Say::Wait {
+            return false;
+        }
         if let Some(ended) = self.line_instead(ctx, ck, &reply, stream.as_ref()) {
             return ended;
         }
@@ -6129,10 +6137,6 @@ impl Host {
                 reason,
                 already_sent,
             } => {
-                let elsewhere = self.answered_elsewhere(ctx.job);
-                if elsewhere == Say::Wait {
-                    return false;
-                }
                 let store = &self.inner.store;
                 let key = ctx.origin.key.clone();
                 let now = self.now();
