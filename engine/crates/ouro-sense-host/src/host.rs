@@ -3595,7 +3595,7 @@ impl Host {
     fn send_handed(&self, ctx: &Ctx<'_>, handed: &Handed<'_>) -> bool {
         let (job, store) = (ctx.job, &self.inner.store);
         let conversation_id = &job.params.conversation_id;
-        let sent = |which| {
+        let sent = |which: &str| {
             let (since, all) = (job.params.sent_at, DEFAULT_QUERY_MAX_ROWS);
             self.recent_sends(which, &job.params.transport, conversation_id, since, all)
         };
@@ -3674,6 +3674,22 @@ impl Host {
             self.book_replay(job, ctx.attempt);
             return false;
         }
+        // The retry's private notice owns the outcome of this exact send, including one the
+        // reading turn sent itself. A second omission wake would give conflicting resend advice.
+        if job.params.transport == "a2a" {
+            let reported = format!(
+                "j.status IN ('unknown', 'cleared') AND EXISTS (SELECT 1 FROM arc_records n \
+                 WHERE n.kind = 'scheduled_tasks' AND n.id = 'peer-undelivered-' || j.digest) \
+                 AND (j.idempotency_key = {key} OR j.idempotency_key IN \
+                 (SELECT s.value FROM inbound_journal i, json_each(i.payload, '$.peer_sends') s \
+                 WHERE i.idempotency_key = {turn}))",
+                key = sql_text(handed.key),
+                turn = sql_text(turn.as_deref().unwrap_or(&job.key)),
+            );
+            if says(&sent(&reported)) {
+                return true;
+            }
+        }
         // Nothing sends an `unknown` one again, and it may have arrived. The person's message can
         // be owed again for it, but no turn for that is sure to come ([`Self::replay_owed`]).
         let lost = sent("j.status = 'unknown'");
@@ -3693,6 +3709,13 @@ impl Host {
                 // One refused for good, as by a call that has ended, never goes under this key:
                 // its writer hears of it now.
                 Ok(Some(sent)) => {
+                    if job.params.transport == "a2a"
+                        && sent.status == SideEffectStatus::Attempted
+                    {
+                        let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
+                        self.book_replay(job, ctx.attempt);
+                        return false;
+                    }
                     sent.status == SideEffectStatus::Cleared
                         && matches!(store.refused_for_good(handed.key), Ok(false))
                 }

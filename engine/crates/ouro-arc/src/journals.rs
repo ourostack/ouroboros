@@ -868,14 +868,14 @@ impl ArcStore {
                  json_extract(r.value, '$.machine'), json_extract(r.value, '$.send'), a.body, \
                  json_extract(r.value, '$.start_before'), j.receipt, coalesce(s.value, 0), \
                  coalesce(d.value, 0), substr(json_extract(r.value, '$.relay'), \
-                    instr(json_extract(r.value, '$.relay'), ':') + 1) GLOB 'a2a:relay:*' \
+                    instr(json_extract(r.value, '$.relay'), ':') + 1) GLOB 'a2a:relay:*', j.status \
                  FROM runtime_blobs b, json_each(b.body) r \
                  LEFT JOIN turn_attempts t ON t.inbound_key = json_extract(r.value, '$.relay') \
                  LEFT JOIN control_flags f ON f.name = 'relay-sent:' || json_extract(r.value, '$.relay') \
                  LEFT JOIN control_flags s ON s.name = 'relay-submitted:' || json_extract(r.value, '$.relay') \
                  LEFT JOIN control_flags d ON d.name = 'relay-delivered:' || json_extract(r.value, '$.relay') \
                  LEFT JOIN side_effect_journal j ON j.idempotency_key = json_extract(r.value, '$.send') \
-                   AND j.action = 'sense.outbound' AND j.status = 'receipt' \
+                   AND j.action = 'sense.outbound' \
                  LEFT JOIN runtime_blobs a ON a.key = 'relay-answer:' || \
                    json_array(json_extract(r.value, '$.machine'), json_extract(r.value, '$.send')) \
                  WHERE b.key = 'reminder-relay:' || ?1";
@@ -900,10 +900,13 @@ impl ArcStore {
                 let submitted: bool = row.get(7)?;
                 let delivered: bool = row.get(8)?;
                 let a2a: Option<bool> = row.get(9)?;
+                let sending: Option<String> = row.get(10)?;
                 let relay = if delivered {
                     ReminderRelay::Delivered
                 } else if let Some(receipt) = receipt {
                     ReminderRelay::from_receipt(&serde_json::from_str(&receipt)?)
+                } else if a2a == Some(true) && sending.as_deref() == Some("attempted") {
+                    ReminderRelay::Waiting
                 } else if submitted {
                     ReminderRelay::Submitted
                 } else if sent && a2a == Some(false) {
