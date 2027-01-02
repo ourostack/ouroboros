@@ -471,12 +471,20 @@ impl DaemonTurnRunner {
                 let opened = opened
                     .into_iter()
                     .map(|said| ouro_sense_host::host::Opened {
+                        inbound_key: turn.inbound_key.as_deref().unwrap_or(key).into(),
                         said,
                         read_ms: None,
                     });
                 (opened.collect(), None)
             }
         };
+        for message in &opened {
+            if crate::chat_detail::asked(&message.said.text).is_some()
+                || (reads.is_none() && crate::chat_detail::chat(turn).is_some())
+            {
+                self.daemon.remember_detail(&message.inbound_key);
+            }
+        }
         let mut last_read = opened.last().and_then(|o| o.said.message_id.clone());
         let heard = !opened.is_empty();
         let began = std::time::Instant::now();
@@ -493,6 +501,9 @@ impl DaemonTurnRunner {
                 for told in reads.into_iter().flatten() {
                     match told {
                         Told::Read(said) => {
+                            if crate::chat_detail::asked(&said.text).is_some() {
+                                self.daemon.remember_detail(key);
+                            }
                             self.daemon.observe_said(turn, std::slice::from_ref(&said));
                             last_read = said.message_id;
                             so_far.read_since = true;
@@ -548,7 +559,10 @@ impl DaemonTurnRunner {
         let mut wrote = (wrote.filter(|w| w.message_id.is_some() && w.at_ms.is_some())).peekable();
         let (mut told, mut said) = (Vec::new(), Vec::new());
         let mut last_read = None;
-        for ouro_sense_host::host::Opened { said: one, read_ms } in opened {
+        for ouro_sense_host::host::Opened {
+            said: one, read_ms, ..
+        } in opened
+        {
             // A turn reads between its steps: what it read in the same millisecond, it read after.
             while let Some(own) = wrote.next_if(|w| read_ms >= w.at_ms) {
                 if !said.is_empty() {
@@ -774,13 +788,14 @@ impl TurnRunner for DaemonTurnRunner {
         sense: &str,
         sender: &BoundSender,
         after: &str,
+        also: &mut Vec<String>,
     ) -> Option<String> {
         if !crate::HANDS_OFF_IN.contains(&sense) || sender.effective < Trust::Friend {
             return None;
         }
         // Only a look is lost when the chat can't be read, and its next turn says so.
         let history = self.daemon.load_history(session).ok()?;
-        let words = crate::recent_exchange::their_words(&history, after);
+        let words = crate::recent_exchange::their_words(&history, after, also);
         let who = sender.display_name.as_deref().map(str::trim);
         let who = who.filter(|w| !w.is_empty()).unwrap_or("the person here");
         let unreported = crate::recent_exchange::unreported(&history, after);

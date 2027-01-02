@@ -156,6 +156,13 @@ pub fn build_inbound(
     if let Some(r) = hub.conversation(conv) {
         meta["route"] = json!(StoredConversationRef::of(&r, act.tenant_id()));
     }
+    if act.kind == "message"
+        && (!attachments.is_empty() || !attachment_errors.is_empty())
+        && act.clean_text().is_empty()
+        && matches!(blocks.as_slice(), [ContentBlock::Text { .. }])
+    {
+        meta["attachment_placeholder"] = json!(true);
+    }
     if !attachment_errors.is_empty() {
         meta["attachment_errors"] = Value::Array(attachment_errors);
     }

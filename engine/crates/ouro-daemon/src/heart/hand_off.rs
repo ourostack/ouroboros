@@ -46,10 +46,11 @@ use ouro_mind::now::{NEWS_PREFIX, gist};
 use ouro_sense_host::control::{WaitWord, wait_word};
 use ouro_sense_host::host::{Ask, Host};
 use ouro_sense_host::relay::About;
+use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::InboundParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -955,19 +956,29 @@ struct Asked {
     friend: Option<String>,
     wanted: Option<Wanted>,
     since_ms: u64,
+    opening: Option<Opening>,
+    also: Vec<String>,
     store: Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 }
 
-/// `tools`, with the jobs made through them keeping who asked.
+/// The request and, after an approval, the separate turn key that later corrections join.
+pub(crate) struct Opening {
+    pub to: Option<ReplyTo>,
+    pub key: String,
+    pub continued: Option<String>,
+}
+
+/// `tools`, with the jobs made through them keeping who asked and where.
 pub(crate) fn asked_by(
     origin: Option<HabitOrigin>,
     friend: Option<String>,
     message: Option<&Answering>,
+    opening: Option<Opening>,
     store: &Arc<ArcStore>,
     tools: Arc<dyn ToolExecutor>,
 ) -> Arc<dyn ToolExecutor> {
-    if origin.is_none() && message.is_none() {
+    if origin.is_none() && message.is_none() && opening.is_none() {
         return tools;
     }
     let asked = Asked {
@@ -975,10 +986,162 @@ pub(crate) fn asked_by(
         origin,
         wanted: message.map(Wanted::of),
         since_ms: message.map_or(0, Answering::knows_ms),
+        opening,
+        also: message.map_or_else(Vec::new, |m| m.also().to_vec()),
         store: Arc::clone(store),
         tools: Arc::clone(&tools),
     };
     Arc::new(CompositeTools::new(vec![Arc::new(asked), tools]))
+}
+
+#[derive(Debug, Default)]
+struct Request {
+    words: Option<String>,
+    to: Option<Value>,
+    dated: Vec<(u64, String)>,
+}
+
+impl Asked {
+    /// Keep the request's constraints even when the job summary leaves them out.
+    fn addressed(&self, call: &ToolCall) -> Result<Option<(ToolCall, Request)>, String> {
+        let Some(opening) = &self.opening else {
+            return Ok(None);
+        };
+        if call.name != "hand_off" || text(&call.input, "job").is_none() {
+            return Ok(None);
+        }
+        let mut call = call.clone();
+        let named = !call.input["answer_to"].is_null();
+        let supplied = text(&call.input, "words");
+        if named && supplied.is_some() {
+            return Ok(None);
+        }
+        let mut request = request_words(
+            &self.store,
+            &opening.key,
+            &self.also,
+            opening.continued.as_deref(),
+            named,
+        )?;
+        if supplied.is_some() && supplied != request.words.as_deref() {
+            request.dated.clear();
+        } else if let Some(words) = request.words.take() {
+            call.input["words"] = json!(words);
+        }
+        if !named
+            && let Some(to) = request
+                .to
+                .take()
+                .or_else(|| opening.to.as_ref().map(ReplyTo::arguments))
+        {
+            call.input["answer_to"] = to;
+        }
+        Ok(Some((call, request)))
+    }
+}
+
+/// Never give the worker a quote, delivery notice or approval status as the person's words.
+fn request_words(
+    store: &ArcStore,
+    key: &str,
+    also: &[String],
+    continued: Option<&str>,
+    named: bool,
+) -> Result<Request, String> {
+    let inbound = |key: &str| crate::chat_detail::inbound(store, key).map_err(|e| e.to_string());
+    let Some((sense, first)) = inbound(key)? else {
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1 AND json_type(payload, '$.params') IS NULL";
+        let direct = store.find_payload(sql, &[key]).map_err(|e| e.to_string())?;
+        return Ok(Request {
+            words: direct.and_then(|p| text(&p, "message").map(str::to_owned)),
+            ..Request::default()
+        });
+    };
+    let native_topic = |p: &InboundParams| {
+        p.thread_id.is_some()
+            && !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&p.transport.as_str())
+    };
+    let thread = |p: &InboundParams| {
+        if native_topic(p) {
+            return p.thread_id.clone();
+        }
+        ouro_sense_host::host::reply_target(p)
+    };
+    let mut messages = BTreeMap::new();
+    let sequence = |key: &str| store.inbound_sequence(key).map_err(|e| e.to_string());
+    let mut joined =
+        ouro_sense_host::host::reviewed_keys(store, &first).map_err(|e| e.to_string())?;
+    joined.extend(store.joined_to(key).map_err(|e| e.to_string())?);
+    joined.extend_from_slice(also);
+    if let Some(current) = continued.filter(|c| *c != key) {
+        joined.extend(store.joined_to(current).map_err(|e| e.to_string())?);
+    }
+    let mut joined_to = None;
+    let mut first_thread = thread(&first);
+    let chat = first.conversation_id.clone();
+    if !ouro_sense_host::relay::is_relay(&first.transport_meta) {
+        messages.insert(sequence(key)?, first);
+    }
+    for other in joined {
+        let Some((from, next)) = inbound(&other)? else {
+            continue;
+        };
+        if from != sense
+            || next.conversation_id != chat
+            || ouro_sense_host::relay::is_relay(&next.transport_meta)
+        {
+            continue;
+        }
+        if messages.is_empty() {
+            // News or a second look opened the turn. Follow the first actual request.
+            first_thread = thread(&next);
+            // A topic with its own session is already addressed by the host's thread_id.
+            if !native_topic(&next) {
+                let mut to = json!({"sense": sense, "conversation_id":chat});
+                if let Some(parent) = &first_thread {
+                    to["in_reply_to"] = json!(
+                        ouro_sense_host::host::message_id(&next)
+                            .as_ref()
+                            .unwrap_or(parent)
+                    );
+                }
+                joined_to = Some(to);
+            }
+        } else if first_thread != thread(&next) {
+            return Err(if named {
+                "Several threads are open. Give `words` from the request you're handing off."
+            } else {
+                "Several threads are open. Give `words` and the `answer_to` shown with the request you're handing off."
+            }.into());
+        }
+        messages.insert(sequence(&other)?, next);
+    }
+    let mut dated = Vec::new();
+    for p in messages.into_values() {
+        let words = p
+            .content_blocks
+            .into_iter()
+            .filter_map(|block| match block {
+                ouro_sense_sdk::ContentBlock::Text { text } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !words.trim().is_empty() {
+            dated.push((p.sent_at, words));
+        }
+    }
+    Ok(Request {
+        words: (!dated.is_empty()).then(|| {
+            dated
+                .iter()
+                .map(|(_, s)| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }),
+        to: joined_to,
+        dated,
+    })
 }
 
 impl ToolExecutor for Asked {
@@ -1015,6 +1178,11 @@ impl ToolExecutor for Asked {
                 Ok(())
             });
         }
+        let addressed = match self.addressed(call) {
+            Ok(call) => call,
+            Err(error) => return ToolOutcome::error(error),
+        };
+        let call = addressed.as_ref().map_or(call, |(call, _)| call);
         let done = self.tools.execute_cancellable(call, ctx, cancel);
         // A command that isn't watched makes no job, whatever it prints.
         if call.name == "shell" && call.input["wake_on"].as_str().is_none_or(str::is_empty) {
@@ -1028,6 +1196,15 @@ impl ToolExecutor for Asked {
                 job.origin.clone_from(&self.origin);
                 job.wanted.clone_from(&self.wanted);
                 job.since_ms = self.since_ms;
+                if let (Some(card), Some((_, request))) = (&mut job.on_card, &addressed)
+                    && !request.dated.is_empty()
+                    && let Some((fallback, _)) = card.asked.first().cloned()
+                {
+                    card.asked.remove(0);
+                    for (sent, words) in &request.dated {
+                        card.add(words, if *sent == 0 { fallback } else { *sent });
+                    }
+                }
                 Ok(())
             });
         }
@@ -1274,7 +1451,12 @@ fn start(
             );
         }
     };
-    if answer_to.is_some() && words.is_none() {
+    // An attachment-only chat message (for instance a voice note) has no verbatim text.
+    let chat = ctx
+        .session_id
+        .split_once(':')
+        .is_some_and(|(sense, _)| crate::HANDS_OFF_IN.contains(&sense));
+    if answer_to.is_some() && words.is_none() && !chat {
         return Err("`words` is required with `answer_to`: copy what the person wrote".into());
     }
     let tries = match &input["tries"] {
@@ -1480,12 +1662,23 @@ fn who_asked(
     let field = |key| to.and_then(|to| text(to, key));
     let named = field("sense").zip(field("conversation_id"));
     let (sense, mut asked) = host.asked_by(asker, named, trust)?;
-    if named == Some((&sense, &asked.conversation_id))
-        && let Some(id) = field("in_reply_to")
-    {
-        asked.transport_meta["reply_to"] = json!({"message_id": id});
+    if let Some(named) = named {
+        if named != (&sense, &asked.conversation_id) {
+            return None;
+        }
+        set_thread(&mut asked, field("in_reply_to"));
     }
     Some((sense, asked))
+}
+
+pub(crate) fn set_thread(asked: &mut InboundParams, id: Option<&str>) {
+    // A relay with no reply metadata otherwise falls back to the old iMessage thread.
+    asked.thread_id = None;
+    if let Some(id) = id {
+        asked.transport_meta["reply_to"] = json!({"message_id": id});
+    } else if let Some(meta) = asked.transport_meta.as_object_mut() {
+        meta.remove("reply_to");
+    }
 }
 
 /// The chat that job `session` was asked for in, when it is `chat` on `sense`.
@@ -3299,7 +3492,10 @@ fn tell_guess(
     if !untold || job.done || job.ended.is_some() || turn_that_may_hear(arc, &job.asker, trust) {
         return Ok(());
     }
-    let Some((sense, asked)) = who_asked(host, &job.asker, job.answer_to.as_ref(), trust) else {
+    // A pause needs the requester, even when the finished work is going to another chat.
+    let requester = who_asked(host, &job.asker, job.answer_to.as_ref(), trust)
+        .or_else(|| host.asked_by(&job.asker, None, trust));
+    let Some((sense, asked)) = requester else {
         return Ok(());
     };
     let at = ouro_arc::format_iso8601_utc(now_ms);
@@ -4171,6 +4367,7 @@ pub(crate) struct InTurn<'a> {
     trust: Trust,
     /// The key of the message it answers.
     answers: Option<String>,
+    reply_to: Option<Value>,
     goes_on: bool,
     /// What its own job had been told ([`told`]) when the turn last read the news.
     read: Arc<AtomicU64>,
@@ -4204,9 +4401,15 @@ impl<'a> InTurn<'a> {
             turn: turn.clone(),
             trust,
             answers: answers.map(Into::into),
+            reply_to: None,
             goes_on,
             read: Arc::default(),
         }
+    }
+
+    pub(crate) fn answering(mut self, to: Option<&ReplyTo>) -> Self {
+        self.reply_to = to.map(ReplyTo::arguments);
+        self
     }
 
     /// Has a job's turn read what its chat told it, or that it was cancelled, before the next call
@@ -4252,7 +4455,13 @@ impl<'a> InTurn<'a> {
             }
         }
         let mut news = news(self.arc, &self.key.1, self.trust, history);
-        news.extend(looks::news(self.arc, &self.key.1, self.trust, history));
+        news.extend(looks::news(
+            self.arc,
+            &self.key.1,
+            self.reply_to.as_ref(),
+            self.trust,
+            history,
+        ));
         news.iter().map(|text| self.redactor.redact(text)).collect()
     }
 
@@ -4300,7 +4509,13 @@ impl<'a> InTurn<'a> {
         }
         if !refused {
             settle(self.arc, session, self.trust, history);
-            looks::settle(self.arc, session, self.trust, history);
+            looks::settle(
+                self.arc,
+                session,
+                self.reply_to.as_ref(),
+                self.trust,
+                history,
+            );
         }
     }
 }
@@ -4545,6 +4760,194 @@ mod turn_tests {
     use super::*;
 
     #[test]
+    fn hand_off_reads_the_request_without_the_quote_and_notices_a_second_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let record = |key: &str, thread: &str, words: &str| {
+            let payload = json!({"sense_id":"imessage", "params":{
+                "idempotency_key": key, "transport":"imessage", "conversation_id":"room",
+                "thread_id":thread, "sender_external_id":"nora", "sent_at":1,
+                "content_blocks":[{"kind":"text","text":words}],
+                "attachments":[], "transport_meta":{"reply_to":{"message_id":thread,"text":"Buy now"}}
+            }});
+            arc.record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "imessage",
+                    idempotency_key: key,
+                    payload: &payload,
+                },
+                1,
+            )
+            .unwrap();
+        };
+        record("first", "east", "Compare the fares.");
+        record("second", "east", "Don't buy.");
+        record("approval", "east", "Yes");
+        arc.join_turn("approval", "second", 1).unwrap();
+        assert_eq!(
+            request_words(&arc, "first", &[], Some("approval"), false)
+                .unwrap()
+                .words
+                .as_deref(),
+            Some("Compare the fares.\nDon't buy.")
+        );
+        record("third", "west", "Check the bus instead.");
+        arc.join_turn("first", "third", 2).unwrap();
+        assert!(
+            request_words(&arc, "first", &[], Some("approval"), false)
+                .unwrap_err()
+                .contains("answer_to")
+        );
+        let relay = json!({"sense_id":"imessage","params":{
+            "idempotency_key":"news","transport":"imessage","conversation_id":"room",
+            "thread_id":"east","sender_external_id":"nora","sent_at":1,
+            "content_blocks":[{"kind":"text","text":"Job finished."}],
+            "transport_meta":{"relay":{"from":"scheduled:trams"}}
+        }});
+        arc.record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: "news",
+                payload: &relay,
+            },
+            2,
+        )
+        .unwrap();
+        record("person", "west", "Compare the bus.");
+        arc.join_turn("news", "person", 3).unwrap();
+        let Request { words, to, .. } = request_words(&arc, "news", &[], None, false).unwrap();
+        assert_eq!(words.as_deref(), Some("Compare the bus."));
+        assert_eq!(to.unwrap()["in_reply_to"], "west");
+
+        let mut look = relay;
+        look["params"]["transport_meta"]["relay"] = json!({"from":"imessage:room","look":"first"});
+        arc.record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: "first#look",
+                payload: &look,
+            },
+            4,
+        )
+        .unwrap();
+        assert!(
+            request_words(&arc, "first#look", &[], None, false)
+                .unwrap_err()
+                .contains("answer_to")
+        );
+        // History restored the earlier request after the new turn opened with its correction.
+        record("friday", "west", "Check Friday.");
+        record("sunday", "west", "Actually, Sunday instead.");
+        look["params"]["transport_meta"]["relay"] =
+            json!({"from":"imessage:room","look":"sunday","also_look":["friday"]});
+        arc.record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: "sunday#look",
+                payload: &look,
+            },
+            5,
+        )
+        .unwrap();
+        let words = request_words(&arc, "sunday#look", &[], None, false)
+            .unwrap()
+            .words;
+        assert_eq!(
+            words.as_deref(),
+            Some("Check Friday.\nActually, Sunday instead.")
+        );
+    }
+
+    #[test]
+    fn a_telegram_request_reviewed_later_answers_the_message_not_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for (id, parent, expected) in [(json!(5), json!("3"), "5"), (json!("6"), json!(3), "6")] {
+            let key = format!("message-{id}");
+            let look = format!("{key}#look");
+            for (name, meta) in [
+                (
+                    &key,
+                    json!({"message_id":id,"reply_to":{"message_id":parent}}),
+                ),
+                (&look, json!({"relay":{"from":"telegram:room","look":key}})),
+            ] {
+                let payload = json!({"sense_id":"telegram","params":{
+                    "idempotency_key":name,"transport":"telegram","conversation_id":"room",
+                    "sender_external_id":"nora","sent_at":1,"transport_meta":meta,
+                    "content_blocks":[{"kind":"text","text":"Check the fare."}]
+                }});
+                arc.record_inbound(
+                    &ouro_arc::InboundEvent {
+                        transport: "telegram",
+                        idempotency_key: name,
+                        payload: &payload,
+                    },
+                    1,
+                )
+                .unwrap();
+            }
+            let to = request_words(&arc, &look, &[], None, false).unwrap().to;
+            assert_eq!(to.unwrap()["in_reply_to"], expected);
+        }
+    }
+
+    #[test]
+    fn an_inherited_telegram_topic_is_not_an_inline_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for (key, meta) in [
+            ("news", json!({"relay":{"from":"scheduled:trams"}})),
+            (
+                "question",
+                json!({"message_id":"24","reply_to":{"message_id":"23"}}),
+            ),
+        ] {
+            let payload = json!({"sense_id":"telegram","params":{
+                "idempotency_key":key, "transport":"telegram", "conversation_id":"room",
+                "thread_id":"9","sender_external_id":"nora","sent_at":1,
+                "content_blocks":[{"kind":"text","text":"Check the fare."}],
+                "transport_meta":meta
+            }});
+            arc.record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "telegram",
+                    idempotency_key: key,
+                    payload: &payload,
+                },
+                1,
+            )
+            .unwrap();
+        }
+        arc.join_turn("news", "question", 2).unwrap();
+        let Request {
+            words,
+            to: override_to,
+            ..
+        } = request_words(&arc, "news", &[], None, false).unwrap();
+        assert_eq!(words.as_deref(), Some("Check the fare."));
+        assert_eq!(override_to, None);
+    }
+
+    #[test]
+    fn overriding_an_imessage_thread_leaves_no_fallback_to_it() {
+        let mut asked: InboundParams = serde_json::from_value(json!({
+            "transport":"imessage", "conversation_id":"room", "thread_id":"old",
+            "idempotency_key":"in", "sender_external_id":"nora", "sent_at":1,
+            "content_blocks":[], "attachments":[],
+            "transport_meta":{"reply_to":{"message_id":"old"}}
+        }))
+        .unwrap();
+        set_thread(&mut asked, Some("new"));
+        assert_eq!(asked.transport_meta["reply_to"]["message_id"], "new");
+        assert!(asked.thread_id.is_none());
+        asked.thread_id = Some("old".into());
+        set_thread(&mut asked, None);
+        assert!(asked.transport_meta.get("reply_to").is_none());
+        assert!(asked.thread_id.is_none());
+    }
+
+    #[test]
     fn an_older_turn_ending_leaves_the_newer_turn_to_hear_news() {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
@@ -4646,7 +5049,7 @@ mod turn_tests {
             .unwrap();
         let acts = || Arc::new(acting(&arc, "scheduled:job", Answering::new("j")));
         let tells = |who: &str, chat: &str| {
-            let tools = asked_by(None, None, Some(&by(who)), &arc, Arc::new(Nothing));
+            let tools = asked_by(None, None, Some(&by(who)), None, &arc, Arc::new(Nothing));
             let call = ToolCall {
                 id: "c".into(),
                 name: "hand_off".into(),

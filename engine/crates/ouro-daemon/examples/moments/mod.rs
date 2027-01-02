@@ -114,6 +114,7 @@ pub fn stream(block: Option<ContentBlock>, words: &str) -> ModelStream {
 }
 
 /// A list as one table cell.
+#[allow(dead_code)] // Some examples need to keep line breaks in a reply.
 pub fn cell(list: &[String]) -> String {
     match list {
         [] => "none".to_string(),
@@ -163,6 +164,12 @@ impl Table {
     /// Whether this run is for stand-ins, with no live model.
     pub fn stand_ins(&self) -> bool {
         self.targets.is_empty()
+    }
+
+    /// Keep a paired reading to one writer, as in the follow-up trial.
+    #[allow(dead_code)]
+    pub fn first_writer(&mut self) {
+        self.targets.truncate(1);
     }
 
     /// The first live model, to judge what the others said. A run for stand-ins has none.

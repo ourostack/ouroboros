@@ -493,13 +493,15 @@ pub trait TurnRunner: Send + Sync {
         self.run(req, on_delta)
     }
     /// What the agent is to read in a second look at what `sender` wrote in `session` since its last
-    /// one, or since the message `after` when it had none. `None` when nothing calls for one.
+    /// one, or since the message `after` when it had none. Append any further turn keys the
+    /// history supplies to `also`. `None` when nothing calls for one.
     fn second_look(
         &self,
         _session: &str,
         _sense: &str,
         _sender: &BoundSender,
         _after: &str,
+        _also: &mut Vec<String>,
     ) -> Option<String> {
         None
     }

@@ -2372,7 +2372,7 @@ impl BackgroundScheduler {
                 let slower = slower_than_set(arc, &run_session, &claimed.task.schedule, now_ms);
                 slower + &blocked_before(arc, &claimed.task.id)
             });
-        let prompt = build_scheduled_task_prompt(
+        let mut prompt = build_scheduled_task_prompt(
             &claimed.task,
             now_ms,
             // Nobody knows whether one that was cut off delivered it.
@@ -2380,6 +2380,27 @@ impl BackgroundScheduler {
             recent.as_deref(),
             &format!("{}{monitor}", if cut_off { MAY_HAVE_ACTED } else { "" }),
         );
+        if let (Some(sense), Some(chat)) = (
+            &claimed.task.target_sense,
+            &claimed.task.target_conversation_id,
+        ) && crate::HANDS_OFF_IN.contains(&sense.as_str())
+        {
+            prompt.push('\n');
+            prompt.push_str(&self.daemon.reply_guidance(&format!("{sense}:{chat}")));
+            let recipient = self
+                .daemon
+                .sense_host()
+                .and_then(|host| host.direct_recipient(sense, chat));
+            let clock = recipient.and_then(|(id, owner)| {
+                let rhythm = crate::local_time::rhythm(self.daemon.bundle().root(), &id);
+                crate::local_time::clock(now_ms, &rhythm, owner)
+            });
+            prompt.push_str("\nRecipient's local time: ");
+            match clock {
+                Some(time) => prompt.push_str(&time.line("recipient's")),
+                None => prompt.push_str("unknown. Name the time zone you use."),
+            }
+        }
         let mut req = TurnRequest::new(&run_session, &prompt);
         req.lane = scheduler_lane(&self.daemon);
         req.trust = resolve_task_trust(&claimed.task);

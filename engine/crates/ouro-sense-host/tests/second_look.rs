@@ -60,6 +60,15 @@ fn idle(rig: &Rig) {
     assert_eq!(rig.host.idle_counts(), (0, 0));
 }
 
+fn requests(rig: &Rig, key: &str) -> Vec<String> {
+    let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+    let mut row = rig.store.find_payload(sql, &[key]).unwrap().unwrap();
+    let params = serde_json::from_value(row["params"].take()).unwrap();
+    ouro_sense_host::host::reviewed_turns(&params)
+        .map(str::to_owned)
+        .collect()
+}
+
 #[test]
 fn a_look_follows_the_answer_and_only_what_it_finds_is_sent() {
     for (look, sent) in [
@@ -89,6 +98,29 @@ fn a_look_follows_the_answer_and_only_what_it_finds_is_sent() {
         );
         client.shutdown();
     }
+}
+
+#[test]
+fn a_second_look_answers_the_request_not_the_message_it_quoted() {
+    let addresses = Arc::new(Mutex::new(Vec::new()));
+    let seen = addresses.clone();
+    let run = FnRunner::new(move |req: &TurnRequest, _| {
+        let to = req.reply_to.as_ref().and_then(|to| to.in_reply_to.clone());
+        seen.lock().unwrap().push(to);
+        TurnReply::Text("Checked.".into())
+    });
+    *run.look.lock().unwrap() = Some(|after| Some(format!("{LOOK}{after}")));
+    let rig = rig_with(run, |_| {});
+    let (client, _) = open(&rig);
+    let mut ask = dm("fare", "How much?");
+    ask.transport_meta = json!({"message_id":5,"reply_to":{"message_id":3}});
+    client.send_inbound(&ask).unwrap();
+    idle(&rig);
+    assert_eq!(
+        *addresses.lock().unwrap(),
+        [Some("5".to_owned()), Some("5".to_owned())]
+    );
+    client.shutdown();
 }
 
 #[test]
@@ -350,5 +382,50 @@ fn a_look_put_off_for_a_newer_message_covers_both() {
     let looks: Vec<_> = log.iter().filter(|l| l.starts_with(LOOK)).collect();
     let after = |key: &str| format!("{LOOK}chat:chat-dm:{key}");
     assert_eq!(looks, [&after("k1"), &after("k3")], "{log:?}");
+    assert_eq!(
+        requests(&rig, "chat:chat-dm:k2#look"),
+        ["chat:chat-dm:k1", "chat:chat-dm:k2"]
+    );
+    assert_eq!(requests(&rig, "chat:chat-dm:k3#look"), ["chat:chat-dm:k3"]);
+    client.shutdown();
+}
+
+#[test]
+fn a_request_ahead_of_a_queued_look_keeps_its_words_and_address() {
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static QUEUING: LazyLock<Gate> = LazyLock::new(Gate::default);
+    static FIRST: AtomicBool = AtomicBool::new(true);
+    let gate = Arc::<Gate>::default();
+    let (run, _) = runner(&gate, || TurnReply::Rested);
+    *run.look.lock().unwrap() = Some(|_| {
+        if FIRST.swap(false, Ordering::SeqCst) {
+            QUEUING.pass();
+        }
+        Some(format!("{LOOK}wait"))
+    });
+    let rig = rig_with(run, |_| {});
+    let (client, _) = open(&rig);
+    client.send_inbound(&dm("hi", "morning")).unwrap();
+    QUEUING.wait_reached(1);
+    let mut ask = dm("fare", "Compare fares. Don't buy.");
+    ask.transport_meta = json!({"message_id":"fare","reply_to":{"message_id":"trams"}});
+    client.send_inbound(&ask).unwrap();
+    QUEUING.release();
+    gate.wait_reached(1);
+    let other = rig.host.other_threads("chat-dm:c1");
+    gate.release();
+    idle(&rig);
+    assert_eq!(
+        requests(&rig, "chat:chat-dm:hi#look"),
+        ["chat:chat-dm:hi", "chat:chat-dm:fare"]
+    );
+    assert!(
+        other
+            .iter()
+            .any(|line| line.contains("Don't buy.") && line.contains(r#""in_reply_to":"fare""#)),
+        "{other:?}"
+    );
     client.shutdown();
 }

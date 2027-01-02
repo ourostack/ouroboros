@@ -270,6 +270,8 @@ impl Host {
         if !files.is_empty() {
             let names = files.iter().map(|a| a.name.as_deref().unwrap_or(&a.mime));
             let names = names.collect::<Vec<_>>().join(", ");
+            // Owed-message recovery needs the notice, but a hand-off quotes only the original.
+            payload["original_block_count"] = json!(p.content_blocks.len());
             p.content_blocks.push(ContentBlock::Text {
                 text: format!("[It came with files that can't be opened here: {names}]"),
             });

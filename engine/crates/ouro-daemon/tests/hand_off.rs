@@ -304,6 +304,334 @@ fn a_finished_strand_wakes_the_chat_that_asked() {
     }
 }
 
+/// A model that, opening a turn, hands off the tram job with `extra` added, then says it started.
+fn hands_off_with(extra: Value) -> Arc<ScriptedModel> {
+    model(move |prompt, request| {
+        if prompt.contains("This job was handed to you") {
+            return Ok(say("Tram A is cheaper."));
+        }
+        if has_result(request) {
+            return Ok(say("I've started comparing the fares."));
+        }
+        let mut input = json!({
+            "job": "Compare tram A and tram B.",
+            "done_when": "Every fare is in the table.",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            input[key] = value.clone();
+        }
+        Ok(call("start", "hand_off", input))
+    })
+}
+
+/// Nora's message in thread `msg-7` of her Teams chat, as a turn.
+fn noras_message(text: &str) -> TurnRequest {
+    let mut req = TurnRequest::new("teams:conv-nora", text);
+    req.transport = Some("teams".into());
+    req.trust = Trust::Family;
+    req.sender_name = Some("Nora".into());
+    req.reply_to = Some(ReplyTo {
+        sense: "teams".into(),
+        conversation_id: "conv-nora".into(),
+        message_id: Some("msg-8".into()),
+        in_reply_to: Some("msg-7".into()),
+    });
+    req
+}
+
+impl World {
+    /// Where the tram job that a turn handed off will send its news.
+    fn trams_answer_to(&self) -> Value {
+        let arc = self.arc();
+        let mut jobs = arc.list_scheduled_tasks().unwrap().into_iter();
+        let job = jobs
+            .find(|task| task.title.contains("Compare tram A"))
+            .expect("the hand-off was saved");
+        let record = arc.get_record(ouro_arc::KIND_HAND_OFFS, &job.id);
+        record.unwrap().unwrap().body["answer_to"].clone()
+    }
+}
+
+#[test]
+fn later_news_goes_back_to_the_thread_it_was_asked_in() {
+    let w = world(hands_off_with(json!({})));
+    w.daemon
+        .run_turn_arc(
+            &noras_message("Compare the two trams. Don't buy a ticket."),
+            Arc::clone(&w.model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+
+    assert_eq!(
+        w.trams_answer_to(),
+        json!({"sense": "teams", "conversation_id": "conv-nora", "in_reply_to": "msg-7"})
+    );
+    assert!(w.arc().list_scheduled_tasks().unwrap().iter().any(|job| {
+        job.prompt
+            .contains("Compare the two trams. Don't buy a ticket.")
+    }));
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("Tram A is cheaper."));
+}
+
+#[test]
+fn an_owed_request_and_its_correction_keep_their_words_and_dates() {
+    let w = world(hands_off_with(json!({"part_of":"trips/lisbon"})));
+    lisbon(&w);
+    let arc = w.arc();
+    let first = "Compare the fares. Don't buy anything.";
+    let next = "Include the bus too.";
+    let before = ms("2026-12-26T23:59:00Z");
+    let after = before + MINUTE;
+    for (key, words, at) in [("first", first, before), ("next", next, after)] {
+        let payload = json!({"sense_id":"teams","params":{
+            "idempotency_key":key, "transport":"teams","conversation_id":"conv-nora",
+            "sender_external_id":"nora-ext","sent_at":at,
+            "content_blocks":[{"kind":"text","text":words}],
+            "transport_meta":{"message_id":key,"reply_to":{"message_id":"msg-7"}}
+        }});
+        arc.record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "teams",
+                idempotency_key: key,
+                payload: &payload,
+            },
+            at,
+        )
+        .unwrap();
+    }
+    let mut req = noras_message(next);
+    req.answers = vec!["next".into(), "first".into()];
+    w.daemon.run_turn_arc(&req, w.model.clone()).unwrap();
+    let job = arc
+        .list_scheduled_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|job| job.title.contains("Compare tram A"))
+        .unwrap();
+    let saved = arc.get_record(KIND_HAND_OFFS, &job.id).unwrap().unwrap();
+    assert_eq!(saved.body["words"], format!("{first}\n{next}"));
+    assert_eq!(
+        saved.body["on_card"]["asked"],
+        json!([[before, first], [after, next]])
+    );
+}
+
+#[test]
+fn a_taken_over_attachment_notice_is_not_the_persons_request() {
+    use ouro_sense_host::host::Unfinished;
+
+    for caption in [None, Some("Compare the fares. Don't buy.")] {
+        let w = world(hands_off_with(json!({})));
+        let key = "teams:teams:photo";
+        let blocks = json!([{"kind":"text","text":caption.unwrap_or("[attachment]")}]);
+        let left = Unfinished {
+            key: key.into(),
+            payload: json!({"sense_id":"teams","key":key,"params":{
+                "idempotency_key":"photo","transport":"teams","conversation_id":"conv-nora",
+                "sender_external_id":"nora-ext","sent_at":1,
+                "transport_meta":{"message_id":"photo","attachment_placeholder":caption.is_none()},
+                "content_blocks":blocks,
+                "attachments":[{"handle":"file","mime":"image/png","name":"ticket.png","bytes":5}]
+            }}),
+            so_far: Default::default(),
+        };
+        let host = w.daemon.sense_host().unwrap();
+        assert!(host.finish_for(left, "other", "Other").unwrap());
+        w.teams().idle();
+        let arc = w.arc();
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        let received = arc.find_payload(sql, &[key]).unwrap().unwrap();
+        let blocks = received["params"]["content_blocks"].as_array().unwrap();
+        assert!(
+            blocks.last().unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .contains("ticket.png")
+        );
+        let mut req = noras_message("Hand off the comparison.");
+        req.answers = vec![key.into()];
+        w.daemon.run_turn_arc(&req, w.model.clone()).unwrap();
+        let tasks = arc.list_scheduled_tasks().unwrap();
+        let job = tasks
+            .iter()
+            .find(|t| t.title.contains("Compare tram A"))
+            .unwrap();
+        let saved = arc
+            .get_record(ouro_arc::KIND_HAND_OFFS, &job.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.body["words"], json!(caption));
+        assert!(!job.prompt.contains("ticket.png"));
+        assert_eq!(
+            job.prompt.contains("Compare the fares. Don't buy."),
+            caption.is_some()
+        );
+    }
+}
+
+#[test]
+fn a_recovered_voice_request_keeps_its_thread_without_quoting_the_approval() {
+    let w = world(hands_off_with(json!({})));
+    let arc = w.arc();
+    let params = ouro_sense_sdk::InboundParams {
+        idempotency_key: "voice".into(),
+        transport: "teams".into(),
+        conversation_id: "conv-nora".into(),
+        thread_id: None,
+        sender_external_id: "nora-ext".into(),
+        sent_at: 1,
+        content_blocks: vec![],
+        attachments: vec![ouro_sense_sdk::AttachmentRef {
+            handle: "voice".into(),
+            mime: "audio/mp4".into(),
+            bytes: 100,
+            name: None,
+            path: None,
+        }],
+        transport_meta: json!({"message_id":"msg-8","reply_to":{"message_id":"msg-7"}}),
+    };
+    arc.record_inbound(
+        &ouro_arc::InboundEvent {
+            transport: "teams",
+            idempotency_key: "voice",
+            payload: &json!({"sense_id": "teams", "params": params}),
+        },
+        1,
+    )
+    .unwrap();
+    let mut req = noras_message("The approval was already used.");
+    req.answers = vec!["voice".into()];
+    w.daemon.run_turn_arc(&req, w.model.clone()).unwrap();
+    assert_eq!(w.trams_answer_to(), comparison()["answer_to"]);
+    let tasks = arc.list_scheduled_tasks().unwrap();
+    let job = tasks
+        .iter()
+        .find(|t| t.title.contains("Compare tram A"))
+        .unwrap();
+    assert!(!job.prompt.contains("The approval was already used."));
+    assert!(!job.prompt.contains("What they asked, in their words:"));
+}
+
+#[test]
+fn news_goes_where_the_hand_off_says_when_it_names_a_place() {
+    let elsewhere = json!({"sense": "teams", "conversation_id": "conv-fares"});
+    let w = world(hands_off_with(json!({"answer_to": elsewhere})));
+    w.daemon
+        .run_turn_arc(
+            &noras_message("Compare the two trams, in the fares thread."),
+            Arc::clone(&w.model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+
+    assert_eq!(w.trams_answer_to(), elsewhere);
+    w.settle();
+    let sent = w.teams.as_ref().unwrap().sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].conversation_id, "conv-fares");
+    assert_eq!(sent[0].in_reply_to, None);
+}
+
+/// [`Step`], offered in a chat's own turn.
+struct ChatStep(Step);
+
+impl ToolExecutor for ChatStep {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let steps = self.0.descriptors().into_iter();
+        steps.map(ToolDescriptor::in_chat).collect()
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.0.execute(call, ctx)
+    }
+}
+
+#[test]
+fn news_of_a_job_handed_off_after_a_yes_goes_to_the_thread_that_asked() {
+    after_approval(None);
+    after_approval(Some(json!({"sense":"teams","conversation_id":"conv-nora"})));
+    after_approval(Some(
+        json!({"sense":"teams","conversation_id":"conv-fares","in_reply_to":"blue"}),
+    ));
+}
+
+fn after_approval(destination: Option<Value>) {
+    use ouro_core::policy::ApprovalAnswer;
+
+    let effects = Arc::new(AtomicUsize::new(0));
+    let w = world_with_tool(
+        model(|prompt, request| {
+            Ok(if prompt.contains("This job was handed to you") {
+                say("Tram B is faster.")
+            } else if has_result(request) {
+                say("I'll ask first.")
+            } else {
+                call("step", "synthetic_step", json!({}))
+            })
+        }),
+        Some(Arc::new(ChatStep(Step(Arc::clone(&effects))))),
+    );
+    w.daemon
+        .run_turn_arc(
+            &noras_message("File the step, then compare the two trams."),
+            Arc::clone(&w.model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+    let approvals = w.daemon.approvals_snapshot().unwrap();
+    let approval = &approvals["approvals"][0];
+    let answer = ApprovalAnswer {
+        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+        digest: approval["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    // The yes comes without a chat of its own, so only the saved opening knows the thread.
+    let expected = destination
+        .clone()
+        .unwrap_or_else(|| comparison()["answer_to"].clone());
+    let resumed = ScriptedModel::new(move |n, _| {
+        Ok(if n == 0 {
+            call(
+                "start",
+                "hand_off",
+                json!({
+                    "job": "Compare tram A and tram B.",
+                    "done_when": "Every fare is in the table.",
+                    "answer_to": destination,
+                }),
+            )
+        } else {
+            say("I've started comparing the fares.")
+        })
+    });
+    w.daemon
+        .decide_approval_arc(
+            &answer,
+            None,
+            LaneName::Outward,
+            Arc::clone(&resumed) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap();
+
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
+    assert_eq!(w.trams_answer_to(), expected);
+    assert!(w.arc().list_scheduled_tasks().unwrap().iter().any(|job| {
+        job.prompt
+            .contains("File the step, then compare the two trams.")
+    }));
+    w.settle();
+    let sent = w.teams().sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].text.contains("Tram B is faster."));
+    assert_eq!(sent[0].conversation_id, expected["conversation_id"]);
+    assert_eq!(
+        sent[0].in_reply_to.as_deref(),
+        expected["in_reply_to"].as_str()
+    );
+}
+
 fn progress_with_a_side_effect() -> Vec<ouro_core::ModelEvent> {
     let mut step = call(
         "follow-up",
@@ -2324,7 +2652,7 @@ fn three_tries_come_back_side_by_side() {
     }
 }
 
-struct Reserve;
+pub(crate) struct Reserve;
 
 impl ouro_core::ToolExecutor for Reserve {
     fn descriptors(&self) -> Vec<ouro_core::ToolDescriptor> {
@@ -3464,6 +3792,152 @@ fn a_backup_reporting_for_family_is_mentioned_once_across_jobs_and_chat() {
     }
 }
 
+#[test]
+fn a_second_look_includes_the_request_between_a_question_and_its_approval() {
+    let asked = AtomicBool::new(false);
+    let model = model(move |prompt, request| {
+        Ok(if prompt.contains(ouro_core::waiting::LOOK_AGAIN) {
+            call("rest", "rest", json!({"reason":"answered"}))
+        } else if has_result(request) {
+            say("Filed.")
+        } else if prompt.contains("File the step") && !asked.swap(true, Ordering::SeqCst) {
+            call("step", "synthetic_step", json!({}))
+        } else {
+            say("I'll check the fares.")
+        })
+    });
+    let effects = Arc::new(AtomicUsize::new(0));
+    let step = ChatStep(Step(Arc::clone(&effects)));
+    let mut w = world_with_tool(Arc::clone(&model), Some(Arc::new(step)));
+    nora_and_oli(&mut w, model);
+    w.teams.take().unwrap().close(&w.daemon);
+    w.teams = Some(TeamsSense::connect_with(
+        &w.daemon,
+        &w.root,
+        w.model.clone(),
+    ));
+    w.teams().nora_writes("first", "Morning.");
+    w.clock.advance(1_000);
+    w.teams().nora_writes("ask", "File the step.");
+    w.clock.advance(1_000);
+    w.teams().nora_sends_with(
+        "Compare fares. Don't buy.",
+        json!({"message_id":"fare","reply_to":{"message_id":"trams"}}),
+    );
+    w.teams().idle();
+    assert_eq!(effects.load(Ordering::SeqCst), 0);
+    w.clock.advance(1_000);
+    w.teams().nora_writes("approval", "approve");
+    assert_eq!(
+        w.daemon
+            .sense_host()
+            .unwrap()
+            .answered_for("teams:teams:approval")
+            .as_deref(),
+        Some("teams:teams:ask"),
+        "{:?}",
+        w.texts()
+    );
+    let arc = w.arc();
+    let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+    let mut row = arc
+        .find_payload(sql, &["teams:teams:approval#look"])
+        .unwrap()
+        .unwrap_or_else(|| {
+            // A decision that didn't finish the turn leaves the review to the next answer.
+            w.clock.advance(1_000);
+            w.teams().nora_writes("next", "Any news?");
+            arc.find_payload(sql, &["teams:teams:next#look"])
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing review: {:?}", w.texts()))
+        });
+    let params = serde_json::from_value(row["params"].take()).unwrap();
+    let keys = ouro_sense_host::host::reviewed_keys(&arc, &params).unwrap();
+    assert!(keys.iter().any(|key| key == "teams:teams:fare"), "{keys:?}");
+    assert!(
+        !keys.iter().any(|key| key == "teams:teams:approval"),
+        "{keys:?}"
+    );
+}
+
+#[test]
+fn a_job_noticed_on_the_second_look_keeps_the_request_and_its_thread() {
+    let model = model(|prompt, request| {
+        Ok(if prompt.contains("This job was handed to you") {
+            say("Tram A is cheaper.")
+        } else if prompt.contains(NEWS) {
+            say("Take tram A.")
+        } else if has_result(request) {
+            say("I'll compare them.")
+        } else if prompt.contains(ouro_core::waiting::LOOK_AGAIN) {
+            call(
+                "off",
+                "hand_off",
+                json!({"job":"Compare tram A and tram B.", "done_when":"Both fares are known."}),
+            )
+        } else {
+            say("Good morning!")
+        })
+    });
+    let mut w = world(Arc::clone(&model));
+    nora_and_oli(&mut w, model);
+    w.teams.take().unwrap().close(&w.daemon);
+    w.teams = Some(TeamsSense::connect_with(
+        &w.daemon,
+        &w.root,
+        w.model.clone(),
+    ));
+    let words = "Morning! Compare the fares. Don't buy a ticket.";
+    w.teams().nora_sends_with(
+        words,
+        json!({"message_id":"msg-7", "reply_to":{"message_id":"root","text":"Buy now?"}}),
+    );
+    w.teams().idle();
+    let tasks = w.arc().list_scheduled_tasks().unwrap();
+    assert!(tasks.iter().any(|job| job.prompt.contains(words)));
+    assert_eq!(w.trams_answer_to(), comparison()["answer_to"]);
+    w.run_on();
+    let sent = w.teams().sent();
+    let news = sent.iter().find(|p| p.text == "Take tram A.").unwrap();
+    assert_eq!(news.in_reply_to.as_deref(), Some("msg-7"));
+}
+
+#[test]
+fn the_latest_preference_in_a_burst_reaches_the_next_turn() {
+    let mut w = nora_asked_with(
+        |_, _| Ok(say("Tram A.")),
+        |request| {
+            let prompt = newest_prompt(request);
+            (!prompt.contains("compare the trams") && !has_result(request))
+                .then(|| Ok(say("Understood.")))
+        },
+    );
+    w.teams.take().unwrap().close(&w.daemon);
+    let host = crate::quiet_looks::build_sense_host(
+        w.daemon.clone(),
+        w.model.clone(),
+        LaneName::Outward,
+        vec![],
+    )
+    .unwrap();
+    let caps = ouro_sense_sdk::Capabilities {
+        typing: true,
+        ..Default::default()
+    };
+    w.teams = Some(TeamsSense::with_capabilities(
+        &w.daemon, &w.root, host, caps,
+    ));
+    let before = w.model.requests().len();
+    w.teams().nora_sends("msg-8", "Less detail");
+    w.teams().nora_writes("msg-9", "More");
+    assert_eq!(w.model.requests().len(), before + 1, "one gathered turn");
+    w.teams().nora_writes("msg-10", "And the return trip?");
+    let requests = w.model.requests();
+    let prompt = newest_prompt(requests.last().unwrap());
+    assert!(prompt.contains("detail: more."), "{prompt}");
+    assert!(!prompt.contains("detail: less."), "{prompt}");
+}
+
 /// The chat can only put it back on its card if it knows which one that is.
 #[test]
 fn a_refused_job_names_its_card_and_what_it_had_finished() {
@@ -3964,6 +4438,33 @@ impl World {
         let opened = requests.iter().filter(|r| !has_result(r));
         opened.filter(|r| newest_prompt(r).contains(words)).count()
     }
+}
+
+#[test]
+fn a_wake_addressed_to_the_main_chat_does_not_follow_its_last_thread() {
+    let w = fare_for(
+        "conv-oli",
+        || Ok(say("The fare is due today.")),
+        || Ok(say("No, it's dry.")),
+    );
+    w.run_on();
+    w.teams().writes(
+        "oli-ext",
+        "conv-oli",
+        "Is it raining?",
+        json!({"message_id":"rain", "reply_to":{"message_id":"weather"}}),
+    );
+    w.teams().idle();
+    w.runs_by_itself(BY_ITSELF[2], None);
+    w.run_on();
+    let sent = w.teams().sent();
+    let fare = sent
+        .iter()
+        .find(|p| p.text == "The fare is due today.")
+        .unwrap();
+    assert_eq!(fare.conversation_id, "conv-oli");
+    assert_eq!(fare.in_reply_to, None);
+    assert_eq!(fare.thread_id, None);
 }
 
 /// One of these texted somebody in the night, from outside their chat.
@@ -6279,6 +6780,11 @@ const PLEASE: &str = "Please use hand_off with ";
 const GO_ON: &str = "Order it after all";
 const OVER: &str = "A job you handed off is over";
 
+// A worker reads a copy of the original command in the brief. Only Nora's turn executes it.
+fn lamp_request(prompt: &str) -> Option<&str> {
+    prompt.split_once("</turn_context>")?.1.strip_prefix(PLEASE)
+}
+
 fn lamps() -> Lamps {
     let shop = tempfile::tempdir().unwrap();
     let servers = json!({"mcpServers": {"shop": shop_server(shop.path())}});
@@ -6288,7 +6794,7 @@ fn lamps() -> Lamps {
     };
     let model = ScriptedModel::new(move |_, request| {
         let prompt = newest_prompt(request);
-        if let Some((_, input)) = prompt.split_once(PLEASE) {
+        if let Some(input) = lamp_request(&prompt) {
             return Ok(if has_result(request) {
                 say("On it.")
             } else {
@@ -6449,7 +6955,7 @@ fn what_a_job_orders_after_it_was_told_to_go_on_is_not_known_from_what_it_said_b
     lamps.nora(&json!({"id": id, "say": GO_ON}));
     lamps.settle();
     assert_eq!(
-        lamps.told(|p| p.contains(GO_ON) && !p.contains(PLEASE)),
+        lamps.told(|p| p.contains(GO_ON) && lamp_request(p).is_none()),
         "ordered #1"
     );
     lamps.shown_it(&lamps.order("Order a lamp, please"));
@@ -6467,7 +6973,7 @@ fn an_older_job_that_goes_on_is_shown_what_the_chat_was_told_of_since() {
     let id = lamps.id("Only look for a lamp");
     lamps.nora(&json!({"id": id, "say": GO_ON}));
     lamps.settle();
-    lamps.shown_it(&lamps.told(|p| p.contains(GO_ON) && !p.contains(PLEASE)));
+    lamps.shown_it(&lamps.told(|p| p.contains(GO_ON) && lamp_request(p).is_none()));
 }
 
 #[test]
@@ -6566,7 +7072,10 @@ impl World {
 
     /// Has Nora hand a job off from her chat, and returns its id.
     fn nora_hands_off(&self, meta: &Value) -> String {
-        let input = comparison();
+        self.nora_hands_off_with(meta, comparison())
+    }
+
+    fn nora_hands_off_with(&self, meta: &Value, input: Value) -> String {
         self.writes(
             "nora",
             "conv-nora",
@@ -6797,6 +7306,11 @@ fn in_a_group_a_message_is_weighed_only_for_the_agent_and_what_that_person_asked
 
 #[test]
 fn a_hold_that_comes_after_the_chats_turn_is_told_there_once() {
+    late_hold("conv-nora");
+    late_hold("conv-fares");
+}
+
+fn late_hold(destination: &str) {
     let (model, job) = two_steps();
     let mut w = world(model);
     with_friends(&mut w);
@@ -6807,11 +7321,26 @@ fn a_hold_that_comes_after_the_chats_turn_is_told_there_once() {
         let _ = answer.recv_timeout(Duration::from_secs(60));
         Ok(say("WAIT"))
     });
-    let id = w.nora_hands_off(&Value::Null);
+    let mut input = comparison();
+    input["answer_to"]["conversation_id"] = json!(destination);
+    let id = w.nora_hands_off_with(&Value::Null, input);
     let told = || {
-        let history = w.arc().session_history_blob("teams:conv-nora");
-        let history = history.unwrap().unwrap_or_default();
-        history.matches("A job you handed off stands still").count()
+        let history = w
+            .arc()
+            .session_history_blob("teams:conv-nora")
+            .unwrap()
+            .unwrap();
+        let messages: Vec<Message> = serde_json::from_str(&history).unwrap();
+        // Count the incoming notice, not the synthetic model's clipped echo of it.
+        messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| {
+                m.text()
+                    .matches("A job you handed off stands still")
+                    .count()
+            })
+            .sum::<usize>()
     };
     w.while_settling(|| {
         job.began.recv_timeout(Duration::from_secs(60)).unwrap();
@@ -6828,6 +7357,13 @@ fn a_hold_that_comes_after_the_chats_turn_is_told_there_once() {
             w.teams.as_ref().unwrap().idle();
         }
         assert_eq!(told(), 1);
+        assert!(
+            w.teams()
+                .sent()
+                .iter()
+                .all(|p| p.conversation_id == "conv-nora")
+        );
+        assert_eq!(w.trams_answer_to()["conversation_id"], destination);
         w.writes("nora", "conv-nora", "go on", Value::Null);
         assert_eq!(w.stands_still(&id), Value::Null);
         w.writes("nora", "conv-nora", "/stop", Value::Null);

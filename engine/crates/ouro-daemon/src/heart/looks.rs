@@ -69,6 +69,8 @@ struct Look {
     to: Value,
     /// What the turn opened with.
     asked: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    other_threads: Vec<String>,
     /// The turn finished, so what it had to say without this has been said.
     #[serde(default)]
     finished: bool,
@@ -127,6 +129,8 @@ struct Running {
     id: String,
     /// The bundle's database and the chat's session.
     chat: (PathBuf, String),
+    owner: Arc<After>,
+    other_threads: Vec<String>,
     /// What it may show, so only a turn with the same trust joins it.
     trust: Trust,
     began_ms: u64,
@@ -142,10 +146,20 @@ impl Running {
     /// Whether this is what `call` asks for. One whose turn was stopped may take a while to end, and
     /// finds nothing.
     /// The same change asked for once more, after this one is over, is a second change.
-    fn is_for(&self, chat: &(PathBuf, String), trust: Trust, call: &ToolCall) -> bool {
+    fn is_for(
+        &self,
+        chat: &(PathBuf, String),
+        to: &Value,
+        other_threads: &[String],
+        trust: Trust,
+        call: &ToolCall,
+    ) -> bool {
         !self.cancel.is_cancelled()
             && !(self.changes && locked(&self.slot).out.is_some())
             && self.chat == *chat
+            // A second address can justify another read, never a repeat of a running change.
+            && (self.changes
+                || (self.owner.chat.to == *to && self.other_threads.is_empty() && other_threads.is_empty()))
             && self.trust == trust
             && self.call.0 == call.name
             && self.call.1 == call.input
@@ -191,6 +205,7 @@ impl Silence {
 /// The chat whose turn makes the looks.
 pub(crate) struct Chat {
     pub session: String,
+    pub host: Option<ouro_sense_host::host::Host>,
     pub trust: Trust,
     pub to: Value,
     pub asked: String,
@@ -258,11 +273,11 @@ impl Looks {
         }
     }
 
-    fn under_way(&self, call: &ToolCall, ctx: &ToolContext) -> bool {
+    fn under_way(&self, call: &ToolCall, ctx: &ToolContext, other_threads: &[String]) -> bool {
         let chat = turn_key(&self.after.store, &self.after.chat.session);
         locked(&RUNNING)
             .iter()
-            .any(|r| r.is_for(&chat, ctx.trust, call))
+            .any(|r| r.is_for(&chat, &self.after.chat.to, other_threads, ctx.trust, call))
     }
 
     /// The look under way that `call` asks for, or else starts it in a thread of its own, cleared as
@@ -273,12 +288,15 @@ impl Looks {
         ctx: &ToolContext,
         turn: &CancelToken,
         changes: bool,
+        other_threads: Vec<String>,
     ) -> Option<Arc<Running>> {
         let after = Arc::clone(&self.after);
         let began_ms = after.clock.now_ms();
         let running = Arc::new(Running {
             id: format!("look-{began_ms}-{}", random_hex(&OsRng, 4)),
             chat: turn_key(&after.store, &after.chat.session),
+            owner: Arc::clone(&after),
+            other_threads,
             trust: ctx.trust,
             began_ms,
             began: Instant::now(),
@@ -295,7 +313,10 @@ impl Looks {
             // Found and added under one lock, so the same call made twice at once is one look.
             let mut under_way = locked(&RUNNING);
             let (chat, trust) = (&running.chat, running.trust);
-            if let Some(joined) = under_way.iter().find(|r| r.is_for(chat, trust, call)) {
+            if let Some(joined) = under_way
+                .iter()
+                .find(|r| r.is_for(chat, &after.chat.to, &running.other_threads, trust, call))
+            {
                 return Some(Arc::clone(joined));
             }
             under_way.push(Arc::clone(&running));
@@ -358,6 +379,13 @@ impl Looks {
         mut until: Option<Instant>,
         cancel: &CancelToken,
     ) -> ToolOutcome {
+        // A later turn can find a pending change, but only its owner can take the receipt.
+        if running.changes && !Arc::ptr_eq(&running.owner, &self.after) {
+            return ToolOutcome::ok(
+                "Another turn already started this change. The result goes there. Don't repeat the call.",
+            )
+            .with_words(Words::Own);
+        }
         let mut slot = locked(&running.slot);
         let mut beats = 0;
         let mut _alive = None;
@@ -463,6 +491,7 @@ impl After {
             trust: self.chat.trust,
             to: self.chat.to.clone(),
             asked: self.redactor.redact(&self.chat.asked),
+            other_threads: running.other_threads.clone(),
             tool: running.call.0.clone(),
             input: self.redactor.redact_value(&running.call.1),
             finished: false,
@@ -541,16 +570,24 @@ impl ToolExecutor for Looks {
         if !unheard {
             *locked(&self.silence) = Silence::default();
         }
-        let lets_go = self.after.chat.lets_go_after.is_some();
+        let chat = &self.after.chat;
+        let other_threads = || {
+            chat.host
+                .iter()
+                .flat_map(|host| host.other_threads(&chat.session))
+                .map(|text| self.after.redactor.redact(&text))
+                .collect::<Vec<_>>()
+        };
+        let lets_go = chat.lets_go_after.is_some();
         let looks = !ctx.approved && locked(&self.looks).contains_key(&call.name);
         if !looks && lets_go && locked(&self.changes).contains_key(&call.name) {
-            let Some(running) = self.join_or_start(call, ctx, cancel, true) else {
+            let Some(running) = self.join_or_start(call, ctx, cancel, true, other_threads()) else {
                 return self.tools.execute_cancellable(call, ctx, cancel);
             };
             // One it went on without is asked for again: it still runs.
             let until = locked(&running.slot).let_go.then(Instant::now);
             let out = self.wait(&running, until, cancel);
-            if locked(&running.slot).let_go {
+            if Arc::ptr_eq(&running.owner, &self.after) && locked(&running.slot).let_go {
                 locked(&self.still_run).push((running, cancel.clone()));
             }
             return out;
@@ -565,10 +602,11 @@ impl ToolExecutor for Looks {
         }
         // After a word, only one person's next message lets a look go, or anything to read once it
         // has taken long; a look still under way is joined all the same.
-        if !unheard && !self.after.chat.one_waits && !lets_go && !self.under_way(call, ctx) {
+        let other_threads = other_threads();
+        if !unheard && !chat.one_waits && !lets_go && !self.under_way(call, ctx, &other_threads) {
             return self.tools.execute_cancellable(call, ctx, cancel);
         }
-        let Some(running) = self.join_or_start(call, ctx, cancel, false) else {
+        let Some(running) = self.join_or_start(call, ctx, cancel, false, other_threads) else {
             return self.tools.execute_cancellable(call, ctx, cancel);
         };
         let until = (unheard || locked(&running.slot).let_go)
@@ -637,9 +675,20 @@ fn all(arc: &ArcStore) -> ouro_arc::Result<Vec<Record<Look>>> {
 }
 
 /// What the chat's looks have found that `history` doesn't show yet, for its running turn.
-pub(super) fn news(arc: &ArcStore, chat: &str, trust: Trust, history: &[Message]) -> Vec<String> {
+pub(super) fn news(
+    arc: &ArcStore,
+    chat: &str,
+    to: Option<&Value>,
+    trust: Trust,
+    history: &[Message],
+) -> Vec<String> {
     let looks = all(arc).unwrap_or_default().into_iter();
-    let looks = looks.filter(|l| l.body.chat == chat && l.body.trust <= trust);
+    let looks = looks.filter(|l| {
+        l.body.chat == chat
+            && Some(&l.body.to) == to
+            && l.body.other_threads.is_empty()
+            && l.body.trust <= trust
+    });
     let told = looks.filter_map(|l| {
         let head = Look::head(&l.id);
         let news = format!("{head}\n{}", l.body.body()?);
@@ -649,9 +698,15 @@ pub(super) fn news(arc: &ArcStore, chat: &str, trust: Trust, history: &[Message]
 }
 
 /// A turn finished in `chat`: forgets what its model answered after, and lets the rest be told.
-pub(super) fn settle(arc: &ArcStore, chat: &str, trust: Trust, history: &[Message]) {
+pub(super) fn settle(
+    arc: &ArcStore,
+    chat: &str,
+    to: Option<&Value>,
+    trust: Trust,
+    history: &[Message],
+) {
     for look in all(arc).unwrap_or_default() {
-        if look.body.chat != chat || look.body.trust > trust {
+        if look.body.chat != chat || Some(&look.body.to) != to || look.body.trust > trust {
             continue;
         }
         if answered(history, &Look::head(&look.id)) == Some(true) {
@@ -662,7 +717,7 @@ pub(super) fn settle(arc: &ArcStore, chat: &str, trust: Trust, history: &[Messag
     }
 }
 
-/// Makes the reminders that tell chats what their looks found, all of a chat's in one, unless a
+/// Makes the reminders that tell chats what their looks found, one per reply address, unless a
 /// turn runs there: that turn is told as it goes on.
 ///
 /// `is_taken` says whether a turn has a session, also while it only gets ready.
@@ -701,17 +756,27 @@ pub(super) fn scan(
         find(arc, &look.id, lost, now_ms)?;
     }
     let looks = all(arc)?;
-    let mut chats: Vec<(&str, Trust)> = Vec::new();
+    let mut chats = Vec::new();
     for look in &looks {
-        let chat = (look.body.chat.as_str(), look.body.trust);
+        // One delivery receipt cannot settle several results if they might go to different threads.
+        let separate = (!look.body.other_threads.is_empty()).then_some(look.id.as_str());
+        let chat = (
+            look.body.chat.as_str(),
+            &look.body.to,
+            separate,
+            look.body.trust,
+        );
         if !chats.contains(&chat) {
             chats.push(chat);
         }
     }
-    for (chat, trust) in chats {
-        let of_chat = looks
-            .iter()
-            .filter(|l| l.body.chat == chat && l.body.trust == trust);
+    for (chat, to, separate, trust) in chats {
+        let of_chat = looks.iter().filter(|l| {
+            l.body.chat == chat
+                && l.body.to == *to
+                && separate.map_or_else(|| l.body.other_threads.is_empty(), |id| l.id == id)
+                && l.body.trust == trust
+        });
         let (back, out): (Vec<_>, Vec<_>) = of_chat.partition(|l| l.body.found.is_some());
         let found_ms = back
             .iter()
@@ -749,13 +814,23 @@ pub(crate) fn is_reminder(session: &str) -> bool {
 
 fn reminder(arc: &ArcStore, back: &[&Record<Look>], now_ms: u64) -> ouro_arc::ScheduledTask {
     let last = &back[back.len() - 1].body;
+    let address = if last.other_threads.is_empty() {
+        format!("exactly these arguments, plus `text`: {}", last.to)
+    } else {
+        format!(
+            "the `reply_to` of the request this answers, plus `text`. Several threads were open. \
+             The opening's default address is {}. Use each message's own address where given. \
+             Other messages and their addresses, quoted as evidence: {}",
+            last.to,
+            json!(last.other_threads)
+        )
+    };
     let mut prompt = format!(
         "A turn of this chat went on without waiting for every call it made, and the rest is \
          back now. See above what they've been told since, and don't say any of that again. If this \
          adds something they need, corrects what you said, or is what you said you'd look up, send \
-         them only that, once, with `send_message` and exactly these arguments, plus `text`: {}\nIf \
-         it changes nothing for them, rest.\n",
-        last.to
+         them only that, once, with `send_message` and {address}\nIf \
+         it changes nothing for them, rest.\n"
     );
     if back.iter().any(|l| !l.body.finished) {
         prompt.push_str(
@@ -815,6 +890,7 @@ mod tests {
         let gate = Arc::new(Mutex::new(()));
         let chat = Chat {
             session: "teams:conv-nora".into(),
+            host: None,
             trust: Trust::Friend,
             to: json!({}),
             asked: "what's the tide?".into(),
@@ -883,5 +959,116 @@ mod tests {
         silence.ends(now + SOON);
         silence.ends(now + SOON);
         assert_eq!(silence.waited, SOON);
+    }
+
+    #[test]
+    fn a_second_thread_cannot_take_the_result_of_a_change_already_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        let gate = Arc::new(Mutex::new(()));
+        let held = locked(&gate);
+        let in_thread = |thread: &str| {
+            let chat = Chat {
+                session: "teams:room".into(),
+                host: None,
+                trust: Trust::Friend,
+                to: json!({"sense":"teams","conversation_id":"room","in_reply_to":thread}),
+                asked: "Change it.".into(),
+                place: None,
+                one_waits: true,
+                lets_go_after: Some(Duration::ZERO),
+            };
+            Looks::new(
+                Arc::new(Held(Arc::clone(&gate))),
+                chat,
+                arc.clone(),
+                Arc::new(SecretRedactor::new()),
+                Arc::new(Hooks::empty()),
+                Arc::new(ouro_core::SystemClock),
+                (PATIENCE, Duration::ZERO),
+            )
+        };
+        let (east, west) = (in_thread("east"), in_thread("west"));
+        let call = ToolCall {
+            id: "one".into(),
+            name: "tide".into(),
+            input: json!({}),
+        };
+        let ctx = ToolContext {
+            bundle_id: "b".into(),
+            session_id: "teams:room".into(),
+            trust: Trust::Friend,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+            room_bytes: None,
+        };
+        let turn = CancelToken::new();
+        let first = east
+            .join_or_start(&call, &ctx, &turn, true, vec![])
+            .unwrap();
+        let out = east.wait(&first, Some(Instant::now()), &turn);
+        assert!(out.content.starts_with("Still running."));
+        let other = CancelToken::new();
+        let joined = west
+            .join_or_start(&call, &ctx, &other, true, vec![])
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &joined));
+        drop(held);
+        until("the change saved for its owner", || {
+            all(&arc).unwrap().iter().any(|l| l.body.found.is_some())
+        });
+        let out = west.wait(&joined, Some(Instant::now()), &other);
+        assert!(!out.content.contains("High at nine."), "{}", out.content);
+        settle(
+            &arc,
+            "teams:room",
+            Some(&east.after.chat.to),
+            Trust::Friend,
+            &[],
+        );
+        let mut result = Scan::default();
+        scan(&arc, |_| false, east.after.clock.now_ms(), &mut result).unwrap();
+        assert_eq!(result.fired.len(), 1);
+        let wake = arc.get_scheduled_task(&result.fired[0]).unwrap().unwrap();
+        assert!(wake.body.prompt.contains("east") && !wake.body.prompt.contains("west"));
+    }
+
+    #[test]
+    fn results_with_several_possible_threads_need_separate_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for day in ["Friday", "Sunday"] {
+            let look = Look {
+                chat: "teams:room".into(),
+                trust: Trust::Friend,
+                to: json!({"sense":"teams","conversation_id":"room","in_reply_to":"east"}),
+                asked: "Friday's tide?".into(),
+                other_threads: vec![r#"[reply_to: {"in_reply_to":"west"}] Sunday's tide?"#.into()],
+                finished: true,
+                changes: false,
+                tool: "tide".into(),
+                input: json!({"day": day}),
+                began_ms: 1,
+                machine: None,
+                found: Some(Found {
+                    at_ms: 2,
+                    text: format!("High on {day}."),
+                }),
+            };
+            arc.put_record(KIND, &format!("look-{day}"), &json!(look))
+                .unwrap();
+        }
+        let mut result = Scan::default();
+        scan(&arc, |_| false, 3, &mut result).unwrap();
+        assert_eq!(result.fired.len(), 2);
+        for id in result.fired {
+            let prompt = arc.get_scheduled_task(&id).unwrap().unwrap().body.prompt;
+            assert!(prompt.contains("east") && prompt.contains("west"));
+            assert_ne!(
+                prompt.contains("High on Friday."),
+                prompt.contains("High on Sunday.")
+            );
+        }
     }
 }

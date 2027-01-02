@@ -309,6 +309,36 @@ fn a_slow_look_carries_on_and_the_chat_answers_meanwhile() {
 }
 
 #[test]
+fn a_call_after_approval_still_runs_as_a_chat_lookup() {
+    use ouro_core::policy::ApprovalAnswer;
+    let w = world_with(
+        |d| d.with_extra_tools(Arc::new(crate::hand_off::Reserve)),
+        |_| Ok(call("step", "reserve", json!({}))),
+    );
+    let mut req = World::asks(Trust::Family, "Reserve a seat, then check the tide.");
+    req.reply_to.as_mut().unwrap().in_reply_to = Some("pier".into());
+    w.daemon.run_turn_arc(&req, w.model.clone()).unwrap();
+    let approvals = w.daemon.approvals_snapshot().unwrap();
+    let approval = &approvals["approvals"][0];
+    let answer = ApprovalAnswer {
+        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+        digest: approval["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    w.tide.open();
+    let resumed = ScriptedModel::new(|n, _| match n {
+        0 => tide_on("Sunday"),
+        _ => Ok(say("High at nine.")),
+    });
+    w.daemon
+        .decide_approval_arc(&answer, None, ouro_mind::LaneName::Outward, resumed)
+        .unwrap();
+    assert_eq!(w.tide.calls(), 1);
+    assert!(w.tide.look.load(Ordering::SeqCst));
+}
+
+#[test]
 fn slow_looks_in_a_row_come_back_together() {
     let days = ["Friday", "Saturday", "Sunday", "Monday", "Tuesday"];
     let w = world(move |request| match results(request).len() {
@@ -322,6 +352,78 @@ fn slow_looks_in_a_row_come_back_together() {
     for day in days {
         assert!(sent[0].contains(&format!("High at nine on {day}.")));
     }
+}
+
+#[test]
+fn identical_looks_in_two_threads_report_back_to_each_thread() {
+    let w = world(|request| {
+        let last = request
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant);
+        if last.is_some_and(|m| m.has_tool_use()) {
+            Ok(say("I'm looking."))
+        } else {
+            tide_on("Sunday")
+        }
+    });
+    for thread in ["east", "west"] {
+        w.clock.advance(1_000);
+        let mut request = World::asks(Trust::Friend, thread);
+        request.reply_to.as_mut().unwrap().in_reply_to = Some(thread.into());
+        w.daemon.run_turn_arc(&request, w.model.clone()).unwrap();
+    }
+    w.tide.open();
+    assert_eq!(w.sent_later().len(), 2);
+    let sent = w.teams.as_ref().unwrap().sent();
+    for (thread, other) in [("east", "west"), ("west", "east")] {
+        let reply = sent
+            .iter()
+            .find(|p| p.in_reply_to.as_deref() == Some(thread))
+            .unwrap();
+        assert!(reply.text.contains("High at nine on Sunday."));
+        assert!(
+            reply
+                .text
+                .contains(&format!("What it opened with:\n{thread}\n"))
+        );
+        assert!(
+            !reply
+                .text
+                .contains(&format!("What it opened with:\n{other}\n"))
+        );
+    }
+}
+
+#[test]
+fn delayed_results_follow_the_destination_chats_detail_choice() {
+    let w = world(|request| {
+        if newest_prompt(request).contains("Less detail") || !results(request).is_empty() {
+            Ok(say("Understood."))
+        } else {
+            tide_on("Friday")
+        }
+    });
+    std::fs::create_dir_all(w.root.join("friends/_rhythms")).unwrap();
+    std::fs::write(
+        w.root.join("friends/_rhythms/nora.json"),
+        r#"{"timeZone":"Asia/Tokyo"}"#,
+    )
+    .unwrap();
+    w.teams
+        .as_ref()
+        .unwrap()
+        .nora_writes("msg-7", "Less detail");
+    w.nora("What's the tide on Friday?");
+    w.tide.open();
+    let sent = w.sent_later();
+    assert!(
+        sent.last().unwrap().contains("High at nine on Friday."),
+        "{sent:?}"
+    );
+    assert!(sent.last().unwrap().contains("detail: less."), "{sent:?}");
+    assert!(sent.last().unwrap().contains("Asia/Tokyo"), "{sent:?}");
 }
 
 #[test]

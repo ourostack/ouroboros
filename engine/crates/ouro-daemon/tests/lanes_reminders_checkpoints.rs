@@ -304,10 +304,19 @@ impl TeamsSense {
     }
 
     pub(crate) fn connect_to(daemon: &Arc<Daemon>, root: &Path, host: Host) -> Self {
+        Self::with_capabilities(daemon, root, host, Capabilities::default())
+    }
+
+    pub(crate) fn with_capabilities(
+        daemon: &Arc<Daemon>,
+        root: &Path,
+        host: Host,
+        capabilities: Capabilities,
+    ) -> Self {
         let (_path, token) = ensure_sense_token(root, "teams").unwrap();
         let handler = Arc::new(CaptureHandler::default());
         let client = SenseClient::start(
-            ClientConfig::new("teams", token.trim(), Capabilities::default()),
+            ClientConfig::new("teams", token.trim(), capabilities),
             Arc::new(DuplexConnector(host.clone())),
             Arc::clone(&handler) as Arc<dyn SenseHandler>,
             Arc::new(NullSink),

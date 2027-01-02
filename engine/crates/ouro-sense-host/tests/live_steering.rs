@@ -33,6 +33,7 @@ type ResumeFn = dyn Fn(&ApprovalDecision, &CancelToken) -> TurnReply + Send + Sy
 struct Scripted {
     run: Box<RunFn>,
     resume: Box<ResumeFn>,
+    look: Option<Look>,
 }
 
 impl Scripted {
@@ -49,11 +50,23 @@ impl Scripted {
         Arc::new(Self {
             run: Box::new(run),
             resume: Box::new(resume),
+            look: None,
         })
     }
 }
 
 impl TurnRunner for Scripted {
+    fn second_look(
+        &self,
+        _: &str,
+        _: &str,
+        _: &ouro_sense_host::identity::BoundSender,
+        after: &str,
+        _: &mut Vec<String>,
+    ) -> Option<String> {
+        self.look.and_then(|look| look(after))
+    }
+
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         if !req.cancel.may_ask() {
             return TurnReply::Silent;
@@ -486,8 +499,11 @@ fn a_message_that_joins_an_approved_turn_is_held_against_where_the_question_was_
         let gate = Arc::new(Gate::default());
         let heard = Arc::new(Mutex::new(Vec::new()));
         let (g, h) = (gate.clone(), heard.clone());
-        let runner = Scripted::with_resume(
-            |_, _| {
+        let mut runner = Scripted::with_resume(
+            |req, _| {
+                if req.text == "review" {
+                    return TurnReply::Rested;
+                }
                 TurnReply::NeedsApproval(ApprovalPrompt {
                     checkpoint_id: "cp1".into(),
                     digest: "dig1".into(),
@@ -502,6 +518,7 @@ fn a_message_that_joins_an_approved_turn_is_held_against_where_the_question_was_
                 TurnReply::Text("Deployed.".into())
             },
         );
+        Arc::get_mut(&mut runner).unwrap().look = Some(|_| Some("review".into()));
         let rig = rig_with(runner, |_| {});
         let (client, rec) = connected(&rig, text_caps());
         let written = |id: &str, text: &str, thread: Option<&str>| {
@@ -528,6 +545,15 @@ fn a_message_that_joins_an_approved_turn_is_held_against_where_the_question_was_
         let answer = sent.iter().find(|o| o.text == "Deployed.").unwrap();
         assert_eq!(answer.in_reply_to.as_deref(), asked_in.map(|_| "m1"));
         drop(sent);
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        let mut row = rig
+            .store
+            .find_payload(sql, &["chat:chat-dm:m2#look"])
+            .unwrap()
+            .unwrap();
+        let params = serde_json::from_value(row["params"].take()).unwrap();
+        let reviewed = ouro_sense_host::host::reviewed_turns(&params).collect::<Vec<_>>();
+        assert_eq!(reviewed, ["chat:chat-dm:m1", "chat:chat-dm:m3"]);
         client.shutdown();
     }
 }
@@ -561,6 +587,7 @@ fn a_message_that_joins_a_burst_written_apart_is_held_against_the_main_chat() {
     written("m2", None);
     clock.settle();
     gate.wait_reached(1);
+    let others = rig.host.other_threads("chat-dm:c1");
     let first = opened.lock().unwrap()[0].clone();
     assert!(
         first.contains("[message m1") && first.contains("[message m2"),
@@ -569,6 +596,11 @@ fn a_message_that_joins_a_burst_written_apart_is_held_against_the_main_chat() {
     written("m3", Some("t1"));
     written("m4", None);
     gate.release();
+    assert_eq!(others.len(), 1);
+    assert!(
+        others[0].contains("reply_to:") && others[0].contains("m2"),
+        "{others:?}"
+    );
     assert!(rig.host.wait_idle(T));
     let heard = heard.lock().unwrap();
     let noted: Vec<_> = (heard.iter())

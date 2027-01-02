@@ -752,8 +752,8 @@ struct Conv {
     queue: VecDeque<Job>,
     unheard: side::Unheard,
     left_out: Vec<LeftOut>,
-    /// The first message whose turn got no second look yet, so that the next look starts there.
-    unlooked: Option<String>,
+    /// Turns covered by the next second look, in order, so a job it starts can find their requests.
+    unlooked: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -1068,6 +1068,8 @@ pub struct Said {
 /// One message a turn opened with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
+    /// A burst member can still be waiting in the queue while the turn gets ready.
+    pub inbound_key: String,
     pub said: Said,
     /// When an earlier attempt of the turn, before a restart or a retry, had read it and saved
     /// its steps.
@@ -1302,7 +1304,7 @@ impl Conv {
             queue: VecDeque::new(),
             unheard: Default::default(),
             left_out: Vec::new(),
-            unlooked: None,
+            unlooked: Vec::new(),
         }
     }
 
@@ -2182,6 +2184,31 @@ pub fn looked_at(key: &str) -> Option<&str> {
 
 /// Where a second look's relay mark keeps the key of the message it starts at.
 const LOOK: &str = "look";
+
+/// The turns a second look is reading, not the relay's own summary of them.
+pub fn reviewed_turns(p: &InboundParams) -> impl Iterator<Item = &str> {
+    let relay = &p.transport_meta[relay::RELAY_META];
+    let after = relay[LOOK].as_str();
+    let also = relay["also_look"].as_array().filter(|_| after.is_some());
+    after
+        .into_iter()
+        .chain(also.into_iter().flatten().filter_map(Value::as_str))
+}
+
+/// History may supply an earlier request after its correction. Keep each message once,
+/// in the order the chat received it, not the order the review found it.
+pub fn reviewed_keys(store: &ArcStore, p: &InboundParams) -> ouro_arc::Result<Vec<String>> {
+    let mut keys = BTreeMap::new();
+    for turn in reviewed_turns(p) {
+        if Decisions(store).decided(turn)?.is_none() {
+            keys.insert(store.inbound_sequence(turn)?, turn.to_owned());
+        }
+        for joined in store.joined_to(turn)? {
+            keys.insert(store.inbound_sequence(&joined)?, joined);
+        }
+    }
+    Ok(keys.into_values().collect())
+}
 
 fn inbound_key(sense_id: &str, p: &InboundParams) -> String {
     format!("{sense_id}:{}:{}", p.transport, p.idempotency_key)
@@ -3133,6 +3160,29 @@ impl Host {
         hears.then(|| relay::asked(&person))
     }
 
+    /// Whose clock applies to a scheduled reply. No one person's clock stands for a group.
+    pub fn direct_recipient(&self, sense: &str, chat: &str) -> Option<(String, bool)> {
+        let person = self.person_in(sense, chat)?;
+        if self.group_in(&person).is_some() {
+            return None;
+        }
+        self.inner
+            .friends
+            .lookup_in_tenant(
+                &person.transport,
+                &person.sender_external_id,
+                tenant_of(&person),
+            )
+            .map(|friend| {
+                let owner = self
+                    .inner
+                    .friends
+                    .owner()
+                    .is_some_and(|o| o.id == friend.id);
+                (friend.id, owner)
+            })
+    }
+
     fn who_has(&self, number: &str) -> Vec<FriendRecord> {
         let calls =
             |id: &friends::ExternalId| friends::CALLER.iter().any(|t| id.matches(t, number, None));
@@ -3782,6 +3832,69 @@ impl Host {
         }
     }
 
+    /// Messages read in other threads, with the same reply addresses the model saw at the time.
+    pub fn other_threads(&self, session: &str) -> Vec<String> {
+        let mut convs = lock(&self.inner.convs);
+        let Some(conv) = convs
+            .running
+            .values_mut()
+            .find(|c| c.turn.session_id == session)
+        else {
+            return Vec::new();
+        };
+        let turn = &mut conv.turn;
+        let original = turn.asked_in.as_ref().map_or_else(
+            || reply_target(&turn.opening.params),
+            |place| place.thread.clone(),
+        );
+        let mut others: Vec<_> = turn
+            .read()
+            .filter(|job| reply_target(&job.params) != original)
+            .filter_map(|job| job.as_read())
+            .collect();
+        if !turn.opening.is_look() {
+            return others;
+        }
+        let opening = turn.opening.clone();
+        drop(convs);
+        let reviewed = self.reviewed_threads(&opening, session, original.as_deref());
+        match reviewed {
+            Ok(lines) => others.extend(lines),
+            Err(e) => self.alert("reply_context_unavailable", &opening.key, &e.to_string()),
+        }
+        others
+    }
+
+    fn reviewed_threads(
+        &self,
+        opening: &Job,
+        session: &str,
+        original: Option<&str>,
+    ) -> ouro_arc::Result<Vec<String>> {
+        let store = &self.inner.store;
+        let mut lines = Vec::new();
+        for key in reviewed_keys(store, &opening.params)? {
+            let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+            let Some(mut row) = store.find_payload(sql, &[&key])? else {
+                continue;
+            };
+            let p: InboundParams = serde_json::from_value(row["params"].take())?;
+            if p.transport != opening.params.transport
+                || p.conversation_id != opening.params.conversation_id
+                || relay::is_relay(&p.transport_meta)
+                || reply_target(&p).as_deref() == original
+            {
+                continue;
+            }
+            if let Some(to) = self.address(&opening.sense_id, &p, session)
+                && let Some(words) = self.describe_heard(&p)
+            {
+                lines.push(format!("[reply_to: {}]\n{words}", to.arguments()));
+            }
+        }
+        Ok(lines)
+    }
+
     /// The key of the turn that asked for the approval `turn_key` answers.
     pub fn answered_for(&self, turn_key: &str) -> Option<String> {
         let Ok(Some(Decided::Approval(approved))) = self.decisions().decided(turn_key) else {
@@ -3843,12 +3956,14 @@ impl Host {
             (turn.opening.said(), read, turn.started_ms, told)
         };
         let opening = opening.map(|said| Opened {
+            inbound_key: turn_key.into(),
             said,
             read_ms: None,
         });
         let read = read.into_iter().map(|(key, said)| {
             let joined = self.inner.store.joined_at(turn_key, &key).ok().flatten();
             Opened {
+                inbound_key: key,
                 said,
                 read_ms: joined.filter(|at| *at < started_ms),
             }
@@ -6409,30 +6524,56 @@ impl Host {
             if !read.any(Job::is_their_words) {
                 return None;
             }
-            let since = conv.unlooked.take().unwrap_or(ctx.origin.key.clone());
+            if conv.unlooked.last() != Some(&ctx.origin.key) {
+                conv.unlooked.push(ctx.origin.key.clone());
+            }
+            // A yes resumes the request, but corrections join the yes's mailbox.
+            if ctx.origin.key != job.key {
+                let corrections = conv.turn.absorbed.iter().filter(|j| j.is_their_words());
+                conv.unlooked.extend(corrections.map(|j| j.key.clone()));
+            }
             // A newer message gets its own look, which covers these words too.
             if waits || (conv.queue.iter()).any(|j| j.is_look() || j.is_their_words()) {
-                conv.unlooked = Some(since);
                 return None;
             }
-            Some(since)
+            Some(std::mem::take(&mut conv.unlooked))
         });
         let Some(since) = since.flatten() else {
             return;
         };
         // The chat may no longer hold the first of them.
-        let mut starts = [since, ctx.origin.key.clone()].into_iter();
-        let look = starts.find_map(|after| Some((self.second_look(ctx, &after)?, after)));
-        let Some((text, after)) = look else {
+        let mut starts = [since.as_slice(), std::slice::from_ref(&ctx.origin.key)].into_iter();
+        let look = starts.find_map(|keys| {
+            let (after, also) = keys.split_first()?;
+            let mut also = also.to_vec();
+            Some((self.second_look(ctx, after, &mut also)?, after, also))
+        });
+        let Some((text, after, also)) = look else {
             return;
         };
         let mut params = relay::asked(&job.params);
         params.idempotency_key = job.params.idempotency_key.clone() + LOOKS;
         params.sent_at = self.now();
+        // A look answers the request, not the earlier message the request quoted.
+        if let Some(place) = &ctx.origin.place {
+            if let Some(under) = &place.under {
+                params.transport_meta["message_id"] = json!(under);
+            }
+            if ctx.origin.key != job.key {
+                params.transport_meta["reply_to"] = place
+                    .thread
+                    .as_ref()
+                    .map_or(Value::Null, |id| json!({"message_id":id}));
+                if unified_threads(&params.transport) {
+                    params.thread_id.clone_from(&place.thread);
+                }
+            }
+        }
         params.transport_meta[relay::RELAY_META] = json!({
             "from": ctx.session_id,
             "trust": ctx.sender.effective.as_str(),
             LOOK: after,
+            "also_look": also,
         });
         params.content_blocks = vec![ContentBlock::Text { text }];
         match self.journal_own(&job.sense_id, params) {
@@ -6442,9 +6583,9 @@ impl Host {
     }
 
     /// What the agent reads in a second look at what was written since the message `after`.
-    fn second_look(&self, ctx: &Ctx<'_>, after: &str) -> Option<String> {
+    fn second_look(&self, ctx: &Ctx<'_>, after: &str, also: &mut Vec<String>) -> Option<String> {
         let (session, sense) = (&ctx.session_id, &ctx.job.sense_id);
-        (self.inner.runner).second_look(session, sense, &ctx.sender, after)
+        (self.inner.runner).second_look(session, sense, &ctx.sender, after, also)
     }
 
     /// Whether the turn of `ctx` is a second look that no message of theirs joined, so nobody waits
@@ -6798,9 +6939,23 @@ impl Host {
             && ctx.afresh
         {
             // They may have written more, and had it answered, since this was queued.
-            match self.second_look(ctx, after) {
+            let mut also: Vec<_> = reviewed_turns(p).skip(1).map(str::to_owned).collect();
+            let saved = also.len();
+            self.on_conv(&ck, |conv| also.extend_from_slice(&conv.unlooked));
+            match self.second_look(ctx, after, &mut also) {
                 Some(now) => text = now,
                 None => return true,
+            }
+            if also.len() != saved {
+                if let Err(e) = self.inner.store.note_look_sources(&ctx.job.key, &also) {
+                    self.alert("second_look_not_refreshed", &ctx.job.key, &e.to_string());
+                    return false;
+                }
+                self.on_conv(&ck, |conv| {
+                    conv.unlooked.clear();
+                    let meta = &mut conv.turn.opening.params.transport_meta;
+                    meta[relay::RELAY_META]["also_look"] = json!(also);
+                });
             }
         }
         let has_words = p
@@ -7106,9 +7261,7 @@ impl Host {
     /// The same as [`Self::reply_to`] for the message `p` that came in through `sense`.
     fn address(&self, sense: &str, p: &InboundParams, session_id: &str) -> Option<ReplyTo> {
         let sent_to = conv_key(&self.unprompted_transport(sense), &p.conversation_id);
-        let message_id = [NEWEST_META, "message_id"]
-            .iter()
-            .find_map(|key| p.transport_meta.get(*key).and_then(id_text));
+        let message_id = message_id(p);
         let threaded = p.transport_meta[APART_META] != true && reply_target(p).is_some();
         // A text another machine brought isn't in this one's Messages, so what it answers is all
         // its answer can go under. What another session brought has no message of its own.
@@ -15128,9 +15281,16 @@ fn gives_address(words: &str) -> bool {
         .any(|line| is_heading(line) && line.ends_with("}]"))
 }
 
+/// The addressable message, including numeric ids from Telegram.
+pub fn message_id(p: &InboundParams) -> Option<String> {
+    [NEWEST_META, "message_id"]
+        .iter()
+        .find_map(|key| p.transport_meta.get(*key).and_then(id_text))
+}
+
 /// The id of the message an inbound replies to: the sense's `transport_meta.reply_to`, else,
 /// on a unified-thread transport, the thread it was sent in.
-fn reply_target(p: &InboundParams) -> Option<String> {
+pub fn reply_target(p: &InboundParams) -> Option<String> {
     let named = p
         .transport_meta
         .get("reply_to")

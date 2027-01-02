@@ -4,6 +4,7 @@
 //! debounced git-sync snapshot export, and the authenticated loopback HTTP/WebSocket Control API.
 
 pub mod agent_json;
+mod chat_detail;
 pub mod composed_ui;
 pub mod control_api;
 mod conversations;
@@ -302,6 +303,17 @@ const REMARK: &str = "Before you answer, look anything up or redo any work, go t
 /// which arrives whole and silences that text, is not.
 const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It goes where the message that opened this turn was written, in its thread or the main chat; answer one from anywhere else in the chat with send_message. For the message that opened it, write plain text just before the tool calls it goes with (it is sent as its own message), and use send_message only to send a file. As soon as you know the answer to a question of theirs, open your reply with it, even if that reply only calls find_tools or record_feedback; notes, cards and hand-offs go after it. Until then, or when they asked no question, write a word or an update there. End with any answer they don't have yet; if there's none, write only what's new, such as something you said you'd do that failed, or call rest. Once you use send_message here, plain text no longer reaches them this turn: send the rest with it too.";
 
+/// Told under a chat's `reply_to`: how to write what reaches a person there.
+const CHAT_REPLY_WORDS: &str = include_str!("chat_reply_words.txt");
+
+/// Where the turn that message opened was asked, from its saved turn context, so a turn resumed
+/// by a yes from anywhere still knows.
+fn reply_to_from_context(message: &Message) -> Option<ReplyTo> {
+    turn_context_of(message)?
+        .lines()
+        .find_map(|line| serde_json::from_str::<ReplyTo>(line.strip_prefix("reply_to: ")?).ok())
+}
+
 /// How long someone on a chat goes without a word before the turn is made to write one. Chosen by
 /// the agent on #6564, 2027-01-02, so that in the middle the first words go out within 10 s, about
 /// 3.5 s of which pass before the model is asked. Timed on claude-opus-5.6 in a chat of 428,000
@@ -359,15 +371,15 @@ const HANDS_OFF_IN: [&str; 3] = ["imessage", "teams", "telegram"];
 const ASKED_TWICE_IN: [&str; 5] = ["imessage", "teams", "telegram", "mail", "a2a"];
 
 /// Told in the chats that hand work off.
-const HANDS_OFF: &str = "You're the one who talks here, and whatever they write next waits while you're busy. So here you look things up, write things down, answer and hand off. The tools that do the work (shell, files, sub-agents) are in a job's session, also when you used them here before. As soon as you know what they want done, start it with hand_off and tell them you're on it, then end the turn: you're woken with the result. When they add or change something, tell the job with hand_off's `id` and `say`; cancel_scheduled_task stops it.";
+const HANDS_OFF: &str = "Their next message waits while you're busy. Look up, record and reply here. Shell, files and sub-agents belong to jobs now. Once the work is clear, start it with hand_off, tell them and end the turn. The result wakes you. Pass changes with hand_off's `id` and `say`; cancel_scheduled_task stops it.";
 
 /// Told after [`HANDS_OFF`] in a chat that doesn't stream: no call runs until the reply is whole, so
 /// an answer waits for every note and hand-off written before it or behind it (#6584).
-const ANSWER_FIRST: &str = "Nothing you write here reaches them until your whole reply is written, with every call in it. So once you know the answer to a question of theirs, send it by itself with send_message before you write a note, a card or a hand-off, and say in it what you'll do about the rest. Make those calls in your next reply. If one fails, tell them. When all you'd say is that you're on it, send that in the same reply as the hand_off, after it.";
+const ANSWER_FIRST: &str = "Calls wait for the whole reply. Once you know the answer, send it by itself with send_message before notes, cards or hand-offs. Say what else you'll do. Make those calls in your next reply; report failures. A bare 'on it' goes after hand_off in the same reply.";
 
 /// Told after [`HANDS_OFF`] in a Family turn, whose job can write the psyche. [`HANDS_OFF`] speaks
 /// only of what the person wants done, so agents said they couldn't change it there and left it.
-const HANDS_OFF_ITS_OWN: &str = "What you want changed in yourself goes the same way: hand off the edit to your psyche in the turn you see it's due, with the new text in `job` and that it's your own idea, and say it's changed once you're woken with that.";
+const HANDS_OFF_ITS_OWN: &str = "When due, hand off the edit to your psyche this turn. Put the new text and that it's your idea in `job`. Report it once confirmed.";
 
 /// Whether the turn for `req` hands work off. `hand_off` needs a friend, so a turn with less trust
 /// keeps the few tools it has.
@@ -6773,7 +6785,8 @@ impl Daemon {
         let clock = self.turn_clock(&req, 0);
         let own = (base.clone(), clock.clone(), None);
         let session = left.session.as_str();
-        let tools = self.tools_with_subagents(asked, shared, &hooks, own, None, (&cancel, None));
+        let tools =
+            self.tools_with_subagents((asked, None), shared, &hooks, own, None, (&cancel, None));
         let stops = self.stops();
         heart::hand_off::sub_agent_stands_still_when_told(&shared.arc, session, &cancel, stops);
         if let Some(model) = model {
@@ -7873,6 +7886,46 @@ impl Daemon {
         (measured, by, self.budget(cfg).with_fixed(scaled(fixed)))
     }
 
+    fn remember_detail(&self, key: &str) {
+        if let Err(e) = self
+            .arc_store()
+            .and_then(|arc| chat_detail::remember(&arc, key).map_err(DaemonError::from))
+        {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "chat_detail_unsaved",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("error", e.to_string()),
+            );
+        }
+    }
+
+    fn reply_guidance(&self, chat: &str) -> String {
+        let mut words = CHAT_REPLY_WORDS.trim().to_owned();
+        if let Some(shared) = self.state.get() {
+            match chat_detail::saved(&shared.arc, chat) {
+                Ok(Some(detail)) => {
+                    words.push('\n');
+                    words.push_str(chat_detail::line(detail));
+                }
+                Ok(None) => {}
+                Err(error) => self.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "chat_detail_unread",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("error", error.to_string()),
+                ),
+            }
+        }
+        words
+    }
+
     fn volatile_context(&self, req: &TurnRequest, now_ms: u64) -> String {
         let sense = turn_sense(req);
         let mut lines = self.clock_lines(req.friend_id.as_deref(), now_ms, Some(req));
@@ -7905,6 +7958,9 @@ impl Daemon {
                 // What `in_reply_to` takes to answer this message inline.
                 lines.push(format!("message_id: {}", neutralize_turn_context_tags(id)));
             }
+        }
+        if let Some(chat) = chat_detail::chat(req) {
+            lines.push(self.reply_guidance(&chat));
         }
         if seen_as_written(req) {
             lines.push(SEEN_AS_WRITTEN.into());
@@ -9805,7 +9861,10 @@ impl Daemon {
         }
         cfg.message = Some(Arc::new(answering));
         let lets_go = |tools| {
-            let asked = (req.reply_to.as_ref(), req.message.as_str());
+            let asked = (
+                req.reply_to.as_ref().filter(|_| hands_off(req)),
+                req.message.as_str(),
+            );
             self.letting_slow_looks_go(req, &cfg, shared, &hooks, asked, tools)
         };
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
@@ -9820,13 +9879,22 @@ impl Daemon {
                     rest.watch(lets_go(chat_tools(
                         req,
                         self.tools_with_subagents(
-                            AskedBy {
-                                habit: self.new_habit_origin(
-                                    req,
-                                    cfg.waiting.as_ref().map(|w| w.wait.since_ms),
-                                ),
-                                friend: req.friend_id.clone(),
-                            },
+                            (
+                                AskedBy {
+                                    habit: self.new_habit_origin(
+                                        req,
+                                        cfg.waiting.as_ref().map(|w| w.wait.since_ms),
+                                    ),
+                                    friend: req.friend_id.clone(),
+                                },
+                                HANDS_OFF_IN.contains(&turn_sense(req)).then(|| {
+                                    heart::hand_off::Opening {
+                                        to: req.reply_to.clone(),
+                                        key: answers.into(),
+                                        continued: (key != answers).then(|| key.into()),
+                                    }
+                                }),
+                            ),
                             shared,
                             &hooks,
                             (
@@ -10295,7 +10363,8 @@ impl Daemon {
             req.trust,
             req.inbound_key.as_deref(),
             heart::asks::goes_on(req.inbound_key.as_deref()),
-        );
+        )
+        .answering(req.reply_to.as_ref());
         handed_off.heeds_its_chat(&cancel);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
@@ -10634,17 +10703,19 @@ impl Daemon {
         (to, asked): (Option<&ReplyTo>, &str),
         tools: Arc<dyn ToolExecutor>,
     ) -> Arc<dyn ToolExecutor> {
-        let Some(to) = to.filter(|_| hands_off(req)) else {
+        let Some(to) = to else {
             return tools;
         };
         let chat = heart::looks::Chat {
             session: req.session.clone(),
+            host: self.sense_host(),
             trust: req.trust,
             to: to.arguments(),
             asked: asked.into(),
             place: cfg.chat.clone(),
             one_waits: cfg.waiting.as_ref().is_some_and(|w| w.who.is_some()),
-            lets_go_after: cfg.waiting.as_ref().and_then(|w| w.lets_go_after),
+            // A decision made outside chat has no waiting clock, but resumes the same chat.
+            lets_go_after: Some(self.lets_go_after),
         };
         Arc::new(heart::looks::Looks::new(
             tools,
@@ -10774,7 +10845,7 @@ impl Daemon {
 
     fn tools_with_subagents(
         &self,
-        asked: AskedBy,
+        (asked, opening): (AskedBy, Option<heart::hand_off::Opening>),
         shared: &Arc<SharedState>,
         hooks: &Arc<Hooks>,
         (cfg_preview, turn_clock, look): (TurnConfig, ouro_core::TurnClock, Option<TurnConfig>),
@@ -10784,14 +10855,16 @@ impl Daemon {
         if self.custom_tools.is_some() {
             return Arc::clone(&shared.base_tools);
         }
-        let AskedBy {
-            habit: origin,
-            friend,
-        } = asked.clone();
         let base = self.live_tools(shared);
-        let message = cfg_preview.message.as_deref();
-        let base = hand_off::asked_by(origin.clone(), friend, message, &shared.arc, base);
-        let base = heart::scheduler::writing_for(origin, &shared.files, base);
+        let base = hand_off::asked_by(
+            asked.habit.clone(),
+            asked.friend.clone(),
+            cfg_preview.message.as_deref(),
+            opening,
+            &shared.arc,
+            base,
+        );
+        let base = heart::scheduler::writing_for(asked.habit.clone(), &shared.files, base);
         let bundle = self.bundle();
         let lane = [LaneName::Outward, LaneName::Inner]
             .into_iter()
@@ -11121,6 +11194,9 @@ impl Daemon {
         // The approver's chat and the session's latest board can have different
         // readers. Only the saved opening can establish a group's original audience.
         let opening = history.get(opened);
+        // A later approval may have reopened this turn behind a note.
+        let request = earlier.first().or(opening);
+        let opening_reply_to = request.and_then(reply_to_from_context);
         let audience = opening.and_then(|m| m.group_all_family);
         let group = audience.is_some()
             || req.group.is_some()
@@ -11185,11 +11261,28 @@ impl Daemon {
         cfg.hedge_silent_model |= ASKED_TWICE_IN.contains(&sense);
         cfg.steps_are_messages |= steps_are_messages(sense);
         let in_chat = HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend;
+        let brief = request.map(spoken_text).unwrap_or_default();
+        let answering = match &mailbox {
+            TurnMailbox::Caller(cancel) => self
+                .sense_host()
+                .and_then(|host| host.mailbox_turn(cancel).map(|key| (host, key))),
+            TurnMailbox::Own { .. } => None,
+        };
         let mut tools = self.tools_with_subagents(
-            AskedBy {
-                habit: habit_origin,
-                friend,
-            },
+            (
+                AskedBy {
+                    habit: habit_origin,
+                    friend,
+                },
+                original_key
+                    .as_ref()
+                    .filter(|_| in_chat)
+                    .map(|key| heart::hand_off::Opening {
+                        to: opening_reply_to.clone(),
+                        key: key.clone(),
+                        continued: answering.as_ref().map(|(_, key)| key.clone()),
+                    }),
+            ),
             shared,
             &hooks,
             (
@@ -11207,16 +11300,14 @@ impl Daemon {
             let approved = checkpoint.as_ref().map(|cp| cp.tool_call.name.as_str());
             tools = held_in_chat(tools, approved);
         }
-        let to = req.reply_to.clone().map(|to| ReplyTo {
-            in_reply_to: None,
-            ..to
-        });
-        // The turn may go on behind a note, so what it was asked is in its first message.
-        let brief = (all_of(&history).first())
-            .map(spoken_text)
-            .unwrap_or_default();
-        let tools =
-            self.letting_slow_looks_go(req, &cfg, shared, &hooks, (to.as_ref(), &brief), tools);
+        let tools = self.letting_slow_looks_go(
+            req,
+            &cfg,
+            shared,
+            &hooks,
+            (opening_reply_to.as_ref().filter(|_| in_chat), &brief),
+            tools,
+        );
         let active_tools = self.turn_tools(
             shared,
             &req.session,
@@ -11450,7 +11541,8 @@ impl Daemon {
             req.trust,
             original_key.as_deref(),
             true,
-        );
+        )
+        .answering(opening_reply_to.as_ref());
         handed_off.heeds_its_chat_again(&history, &cancel);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
@@ -11511,9 +11603,6 @@ impl Daemon {
             news.extend(jobs);
             Ok(news)
         };
-        let answering = self
-            .sense_host()
-            .and_then(|host| host.mailbox_turn(&cancel).map(|key| (host, key)));
         let wrote = Cell::new(0);
         if let Some((_, key)) = &answering {
             let steps = match &checkpoint {
@@ -14578,5 +14667,28 @@ mod shared_orientation_tests {
         ] {
             assert!(STATIC_INSTRUCTIONS.contains(line), "missing: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod reply_to_context_tests {
+    use super::*;
+
+    #[test]
+    fn recovers_the_opening_reply_address_from_saved_context() {
+        let message = attach_turn_context(
+            &Message::user_text("Compare the two trams."),
+            "reply_to: {\"sense\":\"teams\",\"conversation_id\":\"conv-nora\",\"in_reply_to\":\"msg-7\"}",
+        );
+
+        assert_eq!(
+            reply_to_from_context(&message),
+            Some(ReplyTo {
+                sense: "teams".into(),
+                conversation_id: "conv-nora".into(),
+                message_id: None,
+                in_reply_to: Some("msg-7".into()),
+            })
+        );
     }
 }
