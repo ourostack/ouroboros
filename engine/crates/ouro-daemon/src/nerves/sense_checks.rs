@@ -246,13 +246,12 @@ impl SenseVerdict {
 
     pub fn to_json(&self) -> Value {
         let a = &self.activity;
-        let incoming = (self.ok() && !self.unknown && self.runs_on.is_none()).then(|| {
-            match a.unusually_quiet() {
+        let incoming = (self.ok() && !self.unknown && a.unread.is_none() && self.runs_on.is_none())
+            .then(|| match a.unusually_quiet() {
                 Some(true) => "quiet",
                 Some(false) => "usual",
                 None => "unproven",
-            }
-        });
+            });
         json!({
             "sense": self.sense,
             "ok": (!self.unknown).then_some(self.ok()),
@@ -272,7 +271,7 @@ impl SenseVerdict {
             "usual_wait_ms": a.usual_wait_ms,
             "runs_on": self.runs_on,
             // An earlier fault has not cleared when nothing could be asked about it.
-            "unread": self.unknown || self.pause_unread || self.problem.as_ref().is_some_and(|p| p.code == codes::DAEMON_NOT_ANSWERING),
+            "unread": self.unknown || self.pause_unread || a.unread.is_some() || self.problem.as_ref().is_some_and(|p| p.code == codes::DAEMON_NOT_ANSWERING),
             "activity_error": a.unread,
         })
     }
@@ -1028,7 +1027,6 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         turn_read_it: ms("turn_read_it") == Some(1),
         side_rested: ms("side_rested") == Some(1),
         last_wrote_there_ms: ms("last_wrote_there_ms"),
-        unread: None,
         ..waits(db, id, now_ms)
     }
 }
@@ -1095,8 +1093,16 @@ fn waits(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         max_rows: 1,
         max_bytes: 1024,
     };
-    let rows = query_readonly_sql(db, &sql, opts).map(|r| r.rows);
-    let row = rows.ok().and_then(|rows| rows.into_iter().next());
+    let rows = match query_readonly_sql(db, &sql, opts) {
+        Ok(result) => result.rows,
+        Err(why) => {
+            return SenseActivity {
+                unread: Some(format!("answer waits couldn't be read: {why}")),
+                ..SenseActivity::default()
+            };
+        }
+    };
+    let row = rows.into_iter().next();
     let ms = |k: &str| {
         row.as_ref()?[k]
             .as_i64()
@@ -2693,6 +2699,51 @@ mod tests {
         let read = run(&b, &db, Some(&l)).remove(0);
         assert_eq!(read.activity.last_inbound_ms, Some(NOW - MIN));
         assert_eq!(read.to_json()["unconfirmed_sends"], 0);
+    }
+
+    #[test]
+    fn unread_answer_waits_keep_prior_activity_and_name_the_failed_measurement() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        inbound(&arc, "imessage", "imessage:known", "text", NOW - MIN);
+        let read = read_activity(&db, "imessage", NOW);
+        assert_eq!(read.last_inbound_ms, Some(NOW - MIN));
+        assert_eq!(read.answered, Some(0));
+        assert!(read.unread.is_none());
+
+        {
+            let _budget = ouro_arc::ReadBudget::enter(std::time::Duration::ZERO, || false);
+            let stopped = waits(&db, "imessage", NOW);
+            assert!(stopped.answered.is_none());
+            assert!(stopped.unread.unwrap().contains("deadline expired"));
+        }
+
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("ALTER TABLE turn_attempts DROP COLUMN attempts")
+            .unwrap();
+        let unread = read_activity(&db, "imessage", NOW);
+        assert_eq!(unread.last_inbound_ms, read.last_inbound_ms);
+        assert_eq!(unread.unconfirmed_sends, read.unconfirmed_sends);
+        assert!(unread.answered.is_none() && unread.usual_wait_ms.is_none());
+        assert!(
+            unread
+                .unread
+                .as_ref()
+                .unwrap()
+                .contains("no such column: t.attempts")
+        );
+        let l = live(json!([connected("imessage")]), false);
+        let v = run(&b, &db, Some(&l)).remove(0);
+        let shown = v.to_json();
+        assert_eq!(shown["unread"], true, "{shown}");
+        assert!(shown["incoming"].is_null(), "{shown}");
+        assert!(
+            v.says.contains("answer waits couldn't be read"),
+            "{}",
+            v.says
+        );
     }
 
     #[test]
