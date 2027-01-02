@@ -172,6 +172,8 @@ impl Running {
             if wanted() {
                 knows.note("first_request_said_nothing");
             }
+            // The turn may take it up much later.
+            token.done();
             token.end();
         };
         let started = Builder::new()

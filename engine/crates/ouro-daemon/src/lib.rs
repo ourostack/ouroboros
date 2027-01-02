@@ -311,6 +311,11 @@ const WORD_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 /// 30 s after which a silent model is asked again, which a word would then wait for too. A guess.
 const WORD_LATE: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// How long a chat's turn waits for a silent model or a tool call once there is something for it to
+/// read.
+// 30 s: agent ouroboros 2027-01-02, as long as another session waited before it wrote past a stuck turn (#6153); fairly sure
+const LETS_GO_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
 /// mid-turn is shown to the model as how long they have waited, since `since_ms`.
 fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiting> {
@@ -336,6 +341,8 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         // A caller hears nothing written, so a call needs its own way to be told (#4434).
         word_within: (waits && to.sense != "voice").then_some(WORD_WITHIN),
         word_late: Some(WORD_LATE),
+        // A call's provider looks whether it is still wanted only when more comes.
+        lets_go_after: (chat.is_some() && to.sense != "voice").then_some(LETS_GO_AFTER),
     })
 }
 
@@ -1596,6 +1603,7 @@ pub struct Daemon {
     looks_soon: std::time::Duration,
     /// How long one more read is waited for once that is used up, or once they write again.
     looks_quick: std::time::Duration,
+    lets_go_after: std::time::Duration,
     /// Whether a [`BackgroundScheduler`] of this process wakes its sessions.
     wakes: Arc<AtomicBool>,
     commands_apart: Arc<CommandsApart>,
@@ -3485,6 +3493,7 @@ impl Daemon {
             extra_tools: Vec::new(),
             looks_soon: heart::looks::SOON,
             looks_quick: heart::looks::QUICK,
+            lets_go_after: LETS_GO_AFTER,
             commands_apart: Arc::new(CommandsApart::new(leaving.clone(), stopping.clone())),
             messages_home: ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")),
             wakes: Arc::default(),
@@ -3645,6 +3654,13 @@ impl Daemon {
     /// Waits this long for each read after that, or once they write again.
     pub fn with_quick_looks_waited_for(mut self, quick: std::time::Duration) -> Self {
         self.looks_quick = quick;
+        self
+    }
+
+    /// Lets a chat's turn go on without what is stuck after this long, once there is something for
+    /// it to read, for a caller that holds it up on purpose.
+    pub fn with_stuck_steps_waited_for(mut self, after: std::time::Duration) -> Self {
+        self.lets_go_after = after;
         self
     }
 
@@ -8279,7 +8295,11 @@ impl Daemon {
             ),
         )));
         if req.reply_to.is_some() {
-            cfg.waiting = waiting(req, self.asked_at(req));
+            cfg.waiting =
+                waiting(req, self.asked_at(req)).map(|chat| ouro_core::waiting::Waiting {
+                    lets_go_after: chat.lets_go_after.map(|_| self.lets_go_after),
+                    ..chat
+                });
             if let (Some(waiting), Some(chat)) = (&mut cfg.waiting, rest::Chat::of(self, req)) {
                 let redactor = Arc::clone(&self.redactor);
                 waiting.no_word_yet = Some(ouro_core::waiting::NoWordYet::new(move || {
@@ -10362,6 +10382,7 @@ impl Daemon {
             asked: asked.into(),
             place: cfg.chat.clone(),
             one_waits: cfg.waiting.as_ref().is_some_and(|w| w.who.is_some()),
+            lets_go_after: cfg.waiting.as_ref().and_then(|w| w.lets_go_after),
         };
         Arc::new(heart::looks::Looks::new(
             tools,
