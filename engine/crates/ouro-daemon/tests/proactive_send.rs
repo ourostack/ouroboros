@@ -1530,6 +1530,7 @@ fn an_approval_requires_outgoing_files_elsewhere_in_its_chat_to_be_read() {
         (true, "", true, None),
         (true, "", false, Some("unread")),
         (true, "", true, Some("visible")),
+        (true, "", true, Some("source-gone")),
         (true, "", true, Some("unavailable")),
         (true, "", true, Some("overflow")),
     ] {
@@ -1601,6 +1602,9 @@ fn an_approval_requires_outgoing_files_elsewhere_in_its_chat_to_be_read() {
         assert_eq!(outgoing.3.len(), 1);
         let staged = outgoing.3[0]["path"].as_str().unwrap();
         assert_eq!(std::fs::read(staged).unwrap(), bytes);
+        if picture == Some("unavailable") {
+            std::fs::remove_file(staged).unwrap();
+        }
         if read {
             let call = json!({"path": staged});
             let tool = if picture.is_some() {
@@ -1615,7 +1619,9 @@ fn an_approval_requires_outgoing_files_elsewhere_in_its_chat_to_be_read() {
             let opened = world.daemon.run_turn(&open, &SyntheticModel).unwrap();
             assert_eq!(opened.status, "completed", "{}", opened.text);
             assert!(
-                opened.text.contains(if picture.is_some() {
+                opened.text.contains(if picture == Some("unavailable") {
+                    "cannot read"
+                } else if picture.is_some() {
                     "Loaded image"
                 } else {
                     CONTENTS
@@ -1624,14 +1630,8 @@ fn an_approval_requires_outgoing_files_elsewhere_in_its_chat_to_be_read() {
                 opened.text
             );
         }
-        if picture == Some("unavailable") {
-            let stored: Vec<_> = std::fs::read_dir(world.root.join("state").join("session-media"))
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .collect();
-            assert_eq!(stored.len(), 1);
-            assert_eq!(std::fs::read(&stored[0]).unwrap(), bytes);
-            std::fs::remove_file(&stored[0]).unwrap();
+        if picture == Some("source-gone") {
+            std::fs::remove_file(staged).unwrap();
         }
         let answer = ouro_core::policy::ApprovalAnswer {
             checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
@@ -1653,7 +1653,7 @@ fn an_approval_requires_outgoing_files_elsewhere_in_its_chat_to_be_read() {
             judge.questions.load(Ordering::SeqCst),
             match picture {
                 Some("overflow") => 2,
-                Some("visible") => 1,
+                Some("visible" | "source-gone") => 1,
                 Some(_) => 0,
                 None => usize::from(same_chat && read),
             }
@@ -1661,7 +1661,7 @@ fn an_approval_requires_outgoing_files_elsewhere_in_its_chat_to_be_read() {
         if picture.is_some() {
             let shown = judge.pictures.lock().unwrap();
             match picture {
-                Some("visible") => assert_eq!(*shown, [true]),
+                Some("visible" | "source-gone") => assert_eq!(*shown, [true]),
                 Some("overflow") => assert_eq!(*shown, [true, false]),
                 _ => assert!(shown.is_empty()),
             }
@@ -1669,7 +1669,7 @@ fn an_approval_requires_outgoing_files_elsewhere_in_its_chat_to_be_read() {
             assert_eq!(report.trimmed_messages, 0);
         }
         let should_run = match picture {
-            Some("visible") => true,
+            Some("visible" | "source-gone") => true,
             Some(_) => false,
             None => !same_chat || read,
         };
