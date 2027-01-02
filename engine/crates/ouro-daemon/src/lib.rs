@@ -12212,7 +12212,7 @@ mod approval_durability_tests {
             message_id: Some("m1".into()),
             in_reply_to: None,
         });
-        let mut evidence = daemon.turn_evidence_at(&req, 0);
+        let mut evidence = daemon.turn_evidence_at(&req, 0, &mut Default::default());
         assert!(evidence.contains(REMARK));
         push_line(&mut evidence, "Kit likes tea.");
         let parent = daemon.conversation_turn_config(&req, "m");
