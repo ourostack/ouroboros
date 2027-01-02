@@ -71,8 +71,8 @@ describe("coverage workflow contract", () => {
     const job = (name: string) => workflow.split(`\n  ${name}:\n`)[1].split(/\n {2}[a-z]/)[0]
 
     // `ahead` stops waiting for the queue's build after 20 minutes, and on a busy morning pull requests' line took 31.
-    const inPullRequestsLine = workflow.split("\njobs:\n")[1].split(/^(?= {2}[a-z][\w-]*:\n)/m)
-      .filter((text) => text.includes("ubuntu-latest") && !/^\s*# .*ubuntu-latest/m.test(text))
+    const inPullRequestsLine = workflow.split("\njobs:\n")[1].replace(/^\s*#.*\n/gm, "").split(/^(?= {2}[a-z][\w-]*:\n)/m)
+      .filter((text) => text.includes("ubuntu-latest"))
       .map((text) => text.trim().split(":")[0])
     expect(inPullRequestsLine).toEqual(["pr-dry-run"])
     expect(job("build-binaries")).toContain("{ runner: ubuntu-26.04, target: x86_64-unknown-linux-gnu }")
