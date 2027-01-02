@@ -2490,6 +2490,8 @@ impl BackgroundScheduler {
                 return false;
             }
             Err(e @ DaemonError::HistoryBusy { .. }) => {
+                let kept = back.end(arc, &claimed.task.id, &run_session, run, None, now_ms);
+                report.errors.extend(kept.err().map(|e| e.to_string()));
                 self.put_off(&run_session, &e, report);
                 self.release(arc, &claimed, report);
                 return false;
@@ -2521,7 +2523,7 @@ impl BackgroundScheduler {
         };
 
         let finished_ms = self.daemon.clock().now_ms();
-        let ended = (outcome_str == "completed" && waiting_on.is_none()).then(|| {
+        let held_ended = (outcome_str == "completed" && waiting_on.is_none()).then(|| {
             let rested = arc.get_side_effect(&format!("rest:{key}")).ok().flatten();
             let why = rested.and_then(|r| Some(r.receipt?["reason"].as_str()?.to_string()));
             why.unwrap_or_else(|| summary.clone())
@@ -2531,7 +2533,7 @@ impl BackgroundScheduler {
             &claimed.task.id,
             &run_session,
             run,
-            ended.as_deref(),
+            held_ended.as_deref(),
             finished_ms,
         );
         if waiting_on.is_some() {
@@ -4238,6 +4240,7 @@ mod tests {
                 machine_id: None,
                 peer_warnings: None,
                 cut_off_sessions: Vec::new(),
+                run_in: None,
             })
             .unwrap();
         let model = Arc::new(CountingModel(AtomicUsize::new(0)));
@@ -4273,6 +4276,60 @@ mod tests {
     }
 
     #[test]
+    fn a_returned_message_retries_after_a_busy_history_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("busy-return.ouro");
+        bundle(&root, false);
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+        let store = daemon.arc_store().unwrap();
+        let id = format!("{MOVED_ON}ab12");
+        let mut task = task_due(&id, clock.now_ms(), "once", None);
+        task.run_in = Some("cli".into());
+        store.create_scheduled_task(&task).unwrap();
+        store
+            .record_held(
+                "ab12",
+                ouro_sense_host::relay::HELD_BACK,
+                &json!({"sense": "imessage", "conversation_id": "chat-sam",
+                    "from": "cli", "text": "Which train?"}),
+                clock.now_ms(),
+            )
+            .unwrap();
+        let model = Arc::new(CountingModel(AtomicUsize::new(0)));
+        let scheduler = BackgroundScheduler::new(
+            Arc::clone(&daemon),
+            model.clone() as Arc<dyn ModelExecutor>,
+            SchedulerConfig::default(),
+        );
+
+        crate::TEST_FAIL_NEXT_HISTORY_READ_BUSY.with(|cell| cell.set(true));
+        let first = scheduler.tick();
+        assert!(first.tasks_ran.is_empty(), "{first:?}");
+        assert_eq!(model.0.load(Ordering::SeqCst), 0);
+        assert!(store.latest_habit_receipt(&id).unwrap().is_none());
+        assert!(
+            store
+                .held("ab12", ouro_sense_host::relay::HELD_END)
+                .unwrap()
+                .is_none()
+        );
+
+        let second = scheduler.tick();
+        assert!(second.errors.is_empty(), "{second:?}");
+        assert_eq!(second.tasks_ran, [id]);
+        assert_eq!(model.0.load(Ordering::SeqCst), 1);
+        let ended = store
+            .held("ab12", ouro_sense_host::relay::HELD_END)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended["outcome"], "dropped");
+        assert_eq!(ended["by"], "cli");
+        assert!(scheduler.tick().tasks_ran.is_empty());
+        assert_eq!(model.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn a_saved_scheduled_answer_waits_for_its_busy_history_and_then_completes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("busy-saved-answer.ouro");
@@ -4301,6 +4358,7 @@ mod tests {
                 machine_id: None,
                 peer_warnings: None,
                 cut_off_sessions: Vec::new(),
+                run_in: None,
             })
             .unwrap();
         let model = Arc::new(CountingModel(AtomicUsize::new(0)));
@@ -4432,6 +4490,7 @@ mod tests {
                 machine_id: None,
                 peer_warnings: None,
                 cut_off_sessions: Vec::new(),
+                run_in: None,
             })
             .unwrap();
         let model = Arc::new(CountingModel(AtomicUsize::new(0)));
@@ -4581,6 +4640,7 @@ mod tests {
                 machine_id: None,
                 peer_warnings: None,
                 cut_off_sessions: Vec::new(),
+                run_in: None,
             })
             .unwrap();
         let store_for_hook = store.clone();
@@ -4756,6 +4816,7 @@ mod tests {
             machine_id: None,
             peer_warnings: None,
             cut_off_sessions: Vec::new(),
+            run_in: None,
         }
     }
 
