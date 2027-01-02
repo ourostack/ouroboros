@@ -62,7 +62,7 @@ const AT_ONCE: usize = 4;
 /// 1 min: the agent on #6897, 2027-01-02, a guess
 const EVERY: u64 = MINUTE;
 /// Longest one call of `gh` may take.
-/// 10 min: the agent on #6897, 2027-01-02, five times the slowest one measured
+// 10 min: the agent on #6897 2027-01-02, five times the slowest one measured; guess
 const GH_LIMIT: Duration = Duration::from_secs(600);
 /// How much of a command's output is read to see whether it printed something new.
 /// 4 MB: the agent on #6897, 2027-01-02, a guess
@@ -390,6 +390,7 @@ fn output_of(path: &Path) -> (u64, String) {
         let from = file.metadata()?.len().saturating_sub(MOST_OUTPUT);
         file.seek(SeekFrom::Start(from))?;
         let mut bytes = Vec::new();
+        // unseen: only asked whether it has a new line, and no model reads it
         file.take(MOST_OUTPUT).read_to_end(&mut bytes)?;
         Ok((from, String::from_utf8_lossy(&bytes).into_owned()))
     };
