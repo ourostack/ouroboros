@@ -7175,6 +7175,42 @@ impl Daemon {
         }
     }
 
+    /// Keeps what a turn's context leaves out at `path`, and says whether it did.
+    fn save_left_out(&self, path: &Path, text: &str) -> bool {
+        let saved = room_left::save(path, text);
+        if let Err(e) = &saved {
+            let at = self.clock.now_ms();
+            self.sink.emit(
+                TelemetryEvent::new("daemon", "left_out_unsaved", Level::Warn, at)
+                    .attr("path", path.display().to_string())
+                    .attr("error", e.to_string()),
+            );
+        }
+        saved.is_ok()
+    }
+
+    /// Another turn of `session` can run before the yes, and leaves its own lines out.
+    fn left_out_pauses(&self, arc: &ArcStore, session: &str, outcome: &TurnOutcome) {
+        let TurnOutcome::AwaitingApproval(cp) = outcome else {
+            return;
+        };
+        let root = self.bundle().root();
+        // An approval that ended without an answer leaves its copy behind. The copies are read
+        // first, as a turn that pauses meanwhile saves its approval before its copy.
+        let mut over = room_left::all_paused(root);
+        if let Ok(waiting) = arc.list_approvals(None) {
+            over.retain(|copy| {
+                !waiting
+                    .iter()
+                    .any(|cp| *copy == room_left::paused(root, &cp.id))
+            });
+            over.iter()
+                .for_each(|copy| drop(std::fs::remove_file(copy)));
+        }
+        let text = std::fs::read_to_string(room_left::path(root, session));
+        self.save_left_out(&room_left::paused(root, &cp.id), &text.unwrap_or_default());
+    }
+
     /// The estimates for what a turn carries before the person's message. `context` is the now
     /// board's bytes and the rest of the turn's own.
     fn opening_parts(
@@ -8101,6 +8137,8 @@ impl Daemon {
                 .unwrap_or_default();
             let pieces = room_left::redacted(pieces, |text| self.redactor.redact(text));
             can_wait.push(&mut evidence, pieces);
+            let room = serde_json::json!({"room": friends_living::room_of(req)});
+            can_wait.read = format!("`mcp__friends__perceive {room}` reads them");
         }
         // What other copies sent from this chat, shown only here and never to a guest.
         let sessions = [req.session.as_str(), &self.canonical_session(&req.session)];
@@ -8261,7 +8299,6 @@ impl Daemon {
     /// friends' picture of the room this turn happened in, when the bundle runs a `friends` server.
     fn social_picture(&self, req: &TurnRequest, who: &who_wrote::Who) -> Option<Vec<Piece>> {
         let (result, asked_ms) = who.picture.as_ref()?;
-        let room = friends_living::room_of(req)?;
         let reply = req.reply_to.as_ref()?;
         let transport = req.transport.as_deref().unwrap_or(&reply.sense);
         let arc = self.arc_store().ok();
@@ -8269,7 +8306,7 @@ impl Daemon {
         let refused = arc
             .and_then(|arc| arc.last_refusal(transport, &reply.conversation_id).ok())
             .unwrap_or(Some(*asked_ms));
-        friends_living::picture(result, &room, refused, *asked_ms)
+        friends_living::picture(result, refused, *asked_ms)
     }
 
     /// Tells friends what the person said in a sense turn's room, one event for each message.
@@ -9730,6 +9767,11 @@ impl Daemon {
             }
             let hide = |text: &str| self.redactor.redact_elsewhere(text);
             can_wait.push_board(&mut evidence, room_left::redacted(lines, hide));
+            // Where somebody below Family reads too, this chat isn't sent to read every other.
+            if board.all_family {
+                can_wait.read = "`peek_session {}` gives them first".into();
+                can_wait.room = friends_living::room_of(req);
+            }
         }
         cancel.beat();
         preparation.next(Phase::Tools);
@@ -10021,8 +10063,8 @@ impl Daemon {
             // What they show however little room there is comes first, then the sends.
             let room = |least: f64| {
                 let least = nerves::opening::context_bytes(least);
-                can_wait.show(What::Sent..=What::Sent, now_ms, fits, whole + least);
-                let others = can_wait.bytes(whole, now_ms);
+                can_wait.show(What::Sent..=What::Sent, fits, whole + least);
+                let others = can_wait.bytes(whole);
                 cards_room(fixed + nerves::opening::context_tokens(others), scale)
             };
             let cards = desk.cards(&topic, &history, Some(&message), room, &self.redactor);
@@ -10033,11 +10075,19 @@ impl Daemon {
         }
         let whole = evidence.len() + after;
         // What the cards show whatever the room can be more than the sends left for it.
-        if !fits(can_wait.bytes(whole, now_ms)) {
+        if !fits(can_wait.bytes(whole)) {
             can_wait.hide();
         }
-        can_wait.show(What::Sent..=What::Backlog, now_ms, fits, whole);
-        let board_bytes = can_wait.apply(&mut evidence, before_cards, now_ms);
+        can_wait.show(What::Sent..=What::Promises, fits, whole);
+        let left_out = room_left::path(self.bundle().root(), &req.session);
+        let waiting_lines = room_left::kept(
+            &can_wait.left_out_of(&evidence),
+            &view.shown.audience(&req.session),
+        );
+        if !self.save_left_out(&left_out, &waiting_lines) {
+            can_wait.read.clear();
+        }
+        let board_bytes = can_wait.apply(&mut evidence, before_cards);
         push_line(&mut evidence, after_cards.trim_start_matches('\n'));
         let turn_evidence = evidence;
         let with_late_skills = |history: &[Message]| {
@@ -10473,6 +10523,7 @@ impl Daemon {
                 since.iter().any(|m| m.role == Role::Assistant),
             )
         });
+        self.left_out_pauses(&shared.arc, &req.session, &outcome);
         #[cfg(test)]
         run_test_before_final_history_save(&req.session);
         match self.save_history_cas(&req.session, &saved, history_gen.get(), told) {
@@ -11572,6 +11623,10 @@ impl Daemon {
         if let Some(key) = original_key.as_deref() {
             resume::restore_read_notes(&history, key, &cancel);
         }
+        let root = self.bundle().root();
+        let paused = room_left::paused(root, &answer.checkpoint_id);
+        let left_out = std::fs::read_to_string(&paused).unwrap_or_default();
+        self.save_left_out(&room_left::path(root, &req.session), &left_out);
         let resume = resume_turn_durable(
             &deps,
             &cfg,
@@ -11580,6 +11635,12 @@ impl Daemon {
             observer,
             Some(&mut commit_history),
         );
+        if resume.checkpoint_retired {
+            let _ = std::fs::remove_file(&paused);
+        }
+        if let Ok(outcome) = &resume.result {
+            self.left_out_pauses(&shared.arc, &req.session, outcome);
+        }
         #[cfg(test)]
         if resume.checkpoint_retired
             && matches!(

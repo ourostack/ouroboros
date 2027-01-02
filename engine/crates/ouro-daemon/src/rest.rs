@@ -400,7 +400,7 @@ impl Rest {
                 // In a group it is part of how to talk there.
                 let line = match req.group {
                     Some(_) => line.into(),
-                    None => Piece::waits(line, What::Alive, 1, "its own messages show it"),
+                    None => Piece::waits(line, What::Alive, 1),
                 };
                 can_wait.push(evidence, vec![line]);
             }

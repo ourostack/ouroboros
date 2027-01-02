@@ -25,6 +25,7 @@ use ouro_core::waiting::BESIDE;
 use ouro_mind::now::Piece;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use ouro_sense_host::identity::{GroupChat, Participant, group_chat};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -52,6 +53,27 @@ pub(crate) struct Shown {
     chats: BTreeSet<String>,
     /// What the limits that hold them back say.
     limits: BTreeSet<String>,
+}
+
+/// Whom a turn's words were put together for, kept with the ones it reads later.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Audience {
+    session: String,
+    who: BTreeSet<String>,
+    and_others: bool,
+    /// The chats held back from them.
+    held: BTreeSet<String>,
+}
+
+impl Audience {
+    /// Whether what this one may see may be shown to `now` too: nobody joined, and nobody asked for
+    /// more to be held back.
+    pub(crate) fn covers(&self, now: &Self) -> bool {
+        self.session == now.session
+            && now.who.is_subset(&self.who)
+            && (self.and_others || !now.and_others)
+            && now.held.is_subset(&self.held)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -436,6 +458,15 @@ impl Shown {
             }
         }
         pieces
+    }
+
+    pub(crate) fn audience(&self, session: &str) -> Audience {
+        Audience {
+            session: session.to_owned(),
+            who: self.readers.who.clone(),
+            and_others: self.readers.and_others,
+            held: self.chats.clone(),
+        }
     }
 
     /// What a turn that others than the owner read is told of all this.

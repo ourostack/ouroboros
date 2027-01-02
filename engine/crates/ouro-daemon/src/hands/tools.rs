@@ -41,6 +41,7 @@ use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::moments;
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part, told_by};
 use crate::proprioception::receipts;
+use crate::proprioception::room_left;
 use crate::proprioception::shown::{READ_BY, Shown};
 use crate::proprioception::steering::Steering;
 use crate::resume::Found as Before;
@@ -1555,7 +1556,18 @@ impl DaemonTools {
                 Ok(entry)
             })
             .collect::<Result<_, String>>()?;
-        let mut out = json!({"newest_first": entries});
+        let mut out = json!({});
+        let fields = ["session", "message", "since", "until", "on"];
+        if fields.iter().all(|field| blank_field(&input[*field]))
+            && let Some(text) = room_left::given_back(
+                &room_left::path(&self.bundle_root, &ctx.session_id),
+                &may.audience(&ctx.session_id),
+            )
+        {
+            // First, as a result cut short loses its end.
+            out["left_out_of_this_turn"] = json!(text);
+        }
+        out["newest_first"] = json!(entries);
         if let Some(said) = may.always_said() {
             out["kept_from"] = json!(said);
         }

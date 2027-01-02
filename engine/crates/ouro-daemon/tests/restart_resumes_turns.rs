@@ -3524,6 +3524,8 @@ fn a_turn_with_no_room_keeps_what_friends_says_cannot_wait_and_counts_the_rest()
         {"text": "; keeps bees", "waits": "about", "count": 1},
         {"text": "\nYou promised Sam the plan by noon."},
         {"text": "\nWho is where now: Sam is at the lake", "waits": "where", "count": 1},
+        {"text": "\n9 more promises: call now", "waits": "promises", "count": 9},
+        {"text": "\n79 more norms and 3 more impressions: call impressions", "waits": "norms", "count": 82},
     ]);
     let text = |waits: bool| -> String {
         let parts = parts.as_array().unwrap().iter();
@@ -3560,8 +3562,36 @@ fn a_turn_with_no_room_keeps_what_friends_says_cannot_wait_and_counts_the_rest()
     let seen = asked("m2", "and what about supper");
     assert!(seen.contains(&text(false)), "{seen}");
     assert!(!seen.contains("bees") && !seen.contains("lake"), "{seen}");
-    let count = "2 things about the people here, 1 person's whereabouts (`mcp__friends__perceive {\"room\":";
-    assert!(seen.contains(left) && seen.contains(count), "{seen}");
+    let count = "- not shown, for room: 2 things about the people here, 1 person's whereabouts, \
+                 82 more norms and impressions, 9 more promises, not due yet (for both, call impressions with \
+                 the person, or with room \"imessage:sam\"). `peek_session {}` gives them first.";
+    assert!(seen.contains(count), "{seen}");
+    let kept = || -> Vec<String> {
+        let files = std::fs::read_dir(root.join("state/left-out"))
+            .into_iter()
+            .flatten();
+        files
+            .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+            .collect()
+    };
+    let gone = [
+        "Sam (family): likes long walks; keeps bees",
+        "Who is where now: Sam is at the lake",
+        "9 more promises: call now",
+        "79 more norms and 3 more impressions: call impressions",
+    ];
+    let [lines] = &kept()[..] else {
+        panic!("one chat's lines");
+    };
+    // After whom they were for.
+    assert_eq!(lines.split_once('\n').unwrap().1, gone.join("\n"));
+
+    // The next turn has room again, so nothing stays behind from this one.
+    opening["scale"] = json!(1.0);
+    std::fs::write(&saved, opening.to_string()).unwrap();
+    let seen = asked("m3", "and breakfast");
+    assert!(seen.contains(&text(true)) && !seen.contains(left), "{seen}");
+    assert_eq!(kept(), [""; 0]);
     sense.shutdown();
     host.shutdown();
 }

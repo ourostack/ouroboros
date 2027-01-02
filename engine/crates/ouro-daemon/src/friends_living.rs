@@ -378,27 +378,24 @@ const NOT_QUOTED: &str = "(words left out: the model refused a turn here)";
 /// model `refused` a turn, so it still counts that message as owed and quotes it. Its words would
 /// have this turn refused too, and every one after it, so nothing owed from before then is quoted.
 /// Its pieces that can wait say so; a friends that doesn't say which gives one that can't.
-pub(crate) fn picture(
-    result: &Value,
-    room: &str,
-    refused: Option<u64>,
-    now_ms: u64,
-) -> Option<Vec<Piece>> {
+pub(crate) fn picture(result: &Value, refused: Option<u64>, now_ms: u64) -> Option<Vec<Piece>> {
     let text = result.get("text").and_then(Value::as_str)?.trim();
     if text.is_empty() {
         return None;
     }
-    let read = format!("`mcp__friends__perceive {}`", json!({ "room": room }));
     let parts = result["parts"].as_array().into_iter().flatten();
     let mut pieces: Vec<Piece> = parts
         .map(|part| {
             let text = part["text"].as_str().unwrap_or_default().to_string();
             let count = part["count"].as_u64().unwrap_or(1) as usize;
-            match part["waits"].as_str() {
-                Some("about") => Piece::waits(text, What::About, count, &read),
-                Some("where") => Piece::waits(text, What::Where, count, &read),
-                _ => text.into(),
-            }
+            let what = match part["waits"].as_str() {
+                Some("about") => What::About,
+                Some("where") => What::Where,
+                Some("norms") => What::Norms,
+                Some("promises") => What::Promises,
+                _ => return text.into(),
+            };
+            Piece::waits(text, what, count)
         })
         .collect();
     if pieces.iter().map(|p| p.text.as_str()).collect::<String>() != text {
@@ -425,6 +422,7 @@ pub(crate) fn picture(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use ouro_mind::now::Waits;
     use ouro_sense_host::identity::GroupChat;
     use ouro_sense_host::runner::ReplyTo;
 
@@ -827,7 +825,7 @@ mod tests {
     }
 
     fn shown(seen: &Value, refused: Option<u64>) -> Option<String> {
-        let pieces = picture(seen, "imessage:club", refused, NOW)?;
+        let pieces = picture(seen, refused, NOW)?;
         Some(pieces.into_iter().map(|p| p.text).collect())
     }
 
@@ -854,15 +852,19 @@ mod tests {
             ],
             "now": { "owed": [{ "quote": "SECRET?", "ageSeconds": 300 }] },
         });
-        let of = |seen: &Value| picture(seen, "imessage:club", Some(NOW), NOW).unwrap();
+        let of = |seen: &Value| picture(seen, Some(NOW), NOW).unwrap();
         let waits: Vec<_> = of(&seen)
             .into_iter()
             .filter(|p| p.waits.is_some())
             .collect();
-        let read = r#"`mcp__friends__perceive {"room":"imessage:club"}`"#;
-        let tea = Piece::waits(": likes tea".into(), What::About, 1, read);
+        let tea = Piece::waits(": likes tea".into(), What::About, 1);
         assert_eq!(waits, [tea]);
         assert!(!of(&seen).iter().any(|p| p.text.contains("SECRET")));
+        for (word, what) in [("norms", What::Norms), ("promises", What::Promises)] {
+            seen["parts"][2]["waits"] = json!(word);
+            let kinds: Vec<_> = of(&seen).iter().filter_map(|p| p.waits).collect();
+            assert_eq!(kinds, [Waits { what, count: 1 }]);
+        }
         // A kind this engine doesn't know stays, and so does a text that its parts don't make up.
         seen["parts"][2]["waits"] = json!("weather");
         assert!(of(&seen).iter().all(|p| p.waits.is_none()));
