@@ -1372,7 +1372,14 @@ impl ArcStore {
     /// Cancels as [`Self::cancel_scheduled_task`] does, and returns the task as it was just before
     /// too: one that was `active` then can no longer be claimed.
     pub fn cancel_scheduled_task_from(&self, id: &str) -> Result<(ScheduledTask, ScheduledTask)> {
-        self.transaction(|tx| cancel_task(tx, id))
+        self.transaction(|tx| tx.cancel_scheduled_task_from(id))
+    }
+}
+
+impl crate::store::Tx<'_> {
+    /// Cancels within the caller's transaction, after any authority checks.
+    pub fn cancel_scheduled_task_from(&self, id: &str) -> Result<(ScheduledTask, ScheduledTask)> {
+        cancel_task(self, id)
     }
 }
 

@@ -45,6 +45,14 @@ impl Drop for Review {
     }
 }
 
+pub(super) fn review_token(arc: &ArcStore, task: &str) -> Option<String> {
+    REVIEWS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&super::monitors::turn_key(arc, task))
+        .cloned()
+}
+
 pub(crate) fn is_question(key: &str) -> bool {
     key.strip_prefix("scheduled:")
         .is_some_and(|s| s.starts_with(PREFIX))
@@ -85,7 +93,10 @@ pub(super) fn changes(
     now_ms: Option<u64>,
 ) -> Result<Vec<(&'static str, String)>, String> {
     for key in ["pause_reason", "pause_until", "review_at"] {
-        if input.get(key).is_some_and(|v| !v.is_string()) {
+        if input
+            .get(key)
+            .is_some_and(|v| !v.is_string() && !v.is_null())
+        {
             return Err(format!("`{key}` must be a string"));
         }
     }

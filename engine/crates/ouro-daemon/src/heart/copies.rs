@@ -1742,6 +1742,8 @@ impl Copies {
         for r in &mut receipts {
             r.summary.clear();
         }
+        // A saved pause saying its review was queued must precede the task snapshot that proves it.
+        let command_watches = self.watches_to_tell().map_err(err)?;
         let mut tasks = store.list_scheduled_tasks().map_err(err)?;
         let mut handed = HashMap::new();
         for task in tasks.iter().filter(|t| t.enabled && t.one_shot) {
@@ -1824,7 +1826,6 @@ impl Copies {
             &tasks,
             store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
         );
-        let command_watches = self.watches_to_tell().map_err(err)?;
         // A watch or a handed-off job is told of only by its own machine.
         let owned = crate::heart::hand_off::owned(store, &tasks).map_err(err)?;
         tasks.retain(|t| {
@@ -2646,6 +2647,12 @@ impl Copies {
                 .collect::<Vec<_>>()
         };
         up.flat_map(on).collect()
+    }
+
+    pub(crate) fn watch_pause(&self, id: &str) -> Option<Value> {
+        self.watching()
+            .into_iter()
+            .find_map(|(_, watch)| (watch.id == id && watch.paused).then_some(watch.pause))
     }
 
     /// The repositories of the desks that Desk's work starter serves where the other copies run.

@@ -630,6 +630,18 @@ impl View<'_> {
         let mut there = self.copies.map(Copies::watching).unwrap_or_default();
         there.retain(|(on, w)| {
             if w.paused {
+                if let (Some(group), Some(reason), Some(since)) = (
+                    w.pause["group"].as_str(),
+                    w.pause["pause_reason"].as_str(),
+                    w.pause["paused_at_utc"].as_str(),
+                ) {
+                    board.watch_pauses.push(ouro_mind::now::PausedWatch {
+                        id: w.id.clone(),
+                        group: group.into(),
+                        reason: reason.into(),
+                        since: since.into(),
+                    });
+                }
                 board
                     .paused_watches
                     .push((w.id.clone(), place(on, &w.what)));
@@ -648,6 +660,18 @@ impl View<'_> {
             }
             self.is_live(t, watch, paused, now_ms) && !besides(t)
         });
+        for (id, _) in &board.paused_watches {
+            if let Some(watch) = watches.get(id)
+                && let Some(stop) = crate::heart::watch_pause::of(self.arc, watch)?
+            {
+                board.watch_pauses.push(ouro_mind::now::PausedWatch {
+                    id: id.clone(),
+                    group: stop.id,
+                    reason: ouro_core::redact::hide_link_keys(&stop.reason),
+                    since: ouro_arc::format_iso8601_utc(stop.since_ms),
+                });
+            }
+        }
         if open.ids.is_empty() {
             return Ok(BTreeSet::new());
         }
