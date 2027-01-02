@@ -1265,6 +1265,7 @@ dependencies = [
  "ouro-arc",
  "ouro-core",
  "ouro-daemon",
+ "ouro-hands",
  "ouro-mcp",
  "ouro-mind",
  "ouro-providers",

@@ -52,6 +52,7 @@ mod passing_reds;
 #[path = "../../../test-support/patience.rs"]
 mod patience;
 mod peer_board_cli;
+mod plugin_cli;
 mod previous;
 pub mod printing;
 mod push_line_check;
@@ -1332,6 +1333,86 @@ const COMMANDS: &[Command] = &[
             "agent_not_well",
         ],
         example: "ouro-v2 mcp doctor --agent me",
+    },
+    Command {
+        name: "plugin install",
+        aliases: &[],
+        summary: "Give the agent a plugin's skills and hooks from a git repository, pinned to the commit it has now, or one of Desk's own plugins by its name. It works from the agent's next turn",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "source",
+            description: "github:<owner>/<repository>[:<folder>], an address or folder git can fetch from, or the name of a plugin in ourostack/desk",
+            required: true,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt(
+                "version",
+                "The branch, tag or whole commit to install (default: the repository's newest)",
+            ),
+        ],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "runs_on_v1",
+            "plugin_source_invalid",
+            "plugin_fetch_failed",
+            "plugin_invalid",
+            "plugin_already_installed",
+            "plugin_lock_unreadable",
+            "plugin_install_failed",
+            "agent_json_unwritable",
+            "no_home",
+        ],
+        example: "ouro-v2 plugin install github:ourostack/desk:plugins/people-skills --agent me",
+    },
+    Command {
+        name: "plugin list",
+        aliases: &[],
+        summary: "Show the agent's plugins, where each is from, and why one isn't in use",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[BUNDLE, AGENT],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "runs_on_v1",
+            "plugin_lock_unreadable",
+        ],
+        example: "ouro-v2 plugin list --agent me",
+    },
+    Command {
+        name: "plugin remove",
+        aliases: &[],
+        summary: "Take a plugin away from the agent, from its next turn. Files of it that somebody changed are left where they are",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "plugin",
+            description: "The plugin's name, as `ouro-v2 plugin list` shows it",
+            required: true,
+            rest: false,
+            listed_by: Some("plugin list"),
+        }],
+        flags: &[BUNDLE, AGENT],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "runs_on_v1",
+            "plugin_not_installed",
+            "plugin_lock_unreadable",
+            "plugin_remove_failed",
+            "agent_json_unwritable",
+        ],
+        example: "ouro-v2 plugin remove people-skills --agent me",
     },
     Command {
         name: "friction add",
@@ -8032,6 +8113,9 @@ fn execute_for_bundle(
         "mcp updates" => mcp_cli::updates(p, &daemon, &agent),
         "mcp call" => mcp_cli::call(p, &daemon),
         "mcp doctor" => mcp_doctor::run(p, &daemon, &agent),
+        plugin_cli::INSTALL | plugin_cli::LIST | plugin_cli::REMOVE => {
+            plugin_cli::run(p, &daemon, &agent)
+        }
         "friction add" => memory_cli::friction_add(p, &daemon, &agent),
         "backup" => backup_cli::backup(p, &daemon, &agent)?,
         "backup list" => backup_cli::list(p, &daemon, &agent),

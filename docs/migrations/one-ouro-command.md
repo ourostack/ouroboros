@@ -21,6 +21,7 @@ Each command is in one row, and the row says one of these:
 | `auth`, `models`, `senses`, `connect-messages`, `flight`, `peer-board` | In ouro-v2 | |
 | `mcp-serve`, `acp-serve`, `mcp list`, `mcp call`, `mcp updates` | In ouro-v2 | |
 | `mcp doctor`, `mcp canary` | In ouro-v2 | One command. `mcp canary` also fails when a sense isn't running. `--socket`, which names v1's daemon, goes with v1. |
+| `plugin install`, `plugin list`, `plugin remove` | In ouro-v2 | For one agent: ouro-v2 keeps no copies for the whole machine. |
 | `backup`, `backup list`, `backup verify`, `bundle inspect`, `db compact`, `ax usage`, `friction add` | In ouro-v2 | |
 | `update`, `rollback`, `undo-later`, `undo-later keep` | In ouro-v2 | |
 | `help` | In ouro-v2 | Each program lists its own commands. The Node program's list goes with it. |
@@ -40,7 +41,7 @@ Each command is in one row, and the row says one of these:
 | `logs`, `logs prune` | Becomes `doctor` | Doctor says what is wrong. On a Mac the daemon's own output is in `state/daemon.log` in the agent's folder. |
 | `a2a serve`, `voice status` | Becomes `senses` | ouro-v2 runs a program of its own for each sense. |
 | `poke` | Becomes `run-turn` | ouro-v2 runs its own habits, so nothing outside wakes one. Send the agent a message instead. |
-| `ax`, `bundle`, `db`, `friction`, `memory`, `mcp` | Becomes `help` | Alone, these words list the commands under them. |
+| `ax`, `bundle`, `db`, `friction`, `memory`, `mcp`, `plugin` | Becomes `help` | Alone, these words list the commands under them. |
 
 ## Still to build in the Rust program
 
@@ -53,7 +54,6 @@ Each command is in one row, and the row says one of these:
 | `repair` | To build | `doctor --fix` mends what needs no person. What is missing is the guided part: the vault and the provider's sign-in. |
 | `setup`, `hook` | To build | Connects Claude Code or Codex. `hook` only has to keep answering settings written while the agent was on v1; it does nothing for an agent on ouro-v2. |
 | `bluebubbles`, `bluebubbles host`, `bluebubbles host install`, `bluebubbles host status`, `bluebubbles host repair`, `bluebubbles host remove`, `bluebubbles host collect` | To build | They keep the BlueBubbles app running on the Mac, which ouro-v2's iMessage sense needs too. |
-| `plugin`, `plugin install`, `plugin list`, `plugin remove` | To build | |
 | `vault`, `vault status`, `vault unlock`, `vault create`, `vault recover`, `vault replace`, `vault escrow`, `vault share` | To build | ouro-v2 already opens the agent's vault itself. What is missing is the commands. |
 | `vault config`, `vault config set`, `vault config status`, `vault item`, `vault item list`, `vault item set`, `vault item get`, `vault item status` | To build | |
 | `friend`, `friend list`, `friend show`, `friend create`, `friend update`, `friend link`, `friend unlink`, `friend merge`, `friend dedupe`, `link` | To build | `link` is the older word for `friend link`. |

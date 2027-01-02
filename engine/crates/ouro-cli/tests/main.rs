@@ -28,6 +28,7 @@ mod mcp_cli;
 mod mcp_doctor;
 mod memory_cli;
 mod no_roster;
+mod plugin_cli;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod process_files;
 mod relative_bundle;

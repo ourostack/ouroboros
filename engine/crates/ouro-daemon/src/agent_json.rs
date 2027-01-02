@@ -119,6 +119,52 @@ pub fn enable_sense(
     Ok(true)
 }
 
+/// Adds `name` to the plugins of Desk's repository that the `agent.json` of the bundle at `root`
+/// names, or takes it out; whether that changed the file. Taking one out also takes out the entry
+/// v1 wrote for it, which has the name as its `id`.
+pub fn name_plugin(root: &Path, name: &str, wanted: bool) -> Result<bool, String> {
+    let path = root.join("agent.json");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let new = with_plugin(&text, name, wanted)?;
+    if new == text {
+        return Ok(false);
+    }
+    crate::models::write_atomically(&path, &new)?;
+    Ok(true)
+}
+
+fn with_plugin(text: &str, name: &str, wanted: bool) -> Result<String, String> {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let bom = &text[..text.len() - body.len()];
+    let root: Value =
+        serde_json::from_str(body).map_err(|e| format!("agent.json is not valid JSON: {e}"))?;
+    if !root.is_object() {
+        return Err("agent.json must hold a JSON object".into());
+    }
+    let now = match &root["plugins"] {
+        Value::Null => Vec::new(),
+        Value::Array(all) => all.clone(),
+        _ => return Err("`plugins` in agent.json is not a list".into()),
+    };
+    let mut new = now.clone();
+    if !wanted {
+        new.retain(|entry| entry != name && entry["id"] != name);
+    } else if !now.iter().any(|entry| entry == name) {
+        new.push(name.into());
+    }
+    if new == now {
+        return Ok(text.to_string());
+    }
+    let list = Value::Array(new).to_string();
+    let top = body.find('{').unwrap_or_default();
+    let edited = match member(body, top, "plugins") {
+        Some(at) => replace(body, at, &list),
+        None => insert(body, top, &format!("\"plugins\": {list}")),
+    };
+    Ok(format!("{bom}{edited}"))
+}
+
 /// Turns `sync` on with `origin` in the `agent.json` of the bundle at `root`, and names `branch` as
 /// the one it syncs when the file names none. Whether that changed the file: a change is pushed to
 /// every other copy of the agent.
@@ -284,6 +330,19 @@ fn member(text: &str, object: usize, key: &str) -> Option<Range<usize>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugin_is_named_or_taken_out_and_the_rest_of_the_file_stays() {
+        let with = |text: &str, wanted| with_plugin(text, "wit", wanted).unwrap();
+        let none = "{\n  \"version\": 2,\n  \"b\": [ 1 ]\n}\n";
+        let named = "{\n  \"plugins\": [\"wit\"],\n  \"version\": 2,\n  \"b\": [ 1 ]\n}\n";
+        assert_eq!(with(none, true), named);
+        assert_eq!(with(named, true), named);
+        assert_eq!(with(none, false), none);
+        let v1 = r#"{"plugins": [{"id": "wit", "enabled": true}, {"id": "b"}, "c"], "z": 1}"#;
+        assert_eq!(with(v1, false), r#"{"plugins": [{"id":"b"},"c"], "z": 1}"#);
+        assert!(with_plugin(r#"{"plugins": {}}"#, "wit", true).is_err());
+    }
 
     #[test]
     fn sync_goes_on_and_the_rest_of_the_file_stays() {
