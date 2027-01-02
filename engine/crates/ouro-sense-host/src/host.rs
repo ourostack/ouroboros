@@ -6226,6 +6226,10 @@ impl Host {
                 reason,
                 already_sent,
             } => {
+                let elsewhere = self.answered_elsewhere(ctx.job);
+                if elsewhere == Say::Wait {
+                    return false;
+                }
                 let store = &self.inner.store;
                 let key = ctx.origin.key.clone();
                 let now = self.now();
@@ -6266,7 +6270,7 @@ impl Host {
                     !(already_sent || split || decided || overheard || ctx.job.tells_refused())
                         && stream_id.is_none()
                         && !["a2a", "voice"].contains(&ctx.job.sense_id.as_str())
-                        && self.answered_elsewhere(ctx.job) == Say::Act;
+                        && elsewhere == Say::Act;
                 let tell = tells.then(|| self.tell_refused(ctx, &reason)).transpose();
                 let tell = tell.unwrap_or_else(|e| {
                     self.alert("refusal_not_told", &key, &e);
@@ -6462,7 +6466,11 @@ impl Host {
                 // One that fails is tried again like any message, and no yes counts until it's out.
                 let mut all_settled = true;
                 for part in &before {
+                    let sent = ctx.sent;
                     all_settled &= self.deliver(ctx, OutboundKind::Message, None, part, None);
+                    if ctx.sent == sent {
+                        return false;
+                    }
                 }
                 let delivered = self.deliver_approval(
                     ctx,
