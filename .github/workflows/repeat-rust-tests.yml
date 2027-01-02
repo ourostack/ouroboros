@@ -1,0 +1,72 @@
+name: repeat-rust-tests
+
+# Runs the Rust tests a pull request adds or edits many times at once, because most that later fail by chance pass alone (#5727).
+# Nothing requires it, so the merge never waits for it: when one fails, a comment tells the author.
+
+on:
+  pull_request:
+    paths:
+      - "engine/**/*.rs"
+
+permissions:
+  contents: read
+
+# A newer commit stops its pull request's older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# A stalled checkout is tried again; coverage.yml says why these numbers.
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 30
+
+jobs:
+  repeat:
+    name: new and edited Rust tests, many times
+    # These start at once. The engine's required tests wait in line for ubuntu-latest, and this would make that line longer.
+    runs-on: ubuntu-24.04-arm
+    # 45: Claude 2027-01-02, #5727. It compiles the changed crates from nothing, then starts runs for 4 minutes; judgment.
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    outputs:
+      failed: ${{ steps.repeat.outputs.failed }}
+    steps:
+      # The pull request merged into its base, and that base.
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+
+      - name: Install pinned toolchain
+        working-directory: engine
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # Tests of what an agent on Linux sees of a phone's photos and videos skip without it.
+      - name: Install ffmpeg
+        run: engine/tools/ci-install-ffmpeg.sh
+
+      - name: Run them
+        id: repeat
+        run: python3 -u engine/tools/repeat_tests.py --base HEAD^1
+
+  # On its own, so that the pull request's code never runs with leave to write. A fork's run can't get that leave.
+  tell:
+    name: tell the author which Rust tests fail by chance
+    needs: repeat
+    if: failure() && needs.repeat.outputs.failed && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 3
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAILED: ${{ needs.repeat.outputs.failed }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh pr comment "${{ github.event.pull_request.number }}" -R "$GITHUB_REPOSITORY" --body "**New or edited Rust tests here fail by chance on a busy machine:** \`$FAILED\`
+
+          [The run]($RUN), on $COMMIT, shows how. Most often such a test waits for a sign and then checks something that comes true just after it: wait for what you check. If the test is right, the program has the fault. Try a repair with \`python3 engine/tools/repeat_tests.py $FAILED\`. This doesn't hold up the merge, but the test will fail for somebody else."

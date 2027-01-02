@@ -1750,6 +1750,8 @@ fn a_hand_off_outlasts_a_pause_however_often_the_sense_reconnects() {
         let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
         assert!(client.wait_connected(T));
         wait_for("the hand-off to be held again", || booked() > before);
+        // Its turn ends after that, and a sense that comes back sooner leaves it to that turn.
+        assert!(rig.host.wait_idle(T));
         client.shutdown();
         assert!(rec.texts().is_empty());
     }
