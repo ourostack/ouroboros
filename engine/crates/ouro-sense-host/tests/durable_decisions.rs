@@ -2602,7 +2602,13 @@ impl Copies for UnreadableAfterAdmission {
 
 #[test]
 fn an_unreadable_decision_during_refusal_or_approval_delivery_stays_pending() {
-    for (approval, text) in [(false, "ship v7"), (true, "ship v7"), (false, "/pause")] {
+    for (approval, text, after) in [
+        (false, "ship v7", 0),
+        (false, "ship v7", 1),
+        (true, "ship v7", 1),
+        (false, "/pause", 0),
+        (false, "/pause", 1),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::new(START_MS));
         let store = ArcStore::open_bundle(dir.path()).unwrap();
@@ -2641,7 +2647,7 @@ fn an_unreadable_decision_during_refusal_or_approval_delivery_stays_pending() {
         rig.host.set_copies(Arc::new(UnreadableAfterAdmission {
             store,
             checks: AtomicUsize::new(0),
-            after: usize::from(approval),
+            after,
         }));
         let (client, rec) = connected_imessage(&rig);
         client.send_inbound(&imessage_dm("m1", text)).unwrap();
