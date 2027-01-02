@@ -332,16 +332,35 @@ def live_request(body, model):
     ])
 
 
+def bare(text):
+    """Its words alone: the iMessage sense takes the markup out of what the model wrote."""
+    return " ".join(re.findall(r"\w+", text.lower()))
+
+
 def first_words(responses):
-    """The lines a slow turn is asked for while they wait: the engine delivers what follows MORE:
-    (waiting.rs), and the answer still comes. They aren't answers, so they aren't graded."""
+    """The lines a slow turn is asked for while they wait, written out or sent as a message: the
+    engine delivers what follows MORE: (waiting.rs), and the answer still comes. They are listed
+    for reading, and not graded as answers."""
     lines = set()
     for raw in responses:
-        said = "".join((choice.get("delta", {}).get("content") or "")
-                       for line in raw.splitlines() if line.startswith("data: {")
-                       for choice in json.loads(line[6:]).get("choices", [])).strip()
-        if said[:5].upper() == "MORE:":
-            lines.add(said[5:].strip())
+        said, sent = "", {}
+        for line in raw.splitlines():
+            if not line.startswith("data: {"):
+                continue
+            for choice in json.loads(line[6:]).get("choices", []):
+                delta = choice.get("delta") or {}
+                said += delta.get("content") or ""
+                for call in delta.get("tool_calls") or []:
+                    arguments = (call.get("function") or {}).get("arguments") or ""
+                    index = call.get("index", 0)
+                    sent[index] = sent.get(index, "") + arguments
+        texts = [said]
+        for arguments in sent.values():
+            try:
+                texts.append(str(json.loads(arguments).get("text", "")))
+            except (ValueError, AttributeError):
+                continue
+        lines |= {bare(text.strip()[5:]) for text in texts if text.strip()[:5].upper() == "MORE:"}
     return lines
 
 
@@ -514,10 +533,11 @@ def play(name, mode, messages, ctx, target):
         events, send_errors = delivered_events(bubbles, calls)
         errors.extend(send_errors)
         early = first_words(world.model.responses)
-        first = [event for event in events if event[1].strip() in early]
+        first = [event for event in events if bare(event[1]) in early]
         events = [event for event in events if event not in first]
         result.update(
-            events=events, first_words=first, deliveries=bubbles, transport_calls=calls, errors=list(errors),
+            events=events, first_words=first, deliveries=bubbles, transport_calls=calls,
+            errors=list(errors),
             receipts=delivery_receipts(world),
             requests=[request.body for request in world.model.requests],
             limit_seconds=world.model.limit_seconds,
@@ -589,13 +609,13 @@ def main():
     for note in skipped:
         print(f"Skipped: {note}\n")
     print("| case | model | ok | misses | errors | replayed after a rate limit | "
-          "second message got its own turn | reasons |")
-    print("|---|---|---:|---:|---:|---:|---:|---|")
+          "second message got its own turn | first words | reasons |")
+    print("|---|---|---:|---:|---:|---:|---:|---:|---|")
     results = []
     refused = False
     for target in models or [None]:
         for name, (mode, messages) in chosen.items():
-            counts, replayed, own_turns = Counter(), 0, 0
+            counts, replayed, own_turns, first = Counter(), 0, 0, 0
             for _ in range(args.rounds):
                 result, broken = play_through_limits(
                     lambda: play(name, mode, messages, ctx, target), patience)
@@ -603,13 +623,14 @@ def main():
                 results.extend(broken + [result])
                 counts[result["verdict"]] += 1
                 own_turns += result["own_turn"]
+                first += bool(result["first_words"])
                 (args.output / "results.json").write_text(json.dumps(results, indent=2))
                 if any(error.startswith("provider") for error in result["errors"]):
                     refused = True
                     break
             ok, errors = counts.pop("ok", 0), counts.pop("ERROR", 0)
             print(f"| {name} | {target.model if target else 'stand-in'} | {ok} | "
-                  f"{sum(counts.values())} | {errors} | {replayed} | {own_turns} | {dict(counts)} |",
+                  f"{sum(counts.values())} | {errors} | {replayed} | {own_turns} | {first} | {dict(counts)} |",
                   flush=True)
             if refused:
                 break
@@ -622,11 +643,13 @@ def main():
                    f"`{result['delivered']}`)" if result.get("replayed") else "")
         print(f"{index}. {result['case']}, {result['model']}: `{result['verdict']}`{dropped}; "
               f"destinations `{[event[0] for event in result['events']]}`; "
-              f"first words `{result['first_words']}`; receipts `{result['receipts']}`; errors `{result['errors']}`.")
+              f"first words `{result['first_words']}`; "
+              f"receipts `{result['receipts']}`; errors `{result['errors']}`.")
     print("\nRead results.json for every actual message and original model request. "
           "A model miss does not fail this workflow; errors leave acceptance unverified. "
           "Live calls offer only the released send_message and rest schemas. "
           "Controls and shared-cause cases check destination and count, not what an answer says. "
+          "First words are counted apart: read them for an answer in the wrong place. "
           "Telegram is not exercised.")
     return int(bool(catalog_errors) or any(
         result["errors"] for result in results if not result.get("replayed")))
