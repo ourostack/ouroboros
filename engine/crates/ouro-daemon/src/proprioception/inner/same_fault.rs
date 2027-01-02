@@ -824,6 +824,19 @@ mod tests {
     }
 
     #[test]
+    fn a_diagnosis_still_stands_once_its_report_is_joined_to_another() {
+        let w = world();
+        let first = w.report("the editor froze", 1);
+        let second = w.report(SLOW, 2);
+        assert_eq!(w.beat(), 1);
+        let root = w.daemon.bundle().root().to_path_buf();
+        friction::join(&root, "here", &second, &first, w.clock.now_ms()).unwrap();
+        assert_eq!(w.saved(&first)["occurrences"], 3);
+        w.judge(None);
+        assert_eq!(w.beat(), 0);
+    }
+
+    #[test]
     fn a_stop_during_the_comparison_settles_nothing() {
         let w = world();
         w.report(SLOW, 2);

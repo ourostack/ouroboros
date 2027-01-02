@@ -1741,12 +1741,19 @@ mod tests {
         assert_eq!(joined["joined"], true, "{joined}");
         assert_eq!(joined["offer"], first["offer"]);
         assert_eq!(joined["occurrences"], 2);
+        // Nor what those words count on now.
+        let mixed = call(
+            "cli:mixed",
+            report("mcp:desk", "task_update hangs for minutes"),
+        );
+        assert_eq!(mixed["fingerprint"], second["fingerprint"]);
+        assert!(mixed["occurrences"].is_null(), "{mixed}");
         let again = call(
             "cli:one",
             report("mcp:desk", "task_update hangs for minutes"),
         );
         assert_eq!(again["fingerprint"], first["fingerprint"], "{again}");
-        assert_eq!(again["occurrences"], 3);
+        assert_eq!(again["occurrences"], 4);
         assert!(again["already_open"].is_null());
         assert!(board("cli:one", true).contains("3 problem reports ("));
     }

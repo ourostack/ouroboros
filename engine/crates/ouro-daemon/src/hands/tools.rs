@@ -3077,6 +3077,10 @@ impl DaemonTools {
     }
 
     fn friction_receipt(&self, mut result: Value) -> String {
+        let joined = result
+            .as_object_mut()
+            .and_then(|fields| fields.remove("joined_reports"))
+            .unwrap_or_default();
         if result["issue"]["url"].is_string() {
             if let Some(fields) = result.as_object_mut() {
                 fields.remove("issue_url");
@@ -3090,7 +3094,13 @@ impl DaemonTools {
             && let Some(fp) = result["fingerprint"].as_str()
             && let Some(since) = result["open_since_ms"].as_u64()
         {
-            match crate::proprioception::inner::fix::friction_repair(store, fp, since) {
+            let found = std::iter::once((fp, since))
+                .chain(crate::nerves::friction::joined(&joined))
+                .find_map(|(fp, since)| {
+                    crate::proprioception::inner::fix::friction_repair(store, fp, since).transpose()
+                })
+                .transpose();
+            match found {
                 Ok(Some(action)) => result["diagnosis"] = json!(action),
                 Ok(None) => {}
                 Err(_) => {

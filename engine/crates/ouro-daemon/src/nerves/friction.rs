@@ -55,6 +55,9 @@ pub(crate) fn canonical_fingerprint(
         if !trimmed.is_empty() && trimmed == raw.to_ascii_lowercase() && raw.len() <= 56 {
             return trimmed;
         }
+        if is_shortened(raw) {
+            return raw.to_owned();
+        }
         let hash = Sha256::digest(raw.as_bytes());
         let suffix: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
         if trimmed.is_empty() {
@@ -71,6 +74,19 @@ pub(crate) fn canonical_fingerprint(
     let digest = Sha256::digest(format!("{norm_component}\0{norm_symptom}").as_bytes());
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     format!("fp-{hex}")
+}
+
+/// Whether `name` is one [`canonical_fingerprint`] shortened, so that it still names its record.
+fn is_shortened(name: &str) -> bool {
+    let clean =
+        |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_' | b'.');
+    let hex = |c: u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
+    name.len() <= 56 + 9
+        && !name.starts_with(['-', '_', '.'])
+        && name.bytes().all(clean)
+        && name
+            .rsplit_once('-')
+            .is_some_and(|(_, hash)| hash.len() == 8 && hash.bytes().all(hex))
 }
 
 fn friction_dir(bundle_root: &Path) -> PathBuf {
@@ -190,6 +206,9 @@ fn receipt(entry: &Value, machine: Option<&str>) -> Value {
         result["open_since_ms"] = entry["reopened_ms"]
             .as_u64()
             .map_or_else(|| entry["first_seen_ms"].clone(), Value::from);
+        if entry["joined"].is_array() {
+            result["joined_reports"] = entry["joined"].clone();
+        }
     }
     if let Some(owner) = accepted_by(entry) {
         result["ownership"] = json!("accepted");
@@ -263,6 +282,7 @@ fn write_report(
         &report.component,
         &report.symptom,
     );
+    let own = fingerprint.clone();
     if session_id.is_some() {
         fingerprint = counted_on(bundle_root, fingerprint);
     }
@@ -344,6 +364,7 @@ fn write_report(
             existing.insert("previous_resolution".into(), previous);
             existing.remove("same_fault_as");
             existing.remove("same_as");
+            existing.remove("joined");
             existing.insert("reopened_ms".into(), json!(now_ms));
             existing.insert("previous_occurrences".into(), json!(occurrences - 1));
         }
@@ -375,6 +396,16 @@ fn write_report(
     }
     save()?;
     write_entry(&dir, &file_name, &entry)?;
+    if own != fingerprint && report.board.is_none() {
+        // The earlier report's name and count are for those who can join reports.
+        return Ok(json!({
+            "fingerprint": own,
+            "path": format!("desk/_friction/{own}.json"),
+            "receipt": "Recorded locally. No trusted board is available here.",
+            "recorded": true,
+            "deduplicated": true,
+        }));
+    }
     let mut out = receipt(&entry, report.board.as_ref().map(|b| b.machine.as_str()));
     out["recorded"] = json!(true);
     out["deduplicated"] = json!(deduplicated);
@@ -455,7 +486,12 @@ pub(crate) fn filings_due(root: &Path, machine: &str, now_ms: u64) -> Vec<Value>
         e["offer"]["machine"] == machine && next.is_some_and(|at| at <= now_ms)
     };
     let open = Backlog::scan(root).open;
-    let due = open.iter().filter(due);
+    // A join cut short leaves both open, with one offer. The report that counts both files it.
+    let counted = |e: &&Value| {
+        let mut others = open.iter().filter(|o| o["fingerprint"] != e["fingerprint"]);
+        !others.any(|other| joined_offer(other, offer_id(e)))
+    };
+    let due = open.iter().filter(due).filter(counted);
     due.filter_map(|e| Some(json!({"fingerprint":e["fingerprint"], "offer":offer_id(e)?})))
         .collect()
 }
@@ -558,8 +594,8 @@ fn counted_on(root: &Path, fingerprint: String) -> String {
 }
 
 /// The other open reports whose component `alike` takes for the same product, newest first, for
-/// whoever just made report `fingerprint` to see whether theirs is there. Left out are those
-/// another machine offered, which can't be joined from here.
+/// whoever just made report `fingerprint` to see whether theirs is there. Those another machine
+/// offered can't be joined from here, so they are only counted.
 pub(crate) fn others_open(
     root: &Path,
     machine: &str,
@@ -573,8 +609,10 @@ pub(crate) fn others_open(
             .as_str()
             .is_some_and(|fp| fp != fingerprint)
             && e["component"].as_str().is_some_and(&alike)
-            && offered_on(e, machine)
     });
+    let all = others.len();
+    others.retain(|e| offered_on(e, machine));
+    let elsewhere = all - others.len();
     others.sort_by_key(|e| std::cmp::Reverse(e["last_seen_ms"].as_u64()));
     let more = others.len().saturating_sub(SHOWN);
     let shown: Vec<Value> = others
@@ -594,14 +632,20 @@ pub(crate) fn others_open(
             one
         })
         .collect();
-    if shown.is_empty() {
+    if all == 0 {
         return Value::Null;
     }
     let mut out = json!({
         "reports": shown,
-        "if_yours_is_one": {"fingerprint": fingerprint, "same_as": "<its fingerprint>"},
         "read_rest": "desk/_friction/<fingerprint>.json",
     });
+    if all > elsewhere {
+        out["if_yours_is_one"] =
+            json!({"fingerprint": fingerprint, "same_as": "<its fingerprint>"});
+    }
+    if elsewhere > 0 {
+        out["on_other_machines"] = json!({"count": elsewhere, "note": "Offered there, so not listed and not joined from here. They are in desk/_friction/ too."});
+    }
     if more > 0 {
         out["not_shown"] = json!(more);
     }
@@ -609,6 +653,27 @@ pub(crate) fn others_open(
         out["note"] = json!("Some reports in desk/_friction/ could not be read.");
     }
     out
+}
+
+/// When this occurrence series of `entry` began.
+fn since(entry: &Value) -> u64 {
+    let began = entry["reopened_ms"].as_u64();
+    began
+        .or_else(|| entry["first_seen_ms"].as_u64())
+        .unwrap_or_default()
+}
+
+/// Whether the offer `id` belonged to a report that `entry` counts.
+fn joined_offer(entry: &Value, id: Option<&str>) -> bool {
+    let joined = entry["joined"].as_array().into_iter().flatten();
+    id.is_some() && joined.into_iter().any(|one| one["offer"].as_str() == id)
+}
+
+/// The fingerprint and start of each report counted on `entry` by a join: a diagnosis of one is a
+/// diagnosis of all.
+pub(crate) fn joined(reports: &Value) -> impl Iterator<Item = (&str, u64)> {
+    let reports = reports.as_array().into_iter().flatten();
+    reports.filter_map(|one| Some((one["fingerprint"].as_str()?, one["since_ms"].as_u64()?)))
 }
 
 fn issue_of(entry: &Value) -> Option<&str> {
@@ -671,11 +736,33 @@ pub(crate) fn join(
         }
     }
 
+    let before = old.clone();
     let count = |e: &Value, key: &str, none: u64| e[key].as_u64().unwrap_or(none);
-    let added = count(&new, "occurrences", 1)
+    let all = count(&new, "occurrences", 1)
         .saturating_sub(count(&new, "previous_occurrences", 0))
         .max(1);
-    old["occurrences"] = json!(count(&old, "occurrences", 1).saturating_add(added));
+    // A join that stopped between its two writes has counted some already.
+    let mut joined = old["joined"].as_array().cloned().unwrap_or_default();
+    let began = since(&new);
+    let mut counted = 0;
+    joined.retain(|one| {
+        let same = one["fingerprint"] == fingerprint && one["since_ms"] == began;
+        counted += if same {
+            count(one, "occurrences", 0)
+        } else {
+            0
+        };
+        !same
+    });
+    old["occurrences"] =
+        json!(count(&old, "occurrences", 1).saturating_add(all.saturating_sub(counted)));
+    joined.push(json!({"fingerprint": fingerprint, "since_ms": began, "occurrences": all, "offer": offer_id(&new)}));
+    for one in new["joined"].as_array().into_iter().flatten() {
+        if !joined.contains(one) {
+            joined.push(one.clone());
+        }
+    }
+    old["joined"] = json!(joined);
     if count(&new, "last_seen_ms", 0) >= count(&old, "last_seen_ms", 0) {
         for key in ["last_seen_ms", "last_session_id"] {
             old[key] = new[key].clone();
@@ -712,7 +799,11 @@ pub(crate) fn join(
         old["suggested_fix"] = new["suggested_fix"].clone();
     }
 
-    let mut other_issue = None;
+    let issue = |e: &Value| issue_of(e).map(str::to_owned);
+    let (new_issue, old_issue) = (issue(&new), issue(&old));
+    let confirmed = |e: &Value| e["offer"]["issue_url"].is_string();
+    // One looked up and found open goes before one that came back with a report and wasn't.
+    let takes_over = confirmed(&new) && !confirmed(&old);
     let mut other_owner = None;
     let offer = new
         .as_object_mut()
@@ -733,36 +824,50 @@ pub(crate) fn join(
                 Some(_) => {}
             }
         }
-        if let Some(url) = offer["issue_url"].as_str() {
-            match old["offer"]["issue_url"].as_str() {
-                None => {
-                    old["offer"]["issue_url"] = json!(url);
-                    old["offer"].as_object_mut().map(|o| o.remove("filing"));
-                    old.as_object_mut().map(|e| e.remove("linked_issue"));
-                }
-                Some(first) if first != url => other_issue = Some(url.to_owned()),
-                Some(_) => {}
-            }
+        if takes_over {
+            old["offer"]["issue_url"] = offer["issue_url"].clone();
+            old["offer"].as_object_mut().map(|o| o.remove("filing"));
         } else if offer["filing"].is_object()
-            && old["offer"]["issue_url"].is_null()
+            && !confirmed(&old)
             && old["offer"]["filing"].is_null()
         {
             old["offer"]["filing"] = offer["filing"].clone();
         }
     }
+    if takes_over {
+        old.as_object_mut().map(|e| e.remove("linked_issue"));
+    } else if old_issue.is_none()
+        && let Some(url) = &new_issue
+    {
+        old["linked_issue"] = json!(url);
+    }
+    if old["same_fault_as"].is_null() && new["same_fault_as"].is_string() {
+        old["same_fault_as"] = new["same_fault_as"].clone();
+    }
+    let kept = issue(&old);
+    let other_issue = [new_issue, old_issue]
+        .into_iter()
+        .flatten()
+        .find(|url| Some(url) != kept.as_ref());
     new["status"] = json!("drained");
     new["resolution"] = json!(format!("The same fault as `{earlier}`, and counted there."));
     new["resolved_ms"] = json!(now_ms);
     new["same_as"] = json!(earlier);
-    // In this order, so a stop in between counts it twice instead of losing it.
+    // In this order, so a stop in between loses nothing, and joining again finishes it.
     let dir = friction_dir(root);
-    write_entry(&dir, &format!("{earlier}.json"), &old)?;
-    write_entry(&dir, &format!("{fingerprint}.json"), &new)?;
+    let first = format!("{earlier}.json");
+    write_entry(&dir, &first, &old)?;
+    if let Err(why) = write_entry(&dir, &format!("{fingerprint}.json"), &new) {
+        return Err(match write_entry(&dir, &first, &before) {
+            Ok(()) => format!("{why}. Nothing changed."),
+            Err(_) => format!("{why}. Send the same join again to finish it."),
+        });
+    }
 
     let mut out = receipt(&old, Some(machine));
     out["joined"] = json!(true);
     if let Some(url) = other_issue {
-        out["other_issue"] = json!({"url": url, "note": "The joined report had this issue, so one fault now has two open to close as one."});
+        out["other_issue"] = json!({"url": url, "note": "One of the two reports had this issue, so one fault may have two to close as one."});
     }
     if let Some(owner) = other_owner {
         out["other_owner"] = json!({"session": owner, "note": "This session had accepted the joined report and isn't told."});
@@ -794,8 +899,13 @@ pub(crate) fn respond(
 ) -> Result<Value, String> {
     let _writer = writer(root)?;
     let backlog = Backlog::scan(root);
-    let mut matching = backlog.open.into_iter().filter(|e| offer_id(e) == Some(id));
-    let Some(mut entry) = matching.next() else {
+    let mut matching = backlog.open;
+    if matching.iter().any(|e| joined_offer(e, Some(id))) {
+        matching.retain(|e| joined_offer(e, Some(id)));
+    } else {
+        matching.retain(|e| offer_id(e) == Some(id));
+    }
+    let Some(mut entry) = matching.pop() else {
         if backlog.partial {
             return Err("Offer not found in the readable reports. Check desk/_friction/ for unreadable files.".into());
         }
@@ -803,7 +913,7 @@ pub(crate) fn respond(
             "No open offer with that id. Check the latest now board for a new offer.".into(),
         );
     };
-    if matching.next().is_some() {
+    if !matching.is_empty() {
         return Err(
             "More than one record has this offer. Check desk/_friction/ before accepting work."
                 .into(),
@@ -859,7 +969,10 @@ pub(crate) fn close(
     let dir = friction_dir(bundle_root);
     let mut closed = Vec::new();
     let mut missing = Vec::new();
-    for fp in fingerprints {
+    let mut joined = Vec::new();
+    for name in fingerprints {
+        // Whoever took a report may not know that it was joined to another since.
+        let fp = &counted_on(bundle_root, name.clone());
         let valid = !fp.is_empty()
             && !fp.starts_with('.')
             && fp
@@ -872,7 +985,7 @@ pub(crate) fn close(
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .filter(Value::is_object);
         let Some(mut entry) = entry else {
-            missing.push(fp.clone());
+            missing.push(name.clone());
             continue;
         };
         // A later closing for another reason doesn't undo that it was fixed.
@@ -886,15 +999,22 @@ pub(crate) fn close(
             entry["fixed_ms"] = json!(now_ms);
         }
         write_entry(&dir, &file_name, &entry)?;
-        closed.push(fp.clone());
+        closed.push(name.clone());
+        if fp != name {
+            joined.push(name.clone());
+        }
     }
     let backlog = Backlog::scan(bundle_root);
-    Ok(json!({
+    let mut out = json!({
         "closed": closed,
         "status": status,
         "missing": missing,
         "backlog": backlog.summary(),
-    }))
+    });
+    if !joined.is_empty() {
+        out["closed_with_the_report_they_count_on"] = json!(joined);
+    }
+    Ok(out)
 }
 
 /// The records in `desk/_friction/`: the open ones, oldest first, and how many are closed.
@@ -1378,7 +1498,108 @@ mod tests {
         }
         assert_eq!(read(root, name(&old))["status"], "open");
         assert_eq!(read(root, name(&elsewhere))["occurrences"], 1);
-        assert!(others_open(root, "here", name(&old), |_| true).is_null());
+        let others = others_open(root, "here", name(&old), |_| true);
+        assert_eq!(others["reports"], json!([]));
+        assert_eq!(others["on_other_machines"]["count"], 1);
+    }
+
+    #[test]
+    fn whoever_took_a_report_joined_since_can_still_check_and_close_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = record(root, offered("a"), "s", 1).unwrap();
+        let new = record(root, offered("b"), "s", 1).unwrap();
+        let id = new["offer"].as_str().unwrap();
+        respond(root, "here", id, Some("worker"), 2).unwrap();
+        let out = join(root, "here", name(&new), name(&old), 3).unwrap();
+        assert_eq!(out["owner"], "worker");
+        let checked = respond(root, "here", id, None, 4).unwrap();
+        assert_eq!(
+            (name(&checked), &checked["owner"]),
+            (name(&old), &json!("worker"))
+        );
+
+        let third = record(root, offered("c"), "s", 4).unwrap();
+        let its = third["offer"].as_str().unwrap();
+        respond(root, "here", its, Some("another"), 4).unwrap();
+        let out = join(root, "here", name(&third), name(&old), 5).unwrap();
+        assert_eq!(out["owner"], "worker");
+        assert_eq!(out["other_owner"]["session"], "another");
+
+        let out = close(root, &[name(&new).into()], "resolved", "fixed", 6).unwrap();
+        assert_eq!(out["closed"], json!([name(&new)]));
+        assert_eq!(read(root, name(&old))["status"], "resolved");
+        assert!(Backlog::scan(root).open.is_empty());
+    }
+
+    #[test]
+    fn a_join_cut_short_is_finished_without_counting_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = record(root, report("desk", "low", "a"), "s", 1).unwrap();
+        let new = record(root, offered("b"), "s", 1).unwrap();
+        keep_filing(root, &new, Some(&json!({"title":"T","next_ms":1}))).unwrap();
+        let open = read(root, name(&new));
+        join(root, "here", name(&new), name(&old), 2).unwrap();
+        // As it was before the second write.
+        write_raw(root, &format!("{}.json", name(&new)), &open.to_string());
+        let due = filings_due(root, "here", 9);
+        assert_eq!((due.len(), name(&due[0])), (1, name(&old)));
+        let id = new["offer"].as_str().unwrap();
+        assert_eq!(
+            name(&respond(root, "here", id, None, 3).unwrap()),
+            name(&old)
+        );
+
+        let out = join(root, "here", name(&new), name(&old), 4).unwrap();
+        assert_eq!(out["occurrences"], 2);
+        assert_eq!(read(root, name(&new))["status"], "drained");
+    }
+
+    #[test]
+    fn a_join_loses_no_issue_that_was_not_looked_up_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let set = |report: &Value, key: &str, url: &str| {
+            let mut entry = read(root, name(report));
+            entry[key] = json!(url);
+            write_raw(root, &format!("{}.json", name(report)), &entry.to_string());
+        };
+        let new = |words: &str| record(root, offered(words), "s", 1).unwrap();
+        let onto = |new: &Value, old: &Value| join(root, "here", name(new), name(old), 2).unwrap();
+        let (old, back, known) = (new("a"), new("b"), new("c"));
+        set(&back, "linked_issue", "https://github.com/o/r/issues/1");
+        set(&back, "same_fault_as", "https://github.com/o/r/issues/3");
+        let out = onto(&back, &old);
+        assert_eq!(out["linked_issue"], "https://github.com/o/r/issues/1");
+        assert!(out["other_issue"].is_null());
+        let kept = &read(root, name(&old))["same_fault_as"];
+        assert_eq!(kept, "https://github.com/o/r/issues/3");
+
+        link_issue(root, &known, "https://github.com/o/r/issues/2").unwrap();
+        let out = onto(&known, &old);
+        assert_eq!(out["issue_url"], "https://github.com/o/r/issues/2");
+        assert_eq!(out["other_issue"]["url"], "https://github.com/o/r/issues/1");
+    }
+
+    #[test]
+    fn a_report_named_by_its_shortened_fingerprint_can_be_joined() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let long = "mcp:desk task_update hangs for minutes when saving a card";
+        let old = record(root, with_fp(offered("a"), long), "s", 1).unwrap();
+        let new = record(
+            root,
+            with_fp(offered("b"), &format!("{long} again")),
+            "s",
+            1,
+        )
+        .unwrap();
+        let again = canonical_fingerprint(Some(name(&new)), "", "");
+        assert_eq!(again, name(&new));
+        assert!(name(&old).len() > 56);
+        let out = join(root, "here", &again, name(&old), 2).unwrap();
+        assert_eq!(out["joined"], true);
     }
 
     #[test]
