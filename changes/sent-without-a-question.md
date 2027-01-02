@@ -1,1 +1,1 @@
-When somebody asks their friend's agent for something its chat can't open, the turn that sends it no longer adds a question of its own that it could do without.
+When a friend asks your agent for something their chat can't open, the agent is now told to send it without asking them anything it doesn't need to know. In tests it sometimes sent the files with a question it didn't need answered.
