@@ -1,1 +1,1 @@
-The mixed-reply moment checks a published engine archive in disposable profiles with fictional people and isolated delivery stand-ins. It reports where each answer actually arrived, with model misses and failed calls counted separately; it does not change prompts or message delivery.
+When somebody sends a message in a reply thread and an ordinary one right after each other, the agent is now told to answer the ordinary one in the main chat. A smaller model sometimes started a new thread on it instead.

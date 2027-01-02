@@ -297,9 +297,20 @@ def specification(messages):
                      for key, _, original, pattern in messages]}
 
 
-def outcome(messages, events, errors, control=False):
+def outcome(messages, events, errors, control=False, shared=False):
     if errors:
         return "ERROR"
+    if shared:
+        # Either answer may name both appliances, so the topic patterns can't tell them apart.
+        # Place and count decide; whoever reads the transcript checks what each answer says.
+        if len(events) != len(messages):
+            return "missing" if len(events) < len(messages) else "duplicated"
+        thread = next((key, original) for key, _, original, _ in messages if original)
+        ordinary = next(pattern for _, _, original, pattern in messages if not original)
+        answers = {"thread" if where in thread else where: text for where, text in events}
+        if set(answers) != {"thread", "top"}:
+            return "misplaced"
+        return "ok" if re.search(ordinary, answers["top"]) else "swapped"
     if control:
         allowed = messages[0][2]
         destination = {messages[0][0], allowed} if allowed else {"top"}
@@ -430,6 +441,7 @@ class MomentModel(ModelMock):
 
 def play(name, mode, messages, ctx, target):
     result = {"case": name, "model": target.model if target else "stand-in"}
+    kind = name.startswith("control_"), name.startswith("shared_")
     with World(name, ctx) as world:
         world.bb.stop()
         world.bb = MomentBubbles(world.bb.password)
@@ -468,15 +480,19 @@ def play(name, mode, messages, ctx, target):
             errors.append("outward turn did not finish within the fixture deadline")
         elif world.turn_status(imessage_turn_key(first[0])) == "abandoned":
             errors.append("outward turn was abandoned")
-        if mode != "single" and not world.model.seen_both:
-            errors.append("the actual model requests never held both fixture messages")
         if mode == "burst" and not world.model.opening_both:
             errors.append("the actual opening request did not hold the complete burst")
         if mode == "join":
-            joined = joined_message(world, imessage_turn_key(first[0]),
-                                    imessage_turn_key(messages[1][0]))
-            if not joined:
-                errors.append("the second inbound message was not journaled as joined")
+            second = imessage_turn_key(messages[1][0])
+            if not wait_until(lambda: joined_message(world, imessage_turn_key(first[0]), second)
+                              or world.turn_status(second) in ("completed", "abandoned"),
+                              WORLD_SECONDS):
+                errors.append("the second message neither joined nor finished a turn of its own")
+            joined = joined_message(world, imessage_turn_key(first[0]), second)
+            if not joined and world.turn_status(second) == "abandoned":
+                errors.append("the second message's own turn was abandoned")
+        if mode != "single" and not world.model.seen_both:
+            errors.append("the actual model requests never held both fixture messages")
         with world.bb.lock:
             bubbles = [bubble.to_json() for bubble in world.bb.bubbles
                        if bubble.sender == "agent" and bubble.seq > before]
@@ -488,9 +504,11 @@ def play(name, mode, messages, ctx, target):
             receipts=delivery_receipts(world),
             requests=[request.body for request in world.model.requests],
             limit_seconds=world.model.limit_seconds,
-            delivered=outcome(messages, events, [], name.startswith("control_")),
+            # A model that answers in plain text ends its turn, and the second message gets its own.
+            own_turn=mode == "join" and not joined,
+            delivered=outcome(messages, events, [], *kind),
             responses=world.model.responses, opening_both=world.model.opening_both,
-            verdict=outcome(messages, events, errors, name.startswith("control_")),
+            verdict=outcome(messages, events, errors, *kind),
         )
     return result
 
@@ -553,26 +571,29 @@ def main():
     print(f"Matrix: {len(chosen)} cases x {args.rounds} rounds x {len(models) or 1} models.\n")
     for note in skipped:
         print(f"Skipped: {note}\n")
-    print("| case | model | ok | misses | errors | replayed after a rate limit | reasons |")
-    print("|---|---|---:|---:|---:|---:|---|")
+    print("| case | model | ok | misses | errors | replayed after a rate limit | "
+          "second message got its own turn | reasons |")
+    print("|---|---|---:|---:|---:|---:|---:|---|")
     results = []
     refused = False
     for target in models or [None]:
         for name, (mode, messages) in chosen.items():
-            counts, replayed = Counter(), 0
+            counts, replayed, own_turns = Counter(), 0, 0
             for _ in range(args.rounds):
                 result, broken = play_through_limits(
                     lambda: play(name, mode, messages, ctx, target), patience)
                 replayed += len(broken)
                 results.extend(broken + [result])
                 counts[result["verdict"]] += 1
+                own_turns += result["own_turn"]
                 (args.output / "results.json").write_text(json.dumps(results, indent=2))
                 if any(error.startswith("provider") for error in result["errors"]):
                     refused = True
                     break
             ok, errors = counts.pop("ok", 0), counts.pop("ERROR", 0)
             print(f"| {name} | {target.model if target else 'stand-in'} | {ok} | "
-                  f"{sum(counts.values())} | {errors} | {replayed} | {dict(counts)} |", flush=True)
+                  f"{sum(counts.values())} | {errors} | {replayed} | {own_turns} | {dict(counts)} |",
+                  flush=True)
             if refused:
                 break
         if refused:
@@ -588,7 +609,8 @@ def main():
     print("\nRead results.json for every actual message and original model request. "
           "A model miss does not fail this workflow; errors leave acceptance unverified. "
           "Live calls offer only the released send_message and rest schemas. "
-          "Controls check destination and count, not answer quality. Telegram is not exercised.")
+          "Controls and shared-cause cases check destination and count, not what an answer says. "
+          "Telegram is not exercised.")
     return int(bool(catalog_errors) or any(
         result["errors"] for result in results if not result.get("replayed")))
 
