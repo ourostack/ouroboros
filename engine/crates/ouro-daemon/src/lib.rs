@@ -7070,7 +7070,7 @@ impl Daemon {
         tools: &[ouro_core::ToolDescriptor],
         context: (usize, usize),
     ) -> Vec<(nerves::opening::Kind, String, f64)> {
-        use nerves::opening::{Kind, prose_tokens, tool_tokens};
+        use nerves::opening::{Kind, context_tokens, prose_tokens, tool_tokens};
         let mut engine = 0;
         let mut parts = Vec::new();
         for (name, bytes) in self.prompt_sections(trust) {
@@ -7081,8 +7081,8 @@ impl Daemon {
             }
         }
         parts.push((Kind::Engine, "engine text".into(), prose_tokens(engine)));
-        parts.push((Kind::Board, "now board".into(), prose_tokens(context.0)));
-        parts.push((Kind::Turn, "turn context".into(), prose_tokens(context.1)));
+        parts.push((Kind::Board, "now board".into(), context_tokens(context.0)));
+        parts.push((Kind::Turn, "turn context".into(), context_tokens(context.1)));
         let loaded = tools.iter().filter(|t| !t.defer_loading);
         parts.extend(loaded.map(|t| (Kind::Tools, t.name.clone(), tool_tokens(t))));
         parts
@@ -7096,7 +7096,7 @@ impl Daemon {
         context: (usize, usize),
         measure: Measure,
     ) {
-        use nerves::opening::{Kind, Opening, prose_tokens};
+        use nerves::opening::{Kind, Opening, context_tokens, prose_tokens};
         let parts = self.opening_parts(cfg.trust, tools, context);
         let loaded: Vec<_> = tools.iter().filter(|t| !t.defer_loading).collect();
         let sent: f64 = (parts.iter().filter(|p| p.0 == Kind::Tools))
@@ -7104,6 +7104,8 @@ impl Daemon {
             .sum();
         let tools_bytes = serde_json::to_string(&loaded).map_or(0, |s| s.len());
         let text = (measure.estimated_tokens * 4).saturating_sub(tools_bytes);
+        let context = context.0 + context.1;
+        let text = prose_tokens(text.saturating_sub(context)) + context_tokens(context);
         let own: f64 = parts.iter().map(|p| p.2).sum();
         let opening = Opening::new(
             self.clock.now_ms(),
@@ -7111,7 +7113,7 @@ impl Daemon {
             self.bundle().agent.front_tools.is_some(),
             parts,
             measure.prompt_tokens,
-            (sent + prose_tokens(text) - own).max(0.0),
+            (sent + text - own).max(0.0),
             Opening::read(self.bundle().root()),
         );
         if let Err(e) = opening.save(self.bundle().root()) {
@@ -9864,22 +9866,17 @@ impl Daemon {
             }
         };
         let after_cards = std::mem::replace(&mut evidence, before_cards);
-        // What can wait takes the room that the rest of the turn leaves, or all it wants where no
-        // model has counted an opening yet.
+        // What can wait takes the room that the rest of the turn leaves.
         let before_cards = evidence.len();
         let fixed: f64 = self
             .opening_parts(cfg.trust, &offered, (0, 0))
             .iter()
             .map(|p| p.2)
             .sum();
-        let scale = nerves::opening::Opening::read(self.bundle().root())
-            .and_then(|last| last.scale_for(&cfg.model));
+        let scale = nerves::opening::Opening::scale_for(self.bundle().root(), &cfg.model);
         let after = after_cards.len() + late_skills(&history).len();
-        let fits = |bytes| {
-            scale.is_none_or(|scale| {
-                nerves::opening::prose_tokens(bytes) <= related::context_room(fixed, scale)
-            })
-        };
+        let most = related::context_room(fixed, scale);
+        let fits = |bytes| nerves::opening::context_tokens(bytes) <= most;
         can_wait.hide();
         let whole = before_cards + after;
         // A scheduled prompt that names a card gets it as it reads now.
@@ -9888,10 +9885,10 @@ impl Daemon {
             let topic = Topic::opening(&message, &history);
             // What they show however little room there is comes first, then the sends.
             let room = |least: f64| {
-                let least = (least * nerves::opening::PROSE_BYTES) as usize;
+                let least = nerves::opening::context_bytes(least);
                 can_wait.show(What::Sent..=What::Sent, now_ms, fits, whole + least);
                 let others = can_wait.bytes(whole, now_ms);
-                cards_room(fixed + nerves::opening::prose_tokens(others), scale)
+                cards_room(fixed + nerves::opening::context_tokens(others), scale)
             };
             let cards = desk.cards(&topic, &history, Some(&message), room, &self.redactor);
             push_line(&mut evidence, &cards.related.unwrap_or_default());

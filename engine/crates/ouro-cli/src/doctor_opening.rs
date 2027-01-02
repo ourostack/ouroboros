@@ -20,9 +20,18 @@ pub(crate) fn line(data: &Value) -> Option<Line> {
     let total = opening.total();
     let age = age_text(data["age_ms"].as_u64().unwrap_or(0));
     let (model, parts) = (&opening.model, by_part(&opening));
+    let on = match opening.engine.as_str() {
+        engine if engine == ouro_core::build::identity() => String::new(),
+        "" => " by an older release".into(),
+        engine => format!(" by {engine}, which isn't this build"),
+    };
     let how = match opening.scale {
-        Some(_) => format!("as {model} counts them, {age} ago"),
-        None => format!("estimated {age} ago, as {model} has counted no short chat yet"),
+        // Those kept a backup's count as the usual model's.
+        Some(_) if opening.engine.is_empty() => {
+            format!("counted {age} ago{on}, maybe as a backup model counts them")
+        }
+        Some(_) => format!("as {model} counts them, {age} ago{on}"),
+        None => format!("estimated {age} ago{on}, as {model} has counted no short chat yet"),
     };
     let says = format!(
         "{} tokens load before a person's first word, {how}: {parts}",
@@ -109,8 +118,21 @@ fn fix(opening: &Opening, over: u64) -> String {
             grouped(left)
         ));
     }
+    let context =
+        |p: &&ouro_daemon::nerves::opening::Part| matches!(p.kind, Kind::Board | Kind::Turn);
+    let context = opening.parts.iter().filter(context).map(|p| p.tokens).sum();
+    // An older release may have left nothing out.
+    let why = match opening.engine.is_empty() {
+        true => String::new(),
+        false => format!(
+            "What can wait is left out where there is no room: the {} that every turn carries \
+             leave too little for the {} of this one's own. ",
+            grouped(opening.total() - context),
+            grouped(context)
+        ),
+    };
     format!(
-        "Nothing is left out of a chat for this. To bring it down: {}. The next chat's count shows the change",
+        "{why}To bring it down: {}. The next chat's count shows the change",
         moves.join("; ")
     )
 }
@@ -138,6 +160,7 @@ mod tests {
             at_ms: 0,
             model: "synthetic-1".into(),
             own_front,
+            engine: ouro_core::build::identity(),
             scale: Some(1.0),
             parts: vec![
                 part(Kind::Own, "psyche/SOUL.md", soul),
@@ -245,7 +268,10 @@ mod tests {
         let mut data = data(8_000, false);
         data["scale"] = Value::Null;
         let says = line(&data).unwrap().says;
-        assert!(says.contains("estimated 2 h ago"), "{says}");
+        assert!(
+            says.contains("estimated 2 h ago, as synthetic-1 has counted no short chat yet"),
+            "{says}"
+        );
         assert!(!says.contains("counts them"), "{says}");
     }
 
@@ -276,6 +302,39 @@ mod tests {
         assert!(!default.contains("frontTools"), "{default}");
         assert!(chosen.contains("take shell out of `frontTools`"));
         assert!(!chosen.contains("take find_tools"), "{chosen}");
+    }
+
+    #[test]
+    fn doctor_says_when_its_number_is_from_an_older_release() {
+        let mut data = data(8_000, false);
+        let older = |data: &Value| line(data).unwrap().says;
+        assert!(!older(&data).contains("older"), "{}", older(&data));
+        data["engine"] = json!("2.0.7");
+        assert!(
+            older(&data).contains("2 h ago by 2.0.7, which isn't this build: "),
+            "{}",
+            older(&data)
+        );
+        // One from before the release was kept with it.
+        data.as_object_mut().unwrap().remove("engine");
+        assert!(
+            older(&data)
+                .contains("2 h ago by an older release, maybe as a backup model counts them: "),
+            "{}",
+            older(&data)
+        );
+    }
+
+    #[test]
+    fn doctor_says_when_the_fixed_part_alone_keeps_it_over() {
+        let fix = line(&data(8_600, false)).unwrap().fix.unwrap();
+        assert!(
+            fix.starts_with(
+                "What can wait is left out where there is no room: the 19,100 that every turn \
+                 carries leave too little for the 1,500 of this one's own. To bring it down: "
+            ),
+            "{fix}"
+        );
     }
 
     #[test]
