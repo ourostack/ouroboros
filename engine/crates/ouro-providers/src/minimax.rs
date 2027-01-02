@@ -11,7 +11,7 @@
 use crate::chat::ChatDecoder;
 use crate::sse::SseEvent;
 use crate::wire::{Decoder, map_stream_error};
-use ouro_core::exec::{ModelError, ModelEvent, ModelRequest, StopReason, Usage};
+use ouro_core::exec::{Effort, ModelError, ModelEvent, ModelRequest, StopReason, Usage};
 use ouro_core::message::ContentBlock;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -28,6 +28,19 @@ const CALL_MARKS: [&str; 2] = ["]<]minimax[>[", "<minimax:tool_call>"];
 /// The same call without a mark, which an answer may also just talk about: see [`bare_call`].
 const BARE_CALL: &str = "<invoke name=";
 const IN_A_CALL: [&str; 3] = ["<parameter", "</invoke>", "{"];
+
+/// The models that take a `reasoning_effort`, each every level of [`Effort`]; left out, they think at
+/// `max` (<https://platform.minimax.io/docs/guides/text-models-matrix.md>, read 2027-01-02). Whole
+/// names, since MiniMax may refuse a field that a later model doesn't take.
+const TAKE_EFFORT: [&str; 3] = ["minimax-m4", "minimax-m4-highspeed", "minimax-m3.1-flash"];
+
+/// The `reasoning_effort` a request for `model` carries when it is `asked` for. `None` when it
+/// carries none.
+pub(crate) fn effort(asked: Effort, model: &str) -> Option<&'static str> {
+    let id = model.to_ascii_lowercase();
+    let id = id.rsplit('/').next().unwrap_or(&id);
+    TAKE_EFFORT.contains(&id).then(|| asked.as_str())
+}
 
 /// Asks for the thinking in a field of its own, and gives back the thinking `request` holds, each
 /// with the calls it led to. The turn has already left out what earlier turns thought.

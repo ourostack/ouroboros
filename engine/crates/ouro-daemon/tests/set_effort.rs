@@ -105,7 +105,6 @@ fn the_next_turn_starts_from_the_lanes_setting() {
 
 #[test]
 fn a_model_without_effort_says_so() {
-    // The second model may have one, but its provider's requests carry none.
     for (provider, name) in [("openai", "gpt-4o"), ("minimax", "MiniMax-M3")] {
         let dir = tempfile::tempdir().unwrap();
         let d = thinker(dir.path(), provider, name);
