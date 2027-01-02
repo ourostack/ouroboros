@@ -4629,8 +4629,10 @@ def scenario_t(ctx: Context) -> ScenarioResult:
         "Found it: the boiler service receipt is in your email from March."
     key1, key2 = imessage_turn_key("li-t-1"), imessage_turn_key("li-t-2")
     keys = [key1, key2]
-    hold = threading.Event()
+    hold, word_hold = threading.Event(), threading.Event()
     with World("T", ctx) as w:
+        # A slow machine may ask for a first word too; the answer is to go out alone.
+        w.model.add_rule("word", when_asked_for_a_word, Reply(text="MORE: Looking.", hold=word_hold))
         w.model.add_rule("plumber", when_user_ends_with(ask1), Reply(text=answer1))
         w.model.add_rule("receipt", when_user_ends_with(ask2), Reply(text=answer2, hold=hold))
         backups = w.state / "backups"
@@ -4672,6 +4674,7 @@ def scenario_t(ctx: Context) -> ScenarioResult:
             hold.set()
         # 5. The held turn goes on: the agent never stopped to take the backup.
         replied2 = w.wait_reply("li-t-2", answer2)
+        word_hold.set()
         settled2 = w.wait_turn_settled(key2)
         same = w.daemon is not None and w.daemon.poll() is None and w.daemon.pid == pid \
             and (w.descriptor() or {}).get("pid") == pid
@@ -5806,7 +5809,9 @@ def scenario_ad(ctx: Context) -> ScenarioResult:
         w.set_agent_setting("autoUpdate", False)
         (w.bundle / "notes").mkdir(exist_ok=True)
         (w.bundle / "notes" / "shows.md").write_text(note, encoding="utf-8")
-        release = threading.Event()
+        release, word_hold = threading.Event(), threading.Event()
+        # A slow machine may ask for a first word too; the answer is to go out alone.
+        w.model.add_rule("word", when_asked_for_a_word, Reply(text="MORE: Looking.", hold=word_hold))
         w.model.add_rule("look", when_user_ends_with(ask), Reply(
             tool_name="read_file", tool_args={"path": "notes/shows.md"}, hold=release))
         w.model.add_rule("answer", lambda _: True, Reply(text=answer))
@@ -5816,7 +5821,8 @@ def scenario_ad(ctx: Context) -> ScenarioResult:
             started = wait_until(lambda: w.model.asked(ask), HOLD_LIMIT_SECONDS)
             statuses = [w.deliver(guid, text) for guid, text in zip(ids[1:], follow_ups)]
             running = w.turn_status(keys[0])
-            held = len(w.model.requests) == 1 and not w.model.requests[0].answered
+            first = w.model.requests_where(lambda q: not when_asked_for_a_word(q))
+            held = len(first) == 1 and not first[0].answered
         finally:
             release.set()
         r.check("both_arrived_mid_step", started and held and running == "running"
@@ -5824,7 +5830,8 @@ def scenario_ad(ctx: Context) -> ScenarioResult:
                 f"first request held {held}, turn {running}, webhook statuses {statuses}")
         settled = wait_until(lambda: all(w.turn_status(k) == "completed" for k in keys),
                              SETTLE_SECONDS)
-        requests = w.model.requests_where(lambda _: True)
+        word_hold.set()
+        requests = w.model.requests_where(lambda q: not when_asked_for_a_word(q))
         r.check("next_step_heard_both_in_order", len(requests) == 2
                 and heard_at_next_step(requests[1], note, follow_ups),
                 f"model calls: {[q.rule for q in requests]}, next message: "
