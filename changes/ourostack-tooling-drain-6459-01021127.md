@@ -1,0 +1,1 @@
+Adds a fictional eight-event day to the moments trial, comparing the same model with and without the number of texts sent since the person last wrote. Its report keeps sent texts, deferred news and the urgent ferry warning separate; it changes no messaging behavior or policy.
