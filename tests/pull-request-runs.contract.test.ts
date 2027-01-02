@@ -3,9 +3,10 @@ import { join } from "path"
 import { runInNewContext } from "vm"
 
 import { describe, expect, it } from "vitest"
+import { parse } from "yaml"
 
 const folder = join(process.cwd(), ".github", "workflows")
-const workflows = readdirSync(folder).filter((file) => file.endsWith(".yml"))
+const workflows = readdirSync(folder).filter((file) => /\.ya?ml$/.test(file))
   .map((file) => ({ file, text: readFileSync(join(folder, file), "utf8") }))
 
 // Why these let an older commit's run go on.
@@ -33,7 +34,10 @@ function concurrency(text: string, { event, id, number }: Run): { group: string;
 }
 
 describe("a pull request's runs", () => {
-  const onPullRequests = workflows.filter(({ text }) => /^ {2}pull_request:/m.test(text.split("\njobs:")[0]))
+  const onPullRequests = workflows.filter(({ text }) => {
+    const on = parse(text).on
+    return typeof on === "string" ? on === "pull_request" : Array.isArray(on) ? on.includes("pull_request") : Object.hasOwn(on, "pull_request")
+  })
 
   it("stop when a newer commit is pushed, and no other pull request's do", () => {
     const goOn = onPullRequests.filter(({ text }) => {
