@@ -512,8 +512,8 @@ fn a_steering_message_reaches_the_running_turn_before_its_next_step() {
             active[0].queued_count,
             active[0].steerable
         ),
-        (TRANSPORT, PRIMARY_CHAT, 0, true),
-        "nothing waits behind the running turn"
+        (TRANSPORT, PRIMARY_CHAT, 1, true),
+        "the turn was given one message and hasn't read it"
     );
 
     gate.release();
