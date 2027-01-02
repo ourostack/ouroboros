@@ -7320,11 +7320,36 @@ impl Host {
                     .waiting_cards(ck)
                     .into_iter()
                     .partition(|p| pending.replaces(p) || p.expired(now));
-                let asked = self.numbers_asked(&ctx.job.params.conversation_id);
+                let asked = match self.numbers_asked(&ctx.job.params.conversation_id) {
+                    Ok(numbers) => numbers,
+                    Err(e) => {
+                        self.decision_store_failed("question_numbers", &e);
+                        return false;
+                    }
+                };
+                let reserved = match self.decisions().reserved_numbers(ck, now) {
+                    Ok(numbers) => numbers,
+                    Err(e) => {
+                        self.decision_store_failed("reserved_numbers", &e);
+                        return false;
+                    }
+                };
                 let replies = pending.ui.actions.len() as u64;
                 let first = self.free_number(decisions::first_reply() as u64, |n| {
-                    (n..n + replies).any(|n| asked.contains(&n) || waiting.iter().any(|p| p.has(n)))
-                }) as usize;
+                    n + replies > asks::NO_NUMBER
+                        || (n..n + replies).any(|n| {
+                            reserved.contains(&n)
+                                || asked.contains(&n)
+                                || waiting.iter().any(|p| p.has(n))
+                        })
+                });
+                let first = match first {
+                    Ok(first) => first as usize,
+                    Err(e) => {
+                        self.decision_store_failed("approval_number", &e);
+                        return false;
+                    }
+                };
                 pending.first = first;
                 // Kept before the card goes out so digest-bound button replies and post-receipt
                 // recovery still find it, while typed replies remain ineligible until outbound
@@ -8513,8 +8538,10 @@ impl Host {
             .filter(|p| meant.iter().any(|b| b.is(p)))
             .collect();
         let known = meant.iter().all(|b| b.delivered) && waiting.iter().all(|p| p.delivered);
-        let answers = |p: &&PendingApproval| compose::match_reply(&p.ui, p.first, text).is_some();
-        let seen = (open.iter()).find(|p| p.was_seen_by(text) && answers(p));
+        let seen = waiting
+            .iter()
+            .copied()
+            .find(|p| p.was_seen_by(text) && compose::match_reply(&p.ui, p.first, text).is_some());
         let only = match waiting.as_slice() {
             [only] if !several && known => Some(*only),
             _ => None,
@@ -13666,9 +13693,14 @@ impl Host {
         (1u32..)
             .map_while(|n| {
                 let key = answer_key(turn_key, n);
-                self.inner.store.get_side_effect(&key).ok().flatten()
+                self.inner
+                    .store
+                    .get_side_effect(&key)
+                    .ok()
+                    .flatten()
+                    .map(|rec| (key, rec))
             })
-            .any(|rec| rec.receipt.is_some())
+            .any(|(key, _)| self.is_out(&key))
     }
 
     /// Asks a connected sense for its live round trip ([`method::PROBE`]) or its own repair

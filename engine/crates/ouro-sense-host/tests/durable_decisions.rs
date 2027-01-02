@@ -1353,6 +1353,91 @@ fn an_approve_sent_again_between_two_attempts_never_answers_the_other_request() 
     stop(rig, client);
 }
 
+#[test]
+fn a_settled_cards_numbers_are_not_reissued_after_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let first = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, _) = connected(&first);
+    for (key, text) in [("old-ask", "/ask deploy"), ("old-answer", "1")] {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    }
+    stop(first, client);
+    let second = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&second);
+    client.send_inbound(&dm("new-ask", "/ask publish")).unwrap();
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
+    assert!(
+        rec.texts().last().unwrap().contains("Reply 3 to Approve"),
+        "{:?}",
+        rec.texts()
+    );
+    client
+        .send_inbound(&dm("repeated-old-answer", "approve 1"))
+        .unwrap();
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
+    assert!(
+        !rec.texts()
+            .iter()
+            .any(|text| text == "cp-publish approved=true")
+    );
+    client.send_inbound(&dm("new-answer", "3")).unwrap();
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
+    assert_eq!(rec.texts().last().unwrap(), "cp-publish approved=true");
+    stop(second, client);
+}
+
+#[test]
+fn only_a_confirmed_receipt_disambiguates_a_repeated_approve_mid_reply() {
+    for confirmed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+        let (client, rec) = connected(&rig);
+        for (key, text) in [("m1", "/ask deploy"), ("m2", "/ask publish")] {
+            client.send_inbound(&dm(key, text)).unwrap();
+            assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        }
+        let gate = Arc::new(Gate::default());
+        let held = gate.clone();
+        let store = rig.store.clone();
+        *rec.during.lock().unwrap() = Some(Box::new(move || {
+            let key = format!("out:{}:1", turn_key("m3"));
+            store
+                .record_receipt(
+                    &key,
+                    &json!({
+                        "external_message_id": "synthetic-progress",
+                        "delivered_at": if confirmed { START_MS } else { DELIVERY_UNCONFIRMED },
+                    }),
+                    START_MS,
+                )
+                .unwrap();
+            held.pass();
+        }));
+        client.send_inbound(&dm("m3", "1")).unwrap();
+        gate.wait_reached(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| client.send_inbound(&dm("m4", "approve")).unwrap());
+            wait_for("the repeated answer is in", || {
+                rig.store.turn_attempt(&turn_key("m4")).unwrap().is_some()
+            });
+            gate.release();
+        });
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        assert_eq!(
+            rec.texts().last().unwrap(),
+            if confirmed {
+                "cp-publish approved=true"
+            } else {
+                WHICH_BUT_PUBLISH
+            }
+        );
+        stop(rig, client);
+    }
+}
+
 /// A scheduled job's call `id`, which waits for a yes and was asked about in Alice's chat, as
 /// request 101 and up.
 fn job_asks(rig: &Rig, clock: &Arc<ManualClock>, id: &str) -> String {

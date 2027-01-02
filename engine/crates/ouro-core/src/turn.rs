@@ -8542,7 +8542,7 @@ fn process_calls(
         deps.cancel.wait_while_paused();
         // The daemon stops while the turn stands still. A wait since their yes is the newer word, and
         // their no still counts.
-        let denied = matches!(forced, Some((_, false)));
+        let denied = matches!(forced, Some((_, Err(_))));
         if deps.cancel.is_paused() && !deps.cancel.is_cancelled() && !denied {
             if forced.is_some() {
                 forced_disposition = Some(ApprovalDisposition::Cancelled);

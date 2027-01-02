@@ -359,6 +359,34 @@ pub(crate) fn list_answer_in(
 }
 
 impl ArcStore {
+    /// Whole outgoing words in a chat since `since_ms`, across its threads, with reply numbers hidden.
+    pub fn sent_messages_since(
+        &self,
+        transport: &str,
+        conversation: &str,
+        since_ms: u64,
+    ) -> Result<Vec<(String, Option<String>, String)>> {
+        self.read_transaction(|tx| {
+            let sql = format!(
+                "SELECT j.idempotency_key, json_extract(p.payload, '$.thread_id'), {SAID_SQL}
+                 FROM side_effect_journal j
+                 JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
+                 WHERE j.action = 'sense.outbound' AND j.attempted_at_ms >= ?3
+                   AND json_extract(p.payload, '$.transport') = ?1
+                   AND json_extract(p.payload, '$.conversation_id') = ?2
+                   AND json_extract(p.payload, '$.kind') IN ('message', 'stream_final')
+                   AND trim(coalesce({SAID_SQL}, '')) <> ''
+                 ORDER BY j.attempted_at_ms, j.idempotency_key"
+            );
+            let mut statement = tx.conn().prepare(&sql)?;
+            let rows = statement.query_map(
+                params![transport, conversation, to_i64(since_ms, "since_ms")?],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
     /// Sends originally reported as uncertain, including any later verdict.
     /// The same journal key, chat and time survive that change of verdict.
     pub fn checked_sends(&self, session: &str) -> Result<Vec<Moment>> {

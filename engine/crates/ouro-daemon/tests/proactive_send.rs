@@ -190,6 +190,7 @@ struct SeeingModel {
     after_hold: Mutex<Option<ouro_mind::testing::ScriptedModel>>,
     hold: Mutex<Hold>,
     hold_changed: Condvar,
+    correction: Mutex<Option<(String, String)>>,
 }
 
 impl SeeingModel {
@@ -243,6 +244,19 @@ impl ModelExecutor for SeeingModel {
         self.requests.lock().unwrap().push(request.clone());
         if let Some(model) = self.after_hold.lock().unwrap().as_ref() {
             return model.complete(request, cancel);
+        }
+        if let Some((trigger, correction)) = self.correction.lock().unwrap().as_ref() {
+            if request
+                .messages
+                .last()
+                .is_some_and(|message| message.text().contains(trigger))
+            {
+                let events = [
+                    ouro_core::ModelEvent::TextDelta(correction.clone()),
+                    ouro_core::ModelEvent::Stop(ouro_core::StopReason::EndTurn),
+                ];
+                return Ok(Box::new(events.into_iter().map(Ok)));
+            }
         }
         let held = request
             .messages
@@ -1363,6 +1377,102 @@ impl Drop for World {
             step("shutting down the plugin");
             plugin.shutdown();
         }
+    }
+}
+
+#[test]
+fn an_approval_reads_the_agents_correction_in_another_thread_but_not_another_chat() {
+    const CORRECTION: &str = "The actual price is eight dollars, not five.";
+    struct Judge(AtomicUsize);
+    impl ModelExecutor for Judge {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            if crate::boot::is_still_asked(request) {
+                let has_correction = request
+                    .messages
+                    .iter()
+                    .any(|message| message.text().contains(CORRECTION));
+                self.0
+                    .fetch_add(usize::from(has_correction), Ordering::SeqCst);
+                let events = [
+                    ouro_core::ModelEvent::TextDelta(
+                        if has_correction { "STOP" } else { "RUN" }.into(),
+                    ),
+                    ouro_core::ModelEvent::Stop(ouro_core::StopReason::EndTurn),
+                ];
+                return Ok(Box::new(events.into_iter().map(Ok)));
+            }
+            SyntheticModel.complete(request, cancel)
+        }
+    }
+    for same_chat in [true, false] {
+        let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
+        let world =
+            World::in_dir_for_sense(tempfile::tempdir().unwrap(), clock.clone(), "telegram");
+        *world.model.correction.lock().unwrap() =
+            Some(("check the price".into(), CORRECTION.into()));
+        let mut request = TurnRequest::new("telegram:room#a", "/tool book {}");
+        request.transport = Some("telegram".into());
+        request.trust = Trust::Family;
+        let card = world
+            .daemon
+            .run_turn(&request, &SyntheticModel)
+            .unwrap()
+            .approval
+            .unwrap();
+        clock.advance(1_000);
+        let conversation = if same_chat { "room" } else { "another-room" };
+        world
+            .plugin
+            .as_ref()
+            .unwrap()
+            .send_inbound(&InboundParams {
+                idempotency_key: world.next_key("price-check"),
+                transport: "telegram".into(),
+                conversation_id: conversation.into(),
+                thread_id: Some("b".into()),
+                sender_external_id: "synthetic-reader".into(),
+                sent_at: clock.now_ms(),
+                content_blocks: vec![ContentBlock::Text {
+                    text: "Please check the price.".into(),
+                }],
+                attachments: vec![],
+                transport_meta: Value::Null,
+            })
+            .unwrap();
+        let host = world.daemon.sense_host().unwrap();
+        assert!(host.wait_idle(WAIT));
+        assert!(
+            world
+                .outbox
+                .sent()
+                .iter()
+                .any(|(chat, text)| chat == conversation && text.contains(CORRECTION)),
+            "{:?}",
+            world.outbox.sent()
+        );
+        let answer = ouro_core::policy::ApprovalAnswer {
+            checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+            digest: card["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let judge = Judge(AtomicUsize::new(0));
+        let report = world
+            .daemon
+            .decide_approval(&answer, None, LaneName::Outward, &judge)
+            .unwrap();
+        assert_eq!(judge.0.load(Ordering::SeqCst), usize::from(same_chat));
+        assert_eq!(report.call_ran, Some(!same_chat), "{}", report.text);
+        assert!(
+            world
+                .daemon
+                .decide_approval(&answer, None, LaneName::Outward, &judge)
+                .is_err()
+        );
     }
 }
 

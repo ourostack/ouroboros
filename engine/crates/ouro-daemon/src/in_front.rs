@@ -72,6 +72,27 @@ pub(crate) fn said_since(
     let said = arc.find_payload(&since, &[&at_ms.to_string(), asked_by, ALONE])?;
     let mut said: Vec<Said> = said.map_or(Ok(Vec::new()), serde_json::from_value)?;
     said.retain(|said| said.is_in_chat_of(session));
+    let (chat, thread) = session
+        .split_once('#')
+        .map_or((session, None), |(chat, thread)| (chat, Some(thread)));
+    if let Some((transport, conversation)) = chat.split_once(':') {
+        for (key, sent_thread, words) in arc.sent_messages_since(transport, conversation, at_ms)? {
+            if sent_thread.as_deref() != thread
+                && !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&transport)
+            {
+                let message = format!("[You sent in another thread]\n{words}");
+                said.push(Said {
+                    key: format!("sent:{key}"),
+                    payload: serde_json::json!({"session": session, "message": message}),
+                    refused: false,
+                    unanswered: true,
+                    before: false,
+                    decided: false,
+                    somebody_else: false,
+                });
+            }
+        }
+    }
     Ok(said)
 }
 
@@ -136,8 +157,8 @@ struct Shown<'a> {
     turn: Option<&'a str>,
     lines: Vec<String>,
     pictures: Vec<&'a str>,
-    calls: Vec<(&'a str, &'a Value)>,
-    answered: Vec<&'a str>,
+    calls: Vec<(&'a str, &'a str, &'a Value)>,
+    answered: Vec<(&'a str, &'a str)>,
 }
 
 /// The lines of `text` that say something, as they are compared. What a later turn quotes of a
@@ -167,12 +188,15 @@ impl<'a> Shown<'a> {
                 ContentBlock::Media {
                     handle, alt_text, ..
                 } => shown.pictures.push(alt_text.as_ref().unwrap_or(handle)),
-                ContentBlock::ToolUse { id, input, .. } => shown.calls.push((id, input)),
+                ContentBlock::ToolUse {
+                    id, name, input, ..
+                } => shown.calls.push((id, name, input)),
                 ContentBlock::ToolResult {
                     tool_use_id,
+                    content,
                     is_error: false,
                     ..
-                } => shown.answered.push(tool_use_id),
+                } => shown.answered.push((tool_use_id, content)),
                 _ => {}
             }
         }
@@ -290,18 +314,63 @@ fn is_opened(key: &str, file: &Value, shown: &[Shown<'_>]) -> bool {
         paths.extend(path.and_then(|(_, path)| path.strip_suffix(']')));
     }
     paths.retain(|path| !path.is_empty());
-    let worked = |id: &str| shown.iter().any(|m| m.answered.contains(&id));
-    let mut calls = shown.iter().flat_map(|m| &m.calls);
-    calls.any(|(id, input)| worked(id) && paths.iter().any(|path| names(input, path)))
+    let calls = shown.iter().flat_map(|m| &m.calls);
+    let ids: HashSet<_> = calls
+        .filter(|(_, name, input)| {
+            *name == "read_file"
+                && input["path"]
+                    .as_str()
+                    .is_some_and(|path| paths.contains(&path))
+        })
+        .map(|(id, _, _)| *id)
+        .collect();
+    let mut total = None;
+    let mut read = HashSet::new();
+    for (_, content) in shown
+        .iter()
+        .flat_map(|m| &m.answered)
+        .filter(|(id, _)| ids.contains(id))
+    {
+        if let Some((start, end, lines)) = file_range(content) {
+            if total.is_some_and(|total| total != lines) {
+                return false;
+            }
+            total = Some(lines);
+            read.extend(start..=end);
+        }
+    }
+    total.is_some_and(|total| (1..=total).all(|line| read.contains(&line)))
 }
 
-fn names(input: &Value, path: &str) -> bool {
-    match input {
-        Value::String(text) => text.contains(path),
-        Value::Array(all) => all.iter().any(|v| names(v, path)),
-        Value::Object(all) => all.values().any(|v| names(v, path)),
-        _ => false,
+fn file_range(content: &str) -> Option<(usize, usize, usize)> {
+    if content == "[empty file; 0 lines]" {
+        return Some((1, 0, 0));
     }
+    let (body, footer) = content.rsplit_once('\n')?;
+    if footer.contains(" cut to ") || footer.contains("bytes that are not UTF-8") {
+        return None;
+    }
+    let range = footer
+        .strip_prefix("[lines ")?
+        .strip_suffix(']')?
+        .split(';')
+        .next()?;
+    let (range, total) = range.split_once(" of ")?;
+    let (start, end) = range.split_once('-')?;
+    let (start, end, total) = (
+        start.parse::<usize>().ok()?,
+        end.parse::<usize>().ok()?,
+        total.parse::<usize>().ok()?,
+    );
+    let complete = start > 0
+        && start <= end
+        && end <= total
+        && body.lines().count() == end - start + 1
+        && body.lines().enumerate().all(|(i, line)| {
+            line.split_once('\t')
+                .is_some_and(|(number, _)| number.trim().parse::<usize>() == Ok(start + i))
+        });
+    complete.then_some((start, end, total))
 }
 
 #[cfg(test)]
@@ -385,10 +454,16 @@ mod tests {
         let text = format!("these terms\n{NOTE}");
         let only = |text: &str| opening("f", vec![ContentBlock::text(text)]);
         let opens = |path: &str| {
-            let input = json!({"command": format!("read {path}")});
-            Message::assistant(vec![ContentBlock::tool_use("c", "shell", input)])
+            let input = json!({"path": path});
+            Message::assistant(vec![ContentBlock::tool_use("c", "read_file", input)])
         };
-        let done = |failed| Message::user(vec![ContentBlock::tool_result("c", "...", failed)]);
+        let done = |failed| {
+            Message::user(vec![ContentBlock::tool_result(
+                "c",
+                "     1\tupdated terms\n[lines 1-1 of 1]",
+                failed,
+            )])
+        };
         assert!(!holds(&sent, &[only(&text)]));
         for (path, failed, shown) in [
             ("/kept/1.pdf", false, true),
@@ -398,6 +473,58 @@ mod tests {
             let history = [only(&text), opens(path), done(failed)];
             assert_eq!(holds(&sent, &history), shown, "{path} {failed}");
         }
+        for (name, content) in [
+            ("stat", "     1\tupdated terms\n[lines 1-1 of 1]"),
+            ("read_file", "metadata only"),
+            (
+                "read_file",
+                "     1\tpartial terms\n[lines 1-1 of 2; continue with start_line 2]",
+            ),
+            (
+                "read_file",
+                "     1\tcut terms\n[lines 1-1 of 1; 1 long line cut to 100 characters]",
+            ),
+            (
+                "read_file",
+                "[earlier contents discarded]\n[lines 1-1 of 1]",
+            ),
+        ] {
+            let call = Message::assistant(vec![ContentBlock::tool_use(
+                "c",
+                name,
+                json!({"path": "/kept/1.pdf"}),
+            )]);
+            let result = Message::user(vec![ContentBlock::tool_result("c", content, false)]);
+            assert!(
+                !holds(&sent, &[only(&text), call, result]),
+                "{name}: {content}"
+            );
+        }
+        let second = Message::assistant(vec![ContentBlock::tool_use(
+            "c2",
+            "read_file",
+            json!({"path": "/kept/1.pdf", "start_line": 2}),
+        )]);
+        let first_part = Message::user(vec![ContentBlock::tool_result(
+            "c",
+            "     1\tfirst term\n[lines 1-1 of 2; continue with start_line 2]",
+            false,
+        )]);
+        let second_part = Message::user(vec![ContentBlock::tool_result(
+            "c2",
+            "     2\tlast term\n[lines 2-2 of 2]",
+            false,
+        )]);
+        assert!(holds(
+            &sent,
+            &[
+                only(&text),
+                opens("/kept/1.pdf"),
+                first_part,
+                second,
+                second_part
+            ]
+        ));
         let heard = "voice note (machine transcript; may mishear words): four";
         assert!(holds(&sent, &[only(&format!("{text}\n{heard}"))]));
         let picture = ContentBlock::media("data:x", "image/png", Some("terms.pdf".into()));

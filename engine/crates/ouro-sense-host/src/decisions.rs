@@ -279,6 +279,26 @@ pub(super) struct Restored {
 pub(super) struct Decisions<'a>(pub &'a ArcStore);
 
 impl Decisions<'_> {
+    /// A settled card keeps its reply numbers until its original deadline, including after restart.
+    pub(super) fn reserved_numbers(&self, conversation: &str, now_ms: u64) -> Result<Vec<u64>> {
+        let cards =
+            self.0
+                .side_effect_payloads_with("decisions:card:", "$.conversation", conversation)?;
+        let mut numbers = Vec::new();
+        for card in cards {
+            let Card::Approval {
+                first,
+                ui,
+                expires_at_ms,
+                ..
+            } = serde_json::from_value(card)?;
+            if expires_at_ms > now_ms {
+                numbers.extend((first..first + ui.actions.len()).map(|n| n as u64));
+            }
+        }
+        Ok(numbers)
+    }
+
     /// Keeps `pending` open in `conversation` and gives it its number.
     pub fn open_approval(&self, conversation: &str, pending: &mut PendingApproval) -> Result<()> {
         let p = &pending.prompt;

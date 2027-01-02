@@ -304,9 +304,13 @@ impl Host {
             .div_ceil(60_000);
         let store = &self.inner.store;
         let asked = self.asks_of(conversation)?;
+        let reserved = self
+            .decisions()
+            .reserved_numbers(&conv_key(sense, conversation), self.now())
+            .map_err(|e| e.to_string())?;
         let number = self.free_number(NUMBERED_AFTER + 1, |n| {
-            asked.iter().any(|ask| ask.number == n) || self.names_a_card(n)
-        });
+            asked.iter().any(|ask| ask.number == n) || reserved.contains(&n) || self.names_a_card(n)
+        })?;
         let (before, text) = match self.stored_arguments(&prompt) {
             Some(arguments) => {
                 let (before, arguments) = whole_arguments(&arguments);
@@ -460,17 +464,19 @@ impl Host {
             .collect()
     }
 
-    /// The numbers of the questions put to `conversation` that may still be answered. One that
-    /// can't be read has none to give.
-    pub(super) fn numbers_asked(&self, conversation: &str) -> Vec<u64> {
-        let asks = self.asks_of(conversation).unwrap_or_default();
-        let waits = |ask: &Ask| self.still_waits(&ask.checkpoint_id).unwrap_or(true);
-        asks.iter().filter(|a| waits(a)).map(|a| a.number).collect()
+    /// Issued question numbers stay reserved until their original deadlines, even once answered.
+    pub(super) fn numbers_asked(&self, conversation: &str) -> Result<Vec<u64>, String> {
+        let asks = self.asks_of(conversation)?;
+        Ok(asks
+            .iter()
+            .filter(|ask| ask.expires_at_ms > self.now())
+            .map(|ask| ask.number)
+            .collect())
     }
 
     /// A number for a request: the first from a random one up that isn't `taken`. Nobody can name
     /// it who hasn't seen the message it is in. Tests count from `low`.
-    pub(super) fn free_number(&self, low: u64, taken: impl Fn(u64) -> bool) -> u64 {
+    pub(super) fn free_number(&self, low: u64, taken: impl Fn(u64) -> bool) -> Result<u64, String> {
         let start = if self.inner.config.numbers_in_order {
             low
         } else {
@@ -478,7 +484,18 @@ impl Host {
             OsRng.fill(&mut random);
             SEEN_FROM + u64::from_le_bytes(random) % (NO_NUMBER - SEEN_FROM)
         };
-        (start..).find(|n| !taken(*n)).unwrap_or(start)
+        let low = if self.inner.config.numbers_in_order {
+            low
+        } else {
+            SEEN_FROM
+        };
+        (start..NO_NUMBER)
+            .chain(low..start)
+            .find(|n| !taken(*n))
+            .ok_or_else(|| {
+                "No unused approval number is available; wait for an earlier request to expire."
+                    .into()
+            })
     }
 
     /// Whether the turn that says a question or card ended has reached the chat, or is over.
