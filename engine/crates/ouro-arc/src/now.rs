@@ -361,6 +361,22 @@ impl ArcStore {
         self.moments(&span, NAMED, &id)
     }
 
+    /// How many messages went out to each chat after `after_ms`, where any did.
+    pub fn sent_after(&self, after_ms: u64) -> Result<Vec<(String, usize)>> {
+        let span = Span {
+            since: Some(Mark::at(after_ms.saturating_add(1))),
+            own: true,
+            ..Span::default()
+        };
+        self.spanned(
+            &span,
+            false,
+            "SELECT session, count(*) FROM spanned WHERE kind = 'sense.outbound' GROUP BY session",
+            &"",
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+
     /// [`Self::moments_named`] with the words of a message or note a model refused, and whether it
     /// did. Everything else leaves those words out, because a model that meets them by chance
     /// refuses that turn too.

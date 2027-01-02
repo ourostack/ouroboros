@@ -13,7 +13,7 @@ use jiff::tz::TimeZone;
 use ouro_arc::ArcStore;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::turn::NewsStep;
-use ouro_core::{Clock, TurnClock};
+use ouro_core::{Clock, Trust, TurnClock};
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::Value;
@@ -345,7 +345,7 @@ impl crate::Daemon {
             &self.redactor,
             opening.and_then(|_| self.state.get().map(|s| s.arc.as_ref())),
             friend_id,
-            opening.and_then(|req| req.inbound_key.as_deref()),
+            opening,
             now_ms,
         )
     }
@@ -375,11 +375,11 @@ fn clock_lines(
     redactor: &SecretRedactor,
     arc: Option<&ArcStore>,
     friend_id: Option<&str>,
-    inbound_key: Option<&str>,
+    opening: Option<&crate::TurnRequest>,
     now_ms: u64,
 ) -> Vec<String> {
     let friend_id = friend_id.map(str::trim).filter(|s| !s.is_empty());
-    let sender = sender_lines(arc, bundle_root, friend_id, inbound_key, now_ms);
+    let sender = sender_lines(arc, bundle_root, friend_id, opening, now_ms);
     std::iter::once(format!("time_utc: {}", crate::format_utc_iso8601(now_ms)))
         .chain(
             sender
@@ -417,13 +417,13 @@ pub(crate) fn news_clock(
 }
 
 /// The turn context's lines about the sender's time: their local time and part of day,
-/// and how long since they last wrote. A turn with no sender (a habit, the
-/// owner's terminal) is told the owner's time.
+/// how long since they last wrote, and how many messages they were sent since. A turn with no
+/// sender (a habit, the owner's terminal) is told the owner's time, and what has piled up for them.
 fn sender_lines(
     arc: Option<&ArcStore>,
     bundle_root: &Path,
     friend_id: Option<&str>,
-    inbound_key: Option<&str>,
+    opening: Option<&crate::TurnRequest>,
     now_ms: u64,
 ) -> Vec<String> {
     let friends = BundleFriends::new(bundle_root);
@@ -451,15 +451,60 @@ fn sender_lines(
             )
         }
     }];
-    if let (Some(arc), Some(p)) = (arc, &sender)
-        && let Ok(Some(at)) = last_wrote(arc, p, inbound_key)
+    // Others read a group, so it isn't told how much somebody there was sent alone.
+    let alone = opening.is_some_and(|req| req.group.is_none());
+    // A job or habit may be about to write to the owner. Somebody unknown has no friend id either.
+    let own_work = alone
+        && friend_id.is_none()
+        && opening.is_some_and(|req| req.trust == Trust::Family && req.sender_name.is_none());
+    let about = sender.as_ref().or(owner.as_ref().filter(|_| own_work));
+    let before = opening.and_then(|req| req.inbound_key.as_deref());
+    if let (Some(arc), Some(p)) = (arc, about)
+        && let Ok(Some(at)) = last_wrote(arc, p, before)
     {
-        lines.push(format!(
-            "previous_message: {name} last wrote {}",
-            ago(now_ms.saturating_sub(at))
-        ));
+        let sent = match alone {
+            true => sent_since(arc, &friends, p, at).unwrap_or(0),
+            false => 0,
+        };
+        if sender.is_some() || sent > 1 {
+            let sent = (sent > 0).then(|| format!("; {sent} sent since"));
+            lines.push(format!(
+                "previous_message: {name} last wrote {}{}",
+                ago(now_ms.saturating_sub(at)),
+                sent.unwrap_or_default()
+            ));
+        }
     }
     lines
+}
+
+/// How many messages `person` was sent after `at_ms`, by any session, in chats with them alone.
+/// Sends from the agent's other machines count when they went through this one, as they do in a
+/// chat that lives here.
+pub(crate) fn sent_since(
+    arc: &ArcStore,
+    friends: &BundleFriends,
+    person: &FriendRecord,
+    at_ms: u64,
+) -> ouro_arc::Result<usize> {
+    let mut sent = 0;
+    for (session, count) in arc.sent_after(at_ms)? {
+        let Some((transport, conv)) = session.split_once(':') else {
+            continue;
+        };
+        // What is said in a call is heard as it is said, and an agent speaks for people over MCP.
+        if transport.starts_with("voice") || transport == "mcp" {
+            continue;
+        }
+        if let (None, Some(ext), tenant) = arc.chat_identity(transport, conv)?
+            && friends
+                .lookup_in_tenant(transport, &ext, tenant.as_deref())
+                .is_some_and(|f| f.id == person.id)
+        {
+            sent += count;
+        }
+    }
+    Ok(sent)
 }
 
 /// When `person` last wrote, in any chat, before `before_key`.

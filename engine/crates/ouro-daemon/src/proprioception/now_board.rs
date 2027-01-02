@@ -1199,7 +1199,14 @@ impl<'a> Labels<'a> {
                 },
                 ago_ms: ago(at),
             },
-            None => Since::Nothing { who },
+            None => {
+                let wrote = local_time::last_wrote(self.arc, &person, None).unwrap_or(None);
+                let sent = |at| local_time::sent_since(self.arc, &self.friends, &person, at).ok();
+                Since::Nothing {
+                    who,
+                    piled: wrote.and_then(|at| Some((sent(at)?, ago(at)))),
+                }
+            }
         })
     }
 
