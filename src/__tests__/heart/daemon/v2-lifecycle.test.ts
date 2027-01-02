@@ -189,6 +189,9 @@ describe("ouro up", () => {
     await runOuroCli(["up", "--agent", "Ada"], deps)
     await runOuroCli(["stop", "--agent", "ADA"], deps)
     await runOuroCli(["status", "--agent", "Ada"], deps)
+    const repaired = vi.fn(async () => 0)
+    await runOuroCli(["repair", "--agent", "Ada"], { ...deps, runV2Command: repaired })
+    expect(repaired).toHaveBeenCalledWith("doctor", ["doctor", "--fix", "--probe", "--bundle", path.join(bundlesRoot, "ada.ouro")])
     expect(asked).toEqual(["up ada", "down ada", "status ada"])
     for (const name of ["SerpentGuide", "butler"]) {
       await expect(runOuroCli(["up", "--agent", name], deps)).rejects.toMatchObject({ code: "no-agent" })

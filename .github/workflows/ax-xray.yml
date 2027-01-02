@@ -155,7 +155,8 @@ jobs:
       # name the argument, an unknown tool that names a real one).
       - name: Ouro AX X-ray over mcp-serve
         run: |
-          mkdir -p xray-mcp
+          mkdir -p xray-mcp "$RUNNER_TEMP/xray-mcp-home/AgentBundles/ax-xray.ouro"
+          echo '{"version":2,"enabled":true}' > "$RUNNER_TEMP/xray-mcp-home/AgentBundles/ax-xray.ouro/agent.json"
           node src/ouro-ax/xray.ts \
             --mcp "node dist/heart/daemon/ouro-entry.js mcp-serve --agent ax-xray" --name ouro \
             --inventory ax-census/inventory.json \
