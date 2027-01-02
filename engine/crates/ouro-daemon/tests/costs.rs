@@ -127,6 +127,17 @@ impl World {
         serde_json::from_str(&self.answer("asks")).unwrap()
     }
 
+    fn query(&self, sql: &str) -> Value {
+        let reader = Metered::new("fictional-reader", "reader", None);
+        self.chat(
+            "reader",
+            Trust::Family,
+            &format!("/tool arc_query {}", json!({"sql": sql})),
+            &reader,
+        );
+        serde_json::from_str(&self.answer("reader")).unwrap()
+    }
+
     /// What the newest tool call in `session` answered.
     fn answer(&self, session: &str) -> String {
         let arc = self.daemon.arc_store().unwrap();
@@ -190,12 +201,8 @@ impl ModelExecutor for WakeRequests {
                 tool.name
             );
             assert_eq!(
-                declared.unwrap().effect,
-                if tool.name == "read_file" {
-                    Effect::Read
-                } else {
-                    Effect::Write
-                }
+                declared.unwrap().effect == Effect::Read,
+                tool.name == "read_file"
             );
         }
         if self.reject_first {
@@ -221,6 +228,155 @@ impl ModelExecutor for WakeRequests {
             events.push(ModelEvent::Stop(ouro_core::StopReason::EndTurn));
         }
         Ok(call.stream(Box::new(events.into_iter().map(Ok))))
+    }
+}
+
+#[test]
+fn no_op_tool_invocations_leave_a_monitor_rested_after_reopening() {
+    for name in ["open_folder", "job_kill"] {
+        let w = world_named("fictional-fern");
+        let input = if name == "job_kill" {
+            let seed = Metered::new("fictional", "fictional", None);
+            w.chat(
+                "cli",
+                Trust::Family,
+                &format!(
+                    "/tool shell {}",
+                    json!({"command": "echo fictional", "background": true})
+                ),
+                &seed,
+            );
+            let started: Value = serde_json::from_str(&w.answer("cli")).unwrap();
+            let job = started["job_id"].as_str().unwrap();
+            crate::patience::until("the fictional job has already exited", || {
+                w.chat(
+                    "status",
+                    Trust::Family,
+                    &format!("/tool job_status {}", json!({"job_id": job})),
+                    &seed,
+                );
+                let status: Value = serde_json::from_str(&w.answer("status")).unwrap();
+                status["status"] == "exited"
+            });
+            json!({"job_id": job})
+        } else {
+            json!({})
+        };
+        let mut wake = TurnRequest::new("scheduled:fictional-monitor", "Inspect the stand-in.");
+        wake.trust = Trust::Family;
+        wake.inbound_key = Some("no-op-wake".into());
+        let model = WakeRequests {
+            usage: used(8, 2),
+            reject_first: false,
+            skip: false,
+            tool: Some(ToolCall {
+                id: "stand-in-effect".into(),
+                name: name.into(),
+                input,
+            }),
+            fail_after_tool: false,
+        };
+        w.daemon.run_turn(&wake, &model).unwrap();
+        let sql = "SELECT outcome FROM turn_attempts WHERE inbound_key='no-op-wake'";
+        assert_eq!(w.query(sql)["rows"][0]["outcome"], "rested", "{name}");
+        let root = w.daemon.bundle().root().to_path_buf();
+        drop(w.daemon);
+        let w = World {
+            daemon: Daemon::open(&root).unwrap().with_clock(w.clock.clone()),
+            ..w
+        };
+        assert_eq!(w.query(sql)["rows"][0]["outcome"], "rested", "{name}");
+    }
+}
+
+#[test]
+fn a_shell_effect_before_a_nonzero_exit_keeps_the_monitor_acted() {
+    let w = world_named("fictional-fern");
+    let path = w.daemon.bundle().root().join("fictional-effect.txt");
+    let command = if cfg!(windows) {
+        format!("echo fictional > \"{}\" & exit /b 1", path.display())
+    } else {
+        format!("printf fictional > '{}'; exit 1", path.display())
+    };
+    let mut wake = TurnRequest::new("scheduled:fictional-monitor", "Inspect the stand-in.");
+    wake.trust = Trust::Family;
+    wake.inbound_key = Some("partial-effect-wake".into());
+    let model = WakeRequests {
+        usage: used(8, 2),
+        reject_first: false,
+        skip: false,
+        tool: Some(ToolCall {
+            id: "stand-in-effect".into(),
+            name: "shell".into(),
+            input: json!({"command": command}),
+        }),
+        fail_after_tool: false,
+    };
+    w.daemon.run_turn(&wake, &model).unwrap();
+    assert!(std::fs::read_to_string(path).unwrap().contains("fictional"));
+    let sql = "SELECT outcome FROM turn_attempts WHERE inbound_key='partial-effect-wake'";
+    assert_eq!(w.query(sql)["rows"][0]["outcome"], "acted");
+    let root = w.daemon.bundle().root().to_path_buf();
+    drop(w.daemon);
+    let w = World {
+        daemon: Daemon::open(&root).unwrap().with_clock(w.clock.clone()),
+        ..w
+    };
+    assert_eq!(w.query(sql)["rows"][0]["outcome"], "acted");
+}
+
+#[test]
+fn a_partial_provider_usage_report_keeps_each_missing_count_unknown() {
+    use ouro_providers::{
+        FakeResponse, FakeTransport, OpenAiResponsesProvider, ResponsesConfig,
+    };
+
+    for complete in [false, true] {
+        let w = world_named("fictional-fern");
+        let transport = Arc::new(FakeTransport::new());
+        let usage = if complete {
+            json!({
+                "input_tokens": 9, "output_tokens": 0,
+                "input_tokens_details": {"cached_tokens": 0}
+            })
+        } else {
+            json!({"input_tokens": 9})
+        };
+        transport.push(FakeResponse::json(
+            200,
+            &json!({
+                "id": "fictional-response", "model": "fictional-answer",
+                "output": [{
+                    "type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "NO_REPLY"}]
+                }],
+                "usage": usage
+            }),
+        ));
+        let model = OpenAiResponsesProvider::new(ResponsesConfig::new("fictional-key"), transport);
+        let mut wake = TurnRequest::new("scheduled:fictional-monitor", "Inspect the stand-in.");
+        wake.trust = Trust::Family;
+        wake.inbound_key = Some("partial-usage-wake".into());
+        w.daemon.run_turn(&wake, &model).unwrap();
+        let answer = w.query(
+            "SELECT input_tokens,cached_tokens,output_tokens FROM model_calls \
+             WHERE turn_id='partial-usage-wake'",
+        );
+        let rows = answer["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{answer}");
+        if complete {
+            assert_eq!(rows[0]["input_tokens"], 9);
+            assert_eq!(rows[0]["cached_tokens"], 0);
+            assert_eq!(rows[0]["output_tokens"], 0);
+        } else {
+            assert!(rows[0]["cached_tokens"].is_null(), "{answer}");
+            assert!(rows[0]["output_tokens"].is_null(), "{answer}");
+            assert!(rows[0]["input_tokens"].is_null(), "{answer}");
+        }
+        let total = w.query(
+            "SELECT total_input_tokens FROM model_calls WHERE turn_id='partial-usage-wake'",
+        );
+        assert_eq!(total["rows"][0]["total_input_tokens"], 9, "{total}");
     }
 }
 
