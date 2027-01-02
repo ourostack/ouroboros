@@ -1,0 +1,34 @@
+name: probe stand-in
+on:
+  push:
+    branches: [probe/stand-in-small]
+permissions:
+  contents: read
+jobs:
+  run:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: without the fix, ref: bb94cd136c2b28c9c355b11281beddf6b4602ec7, pause: no, cmd: "cargo test -p ouro-core --no-fail-fast"}
+          - {name: with the fix, ref: c87deaca9a7ecb36dc9a1cd31e9644dd71f235eb, pause: no, cmd: "cargo test -p ouro-core --no-fail-fast"}
+          - {name: clippy, ref: c87deaca9a7ecb36dc9a1cd31e9644dd71f235eb, pause: no, cmd: "cargo clippy -p ouro-core -p ouro-daemon --all-targets -- -D warnings && cargo fmt --check"}
+          - {name: pause without the fix, ref: bb94cd136c2b28c9c355b11281beddf6b4602ec7, pause: yes, cmd: "cargo test -p ouro-core a_delayed_picture"}
+          - {name: pause with the fix, ref: c87deaca9a7ecb36dc9a1cd31e9644dd71f235eb, pause: yes, cmd: "cargo test -p ouro-core a_delayed_picture"}
+          - {name: repeats with the fix, ref: c87deaca9a7ecb36dc9a1cd31e9644dd71f235eb, pause: no, cmd: "python3 -u tools/repeat_tests.py --base bb94cd136c2b28c9c355b11281beddf6b4602ec7~1 --crowd 96"}
+          - {name: many repeats without the fix, ref: bb94cd136c2b28c9c355b11281beddf6b4602ec7, pause: no, cmd: "python3 -u tools/repeat_tests.py a_delayed_picture_refusal_does_not_remember_a_failed_omission --crowd 96 --runs 3000"}
+          - {name: many repeats with the fix, ref: c87deaca9a7ecb36dc9a1cd31e9644dd71f235eb, pause: no, cmd: "python3 -u tools/repeat_tests.py a_delayed_picture_refusal_does_not_remember_a_failed_omission --crowd 96 --runs 3000"}
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with: {ref: "${{ matrix.ref }}", fetch-depth: 20, persist-credentials: false}
+      - run: rustup show active-toolchain || rustup toolchain install
+        working-directory: engine
+      - if: matrix.pause
+        run: |
+          sed -i 's/^        let word_due = first_word.due(.*;$/&\n        std::thread::sleep(Duration::from_millis(25));/' engine/crates/ouro-core/src/turn.rs
+          git diff --stat; git diff | grep '^+'
+      - run: ${{ matrix.cmd }}
+        working-directory: engine
