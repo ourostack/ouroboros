@@ -141,14 +141,18 @@ impl Running {
                     Ok(ModelEvent::Block(block)) => {
                         // A label also goes where a block follows it.
                         let kept = crate::copied_label::without(&wrote.borrow()).len();
-                        wrote.borrow_mut().truncate(kept);
+                        wrote.borrow_mut().truncate(kept); // unseen: a copy that only tells whether this is an answer
                         called.set(called.get() || matches!(block, ContentBlock::ToolUse { .. }));
                     }
                     // Some providers end a reply with calls in it this way too.
-                    Ok(ModelEvent::Stop(StopReason::EndTurn)) if text_goes_out && !called.get() => {
-                        if !crate::is_silent_reply(crate::copied_label::without(&wrote.borrow())) {
-                            token.answered();
-                        }
+                    Ok(ModelEvent::Stop(StopReason::EndTurn))
+                        if text_goes_out
+                            && !called.get()
+                            && !crate::is_silent_reply(crate::copied_label::without(
+                                &wrote.borrow(),
+                            )) =>
+                    {
+                        token.answered();
                     }
                     _ => {}
                 }
