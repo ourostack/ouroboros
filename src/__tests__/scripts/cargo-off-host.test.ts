@@ -190,7 +190,11 @@ case "$*" in
       *--allow-escape-sequences*) echo "unknown flag: --allow-escape-sequences" >&2; exit 1 ;;
     esac
     cat "${base}/log" ;;
-  *runs/7/jobs*) record jobs; echo "gh upgrade available" >&2; echo 9 ;;
+  *runs/7/jobs*)
+    record jobs
+    echo "gh upgrade available" >&2
+    jq -r "$4" <<< '{"jobs":[{"name":"cargo failed","id":8},{"name":"cargo","id":9}]}'
+    ;;
   *runs/7*)
     record status
     read -r status attempt < "${base}/answers"
@@ -1098,16 +1102,34 @@ setTimeout(() => {
     expect(run.stderr).not.toContain("cargo on-host")
   })
 
-  it("reports cargo's failure in the log without failing the run, so GitHub emails nobody", () => {
+  it.each([0, 101])("records cargo's exit code %i and leaves the launcher marker intact", (code) => {
     const workflow = fs.readFileSync(path.resolve(__dirname, "../../../.github/workflows/cargo-off-host.yml"), "utf8")
-    const step = workflow.slice(workflow.lastIndexOf("run: |") + "run: |".length)
+    const stepStart = workflow.indexOf("        run: |", workflow.indexOf("      - name: cargo\n"))
+    const stepEnd = workflow.indexOf("\n  cargo-failed:", stepStart)
+    const step = workflow.slice(stepStart + "        run: |\n".length, stepEnd)
     const { base } = setUp()
-    fs.writeFileSync(path.join(base, "bin/cargo"), '#!/bin/bash\necho "cargo $*"\nexit 101\n', { mode: 0o755 })
+    fs.writeFileSync(path.join(base, "bin/cargo"), `#!/bin/bash\necho "cargo $*"\nexit ${code}\n`, { mode: 0o755 })
+    const output = path.join(base, "output")
+    fs.writeFileSync(output, "")
     const run = childProcess.spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", step], {
       encoding: "utf8",
-      env: { ...process.env, PATH: `${base}/bin:${process.env.PATH}`, ARGS: '["test","@root@/a"]', GITHUB_WORKSPACE: "/w" },
+      env: { ...process.env, PATH: `${base}/bin:${process.env.PATH}`, ARGS: '["test","@root@/a"]', GITHUB_WORKSPACE: "/w", GITHUB_OUTPUT: output },
     })
-    expect(run.stdout).toBe("@@cargo-begin /w\ncargo test /w/a\n\n@@cargo-end 101\n")
+    expect(workflow).toMatch(/jobs:\n  cargo:\n    runs-on: .+\n    outputs:\n      cargo_exit_code: \$\{\{ steps\.cargo\.outputs\.exit_code \}\}/)
+    expect(workflow).toMatch(/  cargo-failed:\n    name: cargo failed\n    needs: cargo\n    if: needs\.cargo\.outputs\.cargo_exit_code != '0'\n    continue-on-error: true/)
+    expect(workflow).toContain('echo "::error::cargo exited with status $CARGO_EXIT_CODE"')
+    expect(workflow).toContain('exit "$CARGO_EXIT_CODE"')
+    expect(run.stdout).toBe(`@@cargo-begin /w\ncargo test /w/a\n\n@@cargo-end ${code}\n`)
+    expect(fs.readFileSync(output, "utf8")).toBe(`exit_code=${code}\n`)
     expect(run.status).toBe(0)
+    if (code !== 0) {
+      const reportStart = workflow.indexOf("        run: |\n", workflow.indexOf("  cargo-failed:"))
+      const report = childProcess.spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", workflow.slice(reportStart + "        run: |\n".length)], {
+        encoding: "utf8",
+        env: { ...process.env, CARGO_EXIT_CODE: String(code) },
+      })
+      expect(report.stdout).toBe(`::error::cargo exited with status ${code}\n`)
+      expect(report.status).toBe(code)
+    }
   })
 })
