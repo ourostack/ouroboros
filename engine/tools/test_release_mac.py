@@ -59,9 +59,9 @@ class Take(unittest.TestCase):
             found = r.take(HERE)
         return found and self.commits.index(found[0])
 
-    def carried(self, place):
+    def carried(self, place, meanwhile=lambda: None):
         """Whether the push at this place leaves its Linux and Windows programs to a newer one."""
-        with mock.patch.dict(os.environ, GITHUB_SHA=self.commits[place]):
+        with mock.patch.dict(os.environ, GITHUB_SHA=self.commits[place]), mock.patch.object(r.time, "sleep", lambda _: meanwhile()):
             return bool(self.take(do=r.carried))
 
     def test_the_newest_push_goes_whichever_push_asked(self):
@@ -182,6 +182,21 @@ class Take(unittest.TestCase):
         self.assertFalse(self.carried(2))
         self.jobs[2] = [*PASSED, job(r.MAC, conclusion="failure")]
         self.assertTrue(self.carried(2))
+
+    def test_what_a_mac_chose_just_before_is_finished_too(self):
+        def says_so():
+            self.takes[self.commits[2]], self.jobs[OTHER] = [OTHER], [job(r.MAC, "in_progress")]
+        self.assertFalse(self.carried(2, says_so))
+
+    def test_the_one_this_mac_waited_for_stays_in_reach_however_many_land_meanwhile(self):
+        self.jobs[3], pushes = [job(r.AHEAD, "in_progress")], [1, 2, 3]
+
+        def meanwhile(_):
+            self.commits.append(self.commit())
+            self.jobs.update({3: PASSED, 4: [job(r.AHEAD, "in_progress")]})
+            pushes[:] = [4]  # the others are past what GitHub is asked for
+        with mock.patch.object(r.time, "sleep", meanwhile):
+            self.assertEqual(self.take(pushes), 3)
 
     def test_what_is_released_needs_no_builds(self):
         self.git("tag", "v2-2.0.69", self.commits[3])

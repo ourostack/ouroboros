@@ -109,7 +109,10 @@ def on_a_mac(commit, this_run=None):
 
 def recent():
     """The newest pushes to main that release something, newest first."""
-    pushes = api(f"actions/workflows/{WORKFLOW}/runs?branch=main&event=push&per_page={RECENT}")["workflow_runs"]
+    return newest_first(api(f"actions/workflows/{WORKFLOW}/runs?branch=main&event=push&per_page={RECENT}")["workflow_runs"])
+
+
+def newest_first(pushes):
     return sorted(pushes, key=lambda p: p["created_at"], reverse=True)
 
 
@@ -126,15 +129,17 @@ def carried():
     commit = os.environ["GITHUB_SHA"]
     if tag := released(commit):
         return f"it's in {tag}"
-    mac = on_a_mac(commit)
-    if mac and not mac[0]:
+    has_it = lambda: (on_a_mac(commit) or (True,))[0] is False
+    if has_it():
         return None
     for push in recent():
         if push["head_sha"] == commit:
             return None
         no = why_not(push, None)
         if not no or not no[0]:
-            return f"{push['head_sha'][:9]} carries it"
+            # A Mac says what it has some seconds after it chose. One that chose this before the newer one could be taken has by now.
+            time.sleep(60)
+            return None if has_it() else f"{push['head_sha'][:9]} carries it"
         print(f"{push['head_sha'][:9]} can't carry it: {no[1]}.", file=sys.stderr)
     return None
 
@@ -146,8 +151,8 @@ def take(this_run):
     end = time.monotonic() + 25 * 60
     while pushes and (why_not(pushes[0], this_run) or ("", ""))[1] == LOOKING and time.monotonic() < end:
         time.sleep(30)
-    # Asked again, because those it knew of can have given way to one that landed meanwhile: `carried`.
-    pushes = recent()
+    # Those it knew of can have given way to one that landed meanwhile: `carried`.
+    pushes = newest_first({p["id"]: p for p in [*pushes, *recent()]}.values())
     fetch()
     for push in pushes:
         commit = push["head_sha"]
