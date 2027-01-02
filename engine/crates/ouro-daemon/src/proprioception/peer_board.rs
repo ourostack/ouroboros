@@ -11,6 +11,8 @@ use super::lessons;
 use super::limits::{self, Limit};
 use super::now_board::View;
 use super::related::{MORE, Page, cards_in, plain};
+use super::seals::Seal;
+use super::shown::Shown;
 use ouro_arc::ArcStore;
 use ouro_core::Trust;
 use ouro_core::redact::SecretRedactor;
@@ -341,6 +343,18 @@ pub(crate) fn made(
         }
     }
     let all = (lessons.len(), limits.len());
+    // Nor does anything from a sealed place go, or what says nothing of where it is from: a card
+    // and a lesson never do.
+    let may = match arc {
+        Some(arc) => Shown::to_peers(arc, bundle_root),
+        None => Shown::default(),
+    };
+    let sealed = may.any_sealed() || arc.is_none() && Seal::for_peers(bundle_root).is_some();
+    if sealed {
+        lessons.clear();
+        off.extend(candidates.drain(..).map(|(row, ..)| row.id));
+        limits.retain(|limit| arc.is_some() && may.limit(limit));
+    }
     lessons.retain(|line| list.is_some() && goes(line, &mut rules));
     limits.retain(|l| {
         let by = l.said_by.as_deref().unwrap_or_default();

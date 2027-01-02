@@ -19,7 +19,7 @@ use ouro_core::ToolContext;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 pub(crate) const SOURCES: &str = "record_sources";

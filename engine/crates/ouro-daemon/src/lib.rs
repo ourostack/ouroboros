@@ -9300,18 +9300,18 @@ impl Daemon {
 
     /// What was said in the chat of `req` on the agent's other copies, and whether any of it may
     /// be missing. `spent` is from [`Self::read_notes`].
-    /// With `whole`, when only Family reads the chat, also which cards changed there.
+    /// `whole` is when only Family reads the chat, and with `cards` it also says which changed there.
     fn quotes(
         &self,
         req: &TurnRequest,
         history: &[Message],
-        whole: bool,
+        (whole, cards): (bool, bool),
         spent: &mut NotesRead,
     ) -> Option<String> {
         let copies = self.copies()?;
         let mut missed = false;
         let words = copies.conversation(req, history, whole, &mut missed, spent);
-        let cards = whole.then(|| copies.cards_elsewhere(missed)).flatten();
+        let cards = cards.then(|| copies.cards_elsewhere(missed)).flatten();
         let words: Vec<_> = words.into_iter().chain(cards).collect();
         (!words.is_empty()).then(|| self.redactor.redact(&words.join("\n")))
     }
@@ -9666,12 +9666,10 @@ impl Daemon {
             };
             *preparation.notes_read() = read;
         }
-        let whole = self
-            .view(req, &shared.arc, &req.session)
-            .for_board(req)
-            .whole;
+        let view = self.view(req, &shared.arc, &req.session).for_board(req);
+        let shows = (view.whole, view.whole && view.shown.unplaced());
         let quotes = (!first_look)
-            .then(|| self.quotes(req, &history, whole, preparation.notes_read()))
+            .then(|| self.quotes(req, &history, shows, preparation.notes_read()))
             .flatten();
         let mut can_wait = CanWait::default();
         mailbox.beat();
@@ -11303,8 +11301,8 @@ impl Daemon {
             .map(|notes| self.notes_at_last(&asked, notes, mailbox.cancel_token()))
             .map(|read| read.unwrap_or_else(NotesRead::failed))
             .unwrap_or_default();
-        if !first_look && let Some(quotes) = self.quotes(&asked, &history, only_family, &mut untold)
-        {
+        let shows = (only_family, only_family && view.shown.unplaced());
+        if !first_look && let Some(quotes) = self.quotes(&asked, &history, shows, &mut untold) {
             looped.only_in_requests(opened, quotes);
         }
         let rng = OsRng;

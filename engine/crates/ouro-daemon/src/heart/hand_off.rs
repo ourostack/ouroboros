@@ -28,6 +28,7 @@ use crate::heart::looks;
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
 use crate::proprioception::card_words::CardDesks;
+use crate::proprioception::seals;
 use ouro_arc::{
     ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask,
     TASK_PAUSED, TASK_WATCHING, format_iso8601_utc,
@@ -1189,7 +1190,12 @@ pub(crate) fn call(
             tools,
             cancel,
         ),
-        (false, true, false) => say(store, redactor, now_ms, input, ctx, tools, cancel),
+        (false, true, false) => {
+            if let Some((root, id)) = bundle_root.zip(text(input, "id")) {
+                seals::may_reach(store, root, &ctx.session_id, &format!("scheduled:{id}"))?;
+            }
+            say(store, redactor, now_ms, input, ctx, tools, cancel)
+        }
         (false, false, true) => ask(store, redactor, input, ctx),
         _ => Err(
             "pass one of these: `job` with `done_when` to hand a job off, `id` with `say` to tell \
@@ -1263,7 +1269,10 @@ fn start(
     let part_of = text(input, "part_of");
     let answer_to = match &input["answer_to"] {
         Value::Null => None,
-        to if text(to, "sense").is_some() && text(to, "conversation_id").is_some() => {
+        to if let (Some(sense), Some(chat)) = (text(to, "sense"), text(to, "conversation_id")) => {
+            if let Some(root) = bundle_root {
+                seals::may_send(store, root, &ctx.session_id, sense, chat)?;
+            }
             Some(answer_to(store, host, to)?)
         }
         _ => {

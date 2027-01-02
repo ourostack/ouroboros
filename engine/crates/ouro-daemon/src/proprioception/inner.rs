@@ -7,6 +7,7 @@ mod same_fault;
 use crate::heart::notes::{self, Past};
 use crate::proprioception::now_board::View;
 use crate::proprioception::related::Desk;
+use crate::proprioception::shown::Shown;
 use crate::senses::peers;
 use ouro_arc::{ArcStore, JobStatus, KIND_HABITS, OwedChat, extract_habit_status};
 use ouro_core::ModelExecutor;
@@ -47,14 +48,18 @@ pub(crate) fn with_desk(
     let board = view.board(now_ms, desk);
     let body = inner.map(|model| {
         sense_in(
-            turn,
+            (turn, &view.shown),
             view.arc,
             view.bundle_root,
             &view.steering.active(None),
             view.session,
             disk_of(view.bundle_root),
             model.cached_token_expiry_ms(),
-            &|| notes::past(view.bundle_root, now_ms, &notes::on_github),
+            &|| match view.shown.unplaced() {
+                true => notes::past(view.bundle_root, now_ms, &notes::on_github),
+                // A note says nothing of the chat it came from.
+                false => Vec::new(),
+            },
             now_ms,
         )
         .redacted(redactor)
@@ -195,8 +200,19 @@ fn chat_tag(inbound_key: &str) -> String {
     key(&["chat", inbound_key])
 }
 
-fn chat_label(chat: &OwedChat) -> String {
-    label(&format!("{}:{}", chat.transport, chat.conversation_id))
+/// A chat that isn't named here.
+const KEPT_CHAT: &str = "a chat you aren't shown here";
+
+fn chat_id(chat: &OwedChat) -> String {
+    format!("{}:{}", chat.transport, chat.conversation_id)
+}
+
+fn chat_label(chat: &OwedChat, held: &BTreeSet<String>) -> String {
+    let id = chat_id(chat);
+    match held.contains(&id) {
+        true => KEPT_CHAT.into(),
+        false => label(&id),
+    }
 }
 
 fn label(text: &str) -> String {
@@ -254,7 +270,7 @@ impl Changes {
 /// heartbeat in a `turn` can be the agent's own: one run by hand is the round somebody asked for.
 #[allow(clippy::too_many_arguments)]
 fn sense_in(
-    turn: Option<&str>,
+    turn: (Option<&str>, &Shown),
     arc: &ArcStore,
     root: &Path,
     active: &[ActiveTurn],
@@ -272,7 +288,7 @@ fn sense_in(
 
 #[allow(clippy::too_many_arguments)]
 fn read_body(
-    turn: Option<&str>,
+    (turn, may): (Option<&str>, &Shown),
     arc: &ArcStore,
     root: &Path,
     active: &[ActiveTurn],
@@ -285,8 +301,17 @@ fn read_body(
     let running = active.iter().filter(|t| t.session_id != session).count()
         + arc.list_jobs(Some(JobStatus::Running))?.len();
     let day_ago = now.saturating_sub(24 * HOUR_MS);
-    let (abandoned, unknown) = arc.failures_since(day_ago)?;
+    let (abandoned, mut unknown) = arc.failures_since(day_ago)?;
+    for send in &mut unknown {
+        let to = send.recipient.as_deref();
+        if !to.map_or_else(|| may.unplaced(), |to| may.session(arc, to)) {
+            (send.recipient, send.reason) = (Some(KEPT_CHAT.into()), None);
+        }
+    }
     let chats = arc.owed_inbound(now.saturating_sub(OWED_WINDOW_MS))?;
+    let held = (chats.iter().map(chat_id))
+        .filter(|chat| !may.session(arc, chat))
+        .collect();
     let streaks = fix::streaks(arc, root, &chats)?;
     let heartbeat = session == "habit:heartbeat";
     // Sign-ins that end soon are the heartbeat's to follow up, so one habit hears of each; while
@@ -300,6 +325,7 @@ fn read_body(
         abandoned,
         unknown,
         chats,
+        held,
         streaks,
         past: if heartbeat { past() } else { Vec::new() },
         disk,
@@ -360,6 +386,8 @@ struct Reading {
     abandoned: u64,
     unknown: Vec<ouro_arc::UnconfirmedSend>,
     chats: Vec<OwedChat>,
+    /// Those of them that aren't named here.
+    held: BTreeSet<String>,
     streaks: Vec<fix::Streak>,
     /// Notes past what they waited for.
     past: Vec<Past>,
@@ -381,7 +409,10 @@ impl Reading {
 
     /// The chats still waiting for an answer.
     fn waiting(&self) -> Vec<String> {
-        self.chats.iter().map(chat_label).collect()
+        self.chats
+            .iter()
+            .map(|chat| chat_label(chat, &self.held))
+            .collect()
     }
 
     fn compare(self, last: &mut Baseline) -> Changes {
@@ -390,6 +421,7 @@ impl Reading {
             abandoned,
             unknown,
             chats,
+            held,
             streaks,
             past,
             disk,
@@ -413,7 +445,7 @@ impl Reading {
                 && let Some(message) = chat.newest()
             {
                 new += u64::from(fresh(chat_tag(&message.inbound_key)));
-                waiting.push(chat_label(chat));
+                waiting.push(chat_label(chat, &held));
             }
         }
         if !waiting.is_empty() {
@@ -598,7 +630,18 @@ mod tests {
         past: &dyn Fn() -> Vec<Past>,
         now: u64,
     ) -> String {
-        sense_in(None, arc, root, active, session, disk, expires, past, now).text
+        sense_in(
+            (None, &Shown::default()),
+            arc,
+            root,
+            active,
+            session,
+            disk,
+            expires,
+            past,
+            now,
+        )
+        .text
     }
 
     #[test]
@@ -608,7 +651,18 @@ mod tests {
         let beat = |turn: Option<&str>| {
             let past = &Vec::new;
             let session = "habit:heartbeat";
-            sense_in(turn, &arc, dir.path(), &[], session, None, None, past, 1).own
+            sense_in(
+                (turn, &Shown::default()),
+                &arc,
+                dir.path(),
+                &[],
+                session,
+                None,
+                None,
+                past,
+                1,
+            )
+            .own
         };
         for turn in [
             None,
@@ -637,7 +691,7 @@ mod tests {
             let past = &Vec::new;
             let session = "habit:heartbeat";
             sense_in(
-                Some(turn),
+                (Some(turn), &Shown::default()),
                 &arc,
                 dir.path(),
                 &[],
