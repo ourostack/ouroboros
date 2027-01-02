@@ -30,8 +30,8 @@ use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
 use crate::hands::outbound_record::{
-    Delivery, OutboundRecorder, Sent, SessionRecord, is_unconfirmed, note_read, report_a2a_submission,
-    say_unconfirmed, sent_text,
+    Delivery, OutboundRecorder, Sent, SessionRecord, is_unconfirmed, note_read,
+    report_a2a_submission, say_unconfirmed, sent_text,
 };
 use crate::hands::self_facts::{self, LanesNow};
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
@@ -2066,7 +2066,7 @@ impl DaemonTools {
                 submission.as_str()
             ))
         };
-        let delegated = crate::heart::copies::abroad_origin(original_session);
+        let delegated = crate::heart::copies::from_abroad(original_session);
         let session = ctx.session_id.as_str();
         if session != original_session && Some(session) != delegated {
             return Err(invalid());

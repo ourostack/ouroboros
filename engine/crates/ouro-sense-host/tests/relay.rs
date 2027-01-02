@@ -1504,6 +1504,60 @@ fn a_handed_a2a_line_keeps_its_submission_distinct_from_delivery() {
 }
 
 #[test]
+fn a_handed_a2a_reminder_fallback_records_the_receipt_not_delivery() {
+    for (receipt, expected) in [
+        ("relay:queued", ouro_arc::ReminderRelay::Submitted),
+        ("direct:accepted", ouro_arc::ReminderRelay::Delivered),
+    ] {
+        let hold = Arc::new(Hold::default());
+        let hanging = hold.clone();
+        let rig = rig_on(
+            Arc::new(ManualClock::new(1_800_000_000_000)),
+            FnRunner::new(move |_, _| {
+                hanging.arrive_and_wait();
+                TurnReply::Silent
+            }),
+            |config| {
+                config.senses.push(SenseBinding::new(
+                    "a2a",
+                    "tok-a2a",
+                    vec![TransportBinding {
+                        transport: "a2a".into(),
+                        trust_ceiling: Trust::Family,
+                    }],
+                    true,
+                ));
+            },
+        );
+        let (client, rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
+        assert!(client.wait_connected(T));
+        *rec.receipt_id.lock().unwrap() = Some(receipt.into());
+        let peer = "did:key:butler";
+        let mut msg = inbound("a2a", peer, peer, "k1", "Synthetic question");
+        msg.transport_meta = json!({"peer":true});
+        assert!(client.send_inbound(&msg).unwrap().accepted);
+        hold.wait_arrived();
+        let run = "scheduled:reminder:1";
+        let item = Handed {
+            from: run,
+            ..handed(LINK, "reminder-send")
+        };
+        assert_eq!(
+            rig.host.relay("a2a", peer, &item, Trust::Family),
+            Ok(Relayed::Handed)
+        );
+        hold.release();
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(rec.texts(), vec![LINK]);
+        assert_eq!(
+            rig.store.reminder_handoffs(run).unwrap().outcome,
+            Some(expected)
+        );
+        client.shutdown();
+    }
+}
+
+#[test]
 fn a_hand_off_settles_nothing_the_person_is_owed() {
     let down = || TurnReply::Failed {
         retryable: true,

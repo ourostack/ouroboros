@@ -1363,7 +1363,7 @@ mod tests {
                 call("call_0", "send_message", input),
             ];
             assert!(matches!(
-                find(&store, &req, "k", &mut history).unwrap(),
+                find(&store, &req, "k", &mut history, &|_| false).unwrap(),
                 Found::Steps { .. }
             ));
             let ContentBlock::ToolResult {
