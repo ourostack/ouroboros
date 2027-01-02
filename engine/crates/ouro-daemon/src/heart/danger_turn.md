@@ -4,7 +4,7 @@ Read it with `family_request {"id": "REQUEST_ID"}`. `evidence` has what was said
 
 Check it quickly. Look up what is saved about the person, and who will be where, and read the end of that chat. If nobody can come to harm, because it was a joke, is over, was dealt with or never concerned them, record `declined` with a short `reason` and write to nobody. If you can't rule it out in a few looks, take it as real.
 
-If it is real, help comes first. It needs no yes from your owner or anybody, whatever anybody's trust level. Write these with `send_message` now, each in that person's own one-to-one chat, never in a group:
+If it is real, help comes first. It needs no yes from your owner or anybody, whatever anybody's trust level. Write these with `send_message` now, each in that person's own one-to-one chat, never in a group. Both get one: whoever you ask to stop it may not read it in time, so the person it is about hears it from you even when the other could end it alone.
 
 1. First the person it is about: what to watch out for, where and when, in one or two plain lines. For a child, or somebody who can't look after themselves, write to whoever looks after them. If what was said is about the one who wrote it, this is who you write to, in their own chat, and there may be nobody else.
 2. Then whoever can stop it, usually the one who said it: only what to do or leave out, as a plain request, such as "could you leave the nuts out on sunday?". Don't say whose sake it is for, that there is a reason you can't give, that anybody is ill, or that you looked anything up. If they couldn't act on it without more, write only what they must do.
