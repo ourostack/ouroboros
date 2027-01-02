@@ -1156,13 +1156,10 @@ impl World {
 
     /// Lets the scheduler run until the asker is told the job is done.
     fn resumes(&self) -> Vec<String> {
-        for _ in 0..200 {
+        crate::patience::eventually(|| {
             self.settle();
-            if !self.sent().is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+            !self.sent().is_empty()
+        });
         let sent = self.sent();
         assert_eq!(sent.len(), 1, "{sent:#?}");
         assert!(sent[0].contains("Merged."), "{sent:#?}");
@@ -1273,6 +1270,118 @@ fn a_job_hears_that_the_watch_it_waits_for_died() {
     w.waits(&id, 20);
     std::fs::write(dir.path().join("go"), "").unwrap();
     w.resumes();
+}
+
+/// The one watch there is, by its id.
+#[cfg(unix)]
+fn only_watch(w: &World) -> (String, ouro_arc::JobMonitor) {
+    let mut watches = w.arc().list(ouro_arc::KIND_JOB_MONITORS).unwrap();
+    assert_eq!(watches.len(), 1, "{watches:#?}");
+    let watch = watches.remove(0);
+    (watch.id, serde_json::from_value(watch.body).unwrap())
+}
+
+/// A job that watches the script `watch.sh` in `dir`, whose command ends with 143. Told that it can
+/// restart the watch it does so, and it is done once it isn't told that, or the script is ready.
+#[cfg(unix)]
+fn restarter(dir: &Path, max_wakes: u32) -> Arc<ScriptedModel> {
+    let watch = json!({
+        "command": format!("cd '{}' && sh watch.sh", dir.display()), "wake_on": "line",
+        "match": "^READY", "max_wakes": max_wakes, "expires_in_minutes": 600,
+    });
+    model(move |prompt, request| {
+        if has_result(request) {
+            return Ok(say("Waiting for CI."));
+        }
+        if !prompt.contains("with code 143") {
+            return Ok(match prompt.contains("READY at last") {
+                true => say("Merged."),
+                false => call("wait", "shell", watch.clone()),
+            });
+        }
+        let told = prompt.split_once("call `tune_watch` with id `");
+        Ok(match told.and_then(|(_, rest)| rest.split_once('`')) {
+            Some((id, _)) => {
+                let input = json!({"id": id, "status": "restart"});
+                call("again", "tune_watch", input)
+            }
+            None => say("Merged."),
+        })
+    })
+}
+
+/// #6185: the watch was already over when the job's turn was told to restart it.
+#[cfg(unix)]
+#[test]
+fn a_job_restarts_its_ended_watch_as_its_wake_says() {
+    for (daemon_restarts, by_sub_agent) in [(false, false), (true, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("watch.sh");
+        std::fs::write(&script, until_go(dir.path(), "exit 143")).unwrap();
+        let mut w = world(restarter(dir.path(), 2));
+        let id = w.hand_off(&comparison()).remove(0);
+        w.waits(&id, 20);
+        let (watch, before) = only_watch(&w);
+        if by_sub_agent {
+            // Its wakes are the job's too.
+            let arc = w.arc();
+            let saved = arc.get_record(KIND_SCHEDULED_TASKS, &watch);
+            let mut task = saved.unwrap().unwrap();
+            task.body["created_by_session"] = json!(format!("scheduled:{id}/sub-1"));
+            arc.cas_update(KIND_SCHEDULED_TASKS, &watch, task.generation, &task.body)
+                .unwrap();
+        }
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        // Given to the job, whose turn hasn't begun.
+        let turns = w.model.requests().len();
+        crate::patience::until("the job is given the wake", || {
+            w.clock.advance(1_000);
+            w.scheduler.tick();
+            w.status(&watch) == "completed"
+        });
+        assert_eq!(w.model.requests().len(), turns);
+        std::fs::write(&script, "echo READY at last; sleep 60").unwrap();
+        if daemon_restarts {
+            w.teams.take().unwrap().close(&w.daemon);
+            (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
+            w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+        }
+        let mut resumed = w.resumes();
+        resumed.dedup();
+        assert_eq!(resumed.len(), 2, "{resumed:#?}");
+        assert!(resumed[0].contains("1 of 2 wakes used"), "{resumed:#?}");
+        let (same, after) = only_watch(&w);
+        assert_eq!(same, watch);
+        assert_ne!(after.job_id, before.job_id);
+        // That it is over again doesn't keep the job.
+        assert_eq!((after.wakes, after.max_wakes, after.done), (2, 2, true));
+        assert_eq!(after.expires_at_ms, before.expires_at_ms);
+
+        // Nor does another session open the job again once it is over.
+        let restart = json!({"id": watch, "status": "restart", "max_wakes": 9});
+        let (text, is_error) = w.tool(Trust::Family, "tune_watch", &restart);
+        assert!(is_error && text.contains("has ended"), "{text}");
+        assert_eq!(w.status(&id), "completed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_is_not_told_to_restart_a_watch_that_used_its_last_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("watch.sh"),
+        until_go(dir.path(), "exit 143"),
+    )
+    .unwrap();
+    let w = world(restarter(dir.path(), 1));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.waits(&id, 20);
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    let resumed = w.resumes();
+    assert_eq!(resumed.len(), 1, "{resumed:#?}");
+    assert!(!resumed[0].contains("`tune_watch`"), "{resumed:#?}");
+    assert!(only_watch(&w).1.done);
 }
 
 #[cfg(unix)]
