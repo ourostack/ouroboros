@@ -3742,6 +3742,14 @@ impl HabitRunner for LiveHabitRunner {
             session: &session,
             friend_id: None,
             whole: trust == Trust::Family,
+            shown: crate::proprioception::shown::Shown::to(
+                &self.store,
+                bundle.root(),
+                &session,
+                None,
+                None,
+                now_ms,
+            ),
             hours: bundle.agent.context.now_board_hours,
             no_calls: crate::proprioception::now_board::no_calls(&self.sense_host),
         };

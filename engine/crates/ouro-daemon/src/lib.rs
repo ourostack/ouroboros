@@ -7899,6 +7899,11 @@ impl Daemon {
         // Part of the agent's own turns.
         let picture = (!req.trust.is_guest()).then(|| self.social_picture(req, spent));
         if let Some(pieces) = picture.flatten() {
+            let session = self.canonical_session(&req.session);
+            // Without the records nobody can say what is kept, so the picture stays away.
+            let pieces = arc_ref
+                .map(|arc| self.view(req, arc, &session).shown.picture(pieces))
+                .unwrap_or_default();
             let pieces = room_left::redacted(pieces, |text| self.redactor.redact(text));
             can_wait.push(&mut evidence, pieces);
         }
@@ -7947,6 +7952,14 @@ impl Daemon {
                 .filter(|s| !s.is_empty()),
             whole: req.trust == Trust::Family
                 && req.group.as_ref().is_none_or(|g| self.all_family(g)),
+            shown: proprioception::shown::Shown::to(
+                arc,
+                self.bundle().root(),
+                session,
+                req.friend_id.as_deref(),
+                req.group.as_ref(),
+                self.clock.now_ms(),
+            ),
             hours: self.bundle().agent.context.now_board_hours,
             no_calls: proprioception::now_board::no_calls(&self.sense_host),
         }
