@@ -270,6 +270,35 @@ fn ask_partial_with(
 }
 
 #[test]
+fn a_genuine_local_read_error_is_reported_beside_a_live_partial_status() {
+    let db = std::cell::RefCell::new(None);
+    let (exit, answer, _) = ask_partial_with(
+        "status",
+        None,
+        |daemon| *db.borrow_mut() = Some(ouro_arc::bundle_db_path(daemon.bundle().root())),
+        |_| {
+            let writer = rusqlite::Connection::open(db.borrow().as_ref().unwrap()).unwrap();
+            writer.execute_batch("DROP TABLE obligations").unwrap();
+        },
+    );
+    assert_eq!(exit, ouro_cli::EXIT_REFUSED, "{answer}");
+    assert_eq!(answer["data"]["daemon_running"], true, "{answer}");
+    assert_eq!(answer["data"]["status"], "partial", "{answer}");
+    let why = answer["data"]["state"]["read_error"].as_str().unwrap();
+    assert!(
+        why.contains("deadline expired") && why.contains("no such table: obligations"),
+        "{answer}"
+    );
+    assert!(
+        answer["summary"]
+            .as_str()
+            .unwrap()
+            .contains("no such table: obligations"),
+        "{answer}"
+    );
+}
+
+#[test]
 fn doctor_reads_a_pause_a_busy_daemon_had_no_time_to() {
     let connect = |partial: &mut Value| {
         for sense in partial["senses"]["senses"].as_array_mut().unwrap() {

@@ -172,9 +172,16 @@ public sealed class OuroCompanionViewModel : INotifyPropertyChanged
 
     private int? Count(int listed, params string[] kinds)
     {
-        if (Status?.State is not { } state) return listed;
+        if (Status?.State is not { } state) return listed > 0 ? listed : null;
         if (state.Records is null) return listed > 0 ? listed : null;
-        return Math.Max(listed, kinds.Sum(kind => state.RecordCount(kind) ?? 0));
+        var measured = 0;
+        foreach (var kind in kinds)
+        {
+            var count = state.RecordCount(kind);
+            if (count is null) return listed > 0 ? listed : null;
+            measured += count.Value;
+        }
+        return Math.Max(listed, measured);
     }
 
     /// <summary>Senses that need the person: an error or missing setup, or a sense that's on but not connected.</summary>

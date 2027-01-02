@@ -523,6 +523,22 @@ public sealed class ClientAndStateTests
     }
 
     [Fact]
+    public async Task Partial_record_counts_stay_unknown_in_the_overview_totals()
+    {
+        var ouro = new FakeOuro(new()
+        {
+            ["/v1/status"] = """{"status":"partial","agent":"companion","ready":false,"state":{"records":{"habits":null,"obligations":7,"obligations/inner":null}}}""",
+            ["/v1/obligations"] = """{"outward":[],"inner":[],"total":0}""",
+        });
+        var viewModel = new OuroCompanionViewModel(CreateClient(ouro));
+        Assert.Null(viewModel.HabitsCount);
+        await viewModel.RefreshAsync();
+        Assert.Null(viewModel.HabitsCount);
+        Assert.Null(viewModel.ObligationsCount);
+        Assert.Null(viewModel.ContinuityTotalCount);
+    }
+
+    [Fact]
     public async Task Refresh_decodes_live_status_runtime_and_continuity()
     {
         var ouro = new FakeOuro(new()

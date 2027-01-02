@@ -6452,11 +6452,17 @@ fn execute_for_bundle(
                     }
                     let live = matches!(reached, Reached::Live(..));
                     // This process may read for longer than the daemon, which has work to do.
-                    if live
-                        && data["state"]["read_error"].is_string()
-                        && let Ok(here) = daemon.status()
-                    {
-                        fill_unread(&mut data, &here);
+                    if live && data["state"]["read_error"].is_string() {
+                        match daemon.status() {
+                            Ok(here) => fill_unread(&mut data, &here),
+                            Err(error) => {
+                                data["state"]["read_error"] = json!(format!(
+                                    "{}. This process could not read status: {error}",
+                                    data["state"]["read_error"].as_str().unwrap_or_default()
+                                ));
+                                data["message"] = json!(partial_line(&data));
+                            }
+                        }
                     }
                     if let (Reached::Silent(..), Some(obj)) = (&reached, data.as_object_mut()) {
                         leave_live_state_unread(obj);

@@ -6116,16 +6116,44 @@ impl Daemon {
                 },
             );
         }
-        let snap = ViewSnapshot {
-            agent: self.bundle().agent.name.clone(),
-            status,
-            conversations: self.list_conversations().map_err(|e| e.to_string())?,
-            obligations: self.obligations_snapshot().map_err(|e| e.to_string())?,
-            senses: self.senses_snapshot(sense_host),
-            approvals: self.approvals_snapshot().map_err(|e| e.to_string())?,
-            doctor: self.doctor(),
-        };
-        build_view(view, &snap)
+        let mut part = "composed_ui.conversations";
+        let snap = (|| -> Result<ViewSnapshot> {
+            let conversations = self.list_conversations()?;
+            part = "composed_ui.obligations";
+            let obligations = self.obligations_snapshot()?;
+            part = "composed_ui.senses";
+            let senses = self.senses_snapshot(sense_host);
+            if let Some(stopped) = ouro_arc::ReadBudget::stopped() {
+                return Err(stopped.into());
+            }
+            part = "composed_ui.approvals";
+            let approvals = self.approvals_snapshot()?;
+            Ok(ViewSnapshot {
+                agent: self.bundle().agent.name.clone(),
+                status: status.clone(),
+                conversations,
+                obligations,
+                senses,
+                approvals,
+                doctor: self.doctor(),
+            })
+        })();
+        match snap {
+            Ok(snap) => build_view(view, &snap),
+            Err(DaemonError::Arc(stopped @ ouro_arc::ArcError::ReadStopped { .. })) => {
+                let mut partial = status;
+                partial["status"] = json!("partial");
+                partial["ready"] = json!(false);
+                partial["state"]["read_error"] = json!(stopped.to_string());
+                partial["state"]["unread"] = json!([part]);
+                partial["message"] = json!(format!(
+                    "Agent `{}` was only partly read: {stopped}. Not read: {part}.",
+                    self.bundle().agent.name
+                ));
+                self.composed_ui_view_of(view, sense_host, partial)
+            }
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     /// Executes a declared Ouro Action on the daemon, returning a typed `outcome/1` +

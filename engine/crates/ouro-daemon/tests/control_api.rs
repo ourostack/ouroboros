@@ -368,7 +368,11 @@ fn assert_ready_or_read_deadline(status: &Value) {
 
 #[test]
 fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() {
-    for kind in [ouro_arc::KIND_CARES, ouro_arc::KIND_OBLIGATIONS] {
+    for (kind, projection_only) in [
+        (ouro_arc::KIND_CARES, false),
+        (ouro_arc::KIND_OBLIGATIONS, false),
+        (ouro_arc::KIND_OBLIGATIONS, true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let root = synthetic_bundle(dir.path());
         let daemon = Arc::new(Daemon::open(&root).unwrap());
@@ -385,14 +389,31 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
         writer.busy_timeout(Duration::ZERO).unwrap();
         writer
             .execute_batch(&format!(
-                "PRAGMA wal_autocheckpoint=0;
-             ALTER TABLE {kind} RENAME TO synthetic_slow_status;
-             CREATE VIEW {kind} AS
+                "PRAGMA wal_autocheckpoint=0; ALTER TABLE {kind} RENAME TO synthetic_slow_status;"
+            ))
+            .unwrap();
+        let sql = if projection_only {
+            let columns = writer.prepare("PRAGMA table_info(synthetic_slow_status)").unwrap()
+                .query_map([], |row| row.get::<_, String>(1)).unwrap()
+                .map(|column| {
+                    let column = column.unwrap();
+                    if column == "body" {
+                        "(WITH RECURSIVE slow(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM slow WHERE n<100000000)
+                          SELECT original.body FROM slow WHERE n=100000000) AS body".into()
+                    } else {
+                        format!("original.\"{}\"", column.replace('\"', "\"\""))
+                    }
+                }).collect::<Vec<_>>().join(", ");
+            format!("CREATE VIEW {kind} AS SELECT {columns} FROM synthetic_slow_status original")
+        } else {
+            format!(
+                "CREATE VIEW {kind} AS
              WITH RECURSIVE slow(n) AS (
                SELECT 1 UNION ALL SELECT n+1 FROM slow WHERE n<100000000
              ) SELECT original.* FROM synthetic_slow_status original, slow WHERE n=100000000;"
-            ))
-            .unwrap();
+            )
+        };
+        writer.execute_batch(&sql).unwrap();
         let mut server = ControlServer::start(
             daemon,
             Arc::new(SyntheticModel),
@@ -437,11 +458,16 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
         let status = &ouro["data"];
         assert_eq!(status["status"], "partial", "{view}");
         assert_ready_or_read_deadline(status);
+        let part = if projection_only {
+            "composed_ui.obligations".to_string()
+        } else {
+            format!("records.{kind}")
+        };
         assert!(
             status["state"]["unread"]
                 .as_array()
                 .unwrap()
-                .contains(&json!(format!("records.{kind}"))),
+                .contains(&json!(part)),
             "{view}"
         );
         if kind == ouro_arc::KIND_CARES {
@@ -456,7 +482,16 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
                 "{view}"
             );
         }
-        assert!(status["state"]["records"][kind].is_null(), "{view}");
+        if projection_only {
+            assert_eq!(status["state"]["records"][kind], 2, "{view}");
+            assert_eq!(
+                status["state"]["records"][ouro_arc::KIND_CARES],
+                1,
+                "{view}"
+            );
+        } else {
+            assert!(status["state"]["records"][kind].is_null(), "{view}");
+        }
         assert_eq!(view["text"], status["message"]);
         let problems = validate_composed_tree(&ouro["tree"], &view["catalog"]);
         assert!(problems.is_empty(), "{problems:?}");
@@ -469,7 +504,7 @@ fn composed_status_keeps_one_read_budget_measured_counts_and_releases_the_wal() 
         );
         assert_eq!(client.health().unwrap()["ok"], true);
         eprintln!(
-            "synthetic composed status: kind={kind}; elapsed={:?}; WAL1->0; partial tree/raw agreement; server still answering",
+            "synthetic composed status: kind={kind}; projection_only={projection_only}; elapsed={:?}; WAL1->0; partial tree/raw agreement; server still answering",
             start.elapsed()
         );
         server.shutdown();
