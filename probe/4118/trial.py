@@ -161,6 +161,10 @@ def main():
     print("| question | kind | searches | found at | found by another tool | searched without a model | seconds |")
     print("|---|---|---|---|---|---|---|", flush=True)
 
+    first = turn(binary, work, base, target, chosen[0]["ask"], chosen[0]["needed"], "first")
+    if "failed" in first and os.environ.pop("FAKE_LIB", ""):
+        print(f"\nWith the clock set to the pile's day a turn failed, so these ran on the real date: {first['failed'][:300]}\n", flush=True)
+
     def one(case):
         return case, turn(binary, work, base, target, case["ask"], case["needed"], case["id"])
     score, kept = {}, []
@@ -193,6 +197,15 @@ def main():
             for c in got.get("calls", [{"tool": "none", "searched": got.get("failed")}]):
                 if c["tool"] in SEARCH or c["tool"] == "none":
                     print(f"\nReading model out of reach, {case['id']}: shown {c.get('shown')}, needed note at {c.get('place')}; it says: {c.get('searched')}")
+
+    tools = {}
+    for got in kept:
+        for c in got.get("calls", []):
+            tools[str(c["tool"])] = tools.get(str(c["tool"]), 0) + 1
+    print("\nTools used:", json.dumps(tools))
+    print("\nWhat the searches said of themselves:", json.dumps(sorted({str(c.get(k))[:200] for g in kept for c in g.get("calls", []) if c["tool"] in SEARCH for k in ("order", "searched", "raw") if c.get(k)})[:12]))
+    if sum("failed" in g for g in kept) * 2 > len(kept) or not tools.keys() & SEARCH:
+        sys.exit("too many turns failed, or none searched: fix the trial before believing it")
 
 
 main()
