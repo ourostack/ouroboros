@@ -490,6 +490,11 @@ mod tests {
             "&self.redactor.redact(&text)",
             "what cut-off turns here sent",
         ),
+        (
+            "lib.rs",
+            "&self.redactor.redact(&text)",
+            "asks the owner was asked about: all in their own chat, in a group only its own",
+        ),
         ("lib.rs", "separator", "no words"),
         (
             "lib.rs",
