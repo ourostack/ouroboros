@@ -227,6 +227,7 @@ pub(super) fn reminder(id: &str, at_ms: u64) -> ScheduledTask {
         machine_id: None,
         peer_warnings: Default::default(),
         cut_off_sessions: Default::default(),
+        run_in: None,
     }
 }
 

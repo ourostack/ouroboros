@@ -1523,7 +1523,21 @@ fn a_send_names_who_is_in_the_chat_it_went_to() {
     world.model.wait_until_held();
     let handed = world.send_message_text("cli:owner", "trip", "The train is at noon.");
     assert!(handed.contains(r#""handed":true"#), "{handed}");
-    assert!(handed.contains(&format!(r#""people":{named}"#)), "{handed}");
+    // The synthetic final answer previews only the start of the complete tool result.
+    assert!(
+        world.model.requests.lock().unwrap().iter().any(|request| {
+            request
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .any(|block| {
+                    matches!(block, ouro_core::ContentBlock::ToolResult { content, is_error: false, .. }
+                    if content.contains(r#""handed":true"#)
+                        && content.contains(&format!(r#""people":{named}"#)))
+                })
+        }),
+        "{handed}"
+    );
     world.model.release();
     assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
 
@@ -3248,7 +3262,7 @@ fn running_turn_process() {
     // The turn wrote before it read the link and not after, so the link follows as written.
     assert_eq!(sent[1], ("chat-10".into(), UPDATE_TEXT.into()));
     assert_eq!(sent[2], ("chat-10".into(), link.into()));
-    let guidance = "[from your session mcp-v1:worker, for this chat;";
+    let guidance = "[from your session mcp-v1:worker, for this chat, id ";
     step("checking the model requests");
     let requests = world.model.requests.lock().unwrap();
     let answering = requests

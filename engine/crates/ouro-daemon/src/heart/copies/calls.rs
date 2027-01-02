@@ -13,6 +13,7 @@
 //! holds up another call.
 
 use super::*;
+use crate::hands::held::returned;
 use crate::hands::tools::{
     destination, is_same_message, key_is_of, phone_key, phoned_by, replayed_elsewhere,
     said_receipt, says_the_same, sent_key,
@@ -23,6 +24,7 @@ use ouro_arc::{SENT_ELSEWHERE, SideEffectRecord, SideEffectStatus};
 use ouro_core::{Alive, CancelToken, OsRng, Trust, random_hex};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
+use ouro_sense_host::relay::BACK_ONCE;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Calls for a machine are at `<CALLS><machine>/<id>`, answers for it at `<ANSWERS><machine>/<id>`.
@@ -41,7 +43,7 @@ const FILES_LIMIT: Duration = Duration::from_millis(SILENT);
 /// 74 MiB: Claude 12-24, GitHub refuses a file over 100 MB, and sealing adds a third; derived
 const LARGEST: u64 = 74 * 1024 * 1024;
 /// The calls this copy hasn't had an answer to.
-const KIND_CALLS: &str = "calls_to_copies";
+pub(crate) const KIND_CALLS: &str = "calls_to_copies";
 /// The sends this copy said may have gone out, as it couldn't see whether another had made them.
 const KIND_DOUBTS: &str = "sends_in_doubt";
 /// How often a copy looks for calls: a person is waiting, and a look is one small fetch. Chosen by
@@ -59,6 +61,9 @@ const SAME_CALL: u64 = 20 * 60 * MINUTE;
 /// Why a receipt can't answer for a request: it was for another.
 pub(crate) const FOR_ANOTHER: &str = "this key was used for a different message or call";
 
+/// Why a returned message isn't tried again here: its only try surely sent nothing.
+const REFUSED_BEFORE: &str = "an earlier try was refused";
+
 /// A call for another machine to make.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Call {
@@ -68,7 +73,7 @@ pub struct Call {
     /// The machine that makes it, and what people call it.
     to: String,
     to_name: String,
-    from: String,
+    pub from: String,
     /// The session that sends, as [`abroad`] names it.
     pub session: String,
     pub trust: Trust,
@@ -77,7 +82,7 @@ pub struct Call {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<String>,
     /// What its first try was sent under here.
-    key: String,
+    pub key: String,
     /// The occurrence asking for this text, before its session is named abroad.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reminder: Option<String>,
@@ -425,6 +430,20 @@ pub(crate) fn from_abroad(session: &str) -> Option<&str> {
 /// Whether a call in `session` was made here for another machine.
 pub(crate) fn is_abroad(session: &str) -> bool {
     session.ends_with(ABROAD)
+}
+
+/// The key the message of call `id`, left under `key` by `session`, goes out under on the machine
+/// that makes it.
+fn made_under(session: &str, key: &str, id: &str, input: &Value) -> Option<String> {
+    match key.contains(BACK_ONCE) {
+        true => sent_key(session, &returned(id), input),
+        false => sent_key(session, id, input),
+    }
+}
+
+/// The session [`abroad`] named, when `session` is such a name.
+pub(crate) fn at_home(session: &str) -> Option<&str> {
+    session.strip_suffix(ABROAD)
 }
 
 /// The same whichever machine asks, even after a different one takes over the turn.
@@ -1121,7 +1140,7 @@ impl Copies {
         input: &Value,
     ) -> Result<Option<String>, String> {
         let id = call_id(session, key);
-        let Some(derived) = sent_key(&abroad(session), &id, input) else {
+        let Some(derived) = made_under(&abroad(session), key, &id, input) else {
             // A phone call names a number and no chat.
             let phoned = phone_key(&abroad(session), &id, input);
             return self.before_handoff(For::VoiceCall, &phoned, input);
@@ -2350,9 +2369,11 @@ impl Copies {
         drop(files);
         // The journal outlives a restart, so it knows of every try, and of every hand-over to a
         // turn running in that chat.
-        let for_another = matches!(&made_before, Some(Err(why)) if why == FOR_ANOTHER);
+        let ask_journal = (made_before.as_ref()).is_none_or(
+            |said| matches!(said, Err(why) if why == FOR_ANOTHER || why == REFUSED_BEFORE),
+        );
         let untried = || {
-            if made_before.is_some() && !for_another {
+            if !ask_journal {
                 return Some(false);
             }
             if call.tool == For::VoiceCall {
@@ -2360,7 +2381,7 @@ impl Copies {
                 let row = self.store.get_side_effect(&key).ok()?;
                 return Some(row.is_none_or(|row| row.status == SideEffectStatus::Cleared));
             }
-            let key = sent_key(&call.session, &call.id, &call.input)?;
+            let key = made_under(&call.session, &call.key, &call.id, &call.input)?;
             let was_handed = host.as_ref()?.was_handed(sense, &key).ok()?;
             Some(!was_handed && self.store.send_never_left(&key).ok()?)
         };
@@ -2455,7 +2476,23 @@ impl Copies {
                 Err(e) => return Some(Err(e)),
                 Ok(None) => {}
             }
-            let key = sent_key(&call.session, &call.id, &call.input)?;
+            let key = made_under(&call.session, &call.key, &call.id, &call.input)?;
+            if call.key.contains(BACK_ONCE) {
+                // A version before returned messages left the mark out of the key.
+                let unmarked = sent_key(&call.session, &call.id, &call.input)?;
+                if host.is_some_and(|h| h.was_handed(sense, &unmarked).unwrap_or(true)) {
+                    return Some(Err("a turn here was already given this message".into()));
+                }
+                let prior = self.before_handoff(call.tool, &unmarked, &call.input);
+                if let Some(prior) = prior.transpose() {
+                    return Some(prior);
+                }
+                // The host never gives up on a returned send, so one that is cleared was refused.
+                let row = self.store.get_side_effect(&key).ok().flatten();
+                if row.is_some_and(|row| row.status == SideEffectStatus::Cleared) {
+                    return Some(Err(REFUSED_BEFORE.into()));
+                }
+            }
             return self
                 .before_handoff(call.tool, &key, &call.input)
                 .transpose();

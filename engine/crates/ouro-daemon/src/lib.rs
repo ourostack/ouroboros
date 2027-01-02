@@ -371,7 +371,17 @@ const HANDS_OFF_ITS_OWN: &str = "What you want changed in yourself goes the same
 /// Whether the turn for `req` hands work off. `hand_off` needs a friend, so a turn with less trust
 /// keeps the few tools it has.
 fn hands_off(req: &TurnRequest) -> bool {
-    HANDS_OFF_IN.contains(&turn_sense(req)) && req.trust >= Trust::Friend
+    // A message that comes back to a chat runs its turn in that chat's session.
+    let sense = match turn_sense(req) {
+        "scheduler" => session_sense(req),
+        sense => sense,
+    };
+    HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend
+}
+
+/// The sense of the chat whose session the turn for `req` runs in.
+fn session_sense(req: &TurnRequest) -> &str {
+    req.session.split(':').next().unwrap_or_default()
 }
 
 /// The Family member `req` is from when nobody else reads that chat. What the desk's cards have of
@@ -3679,6 +3689,7 @@ impl Daemon {
     }
 
     pub fn attach_sense_host(&self, host: Host) {
+        self.held_messages().started(self.clock().now_ms());
         *self
             .sense_host
             .lock()
@@ -4382,6 +4393,11 @@ impl Daemon {
         )
     }
 
+    /// The messages that came back unsent to turns running now.
+    pub(crate) fn held_messages(&self) -> &hands::held::HeldMessages {
+        &self.steering.held
+    }
+
     /// Makes a call another of the agent's machines left for this one. The policy there let it
     /// through.
     pub(crate) fn call_for_another(
@@ -4412,7 +4428,10 @@ impl Daemon {
             input: call.input.clone(),
         };
         let state = self.ensure_state().map_err(|e| e.to_string())?;
+        let held = self.held_messages();
+        held.called_by(&call.id, &call.from, &call.key);
         let out = state.base_tools.execute(&made, &ctx);
+        held.call_over(&call.id);
         if out.is_error {
             Err(out.content)
         } else {
@@ -9395,7 +9414,9 @@ impl Daemon {
             // Opened early, so the turn can be stopped while it waits.
             let (cancel, listing) = self.open_mailbox(req, Some(key), mailbox);
             // Now already, so that one they had wait stands still over a restart too.
-            self.stands_still_when_told(&shared.arc, &req.session, &cancel);
+            if hands::held::task_of(key).is_none() {
+                self.stands_still_when_told(&shared.arc, &req.session, &cancel);
+            }
             self.wait_for_commands(req, shared, key, &history, &left, &cancel)?;
             notes = self.read_notes(req);
             mailbox = TurnMailbox::Caller(cancel.clone());
@@ -10136,7 +10157,9 @@ impl Daemon {
         if let Some(message) = &cfg.message {
             cancel.answers(Arc::clone(message));
         }
-        self.stands_still_when_told(&shared.arc, &req.session, &cancel);
+        if hands::held::task_of(key).is_none() {
+            self.stands_still_when_told(&shared.arc, &req.session, &cancel);
+        }
         let handed_off = InTurn::begin(
             &shared.arc,
             &self.redactor,
@@ -10147,13 +10170,15 @@ impl Daemon {
             heart::asks::goes_on(req.inbound_key.as_deref()),
         );
         handed_off.heeds_its_chat(&cancel);
-        let own_jobs = OwnJobs::of_turn(
-            &shared.arc,
-            &self.redactor,
-            &req.session,
-            &cancel,
-            self.clock.now_ms(),
-        );
+        let own_jobs = handed_off.does_job().then(|| {
+            OwnJobs::of_turn(
+                &shared.arc,
+                &self.redactor,
+                &req.session,
+                &cancel,
+                self.clock.now_ms(),
+            )
+        });
         let mut waiting = outbound_record::waiting_guidance(
             self.bundle().root(),
             &shared.arc,
@@ -10183,7 +10208,9 @@ impl Daemon {
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
             news.extend(jobs);
             news.extend(related.into_iter().flatten());
-            news.extend(own_jobs.news(history));
+            if let Some(own_jobs) = &own_jobs {
+                news.extend(own_jobs.news(history));
+            }
             news.extend(cost.news());
             news.extend(picks.as_ref().and_then(|applies| {
                 applies.after_step(&shared.picker, history, &offered_names, &cancel)
@@ -10272,7 +10299,9 @@ impl Daemon {
             }
             _ => None,
         };
-        own_jobs.end(&history);
+        if let Some(own_jobs) = own_jobs {
+            own_jobs.end(&history);
+        }
         handed_off.end(
             &history,
             outcome.as_ref(),
@@ -10807,12 +10836,65 @@ impl Daemon {
         child_model: Option<Arc<dyn ModelExecutor>>,
         mailbox: TurnMailbox,
     ) -> DaemonResumeOutcome {
-        ouro_core::panics::catch(|| self.resume_uncaught(req, answer, model, child_model, mailbox))
-            .unwrap_or_else(|said| DaemonResumeOutcome {
-                disposition: None,
-                checkpoint_retired: false,
-                result: Err(DaemonError::TurnPanicked(said)),
-            })
+        let returned = Mutex::new(None);
+        let outcome = ouro_core::panics::catch(|| {
+            self.resume_uncaught(req, answer, model, child_model, mailbox, &returned)
+        })
+        .unwrap_or_else(|said| DaemonResumeOutcome {
+            disposition: None,
+            checkpoint_retired: false,
+            result: Err(DaemonError::TurnPanicked(said)),
+        });
+        let returned = returned
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((task, session, run)) = returned {
+            self.end_returned(&task, &session, run, &outcome);
+        }
+        outcome
+    }
+
+    /// Settles the message that came back to a turn that waited for an approval, now that it went
+    /// on.
+    fn end_returned(&self, task: &str, session: &str, run: u64, outcome: &DaemonResumeOutcome) {
+        let (Ok(store), now) = (self.arc_store(), self.clock().now_ms()) else {
+            return;
+        };
+        let (ended, open) = match &outcome.result {
+            // It waits again.
+            Ok(report) if report.approval.is_some() => (None, None),
+            Ok(report) if report.status == "completed" => {
+                let why = report.rest.as_ref().map(|rest| rest.reason.clone());
+                (Some(why.unwrap_or_else(|| report.text.clone())), None)
+            }
+            Ok(report) => (None, Some(report.status.clone())),
+            // The approval still waits, so the turn can go on yet.
+            Err(_) if !outcome.checkpoint_retired => (None, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        let held = self.held_messages();
+        let kept = held.end(&store, task, session, run, ended.as_deref(), now);
+        let mut failed = kept.err().map(|e| e.to_string());
+        if let Some(why) = open {
+            let why = self.redactor().redact(&why);
+            if let Err(e) =
+                crate::hands::held::report_open(self.bundle().root(), task, session, &why, now)
+            {
+                failed.get_or_insert(e);
+            }
+        }
+        if let Some(error) = failed {
+            self.telemetry_sink().emit(
+                TelemetryEvent::new(
+                    "sense_host",
+                    "returned_message_unsettled",
+                    Level::Error,
+                    now,
+                )
+                .attr("task_id", task)
+                .attr("error", error),
+            );
+        }
     }
 
     fn resume_uncaught(
@@ -10822,6 +10904,7 @@ impl Daemon {
         model: &dyn ModelExecutor,
         child_model: Option<Arc<dyn ModelExecutor>>,
         mailbox: TurnMailbox,
+        returned: &Mutex<Option<(String, String, u64)>>,
     ) -> DaemonResumeOutcome {
         let early_err = |err: DaemonError| DaemonResumeOutcome {
             disposition: None,
@@ -10907,17 +10990,6 @@ impl Daemon {
             Ok(checkpoint) => checkpoint,
             Err(error) => return early_err(TurnError::Approval(error).into()),
         };
-        // Whoever approved the call, the turn is still the asker's and sees what they may.
-        let asker = checkpoint.as_ref().map(|cp| cp.asker_trust);
-        let req = &TurnRequest {
-            trust: req.trust.min(asker.unwrap_or(req.trust)),
-            expects_result: req.expects_result
-                || req
-                    .session
-                    .strip_prefix("scheduled:")
-                    .is_some_and(|id| heart::hand_off::of(&shared.arc, id).is_some()),
-            ..req.clone()
-        };
         let origin = checkpoint
             .as_ref()
             .and_then(|cp| cp.assistant_message_id.as_deref())
@@ -10928,6 +11000,22 @@ impl Daemon {
             });
         let opened = resume::opened(origin.map_or(&history[..], |i| &history[..=i]));
         let asked = history.get(opened).and_then(resume::turn_key);
+        let returned_turn = asked.and_then(hands::held::task_of).is_some()
+            || match hands::held::is_asked(&shared.arc, &answer.checkpoint_id) {
+                Ok(returned) => returned,
+                Err(error) => return early_err(error.into()),
+            };
+        // A turn that has a message of the job's back runs in its session too, and owes no result.
+        let owes_result = asked.and_then(hands::held::task_of).is_none()
+            && (req.session.strip_prefix("scheduled:"))
+                .is_some_and(|id| heart::hand_off::of(&shared.arc, id).is_some());
+        // Whoever approved the call, the turn is still the asker's and sees what they may.
+        let asker = checkpoint.as_ref().map(|cp| cp.asker_trust);
+        let req = &TurnRequest {
+            trust: req.trust.min(asker.unwrap_or(req.trust)),
+            expects_result: req.expects_result || owes_result,
+            ..req.clone()
+        };
         let (habit_origin, friend) =
             match self.resumed_habit_origin(&shared.arc, &req.session, asked) {
                 Ok(origin) => origin,
@@ -10972,6 +11060,24 @@ impl Daemon {
         } else {
             self.turn_evidence_at(req, evidence_ms, &mut Default::default())
         };
+        // A message that came back to this turn is its own to judge again.
+        if let Some(task) = original_key.as_deref().and_then(hands::held::task_of) {
+            let now = self.clock().now_ms();
+            // Kept first: once the approval is used, nothing else says whose it was. When the step
+            // that asked is gone from the history, the turn found is a guess, and the job must go on.
+            if origin.is_some()
+                && let Err(e) = hands::held::asked_by(&shared.arc, &answer.checkpoint_id, task, now)
+            {
+                return early_err(e.into());
+            }
+            match (self.held_messages()).begin(&shared.arc, task, &req.session, true, now) {
+                Ok(run) => {
+                    let mut returned = returned.lock().unwrap_or_else(PoisonError::into_inner);
+                    *returned = run.map(|run| (task.into(), req.session.clone(), run));
+                }
+                Err(e) => return early_err(e.into()),
+            }
+        }
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -11256,10 +11362,12 @@ impl Daemon {
         if let Some(message) = &cfg.message {
             cancel.answers(Arc::clone(message));
         }
-        if let Some(hold) = hold {
-            heart::hand_off::may_go_on(&shared.arc, &req.session, hold);
+        if !returned_turn {
+            if let Some(hold) = hold {
+                heart::hand_off::may_go_on(&shared.arc, &req.session, hold);
+            }
+            self.stands_still_when_told(&shared.arc, &req.session, &cancel);
         }
-        self.stands_still_when_told(&shared.arc, &req.session, &cancel);
         let handed_off = InTurn::begin(
             &shared.arc,
             &self.redactor,
@@ -11270,13 +11378,15 @@ impl Daemon {
             true,
         );
         handed_off.heeds_its_chat_again(&history, &cancel);
-        let own_jobs = OwnJobs::of_turn(
-            &shared.arc,
-            &self.redactor,
-            &req.session,
-            &cancel,
-            self.clock.now_ms(),
-        );
+        let own_jobs = handed_off.does_job().then(|| {
+            OwnJobs::of_turn(
+                &shared.arc,
+                &self.redactor,
+                &req.session,
+                &cancel,
+                self.clock.now_ms(),
+            )
+        });
         let mut waiting = outbound_record::waiting_guidance(
             self.bundle().root(),
             &shared.arc,
@@ -11300,7 +11410,9 @@ impl Daemon {
             news.extend(picks.as_ref().and_then(|applies| {
                 applies.after_step(&shared.picker, history, &offered_names, &cancel)
             }));
-            news.extend(own_jobs.news(history));
+            if let Some(own_jobs) = &own_jobs {
+                news.extend(own_jobs.news(history));
+            }
             news.extend(cost.news());
             news.extend(said.map(|text| self.redactor.redact(&text)));
             news.extend(self.news_clock(step, from_peer));
@@ -11388,7 +11500,9 @@ impl Daemon {
         if let Some(key) = original_key.as_deref() {
             self.went_on_with(&shared.arc, key, &resume.result);
         }
-        own_jobs.end(&history);
+        if let Some(own_jobs) = own_jobs {
+            own_jobs.end(&history);
+        }
         handed_off.end(
             &history,
             resume.result.as_ref(),

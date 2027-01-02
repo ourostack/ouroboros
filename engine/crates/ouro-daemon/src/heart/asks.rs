@@ -789,6 +789,11 @@ fn go_on(
     if asked_again {
         return settled(arc, checkpoint_id);
     }
+    // It wasn't the job that asked, but a turn that had a message of its back. That one is on record
+    // as still open, and the job has nothing to go on with.
+    if crate::hands::held::is_asked(arc, checkpoint_id).map_err(|e| e.to_string())? {
+        return settled(arc, checkpoint_id);
+    }
     let refusal = arc.retired_refusal(checkpoint_id);
     if refusal.map_err(|e| e.to_string())?.is_some() {
         let report = recovered_refusal(daemon, arc, host, checkpoint_id)?;

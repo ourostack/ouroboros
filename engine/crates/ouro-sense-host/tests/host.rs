@@ -239,6 +239,12 @@ fn a_restart_while_the_vault_is_down_still_takes_messages_and_hides_them_once_it
     wait_for("the value hidden after the vault answered", || {
         text() != secret.as_str()
     });
+    wait_for("the cleanup failed on the binary copy", || {
+        host.take_alerts().iter().any(|alert| {
+            alert.kind == "chat_secret_restore_incomplete"
+                && alert.detail.contains("binary stored copy")
+        })
+    });
     let brief = dir.path().join("state").join("brief.md");
     std::fs::write(&brief, &secret).unwrap();
     std::fs::remove_file(&blocked).unwrap();

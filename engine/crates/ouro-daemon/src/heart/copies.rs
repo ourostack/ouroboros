@@ -25,6 +25,7 @@
 
 use crate::Daemon;
 use crate::canonical_session;
+use crate::hands::held::MOVED_ON;
 use crate::hands::messages;
 use crate::heart::asks;
 use crate::heart::git::Address;
@@ -72,6 +73,7 @@ mod left;
 pub(crate) mod loss;
 mod objects;
 mod remote;
+pub(crate) use calls::{KIND_CALLS, at_home};
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 mod takeover;
@@ -1842,6 +1844,8 @@ impl Copies {
         {
             pauses.extend(habit_pause::current(store).map_err(err)?.map(|(id, _)| id));
         }
+        // Only the machine that held a message knows what was sent for it.
+        tasks.retain(|t| !t.id.starts_with(MOVED_ON));
         // Until the task is settled, how its run ended is not the last word on it.
         for t in tasks.iter().filter(|t| t.status == "running") {
             let mut runs = turns.iter_mut();

@@ -18,6 +18,7 @@ pub(crate) mod child_steps;
 #[path = "family_request.rs"]
 mod family_request;
 
+use super::held::{owner, tell_abroad};
 use crate::DaemonError;
 use crate::ENGINE_NAME;
 use crate::ENGINE_VERSION;
@@ -34,7 +35,9 @@ use crate::hands::outbound_record::{
     report_a2a_submission, say_unconfirmed, sent_text,
 };
 use crate::hands::self_facts::{self, LanesNow};
-use crate::heart::copies::{CHAT_READ_LIMIT, Copies, For, SessionMachine, There, same_chat};
+use crate::heart::copies::{
+    CHAT_READ_LIMIT, Copies, For, SessionMachine, There, at_home, same_chat,
+};
 use crate::heart::hand_off::{sub_agent_heeds, sub_agent_heeds_again};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
@@ -86,7 +89,7 @@ use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord, to_
 use ouro_sense_host::host::{Host, PeerSender};
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::outside;
-use ouro_sense_host::relay::{Handed, Relayed};
+use ouro_sense_host::relay::{HELD_TOLD, HELD_WRITER, Handed, Relayed};
 use ouro_sense_host::steer::ActiveTurn;
 use ouro_sense_sdk::protocol::HealthReport;
 use ouro_sense_sdk::{
@@ -815,30 +818,14 @@ impl DaemonTools {
             .steering
             .as_ref()
             .ok_or_else(|| harness_gap("this process can't reach other sessions"))?;
-        let now = self.clock.now_ms();
         // A call for another machine that a restart makes again leaves no second note.
         let from = &ctx.session_id;
         let nth = match ctx.action_key.as_deref() {
             Some(made) if made == call_id => made.to_string(),
             _ => random_hex(&OsRng, 8),
         };
-        let left = store
-            .get_side_effect(&format!("note:{from}:{nth}"))
-            .map_err(|e| e.to_string())?;
-        let (id, running, listed) = if let Some(left) = left {
-            (left.idempotency_key, false, Ok(()))
-        } else {
-            let (id, tap, record) = self.recorder().note(&session, from, &nth, guidance, now);
-            if let SessionRecord::Failed(error) = record {
-                return Err(harness_gap(format!("{error}; the note may still arrive")));
-            }
-            let listed = store.record_steer(&id, &session, guidance, now);
-            let running = record == SessionRecord::Deferred
-                && steering
-                    .steer(self.host().as_ref(), &session, &tap, Some(&id), urgent, now)
-                    .is_ok();
-            (id, running, listed)
-        };
+        let (id, running, listed) =
+            self.tap(store, steering, &session, (from, &nth), guidance, urgent)?;
         let mut out = json!({
             "steered": session,
             "id": id,
@@ -858,6 +845,100 @@ impl DaemonTools {
             out["same_name"] = json!(others);
         }
         Ok(out.to_string())
+    }
+
+    /// Leaves `guidance` for `session` from another, as its note `nth`. Returns the note's id,
+    /// whether a running turn has it, and whether `peek_session` lists it.
+    fn tap(
+        &self,
+        store: &ArcStore,
+        steering: &Steering,
+        session: &str,
+        (from, nth): (&str, &str),
+        guidance: &str,
+        urgent: bool,
+    ) -> Result<(String, bool, ouro_arc::Result<()>), String> {
+        let now = self.clock.now_ms();
+        let left = store
+            .get_side_effect(&format!("note:{from}:{nth}"))
+            .map_err(|e| e.to_string())?;
+        if let Some(left) = left {
+            return Ok((left.idempotency_key, false, Ok(())));
+        }
+        let (id, tap, record) = self.recorder().note(session, from, nth, guidance, now);
+        if let SessionRecord::Failed(error) = record {
+            return Err(harness_gap(format!("{error}; the note may still arrive")));
+        }
+        let listed = store.record_steer(&id, session, guidance, now);
+        let running = record == SessionRecord::Deferred
+            && steering
+                .steer(self.host().as_ref(), session, &tap, Some(&id), urgent, now)
+                .is_ok();
+        Ok((id, running, listed))
+    }
+
+    /// `drop_message`: ends a message the turn was given to say here, and tells its writer.
+    fn drop_message(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
+        let (id, why) = (required_str(input, "id")?, required_str(input, "why")?);
+        let host = self.host().ok_or("no message is waiting here")?;
+        ctx.needs_friend("drop_message")?;
+        let params = host.drop_handed(&ctx.session_id, id, why)?;
+        let Some(handed) = Handed::of(&params) else {
+            return Err(harness_gap("the message can't be read"));
+        };
+        let mut guidance = format!(
+            "Your message for `{}` won't go out: the turn there dropped it.\n\n> {}",
+            ctx.session_id,
+            handed.text.trim().replace('\n', "\n> ")
+        );
+        // The reason can tell what is said in that chat, which only Family reads elsewhere.
+        if ctx.trust == Trust::Family {
+            let why = ouro_core::redact::hide_link_keys(why);
+            guidance.push_str(&format!("\n\nIts reason: {why}"));
+        }
+        let told = self.tell_writer(&handed, &guidance, ctx, cancel);
+        // Without this, the host puts it on record once the turn is over.
+        if told.is_ok() {
+            let (id, now) = (handed.id(), self.clock.now_ms());
+            let _ = (host.store()).record_held(&id, HELD_TOLD, &json!(handed.from), now);
+        }
+        Ok(json!({
+            "dropped": id,
+            "writer": handed.from,
+            "told": match told {
+                Ok(()) => "it reads why when it next runs, or before its next step".into(),
+                Err(e) => format!("not confirmed: {}", e.trim_end_matches('.')),
+            },
+        })
+        .to_string())
+    }
+
+    /// Leaves `guidance` in the session that wrote `handed`, on whichever machine that is. The
+    /// words are the harness's own, so they need no more trust than the message had.
+    fn tell_writer(
+        &self,
+        handed: &Handed<'_>,
+        guidance: &str,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
+        let (Some(store), Some(steering)) = (&self.store, &self.steering) else {
+            return Err("this process can't reach other sessions".into());
+        };
+        let Some(session) = at_home(handed.from) else {
+            let nth = format!("drop-{}", handed.id());
+            let session = owner(handed.from);
+            let from = (&ctx.session_id[..], &nth[..]);
+            return (self.tap(store, steering, session, from, guidance, false)).map(|_| ());
+        };
+        let copies = self.copies.get().map(AsRef::as_ref);
+        let (id, from) = (handed.id(), &ctx.session_id);
+        tell_abroad(store, copies, &id, from, session, guidance, cancel)
     }
 
     /// The person `friend_id` names, or else the one this 1:1 chat is with, and whether that is
@@ -1706,438 +1787,504 @@ impl DaemonTools {
                 .prepare_attachments(&files)
                 .map_err(|e| e.to_string())?
         };
+        let held = self.steering.as_ref().map(|steering| &steering.held);
+        let action = action_id(ctx, call_id);
+        let caller = held.and_then(|h| h.caller(call_id));
+        // Another machine's turn may have one back too.
+        let back = match &caller {
+            Some((_, back)) => back.then(|| super::held::returned(action)),
+            None => held.and_then(|h| h.call(&ctx.session_id, sense, conversation_id, action)),
+        };
         let idempotency_key = self.send_message_key(
             &ctx.session_id,
-            action_id(ctx, call_id),
+            back.as_deref().unwrap_or(action),
             &to,
             text,
             &attachments,
         );
-        // One made for another machine (see `Daemon::call_for_another`) goes no further.
-        let made_here = ctx.action_key.as_deref() != Some(call_id);
-        // Another copy must know of a send to somebody outside the chat this turn answers before
-        // it goes, whichever way it goes. One in that chat is checked by `before_own_send` alone.
-        let elsewhere = made_here && !in_chat(&ctx.session_id, sense, conversation_id);
-        let told = self.copies.get().filter(|_| elsewhere);
-        let files: Vec<Value> = (attachments.iter().map(OutboundMedia::attachment_ref))
-            .map(|file| json!(file))
-            .collect();
-        let said = sent_whole(text, &files);
-        if let Some(copies) = self.copies.get().filter(|_| made_here) {
-            // One a turn here was given to say is said here, though a restart starts the call over.
-            let host = self.host();
-            let handed = host.as_ref().map(|h| h.was_handed(sense, &idempotency_key));
-            let handed = handed.transpose();
-            if handed.map_err(|e| e.to_string())? == Some(true) {
-                let mut receipt = handed_over(sense, conversation_id, ALREADY_HANDED);
-                if let Some(host) = &host {
-                    name_people(&mut receipt, host, ctx.trust, self.clock.now_ms());
-                }
-                return Ok(send_receipt(receipt, None));
-            }
-            let here = (host.as_ref()).is_some_and(|h| h.is_connected(sense));
-            // The files by what they hold, since their paths mean nothing there.
-            let mut input = deed("send_message", input).into_owned();
-            if !attachments.is_empty() {
-                input["attachments"] = attachments
-                    .iter()
-                    .map(|m| json!({"name": m.name, "mime": m.mime, "sha256": m.sha256}))
-                    .collect();
-            }
-            if copies.carries(here, &ctx.session_id, &idempotency_key, &input) {
-                // With its sense gone here, another copy may have taken the turn's message over.
-                if let Some(host) = &host
-                    && !copies.may_be_out(&ctx.session_id, &idempotency_key, &input)
-                {
-                    host.before_own_send(cancel, sense, conversation_id)?;
-                }
-                let mut unannounced = None;
-                if let Some(copies) = told {
-                    let mut again = copies.announced(&idempotency_key);
-                    if !again {
-                        // A copy whose turn this one took over may have left this same call.
-                        let (session, key) = (&ctx.session_id, &idempotency_key);
-                        let left = |this| copies.was_left(session, key, &input, this, cancel);
-                        self.not_sent_by_a_copy(copies, ctx, &to, (text, &said), key, left)?;
+        // Until this returns, for a message that came back to this turn unsent.
+        let mut sending = match (held, &self.store) {
+            (Some(held), Some(store)) => held.sending(store, &ctx.session_id, &idempotency_key)?,
+            _ => None,
+        };
+        let result = (|| {
+            // One made for another machine (see `Daemon::call_for_another`) goes no further.
+            let made_here = ctx.action_key.as_deref() != Some(call_id);
+            // Another copy must know of a send to somebody outside the chat this turn answers before
+            // it goes, whichever way it goes. One in that chat is checked by `before_own_send` alone.
+            let elsewhere = made_here && !in_chat(&ctx.session_id, sense, conversation_id);
+            let told = self.copies.get().filter(|_| elsewhere);
+            let files: Vec<Value> = (attachments.iter().map(OutboundMedia::attachment_ref))
+                .map(|file| json!(file))
+                .collect();
+            let said = sent_whole(text, &files);
+            if let Some(copies) = self.copies.get().filter(|_| made_here) {
+                // One a turn here was given to say is said here, though a restart starts the call over.
+                let host = self.host();
+                let handed = host.as_ref().map(|h| h.was_handed(sense, &idempotency_key));
+                let handed = handed.transpose();
+                if handed.map_err(|e| e.to_string())? == Some(true) {
+                    let mut receipt = handed_over(sense, conversation_id, ALREADY_HANDED);
+                    if let Some(host) = &host {
+                        name_people(&mut receipt, host, ctx.trust, self.clock.now_ms());
                     }
-                    let from = &ctx.session_id;
-                    again |= copies.may_be_out(from, &idempotency_key, &input);
-                    // It logs why it couldn't, and the send goes anyway.
-                    unannounced = copies
-                        .before_send(&idempotency_key, sense, conversation_id, from, text, &said)
-                        .err()
-                        .map(|why| self::unannounced(ctx.trust.is_guest(), &why));
-                    still_stands(copies, ctx, &idempotency_key, again, cancel)?;
-                    self.no_longer_held(&ctx.session_id, &to, text, &said);
+                    return Ok(send_receipt(receipt, None));
                 }
-                let sent = copies.send_through_another(
-                    For::SendMessage,
-                    &ctx.session_id,
-                    ctx.trust,
-                    &idempotency_key,
-                    &input,
-                    &attachments,
-                    cancel,
-                );
-                if let Some(copies) = told {
-                    copies.after_send_elsewhere(&idempotency_key, &sent);
+                let here = (host.as_ref()).is_some_and(|h| h.is_connected(sense));
+                // The files by what they hold, since their paths mean nothing there.
+                let mut input = deed("send_message", input).into_owned();
+                if !attachments.is_empty() {
+                    input["attachments"] = attachments
+                        .iter()
+                        .map(|m| json!({"name": m.name, "mime": m.mime, "sha256": m.sha256}))
+                        .collect();
                 }
-                let sent = sent.map_err(|e| e.why)?;
-                return match unannounced {
-                    None => Ok(sent),
-                    Some(why) => {
-                        let receipt: serde_json::Map<String, Value> = serde_json::from_str(&sent)
+                if copies.carries(here, &ctx.session_id, &idempotency_key, &input) {
+                    // With its sense gone here, another copy may have taken the turn's message over.
+                    if let Some(host) = &host
+                        && !copies.may_be_out(&ctx.session_id, &idempotency_key, &input)
+                    {
+                        host.before_own_send(cancel, sense, conversation_id)?;
+                    }
+                    let mut unannounced = None;
+                    if let Some(copies) = told {
+                        let mut again = copies.announced(&idempotency_key);
+                        if !again {
+                            // A copy whose turn this one took over may have left this same call.
+                            let (session, key) = (&ctx.session_id, &idempotency_key);
+                            let left = |this| copies.was_left(session, key, &input, this, cancel);
+                            self.not_sent_by_a_copy(copies, ctx, &to, (text, &said), key, left)?;
+                        }
+                        let from = &ctx.session_id;
+                        again |= copies.may_be_out(from, &idempotency_key, &input);
+                        // It logs why it couldn't, and the send goes anyway.
+                        unannounced = copies
+                            .before_send(
+                                &idempotency_key,
+                                sense,
+                                conversation_id,
+                                from,
+                                text,
+                                &said,
+                            )
+                            .err()
+                            .map(|why| self::unannounced(ctx.trust.is_guest(), &why));
+                        still_stands(copies, ctx, &idempotency_key, again, cancel)?;
+                        self.no_longer_held(&ctx.session_id, &to, text, &said);
+                    }
+                    let sent = copies.send_through_another(
+                        For::SendMessage,
+                        &ctx.session_id,
+                        ctx.trust,
+                        &idempotency_key,
+                        &input,
+                        &attachments,
+                        cancel,
+                    );
+                    if let Some(copies) = told {
+                        copies.after_send_elsewhere(&idempotency_key, &sent);
+                    }
+                    let sent = sent.map_err(|e| e.why)?;
+                    return match unannounced {
+                        None => Ok(sent),
+                        Some(why) => {
+                            let receipt: serde_json::Map<String, Value> = serde_json::from_str(
+                                &sent,
+                            )
                             .map_err(|e| {
-                            format!("the message went out, but its receipt could not be read: {e}")
-                        })?;
-                        Ok(send_receipt(Value::Object(receipt), Some(why)))
-                    }
-                };
+                                format!(
+                                    "the message went out, but its receipt could not be read: {e}"
+                                )
+                            })?;
+                            Ok(send_receipt(Value::Object(receipt), Some(why)))
+                        }
+                    };
+                }
             }
-        }
-        let host = self.connected_host(sense)?;
-        // What a handed-off job, or a turn the daemon began by itself, has for a person's chat goes
-        // in that chat, for its turn to say.
-        // One an older version sent or handed over goes on as it began.
-        let unsent = || -> ouro_arc::Result<bool> {
-            Ok(host.store().get_side_effect(&idempotency_key)?.is_none()
-                && !host.was_handed(sense, &idempotency_key)?)
-        };
-        let of_job = crate::heart::hand_off::of_job(host.store(), &ctx.session_id);
-        let to_chat = if attachments.is_empty()
-            && sense != receipts::PEERS
-            && (of_job || crate::heart::began_by_itself(&ctx.session_id))
-            && unsent().map_err(|e| e.to_string())?
-        {
-            let asked = crate::heart::hand_off::asked_in(
-                host.store(),
-                &ctx.session_id,
-                sense,
-                conversation_id,
-            );
-            let mut asked = asked.or_else(|| host.person_in(sense, conversation_id));
-            if of_job && asked.is_none() {
-                return Err(nobody_to_tell(sense, conversation_id));
-            }
-            if let Some((asked, id)) = asked.as_mut().zip(to.in_reply_to) {
-                asked.transport_meta["reply_to"] = json!({"message_id": id});
-            }
-            asked
-        } else {
-            None
-        };
-        if to_chat.is_none()
-            && sense == IMESSAGE_SENSE
-            && made_here
-            && ctx.subagent_depth == 0
-            && !ctx.approved
-        {
-            bind_imessage_call(
-                host.store(),
-                &ctx.session_id,
-                call_id,
-                input,
-                &idempotency_key,
-            )
-            .map_err(|e| format!("could not save the iMessage call before sending: {e}"))?;
-        }
-        // Another agent also gets what this turn ran before it wrote; a retry, what went first.
-        let ran = (self.steering.as_ref())
-            .filter(|_| sense == receipts::PEERS)
-            .and_then(|steering| steering.ran(&ctx.session_id, cancel));
-        let earlier = host.store().get_side_effect_and_payload(&idempotency_key);
-        let earlier = earlier.ok().and_then(|(_, sent)| sent);
-        let tried = earlier.is_some();
-        let goes = earlier
-            .and_then(|sent| sent.payload["text"].as_str().map(str::to_string))
-            .or_else(|| ran.as_ref().map(|ran| receipts::with(text, ran)));
-        let goes = goes.as_deref().unwrap_or(text);
-        if attachments.is_empty()
-            && !tried
-            && !host.has_turn_answer(sense, conversation_id, goes)
-            && !host
-                .was_handed(sense, &idempotency_key)
-                .map_err(|e| e.to_string())?
-            && let Some((message_id, ago_ms)) = host.sent_already(
-                sense,
-                conversation_id,
-                to.in_reply_to,
-                goes,
-                &idempotency_key,
-            )
-        {
-            let call = (ctx.session_id.clone(), sent_content(&to, text));
-            let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
-            // Cleared once the call passes every check below, so another refusal there doesn't
-            // bring this one back.
-            if told
-                .get(&call)
-                .is_none_or(|known| *known != [message_id.as_str()])
+            let host = self.connected_host(sense)?;
+            // What a handed-off job, or a turn the daemon began by itself, has for a person's chat goes
+            // in that chat, for its turn to say.
+            // One an older version sent or handed over goes on as it began.
+            let unsent = || -> ouro_arc::Result<bool> {
+                Ok(host.store().get_side_effect(&idempotency_key)?.is_none()
+                    && !host.was_handed(sense, &idempotency_key)?)
+            };
+            let of_job = crate::heart::hand_off::of_job(host.store(), &ctx.session_id);
+            let to_chat = if attachments.is_empty()
+                && back.is_none()
+                && sense != receipts::PEERS
+                && (of_job || crate::heart::began_by_itself(&ctx.session_id))
+                && unsent().map_err(|e| e.to_string())?
             {
-                let age = ago_ms / 1000;
-                let earlier = match A2aSubmission::from_receipt(&message_id)
-                    .filter(|_| sense == "a2a")
-                {
-                    Some((A2aSubmission::Relay, _)) => format!(
-                        "these exact words were queued by the relay {age}s ago (message {message_id}); that receipt does not say they arrived"
-                    ),
-                    Some((A2aSubmission::Receiver, _)) => format!(
-                        "the receiver accepted these exact words {age}s ago (message {message_id})"
-                    ),
-                    None => format!(
-                        "these exact words went to this chat {age}s ago (message {message_id}), so they have them"
-                    ),
-                };
-                let note = format!(
-                    "not sent yet: {earlier}. To send them again anyway, make the same call again."
+                let asked = crate::heart::hand_off::asked_in(
+                    host.store(),
+                    &ctx.session_id,
+                    sense,
+                    conversation_id,
                 );
-                told.insert(call, vec![message_id]);
-                return Err(note);
+                let mut asked = asked.or_else(|| host.person_in(sense, conversation_id));
+                if of_job && asked.is_none() {
+                    return Err(nobody_to_tell(sense, conversation_id));
+                }
+                if let Some((asked, id)) = asked.as_mut().zip(to.in_reply_to) {
+                    asked.transport_meta["reply_to"] = json!({"message_id": id});
+                }
+                asked
+            } else {
+                None
+            };
+            if to_chat.is_none()
+                && sense == IMESSAGE_SENSE
+                && made_here
+                && ctx.subagent_depth == 0
+                && !ctx.approved
+            {
+                bind_imessage_call(
+                    host.store(),
+                    &ctx.session_id,
+                    call_id,
+                    input,
+                    &idempotency_key,
+                )
+                .map_err(|e| format!("could not save the iMessage call before sending: {e}"))?;
             }
-        }
-        let copies = told;
-        if let Some(copies) = copies.filter(|_| !tried) {
-            let key = &idempotency_key;
-            self.not_sent_by_a_copy(copies, ctx, &to, (text, &said), key, |_| Ok(false))?;
-        }
-        {
-            let content = sent_content(&to, text);
-            let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
-            told.remove(&(ctx.session_id.clone(), content));
-        }
-        // One voice per chat: a message from any other session goes out through the turn running
-        // there (see `Host::relay`). Files can't be handed over, so those are sent directly.
-        if attachments.is_empty() {
-            // The turn there would say it, and nothing checks a turn's own words against this.
-            if sense == IMESSAGE_SENSE
+            // Another agent also gets what this turn ran before it wrote; a retry, what went first.
+            let ran = (self.steering.as_ref())
+                .filter(|_| sense == receipts::PEERS)
+                .and_then(|steering| steering.ran(&ctx.session_id, cancel));
+            let earlier = host.store().get_side_effect_and_payload(&idempotency_key);
+            let earlier = earlier.ok().and_then(|(_, sent)| sent);
+            let tried = earlier.is_some();
+            let goes = earlier
+                .and_then(|sent| sent.payload["text"].as_str().map(str::to_string))
+                .or_else(|| ran.as_ref().map(|ran| receipts::with(text, ran)));
+            let goes = goes.as_deref().unwrap_or(text);
+            if attachments.is_empty()
                 && !tried
                 && !host.has_turn_answer(sense, conversation_id, goes)
-                && let Some(why) = host.unsettled_repeat(conversation_id, to.in_reply_to, goes)?
+                && !host
+                    .was_handed(sense, &idempotency_key)
+                    .map_err(|e| e.to_string())?
+                && let Some((message_id, ago_ms)) = host.sent_already(
+                    sense,
+                    conversation_id,
+                    to.in_reply_to,
+                    goes,
+                    &idempotency_key,
+                )
             {
-                return Err(why);
-            }
-        }
-        // Before it is announced, so one refused here is never told of as on its way.
-        if !tried {
-            host.before_own_send(cancel, sense, conversation_id)?;
-        }
-        let again = tried || copies.is_some_and(|copies| copies.announced(&idempotency_key));
-        let unannounced = copies.and_then(|copies| {
-            let from = &ctx.session_id;
-            let told =
-                copies.before_send(&idempotency_key, sense, conversation_id, from, text, &said);
-            (told.err()).map(|why| self::unannounced(ctx.trust.is_guest(), &why))
-        });
-        if let Some(copies) = copies {
-            still_stands(copies, ctx, &idempotency_key, again, cancel)?;
-            // Only now, so a warning doesn't have the same send pointed out twice.
-            self.no_longer_held(&ctx.session_id, &to, text, &said);
-        }
-        if let Some(asked) = to_chat {
-            let handed = host.put_in_chat(
-                sense,
-                &asked,
-                (&ctx.session_id, ctx.trust),
-                of_job
-                    .then(|| crate::heart::hand_off::about_job_in(host.store(), &ctx.session_id))
-                    .flatten(),
-                &idempotency_key,
-                text,
-            );
-            if let Some(copies) = copies {
-                match &handed {
-                    Ok(turn) => copies.after_handing(&idempotency_key, turn.clone()),
-                    Err(_) => copies.after_send(&idempotency_key, true),
+                let call = (ctx.session_id.clone(), sent_content(&to, text));
+                let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
+                // Cleared once the call passes every check below, so another refusal there doesn't
+                // bring this one back.
+                if told
+                    .get(&call)
+                    .is_none_or(|known| *known != [message_id.as_str()])
+                {
+                    let age = ago_ms / 1000;
+                    let earlier = match A2aSubmission::from_receipt(&message_id)
+                        .filter(|_| sense == "a2a")
+                    {
+                        Some((A2aSubmission::Relay, _)) => format!(
+                            "these exact words were queued by the relay {age}s ago (message {message_id}); that receipt does not say they arrived"
+                        ),
+                        Some((A2aSubmission::Receiver, _)) => format!(
+                            "the receiver accepted these exact words {age}s ago (message {message_id})"
+                        ),
+                        None => format!(
+                            "these exact words went to this chat {age}s ago (message {message_id}), so they have them"
+                        ),
+                    };
+                    let note = format!(
+                        "not sent yet: {earlier}. To send them again anyway, make the same call again."
+                    );
+                    told.insert(call, vec![message_id]);
+                    return Err(note);
                 }
             }
-            handed?;
-            let note = "it goes in that chat, and what's said there is decided there";
-            let mut receipt = handed_over(sense, conversation_id, note);
-            name_people(&mut receipt, &host, ctx.trust, self.clock.now_ms());
-            return Ok(send_receipt(receipt, unannounced));
-        }
-        if attachments.is_empty() {
-            let handed = Handed {
-                from: &ctx.session_id,
-                text: goes,
-                in_reply_to: to.in_reply_to,
-                key: &idempotency_key,
-            };
-            let relayed = host.relay(sense, conversation_id, &handed, ctx.trust);
-            if let Some(copies) = copies {
-                match &relayed {
-                    Ok(Relayed::NoRunningTurn) => {}
-                    Ok(_) => copies
-                        .after_handing(&idempotency_key, host.handed_key(sense, &idempotency_key)),
-                    Err(_) => copies.after_send(&idempotency_key, true),
+            let copies = told;
+            if let Some(copies) = copies.filter(|_| !tried) {
+                let key = &idempotency_key;
+                self.not_sent_by_a_copy(copies, ctx, &to, (text, &said), key, |_| Ok(false))?;
+            }
+            {
+                let content = sent_content(&to, text);
+                let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
+                told.remove(&(ctx.session_id.clone(), content));
+            }
+            // One voice per chat: a message from any other session goes out through the turn running
+            // there (see `Host::relay`). Files can't be handed over, so those are sent directly.
+            if attachments.is_empty() {
+                // The turn there would say it, and nothing checks a turn's own words against this.
+                if sense == IMESSAGE_SENSE
+                    && !tried
+                    && !host.has_turn_answer(sense, conversation_id, goes)
+                    && let Some(why) =
+                        host.unsettled_repeat(conversation_id, to.in_reply_to, goes)?
+                {
+                    return Err(why);
                 }
             }
-            let note = match relayed? {
-                Relayed::NoRunningTurn => None,
-                Relayed::Handed => Some(
-                    "the turn there says it, or it goes out as written; if left out, it comes back to you. Don't resend it",
-                ),
-                Relayed::AlreadyHanded => Some(ALREADY_HANDED),
-            };
-            if let Some(note) = note {
+            // Before it is announced, so one refused here is never told of as on its way.
+            if !tried {
+                host.before_own_send(cancel, sense, conversation_id)?;
+            }
+            let again = tried || copies.is_some_and(|copies| copies.announced(&idempotency_key));
+            let unannounced = copies.and_then(|copies| {
+                let from = &ctx.session_id;
+                let told =
+                    copies.before_send(&idempotency_key, sense, conversation_id, from, text, &said);
+                (told.err()).map(|why| self::unannounced(ctx.trust.is_guest(), &why))
+            });
+            if let Some(copies) = copies {
+                still_stands(copies, ctx, &idempotency_key, again, cancel)?;
+                // Only now, so a warning doesn't have the same send pointed out twice.
+                self.no_longer_held(&ctx.session_id, &to, text, &said);
+            }
+            if let Some(asked) = to_chat {
+                let handed = host.put_in_chat(
+                    sense,
+                    &asked,
+                    (&ctx.session_id, ctx.trust),
+                    of_job
+                        .then(|| {
+                            crate::heart::hand_off::about_job_in(host.store(), &ctx.session_id)
+                        })
+                        .flatten(),
+                    &idempotency_key,
+                    text,
+                );
+                if let Some(copies) = copies {
+                    match &handed {
+                        Ok(turn) => copies.after_handing(&idempotency_key, turn.clone()),
+                        Err(_) => copies.after_send(&idempotency_key, true),
+                    }
+                }
+                handed?;
+                let note = "it goes in that chat, and what's said there is decided there";
                 let mut receipt = handed_over(sense, conversation_id, note);
                 name_people(&mut receipt, &host, ctx.trust, self.clock.now_ms());
                 return Ok(send_receipt(receipt, unannounced));
             }
-        }
-        if attachments.is_empty() && made_here {
-            host.reserve_turn_answer(
-                sense,
-                conversation_id,
-                &Handed {
+            if attachments.is_empty() {
+                let handed = Handed {
                     from: &ctx.session_id,
                     text: goes,
                     in_reply_to: to.in_reply_to,
                     key: &idempotency_key,
-                },
-                cancel,
-            )?;
-        }
-        let recorder = self.recorder();
-        let result = if made_here && sense == receipts::PEERS && attachments.is_empty() {
-            let turn = host.mailbox_turn(cancel).or_else(|| {
-                let own = self.steering.as_ref()?.own();
-                let running = own.get(&ctx.session_id)?;
-                running.inbound_key.clone().filter(|_| {
-                    running.transport == "scheduler" && running.token.shares_mailbox(cancel)
-                })
-            });
-            host.send_peer_message(
-                conversation_id,
-                to.in_reply_to,
-                goes,
-                &idempotency_key,
-                Some(PeerSender {
-                    session: &ctx.session_id,
-                    turn: turn.as_deref(),
-                }),
-            )
-            .and_then(|delivery| {
-                recorder.record_peer(
-                    &host,
-                    delivery,
+                };
+                // So its writer can be told there, should the turn here drop it.
+                if let Some((machine, _)) = &caller {
+                    let (id, writer) = (handed.id(), json!({"machine": machine}));
+                    (host.store())
+                        .record_held(&id, HELD_WRITER, &writer, self.clock.now_ms())
+                        .map_err(|e| e.to_string())?;
+                }
+                let relayed = host.relay(sense, conversation_id, &handed, ctx.trust);
+                if let Some(copies) = copies {
+                    match &relayed {
+                        Ok(Relayed::NoRunningTurn) => {}
+                        Ok(_) => copies.after_handing(
+                            &idempotency_key,
+                            host.handed_key(sense, &idempotency_key),
+                        ),
+                        Err(_) => copies.after_send(&idempotency_key, true),
+                    }
+                }
+                let note = match relayed? {
+                    Relayed::NoRunningTurn => None,
+                    Relayed::Handed => Some(if back.is_some() {
+                        "the turn there says it, or it goes out as written, whoever writes meanwhile. Don't resend it"
+                    } else {
+                        "the turn there says it, or it goes out as written. If it's left out, or someone writes there first, it comes back to you. Don't resend it"
+                    }),
+                    Relayed::AlreadyHanded => Some(ALREADY_HANDED),
+                };
+                if let Some(note) = note {
+                    let mut receipt = handed_over(sense, conversation_id, note);
+                    name_people(&mut receipt, &host, ctx.trust, self.clock.now_ms());
+                    return Ok(send_receipt(receipt, unannounced));
+                }
+            }
+            if attachments.is_empty() && made_here {
+                host.reserve_turn_answer(
+                    sense,
+                    conversation_id,
+                    &Handed {
+                        from: &ctx.session_id,
+                        text: goes,
+                        in_reply_to: to.in_reply_to,
+                        key: &idempotency_key,
+                    },
+                    cancel,
+                )?;
+            }
+            let recorder = self.recorder();
+            let result = if made_here && sense == receipts::PEERS && attachments.is_empty() {
+                let turn = host.mailbox_turn(cancel).or_else(|| {
+                    let own = self.steering.as_ref()?.own();
+                    let running = own.get(&ctx.session_id)?;
+                    running.inbound_key.clone().filter(|_| {
+                        running.transport == "scheduler" && running.token.shares_mailbox(cancel)
+                    })
+                });
+                host.send_peer_message(
+                    conversation_id,
+                    to.in_reply_to,
                     goes,
                     &idempotency_key,
-                    Some(&ctx.session_id),
+                    Some(PeerSender {
+                        session: &ctx.session_id,
+                        turn: turn.as_deref(),
+                    }),
                 )
-            })
-        } else {
-            recorder
-                .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
-                    // An approval continuation may not have saved this step yet. Its
-                    // cancellation fence still shares the answering turn's mailbox.
-                    if sense == IMESSAGE_SENSE
-                        && made_here
-                        && ctx.subagent_depth == 0
-                        && let Some(turn) = host.mailbox_turn(cancel)
-                    {
-                        host.store()
-                            .bind_imessage_turn(&turn, &idempotency_key)
-                            .map_err(|e| {
-                                format!("could not save the iMessage turn before sending: {e}")
-                            })?;
-                    }
-                    // To the peer it is answering, the files answer what it has read so far.
-                    let answering = (made_here && sense == receipts::PEERS)
-                        .then(|| host.mailbox_turn(cancel))
-                        .flatten();
-                    let (message_id, replayed) = match answering.as_deref() {
-                        Some(turn) => host.send_peer_files(
-                            conversation_id,
-                            to.in_reply_to,
-                            goes,
-                            &attachments,
-                            &idempotency_key,
-                            PeerSender {
-                                session: &ctx.session_id,
-                                turn: Some(turn),
-                            },
-                        ),
-                        None => host.send_proactive_with_receipt_in_chat(
-                            sense,
-                            conversation_id,
-                            to.in_reply_to,
-                            goes,
-                            &attachments,
-                            &idempotency_key,
-                            (sense == "a2a").then(|| {
-                                if made_here {
-                                    ctx.session_id.as_str()
-                                } else {
-                                    crate::heart::copies::from_abroad(&ctx.session_id)
-                                        .unwrap_or(&ctx.session_id)
-                                }
-                            }),
-                        ),
-                    }?;
-                    Ok(Sent {
-                        said: sent_text(
-                            text,
-                            if text_only(sense, &message_id) {
-                                &[]
-                            } else {
-                                &attachments
-                            },
-                        ),
-                        message_id,
-                        replayed,
-                    })
+                .and_then(|delivery| {
+                    recorder.record_peer(
+                        &host,
+                        delivery,
+                        goes,
+                        &idempotency_key,
+                        Some(&ctx.session_id),
+                    )
                 })
-                .map(Delivery::Sent)
-        };
-        if let Some(copies) = copies {
-            copies.after_send(&idempotency_key, result.is_err());
-        }
-        host.finish_direct_answer(sense, conversation_id, &idempotency_key);
-        let sent = match result.map_err(|error| {
-            // Only when it certainly didn't go out: "carry on another way" after a send that
-            // may have would send it twice.
-            let never_tried = !host.is_connected(sense)
-                && matches!(host.store().get_side_effect(&idempotency_key), Ok(None));
-            if never_tried {
-                harness_gap(error)
             } else {
-                error
-            }
-        })? {
-            Delivery::Retrying(wait) => return Ok(send_receipt(wait, unannounced)),
-            Delivery::Sent(sent) => sent,
-        };
-        if !sent.replayed
-            && sent.record == SessionRecord::SkippedCurrentSession
-            && !text.trim().is_empty()
-        {
-            host.turn_wrote(&ctx.session_id);
-        }
-        let mut receipt = sent.receipt(sense, conversation_id);
-        name_people(&mut receipt, &host, ctx.trust, self.clock.now_ms());
-        // From the journal, so a retry says when it first went.
-        let journaled = host.store().get_side_effect(&idempotency_key);
-        if sent.confirmed
-            && let Some(first) = journaled.ok().flatten().and_then(|row| row.receipt)
-        {
-            let at = if receipt["submission"].is_string() {
-                "submitted_at"
-            } else {
-                "delivered_at"
+                recorder
+                    .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
+                        // An approval continuation may not have saved this step yet. Its
+                        // cancellation fence still shares the answering turn's mailbox.
+                        if sense == IMESSAGE_SENSE
+                            && made_here
+                            && ctx.subagent_depth == 0
+                            && let Some(turn) = host.mailbox_turn(cancel)
+                        {
+                            host.store()
+                                .bind_imessage_turn(&turn, &idempotency_key)
+                                .map_err(|e| {
+                                    format!("could not save the iMessage turn before sending: {e}")
+                                })?;
+                        }
+                        // To the peer it is answering, the files answer what it has read so far.
+                        let answering = (made_here && sense == receipts::PEERS)
+                            .then(|| host.mailbox_turn(cancel))
+                            .flatten();
+                        let (message_id, replayed) = match answering.as_deref() {
+                            Some(turn) => host.send_peer_files(
+                                conversation_id,
+                                to.in_reply_to,
+                                goes,
+                                &attachments,
+                                &idempotency_key,
+                                PeerSender {
+                                    session: &ctx.session_id,
+                                    turn: Some(turn),
+                                },
+                            ),
+                            None => host.send_proactive_with_receipt_in_chat(
+                                sense,
+                                conversation_id,
+                                to.in_reply_to,
+                                goes,
+                                &attachments,
+                                &idempotency_key,
+                                (sense == "a2a").then(|| {
+                                    if made_here {
+                                        ctx.session_id.as_str()
+                                    } else {
+                                        crate::heart::copies::from_abroad(&ctx.session_id)
+                                            .unwrap_or(&ctx.session_id)
+                                    }
+                                }),
+                            ),
+                        }?;
+                        Ok(Sent {
+                            said: sent_text(
+                                text,
+                                if text_only(sense, &message_id) {
+                                    &[]
+                                } else {
+                                    &attachments
+                                },
+                            ),
+                            message_id,
+                            replayed,
+                        })
+                    })
+                    .map(Delivery::Sent)
             };
-            receipt[at] = first["delivered_at"].clone();
-        }
-        if let Some((_, ran)) = goes.split_once(receipts::RAN_MARK) {
-            receipt["they_see_you_ran"] = json!(ran.trim_end_matches(']'));
-        }
-        if !report_text_only(&mut receipt) && !attachments.is_empty() {
-            receipt["attachments"] = attachments
+            if let Some(copies) = copies {
+                copies.after_send(&idempotency_key, result.is_err());
+            }
+            host.finish_direct_answer(sense, conversation_id, &idempotency_key);
+            let sent = match result.map_err(|error| {
+                // Only when it certainly didn't go out: "carry on another way" after a send that
+                // may have would send it twice.
+                let never_tried = !host.is_connected(sense)
+                    && matches!(host.store().get_side_effect(&idempotency_key), Ok(None));
+                if never_tried {
+                    harness_gap(error)
+                } else {
+                    error
+                }
+            })? {
+                Delivery::Retrying(wait) => return Ok(send_receipt(wait, unannounced)),
+                Delivery::Sent(sent) => sent,
+            };
+            if !sent.replayed
+                && sent.record == SessionRecord::SkippedCurrentSession
+                && !text.trim().is_empty()
+            {
+                host.turn_wrote(&ctx.session_id);
+            }
+            let mut receipt = sent.receipt(sense, conversation_id);
+            name_people(&mut receipt, &host, ctx.trust, self.clock.now_ms());
+            // From the journal, so a retry says when it first went.
+            let journaled = host.store().get_side_effect(&idempotency_key);
+            if sent.confirmed
+                && let Some(first) = journaled.ok().flatten().and_then(|row| row.receipt)
+            {
+                let at = if receipt["submission"].is_string() {
+                    "submitted_at"
+                } else {
+                    "delivered_at"
+                };
+                receipt[at] = first["delivered_at"].clone();
+            }
+            if let Some((_, ran)) = goes.split_once(receipts::RAN_MARK) {
+                receipt["they_see_you_ran"] = json!(ran.trim_end_matches(']'));
+            }
+            if !report_text_only(&mut receipt) && !attachments.is_empty() {
+                receipt["attachments"] = attachments
                 .iter()
                 .map(|m| json!({"name": m.name, "mime": m.mime, "bytes": m.bytes, "sha256": m.sha256}))
                 .collect();
+            }
+            Ok(send_receipt(receipt, unannounced))
+        })();
+        if let (Some(sending), Some(store)) = (&mut sending, &self.store) {
+            match &result {
+                Ok(text) => {
+                    let receipt = serde_json::from_str(text).map_err(|e| {
+                        format!(
+                            "the message may have gone out, but its receipt could not be read: {e}"
+                        )
+                    })?;
+                    sending.shown(&receipt);
+                }
+                Err(error) => match store.get_side_effect(&idempotency_key) {
+                    Ok(None) => sending.refused(),
+                    Ok(Some(row)) if row.status == ouro_arc::SideEffectStatus::Cleared => {
+                        sending.refused();
+                    }
+                    Ok(Some(_)) => {}
+                    Err(why) => {
+                        return Err(format!(
+                            "{error}; could not read whether this send still has an attempt: {why}"
+                        ));
+                    }
+                },
+            }
         }
-        Ok(send_receipt(receipt, unannounced))
+        result
     }
 
     pub(crate) fn sent_message_status(
@@ -3366,7 +3513,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense of any of your machines. Check an unconfirmed one by its chat in `peek_session` before resending; never resend an iMessage.",
+                "Send a message through a sense of any of your machines. A message held for a busy chat may come back unsent if someone writes first. Check an unconfirmed one by its chat in `peek_session` before resending; never resend an iMessage.",
                 json!({
                     "type": "object",
                     "required": [AS_SAID, "sense", "conversation_id"],
@@ -3409,6 +3556,20 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Read, false),
+            ToolDescriptor::new(
+                "drop_message",
+                "End a message another of your sessions gave you to say in this chat, when it's wrong or pointless now. It never goes out, and that session is told.",
+                json!({
+                    "type": "object",
+                    "required": ["id", "why"],
+                    "properties": {
+                        "id": {"type": "string", "description": "Its id, from the line above it."},
+                        "why": {"type": "string", "description": "What makes it wrong or pointless."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "voice_call",
                 "Phone someone in your voice, from your own number. They hear `opening` after their hello. If your voice holds the call, `outcome` is `asks` (a `question`: answer at once with `call_id` and `answer`), `over` (all both sides said) or `on` (a message came for you; `call_id` alone returns to the call). Otherwise it says if they picked up (voicemail counts); the call is its own session. Another of your machines may phone (`via`). Somebody with a chat is rung from it; from elsewhere your reason goes there (`handed`). In a chat, ring only its person; `hand_off` the rest. Family, or a call put here.",
@@ -3594,6 +3755,7 @@ impl ToolExecutor for DaemonTools {
                     .map(|status| status.to_string())
                     .map_err(|e| e.to_string())
             }),
+            "drop_message" => self.drop_message(&call.input, ctx, cancel),
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "family_request" => self.family_request(&call.input, ctx),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
@@ -4078,18 +4240,23 @@ pub(crate) fn sent_receipt(
         }
         return Ok(record.receipt.map(delivered));
     }
-    let Some(key) = sent_key(session_id, call_id, input) else {
-        return Ok(None);
-    };
-    let row = store.get_side_effect(&key)?;
-    Ok(row.and_then(|row| {
-        let receipt = row.receipt?;
-        // Another copy's says whether it delivered the message or handed it to a turn.
-        Some(match row.action == ouro_arc::SENT_ELSEWHERE {
-            true => replayed_elsewhere(receipt),
-            false => delivered(receipt),
-        })
-    }))
+    let back = super::held::call_of(turn, call_id);
+    for call_id in back.as_deref().into_iter().chain([call_id]) {
+        let Some(key) = sent_key(session_id, call_id, input) else {
+            return Ok(None);
+        };
+        let Some(row) = store.get_side_effect(&key)? else {
+            continue;
+        };
+        if let Some(receipt) = row.receipt {
+            // Another copy's says whether it delivered the message or handed it to a turn.
+            return Ok(Some(match row.action == ouro_arc::SENT_ELSEWHERE {
+                true => replayed_elsewhere(receipt),
+                false => delivered(receipt),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// The receipt another copy gave, as said when it is found again.

@@ -24,6 +24,7 @@ const OWN: &[&str] = &[
     "declare_machine_lost",
     "desk_record_write",
     "desk_search",
+    "drop_message",
     "edit_file",
     "family_request",
     "find_tools",

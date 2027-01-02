@@ -4,6 +4,7 @@
 //! so one session can tap another's running turn on the shoulder.
 
 use crate::OwnTurn;
+use crate::hands::held::HeldMessages;
 use crate::nerves::surface_usage::LedgerSink;
 use ouro_arc::Moment;
 use ouro_core::exec::{CancelToken, Progress, WeakTurn};
@@ -30,6 +31,8 @@ pub struct Steering {
     /// The message each live turn answers, by [`Turn::id`]: a look runs on a token of its own, and
     /// only its thread says which turn it is for.
     asked: Mutex<HashMap<i64, (WeakTurn, String)>>,
+    /// The messages that came back unsent to turns running now.
+    pub(crate) held: HeldMessages,
 }
 
 /// Journal keys, and when each happened.
@@ -53,6 +56,7 @@ impl Steering {
             resumed: Mutex::new(HashMap::new()),
             ran: Mutex::new(HashMap::new()),
             asked: Mutex::new(HashMap::new()),
+            held: HeldMessages::default(),
         }
     }
 
