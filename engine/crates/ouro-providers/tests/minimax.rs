@@ -435,7 +435,11 @@ fn a_minimax_call_is_recorded_with_what_it_used() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].response_id.as_deref(), Some("made-up"));
     let usage = calls[0].usage.unwrap();
-    assert_eq!((usage.input_tokens, usage.output_tokens), (17, 3));
+    assert_eq!(
+        (usage.total_input_tokens, usage.output_tokens),
+        (Some(17), Some(3))
+    );
+    assert_eq!(usage.input_tokens, None);
 }
 
 /// Its prices: <https://platform.minimax.io/docs/guides/pricing-paygo>, 2 January 2027.

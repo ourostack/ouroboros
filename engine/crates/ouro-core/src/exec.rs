@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 mod calls;
-pub use calls::{CallReport, ModelCall, ModelCallLog, Recording};
+pub use calls::{CallReport, ModelCall, ModelCallLog, Recording, ReportedUsage};
 
 /// The longest one foreground shell command may run. A turn may make no progress for that long and
 /// still be working, so `scheduler.detachedTurnIdleMinutes` starts above it.
@@ -3867,6 +3867,9 @@ pub struct ToolOutcome {
     /// Whose words `content` holds. The turn loop marks those from outside.
     #[serde(default, skip_serializing_if = "Words::is_unsaid")]
     pub words: Words,
+    /// The executor recorded actual effects itself, including no-ops and partial failures.
+    #[serde(skip)]
+    pub activity_tracked: bool,
 }
 
 impl ToolOutcome {
@@ -3877,6 +3880,7 @@ impl ToolOutcome {
             not_run: false,
             media: Vec::new(),
             words: Words::Unsaid,
+            activity_tracked: false,
         }
     }
 
@@ -3887,6 +3891,7 @@ impl ToolOutcome {
             not_run: false,
             media,
             words: Words::Unsaid,
+            activity_tracked: false,
         }
     }
 
@@ -3898,6 +3903,7 @@ impl ToolOutcome {
             not_run: false,
             media: Vec::new(),
             words: Words::Own,
+            activity_tracked: false,
         }
     }
 
@@ -3912,6 +3918,11 @@ impl ToolOutcome {
     /// Says whose words it holds.
     pub fn with_words(mut self, words: Words) -> Self {
         self.words = words;
+        self
+    }
+
+    pub fn with_tracked_activity(mut self) -> Self {
+        self.activity_tracked = true;
         self
     }
 }
