@@ -974,6 +974,14 @@ fn asked_to_wire(
     dir: &Path,
     since: Option<&str>,
 ) -> (Daemon, TurnRequest, ApprovalAnswer, Arc<AtomicUsize>) {
+    asked_to_wire_in("s3", dir, since)
+}
+
+fn asked_to_wire_in(
+    session: &str,
+    dir: &Path,
+    since: Option<&str>,
+) -> (Daemon, TurnRequest, ApprovalAnswer, Arc<AtomicUsize>) {
     let root = synthetic_bundle(
         dir,
         &agent(json!({"context": {"maxTokens": 20_000, "contextMargin": 20}})),
@@ -982,11 +990,11 @@ fn asked_to_wire(
     let d = Daemon::open(&root)
         .unwrap()
         .with_tools(Box::new(Danger(ran.clone())));
-    let mut req = TurnRequest::new("s3", r#"/tool wire_money {"amount":5}"#);
+    let mut req = TurnRequest::new(session, r#"/tool wire_money {"amount":5}"#);
     req.trust = Trust::Family;
     let approval = d.run_turn(&req, &SyntheticModel).unwrap().approval.unwrap();
     if let Some(since) = since {
-        let mut since = TurnRequest::new("s3", since);
+        let mut since = TurnRequest::new(session, since);
         since.trust = Trust::Family;
         d.run_turn(&since, &SyntheticModel).unwrap();
     }
@@ -1575,6 +1583,40 @@ fn what_is_said_while_it_is_asked_is_read_before_an_approved_call_goes() {
     // The turn itself still hears both.
     let last = model.last.lock().unwrap();
     assert!(last.contains("lunch") && last.contains("under 4"), "{last}");
+}
+
+/// The store keeps a pasted key's message without the key, and the turn has it with the key.
+#[test]
+fn a_key_pasted_while_it_is_asked_holds_no_approved_call_back() {
+    const KEY: &str = "ghp_syntheticsyntheticsynthetic";
+    const PASTED: &str = "the key is ghp_syntheticsyntheticsynthetic";
+    for (read, runs) in [(PASTED, true), ("the key is on its way", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, req, yes, ran) = asked_to_wire_in("imessage:robin", dir.path(), None);
+        let store = d.arc_store().unwrap();
+        store
+            .register_chat_secret("chat-secrets/pasted", KEY)
+            .unwrap();
+        let chat = CancelToken::new();
+        chat.steer("how was lunch?");
+        let model = Asked::with("RUN");
+        *model.meanwhile.lock().unwrap() = Some((chat.clone(), read));
+        *model.then.lock().unwrap() = Some(Box::new(move || {
+            let payload = json!({"sense_id": "imessage", "params": {"transport": "imessage",
+                "conversation_id": "robin", "sender_external_id": "robin",
+                "idempotency_key": "pasted",
+                "content_blocks": [{"kind": "text", "text": PASTED}]}});
+            let event = ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: "pasted",
+                payload: &payload,
+            };
+            let now = ouro_core::Clock::now_ms(&ouro_core::SystemClock);
+            store.record_inbound(&event, now).unwrap();
+        }));
+        d.resume_with_cancel(&req, &yes, &model, chat).unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), usize::from(runs), "{read}");
+    }
 }
 
 #[test]

@@ -11528,9 +11528,20 @@ impl Daemon {
             since.iter_mut().for_each(|said| said.before = false);
             self.show_unanswered(&since, chat, read_by_host, &cancel, &mut shown);
             let answer = answering.as_ref().map(|(_, key)| &**key);
-            let (.., queued) = cancel.preview_guidance();
-            if !in_front::holds_all(&since, answer, sent, &queued, root, clean) {
-                cancel.miss_words();
+            let (.., mut queued) = cancel.preview_guidance();
+            let held = |queued: &[ContentBlock]| {
+                in_front::holds_all(&since, answer, sent, queued, root, &clean)
+            };
+            if !held(&queued) {
+                // The store takes a pasted key out of its copy, and the turn's own still has it.
+                for block in &mut queued {
+                    if let ContentBlock::Text { text, .. } = block {
+                        *text = arc.hide_chat_text(text).map_err(|e| e.to_string())?;
+                    }
+                }
+                if !held(&queued) {
+                    cancel.miss_words();
+                }
             }
             Ok(())
         };
