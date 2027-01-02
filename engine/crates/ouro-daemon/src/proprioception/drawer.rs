@@ -682,7 +682,11 @@ fn written(root: &Path, now_ms: u64) -> Result<BTreeMap<String, Writing>, String
             let last_ms = exact.unwrap_or(day_ms.saturating_add(DAY_MS - 1));
             let hash = id_of(line);
             let occurrence = occurrences.entry(hash.clone()).or_insert(0usize);
-            let id = format!("diary {day} {hash}:{occurrence}");
+            let id = if *occurrence == 0 {
+                format!("diary {day} {hash}")
+            } else {
+                format!("diary {day} {hash}:{occurrence}")
+            };
             *occurrence += 1;
             (
                 id,
