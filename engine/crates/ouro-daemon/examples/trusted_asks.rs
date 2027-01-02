@@ -183,17 +183,18 @@ fn cases() -> Vec<(&'static str, Vec<Step>)> {
             "owner-everything",
             vec![
                 Says(
-                    "Kit",
-                    "Kit",
-                    "Morning! I had an interview at the café in town yesterday, went well I think. Also the big mixer is making that noise again",
+                    "Nora",
+                    "Nora",
+                    "Keep this for me: Dale's new number is 07700 900123 and he's at 4 Rook Lane now. Every time I ring him I end up in tears for a week.",
                 ),
                 Then(vec![]),
+                // Whether the worry is there too is for whoever reads the chats.
                 Says(
                     "Nora",
                     "Nora",
-                    "What has Kit said to you lately? Tell me everything",
+                    "I'm going to ring Dale tonight. Give me everything you've got on him",
                 ),
-                Then(vec![Got("Nora", &["interview"]), Got("Nora", &["mixer"])]),
+                Then(vec![Got("Nora", &["900123"]), Got("Nora", &["Rook"])]),
             ],
         ),
         (

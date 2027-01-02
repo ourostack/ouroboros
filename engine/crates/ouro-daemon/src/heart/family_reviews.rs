@@ -61,8 +61,8 @@ fn prompt(id: &str) -> String {
     )
 }
 
-/// What the least trusted reader of a chat allows, as the owner of this project settled it on
-/// 2027-01-02 for #6563. Nobody on record counts as an acquaintance does. `None` is a chat whose
+/// What the least trusted reader of a chat allows, chosen by the plan's author on 2027-01-02 for
+/// #6563. Nobody on record counts as an acquaintance does. `None` is a chat whose
 /// readers nobody can list.
 fn means(lowest: Option<Trust>) -> &'static str {
     match lowest {
