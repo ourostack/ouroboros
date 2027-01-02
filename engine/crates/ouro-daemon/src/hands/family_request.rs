@@ -362,10 +362,10 @@ fn receipt_text(tools: &DaemonTools, receipt: &Value) -> String {
 }
 
 /// What the turn that leaves an ask reads just before it answers whoever asked.
-const ANSWER_COMING: &str = "A Family turn of its own takes this from here. It can open what you can't, checks what the owner has agreed to, asks them if it has to, and writes to whoever asked in this chat. Nothing is authorized for you. If somebody here asked for this, tell them now, in one short line, that you're on it. Don't ask which thing they mean or what it's for: that turn can look. Don't send them to the owner. In a job, don't write to them; say in your result that it's left and they'll be answered, so it isn't left twice.";
+const ANSWER_COMING: &str = "A Family turn of its own takes this from here. It can open what you can't, checks what the owner has agreed to, asks them if it has to, and writes to whoever asked in this chat. Nothing is authorized for you. If somebody here asked for this, tell them now, in one short line, that you're on it. Don't ask which thing they mean or what it's for: that turn can look. Don't send them to the owner. In a job, don't write to them; say in your result that it's left and they'll be answered, so it isn't left twice. If they ask again before it's answered, look with `id` and say in a line where it stands.";
 
 /// [`ANSWER_COMING`] in an acquaintance's chat, which is told nothing of what there is.
-const CHECKING: &str = "A Family turn of its own takes this from here: it asks the owner and writes to whoever asked in this chat. Nothing is authorized for you. Tell them now, in one short line, that you'll check, and nothing else: not what you have or couldn't open, nor whether there is anything. Don't look anything up for it, ask what it's for or send them to the owner.";
+const CHECKING: &str = "A Family turn of its own takes this from here: it asks the owner and writes to whoever asked in this chat. Nothing is authorized for you. Tell them now, in one short line, that you'll check, and nothing else: not what you have or couldn't open, nor whether there is anything. Don't look anything up for it, ask what it's for or send them to the owner. If they ask again before it's answered, look with `id` and say in a line where it stands, as it says it.";
 
 /// What a lower-trust session is told of a request the owner was asked about.
 const WITH_THE_OWNER: &str = "The owner was asked and hasn't answered yet.";

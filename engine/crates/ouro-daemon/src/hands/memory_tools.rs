@@ -648,7 +648,7 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "look_up",
-                "Search what I remember: records, diary, friend notes, profiles and `kept_words` (people's own lines, kept daily). It's history, not how things stand now. Can take a minute. Own or Family trust; a turn below Own trust finds only its own chat's `kept_words`.",
+                "Search what I remember: records, diary, friend notes, profiles and `kept_words` (people's own lines, kept daily). It's history, not how things stand now, and what was said today mostly isn't in it yet: read that chat with `peek_session` before saying nobody told me. Can take a minute. Own or Family trust; a turn below Own trust finds only its own chat's `kept_words`.",
                 json!({
                     "type": "object",
                     "properties": {
