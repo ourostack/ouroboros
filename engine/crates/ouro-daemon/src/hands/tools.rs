@@ -1619,6 +1619,12 @@ impl DaemonTools {
         Err(there.instead(&said, shown.as_deref(), guest))
     }
 
+    /// This message goes out now, so the next with its words is pointed out again.
+    fn no_longer_held(&self, session: &str, to: &Destination<'_>, text: &str, said: &str) {
+        let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
+        told.retain(|call, _| !held_as(call, session, to, text, said));
+    }
+
     fn send_message(
         &self,
         input: &Value,
@@ -1710,6 +1716,7 @@ impl DaemonTools {
                         .err()
                         .map(|why| self::unannounced(ctx.trust.is_guest(), &why));
                     still_stands(copies, ctx, &idempotency_key, again, cancel)?;
+                    self.no_longer_held(&ctx.session_id, &to, text, &said);
                 }
                 let sent = copies.send_through_another(
                     For::SendMessage,
@@ -1852,8 +1859,7 @@ impl DaemonTools {
         if let Some(copies) = copies {
             still_stands(copies, ctx, &idempotency_key, again, cancel)?;
             // Only now, so a warning doesn't have the same send pointed out twice.
-            let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
-            told.retain(|call, _| !held_as(call, &ctx.session_id, &to, text, &said));
+            self.no_longer_held(&ctx.session_id, &to, text, &said);
         }
         if let Some(asked) = to_job {
             let handed = host.put_in_chat(

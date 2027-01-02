@@ -1604,6 +1604,23 @@ mod sends {
         assert!(again.unwrap_err().contains("already sent this"));
     }
 
+    #[test]
+    fn the_same_words_are_pointed_out_again_once_they_went_through_another_machine() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let heard = Arc::new(Heard::default());
+        let _guests = w.connect(&a, Capabilities::default(), heard.clone());
+        exchange(&w, &a, &b);
+        let send = |c: &Copy, text: &str| send_from(c, "imessage:requester", "guest-01", text);
+        let (words, amended) = ("Shuttle at four", "Shuttle at four, maybe again");
+        send(&a, words).unwrap();
+        exchange(&w, &a, &b);
+        assert!(send(&b, words).unwrap_err().contains("already sent this"));
+        std::thread::scope(|s| until_answered(&w, &a, s.spawn(|| send(&b, amended))).unwrap());
+        assert_eq!(heard.0.lock().unwrap().len(), 2);
+        assert!(send(&b, words).unwrap_err().contains("already sent this"));
+    }
+
     /// Takes every message and can't say whether it arrived.
     struct Unsure;
 

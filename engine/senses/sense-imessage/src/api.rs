@@ -999,7 +999,7 @@ impl BlueBubblesApi {
             );
             let mut body = self.get_json(&path, &url, Some(left))?;
             let Value::Array(found) = body["data"].take() else {
-                break;
+                return Err(Self::unreadable_messages());
             };
             let full = found.len() >= ROWS_PER_READ;
             // A message that came meanwhile moves rows onto the next page, where they come again.

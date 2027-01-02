@@ -1435,7 +1435,13 @@ mod tests {
 
     #[test]
     fn a_busy_chat_still_says_what_was_sent_first_or_that_it_cant() {
-        for (after_it, seen) in [(450, true), (5_000, false)] {
+        // How many rows came after it, the offset whose page can't be read, and whether it's seen.
+        for (after_it, broken, seen) in [
+            (450, usize::MAX, true),
+            (5_000, usize::MAX, false),
+            (450, 0, false),
+            (450, 200, false),
+        ] {
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let url = format!("http://{}", server.server_addr().to_ip().unwrap());
             std::thread::spawn(move || {
@@ -1452,7 +1458,10 @@ mod tests {
                     };
                     let rows = (0..=after_it).rev().skip(ask("offset")).take(ask("limit"));
                     let rows: Vec<_> = rows.map(row).collect();
-                    let reply = json!({"status": 200, "data": rows}).to_string();
+                    let reply = match ask("offset") == broken {
+                        true => String::new(),
+                        false => json!({"status": 200, "data": rows}).to_string(),
+                    };
                     let _ = req.respond(tiny_http::Response::from_string(reply));
                 }
             });
