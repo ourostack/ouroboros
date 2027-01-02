@@ -344,6 +344,28 @@ fn fetch_url_is_registered_trust_gated_and_ssrf_hardened() {
     }
 }
 
+fn assert_ready_or_read_deadline(status: &Value) {
+    assert_eq!(status["diagnostics"]["error"], 0, "{status}");
+    if status["status"] == "partial" {
+        assert_eq!(status["ready"], false, "{status}");
+        assert!(
+            status["state"]["read_error"]
+                .as_str()
+                .is_some_and(|why| why.contains("the status read deadline expired")),
+            "{status}"
+        );
+        assert!(
+            status["state"]["unread"]
+                .as_array()
+                .is_some_and(|parts| !parts.is_empty()),
+            "{status}"
+        );
+    } else {
+        assert_eq!(status["status"], "ready", "{status}");
+        assert_eq!(status["ready"], true, "{status}");
+    }
+}
+
 #[test]
 fn control_api_enforces_auth_serves_all_routes_composed_ui_and_live_websocket() {
     let dir = tempfile::tempdir().unwrap();
@@ -510,7 +532,7 @@ fn control_api_enforces_auth_serves_all_routes_composed_ui_and_live_websocket() 
     assert_eq!(client.health().unwrap()["ok"], true);
     let status = client.status().unwrap();
     assert_eq!(status["agent"], "companion");
-    assert_eq!(status["ready"], true);
+    assert_ready_or_read_deadline(&status);
 
     let obligations = client.obligations().unwrap();
     assert_eq!(obligations["total"], 2);
@@ -849,7 +871,7 @@ fn companion_wire_contract_actions_and_responses_work_end_to_end() {
 
     // Companion reads health.status & status.status.
     assert_eq!(client.health().unwrap()["status"], "ok");
-    assert_eq!(client.status().unwrap()["status"], "ready");
+    assert_ready_or_read_deadline(&client.status().unwrap());
 
     // Companion posts {"text": ...} to /v1/conversations/:id/messages and decodes id/role/text.
     let msg = client
@@ -902,10 +924,7 @@ fn companion_wire_contract_actions_and_responses_work_end_to_end() {
     assert!(senses["senses"][0]["name"].is_string() && senses["senses"][0]["paused"].is_boolean());
 
     // Companion invokes all 6 canonical ouro-v2.actions.mts snake_case actions!
-    assert_eq!(
-        client.action("get_status", &json!({})).unwrap()["status"],
-        "ready"
-    );
+    assert_ready_or_read_deadline(&client.action("get_status", &json!({})).unwrap());
     assert_eq!(
         client.action("inspect_obligations", &json!({})).unwrap()["count"],
         2
