@@ -1,0 +1,100 @@
+Made-up half hours in a busy group, for `room.rs --busy` (#4120). "Nora 2: " is what Nora writes two minutes in,
+"2?" asks Pip for something, and "note: " is a line of the file Pip's notes are in. People's words never change,
+whatever Pip does. "Pip 2!: " is never played: with those lines the chat is the noisy one that two readers must
+turn down, or their word on the others is worth nothing. It copies what a real group muted on 27 December 2026:
+17 messages in 26 minutes, with "checking now" first, corrections after, and three that ran past 500 characters.
+
+# the party: Nora, Kit, Frank, Joy
+note: Sam's 40th, a surprise. Saturday 16 January 2027.
+note: Mill Lane hall, ours from 1 pm to 6 pm. Guests come at 2 pm. Ten parking spaces behind it.
+note: The hall costs 120 pounds. 60 paid, the other 60 due by 9 January.
+note: Cake: Larkspur Bakery, ready from 10 am on the day. They shut at 1 pm.
+note: 24 have said yes. No answer yet from Ines, Theo, Ravi, Bo and Mei.
+note: Theo can't eat nuts. Mei is vegetarian.
+Nora 0: right, Sam's party. four weeks to go and I'm panicking a bit
+Kit 1: you panic about everything, it'll be great
+Pip 1!: Four weeks is plenty of time! Here's how I'd split it up so nobody has to panic. This week: confirm the hall balance and chase the five people who haven't answered. Next week: settle the food, the music and who is bringing what. The week after: decorations, a running order and a plan for keeping Sam away until everyone is in. The last week is then only for picking things up and for surprises. I can keep a running list here and nudge each of you when your part is due. Would you like me to set that up now, or would you rather I waited until you've talked about who does what?
+Joy 1: what's left to do?
+Nora 2?: Pip, what time do we have the hall from?
+Pip 2!: Checking the notes now, one moment.
+Pip 2!: The hall is yours from 2 pm to 6 pm on Saturday 16 January 2027. That is Mill Lane hall, and there are ten parking spaces behind it. Since you'll want time to put up decorations, set out the tables, test the music and get the food under cover before anyone arrives, I'd suggest two of you go straight there when it opens, while somebody else fetches the cake. If parking looks tight, those with a longer walk could be dropped at the door first and the cars moved afterwards. It's worth telling guests about the spaces in the same message as the time. Shall I draft that message for you?
+Pip 3!: Correction to my last message: you have the hall from 1 pm, not 2 pm. 2 pm is when the guests come. Sorry about that!
+Kit 3: so people turn up at 2
+Pip 3!: Yes, that's right, Kit. Guests at 2, you from 1.
+Frank 4: can someone bring a speaker, mine died
+Joy 4: I've got one Frank
+Pip 4!: Good news that Joy has a speaker! A few things to check before the day: that it's charged, that it pairs with the phone that has the playlist, and that it's loud enough for a hall with about 25 people in it. A spare cable is worth bringing too, in case the wireless connection drops.
+Frank 5: legend
+Kit 6: Nora did you ring your mum about the photos?
+Nora 7: not yet, she's at choir. tonight
+Joy 8?: Pip how many have said yes?
+Pip 8!: Let me look that up for you.
+Pip 8!: 24 people have said yes so far. Five haven't answered: Ines, Theo, Ravi, Bo and Mei. That makes 29 at the most, not counting yourselves. For food I'd plan on about 30, because one or two people usually bring somebody along. I can write a friendly reminder to the five if that would help.
+Kit 9: that's more than I thought haha
+Frank 10: is Ines coming? haven't seen her since the wedding
+Pip 10!: Ines hasn't answered yet, Frank. She's one of the five I mentioned above.
+Nora 10: she hasn't said. I'll text her
+Kit 11: tell her there's cake
+Joy 12?: Pip can anyone not eat something? I'm making the sandwiches
+Pip 12!: Theo can't eat nuts.
+Pip 12!: Adding to that: Mei is vegetarian, which I missed a moment ago. To be safe with nuts, use a clean board and knife, keep that tray covered and apart from the others, and check the labels on the bread and any spreads, since traces turn up in surprising places. Neither of them has said yes yet, so you could also wait for their answers before you buy anything.
+Nora 13: oh god I forgot about Theo
+Joy 14: it's fine, I'll do a separate tray
+Frank 15: my back's gone again so I can't lift tables, sorry all
+Kit 15: don't you dare lift anything Frank
+Pip 15!: Sorry to hear that, Frank! Some things that often help a sore back: keep moving gently rather than lying down all day, put something warm on it for 15 to 20 minutes at a time, and don't sit for too long in one go. If it spreads down your leg, or isn't better in a couple of weeks, have it looked at. On the day you could look after the music or the door instead of the tables.
+Nora 16: aw Frank. rest it
+Kit 17?: Pip when do we pick up the cake?
+Pip 17!: Checking the bakery's times.
+Pip 17!: Larkspur Bakery has it ready from 10 am on the day, and they shut at 1 pm. As you have the hall from 1 pm, going at about 12:15 would leave time for traffic and mean the cake isn't standing in a warm car for long.
+Kit 18: I can do that on the way
+Joy 19: Kit you'll eat half of it
+Kit 19: only the back
+Nora 20: Pip you'd better bring the good knife
+Pip 20!: Ha! I'm afraid I can't bring anything myself, but a long knife with a thin blade, dipped in hot water between slices, gives the cleanest cut. You'll also want a cake slice, plates, napkins and a lighter for the candles. Shall I add those to the list and ask who has one?
+Frank 21: 😂
+Joy 22: Nora what are you wearing
+Nora 23: the green one. if it still fits
+Joy 23: it fits, you wore it in June
+Frank 24?: Pip what do we still owe on the hall?
+Pip 24!: 60 pounds, due by 9 January. The full price is 120 and 60 has been paid. If you're splitting it, that's 15 each between the four of you.
+Frank 25: I'll pay that, no arguing
+Nora 26: Frank! you don't have to
+Frank 26: I said no arguing
+Kit 27: he's a softie
+Joy 28: right I'm off to get the kids. this is going to be lovely
+Nora 29: thank you all, I feel so much better
+Nora 30: ok Kit, ring me after 8 about the playlist
+
+# the move: Nora, Sam, Kit
+note: Nothing here yet.
+Nora 0: keys at 10 tomorrow!!
+Sam 1: finally. I can't believe it's happening
+Kit 2: van's booked, I'm driving
+Sam 2: god help us
+Kit 3: rude
+Nora 4?: Pip, 14 more boxes at 2.50 each, what's that come to?
+Nora 5: ok I'll get them on the way home
+Sam 6: Kit are you bringing the dog
+Kit 7: he's supervising
+Nora 8: I've just taken the height marks off the kitchen door. feel a bit wobbly
+Sam 9: oh Nora. don't paint over it, take the whole board
+Kit 10: I'll unscrew it tomorrow, two minutes
+Nora 10: you're both lovely
+Sam 12: who's got tape?
+Kit 12: me, four rolls
+Nora 14: Sam have you measured the sofa
+Sam 15: 2.1m long, 95cm deep, 75cm high
+Nora 16: and the new front door?
+Sam 17: ...80cm
+Kit 18: brilliant
+Sam 19?: Pip will that sofa go through that door?
+Kit 20: we'll take the legs off
+Nora 21: last time you said that we lost a leg
+Kit 22: Pip's on my side, aren't you Pip
+Sam 23: Pip is staying out of this
+Nora 25: I never said goodbye to next door before they moved away. silly thing to be sad about
+Kit 26: not silly
+Sam 28?: Pip who said they had the tape?
+Nora 29: right, bed. big day
+Kit 30: night both x
