@@ -1183,7 +1183,7 @@ impl<'a> Labels<'a> {
             return None;
         }
         let first = local_time::first_since(self.arc, &person, sent.at_ms).ok()?;
-        let who = person.name;
+        let who = person.name.clone();
         Some(match first {
             Some((at, payload)) => Since::Wrote {
                 who,
