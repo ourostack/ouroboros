@@ -11018,15 +11018,19 @@ impl Daemon {
         // A chat's answer is only kept while it can be given, so the clock no longer ends its call.
         // Another answer, or a yes its chat still has to check, was not given in time by that.
         let id = &answer.checkpoint_id;
-        let in_time = match ouro_sense_host::host::answer_in(&shared.arc, id).and_then(|kept| {
-            let same = kept.filter(|kept| kept.approved == answer.approved);
-            same.map_or(Ok(false), |kept| {
-                Ok(kept.held_for(&shared.arc, id)?.is_none())
-            })
-        }) {
-            Ok(in_time) => in_time,
-            Err(error) => return early_err(DaemonError::ControlApi(error)),
-        };
+        let (answered, in_time) =
+            match ouro_sense_host::host::answer_in(&shared.arc, id).and_then(|kept| {
+                let same = kept
+                    .as_ref()
+                    .filter(|kept| kept.approved == answer.approved);
+                let in_time = same.map_or(Ok(false), |kept| {
+                    Ok::<_, String>(kept.held_for(&shared.arc, id)?.is_none())
+                });
+                Ok((kept.is_some(), in_time?))
+            }) {
+                Ok(kept) => kept,
+                Err(error) => return early_err(DaemonError::ControlApi(error)),
+            };
         // Whoever approved the call, the turn is still the asker's and sees what they may.
         let asker = checkpoint.as_ref().map(|cp| cp.asker_trust);
         let req = &TurnRequest {
@@ -11051,12 +11055,12 @@ impl Daemon {
             };
             let ran_out = !in_time && self.clock.now_ms() >= waiting.expires_at_ms;
             // Only the scheduler ends a job's request, which it first notes as owed to the job: its
-            // chat may still have an answer given in time.
+            // chat may still have an answer given in time, and one it has is the only one that counts.
             if ran_out && waiting.stage.is_pending() {
                 let asked = ouro_sense_host::host::asked_in(&shared.arc, id);
-                match asked
-                    .and_then(|ask| Ok(ask.is_some() && !heart::asks::is_owed(&shared.arc, id)?))
-                {
+                match asked.and_then(|ask| {
+                    Ok(ask.is_some() && (answered || !heart::asks::is_owed(&shared.arc, id)?))
+                }) {
                     Ok(false) => {}
                     Ok(true) => {
                         return early_err(TurnError::Approval(ApprovalError::Expired).into());

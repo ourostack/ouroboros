@@ -546,9 +546,11 @@ pub(crate) fn said(history: &[Message], key: &str, own_from: usize) -> String {
 pub(crate) fn with_cut_step(history: &[Message], waiting: &ApprovalCheckpoint) -> Vec<Message> {
     let mut history = history.to_vec();
     let calls = |m: &Message| m.tool_uses().iter().any(|c| c.0 == waiting.tool_call.id);
+    let step = |m: &Message| m.id.is_some() && m.id == waiting.assistant_message_id;
     let result = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { .. });
-    if let Some(at) = history.iter().rposition(calls)
-        && !(history[at + 1..].iter()).any(|m| m.content.iter().any(result))
+    let at = history.iter().rposition(step);
+    if let Some(at) = at.or_else(|| history.iter().rposition(calls))
+        && !(history.get(at + 1)).is_some_and(|m| m.content.iter().any(result))
     {
         history.insert(at + 1, Message::user(waiting.completed.clone()));
     }
@@ -1062,6 +1064,37 @@ pub(crate) fn settle_sends(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A later turn in the session may use tools too, or its model the same call id again.
+    #[test]
+    fn what_a_cut_step_did_goes_back_beside_it_whatever_came_later() {
+        let step = Message {
+            id: Some("cut".into()),
+            ..call("t2", "book", json!({}))
+        };
+        let menu = ContentBlock::tool_result("t1", "soup", false);
+        let waiting: ApprovalCheckpoint = serde_json::from_value(json!({
+            "id": "a", "bundle_id": "b", "session_id": "s", "nonce": "n", "digest": "d",
+            "tool_call": {"id": "t2", "name": "book", "input": {}},
+            "expires_at_ms": 1, "min_approver_trust": "family", "call_index": 1,
+            "completed": [menu], "assistant_message_id": "cut",
+        }))
+        .unwrap();
+        for later in ["t2", "t9"] {
+            let result = ContentBlock::tool_result(later, "done", false);
+            let history = vec![
+                opening("book it", "k"),
+                step.clone(),
+                Message::user_text("And the time?"),
+                call(later, "clock", json!({})),
+                Message::user(vec![result]),
+            ];
+            let whole = with_cut_step(&history, &waiting);
+            assert_eq!(whole.len(), history.len() + 1, "{later}");
+            assert_eq!(whole[2].content, [menu.clone()], "{later}");
+            assert_eq!(with_cut_step(&whole, &waiting), whole, "only once");
+        }
+    }
 
     #[test]
     fn a_kept_command_that_was_cancelled_is_told_as_cut_off() {

@@ -4486,6 +4486,30 @@ fn a_late_approval_from_elsewhere_rides_on_no_answer_given_in_time() {
     }
 }
 
+/// The job's own try at going on may have failed by then, and the yes still waits for the next.
+#[test]
+fn a_late_no_from_elsewhere_takes_no_yes_whose_job_is_trying_again() {
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    world.ari_says("approve 101");
+    let store = world.daemon.arc_store().unwrap();
+    let cp = store.list_approvals(None).unwrap().remove(0);
+    let tried = format!("asks_owed:{}", cp.id);
+    store.incr_counter(&tried, 1).unwrap();
+    clock.advance(16 * 60 * 1000);
+    let late = ouro_core::policy::ApprovalAnswer {
+        checkpoint_id: cp.id,
+        digest: cp.digest,
+        approved: false,
+        actor_trust: Trust::Family,
+    };
+    let model: Arc<dyn ModelExecutor> = world.model.clone();
+    let ended = (world.daemon).decide_approval_arc(&late, None, LaneName::Inner, model);
+    assert!(ended.is_err());
+    scheduler.tick();
+    world.idle();
+    assert_eq!(world.ran("dinner"), 1, "{}", world.job_said("dinner"));
+}
+
 /// Only the request holds what its step had done by then, so that is saved before it ends.
 #[test]
 fn a_job_keeps_what_else_its_step_did_when_its_call_never_runs() {

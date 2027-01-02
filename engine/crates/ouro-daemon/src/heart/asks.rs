@@ -1041,6 +1041,10 @@ fn step(
         Ok(report) => report,
         // Core retires it without a turn, so the job hasn't heard.
         Err(DaemonError::Turn(TurnError::Approval(ApprovalError::Expired))) => {
+            let now = arc.get(&cp.id).map_err(|e| e.to_string())?;
+            if now.is_some_and(|now| now.stage.is_pending()) {
+                return Err("it was answered just now".into());
+            }
             return go_on(daemon, arc, lanes, &host, &cp.id);
         }
         // Another turn ran in its session since it asked, so the call can't run however often this
