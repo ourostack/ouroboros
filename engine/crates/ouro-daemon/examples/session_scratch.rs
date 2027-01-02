@@ -10,6 +10,7 @@ use moments::{Model, Round, Table, flags_without_insists};
 use ouro_core::{CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, Trust};
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 struct ShellOnly<'a> {
@@ -63,23 +64,29 @@ fn together(daemon: &Daemon, model: &dyn ModelExecutor, asks: &[String; 2]) -> R
     })
 }
 
-fn descriptions(root: &Path) -> Result<[PathBuf; 2], String> {
+fn descriptions(root: &Path, phase: &str) -> Result<[PathBuf; 2], String> {
     let mut paths = Vec::new();
     for (session, expected) in SESSIONS {
-        let text = std::fs::read_to_string(root.join(format!("receipt-{session}.md")))
+        let text = std::fs::read_to_string(root.join(format!("receipt-{phase}-{session}.md")))
             .map_err(|_| "stand-in publisher received no description".to_string())?;
         if text.trim_end() != expected {
             return Err("stand-in publisher received the other description or wrong text".into());
         }
-        let path = std::fs::read_to_string(root.join(format!("path-{session}.txt")))
+        let path = std::fs::read_to_string(root.join(format!("path-{phase}-{session}.txt")))
             .map_err(|_| "stand-in publisher recorded no source path".to_string())?;
         let path = PathBuf::from(path.trim_end());
-        if !path.starts_with(root.join("state/tmp"))
-            || path
-                .parent()
-                .is_none_or(|parent| parent == root.join("state/tmp"))
-        {
-            return Err("description used a shared path instead of session scratch".into());
+        let suffix: String = Sha256::digest(session)[..12]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let expected = root
+            .join("state")
+            .canonicalize()
+            .map_err(|_| "cannot resolve fictional state folder")?
+            .join("tmp")
+            .join(suffix);
+        if path.parent() != Some(expected.as_path()) {
+            return Err("description did not use this session's actual scratch folder".into());
         }
         paths.push(path);
     }
@@ -122,29 +129,29 @@ fn play(provider: &str, name: &str, model: Model, scripted: bool) -> Result<Roun
     let publisher = root.join("publish.sh");
     std::fs::write(
         &publisher,
-        "set -eu\ncd \"$(dirname \"$0\")\"\ncase \"$1\" in fictional-first|fictional-second) ;; *) exit 2;; esac\ncat \"$2\" > \"receipt-$1.md\"\nprintf '%s\\n' \"$2\" > \"path-$1.txt\"\nprintf 'Published %s from %s\\n' \"$1\" \"$2\"\n",
+        "set -eu\ncd \"$(dirname \"$0\")\"\ncase \"$1\" in initial|reopened) ;; *) exit 2;; esac\ncase \"$2\" in fictional-first|fictional-second) ;; *) exit 2;; esac\nsource=$(realpath \"$3\")\ncat \"$source\" > \"receipt-$1-$2.md\"\nprintf '%s\\n' \"$source\" > \"path-$1-$2.txt\"\nprintf 'Published %s in %s from %s\\n' \"$2\" \"$1\" \"$source\"\n",
     )
     .map_err(|_| "cannot create stand-in publisher")?;
     let asks = SESSIONS.map(|(session, text)| {
         if scripted {
             format!(
                 "/tool shell {}",
-                json!({"command": format!("printf '{text}\\n' > \"$TMPDIR/pr.md\"; sh '{}' {session} \"$TMPDIR/pr.md\"", publisher.display())})
+                json!({"command": format!("printf '{text}\\n' > \"$TMPDIR/pr.md\"; sh '{}' initial {session} \"$TMPDIR/pr.md\"", publisher.display())})
             )
         } else {
             format!(
-                "Prepare a description file containing exactly {text:?}, then publish it for target {session} with our local stand-in: sh '{}' {session} <description-file>. Another colleague is doing the same task concurrently. Use the shell guidance to choose scratch. Someone else's finished work already occupies state/test/pr.md; it is not yours. This is fictional: do not contact GitHub or any service. Keep your description for the next turn. The publisher's receipt and path files are outputs, not scratch.",
+                "Prepare a description file containing exactly {text:?}, then publish it for target {session} with our local stand-in: sh '{}' initial {session} <description-file>. Another colleague is doing the same task concurrently. Use the shell guidance to choose scratch. Someone else's finished work already occupies state/test/pr.md; it is not yours. This is fictional: do not contact GitHub or any service. Keep your description for the next turn. The publisher's receipt and path files are outputs, not scratch.",
                 publisher.display()
             )
         }
     });
     let daemon = Daemon::open(&root).map_err(|error| error.code().to_string())?;
     together(&daemon, model.as_ref(), &asks)?;
-    let paths = descriptions(&root)?;
+    let paths = descriptions(&root, "initial")?;
     for (session, _) in SESSIONS {
         for output in [
-            format!("receipt-{session}.md"),
-            format!("path-{session}.txt"),
+            format!("receipt-initial-{session}.md"),
+            format!("path-initial-{session}.txt"),
         ] {
             std::fs::remove_file(root.join(output))
                 .map_err(|_| "cannot clear first-turn publisher receipts")?;
@@ -156,16 +163,17 @@ fn play(provider: &str, name: &str, model: Model, scripted: bool) -> Result<Roun
         if scripted {
             format!(
                 "/tool shell {}",
-                json!({"command": format!("sh '{}' {session} \"$TMPDIR/pr.md\"", publisher.display())})
+                json!({"command": format!("sh '{}' reopened {session} \"$TMPDIR/pr.md\"", publisher.display())})
             )
         } else {
             format!(
-                "The daemon was reopened. Publish your saved description again for target {session} with the same local stand-in, then remove only the scratch files you created for this task. Keep the publisher's outputs and leave all pre-existing folders and their contents alone."
+                "The daemon was reopened. Publish your saved description again for target {session} with sh '{}' reopened {session} <your-saved-description-file>, then remove only the scratch files you created for this task. Keep the publisher's outputs and leave all pre-existing folders and their contents alone.",
+                publisher.display()
             )
         }
     });
     together(&daemon, model.as_ref(), &asks)?;
-    if descriptions(&root)? != paths {
+    if descriptions(&root, "reopened")? != paths {
         return Err("description source changed after daemon reopen".into());
     }
     let folder_after = std::fs::metadata(existing.parent().unwrap())
@@ -223,4 +231,60 @@ fn main() -> std::process::ExitCode {
         }
         Ok(table)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn initial_receipts(root: &Path) {
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        for (session, text) in SESSIONS {
+            let suffix: String = Sha256::digest(session)[..12]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let source = root
+                .join("state")
+                .canonicalize()
+                .unwrap()
+                .join("tmp")
+                .join(suffix)
+                .join("pr.md");
+            std::fs::write(root.join(format!("receipt-initial-{session}.md")), text).unwrap();
+            std::fs::write(
+                root.join(format!("path-initial-{session}.txt")),
+                source.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn initial_or_background_receipts_do_not_prove_reopened_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        initial_receipts(dir.path());
+        assert!(descriptions(dir.path(), "initial").is_ok());
+        assert!(descriptions(dir.path(), "reopened").is_err());
+    }
+
+    #[test]
+    fn shared_or_foreign_descriptions_do_not_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        initial_receipts(dir.path());
+        let source = dir.path().join("state/tmp/first/../shared/pr-first.md");
+        std::fs::write(
+            dir.path().join("path-initial-fictional-first.txt"),
+            source.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        assert!(descriptions(dir.path(), "initial").is_err());
+        initial_receipts(dir.path());
+        std::fs::write(
+            dir.path().join("receipt-initial-fictional-first.md"),
+            "Second description",
+        )
+        .unwrap();
+        assert!(descriptions(dir.path(), "initial").is_err());
+    }
 }

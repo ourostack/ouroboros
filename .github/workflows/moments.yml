@@ -76,6 +76,7 @@ jobs:
         working-directory: engine
         run: |
           rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p ouro-daemon --example session_scratch
           cargo build --locked -p ouro-daemon --example session_scratch
 
       - name: Publish fictional descriptions through the real engine
