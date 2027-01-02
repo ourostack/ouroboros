@@ -24,7 +24,8 @@ const MENTION: &str = "you can mention it once";
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Answers "Fine." or what `next` holds, or while `out` is set, with that error, and keeps what it
-/// was sent. An answer that stops for a tool calls `rest`.
+/// was sent. An answer that stops for a tool calls `rest`, or `set_effort` with the effort it is
+/// for.
 #[derive(Default)]
 struct Model {
     out: Mutex<Option<ModelError>>,
@@ -61,8 +62,13 @@ impl ModelExecutor for Model {
         let (text, stop) = next.unwrap_or(("Fine.", StopReason::EndTurn));
         let mut events = vec![ModelEvent::TextDelta(text.into())];
         if stop == StopReason::ToolUse {
-            let rest = ContentBlock::tool_use("r", "rest", json!({"reason": "said it all"}));
-            events.push(ModelEvent::Block(rest));
+            let call = match text.strip_prefix("effort ") {
+                Some(effort) => ("set_effort", json!({"effort": effort})),
+                None => ("rest", json!({"reason": "said it all"})),
+            };
+            events.push(ModelEvent::Block(ContentBlock::tool_use(
+                "r", call.0, call.1,
+            )));
         }
         events.push(ModelEvent::Stop(stop));
         Ok(Box::new(events.into_iter().map(Ok)))
@@ -94,8 +100,12 @@ struct Kit {
 }
 
 fn kit() -> Kit {
+    kit_of(&json!({}), ("second", "small"))
+}
+
+fn kit_of(more: &Value, backup_is: (&str, &str)) -> Kit {
     let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path(), &json!({}));
+    let root = bundle(dir.path(), more);
     let clock = Arc::new(ManualClock::new(1_800_000_000_000));
     let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
     let (main, backup) = (Arc::new(Model::default()), Arc::new(Model::default()));
@@ -108,7 +118,7 @@ fn kit() -> Kit {
     };
     let entries = vec![
         entry("first", "big", &main),
-        entry("second", "small", &backup),
+        entry(backup_is.0, backup_is.1, &backup),
     ];
     let chain = FailoverChain::new("outward", entries, Arc::new(NullSink), clock.clone()).unwrap();
     Kit {
@@ -158,6 +168,55 @@ fn the_agent_is_told_which_model_is_answering() {
     kit.main.set(None);
     kit.hears("frank", Trust::Family);
     assert_eq!(kit.main.notes(), 0);
+}
+
+/// What `set_effort` tells an agent whose own model is `own`, in a step that `backup` answers or,
+/// when that is out of the way, the model itself.
+fn effort_told(own: (&str, &str), backup: (&str, &str), main_is_out: bool) -> String {
+    let lane = json!({"provider": own.0, "model": own.1});
+    let kit = kit_of(&json!({"outward": lane, "inner": lane}), backup);
+    let answers = if main_is_out { &kit.backup } else { &kit.main };
+    if !main_is_out {
+        kit.main.set(None);
+    }
+    let asks = ("effort high", StopReason::ToolUse);
+    answers.next.lock().unwrap().push_back(asks);
+    kit.answer("frank", Trust::Family);
+    let sent = answers.sent.lock().unwrap();
+    let results = sent.last().unwrap().messages.iter();
+    let results = results.flat_map(|m| m.content.iter());
+    let results: Vec<String> = results
+        .filter(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        .map(|b| format!("{b:?}"))
+        .collect();
+    assert_eq!(sent.len(), 2, "{results:?}");
+    results.concat()
+}
+
+#[test]
+fn set_effort_answers_for_the_model_that_is_answering() {
+    let (thinks, plain) = (("synthetic", "synthetic-1"), ("openai", "gpt-4o"));
+    let told = effort_told(thinks, plain, true);
+    let only_if = "Effort is high for your next step only if synthetic-1 is back to answer. \
+                   openai/gpt-4o is answering in its place now and has no effort setting, so \
+                   there it changes nothing.";
+    assert!(told.contains(only_if), "{told}");
+
+    let told = effort_told(plain, thinks, true);
+    let on_backup = "Effort is high for your next step on synthetic/synthetic-1, which is \
+                     answering in place of gpt-4o.";
+    assert!(told.contains(on_backup), "{told}");
+
+    let told = effort_told(plain, ("openai", "gpt-4o-mini"), true);
+    let nowhere = "openai/gpt-4o-mini, which is answering in place of gpt-4o, has no effort \
+                   setting, so nothing changed.";
+    assert!(told.contains(nowhere), "{told}");
+
+    let told = effort_told(thinks, plain, false);
+    assert!(
+        told.contains("for your next step on synthetic-1."),
+        "{told}"
+    );
 }
 
 /// A guest's turn is sent the chat without what family said in it, as a copy of the request. One

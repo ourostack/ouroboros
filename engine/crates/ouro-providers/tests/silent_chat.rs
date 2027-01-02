@@ -1861,7 +1861,7 @@ impl OnBackup for Teller {
         Some(format!("{} stands in", stand_in.backup))
     }
 
-    fn answered(&self, _: &str, by: AnsweredBy) {
+    fn answered(&self, _: &str, by: AnsweredBy, _: &str) {
         self.0.lock().unwrap().push(by);
     }
 

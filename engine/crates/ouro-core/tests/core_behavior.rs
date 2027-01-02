@@ -1375,7 +1375,7 @@ fn a_turn_paused_during_its_last_reply_is_not_over_and_writes_it_again_after_new
         fn standing_in(&self, _: &StandIn) -> Option<String> {
             None
         }
-        fn answered(&self, _: &str, _: AnsweredBy) {}
+        fn answered(&self, _: &str, _: AnsweredBy, _: &str) {}
         fn answer_ended(&self, reached: Reached) {
             self.0.lock().unwrap().push(reached);
         }

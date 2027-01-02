@@ -2727,8 +2727,14 @@ pub trait OnBackup: Send + Sync {
     /// A line for the backup's copy of the request.
     fn standing_in(&self, stand_in: &StandIn) -> Option<String>;
     /// The lane whose own model is `main` (`provider/model`) got a whole answer to a step from it,
-    /// not a blank one, or a backup wrote something or used a tool other than `rest`.
-    fn answered(&self, main: &str, by: AnsweredBy);
+    /// not a blank one, or a backup wrote something or used a tool other than `rest`. `model` is
+    /// the one of them that did, named the same way. Told before the step's tools run.
+    fn answered(&self, main: &str, by: AnsweredBy, model: &str);
+    /// The backup that answered the newest step, as `provider/model`. `None` when the lane's own
+    /// model did or nobody kept it.
+    fn answering(&self) -> Option<String> {
+        None
+    }
     /// The answer to a step has ended, along with the tools it called. One cut off by the token
     /// limit ends with the steps that finish it. Called as soon as something it wrote got to
     /// whoever the turn answers, because the turn may still fail.
@@ -2776,7 +2782,7 @@ pub struct Credit {
     turn: BackupTeller,
     cancel: CancelToken,
     /// What to tell when it is picked. `None` from then on.
-    held: Mutex<Option<Vec<(String, AnsweredBy)>>>,
+    held: Mutex<Option<Vec<(String, AnsweredBy, String)>>>,
 }
 
 impl Credit {
@@ -2790,8 +2796,8 @@ impl Credit {
 
     pub fn picked(&self) {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        for (main, by) in held.take().into_iter().flatten() {
-            self.turn.0.answered(&main, by);
+        for (main, by, model) in held.take().into_iter().flatten() {
+            self.turn.0.answered(&main, by, &model);
         }
     }
 }
@@ -2801,12 +2807,12 @@ impl OnBackup for Credit {
         self.turn.0.standing_in(stand_in)
     }
 
-    fn answered(&self, main: &str, by: AnsweredBy) {
+    fn answered(&self, main: &str, by: AnsweredBy, model: &str) {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         match held.as_mut() {
-            Some(held) => held.push((main.into(), by)),
+            Some(held) => held.push((main.into(), by, model.into())),
             None if self.cancel.is_cancelled() => {}
-            None => self.turn.0.answered(main, by),
+            None => self.turn.0.answered(main, by, model),
         }
     }
 
@@ -2827,7 +2833,7 @@ impl OnBackup for WordBeside {
         })
     }
 
-    fn answered(&self, _: &str, _: AnsweredBy) {}
+    fn answered(&self, _: &str, _: AnsweredBy, _: &str) {}
 
     fn answer_ended(&self, _: Reached) {}
 }

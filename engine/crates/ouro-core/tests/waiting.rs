@@ -806,7 +806,7 @@ impl ModelExecutor for Thinker {
                 out: &[],
                 beside_answer: false,
             });
-            teller.answered("first/big", AnsweredBy::BackupText);
+            teller.answered("first/big", AnsweredBy::BackupText, "second/small");
         }
         let answers = if asked { &self.words } else { &self.steps };
         let answer = answers.lock().unwrap().pop_front();
@@ -2808,7 +2808,7 @@ impl OnBackup for Ended {
         None
     }
 
-    fn answered(&self, _: &str, _: AnsweredBy) {
+    fn answered(&self, _: &str, _: AnsweredBy, _: &str) {
         self.1.lock().unwrap().push("answered");
     }
 

@@ -3589,6 +3589,7 @@ impl HabitRunner for LiveHabitRunner {
                 lane_cfg.provider.as_deref(),
                 &model_name,
                 lane_cfg.effort,
+                None,
             )),
             tools,
         ]));

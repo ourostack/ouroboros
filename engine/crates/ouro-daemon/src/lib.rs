@@ -6446,7 +6446,7 @@ impl Daemon {
         let clock = self.turn_clock(&req, 0);
         let own = (base.clone(), clock.clone());
         let session = left.session.as_str();
-        let tools = self.tools_with_subagents(asked, shared, &hooks, own, None, &cancel);
+        let tools = self.tools_with_subagents(asked, shared, &hooks, own, None, (&cancel, None));
         let stops = self.stops();
         heart::hand_off::sub_agent_stands_still_when_told(&shared.arc, session, &cancel, stops);
         if let Some(model) = model {
@@ -9315,7 +9315,7 @@ impl Daemon {
                                 self.turn_clock(req, shown_ms),
                             ),
                             child_model,
-                            &cancel,
+                            (&cancel, cfg.on_backup.clone()),
                         ),
                     ))),
                     Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
@@ -10215,7 +10215,7 @@ impl Daemon {
         hooks: &Arc<Hooks>,
         (cfg_preview, turn_clock): (TurnConfig, ouro_core::TurnClock),
         child_model: Option<Arc<dyn ModelExecutor>>,
-        turn: &CancelToken,
+        (turn, on_backup): (&CancelToken, Option<ouro_core::BackupTeller>),
     ) -> Arc<dyn ToolExecutor> {
         if self.custom_tools.is_some() {
             return Arc::clone(&shared.base_tools);
@@ -10238,6 +10238,7 @@ impl Daemon {
                 lane.and_then(|lane| lane.provider.as_deref()),
                 &cfg_preview.model,
                 cfg_preview.effort,
+                on_backup,
             )),
             base,
         ]));
@@ -10597,7 +10598,7 @@ impl Daemon {
                 self.turn_clock(req, evidence_ms),
             ),
             child_model.filter(|_| !in_chat && !first_look),
-            mailbox.cancel_token(),
+            (mailbox.cancel_token(), cfg.on_backup.clone()),
         );
         if first_look {
             tools = heart::fresh_look::tools(tools);
