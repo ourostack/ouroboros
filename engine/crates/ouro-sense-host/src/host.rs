@@ -6455,14 +6455,14 @@ impl Host {
             if !answers.iter().any(|k| k == key) {
                 answers.push(key.into());
             }
-            self.on_conv(ck, |conv| {
-                conv.turn.recovery_reads = if ctx.recovering {
-                    answers.clone()
-                } else {
-                    Vec::new()
-                };
-            });
         }
+        self.on_conv(ck, |conv| {
+            conv.turn.recovery_reads = if ctx.recovering {
+                answers.clone()
+            } else {
+                Vec::new()
+            };
+        });
         let patience = (ctx.telling.is_some())
             .then(|| Duration::from_millis(self.inner.config.tell_within_ms.max(1)));
         let req = TurnRequest {
