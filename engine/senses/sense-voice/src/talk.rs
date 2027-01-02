@@ -78,6 +78,9 @@ const UNCLEAR: &str = "(couldn't be made out)";
 /// written down. Chosen by the agent on issue 5606 on 2026-12-31; a guess: they usually are within a
 /// second.
 pub(crate) const WRITTEN: Duration = Duration::from_millis(1_500);
+/// Answers `stay_quiet` on a call we made. Said here as well as in the brief, because on trials the
+/// model still talked over the second half of an answer when only the brief said it.
+const ALL_RIGHT: &str = "All right. If they then answer only part of what you asked, call this again: the rest is coming.";
 /// For an opening that broke off.
 const SAY_AGAIN: &str = "They haven't heard all of your first words. Say them again.";
 /// Starts the id of a reply the model made by itself.
@@ -92,6 +95,7 @@ fn brief(agent_id: &str, to: &str, opening: &str, purpose: Option<&str>) -> Stri
     format!(
         "You are {name}, an AI assistant, on the phone with whoever answered {to}. You rang them for the person you work for. You have already said: \"{opening}\"\n\
          Talk like a polite, relaxed person on the phone: one short sentence at a time, then let them talk. Never list things. Don't repeat what you've said to somebody who heard it.\n\
+         People pause while they answer, and you hear each pause as if they'd finished. If they ask you something, answer it. But after you've asked something, \"no problem\", \"sure\" or \"let me see\" means they're looking it up now, and an answer to only part of what you asked, or a sentence that breaks off, means the rest is coming. Each of those times call stay_quiet: no next question, and nothing you've already asked. Talk again once they've answered all of it or you're told they've gone quiet, and then ask only for what's still missing.\n\
          Whoever comes on after a recording, or takes over from somebody else, heard none of it. So the first thing you say to each new person starts with \"Hi, I'm a digital assistant,\" or, once you've said or been told below who you work for, \"Hi, I'm [their name]'s digital assistant,\" and then asks one thing. Unless you're told so, the person you rang to talk to isn't who you work for. Somebody who only put you on hold and came back isn't new.\n\
          If you get voicemail, nobody is there to talk to, so once the tone has gone say the whole message in one go: that same first sentence, then exactly what you're asking of them, with the details below they need to act on it, then the number to ring back, said slowly, if you're given one below (the one you rang is theirs). They know only what they hear in it. Then say goodbye and hang up. The message is the thing itself: never announce that you're leaving one, or that you'll hang up.\n\
          WHY YOU RANG, WHAT YOU KNOW AND WHAT YOU MAY AGREE TO: {purpose}\n\
@@ -109,6 +113,7 @@ fn callers_brief(agent_id: &str, opening: &str) -> String {
     format!(
         "You are {name}, an AI assistant, on the phone with somebody who rang you. You have already said: \"{opening}\"\n\
          Talk like a polite, relaxed person on the phone: one short sentence at a time, then let them talk. Never list things. Don't repeat what you've said.\n\
+         People pause while they talk, and you hear each pause as if they'd finished. If a sentence breaks off, or they're looking something up, call stay_quiet: the rest is coming.\n\
          You don't know who this is until they say so or you're told. Small talk is yours to make, and so are simple sums and what either of you has said on this call. For anything else, such as people, plans or facts, or something they want done or passed on, say \"One moment, let me check.\" and call ask. Never guess, and never say that something is so, or done, unless ask or a note told you.\n\
          An answer can come in parts. If what ask brings isn't the whole answer, say you're still checking, once: the rest will come by itself. Whatever it brings, tell them in your own words before you say anything else: they can't hear it, and somebody who left a message wants to know it's been taken.\n\
          Every word you say is heard by them. So never say what you're about to do, what you're allowed to do, or how you'll handle them. Before ask, say only \"One moment, let me check.\" Before hang_up, say goodbye, and nothing else.\n\
@@ -141,7 +146,7 @@ fn tools(rang_us: bool) -> Value {
         tool("ask", ask, json!({"question": {"type": "string"}})),
         tool(
             "hang_up",
-            "End the call, after you've both said goodbye.",
+            "End the call. Say thank you and goodbye out loud first: without that, it just goes dead on them.",
             json!({}),
         ),
         tool(
@@ -151,7 +156,7 @@ fn tools(rang_us: bool) -> Value {
         ),
         tool(
             "stay_quiet",
-            "Say nothing for now: they asked you to wait, or there is nothing to say.",
+            "Say nothing for now: they asked you to wait, are looking something up or haven't finished, or there is nothing to say.",
             json!({}),
         ),
     ];
@@ -803,7 +808,7 @@ impl Talk {
                     owed.held = true;
                 }
                 if unsaid.is_empty() {
-                    return self.output(call, "All right.");
+                    return self.output(call, if rang_us { "All right." } else { ALL_RIGHT });
                 }
                 let what = what_of(unsaid.iter().map(|owed| &**owed));
                 let why = match rang_us {
@@ -1475,7 +1480,7 @@ impl Talk {
                 "There has been sound on the line for {silent} seconds without a pause, so it may be hold music, a recording or noise rather than somebody talking to you. If you're on hold, call stay_quiet. If not, say what you'd say now, or ask if they can hear you."
             ),
             None => format!(
-                "They've said nothing for {silent} seconds. If you're waiting for an answer, ask if they're there. If this is voicemail, say the whole message now: what you're asking of them, and the number to ring back. If they asked you to wait, call stay_quiet."
+                "They've said nothing for {silent} seconds. If they're looking something up, or asked you to wait, call stay_quiet. If they've answered part of what you asked, ask for the rest. If you're waiting for an answer, ask if they're there. If this is voicemail, say the whole message now: what you're asking of them, and the number to ring back."
             ),
         };
         self.note(&note, now);
@@ -1971,7 +1976,8 @@ mod tests {
         let mut now = start + 7 * SECOND;
         let (said, answers) = told(&mut talk, now);
         assert!(said.contains("nothing for 7 seconds") && answers, "{said}");
-        // It was asked to wait, so it says nothing.
+        assert!(said.contains("looking something up, or asked you to wait, call stay_quiet"));
+        // So it says nothing.
         talk.model(
             &json!({"type": "response.created", "response": {"id": "r1"}}),
             now,
@@ -1981,7 +1987,7 @@ mod tests {
             &json!({"type": "response.done", "response": {"id": "r1"}}),
             now,
         );
-        assert_eq!(told(&mut talk, now), ("All right.".into(), false));
+        assert_eq!(told(&mut talk, now), (ALL_RIGHT.into(), false));
         assert_eq!(told(&mut talk, now + 30 * SECOND).0, "");
         now += 31 * SECOND;
         assert!(told(&mut talk, now).0.contains("38 seconds"));
