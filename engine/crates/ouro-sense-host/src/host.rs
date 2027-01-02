@@ -4729,10 +4729,10 @@ impl Host {
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let now = self.now();
         let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
-        if self.owes_a_word(&job, &ck) {
+        let owed = self.owes_a_word(&job, &ck).then(|| job.clone());
+        if owed.is_some() {
             self.note_asked(&ck, job.clone());
         }
-        let owed = self.owes_a_word(&job, &ck).then(|| job.clone());
         let (start, joined, follow_up) = {
             let mut convs = lock(&self.inner.convs);
             let Conversations {

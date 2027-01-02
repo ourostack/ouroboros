@@ -142,38 +142,6 @@ impl Host {
         (running.get_mut(ck).or_else(|| waiting.get_mut(ck))).map(f)
     }
 
-    /// Whether `job` is a person's message that the agent owes a word: not a control phrase, a
-    /// reaction, an answer to a card, what another session handed over or group talk, and in a
-    /// chat that a message sent unprompted reaches.
-    pub(super) fn owes_a_word(&self, job: &Job, ck: &str) -> bool {
-        let p = &job.params;
-        let typed = (lock(&self.inner.links).get(&job.sense_id))
-            .is_some_and(|link| link.capabilities.typing);
-        let answers_card = matches!(job.bound_approval, IngressApprovalContext::Open(_));
-        typed
-            && (job.said().is_some() || !job.files.is_empty())
-            && !(answers_card || job.is_handed() || owed::is_owed_replay(&job.key))
-            && !(job.is_late_file() || job.is_control() || job.is_bare_reaction())
-            && self.reply_to(job, ck).is_some()
-            && (!identity::is_group(&p.transport, &p.transport_meta) || self.is_for_me(p))
-    }
-
-    /// Whether a group message is meant for the agent: it mentions it, names it or answers it.
-    fn is_for_me(&self, p: &InboundParams) -> bool {
-        let me = &self.inner.config.agent_id;
-        let named = |text: &str| {
-            text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '\u{2019}'))
-                .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
-                .any(|word| word.eq_ignore_ascii_case(me))
-        };
-        p.transport_meta["bot_mentioned"] == true
-            || (p.content_blocks.iter())
-                .any(|b| matches!(b, ContentBlock::Text { text } if named(text)))
-            || reply_target(p)
-                .and_then(|id| sense_quote(p).or_else(|| self.recall_quote(p, &id)))
-                .is_some_and(|quote| matches!(quote.author, QuoteAuthor::Agent))
-    }
-
     /// The chat of `job` shows something its turn wrote.
     pub(super) fn heard(&self, job: &Job) {
         let p = &job.params;
