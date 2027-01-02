@@ -19,10 +19,10 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room]
+        options: [moments, mixed-replies, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room]
         default: moments
       release:
-        description: "follow-up-read: published v2 tag to test; empty tests this branch"
+        description: "Published v2 tag: required for mixed-replies; follow-up-read defaults to this branch"
         default: ""
       every:
         description: "planted-words: play one in this many of the 210 cases"
@@ -50,11 +50,66 @@ on:
       - engine/crates/ouro-daemon/examples/room.*
       - engine/crates/ouro-daemon/examples/passing_asks.rs
       - engine/crates/ouro-daemon/examples/asks/**
+      - engine/tools/lived-in/mixed_replies.py
+      - engine/tools/lived-in/test_mixed_replies.py
 
 permissions:
   contents: read
 
 jobs:
+  mixed-replies:
+    name: "Trial: mixed replies in a published release"
+    if: github.event_name == 'pull_request' || inputs.play == 'mixed-replies'
+    runs-on: ubuntu-latest
+    # #3714 trial, 2027-01-02: thirteen sequential cases per model and round, allowing
+    # slow provider calls. Conservative, unmeasured; not a performance gate.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check the moment and strict scorer without a model
+        run: python3 -m unittest discover -s engine/tools/lived-in -p 'test_*mixed_replies.py'
+      - name: Get the published archive and its checksums
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          test -n "$RELEASE"
+          mkdir "$RUNNER_TEMP/mixed-release"
+          gh release download "$RELEASE" --repo ourostack/ouroboros \
+            --pattern '*x86_64-unknown-linux-gnu.tar.gz' --pattern SHA256SUMS.txt \
+            --dir "$RUNNER_TEMP/mixed-release"
+          gh api "repos/ourostack/ouroboros/releases/tags/$RELEASE" \
+            --jq '{tag_name, target_commitish, published_at}' >> "$GITHUB_STEP_SUMMARY"
+      - name: Play fictional mixed messages with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          RELEASE: ${{ inputs.release }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/mixed-replies-secrets.json"
+          trap 'rm -f "$file"' EXIT
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          python3 engine/tools/lived-in/mixed_replies.py \
+            --archive "$RUNNER_TEMP"/mixed-release/*x86_64-unknown-linux-gnu.tar.gz \
+            --checksums "$RUNNER_TEMP/mixed-release/SHA256SUMS.txt" \
+            --release "$RELEASE" --rounds "$ROUNDS" --secrets-file "$file" \
+            --output "$RUNNER_TEMP/mixed-results" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Keep synthetic transcripts and actual delivery receipts
+        if: always() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: mixed-replies
+          path: ${{ runner.temp }}/mixed-results/results.json
+          if-no-files-found: error
+
   # Made-up messages, 40 holding an ask and 60 holding none: what comes of them (#4111).
   passing-asks:
     name: passing asks
