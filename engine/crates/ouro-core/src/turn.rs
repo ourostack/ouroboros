@@ -6868,7 +6868,7 @@ fn drive_on<'scope>(
         let before =
             |cut_start: bool| turn_so_far(deps, cfg, history, dctx.turn_start).told(cut_start);
         // Whether this is the answer that a word said was still to come.
-        let mut promised;
+        let mut promised = false;
         // Whether this is a word that the step beside it can't cut off.
         let mut stays = false;
         let mut became;
@@ -6914,6 +6914,8 @@ fn drive_on<'scope>(
             } else if !word_step {
                 kept_picture_repair = None;
             }
+            // The request before this one ended without it.
+            still_owed |= promised;
             promised = first.as_ref().is_some_and(|first| first.promised);
             became = first.as_ref().map(Running::became);
             let heard = match (first, until) {
@@ -7049,6 +7051,7 @@ fn drive_on<'scope>(
                     take_over(deps, cfg, fallback, category, *to, before(cut_start))?;
                     if let Some(mut first) = kept.take() {
                         first.let_go("first_request_let_go_turn_handed_over");
+                        still_owed |= first.promised;
                     }
                     hand_over(&mut request, &system, fallback);
                     continue;
@@ -7197,6 +7200,7 @@ fn drive_on<'scope>(
                     take_over(deps, cfg, fallback, category, *to, before(cut_start))?;
                     if let Some(mut first) = kept.take() {
                         first.let_go("first_request_let_go_turn_handed_over");
+                        still_owed |= first.promised;
                     }
                     hand_over(&mut request, &system, fallback);
                     continue;
@@ -7214,6 +7218,7 @@ fn drive_on<'scope>(
             }
         };
         let Some(mut response) = response else {
+            still_owed |= promised;
             if hung {
                 gave_up += 1;
                 let silent = event(deps, cfg, "hung_request_let_go", Level::Info);
@@ -7251,8 +7256,9 @@ fn drive_on<'scope>(
             became.rested();
         }
         // It didn't know of the word, so its silence doesn't say that nothing is to come. One asked
-        // anew after the word is asked once more too: they still wait for what it promised.
-        if (promised || std::mem::take(&mut still_owed))
+        // anew after the word is asked once more too: they still wait for what it promised. Another
+        // word isn't that answer.
+        if (promised || !word_step && std::mem::take(&mut still_owed))
             && !says_or_does(&response)
             && !matches!(response.stop, StopReason::MaxTokens | StopReason::WroteCall)
         {
@@ -7265,7 +7271,9 @@ fn drive_on<'scope>(
         if no_word {
             // Asked again, it might send what it just chose to keep to itself.
             first_word.tries = WORD_TRIES;
-        } else if word_step && held && (overtaken || !says_or_does(&response)) {
+        } else if word_step
+            && (held && overtaken || (held || still_owed) && !says_or_does(&response))
+        {
             answer_ended(crate::Reached::Nothing);
             first_word.asked(&[]);
             kept = first;
