@@ -8644,9 +8644,10 @@ fn an_interrupted_job_recovers_the_local_handoff_not_a_delivery() {
             })
             .unwrap()
     };
-    let first = run();
+    let mut first = run();
     assert_eq!(first["handed"], true, "{first}");
     assert!(first["thread_fallback"].is_string());
+    first.as_object_mut().unwrap().remove("other_copies");
     cut_off_after_send(&a, &req);
     assert_eq!(run(), first);
     assert!(a.host.wait_idle(Duration::from_secs(30)));
@@ -8857,8 +8858,7 @@ fn a_thread_named_by_peek_session_uses_the_bound_transport() {
             .unwrap()
     };
     let first = run();
-    let receipt: Value =
-        serde_json::from_str(first.text.strip_prefix("synthetic: tool result: ").unwrap()).unwrap();
+    let receipt = last_tool_result(&a.store, &req.session_id).unwrap();
     assert_eq!(receipt["conversation_id"], "a:chat");
     assert_eq!(receipt["session"], "chat-dm:a:chat");
     assert!(receipt["thread_fallback"].is_string());
@@ -8918,7 +8918,8 @@ fn send_message_reaches_the_a2a_thread_named_by_peek_session() {
         };
         let (_, address) = board.match_indices(session).next().unwrap();
         let receipt = send(address).unwrap();
-        assert_eq!(receipt["delivered"], true, "{receipt}");
+        assert_eq!(receipt["submission"], "receiver_accepted", "{receipt}");
+        assert!(receipt.get("delivered").is_none(), "{receipt}");
         assert_eq!(receipt["conversation_id"], peer.as_str());
         assert_eq!(receipt["thread_id"], thread);
         assert_eq!(receipt["session"], session);
@@ -13605,7 +13606,11 @@ fn tool_for(
     daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
     let store = daemon.arc_store().unwrap();
     let session = daemon.canonical_session(session);
-    let history = store.session_history_blob(&session).unwrap().unwrap();
+    last_tool_result(&store, &session)
+}
+
+fn last_tool_result(store: &ArcStore, session: &str) -> Result<Value, String> {
+    let history = store.session_history_blob(session).unwrap().unwrap();
     let history: Vec<Value> = serde_json::from_str(&history).unwrap();
     let blocks = history.iter().rev().filter_map(|m| m["content"].as_array());
     let result = blocks
