@@ -93,6 +93,7 @@ fn two_sessions_publish_their_own_scratch_after_background_work_and_restart() {
     let legacy = root.join("state/tmp/pr.md");
     std::fs::write(&legacy, b"Legacy shared scratch; leave it alone.\n").unwrap();
     let before = std::fs::metadata(&existing).unwrap().modified().unwrap();
+    let folder_before = std::fs::metadata(existing.parent().unwrap()).unwrap();
     std::fs::write(root.join("publish.sh"), "cat \"$1\"\n").unwrap();
     std::fs::write(root.join("publish.cmd"), "@type \"%~1\"\r\n").unwrap();
     let publish = if cfg!(windows) {
@@ -201,6 +202,20 @@ fn two_sessions_publish_their_own_scratch_after_background_work_and_restart() {
         std::fs::metadata(&existing).unwrap().modified().unwrap(),
         before
     );
+    let folder_after = std::fs::metadata(existing.parent().unwrap()).unwrap();
+    assert_eq!(
+        folder_before.modified().unwrap(),
+        folder_after.modified().unwrap()
+    );
+    assert_eq!(folder_before.created().ok(), folder_after.created().ok());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            (folder_before.dev(), folder_before.ino()),
+            (folder_after.dev(), folder_after.ino())
+        );
+    }
     assert_eq!(
         std::fs::read_dir(existing.parent().unwrap())
             .unwrap()

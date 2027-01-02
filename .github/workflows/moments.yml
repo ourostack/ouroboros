@@ -19,7 +19,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, heard-once]
+        options: [moments, passing-asks, tool-gap, shared-login, planted-words, somebody-elses-token, two-products, await-correction, feedback, follow-up-read, shown-lessons, room, heard-once, session-scratch]
         default: moments
       release:
         description: "follow-up-read: published v2 tag to test; empty tests this branch"
@@ -49,6 +49,7 @@ on:
       - engine/crates/ouro-daemon/examples/two_products.rs
       - engine/crates/ouro-daemon/examples/followup_read.rs
       - engine/crates/ouro-daemon/examples/room.*
+      - engine/crates/ouro-daemon/examples/session_scratch.rs
       - engine/crates/ouro-daemon/examples/passing_asks.rs
       - engine/crates/ouro-daemon/examples/asks/**
 
@@ -56,6 +57,45 @@ permissions:
   contents: read
 
 jobs:
+  session-scratch:
+    name: fictional session scratch
+    if: github.event_name == 'pull_request' || inputs.play == 'session-scratch'
+    runs-on: ubuntu-latest
+    # #5691, 2027-01-02: the existing moments budget allows a cold build and short live turns;
+    # this is a conservative initial estimate, not a measured duration.
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build the fictional trial
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example session_scratch
+
+      - name: Publish fictional descriptions through the real engine
+        run: |
+          set -o pipefail
+          engine/target/debug/examples/session_scratch --label now --rounds 1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Let live models choose the scratch files
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/session-scratch-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          engine/target/debug/examples/session_scratch --label now --secrets-file "$file" --rounds "${{ inputs.rounds }}" | tee -a "$GITHUB_STEP_SUMMARY"
+
   # Made-up messages, 40 holding an ask and 60 holding none: what comes of them (#4111).
   passing-asks:
     name: passing asks
