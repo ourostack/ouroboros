@@ -87,7 +87,7 @@ pub struct WindowsDaemonProcess {
 
 /// The id of the folder `path` leads to, the same through a link to it.
 #[cfg(windows)]
-fn folder_id(path: &Path) -> Option<String> {
+pub fn folder_id(path: &Path) -> Option<String> {
     let folder = match path.canonicalize() {
         Ok(folder) => folder,
         // Some virtual drives can't resolve a path, but still give a folder its id.
@@ -419,6 +419,22 @@ pub fn remove_descriptor(bundle_root: &Path, pid: u32) {
     }
 }
 
+/// What stays the same when the folder is moved and differs in a copy of it.
+#[cfg(not(windows))]
+pub fn folder_id(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let folder = std::fs::metadata(path).ok()?;
+        Some(format!("{:x}:{:x}", folder.dev(), folder.ino()))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Broadcast bus delivering live JSON event frames to every connected `WS /v1/events` subscriber.
 #[derive(Default)]
 pub struct EventBus {
@@ -519,6 +535,8 @@ struct ServerState {
     events: Arc<EventBus>,
     stop: Arc<AtomicBool>,
     accept: OnceLock<AcceptLoop>,
+    /// [`folder_id`] of the bundle at the start.
+    bundle_id: Option<String>,
     write_descriptor: bool,
     scheduler: Mutex<Option<SchedulerHandle>>,
     /// The turns the Control API runs, so `POST /v1/turns/{session}/cancel` can stop them.
@@ -639,6 +657,7 @@ impl ControlServer {
             // tells `up` the old daemon is gone, even if its process id is still in use.
             stop: Arc::default(),
             accept: OnceLock::new(),
+            bundle_id: folder_id(daemon.bundle().root()),
             write_descriptor: config.write_descriptor,
             scheduler: Mutex::new(None),
             turns: ApiTurns::default(),
@@ -1323,6 +1342,9 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                     "status": "ok",
                     "engine": {"name": ENGINE_NAME, "version": ENGINE_VERSION, "commit": ouro_core::build::commit()},
                     "agent": state.daemon.bundle().agent.name,
+                    "bundle": state.daemon.bundle().root(),
+                    "bundle_id": state.bundle_id,
+                    "stopping": ouro_sandbox::told_to_stop(),
                     "pid": std::process::id(),
                     "uptime_ms": now.saturating_sub(state.started_at_ms),
                     "paused": state.daemon.is_paused(),
@@ -3103,7 +3125,9 @@ impl ControlClient {
 
     /// A stopping daemon still owns the bundle, but won't take new work.
     pub fn is_stopping(&self) -> std::result::Result<bool, String> {
-        Ok(self.get_unless_stopping("/v1/health")?.is_none())
+        Ok(self
+            .get_unless_stopping("/v1/health")?
+            .is_none_or(|health| health["stopping"] == true))
     }
 
     /// Shutdown can begin after the health check. Only an explicit stop is `None`.
@@ -3570,6 +3594,43 @@ mod tests {
     const DAY: u64 = 86_400_000;
     const FIRST: &str = "ouro-20261214T103000.123Z.db";
     const SECOND: &str = "ouro-20261215T103000.123Z.db";
+
+    #[test]
+    fn the_client_recognizes_a_signalled_daemon_that_still_answers_health() {
+        for (status, body, stopping) in [
+            ("200 OK", json!({"ok": true}), false),
+            ("200 OK", json!({"ok": true, "stopping": false}), false),
+            ("200 OK", json!({"ok": true, "stopping": true}), true),
+            (
+                "503 Service Unavailable",
+                json!({"error": {"code": "daemon_stopping"}}),
+                true,
+            ),
+        ] {
+            let listener = bind_loopback("127.0.0.1:0").unwrap();
+            let client =
+                ControlClient::new(format!("http://{}", listener.local_addr().unwrap()), "test");
+            let reply = std::thread::spawn(move || {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(HTTP_IO_TIMEOUT)).unwrap();
+                assert!(
+                    read_http_request(&mut BufReader::new(PolledStream::new(
+                        peer.try_clone().unwrap(),
+                    )))
+                    .is_ok()
+                );
+                let body = body.to_string();
+                write!(
+                    peer,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            assert_eq!(client.is_stopping().unwrap(), stopping);
+            reply.join().unwrap();
+        }
+    }
 
     fn write_bundle(root: &Path) {
         fs::create_dir_all(root.join("psyche")).unwrap();
