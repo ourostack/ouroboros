@@ -13,6 +13,8 @@ use crate::heart::scheduler::{
     habit_cancelled, manual_habit_trust, resolve_task_trust, will_run_as_guest,
 };
 use crate::heart::{asks, monitors};
+use crate::proprioception::shown::Shown;
+use crate::proprioception::steering::Steering;
 use crate::senses::events::Coverage;
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
@@ -132,6 +134,7 @@ pub struct ScheduleTools {
     habit_write: Mutex<()>,
     is_card: IsCard,
     wakes: Arc<alarms::Wakes>,
+    steering: Option<Arc<Steering>>,
 }
 
 /// Says whether a `track/slug` is a card on one of the agent's desks.
@@ -171,6 +174,7 @@ impl ScheduleTools {
     pub fn new(store: Arc<ArcStore>, clock: Arc<dyn Clock>) -> Self {
         Self {
             wakes: hand_off::wakes_of(Arc::clone(&store)),
+            steering: None,
             store,
             sense_host: Arc::default(),
             clock,
@@ -207,6 +211,12 @@ impl ScheduleTools {
     pub fn with_bundle_root(mut self, root: std::path::PathBuf) -> Self {
         self.is_card = cards_of(root.clone());
         self.bundle_root = Some(root);
+        self
+    }
+
+    /// Says who reads a turn's chat, and so which tasks it may see.
+    pub(crate) fn with_steering(mut self, steering: Option<Arc<Steering>>) -> Self {
+        self.steering = steering;
         self
     }
 
@@ -645,6 +655,11 @@ impl ScheduleTools {
             .list_scheduled_tasks()
             .map_err(|e| e.to_string())?;
         all_tasks.retain(|task| self.is_shown(task, ctx));
+        if let Some(root) = &self.bundle_root {
+            let steering = self.steering.as_deref();
+            let may = Shown::to_call(&self.store, root, steering, ctx, now_ms);
+            all_tasks.retain(|task| may.task(&self.store, &task.id));
+        }
         all_tasks.retain(|task| hand_off::is_shown(task, ctx.trust));
         all_tasks.retain(|task| !habit_pause::awaiting_file(task));
         let woken = hand_off::woken(&self.store, &all_tasks).map_err(|e| e.to_string())?;

@@ -41,6 +41,7 @@ use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::moments;
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part, told_by};
 use crate::proprioception::receipts;
+use crate::proprioception::shown::Shown;
 use crate::proprioception::steering::Steering;
 use crate::resume::Found as Before;
 use crate::sense_bridge::voice_note_transcriber;
@@ -94,7 +95,7 @@ use ouro_sense_sdk::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -320,6 +321,13 @@ fn without_private_details(status: &mut Value) {
     }
 }
 
+fn no_message(id: &str) -> String {
+    format!(
+        "No message here has the id `{id}`. Use an `id` from `peek_session`; for a session on \
+         another machine, name the `session` and `on` too."
+    )
+}
+
 /// The one message `id` names, in its own words even when a model refused it, and whether one did.
 fn open_message(
     store: &ArcStore,
@@ -329,10 +337,7 @@ fn open_message(
     let mut named = store.open_moments(id, session).map_err(|e| e.to_string())?;
     match named.len() {
         1 => Ok(named.remove(0)),
-        0 => Err(format!(
-            "No message here has the id `{id}`. Use an `id` from `peek_session`; for a session on \
-             another machine, name the `session` and `on` too."
-        )),
+        0 => Err(no_message(id)),
         n => Err(format!(
             "`{id}` is an id {n} messages share; name the `session` too"
         )),
@@ -1282,8 +1287,13 @@ impl DaemonTools {
     }
 
     /// What the machine `on` last told the others of its sessions.
-    fn peek_machine(&self, copies: &Copies, on: &str) -> Result<String, String> {
-        let there = copies.elsewhere();
+    fn peek_machine(&self, copies: &Copies, on: &str, may: &Shown) -> Result<String, String> {
+        let mut there = copies.elsewhere();
+        if let Some(store) = &self.store {
+            for there in &mut there {
+                there.lately.keep(|chat| may.session(store, chat));
+            }
+        }
         let named = |t: &&There| t.machine == on || t.name.eq_ignore_ascii_case(on);
         let told: Vec<Value> = there.iter().filter(named).map(told_by).collect();
         if told.is_empty() {
@@ -1295,7 +1305,10 @@ impl DaemonTools {
         }
         let covers = "Each machine's turns in flight and its newest words to each chat, cut short, \
                       as it last told them. Add `session` to read one there.";
-        let out = json!({"covers": covers, "machines": told});
+        let mut out = json!({"covers": covers, "machines": told});
+        if let Some(said) = may.always_said() {
+            out["kept_from"] = json!(said);
+        }
         Ok(self.redactor.redact_json(&out))
     }
 
@@ -1318,10 +1331,20 @@ impl DaemonTools {
             .store
             .as_ref()
             .ok_or_else(|| harness_gap("the store is not open"))?;
+        let may = self.shown_to(ctx);
         let labels = Labels::new(store, &self.bundle_root);
-        let running = self.running();
+        let mut running = self.running();
+        running.retain(|turn| may.session(store, &turn.session_id));
         let asked = input["session"].as_str().map(str::trim);
         let asked = asked.filter(|s| !s.is_empty());
+        // What a session with nothing to show answers.
+        let nothing = |session: &str| {
+            let mut out = json!({"newest_first": [], "session": session});
+            if let Some(said) = may.always_said() {
+                out["kept_from"] = json!(said);
+            }
+            Ok(out.to_string())
+        };
         if asked.is_none()
             && blank_field(&input["message"])
             && let Some(on) = input["on"].as_str().map(str::trim)
@@ -1329,15 +1352,30 @@ impl DaemonTools {
             && let Some(copies) = self.copies.get()
             && !copies.is_here(on)
         {
-            return self.peek_machine(copies, on);
+            return self.peek_machine(copies, on, &may);
         }
         let call = (call_id, input);
         let (mut session, mut others, mut out_of_date) = Default::default();
         let (mut last_active, mut also_on) = (None, Vec::new());
         if let Some(asked) = asked {
             let found = labels.resolve(asked, &ctx.session_id, &running);
+            let named = found.as_ref().map_or(asked, |(id, _)| id);
+            if !may.session(store, named) {
+                return nothing(named);
+            }
             match self.find_session(For::PeekSession, asked, found, call, ctx, cancel)? {
-                Found::There(out) => return Ok(out.to_string()),
+                Found::There(mut out) => {
+                    if let Some(there) = out["session"].as_str()
+                        && !may.session(store, there)
+                    {
+                        return nothing(there);
+                    }
+                    // That machine doesn't know who reads this chat.
+                    if let Some(said) = may.always_said() {
+                        out["kept_from"] = json!(said);
+                    }
+                    return Ok(out.to_string());
+                }
                 Found::Here {
                     session: id,
                     same_name,
@@ -1396,22 +1434,43 @@ impl DaemonTools {
             other => return Err(format!("`message` must be a string, not {other}")),
         };
         let mut moments = match one {
-            Some(id) => vec![open_message(store, id, session.as_deref())?],
-            None => store
-                .timeline(&Span {
-                    session: session.as_deref(),
-                    since: mark("since")?,
-                    until: mark("until")?,
-                    own: false,
-                    limit: Some(limit.saturating_add(1)),
-                })
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .map(|m| {
+            Some(id) => {
+                let opened = open_message(store, id, session.as_deref())?;
+                if !may.moment(store, &opened.0) {
+                    return Err(no_message(id));
+                }
+                vec![opened]
+            }
+            None => {
+                let (since, until) = (mark("since")?, mark("until")?);
+                let wanted = limit.saturating_add(1);
+                let mut ask_for = wanted;
+                let found = loop {
+                    let mut found = store
+                        .timeline(&Span {
+                            session: session.as_deref(),
+                            since: since.clone(),
+                            until: until.clone(),
+                            own: false,
+                            limit: Some(ask_for),
+                        })
+                        .map_err(|e| e.to_string())?;
+                    let all = (found.len() as u64) < ask_for;
+                    found.retain(|m| may.moment(store, m));
+                    if all || found.len() as u64 >= wanted {
+                        break found;
+                    }
+                    ask_for = ask_for.saturating_mul(4);
+                };
+                let wanted = usize::try_from(wanted).unwrap_or(usize::MAX);
+                // told: `older` in the answer
+                let found = found.into_iter().take(wanted);
+                let found = found.map(|m| {
                     let hidden = m.is_hidden();
                     (m, hidden)
-                })
-                .collect(),
+                });
+                found.collect()
+            }
         };
         let more = moments.len() as u64 > limit;
         if more {
@@ -1491,6 +1550,9 @@ impl DaemonTools {
             })
             .collect::<Result<_, String>>()?;
         let mut out = json!({"newest_first": entries});
+        if let Some(said) = may.always_said() {
+            out["kept_from"] = json!(said);
+        }
         if hides {
             out["to_open"] = json!(
                 "A model refused the entries marked `refused`, so their words are left out here. \
@@ -2654,6 +2716,10 @@ impl DaemonTools {
 
     fn arc_query(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         ctx.needs_own("arc_query")?;
+        // A query can reach every chat, and its rows don't say which they are from.
+        if self.shown_to(ctx).always_said().is_some() {
+            return Err("`arc_query` reads every chat at once, so it's only for turns that nobody but your owner reads. Fix: use `look_up` or `peek_session` here.".into());
+        }
         let sql = input
             .get("sql")
             .and_then(Value::as_str)
@@ -3140,13 +3206,36 @@ impl DaemonTools {
     /// Searches `desk/_record/diary`, `desk/_record/notes`, and live `arc` records, newest first.
     /// `could_not_read` names those that couldn't be read, so the matches have nothing of theirs.
     pub fn search(&self, query: &str) -> Value {
+        self.search_for(query, &Shown::default())
+    }
+
+    /// Who reads what this call of `ctx` finds, and what is kept from them.
+    fn shown_to(&self, ctx: &ToolContext) -> Shown {
+        let steering = self.steering.as_deref();
+        let now_ms = self.clock.now_ms();
+        self.store.as_deref().map_or_else(Shown::default, |store| {
+            Shown::to_call(store, &self.bundle_root, steering, ctx, now_ms)
+        })
+    }
+
+    /// [`Self::search`], leaving out what `may` not be shown.
+    fn search_for(&self, query: &str, may: &Shown) -> Value {
         let needle = query.trim().to_ascii_lowercase();
         let hit = |text: &str| !needle.is_empty() && text.to_ascii_lowercase().contains(&needle);
         // (day, source, line, text): sorting backwards puts the last line of the last day first.
         let mut found: Vec<(String, String, usize, String)> = Vec::new();
         // What can't be read must not look like nothing found.
         let mut unread: Vec<String> = Vec::new();
-        for (kind, label) in [(DeskKind::Diary, "diary"), (DeskKind::Notes, "notes")] {
+        let held = self.store.as_deref().map_or_else(
+            || Ok(HashSet::new()),
+            |store| may.held_lines(store, &self.bundle_root),
+        );
+        let mut desk = vec![(DeskKind::Diary, "diary"), (DeskKind::Notes, "notes")];
+        if held.is_err() {
+            unread.extend(desk.drain(..).map(|(_, label)| format!("desk/{label}")));
+        }
+        let held = held.unwrap_or_default();
+        for (kind, label) in desk {
             let entries = self.desk.entries(kind).unwrap_or_else(|_| {
                 unread.push(format!("desk/{label}"));
                 Vec::new()
@@ -3155,6 +3244,9 @@ impl DaemonTools {
                 let file_ms = record_file_ms(&entry.name, &entry.path).unwrap_or(0);
                 let lines = dated_lines(&entry.name, &entry.content, file_ms).enumerate();
                 for (idx, (at_ms, line)) in lines.filter(|(_, (_, line))| hit(line)) {
+                    if held.contains(line.trim()) {
+                        continue;
+                    }
                     let source = format!("desk/{label}/{}", entry.name);
                     found.push((day_from_ms(at_ms), source, idx + 1, line.to_string()));
                 }
@@ -3180,7 +3272,8 @@ impl DaemonTools {
             });
             for r in records {
                 let body = r.body.to_string();
-                if hit(&r.id) || hit(&body) {
+                let matches = hit(&r.id) || hit(&body);
+                if matches && store.is_none_or(|s| may.record(s, kind, &r.id, &r.body)) {
                     let day = record_time_ms(&r.body).map_or_else(String::new, day_from_ms);
                     found.push((day, format!("arc/{kind}/{}", r.id), 0, body));
                 }
@@ -3576,7 +3669,7 @@ impl ToolExecutor for DaemonTools {
             }
             "desk_search" => ctx.needs_own("desk_search").and_then(|()| {
                 let query = call.input["query"].as_str().ok_or("`query` is required")?;
-                Ok(self.search(query).to_string())
+                Ok(self.search_for(query, &self.shown_to(ctx)).to_string())
             }),
             "arc_query" => self.arc_query(&call.input, ctx),
             "costs" => ctx.needs_own("costs").and_then(|()| {
@@ -4480,6 +4573,7 @@ pub fn build_base_tools_with_credentials(
         .with_runner_slot(habit_runner)
         .with_copies(Arc::clone(&spec.copies))
         .with_event_relay(spec.event_relay)
+        .with_steering(spec.steering.clone())
         .with_bundle_root(spec.bundle_root.to_path_buf());
     if let Some(hook) = spec.on_arc_write {
         daemon_tools = daemon_tools.with_arc_write_hook(Arc::clone(&hook));

@@ -8021,24 +8021,23 @@ impl Daemon {
         arc: &'a ArcStore,
         session: &'a str,
     ) -> proprioception::now_board::View<'a> {
+        let friend_id = (req.friend_id.as_deref().map(str::trim)).filter(|s| !s.is_empty());
+        self.steering
+            .note_readers(session, friend_id, req.group.as_ref());
         proprioception::now_board::View {
             arc,
             copies: self.copies(),
             bundle_root: self.bundle().root(),
             steering: &self.steering,
             session,
-            friend_id: req
-                .friend_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
+            friend_id,
             whole: req.trust == Trust::Family
                 && req.group.as_ref().is_none_or(|g| self.all_family(g)),
             shown: proprioception::shown::Shown::to(
                 arc,
                 self.bundle().root(),
                 session,
-                req.friend_id.as_deref(),
+                friend_id,
                 req.group.as_ref(),
                 self.clock.now_ms(),
             ),

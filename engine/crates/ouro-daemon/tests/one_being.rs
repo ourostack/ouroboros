@@ -5912,7 +5912,7 @@ fn a_peer_that_changed_its_key_has_one_board_the_newest() {
 }
 
 /// Makes one call on its first step, then answers.
-struct CallsFirst(Mutex<Vec<ModelRequest>>, String);
+pub struct CallsFirst(pub Mutex<Vec<ModelRequest>>, pub String);
 
 impl ModelExecutor for CallsFirst {
     fn complete(

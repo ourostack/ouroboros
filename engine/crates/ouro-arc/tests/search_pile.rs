@@ -76,6 +76,7 @@ fn a_big_pile_gives_up_what_matters_and_every_warning() {
         kinds: Vec::new(),
         limit: MAX_MEMORY_LIMIT,
         now_ms: today,
+        ..MemorySearchOptions::default()
     };
     let plain = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let look = |case: &Value| {

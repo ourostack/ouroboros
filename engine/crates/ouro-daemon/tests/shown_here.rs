@@ -2,9 +2,9 @@
 //! and neither is that they asked.
 
 use crate::one_being::{
-    Recording, bundle, delivered, impressions, inbound, limit, turn_context, write,
+    CallsFirst, Recording, bundle, delivered, impressions, inbound, limit, turn_context, write,
 };
-use ouro_core::{ManualClock, Trust};
+use ouro_core::{ContentBlock, ManualClock, Trust};
 use ouro_daemon::{Daemon, TurnRequest};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -312,5 +312,151 @@ fn a_chat_written_another_way_is_the_same_chat() {
             seen.contains(SECRET) && seen.contains(LIMIT),
             "{job}: {seen}"
         );
+    }
+}
+
+/// What `tool` answers to `who`, in a turn of `session`.
+fn called(home: &Home, session: &str, who: &str, tool: &str, input: Value) -> String {
+    home.clock.advance(1);
+    let model = CallsFirst(Mutex::new(Vec::new()), format!("/tool {tool} {input}"));
+    let mut req = TurnRequest::new(session, "go on");
+    req.trust = Trust::Family;
+    req.friend_id = Some(format!("friend-{who}"));
+    home.d.run_turn(&req, &model).unwrap();
+    let seen = model.0.into_inner().unwrap();
+    assert!(seen.len() > 1, "{tool} made no second step");
+    let blocks = &seen[1].messages.last().unwrap().content;
+    let result = blocks.iter().find_map(|block| match block {
+        ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+        _ => None,
+    });
+    result.unwrap()
+}
+
+fn answer(home: &Home, who: &str, tool: &str, input: Value) -> String {
+    called(home, &format!("imessage:chat-{who}"), who, tool, input)
+}
+
+/// What both searches find in `friend`'s chat.
+fn found(home: &Home, friend: &str, query: &str) -> String {
+    let query = json!({"query": query});
+    ["look_up", "search"]
+        .map(|tool| answer(home, friend, tool, query.clone()))
+        .concat()
+}
+
+#[test]
+fn a_search_does_not_find_what_was_noted_from_a_held_chat() {
+    let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+    let note = |from: &str, text: &str| {
+        let wrote = answer(&home, from, "desk_record_write", json!({"text": text}));
+        assert!(wrote.contains("appended"), "{wrote}");
+    };
+    note("Mum", "The marquee for the sixtieth comes on Friday");
+    note("Kit", "Kit wants a marquee for the bakery stall");
+    let seen = found(&home, "Kit", "marquee");
+    assert!(seen.contains("sixtieth"), "{seen}");
+    let seen = found(&home, "Pia", "marquee");
+    assert!(
+        seen.contains("bakery stall") && !seen.contains("sixtieth"),
+        "{seen}"
+    );
+    // Nor does the file's other line come up for a word only the held one has.
+    let seen = answer(&home, "Pia", "look_up", json!({"query": "Friday"}));
+    assert!(!seen.contains("bakery stall"), "{seen}");
+    let seen = answer(&home, "Pia", "look_up", json!({}));
+    assert!(
+        seen.contains("bakery stall") && !seen.contains("Friday"),
+        "{seen}"
+    );
+}
+
+#[test]
+fn a_search_does_not_find_a_record_made_in_a_held_chat() {
+    let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+    let arc = home.d.arc_store().unwrap();
+    for from in ["Mum", "Kit"] {
+        let promise = json!({"content": format!("order {from}'s balloons"), "status": "pending",
+            "createdAt": AT, "origin": {"friendId": format!("friend-{from}"),
+                "channel": "imessage", "key": format!("chat-{from}")}});
+        arc.put_record("obligations", from, &promise).unwrap();
+        let line = json!({"who": from, "words": format!("{from} likes balloons"),
+            "createdAt": AT, "session": format!("imessage:chat-{from}")});
+        arc.put_record("kept_words", from, &line).unwrap();
+    }
+    let seen = found(&home, "Kit", "balloons");
+    assert!(seen.contains("order Mum's balloons"), "{seen}");
+    assert!(seen.contains("Mum likes balloons"), "{seen}");
+    let seen = found(&home, "Pia", "balloons");
+    assert!(seen.contains("order Kit's balloons"), "{seen}");
+    assert!(!seen.contains("Mum"), "{seen}");
+}
+
+#[test]
+fn who_reads_a_terminal_is_known_to_its_tools() {
+    let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+    let arc = home.d.arc_store().unwrap();
+    let promise = json!({"content": "order balloons", "status": "pending", "createdAt": AT,
+        "origin": {"friendId": "friend-Mum", "channel": "imessage", "key": "chat-Mum"}});
+    arc.put_record("obligations", "b", &promise).unwrap();
+    for (friend, sees) in [("Pia", false), ("owner", true)] {
+        let query = json!({"query": "balloons"});
+        let seen = called(&home, "cli:main", friend, "look_up", query);
+        assert_eq!(seen.contains("order balloons"), sees, "{seen}");
+    }
+}
+
+#[test]
+fn the_tools_that_read_other_chats_leave_a_held_one_out() {
+    let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+    job_for(&home, "check-in", None);
+    let hall = json!({"title": "Ring the hall", "prompt": "Ask for the key",
+        "run_at": "2026-12-21T09:00:00Z"});
+    let made = answer(&home, "Mum", "schedule_task", hall);
+    assert!(made.contains("Ring the hall"), "{made}");
+
+    for (who, sees) in [("Kit", true), ("Pia", false)] {
+        let seen = answer(&home, who, "list_scheduled_tasks", json!({}));
+        assert_eq!(seen.contains("Ring the hall"), sees, "{who}: {seen}");
+        assert!(seen.contains("check-in"), "{who}: {seen}");
+        for input in [json!({}), json!({"session": "imessage:chat-Kit"})] {
+            let seen = answer(&home, who, "peek_session", input);
+            assert_eq!(seen.contains(SECRET), sees, "{who}: {seen}");
+            assert!(seen.contains("hello"), "{who}: {seen}");
+        }
+        let input = json!({"session": "imessage:chat-Mum"});
+        let seen = answer(&home, who, "peek_session", input);
+        assert_eq!(seen.contains("hello"), sees, "{who}: {seen}");
+        // Whether or not anything is left out, it says that something may be.
+        assert!(seen.contains("aren't shown"), "{who}: {seen}");
+    }
+    // A held entry on top doesn't hide the one below it.
+    let input = json!({"limit": 1, "until": "2026-12-20T14:30:01.500Z"});
+    let seen = answer(&home, "Pia", "peek_session", input);
+    assert!(seen.contains("hello"), "{seen}");
+}
+
+#[test]
+fn a_friends_profile_leaves_out_what_was_learned_in_a_held_chat() {
+    let home = home(|root, _| {
+        let learned = |text: &str, chat: &str| {
+            json!({"id": text, "about": {"person": "friend-Kit"}, "kind": "works_on",
+                "text": text, "lastConfirmedAt": AT, "evidence": [{"room": chat, "at": AT}]})
+        };
+        let of_kit = "f633c1f169125edcad37b5f2e47a4023";
+        impressions(
+            root,
+            of_kit,
+            json!([
+                learned("baking the sixtieth cake", "imessage:chat-Mum"),
+                learned("baking for the market", "imessage:chat-Kit")
+            ]),
+        );
+        json!([mums("imessage:chat-Mum")])
+    });
+    for (who, sees) in [("Kit", true), ("Pia", false)] {
+        let seen = answer(&home, who, "look_up", json!({"query": "baking"}));
+        assert!(seen.contains("market"), "{who}: {seen}");
+        assert_eq!(seen.contains("sixtieth"), sees, "{who}: {seen}");
     }
 }
