@@ -280,6 +280,8 @@ struct Steering {
     unasked: bool,
     /// The request that a message lets go unless it has begun to answer.
     gives_way: Option<Beside>,
+    /// The request under way in a chat's turn, which an answer that went out beside it lets go.
+    under_way: Option<Beside>,
 }
 
 impl Steering {
@@ -862,7 +864,20 @@ struct Beside {
     is_word: bool,
     asked: Instant,
     first_byte: OnceLock<Duration>,
+    /// When its provider last sent anything, or it was asked.
+    heard_at: Arc<Mutex<Instant>>,
+    /// See [`CancelToken::lets_go_after`].
+    lets_go: OnceLock<Duration>,
+    /// What became of this request alone: [`HUNG`], [`SHOWN`] and [`DONE`].
+    own: Arc<AtomicU8>,
 }
+
+/// Its provider fell silent while there was something to read, so nothing it says goes out.
+const HUNG: u8 = 1;
+/// They have seen some of its words.
+const SHOWN: u8 = 2;
+/// All of it is there.
+const DONE: u8 = 4;
 
 /// The first request began to answer.
 const FIRST_BEGAN: u8 = 1;
@@ -875,7 +890,7 @@ const FIRST_ENDED: u8 = 8;
 const WORD_STAYS: u8 = 16;
 /// The first request wrote a whole answer that goes out, so nobody needs the word.
 const FIRST_ANSWERED: u8 = 32;
-/// Somebody wrote before the first request began, so it is asked again with what they wrote.
+/// There was something to read before the first request answered, so it is asked again with that.
 const GAVE_WAY: u8 = 64;
 /// The turn gave the word up as late, so it can no longer begin.
 const WORD_OVER: u8 = 128;
@@ -887,11 +902,13 @@ impl Beside {
 
     /// Adds `mark`, unless one of `unless` is there. Says whether `mark` is there now.
     fn mark(&self, mark: u8, unless: u8) -> bool {
+        Self::add(&self.both, mark, unless)
+    }
+
+    fn add(to: &AtomicU8, mark: u8, unless: u8) -> bool {
         let add = |now| (now & unless == 0).then_some(now | mark);
-        let was = self
-            .both
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, add);
-        was.is_ok() || self.stands() & mark != 0
+        let was = to.try_update(Ordering::SeqCst, Ordering::SeqCst, add);
+        was.is_ok() || to.load(Ordering::SeqCst) & mark != 0
     }
 
     /// The marks that end a word which hasn't begun, as things stand `now`.
@@ -907,9 +924,29 @@ impl Beside {
     fn let_go(&self) -> bool {
         let now = self.stands();
         match self.is_word {
-            true => now & WORD_BEGAN == 0 && now & Self::ends_a_word(now) != 0,
+            true => now & WORD_BEGAN == 0 && now & (Self::ends_a_word(now) | GAVE_WAY) != 0,
             false => now & GAVE_WAY != 0,
         }
+    }
+
+    /// Whether its provider has been silent for too long while `turn` has something to read. Once
+    /// so, it stays so.
+    fn hung(&self, turn: &TurnSignals) -> bool {
+        match self.own.load(Ordering::SeqCst) {
+            own if own & HUNG != 0 => return true,
+            own if own & (SHOWN | DONE) != 0 => return false,
+            _ => {}
+        }
+        let Some(after) = self.lets_go.get() else {
+            return false;
+        };
+        let heard_at = *self.heard_at.lock().unwrap_or_else(PoisonError::into_inner);
+        if heard_at.elapsed() < *after {
+            return false;
+        }
+        let steering = turn.steering.lock();
+        let steering = steering.unwrap_or_else(PoisonError::into_inner);
+        !steering.queued.is_empty() && Self::add(&self.own, HUNG, SHOWN | DONE)
     }
 }
 
@@ -1019,7 +1056,10 @@ impl TurnSignals {
     }
 
     fn let_go(&self) -> bool {
-        !self.taken.load(Ordering::SeqCst) && self.beside.as_ref().is_some_and(Beside::let_go)
+        // A request that hangs may have been taken up before, by its first words.
+        self.beside.as_ref().is_some_and(|beside| {
+            !self.taken.load(Ordering::SeqCst) && beside.let_go() || beside.hung(self.root())
+        })
     }
 
     /// The request this is part of, when the turn may have another beside it.
@@ -1273,6 +1313,9 @@ impl CancelToken {
             is_word: false,
             asked: Instant::now(),
             first_byte: OnceLock::new(),
+            heard_at: Arc::new(Mutex::new(Instant::now())),
+            lets_go: OnceLock::new(),
+            own: Arc::default(),
         })
     }
 
@@ -1289,6 +1332,9 @@ impl CancelToken {
             is_word: true,
             asked: Instant::now(),
             first_byte: OnceLock::new(),
+            heard_at: Arc::new(Mutex::new(Instant::now())),
+            lets_go: OnceLock::new(),
+            own: Arc::default(),
         })
     }
 
@@ -1313,10 +1359,44 @@ impl CancelToken {
         }
     }
 
-    /// Whether this first request was let go because they wrote.
+    /// Lets this request go once its provider has sent nothing for `after` and there is something
+    /// the turn hasn't read: a stuck one would keep everybody waiting, and what it says at last
+    /// was written without knowing that. It stays once they have [seen](Self::shows) any of it.
+    pub(crate) fn lets_go_after(&self, after: Duration) {
+        let Some(beside) = self.beside() else {
+            return;
+        };
+        let _ = beside.lets_go.set(after);
+        if !beside.is_word {
+            self.steering().under_way = Some(beside.clone());
+        }
+    }
+
+    /// Whether this first request was let go because there was something to read.
     pub(crate) fn gave_way(&self) -> bool {
+        self.hung()
+            || self
+                .beside()
+                .is_some_and(|beside| !beside.is_word && beside.let_go())
+    }
+
+    /// Whether it was let go because its provider fell silent.
+    pub(crate) fn hung(&self) -> bool {
         self.beside()
-            .is_some_and(|beside| !beside.is_word && beside.let_go())
+            .is_some_and(|beside| beside.own.load(Ordering::SeqCst) & HUNG != 0)
+    }
+
+    /// They are about to see words of this request. False when it was let go: nothing may go out.
+    pub(crate) fn shows(&self) -> bool {
+        self.beside()
+            .is_none_or(|beside| Beside::add(&beside.own, SHOWN, HUNG))
+    }
+
+    /// All of it has come, so it can't hang any more.
+    pub(crate) fn done(&self) {
+        if let Some(beside) = self.beside() {
+            Beside::add(&beside.own, DONE, HUNG);
+        }
     }
 
     /// The request that [gives way](Self::gives_way) no longer does.
@@ -1326,10 +1406,11 @@ impl CancelToken {
 
     /// This request begins to answer, with words or a call. False when it was let go.
     pub fn begin(&self) -> bool {
-        self.beside().is_none_or(|beside| match beside.is_word {
-            true => beside.mark(WORD_BEGAN, WORD_OVER | Beside::ends_a_word(beside.stands())),
-            false => beside.mark(FIRST_BEGAN, GAVE_WAY),
-        })
+        !self.hung()
+            && self.beside().is_none_or(|beside| match beside.is_word {
+                true => beside.mark(WORD_BEGAN, WORD_OVER | Beside::ends_a_word(beside.stands())),
+                false => beside.mark(FIRST_BEGAN, GAVE_WAY),
+            })
     }
 
     /// Keeps this word from being let go because the first request begins. False if it already was.
@@ -1478,6 +1559,28 @@ impl CancelToken {
             CallReport::default(),
             #[cfg(windows)]
             None,
+        )
+    }
+
+    /// [`Self::for_look`], for a call of this turn that may change something. It keeps what says
+    /// whose call it is: who asked, the message it is for, the reply it is of, and the turn's pause.
+    pub fn for_change(&self) -> Self {
+        let asked_by = self.is_a_guests().then_some(Trust::Acquaintance);
+        let root = self.0.root();
+        let turn = TurnSignals {
+            asked_by: Mutex::new(asked_by),
+            message: Mutex::new(self.message()),
+            reply: AtomicU64::new(self.reply().unwrap_or(0)),
+            pause: root.pause.clone(),
+            stops_seen: AtomicU64::new(root.stops_seen.load(Ordering::SeqCst)),
+            ..TurnSignals::default()
+        };
+        Self(
+            Arc::new(turn),
+            self.1,
+            CallReport::default(),
+            #[cfg(windows)]
+            self.3.clone(),
         )
     }
 
@@ -1630,6 +1733,8 @@ impl CancelToken {
             }
             if let Some(beside) = self.beside() {
                 beside.first_byte.get_or_init(|| beside.asked.elapsed());
+                let heard_at = beside.heard_at.lock();
+                *heard_at.unwrap_or_else(PoisonError::into_inner) = Instant::now();
             }
             self.beat();
         }
@@ -1906,6 +2011,14 @@ impl CancelToken {
     pub fn steer_note(&self, text: &str, id: Option<&str>, urgent: bool) -> bool {
         let id = id.map(str::to_owned);
         self.queue(Voice::Harness, text.into(), Vec::new(), urgent, id, None)
+    }
+
+    /// Lets the request under way in a chat's turn go unless it has begun to answer. For a host
+    /// that has told the turn of an answer that went out beside it, which the request doesn't know.
+    pub fn asks_again(&self) {
+        if let Some(request) = self.steering().under_way.take() {
+            request.mark(GAVE_WAY, FIRST_BEGAN);
+        }
     }
 
     /// An urgent [`Self::steer_note`] that also skips messages and other writes, for news that
@@ -2749,8 +2862,18 @@ pub trait OnBackup: Send + Sync {
     /// A line for the backup's copy of the request.
     fn standing_in(&self, stand_in: &StandIn) -> Option<String>;
     /// The lane whose own model is `main` (`provider/model`) got a whole answer to a step from it,
-    /// not a blank one, or a backup wrote something or used a tool other than `rest`.
-    fn answered(&self, main: &str, by: AnsweredBy);
+    /// not a blank one, or a backup wrote something or used a tool other than `rest`. `model` is
+    /// the one of them that did, named the same way. Told before the step's tools run.
+    fn answered(&self, main: &str, by: AnsweredBy, model: &str);
+    /// Who made the step whose tools run next: a backup, as `provider/model`, or the lane's own
+    /// model. It says nothing of the outage, so it is also told of a word written beside another
+    /// request and of a step that waited for an approval.
+    fn step_made_by(&self, _backup: Option<&str>) {}
+    /// The backup that made the newest step, as `provider/model`. `None` when the lane's own
+    /// model did or nobody kept it.
+    fn answering(&self) -> Option<String> {
+        None
+    }
     /// The answer to a step has ended, along with the tools it called. One cut off by the token
     /// limit ends with the steps that finish it. Called as soon as something it wrote got to
     /// whoever the turn answers, because the turn may still fail.
@@ -2798,7 +2921,7 @@ pub struct Credit {
     turn: BackupTeller,
     cancel: CancelToken,
     /// What to tell when it is picked. `None` from then on.
-    held: Mutex<Option<Vec<(String, AnsweredBy)>>>,
+    held: Mutex<Option<Vec<(String, AnsweredBy, String)>>>,
 }
 
 impl Credit {
@@ -2812,8 +2935,8 @@ impl Credit {
 
     pub fn picked(&self) {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        for (main, by) in held.take().into_iter().flatten() {
-            self.turn.0.answered(&main, by);
+        for (main, by, model) in held.take().into_iter().flatten() {
+            self.turn.0.answered(&main, by, &model);
         }
     }
 }
@@ -2823,12 +2946,12 @@ impl OnBackup for Credit {
         self.turn.0.standing_in(stand_in)
     }
 
-    fn answered(&self, main: &str, by: AnsweredBy) {
+    fn answered(&self, main: &str, by: AnsweredBy, model: &str) {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         match held.as_mut() {
-            Some(held) => held.push((main.into(), by)),
+            Some(held) => held.push((main.into(), by, model.into())),
             None if self.cancel.is_cancelled() => {}
-            None => self.turn.0.answered(main, by),
+            None => self.turn.0.answered(main, by, model),
         }
     }
 
@@ -2849,7 +2972,9 @@ impl OnBackup for WordBeside {
         })
     }
 
-    fn answered(&self, _: &str, _: AnsweredBy) {}
+    fn answered(&self, _: &str, by: AnsweredBy, model: &str) {
+        (self.0.0).step_made_by((by != AnsweredBy::Main).then_some(model));
+    }
 
     fn answer_ended(&self, _: Reached) {}
 }
@@ -3882,5 +4007,76 @@ mod approval_stop_tests {
         attempt.abandon();
         attempt.child().stop_refused_approval().unwrap();
         assert_eq!(stops.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod lets_go_tests {
+    use super::*;
+
+    /// Some providers fall silent after their first words, or while they write a call.
+    #[test]
+    fn a_request_that_hangs_once_begun_stays_only_when_they_have_seen_some_of_it() {
+        for (taken, shown) in [(false, false), (true, false), (false, true), (true, true)] {
+            let turn = CancelToken::new();
+            let request = turn.first_request();
+            request.lets_go_after(Duration::ZERO);
+            assert!(request.begin());
+            if taken {
+                request.take();
+            }
+            assert!(!shown || request.shows());
+            assert!(!request.is_cancelled());
+            turn.steer_news("the code is 4711", Vec::new());
+            assert_eq!(request.is_cancelled(), !shown, "taken: {taken}");
+            assert_eq!(request.gave_way(), !shown);
+            assert_eq!((request.begin(), request.shows()), (shown, shown));
+            assert!(!turn.is_cancelled());
+        }
+    }
+
+    #[test]
+    fn a_request_that_is_done_or_whose_provider_still_sends_stays() {
+        let turn = CancelToken::new();
+        turn.steer_news("the code is 4711", Vec::new());
+        let done = turn.first_request();
+        done.done();
+        done.lets_go_after(Duration::ZERO);
+        let sends = turn.first_request();
+        sends.lets_go_after(Duration::from_secs(600));
+        sends.heard();
+        assert!(!done.is_cancelled() && !sends.is_cancelled());
+    }
+
+    #[test]
+    fn a_word_outlasts_the_hung_request_beside_it_and_can_hang_itself() {
+        for word_hangs in [false, true] {
+            let turn = CancelToken::new();
+            let first = turn.first_request();
+            first.lets_go_after(Duration::ZERO);
+            let word = turn.word_beside(&first);
+            if word_hangs {
+                word.lets_go_after(Duration::ZERO);
+            }
+            assert!(word.begin());
+            turn.steer_news("the code is 4711", Vec::new());
+            assert!(first.is_cancelled());
+            assert_eq!(word.is_cancelled(), word_hangs);
+        }
+    }
+
+    #[test]
+    fn a_change_that_goes_on_alone_is_still_known_for_whose_it_is() {
+        let turn = CancelToken::new();
+        turn.asked_by(Trust::Friend);
+        let message = Arc::new(Answering::new("m1"));
+        turn.answers(Arc::clone(&message));
+        turn.0.reply.store(7, Ordering::SeqCst);
+        let change = turn.for_call(true).for_change();
+        assert_eq!(change.is_a_guests(), turn.is_a_guests());
+        assert!(change.is_granted() && !change.is_look() && change.reply() == Some(7));
+        assert!(Arc::ptr_eq(&change.message().unwrap(), &message));
+        turn.cancel();
+        assert!(!change.is_cancelled());
     }
 }

@@ -1787,6 +1787,9 @@ pub fn resume_turn_durable_with_liveness(
             {
                 last.id = checkpoint.assistant_message_id.clone();
             }
+            if let Some(teller) = &cfg.on_backup {
+                (teller.0).step_made_by(checkpoint.made_by_backup.as_deref());
+            }
             deps.telemetry.emit(
                 event(deps, cfg, "approval_resolved", Level::Info)
                     .attr("approved", answer.approved)
@@ -6402,6 +6405,8 @@ fn drive_on<'scope>(
     // In a turn that only news opened, who writes is read at once: the request it was on is let go,
     // unless it has begun to answer.
     let opened_unasked = deps.cancel.is_unasked();
+    // How many requests in a row hung while there was something to read.
+    let mut gave_up: u32 = 0;
     // The request that had said nothing when a first word became due. It goes on meanwhile.
     let mut kept: Option<Running> = None;
     // Whether they were told of an answer whose request was let go for what there is to read first.
@@ -6547,6 +6552,11 @@ fn drive_on<'scope>(
             && may_ask
             && !word_step
             && cfg.waiting.as_ref().is_some_and(|w| w.who.is_some());
+        // Each time takes twice as long, so a model that thinks in silence gets to its end however
+        // often they write.
+        let lets_go_after = (cfg.waiting.as_ref())
+            .and_then(|w| w.lets_go_after)
+            .map(|after| after * 2_u32.pow(gave_up.min(6)));
 
         let with_choice;
         let goes_on = cfg.goes_on.as_ref();
@@ -6662,13 +6672,15 @@ fn drive_on<'scope>(
         // Whether this is a word that the step beside it can't cut off.
         let mut stays = false;
         let mut became;
+        let mut hung = false;
         let response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             // A tool's own model, such as a memory search, may have left its list there.
             deps.cancel.set_models_tried(Vec::new());
             let first = kept.take_if(|_| !word_step);
             let beside = kept.as_ref();
-            let asks_first = first.is_none() && (gives_way || until.is_some());
+            let asks_first =
+                first.is_none() && (gives_way || until.is_some() || lets_go_after.is_some());
             let asking = match beside {
                 Some(first) => deps.cancel.word_beside(first.cancel()),
                 None if word_step || asks_first => deps.cancel.first_request(),
@@ -6677,6 +6689,11 @@ fn drive_on<'scope>(
             if gives_way && asks_first {
                 asking.gives_way();
             }
+            if let Some(after) = lets_go_after {
+                asking.lets_go_after(after);
+            }
+            // The request whose answer this is.
+            let own = (first.as_ref()).map_or_else(|| asking.clone(), |f| f.cancel().clone());
             let beside = beside.is_some();
             stays |= word_step && first_word.late && asking.stay();
             // A panic while this thread reads a request of its own ends that too.
@@ -6688,8 +6705,8 @@ fn drive_on<'scope>(
                 (Some(first), _) => first.hear(until),
                 (None, _) if asking.gave_way() => Heard::Answer(Err(ModelError::Cancelled)),
                 (None, Some(until)) => {
-                    let own = asking.clone();
-                    let heard = Running::ask(requests, deps.model, &request, own, until, !wrote);
+                    let asked = own.clone();
+                    let heard = Running::ask(requests, deps.model, &request, asked, until, !wrote);
                     if let Heard::Silence(first) = &heard
                         && !word_step
                     {
@@ -6722,7 +6739,8 @@ fn drive_on<'scope>(
             if sent.is_err() {
                 asking.take();
             }
-            let goes_on = beside || asking.gave_way();
+            hung = own.hung();
+            let goes_on = beside || own.gave_way();
             let stream = match sent {
                 Ok(stream) => stream,
                 // The older model gets the blocked request as it is or not at all.
@@ -6764,7 +6782,7 @@ fn drive_on<'scope>(
             let stream = crate::copied_label::dropped_from(stream);
             // Alive until the reply's first words: what comes before them (usage, thinking) says
             // nothing about how long the model will think next.
-            let begun = asking.clone();
+            let begun = own.clone();
             let stream = Box::new(stream.map(move |event| {
                 let text = matches!(event, Ok(crate::exec::ModelEvent::TextDelta(_)));
                 if text {
@@ -6781,6 +6799,8 @@ fn drive_on<'scope>(
             }));
             let on_delta = dctx.observer.on_delta.as_deref_mut();
             let mut shown_some = false;
+            // A chat that gets whole messages is handed the text as it is written too.
+            let seen = cfg.waiting.as_ref().is_none_or(|w| w.streams);
             let response_res = match on_delta.filter(|_| live || !word_step) {
                 Some(cb) => {
                     let mut emitted_this_step = false;
@@ -6791,6 +6811,9 @@ fn drive_on<'scope>(
                             return;
                         }
                         if !emitted_this_step {
+                            if seen && !own.shows() {
+                                return;
+                            }
                             if separate {
                                 cb("\n\n");
                             }
@@ -6838,7 +6861,7 @@ fn drive_on<'scope>(
                         let more = after_more(&pending).filter(|_| word_step);
                         emit(more.unwrap_or(without_restart(so_far.as_deref(), &pending)));
                     }
-                    shown_some = emitted_this_step;
+                    shown_some = emitted_this_step && seen;
                     if emitted_this_step {
                         match &resp {
                             Ok(_) => emitted_prior_step = true,
@@ -6847,7 +6870,7 @@ fn drive_on<'scope>(
                                 separate = true;
                                 emitted_prior_step = true;
                             }
-                            Err(_) if request.is_handed_over() => {
+                            Err(_) if request.is_handed_over() || own.gave_way() => {
                                 separate = true;
                                 emitted_prior_step = true;
                             }
@@ -6862,10 +6885,14 @@ fn drive_on<'scope>(
                     resp
                 }
             };
+            own.done();
             asking.take();
             cut_start |= shown_some && response_res.is_err();
-            let goes_on = beside || asking.gave_way();
+            hung = own.hung();
+            let goes_on = beside || own.gave_way();
             match response_res {
+                // It was let go as it ended.
+                Ok(_) if own.gave_way() && !shown_some => break None,
                 Ok(resp) => {
                     if word_step {
                         first_word.came(deps, cfg, &resp.usage, asking.first_byte());
@@ -6899,6 +6926,11 @@ fn drive_on<'scope>(
             }
         };
         let Some(mut response) = response else {
+            if hung {
+                gave_up += 1;
+                let silent = event(deps, cfg, "hung_request_let_go", Level::Info);
+                deps.telemetry.emit(silent.attr("times", gave_up));
+            }
             // Unless the first request began in its place, a word was asked for and didn't come. A
             // late one counts even when a second try took its place.
             if stays
@@ -6914,6 +6946,10 @@ fn drive_on<'scope>(
             fence.verify_still_owner()?;
         }
         usage.add(&response.usage);
+        // A word comes from a request of its own, and says nothing about the model's pace.
+        if !word_step {
+            gave_up = 0;
+        }
         if let Some((to, blocked)) = fallback.as_mut() {
             to.answered = true;
             blocked.restored = false;
@@ -8969,6 +9005,8 @@ fn process_calls(
         );
         cp.asker_trust = cfg.trust;
         cp.words_unsent = unsent;
+        let teller = cfg.on_backup.as_ref();
+        cp.made_by_backup = teller.and_then(|teller| teller.0.answering());
         cp.answers = cfg.message.as_ref().map(|m| m.who().clone());
         // Approved by someone with at least the trust of the turn that asked, and enough for the
         // call to run.

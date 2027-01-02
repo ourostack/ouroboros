@@ -1063,12 +1063,15 @@ impl ScheduleTools {
         let tuned = !settings.is_empty();
         let last = watch.wake.as_ref().is_some_and(|w| w.last);
         let over = format!("Watch `{id}` has ended. Set a new watch instead.");
-        if watch.done
+        let ended = watch.done
             || task.status == "cancelled"
             || (!paused
                 && !matches!(task.status.as_str(), TASK_WATCHING | "active" | "running")
-                && (last || watch.wake.is_none()))
-        {
+                && (last || watch.wake.is_none()));
+        let again = restart
+            && monitors::has_told_its_last(&task, &watch)
+            && monitors::was_set_for(&self.store, &task, ctx);
+        if ended && !again {
             return Err(over);
         }
         let jobs = self
@@ -1116,7 +1119,7 @@ impl ScheduleTools {
             }
             if restart {
                 let now_ms = self.clock.now_ms();
-                monitors::start_afresh(jobs, &self.redactor, id, &mut watch, now_ms)?;
+                monitors::start_afresh(jobs, &self.redactor, id, &mut task, &mut watch, now_ms)?;
             }
             monitors::save(
                 &self.store,
@@ -1915,7 +1918,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "tune_watch",
-                "Change one watch's settings, or restart, pause or resume it, on its own machine. Give only what should change. After you change the script a watch runs, `restart` loads it in one call, also from the turn the watch woke: same id, expiry, wakes used and prompt, so don't set a new watch. Pausing stops its job and holds wakes across restarts. Resume keeps the watch's place and expiry, starting the command afresh if needed. Use list_scheduled_tasks for the id and machine.",
+                "Change one watch's settings, or restart, pause or resume it, on its own machine. Give only what should change. After you change the script a watch runs, `restart` loads it in one call, also once its command has ended, from the chat or job that set it, while it has wakes and time left: same id, expiry, wakes used and prompt, so don't set a new watch. Pausing stops its job and holds wakes across restarts. Resume keeps the watch's place and expiry, starting the command afresh if needed. Use list_scheduled_tasks for the id and machine.",
                 json!({
                     "type": "object",
                     "required": ["id"],

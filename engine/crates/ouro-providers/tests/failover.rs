@@ -264,7 +264,7 @@ fn spent_until() -> Result<Vec<Result<ModelEvent, ModelError>>, ModelError> {
 
 /// Words the note as who is out, and keeps what it is told of the answers.
 #[derive(Default)]
-struct Teller(Mutex<Vec<(String, AnsweredBy)>>);
+struct Teller(Mutex<Vec<(String, AnsweredBy, String)>>);
 
 impl OnBackup for Teller {
     fn standing_in(&self, stand_in: &StandIn) -> Option<String> {
@@ -272,8 +272,9 @@ impl OnBackup for Teller {
         Some(format!("<{} for {}>", stand_in.backup, out.join(",")))
     }
 
-    fn answered(&self, main: &str, by: AnsweredBy) {
-        self.0.lock().unwrap().push((main.to_string(), by));
+    fn answered(&self, main: &str, by: AnsweredBy, model: &str) {
+        let told = (main.to_string(), by, model.to_string());
+        self.0.lock().unwrap().push(told);
     }
 
     fn answer_ended(&self, _: Reached) {}
@@ -309,7 +310,8 @@ fn a_backup_that_takes_over_mid_answer_is_told_and_only_a_whole_answer_counts() 
     assert!(go_on.starts_with("Continue seamlessly"), "{go_on}");
     assert!(!a.heard.lock().unwrap().concat().contains('<'));
     let answers = teller.0.lock().unwrap().clone();
-    assert_eq!(answers, [("a/m1".to_string(), AnsweredBy::BackupText)]);
+    let told = ("a/m1".into(), AnsweredBy::BackupText, "c/m3".into());
+    assert_eq!(answers, [told]);
 }
 
 /// The turn asks again after a blank answer, so it is neither a mention nor the main model being back.
@@ -453,7 +455,8 @@ fn what_a_backup_wrote_before_it_was_cut_counts() {
     request.on_backup = Some(BackupTeller(teller.clone()));
     assert_eq!(text_of(&events(&retrying(failover), &request)), "Hello");
     let answers = teller.0.lock().unwrap().clone();
-    assert_eq!(answers, [("a/m1".to_string(), AnsweredBy::BackupText)]);
+    let told = ("a/m1".into(), AnsweredBy::BackupText, "b/m2".into());
+    assert_eq!(answers, [told]);
 }
 
 /// The backup added nothing to what the main model wrote, or only rested, so it told nobody anything.

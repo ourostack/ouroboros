@@ -21,6 +21,7 @@ const FRONT: &[&str] = &[
     "web_search",
     "peek_session",
     "hand_off",
+    "first_look",
     "load_skill",
 ];
 /// How a Friend's chat gets somebody a thing it can't open. Nothing makes the agent look for it: its

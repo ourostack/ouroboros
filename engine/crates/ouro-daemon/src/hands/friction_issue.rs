@@ -32,7 +32,7 @@ pub(super) fn product<'a>(component: &'a str, builtins: &[String]) -> &'a str {
         "daemon" | "doctor" | "now_board" | "now-board" | "sense-host"
         // These tools wrap the base toolset or are attached only on a particular machine.
         | super::chat_history::NAME | "read_chat" | "rest"
-        | "subagent_spawn" | "subagent_wait" | "subagent_cancel"
+        | "first_look" | "subagent_spawn" | "subagent_wait" | "subagent_cancel"
     ) || name.starts_with("sense:")
         || builtins.iter().any(|tool| tool == name)
     {

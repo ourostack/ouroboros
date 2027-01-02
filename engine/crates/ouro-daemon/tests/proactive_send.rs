@@ -1676,6 +1676,100 @@ fn busy_peer_send_message_reports_waiting_and_only_records_a_real_receipt() {
 #[derive(Default)]
 struct Busy(Mutex<Vec<String>>);
 
+#[test]
+fn a_handed_busy_peer_line_records_one_delivery_or_one_truthful_notice() {
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Default)]
+    struct Peer {
+        ready: AtomicBool,
+        messages: Outbox,
+        attempts: Mutex<Vec<String>>,
+    }
+    impl SenseHandler for Peer {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            if p.idempotency_key.starts_with("out:") {
+                return self.messages.outbound(p);
+            }
+            self.attempts
+                .lock()
+                .unwrap()
+                .push(p.idempotency_key.clone());
+            if self.ready.load(Ordering::SeqCst) {
+                self.messages.outbound(p)
+            } else {
+                Err(RpcError {
+                    code: code::RETRYABLE,
+                    message: "peer is busy".into(),
+                    data: Some(json!({
+                        "verdict":"refused","peer_code":code::BACKPRESSURE,"whole_message":true
+                    })),
+                })
+            }
+        }
+    }
+
+    for accept in [true, false] {
+        let (world, clock) = World::at_send_time();
+        let host = world.daemon.sense_host().unwrap();
+        let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+        let peer = Arc::new(Peer::default());
+        let plugin = connect(&host, "a2a", &token, peer.clone());
+        plugin.send_inbound(&peer_inbound("ask", HOLD)).unwrap();
+        world.model.wait_until_held();
+        let text = "The van comes at noon.";
+        let result = world.send_message_via("cli:dispatch", "a2a", PEER, text);
+        let receipt: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(receipt["handed"], true, "{receipt}");
+        world.model.release();
+        assert!(host.wait_idle(WAIT));
+        let wait = crate::patience::until_some("the handed send to wait for its peer", || {
+            host.store().peer_waits().unwrap().into_iter().next()
+        });
+        assert_eq!(wait.from_session.as_deref(), Some("cli:dispatch"));
+        assert!(world.records(&format!("a2a:{PEER}")).is_empty());
+        let before = world.model.requests.lock().unwrap().len();
+        peer.ready.store(accept, Ordering::SeqCst);
+        clock.advance(if accept {
+            10_000
+        } else {
+            wait.until_ms - clock.now_ms()
+        });
+        host.sweep_stuck_outbound();
+        host.poll_outage_replays();
+        assert!(host.wait_idle(WAIT));
+        let records = world.records(&format!("a2a:{PEER}"));
+        if accept {
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert!(records[0].contains("from cli:dispatch") && records[0].ends_with(text));
+            assert_eq!(peer.attempts.lock().unwrap().len(), 2);
+            assert_eq!(
+                peer.messages
+                    .sent()
+                    .iter()
+                    .filter(|(_, t)| t.starts_with(text))
+                    .count(),
+                1
+            );
+        } else {
+            assert!(records.is_empty());
+            assert_eq!(peer.attempts.lock().unwrap().len(), 1);
+            let tasks = host.store().list_scheduled_tasks().unwrap();
+            assert_eq!(tasks.len(), 1, "{tasks:?}");
+            assert!(tasks[0].prompt.contains("was not delivered"));
+            assert!(!tasks[0].prompt.contains("may have arrived"));
+            assert!(tasks[0].prompt.contains("session `cli:dispatch`"));
+        }
+        assert_eq!(
+            world.model.requests.lock().unwrap().len(),
+            before,
+            "no second omission wake"
+        );
+        plugin.shutdown();
+        host.shutdown();
+    }
+}
+
 impl SenseHandler for Busy {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         self.0.lock().unwrap().push(p.idempotency_key.clone());

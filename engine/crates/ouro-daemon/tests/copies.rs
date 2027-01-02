@@ -14702,6 +14702,7 @@ mod phone {
         for part in ["Nora and Omar share this number", "this call is for Omar"] {
             assert!(purpose.contains(part), "{part} in {purpose}");
         }
+        assert_eq!(rung[0]["shared"], true, "{}", rung[0]);
     }
 
     #[test]

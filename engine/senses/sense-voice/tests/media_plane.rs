@@ -4054,6 +4054,21 @@ fn nothing_reached_the_host(sense: &VoiceSense) {
 }
 
 #[test]
+fn the_model_is_told_to_keep_a_voicemail_several_people_hear_short() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let asked = json!({"to": "+15550142", "purpose": "to book dinner", "opening": OPENING,
+        "follow": true, "shared": true});
+    let (_callee, _) = they_pick_up_when_asked(&host, &sense, asked);
+    assert!(wait_until(WAIT, || !cloud
+        .frames_of("session.update")
+        .is_empty()));
+    let sessions = cloud.frames_of("session.update");
+    let brief = sessions[0]["session"]["instructions"].as_str().unwrap();
+    assert!(brief.contains("not a word about why you rang"), "{brief}");
+    assert!(!brief.contains("A voicemail says only"), "{brief}");
+}
+
+#[test]
 fn after_the_opening_the_model_answers_by_itself() {
     let (cloud, host, sense, _audio) = a_line_that_talks();
     let mut callee = the_model_holds_the_call(&cloud, &host, &sense);
@@ -4675,7 +4690,8 @@ fn a_call_nobody_follows_or_a_voice_that_may_not_talk_is_the_agents_turn_by_turn
         let hello = host.handshakes.lock().unwrap().recv_timeout(WAIT).unwrap();
         let can = hello.capabilities.actions.contains(&"voice_follow".into());
         assert_eq!(can, talks);
-        let mut asked = json!({"to": "+15550142", "purpose": "to book dinner", "opening": OPENING});
+        let mut asked = json!({"to": "+15550142", "purpose": "to book dinner", "opening": OPENING,
+            "shared": true});
         if follow {
             asked["follow"] = json!(true);
         }
@@ -4683,7 +4699,9 @@ fn a_call_nobody_follows_or_a_voice_that_may_not_talk_is_the_agents_turn_by_turn
         assert_eq!(placed.get("talks"), None);
         hears_it_out(&mut callee, "open:CA-OUT1");
         cloud.they_say("yes", "Yes, at eight.");
-        assert_eq!(texts(&host).1[1], "Yes, at eight.");
+        let (_, heard) = texts(&host);
+        assert!(heard[0].contains("A voicemail says only"), "{heard:?}");
+        assert_eq!(heard[1], "Yes, at eight.");
         // The agent hears of words nobody could write down, and speaks for itself.
         cloud.starts_talking("mumble");
         cloud.stops_talking("mumble");

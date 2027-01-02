@@ -3,7 +3,7 @@
 use crate::Daemon;
 use ouro_core::CancelToken;
 pub(crate) use ouro_core::telemetry::PreparationPhase as Phase;
-use ouro_core::telemetry::{Level, NotesRead, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{EvidenceParts, Level, NotesRead, TelemetryEvent, TelemetrySink};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ pub(crate) struct Preparation<'a> {
     since: Instant,
     elapsed: BTreeMap<&'static str, u64>,
     notes_read: NotesRead,
+    evidence_parts: EvidenceParts,
     finished: bool,
     discarded: bool,
 }
@@ -57,6 +58,7 @@ impl<'a> Preparation<'a> {
             since: now,
             elapsed,
             notes_read: NotesRead::default(),
+            evidence_parts: EvidenceParts::default(),
             finished: false,
             discarded: false,
         }
@@ -73,6 +75,11 @@ impl<'a> Preparation<'a> {
     /// For the read of the other copies' notes to say where its time went.
     pub(crate) fn notes_read(&mut self) -> &mut NotesRead {
         &mut self.notes_read
+    }
+
+    /// For what the turn is told of who wrote to say where its time went.
+    pub(crate) fn evidence_parts(&mut self) -> &mut EvidenceParts {
+        &mut self.evidence_parts
     }
 
     pub(crate) fn finish(mut self) {
@@ -101,6 +108,9 @@ impl Drop for Preparation<'_> {
         .attr("phases_ms", serde_json::json!(self.elapsed));
         if self.notes_read != NotesRead::default() {
             event = event.attr("notes_read", serde_json::json!(self.notes_read));
+        }
+        if self.evidence_parts != EvidenceParts::default() {
+            event = event.attr("evidence_parts", serde_json::json!(self.evidence_parts));
         }
         self.daemon.sink.emit(event.in_turn());
     }

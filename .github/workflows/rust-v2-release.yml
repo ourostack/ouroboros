@@ -539,6 +539,9 @@ jobs:
           # Without it, no database is safe to open on this build, and nothing would say so (#5030).
           test "$(LC_ALL=C grep -aoE $'\x1eouro-v2-schema:[0-9]{10}\x1e' "$BIN" | wc -l)" -eq 1
           "./$BIN" help --json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
+          # As `ahead` runs it, which is only once the change has landed, so what it needs to start has to show here
+          # (ourostack/.github#922).
+          [ "$TARGET" != aarch64-unknown-linux-gnu ] || env -i HOME="$RUNNER_TEMP/bare-home" "./$BIN" --version --json > /dev/null
 
       - name: Verify unattended Windows startup
         if: matrix.target == 'x86_64-pc-windows-msvc' && !inputs.binary_verification_only
@@ -925,7 +928,9 @@ jobs:
     needs: build-macos
     if: ${{ !cancelled() && needs.build-macos.result == 'success' && needs.build-macos.outputs.commit && !inputs.binary_verification_only }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # The most GitHub gives a job. It waits below while the commit's other builds stand in line for machines, and that line can be
+    # longer than an hour. The wait itself ends when one fails or gets stuck, or when a newer release has the commit.
+    timeout-minutes: 360
     permissions:
       contents: write
       id-token: write
@@ -933,10 +938,7 @@ jobs:
       actions: read
     env:
       GH_TOKEN: ${{ github.token }}
-      COMMIT: ${{ needs.build-macos.outputs.commit }}
-      ITS_RUN: ${{ needs.build-macos.outputs.run }}
       VERSION: ${{ needs.build-macos.outputs.version }}
-      PUBLISH: ${{ needs.build-macos.outputs.publish }}
     steps:
       - name: Checkout with every tag, without old file contents
         uses: actions/checkout@v6
@@ -946,9 +948,21 @@ jobs:
           filter: blob:none
 
       - name: Wait for its Linux and Windows builds
-        run: python3 engine/tools/release_mac.py wait --run "$ITS_RUN"
+        env:
+          ITS_COMMIT: ${{ needs.build-macos.outputs.commit }}
+          ITS_RUN: ${{ needs.build-macos.outputs.run }}
+          TO_PUBLISH: ${{ needs.build-macos.outputs.publish }}
+        run: |
+          LOOK=()
+          if [ "$TO_PUBLISH" = true ]; then LOOK=(--commit "$ITS_COMMIT"); fi
+          python3 engine/tools/release_mac.py wait --run "$ITS_RUN" "${LOOK[@]}" | tee "$RUNNER_TEMP/wait.txt"
+          # Without these, every step below is skipped: a release has this commit already.
+          if grep -qx 'released=' "$RUNNER_TEMP/wait.txt"; then
+            printf '%s\n' "COMMIT=$ITS_COMMIT" "PUBLISH=$TO_PUBLISH" >> "$GITHUB_ENV"
+          fi
 
       - name: Download its Linux and Windows archives
+        if: env.COMMIT
         uses: actions/download-artifact@v8
         with:
           run-id: ${{ needs.build-macos.outputs.run }}
@@ -958,6 +972,7 @@ jobs:
           merge-multiple: true
 
       - name: Download its Mac archives
+        if: env.COMMIT
         uses: actions/download-artifact@v8
         with:
           name: mac-${{ needs.build-macos.outputs.commit }}
@@ -1105,7 +1120,7 @@ jobs:
           # The one this machine can run, which was built by the queue's own run of this very commit.
           BIN="$RUNNER_TEMP/ahead/aarch64-unknown-linux-gnu/ouro-v2"
           chmod +x "$BIN"
-          env -i "$BIN" --version --json | jq -e --arg tag "$VERSION" --arg commit "$COMMIT" --arg main "$(git rev-parse refs/remotes/origin/main)" \
+          env -i HOME="$RUNNER_TEMP/bare-home" "$BIN" --version --json | jq -e --arg tag "$VERSION" --arg commit "$COMMIT" --arg main "$(git rev-parse refs/remotes/origin/main)" \
             '.data | if .version == $tag and .commit == $commit and .main == $main and .on_main == true
                      then . else error("release identity or main ancestry mismatch: \(.)") end'
 

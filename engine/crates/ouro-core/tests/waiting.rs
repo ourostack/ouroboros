@@ -104,6 +104,7 @@ fn ari(streams: bool) -> Waiting {
         wrote: false,
         word_within: None,
         word_late: None,
+        lets_go_after: None,
     }
 }
 
@@ -642,6 +643,12 @@ enum Answer {
     Fails(ModelError),
     /// Begins to say it, and is blocked once they have sent another message.
     BlockedAsTheyWrite(Vec<ModelEvent>),
+    /// Does, once the turn has long gone on with the word.
+    AWhileLater(Box<Answer>),
+    /// Begins to say it, then hangs while they write.
+    HangsOnceBegun(Vec<ModelEvent>),
+    /// Hangs, and an answer goes out beside the turn meanwhile.
+    HangsAsTheyAreAnswered,
     /// Somebody stops the turn.
     IsStopped,
     /// Panics while the turn reads it, and leaves what it was asked under.
@@ -654,8 +661,9 @@ enum Answer {
     OnceStepsBegan(usize, Box<Answer>),
 }
 use Answer::{
-    BlockedAsTheyWrite, Fails, IsStopped, OnceAsked, OnceStepsBegan, OnceWordBegan, Panics, Says,
-    SaysAsTheyWrite, SaysSlowly, Silence, TakenAsTheyWrite, ThinksAsTheyWrite,
+    AWhileLater, BlockedAsTheyWrite, Fails, HangsAsTheyAreAnswered, HangsOnceBegun, IsStopped,
+    OnceAsked, OnceStepsBegan, OnceWordBegan, Panics, Says, SaysAsTheyWrite, SaysSlowly, Silence,
+    TakenAsTheyWrite, ThinksAsTheyWrite,
 };
 
 /// A model on real time, which answers the request for a first word apart from the turn's others.
@@ -727,6 +735,26 @@ impl Thinker {
                     Err(blocked_for_now())
                 });
                 return Ok(Box::new(events.into_iter().map(Ok).chain(blocked)));
+            }
+            AWhileLater(then) => {
+                std::thread::sleep(SLOW);
+                return self.answer(*then, asked, req, token);
+            }
+            HangsOnceBegun(mut events) => {
+                events.retain(|event| !matches!(event, ModelEvent::Stop(_)));
+                let token = token.clone();
+                let hangs = std::iter::once_with(move || {
+                    token.steer_said("and this", Vec::new(), BEGAN);
+                    crate::patience::until("the hung request let go", || token.is_cancelled());
+                    Err(ModelError::Cancelled)
+                });
+                return Ok(Box::new(events.into_iter().map(Ok).chain(hangs)));
+            }
+            HangsAsTheyAreAnswered => {
+                token.steer_note("sent beside you: At 4.", None, false);
+                token.asks_again();
+                assert!(token.is_cancelled(), "it waited for a stuck request");
+                return Err(ModelError::Cancelled);
             }
             IsStopped => {
                 self.turn.cancel();
@@ -808,7 +836,7 @@ impl ModelExecutor for Thinker {
                 out: &[],
                 beside_answer: false,
             });
-            teller.answered("first/big", AnsweredBy::BackupText);
+            teller.answered("first/big", AnsweredBy::BackupText, "second/small");
         }
         let answers = if asked { &self.words } else { &self.steps };
         let answer = answers.lock().unwrap().pop_front();
@@ -905,6 +933,8 @@ struct Ran {
     credited: Vec<&'static str>,
     /// What its records say of each request for a word.
     requested: Vec<TelemetryEvent>,
+    /// How many requests in a row had hung by then, each time one was let go for that.
+    hung: Vec<u64>,
 }
 
 /// Runs a turn whose first word is due after `within`.
@@ -946,6 +976,7 @@ fn speak_bringing(
     steps: Vec<Answer>,
 ) -> Ran {
     let streams = waiting.streams;
+    let handed_over = waiting.sense == "imessage";
     let model = Thinker {
         words: Mutex::new(words.into()),
         steps: Mutex::new(steps.into()),
@@ -997,10 +1028,13 @@ fn speak_bringing(
     });
     let (mut history, mut shown) = (Vec::new(), String::new());
     let go = Message::user_text("When is my train?");
-    let out = if streams {
+    // A host hands every chat's text over as it is written, also where nobody sees it so.
+    let out = if streams || handed_over {
         run_turn_streaming(&deps, &cfg, &mut history, go, &mut |text| {
-            tools.they_get(text);
-            shown += text;
+            if streams {
+                tools.they_get(text);
+                shown += text;
+            }
         })
     } else {
         run_turn(&deps, &cfg, &mut history, go)
@@ -1026,8 +1060,10 @@ fn speak_bringing(
         of_this_turn.collect()
     };
     let requested = events.iter().filter(|e| e.name == "word_request");
+    let hung = (events.iter()).filter(|e| e.name == "hung_request_let_go");
     Ran {
         requested: requested.cloned().collect(),
+        hung: hung.filter_map(|e| e.attrs["times"].as_u64()).collect(),
         told: of("first_word_")
             .into_iter()
             .map(|(name, _)| name)
@@ -1589,6 +1625,108 @@ fn a_promised_answer_they_wrote_over_is_sent_once_it_still_goes() {
             assert_eq!(ran.answered, [WORD, STEP, STEP]);
         }
     }
+}
+
+/// Let go as soon as it may be.
+fn stuck(waiting: Waiting) -> Waiting {
+    Waiting {
+        lets_go_after: Some(Duration::from_millis(5)),
+        ..waiting
+    }
+}
+
+#[test]
+fn a_hung_request_is_let_go_once_there_is_something_to_read() {
+    let group = || Waiting {
+        who: None,
+        ..ari(false)
+    };
+    for waiting in [ari(false), ari(true), group()] {
+        for turn in [CancelToken::new, news_for_who_waits] {
+            // The one asked next hangs too.
+            let hangs = || ThinksAsTheyWrite(Box::new(Silence));
+            let steps = vec![hangs(), hangs(), Says(says("At 4."))];
+            let ran = speak_on(turn(), stuck(waiting.clone()), LATER, vec![], steps);
+            assert!(ran.history.last().unwrap().text().starts_with("At 4."));
+            let said = format!("{:?}", ran.history);
+            assert_eq!(said.matches("and this").count(), 2);
+        }
+    }
+}
+
+#[test]
+fn a_hung_request_beside_a_word_is_let_go_too() {
+    for (streams, end) in chats() {
+        let word = Says(words_with_more(streams).remove(0));
+        let hangs = ThinksAsTheyWrite(Box::new(Silence));
+        let hangs = OnceWordBegan(Box::new(AWhileLater(Box::new(hangs))));
+        let mut steps = vec![hangs, Says(tells(streams))];
+        steps.extend(end);
+        let ran = speak(stuck(ari(streams)), SOON, vec![word], steps);
+        let out = ["Checking the timetable.", "The code is 4711."];
+        assert_eq!(reached(&ran), out);
+    }
+}
+
+/// A provider can fall silent in the middle of an answer or of a call, before they see any of it.
+#[test]
+fn a_request_that_hangs_once_begun_before_they_see_any_of_it_is_let_go() {
+    let half = || says("The code is");
+    // A word is due there some day, so the request has a thread of its own, or never.
+    for who in [Some("Ari".to_string()), None] {
+        for (streams, sense, begun) in [
+            (false, "teams", half()),
+            (false, "imessage", half()),
+            (false, "imessage", tells(false)),
+            (true, "teams", tells(false)),
+        ] {
+            let waiting = Waiting {
+                who: who.clone(),
+                sense: sense.into(),
+                ..stuck(ari(streams))
+            };
+            let steps = vec![HangsOnceBegun(begun), Says(says("At 4."))];
+            let ran = speak(waiting, LATER, vec![], steps);
+            assert!(ran.history.last().unwrap().text().starts_with("At 4."));
+            assert!(!format!("{:?}", ran.history).contains("The code is"));
+            let out: &[&str] = if streams { &["At 4."] } else { &[] };
+            assert_eq!(reached(&ran), out);
+        }
+    }
+}
+
+/// Else a model that is only slow would never get to its answer while they keep writing.
+#[test]
+fn each_hung_request_in_a_row_gets_longer_whatever_words_they_got_meanwhile() {
+    let hangs = || {
+        let hangs = ThinksAsTheyWrite(Box::new(Silence));
+        OnceWordBegan(Box::new(AWhileLater(Box::new(hangs))))
+    };
+    let word = || Says(words_with_more(false).remove(0));
+    let steps = vec![hangs(), hangs(), Says(tells(false)), Says(rest())];
+    let words = vec![word(), word(), word()];
+    let ran = speak(stuck(ari(false)), SOON, words, steps);
+    assert_eq!(ran.hung, [1, 2]);
+}
+
+#[test]
+fn a_silent_request_goes_on_while_there_is_nothing_to_read() {
+    let steps = vec![SaysSlowly(SOON, says("At 4."))];
+    let ran = speak(stuck(ari(false)), LATER, vec![], steps);
+    assert_eq!(ran.answered, [STEP]);
+}
+
+/// However long it may be silent: what it would say was written without knowing of that answer.
+#[test]
+fn a_request_is_asked_again_at_once_when_they_were_answered_beside_it() {
+    let waiting = Waiting {
+        lets_go_after: Some(LATER),
+        ..ari(false)
+    };
+    let steps = vec![HangsAsTheyAreAnswered, Says(rest())];
+    let ran = speak(waiting, LATER, vec![], steps);
+    assert_eq!(reached(&ran), Vec::<String>::new());
+    assert!(format!("{:?}", ran.history).contains("sent beside you"));
 }
 
 /// What reached them, in order.
@@ -2887,8 +3025,13 @@ impl OnBackup for Ended {
         None
     }
 
-    fn answered(&self, _: &str, _: AnsweredBy) {
+    fn answered(&self, _: &str, _: AnsweredBy, _: &str) {
         self.1.lock().unwrap().push("answered");
+    }
+
+    fn step_made_by(&self, backup: Option<&str>) {
+        assert_eq!(backup, Some("second/small"));
+        self.1.lock().unwrap().push("made");
     }
 
     fn answer_ended(&self, reached: Reached) {
@@ -3062,20 +3205,29 @@ fn a_first_word_says_whether_it_reached_them() {
 }
 
 /// The request a word is asked for beside may end first. Its backup gets credit only for what the
-/// turn takes from it, after the word, and the word gets none: the answer may hold the mention.
+/// turn takes from it, after the word, and the word gets none: the answer may hold the mention. The
+/// tools the word calls still learn which backup made it.
 #[test]
 fn a_backup_gets_credit_for_an_answer_once_the_turn_takes_it() {
     for streams in [false, true] {
         let more = Says(words_with_more(streams).remove(0));
         let late = || OnceWordBegan(Box::new(Says(says("At 4."))));
         let ran = speak(ari(streams), SOON, vec![more], vec![late()]);
-        let taken = ["told", "told beside", "ended", "answered", "ended"];
-        assert_eq!(ran.credited[..5], taken);
-        assert!(!ran.credited[5..].contains(&"answered"));
+        let taken = ["told", "told beside", "made", "ended", "answered", "ended"];
+        assert_eq!(ran.credited[..6], taken);
+        assert!(!ran.credited[6..].contains(&"answered"));
 
         let whole = Says(says("At 4."));
         let ran = speak(ari(streams), SOON, vec![whole], vec![late(), Says(rest())]);
-        let asked_anew = ["told", "told beside", "ended", "told", "answered", "ended"];
+        let asked_anew = [
+            "told",
+            "told beside",
+            "made",
+            "ended",
+            "told",
+            "answered",
+            "ended",
+        ];
         assert_eq!(ran.credited, asked_anew);
     }
 }

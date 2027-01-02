@@ -1,0 +1,1 @@
+Doctor no longer asks for another answer while a recovery turn is working on the message, treats a message read together with another as settled only when its reader is settled, and counts delivered replies from later tries. A recovery that stalls or waits for a sign-in still needs attention, and an undelivered retry is not an answer.

@@ -101,16 +101,25 @@ const MORE_COMES: &str = "the rest of their answer is coming";
 /// Names a response asked for here, in the error that refuses it.
 const ASKED: &str = "talk-response";
 
+const VOICEMAIL: &str = "If you get voicemail, nobody is there to talk to, so once the tone has gone say the whole message in one go: that same first sentence, then exactly what you're asking of them, with the details below they need to act on it, then the number to ring back, said slowly, if you're given one below (the one you rang is theirs). They know only what they hear in it. Then say goodbye and hang up. The message is the thing itself: never announce that you're leaving one, or that you'll hang up.";
+/// For a number several people have. Words to fill in, and in place of [`VOICEMAIL`]: on trials a
+/// model that was told both, or only what to leave out, still said what the call was about.
+const SHARED_VOICEMAIL: &str = "If you get voicemail, more than one person hears it. So once the tone has gone say just this, filled in, and not a word about why you rang: \"Hi, I'm [their name]'s digital assistant, with a message for [who it's for]. Please ring back on [the number, said slowly]. Thank you, goodbye.\" Leave out a name or number you aren't given below (the number you rang is theirs). Then hang up.";
+
+const SHARED_VOICEMAIL_NOW: &str =
+    "say just the words you were given for it now, and nothing of why you rang.";
+
 /// What the model is told for the whole call. Kept as short as the one that worked on trial calls.
-fn brief(agent_id: &str, to: &str, opening: &str, purpose: Option<&str>) -> String {
+fn brief(agent_id: &str, to: &str, opening: &str, purpose: Option<&str>, shared: bool) -> String {
     let name = name_of(agent_id);
+    let voicemail = if shared { SHARED_VOICEMAIL } else { VOICEMAIL };
     let purpose = purpose.unwrap_or("what you said when they picked up");
     format!(
         "You are {name}, an AI assistant, on the phone with whoever answered {to}. You rang them for the person you work for. You have already said: \"{opening}\"\n\
          Talk like a polite, relaxed person on the phone: one short sentence at a time, then let them talk. Never list things. Don't repeat what you've said to somebody who heard it.\n\
          People pause while they answer, and you hear each pause as if they'd finished. If they ask you something, answer it. But after you've asked something, \"no problem\", \"sure\" or \"let me see\" means they're looking it up now, and an answer to only part of what you asked, or a sentence that breaks off, means the rest is coming. Each of those times call stay_quiet: no next question, and nothing you've already asked. Talk again once they've answered all of it or you're told they've gone quiet, and then ask only for what's still missing.\n\
          Whoever comes on after a recording, or takes over from somebody else, heard none of it. So the first thing you say to each new person starts with \"Hi, I'm a digital assistant,\" or, once you've said or been told below who you work for, \"Hi, I'm [their name]'s digital assistant,\" and then asks one thing. Unless you're told so, the person you rang to talk to isn't who you work for. Somebody who only put you on hold and came back isn't new.\n\
-         If you get voicemail, nobody is there to talk to, so once the tone has gone say the whole message in one go: that same first sentence, then exactly what you're asking of them, with the details below they need to act on it, then the number to ring back, said slowly, if you're given one below (the one you rang is theirs). They know only what they hear in it. Then say goodbye and hang up. The message is the thing itself: never announce that you're leaving one, or that you'll hang up.\n\
+         {voicemail}\n\
          WHY YOU RANG, WHAT YOU KNOW AND WHAT YOU MAY AGREE TO: {purpose}\n\
          That is all you know, plus whatever ask tells you, which always wins over what's written above. Never guess a fact, a name, a number or a preference.\n\
          If they ask for something you don't need to give, just say so politely and get back to what you rang for. If the call can't go on without something you don't have, or they offer something you may not agree to by yourself, say \"One moment, let me check.\" and call ask. When the answer comes back, act on it.\n\
@@ -398,6 +407,8 @@ pub(crate) struct Talk {
     leaving: Option<Leaving>,
     /// The agent is saying its own last words and hanging up. The model says nothing till then.
     last_words: bool,
+    /// Several people have the number, so a voicemail there says only who is to ring back.
+    shared: bool,
     /// The model has heard that it was leaving without a word.
     wordless: bool,
     /// Who ended the call, and how long it had lasted.
@@ -410,13 +421,15 @@ impl Talk {
         to: &str,
         opening: &str,
         purpose: Option<String>,
+        shared: bool,
         key: Option<String>,
         now: Instant,
     ) -> Self {
         Self {
             key,
             caller: None,
-            brief: brief(agent_id, to, opening, purpose.as_deref()),
+            brief: brief(agent_id, to, opening, purpose.as_deref(), shared),
+            shared,
             opening: opening.into(),
             let_in: true,
             opened: None,
@@ -460,7 +473,7 @@ impl Talk {
             caller: Some(caller.into()),
             brief: callers_brief(agent_id, opening),
             let_in: false,
-            ..Self::new(agent_id, caller, opening, None, None, now)
+            ..Self::new(agent_id, caller, opening, None, false, None, now)
         }
     }
 
@@ -827,7 +840,14 @@ impl Talk {
                         "The line is still open, and they haven't heard goodbye. Say it now, and then call hang_up."
                     }
                     _ => {
-                        "The line is still open: you've said nothing since they last spoke. If this is voicemail, they have no message from you yet, so say it all now: what you're asking of them, and the number to ring back. If it's a person, say something before you go: what came of what they asked, if they haven't heard it, and goodbye. Then call hang_up. Only if they've heard goodbye from you before, call it again without a word."
+                        let voicemail = if self.shared {
+                            SHARED_VOICEMAIL_NOW
+                        } else {
+                            "they have no message from you yet, so say it all now: what you're asking of them, and the number to ring back."
+                        };
+                        &format!(
+                            "The line is still open: you've said nothing since they last spoke. If this is voicemail, {voicemail} If it's a person, say something before you go: what came of what they asked, if they haven't heard it, and goodbye. Then call hang_up. Only if they've heard goodbye from you before, call it again without a word."
+                        )
                     }
                 };
                 self.output(call, why);
@@ -1540,6 +1560,11 @@ impl Talk {
             .iter()
             .filter(|o| !o.maybe && !o.held && o.is_unsaid());
         let unsaid = what_of(unsaid.filter(|_| self.caller.is_some()));
+        let voicemail = if self.shared {
+            SHARED_VOICEMAIL_NOW
+        } else {
+            "say the whole message now: what you're asking of them, and the number to ring back."
+        };
         let note = match self.talking {
             _ if !unsaid.is_empty() => format!(
                 "They haven't heard {unsaid}. Tell them now. Only if they've heard it already, call stay_quiet."
@@ -1548,7 +1573,7 @@ impl Talk {
                 "There has been sound on the line for {silent} seconds without a pause, so it may be hold music, a recording or noise rather than somebody talking to you. If you're on hold, call stay_quiet. If not, say what you'd say now, or ask if they can hear you."
             ),
             None => format!(
-                "They've said nothing for {silent} seconds. If they're looking something up, or asked you to wait, call stay_quiet. If they've answered part of what you asked, ask for the rest. If you're waiting for an answer, ask if they're there. If this is voicemail, say the whole message now: what you're asking of them, and the number to ring back."
+                "They've said nothing for {silent} seconds. If they're looking something up, or asked you to wait, call stay_quiet. If they've answered part of what you asked, ask for the rest. If you're waiting for an answer, ask if they're there. If this is voicemail, {voicemail}"
             ),
         };
         self.end_hush();
@@ -1559,7 +1584,16 @@ impl Talk {
 
 /// The session of a call to nobody, to see whether the model takes one like it.
 pub(crate) fn trial_session() -> Value {
-    Talk::new("assistant", "a number", "Hi!", None, None, Instant::now()).session()
+    Talk::new(
+        "assistant",
+        "a number",
+        "Hi!",
+        None,
+        false,
+        None,
+        Instant::now(),
+    )
+    .session()
 }
 
 /// The reply id of the model's own response `response`.
@@ -1621,7 +1655,15 @@ mod tests {
     fn talking() -> (Talk, Instant) {
         let now = Instant::now();
         let why = Some("to book a table".to_string());
-        let mut talk = Talk::new("night-desk", "+15550142", "Hi!", why, Some("k".into()), now);
+        let mut talk = Talk::new(
+            "night-desk",
+            "+15550142",
+            "Hi!",
+            why,
+            false,
+            Some("k".into()),
+            now,
+        );
         talk.connected(now);
         talk.opens();
         talk.opened(true, now);
@@ -1770,6 +1812,36 @@ mod tests {
     }
 
     #[test]
+    fn a_voicemail_several_people_hear_is_never_to_say_why_the_agent_rang() {
+        let says_it_all = |shared: bool| {
+            let now = Instant::now();
+            let why = Some("the results are in".to_string());
+            let mut talk = Talk::new("night-desk", "+15550142", "Hi!", why, shared, None, now);
+            talk.connected(now);
+            talk.opens();
+            talk.opened(true, now);
+            let _ = all(&mut talk, now);
+            let brief = talk.session()["instructions"].to_string();
+            assert!(brief.contains("the results are in"), "{brief}");
+            calls(&mut talk, "hang_up", "{}", now);
+            let (left, answers) = told(&mut talk, now);
+            assert!(answers && left.contains("still open"), "{left}");
+            let (quiet, _) = told(&mut talk, now + 60 * SECOND);
+            assert!(quiet.contains("said nothing for 60"), "{quiet}");
+            [
+                brief.contains("the whole message in one go"),
+                !brief.contains("not a word about why you rang"),
+                left.contains("say it all now"),
+                !left.contains("nothing of why you rang"),
+                quiet.contains("the whole message now"),
+                !quiet.contains("nothing of why you rang"),
+            ]
+        };
+        assert_eq!(says_it_all(false), [true; 6]);
+        assert_eq!(says_it_all(true), [false; 6]);
+    }
+
+    #[test]
     fn leaving_without_a_word_is_the_models_choice_once_it_has_heard_so() {
         // Voicemail, where all they have is the opening.
         let (mut talk, now) = talking();
@@ -1873,7 +1945,7 @@ mod tests {
     fn what_they_began_over_the_opening_is_answered_when_they_stop() {
         let now = Instant::now();
         let start = || {
-            let mut talk = Talk::new("night-desk", "+15550142", "Hi!", None, None, now);
+            let mut talk = Talk::new("night-desk", "+15550142", "Hi!", None, false, None, now);
             talk.connected(now);
             talk.opens();
             talk.they_start("yes", 0, now);
@@ -1898,7 +1970,7 @@ mod tests {
     #[test]
     fn a_new_session_hears_whether_the_model_answers_by_itself() {
         let now = Instant::now();
-        let mut talk = Talk::new("night-desk", "+15550142", "Hi!", None, None, now);
+        let mut talk = Talk::new("night-desk", "+15550142", "Hi!", None, false, None, now);
         talk.opens();
         for opened in [false, true] {
             if opened {
@@ -1914,7 +1986,7 @@ mod tests {
     #[test]
     fn a_new_session_knows_what_they_did_not_hear() {
         let now = Instant::now();
-        let mut talk = Talk::new("night-desk", "+15550142", "Hi!", None, None, now);
+        let mut talk = Talk::new("night-desk", "+15550142", "Hi!", None, false, None, now);
         talk.opens();
         talk.opened(false, now);
         for _ in 0..2 {

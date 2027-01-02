@@ -1,0 +1,1 @@
+A line handed to another agent's busy chat now waits and retries under its original message key when that agent refuses it as busy. Reminders stay waiting until the send settles, including across a restart. If delivery ultimately fails, the existing private delivery notice tells the agent what happened once, without a second, contradictory handed-line notice.

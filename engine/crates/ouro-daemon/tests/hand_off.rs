@@ -1193,13 +1193,10 @@ impl World {
 
     /// Lets the scheduler run until the asker is told the job is done.
     fn resumes(&self) -> Vec<String> {
-        for _ in 0..200 {
+        crate::patience::eventually(|| {
             self.settle();
-            if !self.sent().is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+            !self.sent().is_empty()
+        });
         let sent = self.sent();
         assert_eq!(sent.len(), 1, "{sent:#?}");
         assert!(sent[0].contains("Merged."), "{sent:#?}");
@@ -1310,6 +1307,118 @@ fn a_job_hears_that_the_watch_it_waits_for_died() {
     w.waits(&id, 20);
     std::fs::write(dir.path().join("go"), "").unwrap();
     w.resumes();
+}
+
+/// The one watch there is, by its id.
+#[cfg(unix)]
+fn only_watch(w: &World) -> (String, ouro_arc::JobMonitor) {
+    let mut watches = w.arc().list(ouro_arc::KIND_JOB_MONITORS).unwrap();
+    assert_eq!(watches.len(), 1, "{watches:#?}");
+    let watch = watches.remove(0);
+    (watch.id, serde_json::from_value(watch.body).unwrap())
+}
+
+/// A job that watches the script `watch.sh` in `dir`, whose command ends with 143. Told that it can
+/// restart the watch it does so, and it is done once it isn't told that, or the script is ready.
+#[cfg(unix)]
+fn restarter(dir: &Path, max_wakes: u32) -> Arc<ScriptedModel> {
+    let watch = json!({
+        "command": format!("cd '{}' && sh watch.sh", dir.display()), "wake_on": "line",
+        "match": "^READY", "max_wakes": max_wakes, "expires_in_minutes": 600,
+    });
+    model(move |prompt, request| {
+        if has_result(request) {
+            return Ok(say("Waiting for CI."));
+        }
+        if !prompt.contains("with code 143") {
+            return Ok(match prompt.contains("READY at last") {
+                true => say("Merged."),
+                false => call("wait", "shell", watch.clone()),
+            });
+        }
+        let told = prompt.split_once("call `tune_watch` with id `");
+        Ok(match told.and_then(|(_, rest)| rest.split_once('`')) {
+            Some((id, _)) => {
+                let input = json!({"id": id, "status": "restart"});
+                call("again", "tune_watch", input)
+            }
+            None => say("Merged."),
+        })
+    })
+}
+
+/// #6185: the watch was already over when the job's turn was told to restart it.
+#[cfg(unix)]
+#[test]
+fn a_job_restarts_its_ended_watch_as_its_wake_says() {
+    for (daemon_restarts, by_sub_agent) in [(false, false), (true, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("watch.sh");
+        std::fs::write(&script, until_go(dir.path(), "exit 143")).unwrap();
+        let mut w = world(restarter(dir.path(), 2));
+        let id = w.hand_off(&comparison()).remove(0);
+        w.waits(&id, 20);
+        let (watch, before) = only_watch(&w);
+        if by_sub_agent {
+            // Its wakes are the job's too.
+            let arc = w.arc();
+            let saved = arc.get_record(KIND_SCHEDULED_TASKS, &watch);
+            let mut task = saved.unwrap().unwrap();
+            task.body["created_by_session"] = json!(format!("scheduled:{id}/sub-1"));
+            arc.cas_update(KIND_SCHEDULED_TASKS, &watch, task.generation, &task.body)
+                .unwrap();
+        }
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        // Given to the job, whose turn hasn't begun.
+        let turns = w.model.requests().len();
+        crate::patience::until("the job is given the wake", || {
+            w.clock.advance(1_000);
+            w.scheduler.tick();
+            w.status(&watch) == "completed"
+        });
+        assert_eq!(w.model.requests().len(), turns);
+        std::fs::write(&script, "echo READY at last; sleep 60").unwrap();
+        if daemon_restarts {
+            w.teams.take().unwrap().close(&w.daemon);
+            (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
+            w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+        }
+        let mut resumed = w.resumes();
+        resumed.dedup();
+        assert_eq!(resumed.len(), 2, "{resumed:#?}");
+        assert!(resumed[0].contains("1 of 2 wakes used"), "{resumed:#?}");
+        let (same, after) = only_watch(&w);
+        assert_eq!(same, watch);
+        assert_ne!(after.job_id, before.job_id);
+        // That it is over again doesn't keep the job.
+        assert_eq!((after.wakes, after.max_wakes, after.done), (2, 2, true));
+        assert_eq!(after.expires_at_ms, before.expires_at_ms);
+
+        // Nor does another session open the job again once it is over.
+        let restart = json!({"id": watch, "status": "restart", "max_wakes": 9});
+        let (text, is_error) = w.tool(Trust::Family, "tune_watch", &restart);
+        assert!(is_error && text.contains("has ended"), "{text}");
+        assert_eq!(w.status(&id), "completed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_is_not_told_to_restart_a_watch_that_used_its_last_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("watch.sh"),
+        until_go(dir.path(), "exit 143"),
+    )
+    .unwrap();
+    let w = world(restarter(dir.path(), 1));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.waits(&id, 20);
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    let resumed = w.resumes();
+    assert_eq!(resumed.len(), 1, "{resumed:#?}");
+    assert!(!resumed[0].contains("`tune_watch`"), "{resumed:#?}");
+    assert!(only_watch(&w).1.done);
 }
 
 #[cfg(unix)]
@@ -6836,6 +6945,25 @@ fn a_look_that_could_not_open_it_says_so() {
     );
 }
 
+/// Told only to change nothing, looks at a shared list never ticked a box, so nobody learned
+/// whether Kit's ticks were kept (#6570).
+#[test]
+fn a_look_tries_what_it_can_put_back_and_asks_if_others_can_open_it_too() {
+    let w = world(looked_at(made_list, |_, _| Ok(say("All there."))));
+    w.hand_off(&packing_list());
+    w.settle();
+    let told = newest_prompt(&looks(&w)[0]);
+    for part in [
+        "Where using it changes only the thing itself, tells nobody and can be put back, such as \
+         a ticked box on a list, do it, see whether it is kept, and put it back at once. If you \
+         can't tell what it would set off, leave it and say so. Change nothing else, write to \
+         nobody,",
+        "everyone it is for can open it on their own phone or computer, not only you on this one",
+    ] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
+}
+
 #[test]
 fn a_look_that_fails_or_takes_too_long_holds_nothing_up_for_good() {
     let w = world(looked_at(made_list, |_, _| {
@@ -6978,4 +7106,170 @@ fn what_a_coding_tool_made_is_looked_at_each_time_it_finishes() {
         "{second}"
     );
     assert_eq!(looks(&kit.w).len(), 2);
+}
+
+/// Makes the packing list in a scheduled task that answers in Nora's chat itself, and sends what
+/// it has read by then. `look` is who uses the list first.
+fn list_made_on_schedule(look: impl Fn() -> Reply + Send + Sync + 'static) -> World {
+    let w = world(model(move |prompt, request| {
+        if prompt.starts_with("Somebody asked for something") {
+            return look();
+        }
+        let results: Vec<String> = (request.messages.iter().flat_map(|m| &m.content))
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        Ok(match results.as_slice() {
+            [] => call(
+                "look",
+                "first_look",
+                json!({"words": TRIP, "open": [LIST], "before": "/tmp/old-list.html"}),
+            ),
+            [read] => call(
+                "send",
+                "send_message",
+                json!({"sense": "teams", "conversation_id": "conv-nora", "in_reply_to": "msg-7", "text": read}),
+            ),
+            _ => say("Told them."),
+        })
+    }));
+    let card = w.root.join("desk/trips/ferry/task.md");
+    std::fs::create_dir_all(card.parent().unwrap()).unwrap();
+    let text = "---\nschema_version: 1\nkind: task\ntrack: trips\nslug: ferry\n\
+                title: SECRET-CARD ferry\nstatus: processing\n---\n\n**Next step:** Ask Kit about the SECRET-CARD ferry packing list.\n";
+    std::fs::write(card, text).unwrap();
+    let (text, is_error) = w.tool(
+        Trust::Family,
+        "schedule_task",
+        &json!({
+            "title": "Ferry list",
+            "prompt": "SECRET-BRIEF: make the ferry packing list, for two.",
+            "in_minutes": 1,
+            "target_sense": "teams",
+            "target_conversation_id": "conv-nora",
+        }),
+    );
+    assert!(!is_error, "{text}");
+    w.clock.advance(2 * MINUTE);
+    w.settle();
+    w
+}
+
+#[test]
+fn a_scheduled_task_reads_what_a_first_look_found_before_it_tells_them() {
+    let w = list_made_on_schedule(|| Ok(say("It is for two, not four.")));
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("It is for two, not four."), "{}", sent[0]);
+
+    let all = w.model.requests();
+    let (looks, own): (Vec<_>, Vec<_>) = all
+        .iter()
+        .partition(|r| newest_prompt(r).starts_with("Somebody asked for something"));
+    let own = format!("{:?}", own[0]);
+    assert!(
+        own.contains("1 idle cards"),
+        "the task sees the board: {own}"
+    );
+    assert!(own.contains("call first_look once it is finished"), "{own}");
+    assert_eq!(looks.len(), 1);
+    let given = format!("{:?}", looks[0]);
+    for part in ["four of us", LIST, "/tmp/old-list.html"] {
+        assert!(given.contains(part), "{part}: {given}");
+    }
+    for hidden in ["idle cards", "SECRET-CARD", "SECRET-BRIEF"] {
+        assert!(!given.contains(hidden), "{hidden}: {given}");
+    }
+    let tools: Vec<&str> = looks[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(tools.contains(&"shell"), "{tools:?}");
+    for kept_back in ["look_up", "send_message", "first_look", "subagent_spawn"] {
+        assert!(!tools.contains(&kept_back), "{kept_back}: {tools:?}");
+    }
+}
+
+#[test]
+fn a_scheduled_task_whose_first_look_fails_hears_that_nobody_used_it() {
+    let w = list_made_on_schedule(|| Err(ModelError::Invalid("the tram site is down".into())));
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(
+        sent[0].contains("Nobody else has used it yet"),
+        "{}",
+        sent[0]
+    );
+}
+
+#[test]
+fn a_first_look_is_offered_only_to_work_that_has_none() {
+    let w = world(looked_at(made_list, |_, _| Ok(say("All there."))));
+    w.hand_off(&packing_list());
+    w.settle();
+    let mut chat = TurnRequest::new("teams:conv-nora", "How long is the ferry?");
+    chat.trust = Trust::Family;
+    chat.transport = Some("teams".into());
+    w.daemon.run_turn_arc(&chat, w.model.clone()).unwrap();
+    for transport in ["teams", "voice_pstn"] {
+        let mut guest = text_from_nora(transport, Trust::Acquaintance, "How long is the ferry?");
+        guest.friend_id = Some("friend-nora".into());
+        w.daemon.run_turn_arc(&guest, w.model.clone()).unwrap();
+    }
+    let requests = w.model.requests();
+    assert!(requests.len() >= 6, "job, look, wake, chats and call");
+    for request in requests {
+        let told = format!("{request:?}");
+        assert!(!told.contains("first_look"), "{told}");
+    }
+    let mut terminal = TurnRequest::new("cli", "How long is the ferry?");
+    terminal.trust = Trust::Family;
+    w.daemon.run_turn_arc(&terminal, w.model.clone()).unwrap();
+    let newest = w.model.requests().pop().unwrap();
+    let tool = newest.tools.iter().find(|t| t.name == "first_look");
+    assert!(tool.is_some_and(|t| !t.defer_loading), "loaded, not hidden");
+}
+
+#[cfg(unix)]
+#[test]
+fn stopping_a_turn_stops_the_first_look_it_waits_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (starting, finished) = (dir.path().join("starting"), dir.path().join("finished"));
+    let command = format!(
+        "touch '{}'; sleep 60; touch '{}'",
+        starting.display(),
+        finished.display()
+    );
+    let w = world(model(move |prompt, _| {
+        Ok(if prompt.starts_with("Somebody asked for something") {
+            call("use", "shell", json!({"command": command}))
+        } else {
+            call("look", "first_look", json!({"words": TRIP, "open": [LIST]}))
+        })
+    }));
+    let cancel = ouro_core::CancelToken::new();
+    let turn = cancel.clone();
+    let stops = std::thread::spawn(move || {
+        let begun = (0..1_500).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            starting.exists()
+        });
+        turn.cancel();
+        begun
+    });
+    let mut req = TurnRequest::new("cli", "Make the ferry packing list.");
+    req.trust = Trust::Family;
+    let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    let ended = w.daemon.run_turn_unjournaled_arc(&req, model, cancel);
+    let ended = ended.map_err(|e| e.to_string());
+    assert!(stops.join().unwrap(), "the look never began: {ended:?}");
+    let kind = ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
+    let looks = || w.arc().list(kind).unwrap();
+    let stopped = (0..600).any(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        looks()
+            .iter()
+            .any(|look| look.body["result"]["status"] == "cancelled")
+    });
+    assert!(stopped, "{:?}", looks());
+    assert!(!finished.exists());
 }

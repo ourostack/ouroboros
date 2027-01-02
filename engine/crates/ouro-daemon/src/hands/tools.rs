@@ -2515,13 +2515,16 @@ impl DaemonTools {
             return Ok(receipt.to_string());
         }
         // The voice knows nothing of who else may pick up unless it's told.
-        let told = match shared {
+        let told = match &shared {
             Some(shared) => format!("{purpose}\n{shared}"),
             None => purpose.to_string(),
         };
         let mut args = json!({"to": to, "purpose": told.trim(), "opening": opening, "key": key});
         if follows {
             args["follow"] = json!(true);
+        }
+        if shared.is_some() {
+            args["shared"] = json!(true);
         }
         let request = host
             .request_action(VOICE_SENSE, ActionName::VoicePlaceCall, args)
@@ -3350,7 +3353,7 @@ impl ToolExecutor for DaemonTools {
                     "type": "object",
                     "properties": {
                         "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. Background commands: `SELECT command, status, exit_code FROM jobs`. Mutually exclusive with `table`."},
-                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings, turn boundaries and how long chat, scheduled and command turns took to get ready (`preparation`; its `host` step is waiting for a model, checking the sender, reading attachments and, on Windows, a foreground command in the session; `friends` is telling the friends server, and starting the MCP servers for it; `command` is waiting for the turn's own command that went on through a restart, and ending those of turns that are over; `notes` is what was left to wait for your other machines' notes, read beside the steps before it, and `notes_read` splits the whole read: when it `ended` as `failed`, `gave_up` or `remote_away`, you may have lacked the newest), read `daemon_events` (newest first, matched by `turn_id`). What happened in a turn says which, in which chat (`session_id`) and how many milliseconds in (`turn_ms`). It also says whether a chat had to wait so long that a short word was asked for (`first_word_due`), and whose words reached them first: `first_word_from_word_step`, `first_word_from_turn` (any other step's) or `first_word_none`. Its `word_request` says in `request` how long that request waited for its first byte and how much of the chat it read from the prompt cache. An answer that ends the turn counts once it is written; its delivery isn't checked. `first_request_asked` is when the request that was running when that word fell due was asked, and the other `first_request_` row written with it what became of it: `answered` (it began to, wanted or not), `rested` (`rest` or NO_REPLY was all the turn read of it), `stopped` (the model's service blocked it, even after its first words), `failed` (likewise), `said_nothing`, or `let_go_` and why (`let_go_turn_went_on` is also a stop by the person). For when a safety check blocked a model, read `arc_records` with kind `model_blocks`. Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
+                        "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings, turn boundaries and how long chat, scheduled and command turns took to get ready (`preparation`; its `host` step is waiting for a model, checking the sender, reading attachments and, on Windows, a foreground command in the session; `friends` is telling the friends server, and starting the MCP servers for it; `command` is waiting for the turn's own command that went on through a restart, and ending those of turns that are over; `notes` is what was left to wait for your other machines' notes, read beside the steps before it, and `notes_read` splits the whole read: when it `ended` as `failed`, `gave_up` or `remote_away`, you may have lacked the newest; `evidence` is finding out who wrote, what you owe and what limits people set, and `evidence_parts` splits that: its `picture_ms` and, in a group, `roster_ms` are waiting for the friends server), read `daemon_events` (newest first, matched by `turn_id`). What happened in a turn says which, in which chat (`session_id`) and how many milliseconds in (`turn_ms`). It also says whether a chat had to wait so long that a short word was asked for (`first_word_due`), and whose words reached them first: `first_word_from_word_step`, `first_word_from_turn` (any other step's) or `first_word_none`. Its `word_request` says in `request` how long that request waited for its first byte and how much of the chat it read from the prompt cache. An answer that ends the turn counts once it is written; its delivery isn't checked. `first_request_asked` is when the request that was running when that word fell due was asked, and the other `first_request_` row written with it what became of it: `answered` (it began to, wanted or not), `rested` (`rest` or NO_REPLY was all the turn read of it), `stopped` (the model's service blocked it, even after its first words), `failed` (likewise), `said_nothing`, or `let_go_` and why (`let_go_turn_went_on` is also a stop by the person). For when a safety check blocked a model, read `arc_records` with kind `model_blocks`. Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
                         "id": {"type": "string", "description": "With `table`: only the row with this id."},
                         "lane": {"type": "string", "enum": ["outward", "inner"], "description": "With `table`: only rows in this lane (`obligations`)."},
                         "kind": {"type": "string", "description": "With `table`: only rows of this kind."},
@@ -3367,7 +3370,7 @@ impl ToolExecutor for DaemonTools {
             .refusing_guests(),
             ToolDescriptor::new(
                 "costs",
-                "What your model calls cost today and this month: how many, their tokens and the list price in US dollars, by job (a habit, a scheduled task, a chat), by account and by model. Look here when someone asks what you cost or what used the allowance, before you move work to another model, and after a `cost jump` line. Money or tokens nobody knows say `unknown`. For single calls, or longer ago (92 days are kept), query `model_calls` with `arc_query`. Own or Family trust.",
+                "What your model calls cost today and this month: how many, their tokens and the list price in US dollars, by job (a habit, a scheduled task, a chat), by account and by model. Look here when someone asks what you cost or what used the allowance, before you move work to another model, and after a `cost jump` or `cost so far` line. Money or tokens nobody knows say `unknown`. For single calls, or longer ago (92 days are kept), query `model_calls` with `arc_query`. Own or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {}
@@ -4948,6 +4951,9 @@ fn run_child(
         cancel,
     };
     let own_jobs = OwnJobs::of_turn(&rt.store, &rt.redactor, &cfg.session_id, rt.clock.now_ms());
+    // It answers the turn that started it, which hears the cost itself.
+    let mut cost =
+        crate::costs::OwnCost::of_turn(&rt.store, rt.clock.as_ref(), &cfg.session_id, false);
     let mut calls = ChildCalls::new(&child_tools.descriptors(), &rt.redactor);
     for at in child_steps::own(&history, id)..history.len() {
         calls.note(&history[..=at]);
@@ -4977,7 +4983,11 @@ fn run_child(
                     step,
                     false,
                 );
-                Ok(time.into_iter().chain(own_jobs.news(history)).collect())
+                Ok(time
+                    .into_iter()
+                    .chain(own_jobs.news(history))
+                    .chain(cost.news())
+                    .collect())
             }),
             taken_over: Some(&mut taken_over),
             ..TurnObserver::default()

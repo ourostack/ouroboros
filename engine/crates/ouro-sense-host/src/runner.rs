@@ -585,6 +585,27 @@ pub trait TurnRunner: Send + Sync {
         conversation_id: &str,
         handed: &Handed<'_>,
     ) -> Result<(), String> {
+        if sense == "a2a" {
+            let delivery = host.send_peer_message(
+                conversation_id,
+                handed.in_reply_to,
+                handed.text,
+                handed.key,
+                Some(crate::host::PeerSender {
+                    session: handed.from,
+                    turn: None,
+                }),
+            )?;
+            return match delivery {
+                crate::host::PeerDelivery::Delivered { .. } => {
+                    host.pass_on(sense, conversation_id, handed);
+                    Ok(())
+                }
+                crate::host::PeerDelivery::Retrying { .. } => {
+                    Err("the message is waiting for its busy peer; don't resend it".into())
+                }
+            };
+        }
         host.send_proactive_with_attachments(
             sense,
             conversation_id,

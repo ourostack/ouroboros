@@ -104,7 +104,7 @@ impl Host {
         })
     }
 
-    /// Only direct, text-only peer messages. A hand-off has its own recovery owner.
+    /// Text-only peer messages, including a handed line sent after its chat's turn.
     pub fn send_peer_message(
         &self,
         peer: &str,
