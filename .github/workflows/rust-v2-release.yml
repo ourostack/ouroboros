@@ -299,7 +299,10 @@ jobs:
     if: ${{ !cancelled() && (!inputs.windows_startup_only || inputs.binary_verification_only) && needs.ahead.outputs.done != 'true' }}
     # This one, `ahead` and `ask` are short and hold up everything after them, and this machine comes soonest. On 1 January 2027,
     # 11:15 to 13:10 UTC, it took 0.5 minutes at the median, ubuntu-24.04 3.9 and the newer ones 5 to 7.
-    runs-on: ubuntu-24.04-arm
+    # By the next day pull requests and the merge queue had filled that line too, and a release's short jobs waited 5 to 9 minutes in
+    # it. So a landed change asks for ubuntu-26.04-arm, which nothing else here uses: GitHub keeps one line for each name
+    # (ourostack/.github#922). Keep it that way.
+    runs-on: ${{ github.event_name == 'push' && 'ubuntu-26.04-arm' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 5
     outputs:
       version: ${{ steps.resolve.outputs.version }}
@@ -927,7 +930,7 @@ jobs:
     # For the commit the Mac took, which can be another push's.
     needs: build-macos
     if: ${{ !cancelled() && needs.build-macos.result == 'success' && needs.build-macos.outputs.commit && !inputs.binary_verification_only }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04-arm # a line of its own: see `resolve-version`
     # The most GitHub gives a job. It waits below while the commit's other builds stand in line for machines, and that line can be
     # longer than an hour. The wait itself ends when one fails or gets stuck, or when a newer release has the commit.
     timeout-minutes: 360
@@ -1062,7 +1065,7 @@ jobs:
   ahead:
     name: publish what was built ahead
     if: github.event_name == 'push'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm # a line of its own: see `resolve-version`
     # It waits for a build that's still going, because that one began before any begun now: PATIENCE in release_ahead.py.
     timeout-minutes: 60
     continue-on-error: true
