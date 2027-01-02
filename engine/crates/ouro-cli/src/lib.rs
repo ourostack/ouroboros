@@ -6446,7 +6446,9 @@ fn execute_for_bundle(
                             }
                             Reached::Gone => {
                                 let status = if on_v1 { "on_v1" } else { "stopped" };
-                                obj.insert("status".into(), json!(status));
+                                if on_v1 || obj["status"] != "partial" {
+                                    obj.insert("status".into(), json!(status));
+                                }
                                 if on_v1 {
                                     obj.insert(
                                         "message".into(),
