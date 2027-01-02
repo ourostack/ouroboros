@@ -833,8 +833,24 @@ fn invalid_watch_batches_change_no_member_and_a_new_pause_does_not_belong_to_the
         assert!(!failed, "{reply}");
         ids.push(reply["watch_id"].as_str().unwrap().to_string());
     }
+    // Some models fill in every field they don't need.
+    for blank in [
+        json!(null),
+        json!(""),
+        json!([]),
+        json!([""]),
+        json!([null]),
+    ] {
+        let (reply, failed) = w.call(
+            "tune_watch",
+            json!({"id":ids[0],"ids":blank,"max_wakes":2,"pause_reason":null,
+                "pause_until":null,"review_at":null}),
+        );
+        assert!(!failed, "{blank}: {reply}");
+    }
     for input in [
         json!({"ids":[],"status":"paused"}),
+        json!({"ids":[ids[0],""],"status":"watching"}),
         json!({"ids":[ids[0],ids[0]],"status":"watching"}),
         json!({"id":ids[0],"ids":[ids[1]],"status":"watching"}),
         json!({"ids":[ids[0],"missing"],"status":"paused","pause_reason":"Stop","pause_until":"permanent"}),

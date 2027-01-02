@@ -93,7 +93,10 @@ pub(super) fn changes(
     now_ms: Option<u64>,
 ) -> Result<Vec<(&'static str, String)>, String> {
     for key in ["pause_reason", "pause_until", "review_at"] {
-        if input.get(key).is_some_and(|v| !v.is_string()) {
+        if input
+            .get(key)
+            .is_some_and(|v| !v.is_string() && !v.is_null())
+        {
             return Err(format!("`{key}` must be a string"));
         }
     }

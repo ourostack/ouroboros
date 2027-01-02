@@ -122,7 +122,7 @@ pub(super) fn prepare(
     if fields.iter().all(|key| {
         input
             .get(key)
-            .is_none_or(|v| v.as_str().is_some_and(|s| s.trim().is_empty()))
+            .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
     }) {
         return Ok(None);
     }
