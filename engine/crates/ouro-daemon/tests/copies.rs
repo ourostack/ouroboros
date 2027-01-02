@@ -3135,11 +3135,17 @@ fn a_copy_that_was_away_counts_the_turns_a_finished_card_had() {
 
 /// Puts a card on the copy's desk with a step whose helper stopped, and a turn that ends there.
 fn leave_step(copy: &Copy) {
+    leave_step_with(copy, "");
+}
+
+fn leave_step_with(copy: &Copy, evidence: &str) {
     let card = copy.daemon.bundle().root().join("desk/trips/boat/task.md");
     std::fs::create_dir_all(card.parent().unwrap()).unwrap();
-    let text = "---\nstatus: processing\nupdated: '2026-01-02T08:00:00Z'\n---\n## Steps\n\n\
+    let text = format!(
+        "---\nstatus: processing\nupdated: '2026-01-02T08:00:00Z'\n---\n## Steps\n\n\
          | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
-         | book | — | — | in progress | |\n";
+         | book | — | — | in progress | {evidence} |\n"
+    );
     std::fs::write(card, text).unwrap();
     let store = copy.daemon.arc_store().unwrap();
     assert!(copy.model.trace_turns.set(store).is_ok());
@@ -3186,6 +3192,37 @@ fn a_step_that_a_job_on_another_copy_has_starts_no_turn() {
     w.pass(40 * MINUTE, &[&a, &b]);
     assert!(b.store.get_scheduled_task("look").unwrap().is_none());
     assert_eq!(turns_for_left_steps(&[&a, &b]), 0);
+}
+
+/// The card names the job, and the job's words don't name the card.
+#[cfg(unix)]
+#[test]
+fn a_step_that_names_a_job_only_another_copy_knows_starts_no_turn_until_it_ends() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let id = "handoff-9-a";
+    let (name, words) = (id.to_string(), "Look at the harbour's page.".to_string());
+    let mut task = (a.store).wake_task(name.clone(), name, words, "family", T0 + 90 * MINUTE);
+    task.status = ouro_arc::TASK_WATCHING.into();
+    a.store.create_scheduled_task(&task).unwrap();
+    leave_step_with(&a, &format!("{id} has it"));
+    w.pass(6 * MINUTE, &[&a, &b]);
+    leave_step_with(&b, &format!("{id} has it"));
+    w.pass(40 * MINUTE, &[&a, &b]);
+    assert!(b.store.get_scheduled_task(id).unwrap().is_none());
+    // Also one that ran on b before its card was there to have its calls counted.
+    for copy in [&a, &b] {
+        let tasks = copy.store.list_scheduled_tasks().unwrap();
+        assert!(
+            !tasks.iter().any(|t| t.id.starts_with("left-")),
+            "{tasks:?}"
+        );
+    }
+    a.store.cancel_scheduled_task(id).unwrap();
+    // In steps shorter than the time the second copy leaves the first to begin.
+    w.pass(6 * MINUTE, &[&a, &b]);
+    w.pass(6 * MINUTE, &[&a, &b]);
+    assert_eq!(turns_for_left_steps(&[&a, &b]), 1);
 }
 
 #[test]
