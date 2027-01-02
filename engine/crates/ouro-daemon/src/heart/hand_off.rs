@@ -4926,7 +4926,7 @@ mod turn_tests {
             .unwrap();
         let acts = || Arc::new(acting(&arc, "scheduled:job", Answering::new("j")));
         let tells = |who: &str, chat: &str| {
-            let tools = asked_by(None, None, Some(&by(who)), &arc, Arc::new(Nothing));
+            let tools = asked_by(None, None, Some(&by(who)), None, &arc, Arc::new(Nothing));
             let call = ToolCall {
                 id: "c".into(),
                 name: "hand_off".into(),
