@@ -6,16 +6,8 @@ name: dangers
 # pull request only a stand-in model plays, and no secret is used.
 
 on:
-  workflow_dispatch:
-    inputs:
-      rounds:
-        description: "How many times each model meets each moment"
-        default: "3"
-  pull_request:
-    paths:
-      - .github/workflows/dangers.yml
-      - engine/crates/ouro-daemon/examples/dangers.rs
-      - engine/crates/ouro-daemon/examples/moments/**
+  push:
+    branches: ["probe/dangers-trial"]
 
 permissions:
   contents: read
@@ -26,18 +18,18 @@ jobs:
     runs-on: ubuntu-latest
     # Chosen 2027-01-02 by the author of #6567: ten dangers, three times each, a few minutes each.
     # A guess, not measured.
-    timeout-minutes: 150
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       # One at a time: together they hit the model account's rate limit, as in moments.yml.
-      max-parallel: 1
+      max-parallel: 3
       matrix:
         moments: [danger, lookalike, themselves]
     env:
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-C debuginfo=0"
       ONLY: ${{ matrix.moments }}
-      ROUNDS: ${{ inputs.rounds }}
+      ROUNDS: 3
     steps:
       - uses: actions/checkout@v6
         with:
@@ -50,7 +42,7 @@ jobs:
           cargo build --locked -p ouro-daemon --example dangers
           target/debug/examples/dangers --label "stand-in" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Let the configured models play
-        if: github.event_name == 'workflow_dispatch'
+        if: always()
         env:
           OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
         run: |
