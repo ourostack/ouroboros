@@ -6564,7 +6564,7 @@ fn drive_on<'scope>(
             let beside = beside.is_some();
             stays |= word_step && first_word.late && asking.stay();
             // A panic while the word is read ends its request too.
-            let _ends = beside.then(|| EndsWith(asking.clone()));
+            let _ends = word_step.then(|| EndsWith(asking.clone()));
             let first = kept.take_if(|_| !word_step);
             promised = first.as_ref().is_some_and(|first| first.promised);
             became = first.as_ref().map(Running::became);
