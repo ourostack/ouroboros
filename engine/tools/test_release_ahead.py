@@ -284,7 +284,7 @@ class Order(unittest.TestCase):
 class Round(unittest.TestCase):
     """One Mac's next commit, with the queue and the build made up."""
 
-    def round(self, builds, results, tried=(), elsewhere=(), otherwise=(), idle=0, first=()):
+    def round(self, builds, results, tried=(), elsewhere=(), otherwise=(), idle=0, first=(), left=60):
         self.said, self.asked, self.tried = [], [], set(tried)
 
         def build(commit, *_):
@@ -308,7 +308,7 @@ class Round(unittest.TestCase):
             return commit in first
         with mock.patch.multiple(r, read=lambda: queued, build=build, begun_before=begun_before, from_a_mac=lambda commit: (1, True) if commit in elsewhere else None), \
                 mock.patch.multiple(r.queue, post=post, this_job=lambda: 5), mock.patch.object(r.numbers, "version", lambda commit: "v2-2.0.99"), \
-                mock.patch.object(r, "same_way", lambda one, other: other not in otherwise), mock.patch.dict(os.environ, GITHUB_SHA="mine"), \
+                mock.patch.object(r, "same_way", lambda one, other: other not in otherwise), mock.patch.dict(os.environ, GITHUB_SHA="mine", LAST_START=str(int(time.time()) + left)), \
                 tempfile.TemporaryDirectory() as folder:
             return r.round_(os.path.join(folder, "to"), idle, self.tried)
 
@@ -327,6 +327,11 @@ class Round(unittest.TestCase):
         self.assertEqual(self.round("abc", {"b": r.BUILT}, tried="c", elsewhere="a"), "b")
         self.assertIsNone(self.round("abc", {}, tried="cb", elsewhere="a"))
         self.assertEqual(self.said, [])
+
+    def test_a_mac_whose_time_is_nearly_up_leaves_the_next_build_to_another(self):
+        """It was stopped halfway, and until then no other Mac took that commit (2 January 2027, #6473)."""
+        self.assertIsNone(self.round("a", {"a": r.BUILT}, left=-1))
+        self.assertEqual((self.asked, self.said), ([], []))
 
     def test_what_is_built_in_another_way_is_left_to_a_mac_that_knows_it(self):
         self.assertEqual(self.round("ab", {"a": r.BUILT}, otherwise="b"), "a")
@@ -415,7 +420,7 @@ mkdir -p "target/$2/release"; printf '#!/bin/bash\\necho "{\\\\"tool\\\\":\\\\"o
             self.assertIn(subprocess.run(["/bin/bash", "-c", f"set -euo pipefail; {script}; echo no"]).returncode, r.SAYS)
 
     def test_a_mac_that_got_no_cache_builds_all_the_same(self):
-        """GitHub drops a cache when there are too many, and a new Mac has no ~/.cargo of its own."""
+        """GitHub drops a cache when there are too many, and then a new Mac has none of main's libraries."""
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as temp:
             os.makedirs(os.path.join(temp, "main-target"))
 
@@ -490,6 +495,18 @@ class Workflow(unittest.TestCase):
             self.assertEqual(signs_with.count("BEGIN CERTIFICATE"), 1)
             self.assertIn("ours", subprocess.run(["openssl", "x509", "-noout", "-subject"], input=signs_with, check=True, capture_output=True, text=True).stdout)
             self.assertIn("BEGIN PRIVATE KEY", signs_with)
+
+    def test_mains_libraries_are_compiled_where_a_build_ahead_has_them(self):
+        """Cargo knows a compiled library by its source's folder. In any other folder each build ahead compiles all of them again, and
+        nothing says so but its time (2 January 2027, #6473)."""
+        places = []
+        for workflow in r.RELEASE, r.MACS:
+            with open(os.path.join(HERE, "../../.github/workflows", workflow)) as file:
+                text = file.read()
+            places += re.findall(r"apple-darwin, cargo: (\S+) }", text)
+            places += re.findall(r"^ +(\S+)/registry\n(?:.*\n){2} +key: rust-v2-release-apple-darwin-", text, re.M)
+            places += re.findall(r"CARGO_HOME=(\S+)\"", text)
+        self.assertEqual(places, [r.LIBRARIES] * 4)
 
     def test_every_python_reads_the_folder_where_the_workflows_put_it(self):
         """Python 3.12.3 refuses a folder that comes after options, and newer ones don't. So it's the order that is checked, and then
