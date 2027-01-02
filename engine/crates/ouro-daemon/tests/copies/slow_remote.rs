@@ -212,6 +212,95 @@ fn a_turn_says_why_it_went_on_without_the_newest_notes() {
     assert_eq!(got_ready(&b)["notes_read"]["ended"], "remote_away");
 }
 
+/// Says that it was asked whether a send arrived, and never knows.
+struct Unsure {
+    asked: PathBuf,
+}
+
+impl SenseHandler for Unsure {
+    fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Err(RpcError::new(code::INTERNAL_ERROR, "the word was lost"))
+    }
+
+    fn outbound_receipt(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        std::fs::write(&self.asked, "").unwrap();
+        Err(RpcError::new(code::INTERNAL_ERROR, "no word yet"))
+    }
+}
+
+/// The remote answers only once the sense is asked, which takes for ever if one waits for the other.
+#[test]
+fn the_notes_are_read_while_the_sense_is_asked_whether_a_send_arrived() {
+    let (w, mut a, _b) = met();
+    let asked = w.dir.path().join("asked");
+    let sense = Arc::new(Unsure {
+        asked: asked.clone(),
+    });
+    a.sense = w.connect_as("imessage", &a, Capabilities::default(), sense);
+    let chat = w.message("one").conversation_id;
+    (a.host)
+        .send_proactive_with_attachments("imessage", &chat, None, "Shuttle at four", &[], "k-1")
+        .unwrap_err();
+    let _ = std::fs::remove_file(&asked);
+    let wait = format!("while ! test -e '{}'; do sleep 0.05; done", asked.display());
+    before(&w, "mini", FETCH, &wait);
+    w.clock.advance(SECOND);
+    let mut turn = TurnRequest::new(&format!("imessage:{chat}"), "is it on its way?");
+    turn.inbound_key = Some("one".into());
+    turn.transport = Some("imessage".into());
+    turn.trust = Trust::Friend;
+    a.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    let row = got_ready(&a);
+    assert!(asked.exists(), "nobody asked the sense");
+    assert_eq!(row["notes_read"]["ended"], "read", "{row:?}");
+}
+
+/// The first read never ends, and began before the newest words were out.
+#[test]
+fn somebody_who_writes_more_is_answered_from_a_read_of_their_own() {
+    let (w, a, mut b) = met();
+    let here = w.teams_on(&a);
+    let phone = Phone {
+        sent: Arc::default(),
+        chat: Arc::default(),
+        clock: w.clock.clone(),
+        unconfirmed: false,
+    };
+    let capabilities = Capabilities {
+        typing: true,
+        ..Capabilities::default()
+    };
+    b.sense = w.connect(&b, capabilities, Arc::new(phone));
+    let personal = || json!({"conversation_type":"personal","tenant_id":"one"});
+    let hold = Hold::new(&w, FETCH);
+    before(&w, "studio", FETCH, &hold.first());
+    let say = |id: &str| {
+        let message = InboundParams {
+            idempotency_key: format!("teams:chat:{id}"),
+            content_blocks: vec![ContentBlock::Text { text: id.into() }],
+            transport_meta: personal(),
+            ..w.in_teams()
+        };
+        assert!(b.sense.send_inbound(&message).unwrap().accepted);
+    };
+    w.clock.advance(SECOND);
+    say("hello");
+    hold.until_entered();
+    next_in_chat(&w, &a, &here, "the spare is blue", personal());
+    a.copies.beat();
+    say("which spare?");
+    crate::patience::until("the model is asked", || {
+        w.clock.advance(100);
+        !b.model.asked.lock().unwrap().is_empty()
+    });
+    assert!(b.host.wait_idle(crate::patience::PATIENCE));
+    let asked = b.last_asked();
+    assert!(asked.contains("the spare is blue"), "{asked}");
+    assert!(asked.contains("which spare?"), "{asked}");
+    assert!(!asked.contains("history may be missing"), "{asked}");
+    assert_eq!(got_ready(&b)["notes_read"]["ended"], "read");
+}
+
 /// A message that another copy may take up is first claimed: this copy's note has to go out and
 /// the others' has to be read after it. A push or a read that never ends mustn't hold that up for
 /// longer than when it was ended after 20 s.

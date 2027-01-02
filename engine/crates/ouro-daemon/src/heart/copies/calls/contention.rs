@@ -626,7 +626,10 @@ fn a_read_that_began_before_a_note_went_out_leaves_that_note_here() {
     let remote = up();
     let read = remote.copy.begin_read();
     let time = remote::Time::new(HELD_LIMIT, HELD_LIMIT);
-    remote.copy.fetch_notes(&read, time, &|_| {}).unwrap();
+    remote
+        .copy
+        .fetch_notes(&read, time, &remote.copy.stop, &|_| {})
+        .unwrap();
     remote.clock.advance(MINUTE);
     // Also one that went out after git listed what the read brought.
     let came = remote.copy.look_over(&read).unwrap().unwrap();

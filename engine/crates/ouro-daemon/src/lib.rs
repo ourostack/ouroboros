@@ -8538,8 +8538,14 @@ impl Daemon {
         .map(|report| Some(report).filter(|r| r.status != "in_progress"))
     }
 
+    fn read_notes(&self, req: &TurnRequest) -> Option<heart::copies::NotesAhead> {
+        // Somebody who takes a fresh look isn't told of other chats.
+        let copies = (self.copies.get()).filter(|_| !heart::fresh_look::looks_in(&req.session));
+        copies.map(|copies| copies.read_ahead(req))
+    }
+
     /// What was said in the chat of `req` on the agent's other copies, and whether any of it may
-    /// be missing.
+    /// be missing. `spent` is from [`Self::read_notes`].
     /// With `whole`, when only Family reads the chat, also which cards changed there.
     fn quotes(
         &self,
@@ -8549,7 +8555,6 @@ impl Daemon {
         spent: &mut NotesRead,
     ) -> Option<String> {
         let copies = self.copies()?;
-        // The chat first: it reads the newest notes.
         let mut missed = false;
         let words = copies.conversation(req, history, whole, &mut missed, spent);
         let cards = whole.then(|| copies.cards_elsewhere(missed)).flatten();
@@ -8741,6 +8746,8 @@ impl Daemon {
             copies: copies.filter(|_| heart::scheduler::is_occurrence(key)),
             began_ms: self.clock.now_ms(),
         };
+        // Read beside the rest, and begun only now, so they are newer than what the person wrote.
+        let mut notes = self.read_notes(req);
         let waits = WaitsForSignIn::new(model, model_name, req.lane, self.sign_ins(), Some(waiter));
         let model: &dyn ModelExecutor = &waits;
         let child_model = self.child_waits(child_model, model_name, req.lane);
@@ -8773,6 +8780,7 @@ impl Daemon {
                 if !host.wait_for_imessage_recovery(&send, &self.stopping)? {
                     return Ok(report(key, "in_progress", ""));
                 }
+                notes = self.read_notes(req);
                 preparation.next(Phase::History);
             }
         }
@@ -8786,6 +8794,7 @@ impl Daemon {
             // Now already, so that one they had wait stands still over a restart too.
             self.stands_still_when_told(&shared.arc, &req.session, &cancel);
             self.wait_for_commands(req, shared, key, &history, &left, &cancel)?;
+            notes = self.read_notes(req);
             mailbox = TurnMailbox::Caller(cancel.clone());
             listed = Some((cancel, listing));
         }
@@ -8860,14 +8869,31 @@ impl Daemon {
                 self.tell_wrote(req, key, &sent_in(&history[*start..]), &wrote, true)
         {
             let _ = told.recv();
+            notes = self.read_notes(req);
         }
-        preparation.next(Phase::Notes);
         // Asked first, so most of its wait passes while the turn is made ready.
         let asked = (cut_off.is_none())
             .then(|| self.ask_the_room(&history, req))
             .flatten();
-        // First, because it reads the other copies' notes, and the rest of the evidence tells what
-        // they hold too.
+        preparation.next(Phase::UnconfirmedSends);
+        // A send the caller couldn't confirm has no "you sent" record. Read its
+        // one journal entry here, including a receipt found after that call ended.
+        let sends = if req.session.starts_with("imessage:") || req.session.starts_with("a2a:") {
+            Some(match self.sense_host() {
+                Some(host) => host.check_sends_soon(&req.session, ouro_sandbox::alike())?,
+                None => shared.arc.checked_sends(&req.session)?,
+            })
+        } else {
+            None
+        };
+        preparation.next(Phase::Notes);
+        // Before the rest of the evidence, which tells what they hold too.
+        if let Some(notes) = notes {
+            let Some(read) = notes.wait(mailbox.cancel_token()) else {
+                return Ok(report(key, "cancelled", ""));
+            };
+            *preparation.notes_read() = read;
+        }
         let whole = self
             .view(req, &shared.arc, &req.session)
             .for_board(req)
@@ -8889,21 +8915,10 @@ impl Daemon {
             .view(req, &shared.arc, &req.session)
             .for_board(req)
             .history_trust(req.trust);
-        preparation.next(Phase::UnconfirmedSends);
-        // A send the caller couldn't confirm has no "you sent" record. Read its
-        // one journal entry here, including a receipt found after that call ended.
-        let imessage_sends =
-            if req.session.starts_with("imessage:") || req.session.starts_with("a2a:") {
-                let sends = match self.sense_host() {
-                    Some(host) => host.check_sends_soon(&req.session, ouro_sandbox::alike())?,
-                    None => shared.arc.checked_sends(&req.session)?,
-                };
-                // Judged by the whole chat, before a trim leaves any of it out.
-                Some(self.with_told(req, shared, sends, &history, history_trust)?)
-            } else {
-                None
-            };
-        preparation.next(Phase::Evidence);
+        // Judged by the whole chat, before a trim leaves any of it out.
+        let imessage_sends = sends
+            .map(|sends| self.with_told(req, shared, sends, &history, history_trust))
+            .transpose()?;
         let view = self.view(req, &shared.arc, &req.session);
         let now_ms = self.clock.now_ms();
         // The board and the topic lookup share one reading of the desk for the whole turn.
@@ -10364,7 +10379,10 @@ impl Daemon {
             ..req.clone()
         };
         // A resumed turn has no row that says how long this took.
-        let mut untold = NotesRead::default();
+        let mut untold = self
+            .read_notes(&asked)
+            .and_then(|notes| notes.wait(mailbox.cancel_token()))
+            .unwrap_or_default();
         if !first_look && let Some(quotes) = self.quotes(&asked, &history, only_family, &mut untold)
         {
             looped.only_in_requests(opened, quotes);

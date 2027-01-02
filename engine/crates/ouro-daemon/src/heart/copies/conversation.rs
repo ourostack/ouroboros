@@ -8,12 +8,47 @@ use crate::hands::{outbound_record, tools};
 use crate::startup::timed;
 use crate::{TurnRequest, resume};
 use ouro_arc::chat_id;
+use ouro_core::CancelToken;
 use ouro_core::telemetry::{NotesRead, NotesReadEnd};
 use ouro_core::{Message, Role, Trust};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
 use std::sync::TryLockError;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+
+/// A read of the other copies' notes beside the turn that needs it. Its git ends when this is
+/// dropped.
+pub(crate) struct NotesAhead {
+    read: Receiver<NotesRead>,
+    unwanted: Arc<AtomicBool>,
+}
+
+impl NotesAhead {
+    /// Waits for it, or gives up with `None` once the person wrote more and the turn `cancel` stops
+    /// starts again, with a read of its own.
+    pub(crate) fn wait(self, cancel: &CancelToken) -> Option<NotesRead> {
+        loop {
+            match self.read.recv_timeout(Duration::from_millis(20)) {
+                Ok(read) => return Some(read),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Some(NotesRead {
+                        ended: Some(NotesReadEnd::Failed),
+                        ..NotesRead::default()
+                    });
+                }
+                Err(RecvTimeoutError::Timeout) if cancel.overtaken() => return None,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
+impl Drop for NotesAhead {
+    fn drop(&mut self) {
+        self.unwanted.store(true, Ordering::SeqCst);
+    }
+}
 
 /// Whether `id` can be given to git as an object's: it comes from another machine's note.
 fn is_id(id: &str) -> bool {
@@ -696,12 +731,55 @@ impl Copies {
         }
     }
 
+    /// Whether a turn of `req` is told what other copies said in its chat.
+    fn is_quoted(req: &TurnRequest) -> bool {
+        let transport = req.transport.as_deref().unwrap_or_default();
+        req.inbound_key.is_some()
+            && !transport.is_empty()
+            && !req.clean_context
+            && req.trust != Trust::Stranger
+            && (req.reply_to.is_some() || req.group.is_some() || QUOTED.contains(&transport))
+            && req.session.starts_with(&format!("{transport}:"))
+    }
+
+    /// Begins to read the newest notes for a turn of `req`, which [`Self::conversation`] then tells
+    /// of. A reply can have been published since the last beat. Work that isn't a chat, and a chat
+    /// that is never quoted, don't wait for the remote: cards as of the last beat do.
+    pub(crate) fn read_ahead(self: &Arc<Self>, req: &TurnRequest) -> NotesAhead {
+        let now = self.clock.now_ms();
+        let (old, away) = {
+            let state = lock(&self.state);
+            let old = state.read_ms < now && !state.alone(now);
+            (old && Self::is_quoted(req), state.blind_since.is_some())
+        };
+        let mut spent = NotesRead::default();
+        let (tell, read) = std::sync::mpsc::channel();
+        let unwanted = Arc::new(AtomicBool::new(false));
+        if old && !away {
+            let (copies, ended) = (Arc::clone(self), Arc::clone(&unwanted));
+            let first = ouro_sandbox::alike();
+            // If it can't start, `tell` is gone, and `wait` says that the read failed.
+            let _ = std::thread::Builder::new()
+                .name("ouro-notes-ahead".into())
+                .spawn(move || {
+                    first();
+                    copies.read_for_chat(&mut spent, &ended);
+                    let _ = tell.send(spent);
+                });
+        } else {
+            // Don't keep trying an offline remote here once a beat has found it so.
+            spent.ended = old.then_some(NotesReadEnd::RemoteAway);
+            let _ = tell.send(spent);
+        }
+        NotesAhead { read, unwanted }
+    }
+
     /// Reads the notes for someone who waits. A beat may be on its way with them, but may have
     /// begun before the newest reply came, so its read doesn't do.
-    fn read_for_chat(&self, spent: &mut NotesRead) -> bool {
+    fn read_for_chat(&self, spent: &mut NotesRead, unwanted: &AtomicBool) -> bool {
         let until = Instant::now() + CHAT_READ_LIMIT;
         self.chats_waiting.fetch_add(1, Ordering::SeqCst);
-        let read = self.read_until(until, spent);
+        let read = self.read_until(until, spent, unwanted);
         self.chats_waiting.fetch_sub(1, Ordering::SeqCst);
         let ended = match read {
             Some(Ok(())) => NotesReadEnd::Read,
@@ -713,7 +791,12 @@ impl Copies {
     }
 
     /// `None` when something else had the repository for too long.
-    fn read_until(&self, until: Instant, spent: &mut NotesRead) -> Option<Result<(), String>> {
+    fn read_until(
+        &self,
+        until: Instant,
+        spent: &mut NotesRead,
+        unwanted: &AtomicBool,
+    ) -> Option<Result<(), String>> {
         let read = {
             let _git = timed(&mut spent.git_ms, || self.git_until(until))?;
             // Before this machine's very first beat there is nowhere to read them into.
@@ -724,7 +807,10 @@ impl Copies {
         };
         let left = until.saturating_duration_since(Instant::now());
         let fetched = timed(&mut spent.fetch_ms, || {
-            self.fetch_notes(&read, remote::Time::new(left, left), &|_| {})
+            let time = remote::Time::new(left, left);
+            self.fetch_notes(&read, time, unwanted, &|_| {
+                unwanted.fetch_or(self.stop.load(Ordering::SeqCst), Ordering::SeqCst);
+            })
         });
         if fetched.is_err() && self.has_all_that_came() {
             // Git here would only say again what it said before, to someone who waits.
@@ -819,7 +905,7 @@ impl Copies {
     /// Only this request gets the quote. In particular it cannot be quoted again to a different
     /// audience from an earlier turn's saved evidence, even in a session with the same name.
     /// `missed` is set when the newest notes couldn't be read, for the cards told from them, which
-    /// are only for a turn that is `whole`.
+    /// are only for a turn that is `whole`. `spent` is from [`Self::read_ahead`].
     pub(crate) fn conversation(
         &self,
         req: &TurnRequest,
@@ -830,33 +916,17 @@ impl Copies {
     ) -> Option<String> {
         let key = req.inbound_key.as_deref();
         let transport = req.transport.as_deref().unwrap_or_default();
-        let unquoted = key.is_none()
-            || transport.is_empty()
-            || req.clean_context
-            || req.trust == Trust::Stranger
-            || (req.reply_to.is_none() && req.group.is_none() && !QUOTED.contains(&transport))
-            || !req.session.starts_with(&format!("{transport}:"));
         // Started a moment ago, it may not have read a note yet, nor know whom it hasn't heard.
         let unmet = || lock(&self.state).read_ms == 0 && !self.was_alone();
-        if unquoted {
-            // Work that isn't a chat, and a chat that is never quoted, don't wait for the remote:
-            // cards as of the last beat do.
+        if !Self::is_quoted(req) {
             *missed = whole && unmet();
             return None;
         }
         let now = self.clock.now_ms();
-        let refresh = {
-            let state = lock(&self.state);
-            let old = state.read_ms < now && !state.alone(now);
-            let away = state.blind_since.is_some();
-            if old && away {
-                spent.ended = Some(NotesReadEnd::RemoteAway);
-            }
-            old && !away
-        };
-        // A reply can have been published since the last beat. Don't keep trying an offline
-        // remote here once a beat has found it so.
-        let unread = refresh && !self.read_for_chat(spent);
+        let unread = matches!(
+            spent.ended,
+            Some(NotesReadEnd::Failed | NotesReadEnd::GaveUp)
+        );
         let unmet = unmet();
         *missed = unmet || unread && lock(&self.state).heard_within(now, FORGOTTEN);
         let key = key?;
@@ -1083,6 +1153,22 @@ mod tests {
         assert!(copies.tried_before("twice"));
     }
 
+    /// The read here never ends, so the wait only ends because the person wrote more.
+    #[test]
+    fn a_turn_that_starts_again_waits_no_longer_for_its_read_and_ends_it() {
+        let (_tell, read) = std::sync::mpsc::channel();
+        let unwanted = Arc::new(AtomicBool::new(false));
+        let notes = NotesAhead {
+            read,
+            unwanted: Arc::clone(&unwanted),
+        };
+        let cancel = CancelToken::new();
+        cancel.hold_until(|| false);
+        cancel.cancel();
+        assert!(notes.wait(&cancel).is_none());
+        assert!(unwanted.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn a_beat_lets_a_waiting_chat_go_first() {
         let home = tempfile::tempdir().unwrap();
@@ -1104,7 +1190,10 @@ mod tests {
         );
         let held = lock(&copies.git);
         std::thread::scope(|s| {
-            let chat = s.spawn(|| copies.read_for_chat(&mut NotesRead::default()));
+            let chat = s.spawn(|| {
+                let unwanted = AtomicBool::new(false);
+                copies.read_for_chat(&mut NotesRead::default(), &unwanted)
+            });
             let until = Instant::now() + Duration::from_secs(4);
             while copies.chats_waiting.load(Ordering::SeqCst) == 0 {
                 assert!(Instant::now() < until, "the chat never waited");
