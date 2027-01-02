@@ -2929,7 +2929,12 @@ impl DaemonTools {
                 .is_some_and(|s| s.whole(&ctx.session_id))
     }
 
-    fn report_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn report_friction(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         ctx.needs_friend("report_friction")?;
         let machine = self
             .store
@@ -2961,6 +2966,7 @@ impl DaemonTools {
                 id,
                 taking.then_some(ctx.session_id.as_str()),
                 now,
+                || cancel.acted(),
             )?;
             if let Some(url) = result["issue_url"].as_str() {
                 result["issue"] = friction_issue::check(desk().as_deref(), url);
@@ -3005,6 +3011,7 @@ impl DaemonTools {
         };
         let mut result =
             crate::nerves::friction::record(&self.bundle_root, report, &ctx.session_id, now)?;
+        cancel.acted();
         let mut issue = match (text("public_title"), text("public_body")) {
             (Some(title), Some(body)) if result["offer"].is_string() => {
                 if self.redactor.redact(title) != title || self.redactor.redact(body) != body {
@@ -3051,7 +3058,12 @@ impl DaemonTools {
         Ok(self.friction_receipt(result))
     }
 
-    fn resolve_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn resolve_friction(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         ctx.needs_friend("resolve_friction")?;
         let fingerprints: Vec<String> = input
             .get("fingerprints")
@@ -3085,6 +3097,7 @@ impl DaemonTools {
             status,
             &resolution,
             self.clock.now_ms(),
+            || cancel.acted(),
         )
         .map(|v| v.to_string())
     }
@@ -3571,8 +3584,8 @@ impl ToolExecutor for DaemonTools {
                 Ok(self.redactor.redact(&costs.to_string()))
             }),
             "sense_status" => self.sense_status(ctx),
-            "report_friction" => self.report_friction(&call.input, ctx),
-            "resolve_friction" => self.resolve_friction(&call.input, ctx),
+            "report_friction" => self.report_friction(&call.input, ctx, cancel),
+            "resolve_friction" => self.resolve_friction(&call.input, ctx, cancel),
             "send_message" => self.send_message(&call.input, &call.id, ctx, cancel),
             "sent_message_status" => ctx.needs_friend("sent_message_status").and_then(|()| {
                 self.sent_message_status(&call.input, ctx, cancel)
@@ -3598,7 +3611,10 @@ impl ToolExecutor for DaemonTools {
             Ok(text) => ToolOutcome::ok(text),
             Err(text) => ToolOutcome::error(text),
         };
-        if call.name == "open_folder" {
+        if matches!(
+            call.name.as_str(),
+            "open_folder" | "report_friction" | "resolve_friction"
+        ) {
             outcome.with_tracked_activity()
         } else {
             outcome
