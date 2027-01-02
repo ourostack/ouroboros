@@ -77,7 +77,8 @@ fn provider() -> (String, Arc<Mutex<Vec<String>>>) {
             let mut request = vec![0; length];
             client.read_exact(&mut request).unwrap();
             let chunk = json!({"choices": [{"index": 0, "delta": {"content": "Here now."},
-                "finish_reason": "stop"}]});
+                "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 12_000, "completion_tokens": 3}});
             let (status, body) = if credential.contains("revoked") {
                 ("401 Unauthorized", "the token is revoked".to_string())
             } else if credential.contains("out-of-quota") {
@@ -833,6 +834,53 @@ fn a_chats_turn_waits_out_a_refused_sign_in_too() {
         let reply: Value = reply.join().unwrap().unwrap();
         assert_eq!(reply["text"], "Here now.", "{reply}");
     });
+}
+
+/// The turn was made for the model that was refused, and the one that answers counts differently.
+#[test]
+fn a_model_changed_during_the_wait_leaves_no_count_as_the_old_ones() {
+    let r = Revoked::new();
+    let root = r.w.daemon.bundle().root().to_path_buf();
+    let server = serve(&r.w);
+    let client = server.client();
+    let evening = json!({"message": "Good evening.", "transport": "mcp"});
+    std::thread::scope(|s| {
+        let reply = s.spawn(|| client.post_message("desk", &message(MESSAGE)));
+        waiting(&r.w.daemon, 3);
+        let lane = json!({"provider": "github-copilot", "model": "gemini-4-argon"});
+        let agent = json!({"name": "throwaway", "outward": lane, "inner": lane});
+        std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+        // Another turn's start is what reads the new `agent.json`.
+        let other = s.spawn(|| client.post_message("other", &evening));
+        until("the new model is asked", || {
+            let asked = r.asked.lock().unwrap();
+            let new = |q: &String| q.contains("gemini-4-argon");
+            asked.iter().any(new).then_some(())
+        });
+        r.store(WORKS);
+        client.reload_credential("github-copilot").unwrap();
+        let reply: Value = reply.join().unwrap().unwrap();
+        assert_eq!(reply["text"], "Here now.", "{reply}");
+        let _: Value = other.join().unwrap().unwrap();
+    });
+    let asked = r.asked.lock().unwrap().clone();
+    let moved = |q: &String| {
+        let new = q.contains(WORKS) && q.contains("gemini-4-argon");
+        new && q.contains("\\nare you there?\"")
+    };
+    assert!(asked.iter().any(moved), "the waiting turn moved on");
+    let counted = || {
+        let kept = std::fs::read_dir(root.join("state/session-usage"));
+        let names = kept.into_iter().flatten().map(|f| f.unwrap().file_name());
+        names
+            .filter(|n| n.to_string_lossy().contains("desk"))
+            .count()
+    };
+    assert_eq!(counted(), 0, "the turn was made for the old model");
+
+    let next = json!({"message": "And now?", "inbound_key": "mcp-v1:desk:9", "transport": "mcp"});
+    let _: Value = client.post_message("desk", &next).unwrap();
+    assert_eq!(counted(), 1, "the new model's own turn");
 }
 
 /// The agent of [`Revoked`] with this `agent.json`, after one message was answered or refused:

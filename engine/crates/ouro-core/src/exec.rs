@@ -2509,6 +2509,10 @@ pub struct Usage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    /// Another model than the turn was made for counted it: a backup, or one the lane moved to
+    /// meanwhile. Two models count the same text differently.
+    #[serde(skip)]
+    pub by_another: bool,
 }
 
 impl Usage {

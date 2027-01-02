@@ -101,6 +101,7 @@ fn usage() -> ModelEvent {
         output_tokens: 20,
         cache_read_tokens: 100,
         cache_write_tokens: 0,
+        ..Default::default()
     })
 }
 

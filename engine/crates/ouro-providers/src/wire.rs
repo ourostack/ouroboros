@@ -917,6 +917,7 @@ pub fn usage_with_cache(input_total: u64, output: u64, cached: u64, cache_write:
         output_tokens: output,
         cache_read_tokens: cached,
         cache_write_tokens: cache_write,
+        ..Default::default()
     }
 }
 

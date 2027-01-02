@@ -52,6 +52,7 @@ fn streams_text_reasoning_and_function_call() {
                 output_tokens: 12,
                 cache_read_tokens: 10,
                 cache_write_tokens: 0,
+                ..Default::default()
             }),
             ModelEvent::Stop(StopReason::ToolUse),
         ]

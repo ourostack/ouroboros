@@ -11,12 +11,14 @@
 //! taps it with `steer_session`; the group's turn sees the hold before its next step.
 
 use ouro_arc::{InboundEvent, SideEffectAttempt};
+use ouro_core::telemetry::NullSink;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, ModelStream, StopReason, Trust,
 };
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::{TURN_CONTEXT_CLOSE, turn_context_of};
+use ouro_providers::{FailoverChain, FailoverEntry};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4260,6 +4262,18 @@ const CHAT_TOKENS: f64 = 2_300.0;
 /// counts of it: the fixed part, then the turn's context. `said` replaces
 /// what Pat said on the open card.
 fn busy_chat(chat: &str, chats: usize, own: f64, counted: bool, said: &str) -> (String, f64, f64) {
+    busy_chat_after(chat, chats, own, counted, said, |_| {})
+}
+
+/// The same, with `before` run once the model's count is known.
+fn busy_chat_after(
+    chat: &str,
+    chats: usize,
+    own: f64,
+    counted: bool,
+    said: &str,
+    before: impl Fn(&Daemon),
+) -> (String, f64, f64) {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     desk(&root);
@@ -4345,6 +4359,7 @@ fn busy_chat(chat: &str, chats: usize, own: f64, counted: bool, said: &str) -> (
         serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
     opening["scale"] = json!(counted.then_some(COUNTED));
     std::fs::write(&saved, opening.to_string()).unwrap();
+    before(&d);
     let lanes: Vec<_> = (0..6).map(|_| drafting()).collect();
     let (models, signals): (Vec<_>, Vec<_>) =
         lanes.into_iter().map(|(m, s, r)| (m, (s, r))).unzip();
@@ -4468,6 +4483,48 @@ fn what_can_wait_takes_only_the_room_that_the_rest_of_a_turn_leaves() {
             assert_eq!(seen.matches(left).count(), usize::from(!said.is_empty()));
         }
     }
+}
+
+/// A stand-in that counts the same text as half as many tokens once left a turn all it asked for,
+/// as if the usual model had counted so.
+#[test]
+fn the_cap_still_holds_after_a_stand_in_answered_a_short_chat() {
+    struct StandIn;
+    impl ModelExecutor for StandIn {
+        fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            let usage = ouro_core::Usage {
+                input_tokens: 8_000,
+                ..Default::default()
+            };
+            let said = [
+                ModelEvent::TextDelta("Fine.".into()),
+                ModelEvent::Usage(usage),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ];
+            Ok(Box::new(said.into_iter().map(Ok)))
+        }
+    }
+    struct Out;
+    impl ModelExecutor for Out {
+        fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            Err(ModelError::Unavailable("made-up outage".into()))
+        }
+    }
+    let usual = FailoverEntry::new("outward", "synthetic", "synthetic-1", Arc::new(Out));
+    let backup = FailoverEntry::new("outward", "other", "stand-in-1", Arc::new(StandIn));
+    let clock = Arc::new(ManualClock::new(T1430));
+    let chain =
+        FailoverChain::new("outward", vec![usual, backup], Arc::new(NullSink), clock).unwrap();
+    let chat = "imessage:chat-owner";
+    let (_, least, _) = busy_chat(chat, 21, 1_000.0, true, "");
+    let own = 17_200.0 - (least - 1_000.0);
+    let (seen, fixed, context) = busy_chat_after(chat, 21, own, true, "", |d| {
+        let mut req = TurnRequest::new("cli:short", "How are you?");
+        req.trust = Trust::Family;
+        d.run_turn(&req, &chain).unwrap();
+    });
+    assert!(seen.contains("- not shown, for room"), "{seen}");
+    assert!(fixed + context <= 19_705.0, "{}: {seen}", fixed + context);
 }
 
 /// A person's newest words are shown however long they are, and the sends give way to them too.

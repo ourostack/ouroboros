@@ -31,6 +31,7 @@ fn interrupted_chat_keeps_known_usage_without_double_counting_completion() {
         output_tokens: 7,
         cache_read_tokens: 3,
         cache_write_tokens: 0,
+        ..Default::default()
     };
     let t = Arc::new(FakeTransport::new());
     t.push(FakeResponse::sse(prefix));
@@ -82,6 +83,7 @@ fn assembles_text_and_parallel_tool_calls_across_chunks() {
                 output_tokens: 30,
                 cache_read_tokens: 20,
                 cache_write_tokens: 0,
+                ..Default::default()
             }),
             ModelEvent::Stop(StopReason::ToolUse),
         ]

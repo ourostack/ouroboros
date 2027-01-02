@@ -174,6 +174,73 @@ mod tests {
     }
 
     #[test]
+    fn doctor_says_which_model_counted() {
+        use ouro_core::{
+            CancelToken, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+            StopReason, Trust, Usage,
+        };
+        use ouro_providers::{FailoverChain, FailoverEntry};
+        use std::sync::Arc;
+        /// Counts each request as so many tokens, or is out.
+        struct Counts(Option<u64>);
+        impl ModelExecutor for Counts {
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                _: &CancelToken,
+            ) -> Result<ModelStream, ModelError> {
+                let out = || ModelError::Unavailable("made-up outage".into());
+                let usage = Usage {
+                    input_tokens: self.0.ok_or_else(out)?,
+                    ..Usage::default()
+                };
+                let said = [
+                    ModelEvent::TextDelta("Fine.".into()),
+                    ModelEvent::Usage(usage),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ];
+                Ok(Box::new(said.into_iter().map(Ok)))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("kit.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+        let agent = json!({"name": "kit", "outward": lane, "inner": lane});
+        std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "Kind.").unwrap();
+        let daemon = ouro_daemon::Daemon::open(&root).unwrap();
+        let says = |session: &str, usual: Option<u64>| {
+            let entry = |provider: &str, model: &str, counts| {
+                FailoverEntry::new("outward", provider, model, Arc::new(Counts(counts)))
+            };
+            let entries = vec![
+                entry("synthetic", "synthetic-1", usual),
+                entry("other", "stand-in-1", Some(12_000)),
+            ];
+            let sink = Arc::new(ouro_core::telemetry::NullSink);
+            let chain = FailoverChain::new("outward", entries, sink, daemon.clock()).unwrap();
+            let mut request = ouro_daemon::TurnRequest::new(session, "Hi");
+            request.trust = Trust::Family;
+            daemon.run_turn(&request, &chain).unwrap();
+            Some(line(&report(&root, daemon.clock().now_ms())?).unwrap())
+        };
+        assert!(
+            says("cli:a", None).is_none(),
+            "a stand-in's count is no news of the usual model"
+        );
+        for (session, usual) in [("cli:b", Some(22_000)), ("cli:c", None)] {
+            let line = says(session, usual).unwrap();
+            assert!(!line.ok, "{}", line.says);
+            assert!(
+                line.says.contains("as synthetic-1 counts them"),
+                "{}",
+                line.says
+            );
+        }
+    }
+
+    #[test]
     fn an_opening_nobody_counted_is_called_an_estimate() {
         let mut data = data(8_000, false);
         data["scale"] = Value::Null;
