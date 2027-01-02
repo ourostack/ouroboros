@@ -1088,6 +1088,7 @@ impl FsTools {
         }
         let fits_to = last;
         if full && let Some((entries, end, cut_by_then, lossy_by_then)) = page {
+            // told: the footer names the shown range, why it stopped and the next start_line.
             shown.truncate(entries);
             (last, cut, lossy) = (end, cut_by_then, lossy_by_then);
         }
