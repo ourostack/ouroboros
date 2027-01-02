@@ -3093,15 +3093,21 @@ impl DaemonTools {
         DeskRecord::check_name(name).map_err(|e| e.to_string())?;
         if let Some(store) = &self.store {
             let source = store.tool_source(ctx, self.clock.now_ms());
-            if store.keep_line_sources(text, &source).is_ok()
+            // Kept for the line as the file will have it, and before the fence below, which holds
+            // the database.
+            let hidden = store.hide_chat_text(text).map_err(|e| e.to_string())?;
+            if store.keep_line_sources(&hidden, &source).is_ok()
                 && let Some(hook) = &self.on_arc_write
             {
                 hook();
             }
         }
-        (self.desk.append(kind, name, text))
-            .map(|p| format!("appended to {}", p.display()))
-            .map_err(|e| e.to_string())
+        ouro_arc::with_hidden_history(&self.bundle_root.join("state"), text, |hidden| {
+            self.desk.append(kind, name, hidden)
+        })
+        .map_err(|e| e.to_string())?
+        .map(|p| format!("appended to {}", p.display()))
+        .map_err(|e| e.to_string())
     }
 
     /// A note that starts with its day, today's unless it names one, so a search can tell its age.
@@ -3512,6 +3518,7 @@ impl ToolExecutor for DaemonTools {
             )
             .with_effect(Effect::Read, false),
             super::shared_login::descriptor(),
+            super::chat_secrets::descriptor(),
         ]
     }
 
@@ -3580,6 +3587,15 @@ impl ToolExecutor for DaemonTools {
             "vouch_for" => self.vouch_for(&call.input, ctx),
             "set_time_zone" => self.set_time_zone(&call.input, ctx),
             "shared_login" => super::shared_login::run(&self.bundle_root, &call.input, ctx, cancel),
+            "keep_secret" => super::chat_secrets::run(
+                &self.bundle_root,
+                self.store.as_deref(),
+                &self.redactor,
+                self.host().as_ref(),
+                &call.input,
+                ctx,
+                cancel,
+            ),
             other => Err(format!(
                 "unknown tool `{other}` in session {}",
                 ctx.session_id

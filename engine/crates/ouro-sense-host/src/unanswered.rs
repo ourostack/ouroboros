@@ -145,7 +145,7 @@ impl Host {
             || reply_target(p)
                 .and_then(|id| {
                     let known = |quote: &Quote| !matches!(quote.author, QuoteAuthor::Unknown);
-                    (sense_quote(p).filter(known)).or_else(|| self.recall_quote(p, &id))
+                    (self.sense_quote(p).filter(known)).or_else(|| self.recall_quote(p, &id))
                 })
                 .is_some_and(|quote| matches!(quote.author, QuoteAuthor::Agent))
     }
