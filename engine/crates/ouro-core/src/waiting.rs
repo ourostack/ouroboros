@@ -204,30 +204,41 @@ impl Wait {
 impl Waiting {
     /// What the model is asked in the one step that writes the word they are owed. It goes with
     /// that request only. A turn that has read `news` from another session keeps it for the step
-    /// after, unless waiting could hurt somebody. A `rest` then only means no word.
+    /// after, unless waiting could hurt somebody, and only when the request for their answer
+    /// `goes_on` meanwhile may the word leave it to that. A `rest` then only means no word.
     /// It asks for the voice because, in trials on 2027-01-01, a word written with little thought
     /// often came out formal without that.
     ///
     /// The word comes before the thinking, so it is asked to settle nothing (#6575). Asked for "the
     /// whole answer if you have it", claude-opus-5.6 at low effort settled 7 of 20 made-up
     /// questions that wanted a decision, and leaned on 8 more; asked like this, none (2027-01-02).
-    pub fn ask(&self, now_ms: u64, wait: &Wait, news: bool) -> String {
+    pub fn ask(&self, now_ms: u64, wait: &Wait, news: bool, goes_on: bool) -> String {
         let who = self.who.as_deref().unwrap_or("The person");
         let waited = span(now_ms.saturating_sub(wait.since_ms));
         let open = "You haven't thought it through yet and may come out either way, so that line has no yes or no in it, no leaning, and nothing you will do, are doing or have done beyond looking";
         let warning = "Only if somebody could be hurt by reading it a few seconds later, this line is that warning instead, saying what is wrong and what to do now; anything merely urgent can wait";
+        let answer = format!(
+            "the whole answer if nothing is left to weigh up, do or check, as with thanks or a fact you have. Anything else, above all what they want you to decide, agree to, do or change, gets {MORE} and then one short line of your own about what you're looking at first. {open}."
+        );
+        let news_waits = format!(
+            "What another of your sessions handed you stays out of it, even that it came: you are asked for that straight after. {warning}"
+        );
+        let to_come = ", without the MORE:, which only says that the answer is still to come. You go on right after, so start nothing else first.";
+        let no_answer = "If they asked for no answer, call rest instead, unless somebody is in danger and doesn't know it.";
         let (word, then) = match news {
+            true if goes_on => (
+                format!("{answer} {news_waits}"),
+                format!("{to_come} {no_answer}"),
+            ),
             true => (
                 format!(
-                    "one short line of your own about what they wrote, and end there. {open}. What another of your sessions handed you stays out of it, even that it came: you are asked for that straight after. {warning}"
+                    "one short line of your own about what they wrote, and end there. {open}. {news_waits}"
                 ),
-                ", so start nothing else first. If they asked for no answer, call rest instead, unless somebody is in danger and doesn't know it.",
+                format!(", so start nothing else first. {no_answer}"),
             ),
             false => (
-                format!(
-                    "the whole answer if nothing is left to weigh up, do or check, as with thanks or a fact you have. Anything else, above all what they want you to decide, agree to, do or change, gets {MORE} and then one short line of your own about what you're looking at first. {open}. {warning}"
-                ),
-                ", without the MORE:, which only says that the answer is still to come. You go on right after, so start nothing else first. If it needs no reply, call rest.",
+                format!("{answer} {warning}"),
+                format!("{to_come} If it needs no reply, call rest."),
             ),
         };
         format!(
