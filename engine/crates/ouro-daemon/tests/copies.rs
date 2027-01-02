@@ -13292,10 +13292,12 @@ fn a_note_only_watch_detail_keeps_the_owners_daemon_pause() {
             .last
             .unwrap();
         let board = ouro_mind::prompt::turn_context_of(&last).unwrap();
+        let page = std::fs::read_to_string(card.join("task.md")).unwrap();
+        let tasks = observer.store.list_scheduled_tasks().unwrap();
         assert_eq!(
             board.contains("1 idle cards ("),
             status != "watching",
-            "{board}",
+            "{board}\ncard: {page}\ntasks: {tasks:?}",
         );
         if status == "held" {
             assert!(board.contains("held;"), "{board}");
