@@ -35,6 +35,7 @@ mod doctor_tools;
 mod early_end;
 mod first_backup;
 mod flight_cli;
+mod habit_cli;
 mod hatch;
 mod launchd_check;
 mod mcp_cli;
@@ -1215,6 +1216,48 @@ const COMMANDS: &[Command] = &[
             "arc_store_error",
         ],
         example: "ouro-v2 sessions --limit 5 --json",
+    },
+    Command {
+        name: "habit list",
+        aliases: &[],
+        summary: "List the jobs the agent runs on a rhythm, the built-in ones too, with each one's cadence, status and last run",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[BUNDLE, AGENT],
+        refusals: &["agent_not_found", "bundle_unreadable", "arc_store_error"],
+        example: "ouro-v2 habit list --agent me",
+    },
+    Command {
+        name: "habit create",
+        aliases: &[],
+        summary: "Start a job the agent runs on a rhythm: writes habits/<name>.md, which a running agent reads within half a minute. Write what it should do in that file",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "name",
+            description: "The habit's name, which names its file",
+            required: true,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt(
+                "cadence",
+                "How often it runs: an interval like 30m or 1d, or a cron in UTC like \"0 4 * * *\" (default: only when the agent is asked to run it)",
+            ),
+        ],
+        refusals: &[
+            "agent_not_found",
+            "bundle_unreadable",
+            "arc_store_error",
+            "habit_write_failed",
+        ],
+        example: "ouro-v2 habit create daily-reflection --cadence 1d --agent me",
     },
     Command {
         name: "mcp list",
@@ -7989,6 +8032,8 @@ fn execute_for_bundle(
         "memory search" => memory_cli::search(p, &daemon, &agent),
         "obligations" => memory_cli::obligations(p, &daemon, &agent)?,
         "sessions" => memory_cli::sessions(p, &daemon, &agent),
+        "habit list" => habit_cli::list(&daemon, &agent),
+        "habit create" => habit_cli::create(p, &daemon)?,
         "mcp list" => mcp_cli::list(&daemon, &agent),
         "mcp updates" => mcp_cli::updates(p, &daemon, &agent),
         "mcp call" => mcp_cli::call(p, &daemon),

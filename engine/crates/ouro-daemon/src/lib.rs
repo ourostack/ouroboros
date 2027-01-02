@@ -4291,74 +4291,7 @@ impl Daemon {
     /// stay as they are.
     fn sync_habit_store(&self, state: &SharedState, bundle: &Bundle) {
         let store = &state.arc;
-        let mut habits: Vec<HabitInput> = bundle
-            .habits
-            .iter()
-            .map(|h| HabitInput {
-                file: h.file.clone(),
-                title: h.title.clone(),
-                cadence: h.cadence.clone(),
-                last_run: h.last_run.clone(),
-                status: h.status.clone(),
-                frontmatter: h.frontmatter.clone(),
-                body: h.body.clone(),
-            })
-            .collect();
-        let stored = |file: &str| {
-            let id = file.trim_end_matches(".md");
-            store.get_record(ouro_arc::KIND_HABITS, id).ok().flatten()
-        };
-        // A built-in habit first runs one rhythm after it was first stored, so keep that time.
-        let since = |file: &str, now: String| {
-            stored(file)
-                .and_then(|r| r.body.get("lastRun")?.as_str().map(String::from))
-                .unwrap_or(now)
-        };
-        // A `heartbeat.md` with no frontmatter sets no rhythm, so the built-in one stands.
-        habits.retain(|h| h.file != HEARTBEAT_FILE || !h.frontmatter.is_empty());
-        let saved_its_own = stored(HEARTBEAT_FILE)
-            .is_some_and(|r| heart::scheduler::synced_habit_file(&r).is_none());
-        if !saved_its_own && !habits.iter().any(|h| h.file == HEARTBEAT_FILE) {
-            let now = format_utc_iso8601(self.clock.now_ms());
-            habits.push(built_in_habit(
-                HEARTBEAT_FILE,
-                "Heartbeat",
-                ("cadence", "30m"),
-                Some(since(HEARTBEAT_FILE, now)),
-                include_str!("heartbeat.md").into(),
-            ));
-        }
-        if !habits.iter().any(|h| h.file == AX_REVIEW_FILE) {
-            // Its first review falls a week after the ledger started counting.
-            let counting_since = surface_usage::ledger_since(store)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| ouro_arc::day_from_ms(self.clock.now_ms()));
-            habits.push(built_in_habit(
-                AX_REVIEW_FILE,
-                "AX review",
-                ("cadence", "weekly"),
-                Some(format!("{counting_since}T00:00:00Z")),
-                include_str!("ax_review.md").replace("{agent}", &bundle.agent.name),
-            ));
-        }
-        if self.mcp_tools.has_server(friends_living::FRIENDS_SERVER) {
-            let today = ouro_arc::day_from_ms(self.clock.now_ms());
-            for (file, title, key, rhythm, body) in friends_living::HABITS {
-                if habits.iter().any(|h| h.file == file) {
-                    continue;
-                }
-                let last_run =
-                    (key == "cadence").then(|| since(file, format!("{today}T00:00:00Z")));
-                habits.push(built_in_habit(
-                    file,
-                    title,
-                    (key, rhythm),
-                    last_run,
-                    body.into(),
-                ));
-            }
-        }
+        let habits = self.habits_to_sync(Some(store), bundle);
         let failed = |e: ouro_arc::ArcError| {
             self.sink.emit(
                 TelemetryEvent::new(
@@ -4394,6 +4327,103 @@ impl Daemon {
         if receipt.inserted + receipt.updated > 0 || anchored > 0 || !retired.is_empty() {
             state.exporter.mark_dirty();
         }
+    }
+
+    /// The habits [`Daemon::sync_habit_store`] stores: `bundle`'s own and the built-in ones.
+    fn habits_to_sync(&self, store: Option<&ArcStore>, bundle: &Bundle) -> Vec<HabitInput> {
+        let mut habits: Vec<HabitInput> = bundle
+            .habits
+            .iter()
+            .map(|h| HabitInput {
+                file: h.file.clone(),
+                title: h.title.clone(),
+                cadence: h.cadence.clone(),
+                last_run: h.last_run.clone(),
+                status: h.status.clone(),
+                frontmatter: h.frontmatter.clone(),
+                body: h.body.clone(),
+            })
+            .collect();
+        let stored = |file: &str| {
+            let id = file.trim_end_matches(".md");
+            store?.get_record(ouro_arc::KIND_HABITS, id).ok().flatten()
+        };
+        // A built-in habit first runs one rhythm after it was first stored, so keep that time.
+        let since = |file: &str, now: String| {
+            stored(file)
+                .and_then(|r| r.body.get("lastRun")?.as_str().map(String::from))
+                .unwrap_or(now)
+        };
+        // A `heartbeat.md` with no frontmatter sets no rhythm, so the built-in one stands.
+        habits.retain(|h| h.file != HEARTBEAT_FILE || !h.frontmatter.is_empty());
+        let saved_its_own = stored(HEARTBEAT_FILE)
+            .is_some_and(|r| heart::scheduler::synced_habit_file(&r).is_none());
+        if !saved_its_own && !habits.iter().any(|h| h.file == HEARTBEAT_FILE) {
+            let now = format_utc_iso8601(self.clock.now_ms());
+            habits.push(built_in_habit(
+                HEARTBEAT_FILE,
+                "Heartbeat",
+                ("cadence", "30m"),
+                Some(since(HEARTBEAT_FILE, now)),
+                include_str!("heartbeat.md").into(),
+            ));
+        }
+        if !habits.iter().any(|h| h.file == AX_REVIEW_FILE) {
+            // Its first review falls a week after the ledger started counting.
+            let counting_since = store
+                .and_then(|store| surface_usage::ledger_since(store).ok().flatten())
+                .unwrap_or_else(|| ouro_arc::day_from_ms(self.clock.now_ms()));
+            habits.push(built_in_habit(
+                AX_REVIEW_FILE,
+                "AX review",
+                ("cadence", "weekly"),
+                Some(format!("{counting_since}T00:00:00Z")),
+                include_str!("ax_review.md").replace("{agent}", &bundle.agent.name),
+            ));
+        }
+        if self.mcp_tools.has_server(friends_living::FRIENDS_SERVER) {
+            let today = ouro_arc::day_from_ms(self.clock.now_ms());
+            for (file, title, key, rhythm, body) in friends_living::HABITS {
+                if habits.iter().any(|h| h.file == file) {
+                    continue;
+                }
+                let last_run =
+                    (key == "cadence").then(|| since(file, format!("{today}T00:00:00Z")));
+                habits.push(built_in_habit(
+                    file,
+                    title,
+                    (key, rhythm),
+                    last_run,
+                    body.into(),
+                ));
+            }
+        }
+        habits
+    }
+
+    /// The habits the scheduler has after its next look at `habits/`, by id: the bundle's own, the
+    /// built-in ones and any saved in `store` another way. Reads only.
+    pub fn habits(&self, store: Option<&ArcStore>) -> ouro_arc::Result<Vec<ouro_arc::Record>> {
+        let stored = store.map_or(Ok(Vec::new()), |store| store.list(ouro_arc::KIND_HABITS))?;
+        let cancelled = |habit: &ouro_arc::Record| {
+            heart::scheduler::habit_cancelled(ouro_arc::extract_habit_status(&habit.body))
+        };
+        let mut habits: Vec<ouro_arc::Record> = self
+            .habits_to_sync(store, self.bundle())
+            .iter()
+            .filter_map(HabitInput::record)
+            .collect();
+        for habit in stored {
+            let same = habits.iter_mut().find(|h| h.id == habit.id);
+            match same {
+                // The sync leaves a cancelled habit cancelled, whatever its file says.
+                Some(same) if cancelled(&habit) => *same = habit,
+                None if heart::scheduler::synced_habit_file(&habit).is_none() => habits.push(habit),
+                _ => {}
+            }
+        }
+        habits.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(habits)
     }
 
     /// The agent's other copies, when its bundle is synced.
