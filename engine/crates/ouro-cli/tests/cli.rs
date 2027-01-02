@@ -1109,6 +1109,11 @@ fn status_slow_read_names_the_missing_result_and_releases_its_wal_snapshot() {
     assert_eq!(out.exit, EXIT_REFUSED);
     assert_eq!(result["state"], "uncertain");
     assert_eq!(result["data"]["status"], "partial", "{result}");
+    assert_eq!(result["data"]["daemon_running"], false, "{result}");
+    assert!(
+        result["summary"].as_str().unwrap().contains("partly read"),
+        "{result}"
+    );
     assert!(
         result["data"]["state"]["read_error"]
             .as_str()
