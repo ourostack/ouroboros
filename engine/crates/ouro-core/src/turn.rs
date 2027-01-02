@@ -6607,6 +6607,8 @@ fn drive_on<'scope>(
     let mut gave_up: u32 = 0;
     // The request that had said nothing when a first word became due. It goes on meanwhile.
     let mut kept: Option<Running> = None;
+    // Whether a provider refused a request of this turn, so that it had to be repaired.
+    let mut repair = false;
     // Whether they were told of an answer whose request was let go for what there is to read first.
     let mut still_owed = false;
     // Since when what it has to say is held up like that, and how many times it was asked.
@@ -6876,112 +6878,88 @@ fn drive_on<'scope>(
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             // A tool's own model, such as a memory search, may have left its list there.
             deps.cancel.set_models_tried(Vec::new());
+            // One refused for what had to be repaired before would pass this stand-in over.
+            if repair && request.is_handed_over() {
+                request = request.without_thinking();
+            }
             let first = kept.take_if(|_| !word_step);
-            let beside = kept.as_ref();
-            let asks_first =
-                first.is_none() && (gives_way || until.is_some() || lets_go_after.is_some());
-            let asking = match beside {
-                Some(first) => deps.cancel.word_beside(first.cancel()),
-                None if word_step || asks_first => deps.cancel.first_request(),
-                None => deps.cancel.clone(),
+            let mut repairing =
+                (kept_picture_repair.take_if(|_| !word_step)).filter(|_| first.is_some());
+            if let Some(repair) = &repairing {
+                request = repair.candidate.clone();
+            }
+            let beside = kept.is_some();
+            let asks_first = gives_way || until.is_some() || lets_go_after.is_some();
+            // Asks for `request`, repaired or not, under a token of its own.
+            let mut ask = |request: &ModelRequest| {
+                let asking = match &kept {
+                    Some(first) => deps.cancel.word_beside(first.cancel()),
+                    None if word_step || asks_first => deps.cancel.first_request(),
+                    None => deps.cancel.clone(),
+                };
+                if gives_way {
+                    asking.gives_way();
+                }
+                if let Some(after) = lets_go_after {
+                    asking.lets_go_after(after);
+                }
+                stays |= word_step && first_word.late && asking.stay();
+                // A panic while this thread reads a request of its own ends that too.
+                let read_here = word_step || asks_first && until.is_none();
+                let ends = read_here.then(|| EndsWith(asking.clone()));
+                let heard = match until {
+                    _ if asking.gave_way() => Heard::Answer(Err(ModelError::Cancelled)),
+                    Some(until) => {
+                        let asked = asking.clone();
+                        Running::ask(requests, deps.model, request, asked, until, !wrote)
+                    }
+                    None => Heard::Answer(deps.model.complete(request, &asking)),
+                };
+                if let Heard::Silence(first) = &heard
+                    && !word_step
+                {
+                    first_word.beside.push(first.became());
+                }
+                (asking, ends, heard)
             };
-            if gives_way && asks_first {
-                asking.gives_way();
-            }
-            if let Some(after) = lets_go_after {
-                asking.lets_go_after(after);
-            }
-            // The request whose answer this is.
-            let own = (first.as_ref()).map_or_else(|| asking.clone(), |f| f.cancel().clone());
-            let beside = beside.is_some();
-            stays |= word_step && first_word.late && asking.stay();
-            // A panic while this thread reads a request of its own ends that too.
-            let read_here = word_step || asks_first && until.is_none();
-            let _ends = read_here.then(|| EndsWith(asking.clone()));
-            let mut picture_ids = Vec::new();
-            let mut repair_original = request.clone();
-            let mut resumed_repair = false;
-            let mut failed_picture_requests = Vec::new();
-            if first.is_some()
-                && let Some(repair) = kept_picture_repair.take()
-            {
-                request = repair.candidate;
-                picture_ids = repair.omitted;
-                repair_original = repair.original;
-                resumed_repair = true;
-                failed_picture_requests = repair.failed;
-            } else if !word_step {
-                kept_picture_repair = None;
-            }
             promised = first.as_ref().is_some_and(|first| first.promised);
             became = first.as_ref().map(Running::became);
-            let heard = match (first, until) {
-                (Some(first), _) => first.hear(until),
-                (None, _) if asking.gave_way() => Heard::Answer(Err(ModelError::Cancelled)),
-                (None, Some(until)) => {
-                    let asked = own.clone();
-                    let heard = Running::ask(requests, deps.model, &request, asked, until, !wrote);
-                    if let Heard::Silence(first) = &heard
-                        && !word_step
-                    {
-                        first_word.beside.push(first.became());
-                    }
-                    heard
-                }
-                (None, None) => Heard::Answer(deps.model.complete(&request, &asking)),
+            // The request whose answer this is.
+            let (mut own, mut _ends, heard) = match first {
+                Some(first) => (first.cancel().clone(), None, first.hear(until)),
+                None => ask(&request),
             };
-            let sent = match heard {
-                Heard::Answer(sent) => sent,
-                // A word that is late is let go, and the answer is likely as near as another would be.
-                Heard::Silence(word) if word_step => {
-                    word.cancel().give_up();
-                    first_word.tries = WORD_TRIES;
-                    break None;
-                }
-                Heard::Silence(mut first) => {
-                    // A word may promise what it says.
-                    deps.cancel.stays();
-                    // Somebody already waited when the news came: it is asked about on its own.
-                    if held && !opened_unasked {
-                        first.let_go("first_request_let_go_read_news");
-                    } else {
-                        if resumed_repair {
-                            kept_picture_repair = Some(PendingPictureRepair {
-                                original: repair_original,
-                                candidate: request.clone(),
-                                omitted: picture_ids,
-                                failed: failed_picture_requests,
-                            });
-                        }
-                        kept = Some(first);
-                    }
-                    break None;
-                }
-            };
-            if sent.is_err() {
-                asking.take();
-            }
-            hung = own.hung();
-            let goes_on = beside || own.gave_way();
-            let mut repair_running = None;
-            let sent = match sent {
+            let heard = match heard {
                 // The older model gets the blocked request as it is or not at all.
-                Err(ModelError::InvalidRequest(why)) if !request.is_handed_over() => {
+                Heard::Answer(Err(ModelError::InvalidRequest(why)))
+                    if !request.is_handed_over() =>
+                {
                     deps.telemetry.emit(
                         event(deps, cfg, "invalid_request_repaired", Level::Warn)
                             .attr("step", breaker.steps())
                             .attr("error", why.as_str()),
                     );
-                    if resumed_repair {
-                        failed_picture_requests.push(request.clone());
-                        picture_ids.clear();
-                    }
-                    let (last_sent, answer) = retry_invalid_request(
-                        &repair_original,
+                    repair = true;
+                    let mut pictures = match repairing.take() {
+                        Some(mut pictures) => {
+                            pictures.failed.push(request.clone());
+                            pictures.omitted.clear();
+                            pictures
+                        }
+                        None => PendingPictureRepair {
+                            original: request.clone(),
+                            candidate: request.clone(),
+                            omitted: Vec::new(),
+                            failed: Vec::new(),
+                        },
+                    };
+                    let mut failed = Vec::new();
+                    let (last_sent, heard) = retry_invalid_request(
+                        &pictures.original,
                         deps.model,
                         &why,
-                        &mut picture_ids,
-                        &failed_picture_requests,
+                        &mut pictures.omitted,
+                        &pictures.failed,
                         |candidate| {
                             if let Some(fence) = dctx.ownership_fence {
                                 fence.verify_still_owner()?;
@@ -6990,81 +6968,64 @@ fn drive_on<'scope>(
                                 return Err(ModelError::Cancelled.into());
                             }
                             deps.cancel.beat();
-                            let heard = match until {
-                                Some(until) => Running::ask(
-                                    requests,
-                                    deps.model,
-                                    candidate,
-                                    deps.cancel.first_request(),
-                                    until,
-                                    !wrote,
-                                ),
-                                None => Heard::Answer(deps.model.complete(candidate, &asking)),
-                            };
+                            own.take();
+                            let heard;
+                            (own, _ends, heard) = ask(candidate);
                             match heard {
-                                Heard::Answer(answer) => Ok(Some(answer?)),
-                                Heard::Silence(first) => {
-                                    first_word.beside.push(first.became());
-                                    repair_running = Some(first);
-                                    Ok(None)
+                                Heard::Answer(Err(error)) => {
+                                    failed.push(candidate.clone());
+                                    Err(error.into())
                                 }
+                                heard => Ok(heard),
                             }
                         },
                     );
+                    // Blocked next, it is this one the older model gets.
                     request = last_sent;
-                    answer
+                    pictures.candidate = request.clone();
+                    // None of them goes out again if the last one is refused later.
+                    pictures.failed.append(&mut failed);
+                    repairing = Some(pictures);
+                    heard
                 }
-                other => other.map(Some).map_err(TurnError::from),
+                heard => Ok(heard),
             };
-            if let Some(mut first) = repair_running {
-                if held {
-                    first.let_go("first_request_let_go_read_news");
-                } else {
-                    kept_picture_repair = Some(PendingPictureRepair {
-                        original: repair_original,
-                        candidate: request.clone(),
-                        omitted: picture_ids,
-                        failed: failed_picture_requests,
-                    });
-                    kept = Some(first);
+            let sent = match heard {
+                // A word that is late is let go, and the answer is likely as near as another would be.
+                Ok(Heard::Silence(word)) if word_step => {
+                    word.cancel().give_up();
+                    first_word.tries = WORD_TRIES;
+                    break None;
                 }
-                break None;
-            }
-            if took_in(&sent) {
-                dctx.refused_picture_ids.extend(picture_ids);
+                Ok(Heard::Silence(mut first)) => {
+                    // A word may promise what it says.
+                    deps.cancel.stays();
+                    // Somebody already waited when the news came: it is asked about on its own.
+                    if held && !opened_unasked {
+                        first.let_go("first_request_let_go_read_news");
+                    } else {
+                        kept_picture_repair = repairing;
+                        kept = Some(first);
+                    }
+                    break None;
+                }
+                Ok(Heard::Answer(sent)) => sent.map_err(TurnError::from),
+                Err(err) => Err(err),
+            };
+            if took_in(&sent)
+                && let Some(pictures) = repairing
+            {
+                dctx.refused_picture_ids.extend(pictures.omitted);
             }
             let stream = match sent {
-                Ok(Some(stream)) => stream,
-                Ok(None) => unreachable!("a silent repair keeps its running request"),
-                Err(TurnError::Model(error)) if no_word_came(&error, goes_on) => break None,
-                Err(err @ TurnError::Model(ModelError::Refused(_))) => return Err(err),
-                Err(TurnError::Model(ModelError::Cancelled)) if timed_out() => {
+                Ok(stream) => stream,
+                Err(TurnError::Model(ModelError::Cancelled))
+                    if timed_out() && !beside && !own.gave_way() =>
+                {
                     return Ok(TurnOutcome::TimedOut { usage: *usage });
                 }
-                Err(TurnError::Model(ModelError::RefusedForNow {
-                    category,
-                    fallback: to,
-                })) => {
-                    take_over(deps, cfg, fallback, category, *to, before(cut_start))?;
-                    if let Some(mut first) = kept.take() {
-                        first.let_go("first_request_let_go_turn_handed_over");
-                    }
-                    hand_over(&mut request, &system, fallback);
-                    continue;
-                }
-                Err(err) => {
-                    if let Some(fence) = dctx.ownership_fence
-                        && fence.is_lost()
-                    {
-                        return Err(fence.lost_error());
-                    }
-                    let TurnError::Model(err) = err else {
-                        return Err(err);
-                    };
-                    after_a_stand_in(deps, cfg, fallback, &request, err, cut_start, before)?;
-                    hand_over(&mut request, &system, fallback);
-                    continue;
-                }
+                Err(TurnError::Model(error)) => Box::new(std::iter::once(Err(error))),
+                Err(err) => return Err(err),
             };
             let stream = crate::copied_label::dropped_from(stream);
             // Alive until the reply's first words: what comes before them (usage, thinking) says
@@ -7173,7 +7134,7 @@ fn drive_on<'scope>(
                 }
             };
             own.done();
-            asking.take();
+            own.take();
             cut_start |= shown_some && response_res.is_err();
             hung = own.hung();
             let goes_on = beside || own.gave_way();
@@ -7182,31 +7143,37 @@ fn drive_on<'scope>(
                 Ok(_) if own.gave_way() && !shown_some => break None,
                 Ok(resp) => {
                     if word_step {
-                        first_word.came(deps, cfg, &resp.usage, asking.first_byte());
+                        first_word.came(deps, cfg, &resp.usage, own.first_byte());
                     }
                     break Some(resp);
                 }
                 Err(error) if no_word_came(&error, goes_on && !shown_some) => break None,
                 Err(err @ ModelError::Refused(_)) => return Err(err.into()),
-                // What it had begun to say isn't kept, as its docs ask.
-                Err(ModelError::RefusedForNow {
-                    category,
-                    fallback: to,
-                }) => {
-                    take_over(deps, cfg, fallback, category, *to, before(cut_start))?;
-                    if let Some(mut first) = kept.take() {
-                        first.let_go("first_request_let_go_turn_handed_over");
-                    }
-                    hand_over(&mut request, &system, fallback);
-                    continue;
-                }
                 Err(err) => {
                     if let Some(fence) = dctx.ownership_fence
                         && fence.is_lost()
                     {
                         return Err(fence.lost_error());
                     }
+                    // What it had begun to say isn't kept, as the docs of a block ask.
                     after_a_stand_in(deps, cfg, fallback, &request, err, cut_start, before)?;
+                    // Whoever takes over from the word or from the request beside it starts on the
+                    // answer, and a word that is still due is asked for beside that.
+                    if word_step || became.is_some() {
+                        let pictures = kept_picture_repair.take();
+                        if let Some(mut first) = kept.take() {
+                            // Unless it was refused without them too, nobody will say whether
+                            // these were the ones, and a stand-in is asked once.
+                            if !first.was_invalid()
+                                && let Some(pictures) = pictures
+                            {
+                                dctx.refused_picture_ids.extend(pictures.omitted);
+                            }
+                            first.let_go("first_request_let_go_turn_handed_over");
+                        }
+                        first_word.held = cfg.effort;
+                        break None;
+                    }
                     hand_over(&mut request, &system, fallback);
                     continue;
                 }
@@ -7219,14 +7186,14 @@ fn drive_on<'scope>(
                 deps.telemetry.emit(silent.attr("times", gave_up));
             }
             // Unless the first request began in its place, a word was asked for and didn't come. A
-            // late one counts even when a second try took its place.
-            if stays
-                || word_step && (kept.as_ref()).is_some_and(|first| first.cancel().leaves_room())
-            {
+            // late one counts even when a second try took its place. None counts once another model
+            // takes over.
+            let beside = kept.as_ref().filter(|_| word_step).map(Running::cancel);
+            if beside.is_some_and(|first| first.leaves_room() || stays && !first.needs_no_word()) {
                 first_word.asked(&[]);
             }
             first_word.let_go = true;
-            first_word.had_request = word_due.is_some();
+            first_word.had_request |= word_due.is_some();
             continue;
         };
         if let Some(fence) = dctx.ownership_fence {
@@ -8063,10 +8030,11 @@ fn send_text(message: &mut Message, input: serde_json::Value, id: String) {
     blocks.insert(first.unwrap_or(blocks.len()), send);
 }
 
-/// Who answers after `err`, when that came from a model asked in a blocked one's place: the next
-/// one, or nobody, and then what stands is the block. One that stood in before the turn stopped and
-/// can't be asked now gives way to the agent's own model, which isn't told what came before, so not
-/// once they may have seen the start of its answer. Any other error stays what it is.
+/// Who answers after `err`. A block names them itself. When `err` came from a model asked in a
+/// blocked one's place, it is the next one, or nobody, and then what stands is the block. One that
+/// stood in before the turn stopped and can't be asked now gives way to the agent's own model, which
+/// isn't told what came before, so not once they may have seen the start of its answer. Any other
+/// error stays what it is.
 fn after_a_stand_in(
     deps: &TurnDeps,
     cfg: &TurnConfig,
@@ -8076,6 +8044,13 @@ fn after_a_stand_in(
     cut_start: bool,
     before: impl Fn(bool) -> String,
 ) -> Result<(), TurnError> {
+    if let ModelError::RefusedForNow {
+        category,
+        fallback: to,
+    } = err
+    {
+        return take_over(deps, cfg, fallback, category, *to, before(cut_start));
+    }
     let err = model_failed(deps, cfg, request, err);
     let Some((to, blocked)) = fallback.clone() else {
         return Err(err.into());
