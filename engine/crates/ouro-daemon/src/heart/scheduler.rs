@@ -1953,11 +1953,16 @@ impl BackgroundScheduler {
                 }
             }
             self.went_on();
-            let claim_token = format!("sched-{now_ms}-{}", random_hex(&OsRng, 4));
-            let eligible =
-                |task: &ScheduledTask| !skipped_task_ids.contains(&task.id) && !unchecked(task);
+            let claimed_at_ms = self.daemon.clock().now_ms();
+            let claim_token = format!("sched-{claimed_at_ms}-{}", random_hex(&OsRng, 4));
+            // A fresh claim time must not admit work outside this pass's admission checks.
+            let eligible = |task: &ScheduledTask| {
+                task.next_run_ms.is_some_and(|due| due <= now_ms)
+                    && !skipped_task_ids.contains(&task.id)
+                    && !unchecked(task)
+            };
             let mut claimed =
-                match arc.claim_due_scheduled_task_where(now_ms, &claim_token, eligible) {
+                match arc.claim_due_scheduled_task_where(claimed_at_ms, &claim_token, eligible) {
                     Ok(Some(c)) => c,
                     Ok(None) => break,
                     Err(e) => {
@@ -1966,6 +1971,7 @@ impl BackgroundScheduler {
                     }
                 };
 
+            let now_ms = claimed_at_ms;
             let run_session = format!("scheduled:{}", claimed.task.id);
             let occurrence_ms = claimed.task.next_run_ms.unwrap_or(now_ms);
             let run_key = crate::heart::copies::task_run(&claimed.task.id, occurrence_ms);
@@ -2104,7 +2110,7 @@ impl BackgroundScheduler {
         );
         if delivered {
             receipt.outcome = "completed".into();
-            receipt.summary = "The busy chat sent the reminder.".into();
+            receipt.summary = "The chat has the reminder.".into();
         } else if submitted {
             receipt.outcome = "submitted".into();
             receipt.summary =
@@ -2516,8 +2522,14 @@ impl BackgroundScheduler {
                 })
             })
             .collect();
+        // The chat has it now, and may decide to say nothing.
+        let in_chat = |sense: &str, conv: &str| {
+            super::began_by_itself(&run_session)
+                && (self.daemon.saved_turn_handed(&run_session, &key).iter())
+                    .any(|(s, c)| is_there((s, c), sense, conv))
+        };
         let verdict = target.as_ref().map(|(sense, conv)| {
-            if !handed && wrote_in(sense, conv) {
+            if !handed && (wrote_in(sense, conv) || in_chat(sense, conv)) {
                 return ReminderVerdict::Delivered;
             }
             // A handed reminder settles with the chat that took it, whatever else the run sent.
@@ -3214,11 +3226,13 @@ impl BackgroundScheduler {
             && scheduler_lane(&self.daemon) == LaneName::Inner
         {
             self.habit_stage(&rec.id, "the previous heartbeat's followup to finish");
+            let desk = (self.daemon.desk_home()).filter(|_| self.daemon.bundle().agent.desk);
             match crate::proprioception::inner::fix::dispatch(
                 &self.daemon,
                 arc,
                 self.lanes.executor(LaneName::Inner),
                 || admit_habit_run(remaining),
+                &|issue| crate::hands::friction_issue::check(desk.as_deref(), issue),
             ) {
                 Ok(true) => return 2,
                 Ok(false) => {}
@@ -3821,6 +3835,7 @@ impl HabitRunner for LiveHabitRunner {
             bundle.root(),
             log.as_ref(),
             self.clock.as_ref(),
+            bundle.agent.context.clone(),
         );
         // A habit's history is read at the trust it runs with now.
         let mut looped = crate::TrimmingExecutor::new(
@@ -3908,7 +3923,13 @@ impl HabitRunner for LiveHabitRunner {
             None,
             false,
         );
-        let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
+        let own_jobs = OwnJobs::of_turn(
+            &self.store,
+            &self.redactor,
+            &session,
+            &cancel,
+            self.clock.now_ms(),
+        );
         let prompt = Message::user_text(prompt);
         let said = applies.as_ref().and_then(|applies| {
             applies.opening(
@@ -4867,6 +4888,164 @@ mod tests {
     }
 
     #[test]
+    fn a_restarted_job_gets_a_fresh_quiet_period_before_monitoring() {
+        for retrying in [false, true] {
+            for (monitor_first, paused_ms) in [
+                (false, 0),
+                (true, 0),
+                (false, 60 * 60_000),
+                (true, 60 * 60_000),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                bundle(root, false);
+                let start_ms = 1_800_000;
+                let clock = Arc::new(ManualClock::new(start_ms));
+                let daemon = Arc::new(Daemon::open(root).unwrap().with_clock(clock.clone()));
+                let arc = daemon.arc_store().unwrap();
+                let mut task = arc.wake_task(
+                    "job".into(),
+                    "Job".into(),
+                    "Work".into(),
+                    "family",
+                    start_ms,
+                );
+                task.status = "running".into();
+                task.claim_token = Some("before-restart".into());
+                task.claimed_at_ms = Some(start_ms);
+                arc.create_scheduled_task(&task).unwrap();
+                arc.put_record(
+                    ouro_arc::KIND_HAND_OFFS,
+                    "job",
+                    &json!({
+                        "asker": "chat", "job": "Work", "done_when": "Done",
+                        "began_ms": start_ms, "moved_ms": start_ms,
+                        "stuck": retrying.then_some("the previous attempt failed")
+                    }),
+                )
+                .unwrap();
+
+                let before_restart = crate::heart::monitors::scan(&daemon, clock.now_ms());
+                assert!(before_restart.fired.is_empty(), "{before_restart:?}");
+                assert!(before_restart.errors.is_empty(), "{before_restart:?}");
+                drop(arc);
+                drop(daemon);
+                clock.advance(60 * 60_000);
+                let daemon = Arc::new(Daemon::open(root).unwrap().with_clock(clock.clone()));
+                let arc = daemon.arc_store().unwrap();
+                let scheduler = BackgroundScheduler::new(
+                    daemon.clone(),
+                    Arc::new(SyntheticModel),
+                    SchedulerConfig::default(),
+                );
+                daemon.set_paused(true).unwrap();
+                let paused = scheduler.tick_tasks(None);
+                assert!(paused.skipped_paused);
+                assert!(paused.monitors_fired.is_empty(), "{paused:?}");
+                clock.advance(paused_ms);
+                daemon.set_paused(false).unwrap();
+                let restarted_at = clock.now_ms();
+                if monitor_first {
+                    let first = crate::heart::monitors::scan(&daemon, clock.now_ms());
+                    assert!(first.fired.is_empty(), "{first:?}");
+                    assert!(first.errors.is_empty(), "{first:?}");
+                }
+                let start = |_: &ArcStore, _: &ClaimedScheduledTask, _: u64| Ok(());
+                let first = scheduler.tick_tasks(Some(&start));
+                assert!(first.monitors_fired.is_empty(), "{first:?}");
+                assert!(first.errors.is_empty(), "{first:?}");
+                let claimed = arc.get_scheduled_task("job").unwrap().unwrap().body;
+                assert_eq!(claimed.status, "running");
+                assert_eq!(claimed.claimed_at_ms, Some(restarted_at));
+
+                clock.advance(15 * 60_000 - 1);
+                let before = crate::heart::monitors::scan(&daemon, clock.now_ms());
+                assert!(before.fired.is_empty(), "{before:?}");
+                assert!(before.errors.is_empty(), "{before:?}");
+                clock.advance(1);
+                let quiet = crate::heart::monitors::scan(&daemon, clock.now_ms());
+                assert_eq!(quiet.fired, ["wake-job-1"]);
+                assert!(quiet.errors.is_empty(), "{quiet:?}");
+                let notice = arc.get_scheduled_task("wake-job-1").unwrap().unwrap().body;
+                assert!(notice.prompt.contains("no step finished for 15 minutes"));
+                let again = crate::heart::monitors::scan(&daemon, clock.now_ms());
+                assert!(again.fired.is_empty(), "{again:?}");
+                assert!(again.errors.is_empty(), "{again:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_job_claimed_later_in_a_pass_gets_its_own_quiet_period() {
+        let dir = tempfile::tempdir().unwrap();
+        bundle(dir.path(), false);
+        let clock = Arc::new(ManualClock::new(1_800_000));
+        let daemon = Arc::new(Daemon::open(dir.path()).unwrap().with_clock(clock.clone()));
+        let arc = daemon.arc_store().unwrap();
+        for id in ["earlier", "job"] {
+            arc.create_scheduled_task(&arc.wake_task(
+                id.into(),
+                id.into(),
+                "Work".into(),
+                "family",
+                clock.now_ms(),
+            ))
+            .unwrap();
+        }
+        arc.create_scheduled_task(&arc.wake_task(
+            "future".into(),
+            "Future".into(),
+            "Work".into(),
+            "family",
+            clock.now_ms() + 1,
+        ))
+        .unwrap();
+        arc.put_record(
+            ouro_arc::KIND_HAND_OFFS,
+            "job",
+            &json!({"asker":"chat","job":"Work","done_when":"Done"}),
+        )
+        .unwrap();
+        let scheduler = BackgroundScheduler::new(
+            daemon.clone(),
+            Arc::new(SyntheticModel),
+            SchedulerConfig::default(),
+        );
+        let started = RefCell::new(Vec::new());
+        let start = |_: &ArcStore, task: &ClaimedScheduledTask, at: u64| {
+            started.borrow_mut().push((task.task.id.clone(), at));
+            if task.task.id == "earlier" {
+                clock.advance(20 * 60_000);
+            }
+            Ok(())
+        };
+        let report = scheduler.tick_tasks(Some(&start));
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(
+            *started.borrow(),
+            [
+                ("earlier".into(), 1_800_000),
+                ("job".into(), clock.now_ms())
+            ]
+        );
+        assert_eq!(
+            arc.get_scheduled_task("future")
+                .unwrap()
+                .unwrap()
+                .body
+                .status,
+            "active"
+        );
+        let first = crate::heart::monitors::scan(&daemon, clock.now_ms());
+        assert!(first.fired.is_empty(), "{first:?}");
+        assert!(first.errors.is_empty(), "{first:?}");
+        clock.advance(15 * 60_000);
+        let quiet = crate::heart::monitors::scan(&daemon, clock.now_ms());
+        assert_eq!(quiet.fired, ["wake-job-1"]);
+        assert!(quiet.errors.is_empty(), "{quiet:?}");
+    }
+
+    #[test]
     fn a_habit_held_by_its_previous_process_leaves_the_pass_slot_for_other_due_work() {
         for held_id in ["alpha", "heartbeat"] {
             let dir = tempfile::tempdir().unwrap();
@@ -5173,6 +5352,7 @@ mod pause_comparison {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         };
         let due = "2026-12-26T22:17:00Z";
         for (id, until) in

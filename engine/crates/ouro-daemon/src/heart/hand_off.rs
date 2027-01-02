@@ -30,7 +30,7 @@ use crate::heart::scheduler::resolve_task_trust;
 use crate::proprioception::card_words::CardDesks;
 use ouro_arc::{
     ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask,
-    TASK_PAUSED, TASK_WATCHING,
+    TASK_PAUSED, TASK_WATCHING, format_iso8601_utc,
 };
 use ouro_core::exec::{Answering, UnderWay};
 use ouro_core::redact::SecretRedactor;
@@ -79,6 +79,9 @@ pub(crate) struct HandOff {
     /// The plan it belongs to and which part, or where one was looked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     part_of: Option<String>,
+    /// What they asked and the card it goes on once this is over. `None` without a card, and for a guest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_card: Option<OnCard>,
     /// Who asked for it and where, for a habit it makes. `None` when that isn't known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) origin: Option<HabitOrigin>,
@@ -259,6 +262,62 @@ struct Ended {
     left: String,
     /// The last thing it wrote, whole.
     text: String,
+}
+
+/// What a person asked, for the `## Asked for` of the card a job is part of. Desk takes up first
+/// what somebody asked for, and knows it only by the open items there. It starts a worker on those,
+/// so they go there once the job has ended and nobody has it go on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OnCard {
+    cards: String,
+    /// What they wrote, each on one line, and when, oldest first.
+    asked: Vec<(u64, String)>,
+}
+
+impl OnCard {
+    fn add(&mut self, words: &str, at_ms: u64) {
+        let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.asked.push((at_ms, words));
+    }
+
+    /// How to put it there. Whether words ask for anything takes a reader, so that is left to
+    /// whoever reads this. With `refused`, the job whose request a model refused, it names that job
+    /// instead of their words.
+    fn how(&self, refused: Option<&str>) -> String {
+        let line = |at_ms: u64, what: &str, parts: &str| {
+            let at = format_iso8601_utc(at_ms);
+            let (day, time) = (&at[..10], &at[11..16]);
+            format!("- **{day} {time} UTC, <their name>:** {what}\n  - [ ] {parts}\n")
+        };
+        let lines: String = match (refused, self.asked.first()) {
+            (Some(id), Some((at_ms, _))) => {
+                let what = format!("what they asked in job `{id}`");
+                line(*at_ms, &what, "what is left of it")
+            }
+            _ => {
+                let asked = self.asked.iter();
+                let each = "<each thing they asked for, on a line of its own>";
+                asked
+                    .map(|(at_ms, words)| line(*at_ms, &format!("\"{words}\""), each))
+                    .collect()
+            }
+        };
+        format!(
+            "\nOnce you have told them, and unless this job goes on or you hand the rest off: what \
+             they asked has to stand on the card this is part of ({}), or whatever is left of it \
+             waits as if nobody asked. Read that card's `## Asked for`. Each ask below that asks \
+             for something and isn't there yet goes at the end of that section, or in a new one if \
+             there is none, with `task_update` and its `replace_section`. That replaces the whole \
+             section, so give it all that stands there too, without the heading. Then read the \
+             card again to see that it is there.\n\
+             {lines}\
+             Write `- [x]` for what is done, and tick what stands there already once it is. If \
+             something is left, say what in the card's next step, and if the card is done or \
+             archived, bring it back to `processing`: Desk then starts a worker on it. Words that \
+             only talk something over, answer a question or ask how it stands add nothing.",
+            self.cards
+        )
+    }
 }
 
 /// A look at finished work by someone who knows only what was asked ([`fresh_look`]).
@@ -562,6 +621,13 @@ impl HandOff {
                 )
             }
         });
+        // Another try may still do it, so the news of the last one has this.
+        if kind == Kind::Ended
+            && !news.is_some_and(|n| n.one_waits)
+            && let Some(theirs) = self.on_card.as_ref().filter(|on| !on.asked.is_empty())
+        {
+            body.push_str(&theirs.how(refused.then_some(id)));
+        }
         body
     }
 
@@ -1222,6 +1288,32 @@ fn start(
     let tool = tool_for(input, ctx, tools)?;
     let asker = ouro_hands::chat_of(Some(store), ctx);
     let asked = host.and_then(|host| who_asked(host, &asker, answer_to.as_ref(), ctx.trust));
+    let desk = bundle_root.filter(|root| desk_roots(root).iter().any(|(_, desk)| desk.is_dir()));
+    let live_cards = |root: &Path, text: &str| {
+        let named = CardDesks::read(root).named(text, []);
+        let live = named.into_iter().filter(|id| is_card(root, id));
+        live.map(|id| format!("`{id}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let plan = part_of.unwrap_or_default();
+    let cards = desk.map(|root| live_cards(root, &format!("{plan}\n{job}")));
+    // The brief may name other cards too, and the ask is on this one.
+    let its_card = desk.map(|root| live_cards(root, plan));
+    // A guest's job has no desk to put them on.
+    let theirs = its_card
+        .filter(|cards| !cards.is_empty() && !ctx.trust.is_guest())
+        .map(|cards| {
+            let sent_ms = asked.as_ref().map(|(_, message)| message.sent_at);
+            let mut theirs = OnCard {
+                cards,
+                asked: Vec::new(),
+            };
+            if let Some(words) = words {
+                theirs.add(words, sent_ms.filter(|at| *at > 0).unwrap_or(now_ms));
+            }
+            theirs
+        });
     let made = format!("{PREFIX}{now_ms}-{}", random_hex(&OsRng, 4));
     let mut ids = Vec::new();
     let mut rows = Vec::new();
@@ -1309,6 +1401,7 @@ fn start(
             done_when: done_when.into(),
             words: words.map(Into::into),
             part_of: part_of.map(Into::into),
+            on_card: theirs.clone(),
             group: (tries > 1).then(|| made.clone()),
             nth,
             // A strand's begin when the scan starts it.
@@ -1347,15 +1440,6 @@ fn start(
         (None, Some(_)) => "to be told to the person where they asked",
         (None, None) => "in a turn of your own, since `answer_to` names no chat",
     };
-    let desk = bundle_root.filter(|root| desk_roots(root).iter().any(|(_, desk)| desk.is_dir()));
-    let cards = desk.map(|root| {
-        let named =
-            CardDesks::read(root).named(&format!("{}\n{job}", part_of.unwrap_or_default()), []);
-        let live = named.into_iter().filter(|id| is_card(root, id));
-        live.map(|id| format!("`{id}`"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    });
     let placed = match cards {
         Some(cards) if !cards.is_empty() => {
             format!(" Its brief and its result name the card it is for: {cards}.")
@@ -1413,6 +1497,33 @@ pub(crate) fn asked_in(
 ) -> Option<InboundParams> {
     let (from, asked) = of(store, job_in(session)?)?.asked?;
     (from == sense && asked.conversation_id == chat).then_some(asked)
+}
+
+/// A reporting job may mention a backup only to the one-to-one family chat that asked for it.
+pub(crate) fn family_report_to(
+    store: &ArcStore,
+    session: &str,
+    trust: Trust,
+) -> Option<crate::ReplyTo> {
+    if trust != Trust::Family {
+        return None;
+    }
+    let job = of(store, job_in(session)?)?;
+    let (sense, asked) = job.asked?;
+    if ouro_sense_host::identity::is_group(&asked.transport, &asked.transport_meta) {
+        return None;
+    }
+    let to = job.answer_to?;
+    let to = crate::hands::tools::destination(&to).ok()?;
+    if to.sense != sense || to.conversation_id != asked.conversation_id {
+        return None;
+    }
+    Some(crate::ReplyTo {
+        sense,
+        conversation_id: asked.conversation_id,
+        message_id: None,
+        in_reply_to: to.in_reply_to.map(str::to_owned),
+    })
 }
 
 /// Starts the coding tool on each of the jobs `ids` at once, and returns why some didn't start.
@@ -1956,6 +2067,11 @@ fn say_whole(
         // One that somebody still looks at is no news yet.
         let finished = job.ended.as_ref().filter(|e| e.stopped.is_none());
         let untold = finished.filter(|_| !job.done).map(how_it_ended);
+        if let (Some(words), Some(on_card)) =
+            (theirs.filter(|_| !ctx.trust.is_guest()), &mut job.on_card)
+        {
+            on_card.add(words, now_ms);
+        }
         job.words_since.extend(theirs.map(Into::into));
         job.wake = None;
         // What comes of it now is told afresh. One that was over goes on to something else than the
@@ -2016,6 +2132,7 @@ fn say_whole(
     let ((next, result), was, set) = told.map_err(|asks| {
         format!("{asks}\nAnswer that with `say`, along with what you wanted to tell it.")
     })?;
+    let was_over = was.0.done || was.0.ended.is_some();
     if let Some(mut heard) = heard.take() {
         forget_unsaved(store, id, &mut heard);
         if was_held && word != Some(WaitWord::GoOn) && word != Some(WaitWord::Wait) {
@@ -2068,6 +2185,20 @@ fn say_whole(
         "told": id,
         "next": format!("{next} You are woken again when it has news."),
     });
+    // The news of its end may have had the chat put a line there already.
+    if let Some(on) = set
+        .0
+        .on_card
+        .as_ref()
+        .filter(|on| was_over && !on.asked.is_empty())
+    {
+        told["asked_for"] = json!(format!(
+            "If you put an open line for this job under `## Asked for` on {}, take it off while \
+             the job goes on, or Desk starts a worker beside it. The news of its end gives you \
+             the line again.",
+            on.cards
+        ));
+    }
     if let Some(result) = result {
         told["until_now"] = json!(result);
     }
@@ -2708,9 +2839,19 @@ pub(crate) fn scan(
         let same_work = |r: &Row| beside.contains(&r.id) && r.job.beside.contains(&id);
         let others = || rows.iter().filter(|r| same_work(r));
         let one_waits = others().any(|r| !r.is_over());
+        // Each try may have been told more by itself, and the last of them to be over tells it all.
+        let all = || tries.iter().map(|i| &rows[*i]).chain(others());
+        let asked = all().filter_map(|r| r.job.on_card.as_ref());
+        let mut asked: Vec<_> = asked.flat_map(|on| on.asked.clone()).collect();
+        asked.sort();
+        let mut seen = HashSet::new();
+        asked.retain(|(_, words)| seen.insert(words.clone()));
         // One that ended in the same moment may not have been told of yet.
         let result = |r: &Row| r.job.ended.as_ref().is_some_and(|e| e.stopped.is_none());
         rows[at].job.has_result |= others().any(|r| r.is_over() && result(r));
+        if let Some(on_card) = &mut rows[at].job.on_card {
+            on_card.asked.clone_from(&asked);
+        }
         rows[at].job.tell(Kind::Ended, text);
         if let Some(news) = &mut rows[at].job.news {
             (news.stopped, news.refused) = (stopped, refused);
@@ -2718,6 +2859,9 @@ pub(crate) fn scan(
         }
         for row in rows.iter_mut().filter(|r| same_work(r)) {
             row.job.has_result |= !stopped;
+            if let Some(on_card) = &mut row.job.on_card {
+                on_card.asked.clone_from(&asked);
+            }
         }
         let told_with = (rows[at].id.clone(), rows[at].job.news_n);
         for i in tries {
@@ -2816,7 +2960,7 @@ fn step(
     times: (u64, u64, u64),
     scan: &mut Scan,
 ) -> ouro_arc::Result<()> {
-    let (now_ms, _, quiet_after_ms) = times;
+    let (now_ms, up_since_ms, quiet_after_ms) = times;
     let session = format!("scheduled:{}", row.id);
     let job = &mut row.job;
     let Some(rec) = row.task.as_mut().filter(|t| t.body.status != "cancelled") else {
@@ -2885,9 +3029,11 @@ fn step(
                     job.news = None;
                 }
             }
-            // One that waits for its turn stands still only if its last try failed. A restart
-            // claims it afresh, so the time the machine was off doesn't count.
-            let since = job.moved_ms.max(task.claimed_at_ms.unwrap_or_default());
+            // A monitor can run before a restart reclaims the task.
+            let since = job
+                .moved_ms
+                .max(task.claimed_at_ms.unwrap_or_default())
+                .max(up_since_ms);
             let works = job.held.is_none() && (task.status == "running" || job.stuck.is_some());
             let waited = now_ms.saturating_sub(since);
             let slow = works && waited >= quiet_after_ms && !job.quiet && job.question.is_none();
@@ -3401,9 +3547,29 @@ fn sent_since_refused(arc: &ArcStore, session: &str, id: &str, job: &HandOff) ->
                 if content.starts_with(&refusal))
         })
     });
+    // What was only put in the chat counts when it holds this very question, and nothing else waits
+    // to be told with it.
+    let question = job
+        .question
+        .as_ref()
+        .filter(|q| (job.news.as_ref()).is_some_and(|news| news.text == format!("It asks: {q}")));
+    let question: Vec<_> = question.map_or(Vec::new(), |q| q.split_whitespace().collect());
+    let asks = |text: &str| {
+        let words: Vec<_> = text.split_whitespace().collect();
+        !question.is_empty() && words.windows(question.len()).any(|said| said == question)
+    };
+    let put_there = |input: &Value, result: &str| {
+        let receipt: Value = serde_json::from_str(result).unwrap_or_default();
+        receipt["handed"] == true
+            && receipt["sense"] == sense
+            && receipt["conversation_id"] == conversation
+            && input["text"].as_str().is_some_and(asks)
+    };
     refused.is_some_and(|at| {
-        let sent = crate::deliveries(&history[at + 1..]);
-        sent.iter().any(|sent| sent.is_to(sense, conversation))
+        let since = &history[at + 1..];
+        (crate::deliveries(since).iter()).any(|sent| sent.is_to(sense, conversation))
+            || crate::send_results(since)
+                .any(|(input, result, error)| !error && put_there(input, result))
     })
 }
 
@@ -3829,6 +3995,42 @@ pub(crate) fn at_work(
         job: job.job,
         id,
     })
+    .collect()
+}
+
+/// The unfinished jobs on this machine that go by `name`, as the one who claimed an issue signs it:
+/// theirs is the first `Ref` the job's words give, or they begin with the name. Another job can
+/// mention that name as well, and a guest's isn't told of the agent's own work.
+pub(crate) fn known_as(arc: &ArcStore, name: &str) -> Vec<String> {
+    let goes_by = |job: &str| {
+        let mut words = job.split_whitespace();
+        let first = words.clone().next();
+        let named = words.find(|word| *word == "Ref").and(words.next());
+        [first, named]
+            .into_iter()
+            .flatten()
+            .any(|word| word.trim_end_matches(['.', ',', ':', ';']) == name)
+    };
+    let elsewhere = arc.elsewhere();
+    let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
+    jobs.filter(|rec| {
+        let job = serde_json::from_value::<HandOff>(rec.body.clone());
+        let Ok(job) = job
+            .as_ref()
+            .map(|job| (job.done, job.tool.is_some(), &job.job))
+        else {
+            return false;
+        };
+        // One that waits for a watch has ended its last turn, and still has the work.
+        let works = |task: ScheduledTask| {
+            matches!(task.status.as_str(), "active" | "running" | "watching")
+                && resolve_task_trust(&task) == Trust::Family
+                && !elsewhere(task.machine_id.as_deref())
+        };
+        let task = || arc.get_scheduled_task(&rec.id).ok().flatten();
+        !job.0 && !job.1 && goes_by(job.2) && task().is_some_and(|task| works(task.body))
+    })
+    .map(|rec| rec.id)
     .collect()
 }
 
@@ -4457,6 +4659,7 @@ mod turn_tests {
                 approved: false,
                 subagent_depth: 0,
                 action_key: None,
+                room_bytes: None,
             };
             tools.execute(&call, &ctx);
         };
@@ -4878,6 +5081,57 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn only_the_original_private_family_chat_gets_a_jobs_backup_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for (n, (sense, meta)) in [
+            ("imessage", json!({"is_group": true})),
+            ("telegram", json!({"chat_type": "supergroup"})),
+            ("teams", json!({"conversation_type": "groupChat"})),
+            ("teams", json!({})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("handoff-{n}");
+            let private = meta == json!({});
+            let job = json!({
+                "asker": format!("{sense}:fictional-family"), "job": "Compare fares.",
+                "answer_to": {"sense": sense, "conversation_id": "fictional-family"},
+                "asked": [sense, {
+                    "idempotency_key": "fictional-ask", "transport": sense,
+                    "conversation_id": "fictional-family", "sender_external_id": "fictional-person",
+                    "sent_at": 1, "content_blocks": [], "transport_meta": meta
+                }]
+            });
+            arc.put_record(KIND_HAND_OFFS, &id, &job).unwrap();
+            let gets_offer =
+                |trust| super::family_report_to(&arc, &format!("scheduled:{id}"), trust).is_some();
+            assert_eq!(gets_offer(Trust::Family), private);
+            assert!(!gets_offer(Trust::Friend));
+            assert!(!gets_offer(Trust::Stranger));
+            let mut unrelated = job.clone();
+            unrelated["answer_to"]["conversation_id"] = json!("unrelated-group");
+            let other = format!("{id}-unrelated");
+            arc.put_record(KIND_HAND_OFFS, &other, &unrelated).unwrap();
+            assert!(
+                super::family_report_to(&arc, &format!("scheduled:{other}"), Trust::Family)
+                    .is_none()
+            );
+            let mut missing = job;
+            missing.as_object_mut().unwrap().remove("asked");
+            let other = format!("{id}-missing");
+            arc.put_record(KIND_HAND_OFFS, &other, &missing).unwrap();
+            assert!(
+                super::family_report_to(&arc, &format!("scheduled:{other}"), Trust::Family)
+                    .is_none()
+            );
+        }
+        assert!(super::family_report_to(&arc, "habit:weekly", Trust::Family).is_none());
+        assert!(super::family_report_to(&arc, "scheduled:unasked", Trust::Family).is_none());
+    }
+
+    #[test]
     fn what_tells_of_a_jobs_lost_wake_is_as_private_as_the_job() {
         for id in [
             "handoff-1",
@@ -4964,6 +5218,7 @@ mod tests {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         };
         say(
             &arc,

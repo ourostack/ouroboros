@@ -39,7 +39,7 @@ const PICKING: Duration = Duration::from_secs(20);
 /// How much of one remark, and of the message it is picked for, the model reads, in characters. As
 /// in the tests in #4130.
 const REMARK: usize = 400;
-pub(super) const MESSAGE: usize = 3000;
+pub(crate) const MESSAGE: usize = 3000;
 
 /// The most the model is given to read, in bytes; the newest remarks go first. Chosen 1 January
 /// 2027 by the agent building #4130, to match `memory_reader`. The tests read about 140,000.
@@ -579,7 +579,7 @@ pub(super) fn one_line(text: &str) -> String {
 }
 
 /// The end of `text`, begun by [`MARK`] when there was more before it.
-pub(super) fn last(text: &str, most: usize) -> String {
+pub(crate) fn last(text: &str, most: usize) -> String {
     match text.char_indices().rev().nth(most) {
         Some((at, left)) => format!("{MARK}{}", &text[at + left.len_utf8()..]),
         None => text.to_owned(),

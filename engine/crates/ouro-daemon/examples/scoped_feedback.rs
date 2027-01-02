@@ -112,14 +112,15 @@ fn request(case: Case, model: &str, candidate: bool) -> Result<ModelRequest> {
                 name: "record_feedback".into(),
                 input,
             },
-            &ToolContext {
-                bundle_id: "pip".into(),
-                session_id: "imessage:counter".into(),
-                trust: Trust::Family,
-                approved: false,
-                subagent_depth: 0,
-                action_key: None,
-            },
+            // This fixture is also compiled against the release before optional context fields.
+            &serde_json::from_value::<ToolContext>(json!({
+                "bundle_id": "pip",
+                "session_id": "imessage:counter",
+                "trust": Trust::Family,
+                "approved": false,
+                "subagent_depth": 0,
+                "action_key": null
+            }))?,
         );
         if result.is_error {
             return Err("The scripted save failed".into());

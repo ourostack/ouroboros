@@ -282,6 +282,10 @@ struct Steering {
     gives_way: Option<Beside>,
     /// The request under way in a chat's turn, which an answer that went out beside it lets go.
     under_way: Option<Beside>,
+    /// Whether words that bear on what the turn resumes with can't be shown to it.
+    misses_words: bool,
+    /// Whether a provider refused a request of this turn, which went again without its pictures.
+    pictures_refused: bool,
 }
 
 impl Steering {
@@ -1761,6 +1765,12 @@ impl CancelToken {
         }
     }
 
+    /// The model last asked, or `None` when no provider has said.
+    pub fn model_asked(&self) -> Option<String> {
+        let asking = lock_model(&self.0).asking.clone();
+        (!asking.is_empty()).then_some(asking)
+    }
+
     /// Says that the model being asked worked on the request, and used `usage` for it. One that
     /// only refused it, or never got it, did not.
     pub fn model_worked(&self, usage: Usage) {
@@ -1978,6 +1988,24 @@ impl CancelToken {
         );
     }
 
+    /// Says that something written since the request this turn resumes with can't be shown to it,
+    /// so a yes to that request isn't used.
+    pub fn miss_words(&self) {
+        self.steering().misses_words = true;
+    }
+
+    pub fn misses_words(&self) -> bool {
+        self.steering().misses_words
+    }
+
+    pub(crate) fn refuse_pictures(&self) {
+        self.steering().pictures_refused = true;
+    }
+
+    pub fn pictures_refused(&self) -> bool {
+        self.steering().pictures_refused
+    }
+
     /// Says that the turn opened with something another of the agent's sessions brought.
     pub fn opens_with_news(&self) {
         self.steering().read_news = true;
@@ -2177,7 +2205,7 @@ impl CancelToken {
 
     /// The step must show live guidance to its news reader before it knows
     /// whether that read will succeed. Keep the original queue for recovery.
-    pub(crate) fn preview_guidance(&self) -> (usize, usize, Vec<ContentBlock>) {
+    pub fn preview_guidance(&self) -> (usize, usize, Vec<ContentBlock>) {
         let steering = self.steering();
         let mut blocks = Vec::new();
         for piece in &steering.queued {
@@ -2509,6 +2537,10 @@ pub struct Usage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    /// Another model than the turn was made for counted it: a backup, or one the lane moved to
+    /// meanwhile. Two models count the same text differently.
+    #[serde(skip)]
+    pub by_another: bool,
 }
 
 impl Usage {
@@ -2797,17 +2829,21 @@ impl ModelFallback {
         label
     }
 
-    /// Whether it may go on with a turn that stopped: `model` is still the one it stands in for, and
-    /// it isn't among those who may `never` stand in, however their ids are written.
-    pub(crate) fn may_go_on(&self, model: &str, never: &[String]) -> bool {
-        let same = |a: &str, b: &str| model_name(a) == model_name(b);
-        same(&self.from, model) && !never.iter().any(|never| same(never, &self.to))
+    /// This as it goes on with a turn that stopped, if it may: `model` is still the one it stands in
+    /// for. Nobody among those who may `never` stand in is asked, however their ids are written.
+    pub(crate) fn going_on(mut self, model: &str, never: &[String]) -> Option<Self> {
+        let plain = |id: &str| (model_name(id).to_ascii_lowercase()).replace(['.', ' '], "-");
+        let same = |a: &str, b: &str| plain(a) == plain(b);
+        let may = |to: &String| !never.iter().any(|never| same(never, to));
+        self.then.retain(may);
+        (same(&self.from, model) && may(&self.to)).then_some(self)
     }
 
     /// Who a model that stands in is told it is: all of [`Self::note`] that is only for that model.
+    /// It has the note's own opening, so that a quote of the rest isn't taken for it.
     pub fn who(&self) -> String {
         let (to, from) = (model_name(&self.to), model_name(&self.from));
-        format!("You are {to}, standing in for {from}")
+        format!("[harness: who is answering] You are {to}, standing in for {from}")
     }
 
     /// What the model that stands in is told, with what the turn said and did `before` it.
@@ -2820,7 +2856,7 @@ impl ModelFallback {
             .map(TriedModel::describe_with_notice)
             .collect();
         format!(
-            "[harness: who is answering] {who}, this agent's usual model, until this turn ends. \
+            "{who}, this agent's usual model, until this turn ends. \
              What happened: the model provider's safety check stopped this turn. Tried so far: {tried}. The request reached you as it was. \
              Whoever reads your answer gets a line with it that says who answered and why, so leave that out. \
              {before} Judge the request yourself, as you would any other.",
@@ -2878,6 +2914,10 @@ pub trait OnBackup: Send + Sync {
     /// limit ends with the steps that finish it. Called as soon as something it wrote got to
     /// whoever the turn answers, because the turn may still fail.
     fn answer_ended(&self, reached: Reached);
+    /// Tool replies from this step, for a reporting job whose final text reaches nobody.
+    fn messages_sent(&self, _calls: &[ToolCall], _results: &[ContentBlock]) {}
+    /// Bytes already written by earlier models before this backup's first text in the step.
+    fn text_started(&self, _prefix_bytes: usize) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2922,6 +2962,7 @@ pub struct Credit {
     cancel: CancelToken,
     /// What to tell when it is picked. `None` from then on.
     held: Mutex<Option<Vec<(String, AnsweredBy, String)>>>,
+    prefix: Mutex<Option<usize>>,
 }
 
 impl Credit {
@@ -2930,11 +2971,21 @@ impl Credit {
             turn,
             cancel,
             held: Mutex::new(Some(Vec::new())),
+            prefix: Mutex::new(None),
         })
     }
 
     pub fn picked(&self) {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(prefix) = self
+            .prefix
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .copied()
+        {
+            self.turn.0.text_started(prefix);
+        }
         for (main, by, model) in held.take().into_iter().flatten() {
             self.turn.0.answered(&main, by, &model);
         }
@@ -2942,6 +2993,18 @@ impl Credit {
 }
 
 impl OnBackup for Credit {
+    fn text_started(&self, prefix_bytes: usize) {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut prefix = self.prefix.lock().unwrap_or_else(PoisonError::into_inner);
+        if prefix.is_some() {
+            return;
+        }
+        *prefix = Some(prefix_bytes);
+        if held.is_none() && !self.cancel.is_cancelled() {
+            self.turn.0.text_started(prefix_bytes);
+        }
+    }
+
     fn standing_in(&self, stand_in: &StandIn) -> Option<String> {
         self.turn.0.standing_in(stand_in)
     }
@@ -3164,54 +3227,42 @@ impl ModelRequest {
         }
     }
 
-    /// This request with what providers most often refuse taken out, sent once when one refuses
-    /// the request itself ([`ModelError::InvalidRequest`]): no thinking blocks and no thinking
-    /// asked for (a signature from another model or provider, or a tool call it expected
-    /// thinking before), and each image or file as a short note instead.
+    /// Last resort for a provider that accepts neither thinking nor pictures.
     pub fn repaired(&self) -> ModelRequest {
-        let messages = self
-            .messages
-            .iter()
-            .map(|m| Message {
-                content: m.content.iter().filter_map(repaired_block).collect(),
-                ..m.clone()
-            })
-            .collect();
-        ModelRequest {
-            messages,
-            thinking: None,
-            ..self.clone()
+        let mut repaired = self.without_thinking();
+        repaired.omit_pictures(|_| Some(PICTURE_REFUSED));
+        repaired
+    }
+
+    /// Remove thinking a provider may reject (a signature from another model or a tool
+    /// call it expected thinking before). A refusal alone doesn't implicate any picture.
+    pub(crate) fn without_thinking(&self) -> ModelRequest {
+        let mut repaired = self.clone();
+        repaired.thinking = None;
+        for message in &mut repaired.messages {
+            message.content.retain(|b| !b.is_thinking());
+        }
+        repaired
+    }
+
+    /// Puts a note in place of each picture `why` gives a reason to leave out.
+    pub(crate) fn omit_pictures(&mut self, why: impl Fn(&str) -> Option<&'static str>) {
+        for block in self.messages.iter_mut().flat_map(Message::media_blocks_mut) {
+            if let ContentBlock::Media {
+                handle,
+                mime_type,
+                alt_text,
+            } = block
+                && let Some(why) = why(handle)
+            {
+                *block = crate::message::media_note(mime_type, alt_text.as_deref(), why);
+            }
         }
     }
 }
 
-fn repaired_block(block: &ContentBlock) -> Option<ContentBlock> {
-    match block {
-        b if b.is_thinking() => None,
-        ContentBlock::Media {
-            mime_type,
-            alt_text,
-            ..
-        } => Some(crate::message::media_note(
-            mime_type,
-            alt_text.as_deref(),
-            "the request was refused with it; this model may not take pictures",
-        )),
-        ContentBlock::ToolResult {
-            tool_use_id,
-            content,
-            is_error,
-            media,
-            ..
-        } => Some(ContentBlock::tool_result_with_media(
-            tool_use_id,
-            content,
-            *is_error,
-            media.iter().filter_map(repaired_block).collect(),
-        )),
-        other => Some(other.clone()),
-    }
-}
+/// Why a picture the provider wouldn't take is missing from a request.
+pub(crate) const PICTURE_REFUSED: &str = "the provider refused the request with this picture";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelEvent {
@@ -3340,8 +3391,8 @@ pub enum ModelError {
     #[error("context window exceeded: {0}")]
     ContextOverflow(String),
     /// The provider refused this request's content as invalid (HTTP 400 or 422): something in
-    /// what was sent, such as a stored block it no longer accepts. Sending the same request
-    /// again fails the same way; [`ModelRequest::repaired`] is what to send once instead.
+    /// what was sent, such as a stored block it no longer accepts. The turn can repair
+    /// the request before retrying. A policy refusal is a separate, terminal error.
     #[error("provider refused the request: {0}")]
     InvalidRequest(String),
     /// The provider does not offer the requested model (unknown, unsupported or retired): no
@@ -3480,6 +3531,34 @@ pub trait ModelExecutor: Send + Sync {
     /// The provider's reported expiry for a cached token. Never sign in, open a vault or
     /// refresh a session to answer this.
     fn cached_token_expiry_ms(&self) -> Option<u64> {
+        None
+    }
+
+    /// Pictures that can reach the provider, newest messages first. One no provider takes is
+    /// left out, as a filtering wrapper leaves out hidden or trimmed ones, so they don't spend
+    /// the turn's repair attempts. Those held back for size are in [`Self::held_back_pictures`]
+    /// too.
+    fn picture_handles(&self, request: &ModelRequest) -> Vec<String> {
+        request
+            .messages
+            .iter()
+            .rev()
+            .filter(|message| message.removed.is_none())
+            .flat_map(Message::sendable_pictures)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The [`Self::picture_handles`] of `request`, just refused, that [`Self::complete`] had left
+    /// out to keep it small enough. None of them made the provider refuse it, but one can go out
+    /// once another picture is left out.
+    fn held_back_pictures(&self, _request: &ModelRequest) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The tokens the turn can still add to its latest request before its chat is cut to fit.
+    /// `None` before the first request, or when this model doesn't measure them.
+    fn room_tokens(&self) -> Option<usize> {
         None
     }
 
@@ -3710,6 +3789,10 @@ pub struct ToolContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// For a `shell` call it can also name the job to start (`ouro_hands::jobs::START_AS`).
     pub action_key: Option<String>,
+    /// About how many bytes of output this call can add before the chat is cut to fit. `None` when
+    /// nobody measured the chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_bytes: Option<usize>,
 }
 
 impl ToolContext {

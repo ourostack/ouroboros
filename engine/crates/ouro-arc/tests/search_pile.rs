@@ -87,7 +87,13 @@ fn a_big_pile_gives_up_what_matters_and_every_warning() {
         let start: String = needed.chars().take(60).collect();
         let shown = hits.iter().any(|hit| plain(&hit.snippet).contains(&start));
         let candidates = store
-            .recall_candidates(case["query"].as_str().unwrap(), &also, &options, &|_| true)
+            .recall_candidates(
+                case["query"].as_str().unwrap(),
+                &also,
+                None,
+                &options,
+                &|_| true,
+            )
             .unwrap()
             .hits;
         assert!(candidates.len() <= 1_000);

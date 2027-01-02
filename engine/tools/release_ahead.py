@@ -262,6 +262,10 @@ def sudo(*command, check=True):
 
 # main's compiled libraries. Not in the checkout, where a commit with files of its own at that place would change them.
 CACHE = lambda: os.path.join(os.environ["RUNNER_TEMP"], "main-target")
+# Where their source is while anything is compiled, here and when main compiles them. Cargo knows a compiled library by that folder.
+# With a folder in each new user's home, every build ahead compiled them all again (2 January 2027, #6473).
+LIBRARIES = "/opt/ouro-cargo"
+SOURCES = lambda: os.path.join(os.environ["RUNNER_TEMP"], "main-cargo")
 
 
 def make_room(commit, user, number):
@@ -275,15 +279,15 @@ def make_room(commit, user, number):
     for key, value in {"UserShell": "/bin/bash", "UniqueID": str(number), "PrimaryGroupID": str(number), "NFSHomeDirectory": home}.items():
         sudo("dscl", ".", "-create", f"/Users/{user}", key, value)
     sudo("mkdir", "-p", f"{home}/tmp")
-    for what in ".rustup", ".cargo":
-        # A new Mac has no ~/.cargo until main's cache brings one, and GitHub may have thrown that cache away.
-        os.makedirs(os.path.expanduser(f"~/{what}"), exist_ok=True)
-        sudo("cp", "-cRp", os.path.expanduser(f"~/{what}"), f"{home}/{what}")
+    sudo("rm", "-rf", LIBRARIES)
+    for there, here in (os.path.expanduser("~/.rustup"), f"{home}/.rustup"), (SOURCES(), LIBRARIES):
+        os.makedirs(there, exist_ok=True)  # GitHub may have thrown main's cache away
+        sudo("cp", "-cRp", there, here)
     sudo("cp", "-cRp", os.getcwd(), f"{home}/ouroboros")
     sudo("rm", "-rf", f"{home}/ouroboros/engine/target")
     sudo("cp", "-cRp", CACHE(), f"{home}/ouroboros/engine/target")
     sudo("cp", os.path.join(os.path.dirname(os.path.abspath(__file__)), "release_ahead_macos.sh"), f"{home}/build.sh")
-    sudo("chown", "-R", f"{user}:{number}", home)
+    sudo("chown", "-R", f"{user}:{number}", home, LIBRARIES)
     return home
 
 
@@ -327,8 +331,8 @@ def build(commit, version, folder, nth):
     user, number = f"builder{nth}", 7000 + nth
     home = make_room(commit, user, number)
     # A new environment, so nothing of this job's goes along: no token, and none of the files that steer its next steps.
-    path = f"{home}/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-    going = subprocess.Popen(["sudo", "-n", "-u", user, "env", "-i", f"HOME={home}", f"USER={user}", f"PATH={path}", f"TMPDIR={home}/tmp/", "LANG=en_US.UTF-8", f"OURO_V2_VERSION={version}",
+    path = "/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    going = subprocess.Popen(["sudo", "-n", "-u", user, "env", "-i", f"HOME={home}", f"CARGO_HOME={LIBRARIES}", f"USER={user}", f"PATH={path}", f"TMPDIR={home}/tmp/", "LANG=en_US.UTF-8", f"OURO_V2_VERSION={version}",
                               "bash", "-c", 'cd "$HOME/ouroboros" && exec bash "$HOME/build.sh" "$HOME/built"'], stdin=subprocess.DEVNULL, cwd="/")
     end = time.monotonic() + queue.LONGEST * 60
     try:
@@ -353,7 +357,7 @@ def build(commit, version, folder, nth):
     finally:
         end_all(user, number)
         going.wait()
-        sudo("rm", "-rf", home, check=False)
+        sudo("rm", "-rf", home, LIBRARIES, check=False)
 
 
 def gate_said(user, home):
@@ -369,6 +373,9 @@ def round_(folder, idle, tried):
     shutil.rmtree(folder, ignore_errors=True)
     end, mine = time.monotonic() + idle * 60, os.environ["GITHUB_SHA"]
     while True:
+        if time.time() > int(os.environ["LAST_START"]):
+            print("This Mac's time is nearly up, so it leaves the next build to another.")
+            return None
         builds = read()
         if not same_way(mine, builds[0]["commit"]):
             print("main builds releases ahead in another way than this Mac does, so it leaves that to the next one.")

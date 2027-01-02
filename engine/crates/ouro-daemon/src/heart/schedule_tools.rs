@@ -1847,12 +1847,28 @@ impl ScheduleTools {
 
 impl ToolExecutor for ScheduleTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
-        let to = match coding_tools::names(self.bundle_root.as_deref()).join(", ") {
-            none if none.is_empty() => {
-                "none is set up; `codingTools` in agent.json adds one".to_string()
+        let mut hand_off = json!({
+            "type": "object",
+            "properties": {
+                "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat, with the files, links and facts it needs. Write a limit as what mustn't happen, such as new spending, never as a stop to ask because a site may want a sign-in."},
+                "done_when": {"type": "string", "description": "What is true when it is done."},
+                "words": {"type": "string", "description": "What the person wrote, letter for letter, with anything they agreed to since. Give it with `say` too when they wrote something new: whoever tries the finished work knows only this."},
+                "part_of": {"type": "string", "description": "Always give it with job: the open card or bigger ask of theirs this helps finish, as `track/slug` and which part, or else where you looked."},
+                "answer_to": {"type": "object", "description": "Your turn context's `reply_to` as it is, if it has one.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
+                "by": {"type": "string", "description": "When they want it, if they said."},
+                "tries": {"type": "integer", "minimum": 1, "description": "Copies doing the same job side by side, each its own way."},
+                "id": {"type": "string", "description": "The job. `list_scheduled_tasks` shows what it asks, and in `stands_still` the words that hold it; wrote has whole what a reply hid."},
+                "say": {"type": "string", "description": "Pass on a person's answer in their words."},
+                "ask": {"type": "string", "description": "Inside a job: the one question it can't go on without. End your turn after it."}
             }
-            names => names,
-        };
+        });
+        // Said only where one is set up: every chat carries this before anyone's first word, and
+        // `to` can't work without one. What `to` is told without one says how to add it.
+        let to = coding_tools::names(self.bundle_root.as_deref()).join(", ");
+        if !to.is_empty() {
+            hand_off["properties"]["to"] = json!({"type": "string", "description": format!("A coding tool to do the job instead of you ({to}). Needs Family trust and cwd.")});
+            hand_off["properties"]["cwd"] = json!({"type": "string", "description": "With to: the full path of an existing folder it works in. Put what it needs from the plan in job: a coding tool can't look it up."});
+        }
         vec![
             ToolDescriptor::new(
                 "schedule_task",
@@ -1884,23 +1900,7 @@ impl ToolExecutor for ScheduleTools {
             ToolDescriptor::new(
                 "hand_off",
                 "Move a job of more than a few minutes out of this chat, tell them you're on it and keep answering here. Noting news, or that they settled or called something off, isn't a job: do it here with `desk_record_write`. It has your tools and this turn's trust. You are woken when it ends, asks or goes quiet, so never wait for it; for a part needed before you reply, use a sub-agent. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on, and `say` \"wait\" holds one until \"go on\". A job can't hand off another. `cancel_scheduled_task` stops one.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat, with the files, links and facts it needs. Write a limit as what mustn't happen, such as new spending, never as a stop to ask because a site may want a sign-in. Refused inside a handed-off job: use a sub-agent for a part of it, and list separate work in your result, for the conversation to hand off."},
-                        "done_when": {"type": "string", "description": "What is true when it is done."},
-                        "words": {"type": "string", "description": "What the person wrote, letter for letter, with anything they agreed to since. Give it with `say` too when they wrote something new: whoever tries the finished work knows only this."},
-                        "part_of": {"type": "string", "description": "Always give it with job: the open card or bigger ask of theirs this helps finish, as `track/slug` and which part, or else where you looked."},
-                        "answer_to": {"type": "object", "description": "Your turn context's `reply_to` as it is, if it has one.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
-                        "by": {"type": "string", "description": "When they want it, if they said."},
-                        "to": {"type": "string", "description": format!("A coding tool to do the job instead of you ({to}). Needs Family trust and cwd.")},
-                        "cwd": {"type": "string", "description": "With to: the full path of an existing folder it works in. Put what it needs from the plan in job: a coding tool can't look it up."},
-                        "tries": {"type": "integer", "minimum": 1, "description": "Copies doing the same job side by side, each its own way."},
-                        "id": {"type": "string", "description": "The job. `list_scheduled_tasks` shows what it asks, and in `stands_still` the words that hold it; wrote has whole what a reply hid."},
-                        "say": {"type": "string", "description": "Pass on a person's answer in their words."},
-                        "ask": {"type": "string", "description": "Inside a job: the one question it can't go on without. End your turn after it."}
-                    }
-                }),
+                hand_off,
             )
             .with_effect(Effect::Write, false)
             .in_chat(),

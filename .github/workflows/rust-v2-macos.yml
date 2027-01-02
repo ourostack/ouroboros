@@ -1,5 +1,5 @@
 name: rust-v2-macos
-run-name: a Mac for the merge queue, 8 pieces
+run-name: a Mac for the merge queue, 10 pieces
 
 # The macOS half of rust-v2, for the merge queue. Each queue build asks for a Mac, and a Mac that comes tests whichever build
 # would land the most by then, which is often not the one that asked: engine/tools/queue_macos.py says why and how (#5604).

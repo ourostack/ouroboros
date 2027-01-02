@@ -14,8 +14,10 @@ use ouro_daemon::heart::monitors::{
     MAX_FAILED_STARTS, MAX_RELAUNCHES, RAN_WELL_MS, START_AGAIN_MS, scan,
 };
 use ouro_daemon::heart::scheduler::run_habit_now_on_daemon;
+use ouro_daemon::sense_bridge::DaemonTurnRunner;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::turn_context_of;
+use ouro_sense_host::runner::TurnRunner;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -355,6 +357,115 @@ fn a_read_that_goes_on_wakes_the_agent_once_it_can_have_the_answer() {
     assert_eq!(*asked.lock().unwrap(), read_so_far);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "subprocess fixture; run by process_identity_watch_does_not_start_twice"]
+fn process_identity_watch_fixture() {
+    let root = PathBuf::from(std::env::var_os("OURO_IDENTITY_WATCH").unwrap());
+    let mode = std::env::var("OURO_IDENTITY_MODE").unwrap();
+    let w = open_world(tempfile::tempdir().unwrap(), root.clone());
+    if mode.starts_with("save") {
+        let id = w
+            .monitor(
+                // 60 s: #4820 fixture, 2026-12-29; a bounded synthetic watch outlasting two scans; guess.
+                "echo started >> starts; sleep 60",
+                json!({"wake_on": "line", "match": "^not-emitted$", "prompt": "Synthetic watch"}),
+            )
+            .unwrap();
+        let job = w.job(&id);
+        if mode == "save-legacy" {
+            let ps = std::process::Command::new("/bin/ps")
+                .args(["-o", "stat=,lstart=", "-p", &job.pid.to_string()])
+                .output()
+                .unwrap();
+            let legacy = ouro_sandbox::parse_ps(&String::from_utf8_lossy(&ps.stdout)).unwrap();
+            rusqlite::Connection::open(w.arc().path())
+                .unwrap()
+                .execute(
+                    "UPDATE jobs SET start_time_ns=?1, start_unix_us=NULL",
+                    [legacy.start_token & i64::MAX as u64],
+                )
+                .unwrap();
+        }
+        std::fs::write(root.join("watch-id"), id).unwrap();
+        assert!(wait_for(
+            || std::fs::read_to_string(root.join("starts")).is_ok_and(|s| s == "started\n")
+        ));
+        std::process::exit(0);
+    }
+    let id = std::fs::read_to_string(root.join("watch-id")).unwrap();
+    let before = w.record(&id).job_id;
+    let now = parse_iso8601_utc_ms("2026-12-21T17:00:05Z").unwrap();
+    for now in [now, now + 1_000] {
+        let scanned = scan(&w.daemon, now);
+        assert!(scanned.errors.is_empty(), "{:?}", scanned.errors);
+        assert!(scanned.fired.is_empty());
+        assert_eq!(
+            w.record(&id).job_id,
+            before,
+            "the running watch started another job"
+        );
+        assert_eq!(w.job(&id).status, JobStatus::Running);
+        assert_eq!(w.arc().list_jobs(None).unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("starts")).unwrap(),
+            "started\n"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn process_identity_watch_does_not_start_twice() {
+    struct OwnedWatches(PathBuf);
+    impl Drop for OwnedWatches {
+        fn drop(&mut self) {
+            let store = ouro_arc::ArcStore::open_bundle(&self.0).unwrap();
+            for job in store.list_jobs(None).unwrap() {
+                let Ok(Some(info)) = ouro_sandbox::inspect_process(job.pid) else {
+                    continue;
+                };
+                let exit = self.0.join("state/jobs").join(&job.job_id).join("exit");
+                if info.matches_start(job.start_time_ns, job.start_unix_us, i64::MAX as u64)
+                    == Some(true)
+                    || ouro_sandbox::job_argument_matches(job.pid, &info, &exit)
+                        .ok()
+                        .flatten()
+                        == Some(true)
+                {
+                    ouro_sandbox::kill_tree(job.pid, None);
+                }
+            }
+        }
+    }
+    for mode in ["save", "save-legacy"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path());
+        let _owned = OwnedWatches(root.clone());
+        for (mode, zone, locale) in [(mode, "UTC", "C"), ("scan", "Asia/Tokyo", "fr_FR.UTF-8")] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "monitors::process_identity_watch_fixture",
+                    "--nocapture",
+                ])
+                .env("OURO_IDENTITY_WATCH", &root)
+                .env("OURO_IDENTITY_MODE", mode)
+                .env("TZ", zone)
+                .env("LC_ALL", locale)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_paused_watch_neither_runs_its_command_nor_wakes_after_restart_and_job_loss() {
@@ -672,6 +783,7 @@ mod related_alarms {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         }
     }
 
@@ -3157,6 +3269,159 @@ fn finished_watch(daemon: &Daemon, id: &str, session: &str) {
         }),
     )
     .unwrap();
+}
+
+#[derive(Default)]
+struct Overlap {
+    older_started: AtomicBool,
+    newer_started: AtomicBool,
+    let_older_finish: AtomicBool,
+    older_finished: AtomicBool,
+}
+
+struct OverlappingReply {
+    daemon: Arc<Daemon>,
+    overlap: Arc<Overlap>,
+    older: bool,
+    steps: Mutex<usize>,
+}
+
+impl ModelExecutor for OverlappingReply {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let mut step = self.steps.lock().unwrap();
+        *step += 1;
+        let events = if self.older {
+            self.overlap.older_started.store(true, Ordering::SeqCst);
+            assert!(wait_for(|| self
+                .overlap
+                .let_older_finish
+                .load(Ordering::SeqCst)));
+            vec![
+                ModelEvent::TextDelta("The earlier reply ended.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        } else if *step == 1 {
+            finished_watch(&self.daemon, "newer", "cli:overlap");
+            self.overlap.newer_started.store(true, Ordering::SeqCst);
+            assert!(wait_for(|| self
+                .overlap
+                .older_finished
+                .load(Ordering::SeqCst)));
+            assert!(
+                scan(&self.daemon, self.daemon.clock().now_ms())
+                    .fired
+                    .is_empty()
+            );
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use(
+                    "keep-working",
+                    "list_scheduled_tasks",
+                    json!({}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            assert_eq!(*step, 2);
+            let latest = req.messages.last().unwrap().text();
+            assert!(latest.contains("news-newer"), "{latest}");
+            vec![
+                ModelEvent::TextDelta("The newer reply handled its job.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+#[test]
+fn a_stuck_reply_ending_after_a_newer_reply_started_leaves_job_news_in_the_newer_reply() {
+    let w = world();
+    let overlap = Arc::new(Overlap::default());
+    let model = |older| OverlappingReply {
+        daemon: Arc::clone(&w.daemon),
+        overlap: Arc::clone(&overlap),
+        older,
+        steps: Mutex::new(0),
+    };
+    let mut req = TurnRequest::new("cli:overlap", "Handle the command result.");
+    req.trust = Trust::Family;
+    std::thread::scope(|scope| {
+        let older = scope.spawn(|| {
+            let result = w
+                .daemon
+                .run_turn_unjournaled(&req, &model(true), CancelToken::new());
+            overlap.older_finished.store(true, Ordering::SeqCst);
+            result
+        });
+        assert!(wait_for(|| overlap.older_started.load(Ordering::SeqCst)));
+        DaemonTurnRunner::new(
+            Arc::clone(&w.daemon),
+            Arc::new(SyntheticModel),
+            ouro_mind::LaneName::Outward,
+        )
+        .abandon("cli:overlap");
+        let newer = scope.spawn(|| {
+            w.daemon
+                .run_turn_unjournaled(&req, &model(false), CancelToken::new())
+        });
+        assert!(wait_for(|| overlap.newer_started.load(Ordering::SeqCst)));
+        overlap.let_older_finish.store(true, Ordering::SeqCst);
+        let _ = older.join().unwrap();
+        let result = newer.join().unwrap().unwrap();
+        assert!(
+            result.text.contains("The newer reply handled its job."),
+            "{result:?}"
+        );
+    });
+    assert!(w.record("newer").done);
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+}
+
+#[test]
+fn an_abandoned_reply_still_in_a_model_call_does_not_hold_its_jobs_news() {
+    let w = world();
+    let overlap = Arc::new(Overlap::default());
+    let cancel = CancelToken::new();
+    let model = OverlappingReply {
+        daemon: Arc::clone(&w.daemon),
+        overlap: Arc::clone(&overlap),
+        older: true,
+        steps: Mutex::new(0),
+    };
+    let mut req = TurnRequest::new("cli:overlap", "Handle the command result.");
+    req.trust = Trust::Family;
+    std::thread::scope(|scope| {
+        let older = scope.spawn(|| w.daemon.run_turn_unjournaled(&req, &model, cancel.clone()));
+        assert!(wait_for(|| overlap.older_started.load(Ordering::SeqCst)));
+        finished_watch(&w.daemon, "abandoned", "cli:overlap");
+        cancel.abandon();
+        DaemonTurnRunner::new(
+            Arc::clone(&w.daemon),
+            Arc::new(SyntheticModel),
+            ouro_mind::LaneName::Outward,
+        )
+        .abandon("cli:overlap");
+        assert_eq!(
+            scan(&w.daemon, w.daemon.clock().now_ms()).fired,
+            ["abandoned"]
+        );
+        let tick = w.scheduler.tick();
+        overlap.let_older_finish.store(true, Ordering::SeqCst);
+        assert!(tick.errors.is_empty(), "{tick:?}");
+        assert_eq!(tick.tasks_ran, ["abandoned"]);
+        let _ = older.join().unwrap();
+    });
+    assert_eq!(w.status("abandoned"), "completed");
+    let settled = w.scheduler.tick();
+    assert!(settled.errors.is_empty(), "{settled:?}");
+    assert!(settled.tasks_ran.is_empty(), "{settled:?}");
+    assert!(w.record("abandoned").done);
+    assert!(
+        w.model
+            .all()
+            .iter()
+            .any(|prompt| prompt.contains("news-abandoned"))
+    );
 }
 
 #[test]

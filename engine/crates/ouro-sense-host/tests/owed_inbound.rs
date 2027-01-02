@@ -17,7 +17,7 @@ use ouro_arc::{ArcStore, InboundEvent, SideEffectAttempt};
 use ouro_core::exec::{CancelToken, Clock, ManualClock, SeqRng, ToolCall, Trust};
 use ouro_core::policy::{ApprovalCheckpoint, ApprovalStore};
 use ouro_core::telemetry::MemorySink;
-use ouro_sense_host::config::{HostConfig, TransportBinding};
+use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::contacts::{Card, Contacts};
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Host, HostParts, OWED_WINDOW_MS, owed_orientation};
@@ -1296,6 +1296,49 @@ fn a_cut_message_waits_while_the_card_its_recovery_left_can_be_answered() {
     over(&d, 3 * HOUR);
     assert!(owed_turns(&seen).last().unwrap().contains("Which day?"));
     assert_eq!(sent_to(&rec, GROUP).last().unwrap(), "Friday.");
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// Two recoveries in one chat each leave a card. Each card holds its own message, for as long as
+/// that card is open.
+#[test]
+fn every_open_card_holds_its_own_message() {
+    let (runner, seen) = model(move |req| {
+        let second = req.text.contains("Which hall?");
+        if req.clean_context {
+            let n = if second { 2 } else { 1 };
+            TurnReply::NeedsApproval(ApprovalPrompt {
+                checkpoint_id: format!("cp{n}"),
+                digest: format!("dig{n}"),
+                summary: format!("Run `book_room` {n}"),
+                min_trust: Trust::Friend,
+                expires_at_ms: T15 + (2 + 3 * n) * HOUR,
+            })
+        } else if req.text.contains("[harness: owed]") {
+            TurnReply::Text(if second { "The east hall." } else { "Friday." }.into())
+        } else {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    for (id, asks) in [("day", "Which day?"), ("hall", "Which hall?")] {
+        let long = format!("{asks} {}", "paste ".repeat(500));
+        send(&d, &client, &in_group(id, "juno-ext", &long));
+    }
+    assert_eq!(owed(&d), [(GROUP.to_string(), 2)]);
+    over(&d, 4 * HOUR);
+    assert!(owed_turns(&seen).is_empty(), "both cards are still open");
+    over(&d, 2 * HOUR + HOUR / 2);
+    assert_eq!(sent_to(&rec, GROUP).last().unwrap(), "Friday.");
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    over(&d, 4 * HOUR);
+    assert_eq!(sent_to(&rec, GROUP).last().unwrap(), "The east hall.");
     assert!(owed(&d).is_empty());
     stop(d, client);
 }
@@ -3938,5 +3981,273 @@ fn what_one_person_wrote_is_answered_together_once_the_contacts_are_read() {
     let turns = owed_turns(&seen);
     let both = |t: &String| t.contains("Dinner at 7?") && t.contains("Scrap that");
     assert!(!turns.is_empty() && turns.iter().all(both), "{turns:?}");
+    stop(d, client);
+}
+
+/// How each chat app says for certain that nothing of a message was sent.
+fn refusals() -> [RpcError; 3] {
+    let refused = |code| RpcError::new(code, "offline").nothing_sent();
+    [
+        refused(code::RETRYABLE),
+        refused(code::TERMINAL),
+        RpcError::too_late(),
+    ]
+}
+
+const CAKE: &str = "The cake is ordered.";
+
+/// `c1` hears something, from another session when it is `news`, while the chat app answers every
+/// send with `refusal`.
+fn refused_reply(
+    news: bool,
+    refusal: RpcError,
+) -> (Daemon, SenseClient, Arc<Recorder>, Seen, Arc<FnRunner>) {
+    let (runner, seen) = model(|_| TurnReply::Text(CAKE.into()));
+    let d = start_with(None, "v1", runner.clone(), T15, |c| {
+        c.outbound_retry_ms = vec![0, 0];
+    });
+    let (client, rec) = connected(&d);
+    *rec.refusal.lock().unwrap() = Some(refusal);
+    let about = inbound("chat-dm", "c1", "alice-ext", "k1", "Is the cake ordered?");
+    if news {
+        let from = ("scheduled:job-1", Trust::Family);
+        let host = &d.rig.host;
+        (host.put_in_chat("chat", &about, from, None, "job:1:1", "Cake news")).unwrap();
+        assert!(host.wait_idle(T));
+    } else {
+        send(&d, &client, &about);
+    }
+    (d, client, rec, seen, runner)
+}
+
+#[test]
+fn a_reply_that_certainly_was_not_sent_goes_out_later_once() {
+    for news in [true, false] {
+        for refusal in refusals() {
+            let (d, client, rec, seen, runner) = refused_reply(news, refusal.clone());
+            // Every later try is refused as well, for two hours.
+            over(&d, 2 * HOUR);
+            assert!(owed_turns(&seen).len() > 2, "{news} {refusal:?}");
+            let again = owed_turns(&seen).pop().unwrap();
+            assert!(again.contains("they have none of it"), "{again}");
+            assert!(again.contains(CAKE), "{again}");
+
+            *rec.refusal.lock().unwrap() = None;
+            let before = sent_to(&rec, "c1").len();
+            over(&d, 26 * HOUR);
+            assert_eq!(sent_to(&rec, "c1")[before..], [CAKE], "{news} {refusal:?}");
+            assert!(owed(&d).is_empty());
+            over(&d, 8 * 24 * HOUR);
+            assert_eq!(sent_to(&rec, "c1").len(), before + 1);
+            assert!(runner.friction.lock().unwrap().is_empty());
+            stop(d, client);
+        }
+    }
+}
+
+/// The daemon stopped before the next try was due.
+#[test]
+fn a_reply_that_certainly_was_not_sent_goes_out_once_after_a_restart() {
+    for news in [true, false] {
+        let (d, client, _, _, runner) = refused_reply(news, refusals()[0].clone());
+        let now = d.clock.now_ms();
+        let d = start(Some(stop(d, client)), "v1", runner, now);
+        let (client, rec) = connected(&d);
+        over(&d, 26 * HOUR);
+        assert_eq!(sent_to(&rec, "c1"), [CAKE], "{news}");
+        assert!(owed(&d).is_empty());
+        stop(d, client);
+    }
+}
+
+/// The daemon stopped with the send's answer still to come, and the chat app says at the reconnect
+/// that no try at it got anywhere.
+#[test]
+fn a_reply_cut_off_by_a_crash_goes_out_once_when_nothing_of_it_was_sent() {
+    for news in [true, false] {
+        let no_answer = RpcError::new(code::INTERNAL_ERROR, "stopped");
+        let (d, client, _, _, runner) = refused_reply(news, no_answer);
+        let now = d.clock.now_ms();
+        let d = start_with(Some(stop(d, client)), "v1", runner, now, |c| {
+            c.outbound_retry_ms = vec![0, 0];
+        });
+        let rec = Arc::new(Recorder::default());
+        *rec.refusal.lock().unwrap() = Some(refusals()[0].clone());
+        let host = &d.rig.host;
+        let client = connect_to(host, "chat", "tok-chat", text_caps(), rec.clone());
+        assert!(client.wait_connected(T));
+        over(&d, 2 * HOUR);
+        assert!(!owed(&d).is_empty(), "{news}");
+        *rec.refusal.lock().unwrap() = None;
+        let before = sent_to(&rec, "c1").len();
+        over(&d, 26 * HOUR);
+        assert_eq!(sent_to(&rec, "c1")[before..], [CAKE], "{news}");
+        assert!(owed(&d).is_empty());
+        stop(d, client);
+    }
+}
+
+/// A phone that can't say whether a message went, until it finds that none of it did.
+struct FailedLater(Recorder);
+
+impl SenseHandler for FailedLater {
+    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.0.outbound(p)
+    }
+    fn outbound_receipt(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Err(RpcError::new(code::TERMINAL, "not delivered").nothing_sent())
+    }
+}
+
+#[test]
+fn a_reply_a_phone_later_finds_was_never_sent_goes_out_once() {
+    let (runner, _) = model(|_| TurnReply::Text(CAKE.into()));
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.senses[0] = SenseBinding::new("imessage", "tok-imessage", vec![], true);
+        imessage(c);
+    });
+    let phone = Arc::new(FailedLater(Recorder::default()));
+    let refuses = |error| *phone.0.refusal.lock().unwrap() = error;
+    refuses(Some(RpcError::new(code::UNCONFIRMED, "no answer")));
+    let host = &d.rig.host;
+    let client = connect_to(host, "imessage", "tok-imessage", text_caps(), phone.clone());
+    assert!(client.wait_connected(T));
+    let asked = inbound("imessage", KIT, KIT, "k1", "Is the cake ordered?");
+    send(&d, &client, &asked);
+    refuses(None);
+    let sent = || sent_to(&phone.0, KIT).len();
+    let before = sent();
+
+    host.check_sends(&format!("imessage:{KIT}")).unwrap();
+    over(&d, 26 * HOUR);
+    assert_eq!(sent(), before + 1);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// One refused reply was for both messages, so the next one is too.
+#[test]
+fn messages_that_shared_a_refused_reply_share_the_one_that_arrives() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
+    let continue_rx = Arc::new(Mutex::new(continue_rx));
+    let (runner, seen) = model(move |req| {
+        if !req.text.contains("[harness: owed]") {
+            started_tx.send(()).unwrap();
+            continue_rx.lock().unwrap().recv_timeout(T).unwrap();
+            assert_eq!(req.cancel.take_steering().len(), 1);
+        }
+        TurnReply::Text("Yes to both.".into())
+    });
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.outbound_retry_ms = vec![0, 0];
+    });
+    let (client, rec) = connected(&d);
+    *rec.refusal.lock().unwrap() = Some(refusals()[0].clone());
+    let first = in_group("first", "juno-ext", "Is it on?");
+    client.send_inbound(&first).unwrap();
+    started_rx.recv_timeout(T).unwrap();
+    let during = in_group("during", "juno-ext", "Can I come?");
+    client.send_inbound(&during).unwrap();
+    continue_tx.send(()).unwrap();
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 2)]);
+
+    *rec.refusal.lock().unwrap() = None;
+    let before = sent_to(&rec, GROUP).len();
+    over(&d, 26 * HOUR);
+    assert_eq!(sent_to(&rec, GROUP)[before..], ["Yes to both."]);
+    let again = owed_turns(&seen).pop().unwrap();
+    assert!(again.contains("Is it on?") && again.contains("Can I come?"));
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
+fn a_reply_that_may_have_arrived_is_not_said_again_by_itself() {
+    let may = RpcError::new(code::RETRYABLE, "cut off").may_have_arrived();
+    for refusal in [may, RpcError::new(code::UNCONFIRMED, "no answer")] {
+        for news in [true, false] {
+            let (d, client, rec, seen, runner) = refused_reply(news, refusal.clone());
+            *rec.refusal.lock().unwrap() = None;
+            let before = sent_to(&rec, "c1").len();
+            over(&d, 8 * 24 * HOUR);
+            assert_eq!(sent_to(&rec, "c1").len(), before, "{news} {refusal:?}");
+            // With no answer at all, the agent is asked once, and told that they may have it.
+            let turns = owed_turns(&seen);
+            assert!(turns.len() <= 1, "{news} {refusal:?}: {turns:?}");
+            let told =
+                |turn: &String| turn.contains("it may not have arrived; if it still matters");
+            assert!(turns.iter().all(told), "{news} {refusal:?}: {turns:?}");
+            assert!(runner.friction.lock().unwrap().is_empty());
+            stop(d, client);
+        }
+    }
+}
+
+/// Once a later try may have arrived, nothing says for certain that they have none of it.
+#[test]
+fn a_later_try_that_may_have_arrived_ends_the_tries() {
+    let (d, client, rec, seen, runner) = refused_reply(true, refusals()[0].clone());
+    *rec.refusal.lock().unwrap() =
+        Some(RpcError::new(code::RETRYABLE, "cut off").may_have_arrived());
+    over(&d, 5 * MINUTE);
+    let turns = owed_turns(&seen).len();
+    assert_eq!(turns, 1);
+    *rec.refusal.lock().unwrap() = None;
+    let before = sent_to(&rec, "c1").len();
+    over(&d, 8 * 24 * HOUR);
+    assert_eq!(sent_to(&rec, "c1").len(), before);
+    assert_eq!(owed_turns(&seen).len(), turns);
+    assert!(runner.friction.lock().unwrap().is_empty());
+    stop(d, client);
+}
+
+/// Written to before it was tried again, the chat's own turn is told that nothing arrived.
+#[test]
+fn the_next_turn_hears_that_the_reply_never_arrived() {
+    let (d, client, rec, seen, _) = refused_reply(true, refusals()[0].clone());
+    *rec.refusal.lock().unwrap() = None;
+    let hi = inbound("chat-dm", "c1", "alice-ext", "k2", "Hello?");
+    send(&d, &client, &hi);
+    let turn = seen.lock().unwrap().last().unwrap().text.clone();
+    assert!(turn.contains("they have none of it"), "{turn}");
+    assert!(turn.contains(CAKE), "{turn}");
+    let before = sent_to(&rec, "c1").len();
+    over(&d, 26 * HOUR);
+    assert_eq!(sent_to(&rec, "c1").len(), before, "answered together");
+    stop(d, client);
+}
+
+/// Its first words may be on screen, so nobody is told that none of it arrived.
+#[test]
+fn a_streamed_reply_refused_as_too_late_is_not_called_unsent() {
+    let seen: Seen = Arc::default();
+    let kept = seen.clone();
+    let runner = FnRunner::new(move |req, on_delta| {
+        kept.lock().unwrap().push(req.clone());
+        on_delta("The cake ");
+        TurnReply::Text(CAKE.into())
+    });
+    let d = start_with(None, "v1", runner.clone(), T15, |c| {
+        c.outbound_retry_ms = vec![0, 0];
+    });
+    let caps = Capabilities {
+        streaming_edits: true,
+        ..text_caps()
+    };
+    let rec = Arc::new(Recorder::default());
+    *rec.refusal.lock().unwrap() = Some(RpcError::too_late());
+    let client = connect_to(&d.rig.host, "chat", "tok-chat", caps, rec.clone());
+    assert!(client.wait_connected(T));
+    let asks = inbound("chat-dm", "c1", "alice-ext", "k1", "Is the cake ordered?");
+    send(&d, &client, &asks);
+    let ended = |o: &OutboundParams| o.kind == OutboundKind::StreamFinal;
+    assert!(rec.outbound.lock().unwrap().iter().any(ended));
+    over(&d, 9 * 24 * HOUR);
+    for turn in owed_turns(&seen) {
+        assert!(!turn.contains("they have none of it"), "{turn}");
+    }
+    assert!(runner.friction.lock().unwrap().is_empty());
     stop(d, client);
 }

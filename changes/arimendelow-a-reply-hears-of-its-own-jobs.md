@@ -1,0 +1,1 @@
+When a reply gets stuck and your agent starts again in the same chat, the newer reply now hears how a command it started itself went, even if the stuck one ends late. Before, that news could start another turn while the newer reply was still working.

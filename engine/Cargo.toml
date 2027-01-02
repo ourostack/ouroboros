@@ -46,6 +46,7 @@ rustix = { version = "1", features = ["event", "fs", "net"] }
 libc = "0.2"
 sha1 = "0.10"
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 zeroize = "1"
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
 # AF_UNIX sockets on Windows (10 1803 and later), for the sense socket; std has them only on Unix.
@@ -76,7 +77,10 @@ panic = "deny"
 disallowed_methods = "allow"
 
 [profile.release]
-lto = "thin"
+# Why: thin LTO worked through every library again for each of the eight programs, and a release waits for that. On 4 Arm Linux
+# cores our own crates took 2m43s with it and 1m20s without. The archive stayed 32 MB, the idle daemon took 24.5 MB instead
+# of 23.1, and it started in 17 ms instead of 16 (2 January 2027, #6473).
+lto = "off"
 strip = true
 
 # Why: every agent lane builds its own target/. Line tables keep backtrace

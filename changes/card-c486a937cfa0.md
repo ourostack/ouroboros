@@ -1,0 +1,1 @@
+An agent writing to another agent from any chat, or from a job of its own, now sees first whether that agent's model is billed by use. `send_message` lists the agents whose turns somebody pays for, and says when it isn't known. Before, only a chat with that agent showed it. No message is held back.

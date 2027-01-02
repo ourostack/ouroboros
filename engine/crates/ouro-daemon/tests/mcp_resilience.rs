@@ -288,6 +288,7 @@ fn call(mcp: &McpClientTools, tool: &str, text: &str) -> ToolOutcome {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         },
     )
 }
@@ -538,7 +539,11 @@ fn a_picture_from_an_mcp_tool_reaches_the_model_and_a_model_that_refuses_it_is_t
     assert!(responses.contains(&url), "{responses}");
     for body in wires(&seen[2]) {
         assert!(!body.contains(PNG), "{body}");
-        assert!(body.contains("this model may not take pictures"), "{body}");
+        assert!(
+            body.contains("the provider refused the request with this picture"),
+            "{body}"
+        );
+        assert!(!body.contains("may not take pictures"), "{body}");
     }
 }
 

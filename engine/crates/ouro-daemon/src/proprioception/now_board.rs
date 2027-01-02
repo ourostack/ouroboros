@@ -13,6 +13,7 @@
 
 use crate::hands::outbound_record::{is_unconfirmed, note_read};
 use crate::heart::copies::{Copies, There, from_abroad, same_chat, same_session};
+use crate::heart::hand_off;
 use crate::heart::keep_checking::is_check;
 use crate::heart::monitors;
 use crate::local_time;
@@ -487,7 +488,11 @@ impl View<'_> {
             let list = match accepted_by(&entry) {
                 Some(owner) if owner == self.session => &mut problems.mine,
                 Some(_) => continue,
-                None if entry["offer"]["issue_url"].is_string() => &mut problems.filed,
+                None if entry["offer"]["issue_url"].is_string()
+                    || entry["same_fault_as"].is_string() =>
+                {
+                    &mut problems.filed
+                }
                 None => &mut problems.unclaimed,
             };
             let title = entry["offer"]["title"]
@@ -544,6 +549,57 @@ impl View<'_> {
         waiting
     }
 
+    /// A malformed row must not silently disappear and make a card look idle.
+    fn watches(&self) -> ouro_arc::Result<HashMap<String, JobMonitor>> {
+        let mut watches = HashMap::new();
+        for r in self.arc.list(KIND_JOB_MONITORS)? {
+            watches.insert(r.id, serde_json::from_value::<JobMonitor>(r.body)?);
+        }
+        Ok(watches)
+    }
+
+    /// Whether this machine keeps the watch `m` of task `t`, and it isn't over.
+    fn keeps(&self, t: &ScheduledTask, m: &JobMonitor) -> bool {
+        !m.done && monitors::kept_by(self.arc, t, m).is_none()
+    }
+
+    fn is_live(
+        &self,
+        t: &ScheduledTask,
+        watch: Option<&JobMonitor>,
+        paused: bool,
+        now_ms: u64,
+    ) -> bool {
+        let over = |m: &JobMonitor| {
+            !self.keeps(t, m) || monitors::deadline(m).is_some_and(|at| now_ms >= at)
+        };
+        monitors::live_on_board(t, watch, paused) && !watch.is_some_and(over)
+    }
+
+    /// The id and the words of each task, watch and handed-off job that is live here. A card's
+    /// regular check counts only while it runs. What only another machine can run or end, and came
+    /// here with its database, counts only as that machine tells.
+    pub(crate) fn live_work(&self, now_ms: u64) -> ouro_arc::Result<Vec<(String, String)>> {
+        let watches = self.watches()?;
+        let paused = self.arc.flag(crate::PAUSE_CONTROL_FLAG)?;
+        let mut tasks = self.arc.list_scheduled_tasks()?;
+        let elsewhere = self.arc.elsewhere();
+        let theirs = |t: &ScheduledTask| elsewhere(t.machine_id.as_deref());
+        let others: Vec<_> = tasks.iter().filter(|t| theirs(t)).cloned().collect();
+        let owned = hand_off::owned(self.arc, &others)?;
+        tasks.retain(|t| {
+            let stays = || owned.contains(&t.id) || hand_off::keeps_record(self.arc, &t.id);
+            self.is_live(t, watches.get(&t.id), paused, now_ms)
+                && !is_check_between_runs(t)
+                && !(theirs(t) && (hand_off::is_job(&t.id) || stays()))
+        });
+        let words = |t: ScheduledTask| {
+            let words = monitors::words(&t, watches.get(&t.id));
+            (t.id, words)
+        };
+        Ok(tasks.into_iter().map(words).collect())
+    }
+
     /// The open cards with nothing live on them, by what a turn, a task or a watch leaves in the
     /// store anyway. A task or watch counts for each card it names, and for the card of a session
     /// it names or was started by. A habit runs whatever happens, so it counts for none. Of the agent's other
@@ -582,13 +638,9 @@ impl View<'_> {
         if open.ids.is_empty() && !tasks.iter().any(|t| t.status == TASK_PAUSED) {
             return Ok(BTreeSet::new());
         }
-        // A malformed row must not silently disappear and make a card look idle.
-        let mut watches = HashMap::new();
-        for r in self.arc.list(KIND_JOB_MONITORS)? {
-            watches.insert(r.id, serde_json::from_value::<JobMonitor>(r.body)?);
-        }
+        let watches = self.watches()?;
         tasks.retain(|t| {
-            let ours = |m: &JobMonitor| !m.done && monitors::kept_by(self.arc, t, m).is_none();
+            let ours = |m: &JobMonitor| self.keeps(t, m);
             let watch = watches.get(&t.id);
             if t.status == TASK_PAUSED
                 && watch.is_some_and(ours)
@@ -596,9 +648,7 @@ impl View<'_> {
             {
                 board.paused_watches.push((t.id.clone(), t.prompt.clone()));
             }
-            let over =
-                |m: &JobMonitor| !ours(m) || monitors::deadline(m).is_some_and(|at| now_ms >= at);
-            monitors::live_on_board(t, watch, paused) && !watch.is_some_and(over) && !besides(t)
+            self.is_live(t, watch, paused, now_ms) && !besides(t)
         });
         if open.ids.is_empty() {
             return Ok(BTreeSet::new());
@@ -636,8 +686,14 @@ impl View<'_> {
         let active = self.steering.active(None);
         let mut open = OpenCards::read(self.bundle_root, |_, _, _| {}).0;
         let board = &mut NowBoard::default();
-        let between = |t: &ScheduledTask| is_check(&t.id) && t.status != "running";
-        let idle = self.idle(board, &open, &active, &running, now_ms, between)?;
+        let idle = self.idle(
+            board,
+            &open,
+            &active,
+            &running,
+            now_ms,
+            is_check_between_runs,
+        )?;
         let mut busy = std::mem::take(&mut open.ids);
         busy.retain(|id| !idle.contains(id));
         for turn in active.iter().filter(|t| t.session_id.contains(':')) {
@@ -897,8 +953,12 @@ fn id_part(c: char) -> bool {
     c.is_alphanumeric() || c == '-' || c == '_'
 }
 
+fn is_check_between_runs(t: &ScheduledTask) -> bool {
+    is_check(&t.id) && t.status != "running"
+}
+
 /// Whether `text` names `id`, not only a longer id that it is part of.
-fn names(text: &str, id: &str) -> bool {
+pub(crate) fn names(text: &str, id: &str) -> bool {
     text.match_indices(id).any(|(at, _)| {
         !text[..at].ends_with(id_part) && !text[at + id.len()..].starts_with(id_part)
     })
@@ -1457,6 +1517,7 @@ mod tests {
                     approved: false,
                     subagent_depth,
                     action_key: None,
+                    room_bytes: None,
                 },
             );
             if outcome.is_error {

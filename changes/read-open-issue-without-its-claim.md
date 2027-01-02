@@ -1,0 +1,1 @@
+When GitHub shows that an issue is open but not who has claimed it, a later report of the same fault is still added to it instead of starting another repair look, and the job here that claimed it gets the note once that can be read. If a diagnosis named an issue that couldn't be read at all, a later heartbeat asks again before it judges new reports, one such issue at a time.

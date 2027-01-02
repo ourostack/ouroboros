@@ -5,7 +5,9 @@
 use super::asks_to_cards::{NOT_HERE, slashed};
 use super::cards::{card_field, find_card, live_card_files};
 use super::untold::{Step, steps, time, waits_until};
-use crate::proprioception::now_board::View;
+use crate::proprioception::card_words::CardDesks;
+use crate::proprioception::now_board::{View, names};
+use crate::proprioception::related::step;
 use ouro_arc::{ArcStore, ScheduledTask};
 use ouro_core::Trust;
 use ouro_core::exec::OutputOnceEnded;
@@ -44,9 +46,11 @@ const STARTER_GONE_LOOKS: u8 = 6;
 /// before the first look.
 pub(crate) type Starters = Option<BTreeMap<String, u8>>;
 
-/// Whether the task `id` is such a turn, as [`super::untold::is_turn`].
+/// Whether the task `id` is such a turn, as [`super::untold::is_turn`]. One that says what a chat's
+/// turn left out begins with `left-out-`.
 pub(super) fn is_turn(id: &str) -> bool {
-    id.starts_with(TASK)
+    id.strip_prefix(TASK)
+        .is_some_and(|rest| !rest.starts_with("out-"))
 }
 
 /// Where Desk's work starter keeps what it knows, as its `workHome` has it.
@@ -147,6 +151,127 @@ fn handed_to(evidence: &str) -> impl Iterator<Item = &str> {
     cards.map(|id| id.trim_end_matches('.')).chain(there)
 }
 
+/// The card's next step, without the log that can follow it or quote one.
+fn next_step(card: &str) -> String {
+    const LABEL: &str = "**Next step:**";
+    let lines: Vec<_> = card.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with(LABEL) || l.trim_end() == "## Next step");
+    let Some(at) = at else {
+        return String::new();
+    };
+    let mut next = lines[at + 1..].to_vec();
+    match lines[at].strip_prefix(LABEL) {
+        Some(said) => next.insert(0, said),
+        None => next = next.into_iter().skip_while(|l| l.is_empty()).collect(),
+    }
+    if next.first().is_some_and(|l| l.starts_with('#')) {
+        return String::new();
+    }
+    step(&next).0.join("\n")
+}
+
+/// The card `id`, unless it is over.
+fn open_card(bundle_root: &Path, id: &str) -> Option<String> {
+    let card = find_card(bundle_root, id).filter(|card| !card.archived)?;
+    let over = matches!(&*card_field(&card.text, "status"), "done" | "cancelled");
+    (!over).then_some(card.text)
+}
+
+/// An open step of another card that is the same work.
+struct Also {
+    card: String,
+    step: String,
+    /// The other steps of that card.
+    others: Vec<String>,
+}
+
+impl Also {
+    /// What `link`, such as `trips/boat#book`, points to, if that is still open.
+    fn of(bundle_root: &Path, link: &str) -> Option<Self> {
+        let (card, step) = link.split_once('#')?;
+        let step = step.trim_end_matches(['.', ':']);
+        let card = plain_id(card)?;
+        let all = steps(&open_card(bundle_root, &card)?)?;
+        let (this, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|s| s.name == step);
+        this.iter().any(|s| !s.settled()).then(|| Self {
+            card,
+            step: step.into(),
+            others: others.into_iter().map(|s| s.name).collect(),
+        })
+    }
+
+    /// Whether the live task `id` with these `words` is at it. One that names another step or card
+    /// too may be at that, and only mention this one.
+    fn is_at(&self, id: &str, words: &str, desks: &CardDesks) -> bool {
+        if is_turn(id) {
+            let about = about_in(words);
+            return about["step"] == *self.step
+                && about["card"].as_str().and_then(plain_id).as_ref() == Some(&self.card);
+        }
+        // A name of one word, such as `book`, can stand in a text that means something else.
+        let stated = self.step.contains('-') && names(words, &self.step)
+            || names(words, &of_card(&self.card, &self.step));
+        stated
+            && names(words, &self.card)
+            && !self.others.iter().any(|other| names(words, other))
+            && desks.named(words, []).iter().all(|card| *card == self.card)
+    }
+}
+
+/// `track/slug`, without the desk or the folders before it.
+fn plain_id(card: &str) -> Option<String> {
+    let mut path = card.rsplit('/');
+    let (slug, track) = (path.next()?, path.next()?);
+    Some(format!("{track}/{slug}"))
+}
+
+/// What the card says of who has one of its open steps.
+struct Says {
+    /// Where the id of whatever has it can stand.
+    who: String,
+    also: Vec<Also>,
+}
+
+impl Says {
+    /// `evidence` is what the step's row says, if the card has rows. `alone` is whether no other
+    /// work is open on the card: what it says as a whole can be about any of it.
+    fn of(bundle_root: &Path, card: &str, step: &str, evidence: Option<&str>, alone: bool) -> Self {
+        let ask = card.lines().skip_while(|l| l.trim_end() != "## The ask");
+        let ask = ask.skip(1).take_while(|l| !l.starts_with("## "));
+        let part = format!("- `{step}`:");
+        let (mut who, mut also) = (vec![evidence.unwrap_or_default().to_string()], None);
+        for line in ask {
+            if line.starts_with("- Kept by:") && alone {
+                who.push(line.into());
+            } else if line.starts_with(&part) {
+                let link = line.split_once("(also `").map(|(_, link)| link);
+                also = link.and_then(|link| link.split('`').next());
+            }
+        }
+        if alone {
+            who.push(next_step(card));
+        }
+        let who = who.join("\n");
+        let ends = |c: char| c.is_whitespace() || "`,;()".contains(c);
+        let links = who.split(ends).chain(also);
+        Self {
+            also: links.filter_map(|l| Also::of(bundle_root, l)).collect(),
+            who,
+        }
+    }
+
+    /// Whether any of `live`, each an id and its words, has the step.
+    fn has_any(&self, live: &[(String, String)], desks: &CardDesks) -> bool {
+        live.iter().any(|(id, words)| {
+            // An id of one word, such as `harbour`, can stand in a text that means something else.
+            id.contains('-') && names(&self.who, id)
+                || (self.also.iter()).any(|also| also.is_at(id, words, desks))
+        })
+    }
+}
+
 /// A step that may have nobody on it.
 struct Left {
     /// `track/slug`, as a task or a watch names it.
@@ -162,6 +287,12 @@ struct Left {
     due_ms: u64,
     /// What the step says, up to its last question mark if it has one.
     question: String,
+    says: Says,
+}
+
+/// A step as the copies tell each other that something has it.
+fn of_card(id: &str, step: &str) -> String {
+    format!("{id}#{step}")
 }
 
 /// The unsettled steps of the card `id` that its words don't say anybody else has.
@@ -171,7 +302,8 @@ fn open_steps(bundle_root: &Path, id: &str, text: &str, quiet_ms: u64) -> Vec<Le
     if !matches!(&*status, "processing" | "validating" | "blocked") {
         return Vec::new();
     }
-    let all = match text.lines().any(|l| l.trim_end() == "## Steps") {
+    let rows = text.lines().any(|l| l.trim_end() == "## Steps");
+    let all = match rows {
         true => steps(text).unwrap_or_default(),
         false => vec![whole(text, &status)],
     };
@@ -183,12 +315,8 @@ fn open_steps(bundle_root: &Path, id: &str, text: &str, quiet_ms: u64) -> Vec<Le
         .collect();
     settled.sort_unstable();
     let updated = time(&card_field(text, "updated")).unwrap_or_default();
-    let live = |id: &str| {
-        find_card(bundle_root, id).is_some_and(|card| {
-            let status = card_field(&card.text, "status");
-            !card.archived && !matches!(&*status, "done" | "cancelled")
-        })
-    };
+    let live = |id: &str| open_card(bundle_root, id).is_some();
+    let alone = all.iter().filter(|s| !s.settled() && !s.tells()).count() == 1;
     let left = |step: &Step| {
         // What it said before it got its reason no longer counts.
         let evidence = step.evidence.split("(was: ").next().unwrap_or_default();
@@ -227,9 +355,30 @@ fn open_steps(bundle_root: &Path, id: &str, text: &str, quiet_ms: u64) -> Vec<Le
                 .trim()
                 .into(),
             due_ms: (updated + quiet_ms).max(until.unwrap_or_default()),
+            says: Says::of(
+                bundle_root,
+                text,
+                &step.name,
+                rows.then_some(evidence),
+                alone,
+            ),
         })
     };
     all.iter().filter_map(left).collect()
+}
+
+/// [`open_steps`] of every card on the desk at `root`.
+fn left_on(bundle_root: &Path, root: &Path, quiet_ms: u64) -> Vec<Left> {
+    let mut left = Vec::new();
+    for file in live_card_files(root) {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let id = file.parent().and_then(|dir| dir.strip_prefix(root).ok());
+        let id = slashed(id.unwrap_or(&file));
+        left.extend(open_steps(bundle_root, &id, &text, quiet_ms));
+    }
+    left
 }
 
 /// When the step's next turn is due, by the `last` of the `had` it had. None while one is under way
@@ -253,11 +402,16 @@ fn next_due(left: &Left, had: usize, last: Option<&ScheduledTask>) -> Option<u64
     Some(left.due_ms.max(ran + AGAIN_AFTER_MS))
 }
 
-/// The question that `prompt` gave a turn.
-fn question_in(prompt: &str) -> String {
+/// What `prompt` told a turn of its step.
+fn about_in(prompt: &str) -> serde_json::Value {
     let about = prompt.find('{').map_or("", |at| &prompt[at..]);
     let about = about.lines().next().unwrap_or_default();
-    let about: serde_json::Value = serde_json::from_str(about).unwrap_or_default();
+    serde_json::from_str(about).unwrap_or_default()
+}
+
+/// The question that `prompt` gave a turn.
+fn question_in(prompt: &str) -> String {
+    let about = about_in(prompt);
     about["question"].as_str().unwrap_or_default().into()
 }
 
@@ -279,7 +433,13 @@ fn prompt(left: &Left, had: usize) -> String {
     let mut prompt = format!(
         "{what}: {}\n\n\
          Read the card and its log first, as they are now. If the step is settled, or somebody \
-         is at it after all, stop and leave it to them.\n\n",
+         is at it after all, stop and leave it to them.\n\n\
+         If the step or a chat shows that its question was handed to that chat, look there for \
+         what came of it, and don't send it there again. If they have answered, go on with the \
+         step now. If the step was only to tell them and the chat did, settle it. If they were \
+         asked and haven't answered, or nothing shows what the chat did, \
+         leave the step `blocked`, say so on it, and take its `Look again by:` off. If the chat \
+         decided not to ask, go by its reason.\n\n",
         about
     );
     prompt.push_str(match left.asks {
@@ -287,8 +447,8 @@ fn prompt(left: &Left, had: usize) -> String {
             "Find the question, and look in the chat of the person it is for. If it was asked \
              there and they haven't answered, don't ask again: say on the step when and where it \
              was asked, and leave it `blocked`. If they have answered, go on with the step now. \
-             If it was never asked, ask it there now with `send_message`, in your own words and \
-             with what they need to answer it. Then say on the step when and where you asked.\n\n\
+             If it was never asked or handed over, ask it there now with `send_message`, in your \
+             own words and with what they need to answer it. Then say so on the step, as below.\n\n\
              If you can settle it without them, don't ask: do that and go on with the step."
         }
         false => {
@@ -304,13 +464,21 @@ fn prompt(left: &Left, had: usize) -> String {
         "\n\nA note on the card wakes nobody, so before you stop, leave the step in one of \
          these ways:\n\
          - Finished: settle it, with what shows it. If the card has no step for telling the \
-         person, tell them.\n\
+         person, tell them, unless it says not to send them a separate message. If the result of \
+         `send_message` says `handed`, they haven't been told yet: that chat decides what to say. \
+         So if this step is to tell them, leave it `pending` instead, say on it when you handed \
+         it to which chat, and add `Look again by:` and a time about an hour from now. What the \
+         step or a chat shows was handed over already, don't send again: look in that chat and settle the \
+         step with what came of it.\n\
          - Waiting for something that will happen: set a watch or a scheduled task whose words \
          name `{}`, and say on the step what it waits for. If you can only look again later, \
          write `Look again by:` and a time such as 2027-01-05T10:00Z on the step: a turn starts \
          then.\n\
          - Needing the person: ask them in their chat in this same turn, then set the step to \
-         `blocked` with the question and when and where you asked it.\n\
+         `blocked` with the question and when and where you asked it. If the result of \
+         `send_message` says `handed`, they haven't been asked yet: that chat decides what to say. \
+         Then say on the step when you handed it to which chat instead, with `Look again by:` and \
+         a time about an hour from now.\n\
          - Not possible for you: open an issue where it can be fixed, link it on the step, set \
          the step to `dropped` with why, and tell the person once.",
         left.id
@@ -325,7 +493,10 @@ fn prompt(left: &Left, had: usize) -> String {
         prompt.push_str(
             " This is the last one that starts by itself, whatever time the step names, until \
              another step is settled or they ask for more. So don't put it off again: finish it, \
-             ask the person for what only they can decide or must approve, or open the issue.",
+             ask the person for what only they can decide or must approve, or open the issue. If \
+             what you ask or tell them is only handed to a chat, set the step to `blocked` with \
+             what you handed over, when and to which chat, and leave `Look again by:` out: one \
+             more turn then looks what came of it.",
         );
     }
     prompt
@@ -357,7 +528,9 @@ impl crate::Daemon {
         known.keys().cloned().collect()
     }
 
-    fn busy_cards(
+    /// The open cards that something is on, and as [`of_card`] the steps that something has whose
+    /// words needn't name their card.
+    fn what_is_on(
         &self,
         arc: &ArcStore,
         copies: Option<&super::copies::Copies>,
@@ -377,7 +550,15 @@ impl crate::Daemon {
             hours: 0,
             no_calls: None,
         };
-        view.busy_cards(now_ms)
+        let mut on = view.busy_cards(now_ms)?;
+        let live = view.live_work(now_ms)?;
+        let desks = CardDesks::read(bundle.root());
+        for (_, root) in ouro_mind::bundle::desk_roots(bundle.root()) {
+            let left = left_on(bundle.root(), &root, 0);
+            let held = left.iter().filter(|step| step.says.has_any(&live, &desks));
+            on.extend(held.map(|step| of_card(&step.id, &step.step)));
+        }
+        Ok(on)
     }
 
     /// The other copies look at the same cards, and can't see what goes on here.
@@ -387,13 +568,14 @@ impl crate::Daemon {
         now_ms: u64,
     ) -> ouro_arc::Result<()> {
         if self.copies().is_some() {
-            let on = self.busy_cards(arc, None, now_ms)?.into_iter().collect();
+            let on = self.what_is_on(arc, None, now_ms)?.into_iter().collect();
             *self.on_cards.lock().unwrap_or_else(|e| e.into_inner()) = on;
         }
         Ok(())
     }
 
-    /// Starts at most one turn a look, and none for a card that anything is on.
+    /// Starts at most one turn a look, and none for a card that anything is on or a step that
+    /// anything has.
     pub(super) fn go_on_with_left_steps(
         &self,
         arc: &ArcStore,
@@ -414,15 +596,7 @@ impl crate::Daemon {
             } else {
                 QUIET_MS
             };
-            let mut here = Vec::new();
-            for file in live_card_files(&root) {
-                let Ok(text) = std::fs::read_to_string(&file) else {
-                    continue;
-                };
-                let id = file.parent().and_then(|dir| dir.strip_prefix(&root).ok());
-                let id = slashed(id.unwrap_or(&file));
-                here.extend(open_steps(bundle.root(), &id, &text, quiet_ms));
-            }
+            let mut here = left_on(bundle.root(), &root, quiet_ms);
             here.retain(|step| step.due_ms <= now_ms);
             if here.is_empty() || repo_of(&root).is_some_and(|repo| served.contains(&repo)) {
                 continue;
@@ -460,8 +634,10 @@ impl crate::Daemon {
         if due.is_empty() {
             return Ok(());
         }
-        let busy = self.busy_cards(arc, copies, now_ms)?;
-        due.retain(|(.., step)| !busy.contains(&step.id));
+        let on = self.what_is_on(arc, copies, now_ms)?;
+        due.retain(|(.., step)| {
+            !on.contains(&step.id) && !on.contains(&of_card(&step.id, &step.step))
+        });
         // What was left last comes first, as somebody may still wait for it.
         let first = due
             .into_iter()

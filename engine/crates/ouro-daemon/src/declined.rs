@@ -43,7 +43,8 @@ const TOOL_CHARS: usize = 2000;
 // 60 s: the lane of #6542, 2027-01-02. It only bounds what a note says to read; a guess.
 const REPLY_SENT_MS: u64 = 60_000;
 
-/// Keeps the last request a stand-in was given, which is the one it answered when the turn is done.
+/// Keeps the last request of a turn if a stand-in was given it, which is then the one it answered
+/// when the turn is done.
 pub(crate) struct StoodIn<'a> {
     inner: &'a dyn ModelExecutor,
     asked: Mutex<Option<ModelRequest>>,
@@ -69,10 +70,9 @@ impl ModelExecutor for StoodIn<'_> {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        if request.fallback.is_some() {
-            let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-            *asked = Some(request.clone());
-        }
+        let stands_in = request.fallback.is_some();
+        *self.asked.lock().unwrap_or_else(PoisonError::into_inner) =
+            stands_in.then(|| request.clone());
         self.inner.complete(request, cancel)
     }
 }

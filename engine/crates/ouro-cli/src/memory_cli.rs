@@ -253,6 +253,7 @@ fn recall(daemon: &Daemon, agent: &str, store: ArcStore, input: Value) -> Result
         approved: false,
         subagent_depth: 0,
         action_key: None,
+        room_bytes: None,
     };
     let outcome = tools.execute(&call, &ctx);
     if outcome.is_error {
@@ -1455,6 +1456,7 @@ pub(crate) fn friction_add(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResu
         approved: false,
         subagent_depth: 0,
         action_key: None,
+        room_bytes: None,
     };
     let outcome = tools.execute(&call, &ctx);
     let reply = (!outcome.is_error)

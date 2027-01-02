@@ -38,6 +38,7 @@
 use super::unanswered::{self, Book, New, Overtaken, Reader, Unanswered};
 use crate::ENGINE_VERSION;
 use crate::credentials::CredentialManager;
+use crate::friends_living::FRIENDS_SERVER;
 use crate::hands::desk::is_browser;
 use crate::heart::asks::made_in;
 use ouro_arc::ArcStore;
@@ -58,6 +59,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -817,6 +819,23 @@ pub struct McpClientTools {
     unanswered: Book,
     /// Told when a call to a desk may have changed a card.
     desk_changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    told_friends: AtomicU64,
+}
+
+/// Counts a call when it begins, and again when it is over.
+struct Counted<'a>(&'a AtomicU64);
+
+impl<'a> Counted<'a> {
+    fn new(calls: &'a AtomicU64) -> Self {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Self(calls)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// A tool as its server lists it, for a person or a script choosing one to call.
@@ -2852,6 +2871,7 @@ impl McpClientTools {
         updates::identify(&bundle_root, &mut slots);
         Self {
             unanswered: Book::new(&bundle_root),
+            told_friends: AtomicU64::new(0),
             desk_changed: OnceLock::new(),
             bundle_root,
             credentials,
@@ -3748,6 +3768,11 @@ impl McpClientTools {
         updates::running(client, &updates::version(&slot.entry)?)
     }
 
+    /// Changes whenever a call that may teach the friends server something begins or ends.
+    pub(crate) fn told_friends(&self) -> u64 {
+        self.told_friends.load(Ordering::SeqCst)
+    }
+
     /// Every tool the servers offer, starting those that haven't started.
     pub fn listed_tools(&self) -> Vec<ListedTool> {
         self.ensure_connected();
@@ -3796,6 +3821,7 @@ impl McpClientTools {
                 approved: false,
                 subagent_depth: 0,
                 action_key: None,
+                room_bytes: None,
             },
             &CancelToken::new().for_call(known),
             Some(self.start_limit()),
@@ -4177,6 +4203,9 @@ impl McpClientTools {
             ));
         }
         let tool = route.contract.name;
+        // friends marks none of its tools read-only, and `perceive` changes nothing.
+        let _counted = (server == FRIENDS_SERVER && tool != "perceive")
+            .then(|| Counted::new(&self.told_friends));
         let cleared = ctx.approved || cancel.is_granted();
         let within = Within::new(limit);
 
@@ -4793,6 +4822,7 @@ mod tests {
             approved: false,
             subagent_depth: 1,
             action_key: Some("k1".into()),
+            room_bytes: None,
         };
         let asks = |wants: Value| {
             let tool = json!({"name": "restart", "_meta": {"ouro.bot/wants-turn": wants}});
@@ -4864,6 +4894,7 @@ mod tests {
                 approved: false,
                 subagent_depth: 0,
                 action_key: None,
+                room_bytes: None,
             };
             call_meta(&ctx, &tool, Some(&here), Some(&store), None)[TURN]
                 .get("made_in")

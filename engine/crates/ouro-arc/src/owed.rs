@@ -30,6 +30,10 @@ pub const OWED_REPLAY_PREFIX: &str = "owed:";
 /// Why a message is owed though its turn answered: part of the answer may not have arrived.
 pub const REPLY_UNCONFIRMED: &str = "the reply was sent and may not have arrived";
 
+/// The same when its chat app said that nothing of the reply was sent
+/// ([`ArcStore::never_went`]), so it can be said again.
+pub const REPLY_NOT_SENT: &str = "the reply was refused and nothing of it was sent";
+
 /// Senses whose account several machines can read at once, so every copy of the agent hears the
 /// same message and the copies settle between them which one answers.
 pub const HEARD_BY_EVERY_COPY: [&str; 2] = ["imessage", "mail"];
@@ -114,6 +118,9 @@ pub struct OwedMessage {
     /// The other machine whose message it is.
     pub machine: Option<String>,
 }
+
+/// Ends the key of a message that is read again, once, without what it was refused together with.
+pub const ALONE: &str = "#alone";
 
 /// The message a turn answers: a turn that answers an owed message has a key of its own.
 pub fn answers(key: &str) -> &str {
@@ -226,7 +233,7 @@ chat AS NOT MATERIALIZED (
        OR coalesce(json_extract(i.payload, '$.params.idempotency_key'), 'relay:') NOT LIKE 'relay:%')
 ),
 owed AS MATERIALIZED (
-  SELECT c.seq, c.k, c.tr, c.conv, c.at, c.lost, c.last_error, c.machine_id
+  SELECT c.seq, c.k, c.tr, c.conv, c.at, c.lost, c.last_error, c.machine_id, c.answerer
   FROM failed CROSS JOIN chat c ON c.seq = failed.seq
   WHERE c.words AND c.conv IS NOT NULL AND NOT c.settled
   AND (c.lost OR NOT c.replied OR c.unshown_by_answerer)
@@ -294,7 +301,24 @@ unanswered AS MATERIALIZED (
        OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
            AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1))))))
 )
-SELECT o.k, o.tr, o.conv, i.payload, o.at, CASE WHEN o.lost THEN ?2 ELSE o.last_error END, o.machine_id
+SELECT o.k, o.tr, o.conv, i.payload, o.at,
+       -- What became of every reply to it: its own turn's, and each later try's. One its own turn
+       -- was still writing when it failed says no more than that it failed.
+       (SELECT CASE WHEN NOT coalesce(max(j.status = 'unknown'
+                     AND (o.lost OR j.idempotency_key < 'out:' || o.answerer || ':'
+                          OR j.idempotency_key > 'out:' || o.answerer || ';')), 0) THEN o.last_error
+          WHEN max(j.receipt IS NOT NULL OR j.status = 'attempted'
+                   OR (j.status = 'unknown' AND NOT EXISTS (SELECT 1 FROM control_flags f
+                       WHERE f.name = 'never-went:' || j.idempotency_key AND f.value = 1)))
+          THEN ?2 ELSE ?3 END
+        FROM side_effect_journal j
+        WHERE ((j.idempotency_key > 'out:' || o.answerer || ':'
+                AND j.idempotency_key < 'out:' || o.answerer || ';')
+          OR (j.idempotency_key > 'out:owed:' AND j.idempotency_key < 'out:owed;'
+              AND instr(j.idempotency_key, ':' || o.k || ':') > 0))
+        AND (j.status <> 'unknown' OR NOT EXISTS (SELECT 1 FROM side_effect_journal w
+             WHERE w.idempotency_key = j.idempotency_key || ':whole'
+             AND (w.receipt IS NOT NULL OR w.status = 'attempted')))), o.machine_id
 FROM owed o JOIN inbound_journal i ON i.seq = o.seq
 JOIN answered a ON a.tr = o.tr AND a.conv = o.conv
 WHERE o.seq > a.s OR o.seq IN (SELECT seq FROM unanswered)
@@ -351,7 +375,7 @@ impl ArcStore {
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(OWED_SQL)?;
             let rows = stmt
-                .query_map(params![since, REPLY_UNCONFIRMED], |r| {
+                .query_map(params![since, REPLY_UNCONFIRMED, REPLY_NOT_SENT], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -391,6 +415,16 @@ impl ArcStore {
                         conversation_id,
                         messages: vec![message],
                     }),
+                }
+            }
+            // A reply that may have arrived may have answered the messages before its own too.
+            for chat in &mut chats {
+                let error = |m: &OwedMessage, why| m.last_error.as_deref() == Some(why);
+                let last = (chat.messages.iter()).rposition(|m| error(m, REPLY_UNCONFIRMED));
+                for m in &mut chat.messages[..last.unwrap_or(0)] {
+                    if error(m, REPLY_NOT_SENT) {
+                        m.last_error = Some(REPLY_UNCONFIRMED.into());
+                    }
                 }
             }
             Ok(chats)
@@ -777,6 +811,23 @@ impl ArcStore {
                     "DELETE FROM control_flags WHERE name = ?1",
                     [outage_flag(replay_key)],
                 )?;
+                // What of it never went is no answer, and its next try says it under the same key.
+                for table in ["side_effect_payloads", "side_effect_journal"] {
+                    c.execute(
+                        &format!(
+                            "DELETE FROM {table} WHERE idempotency_key > 'out:' || ?1 || ':' \
+                             AND idempotency_key < 'out:' || ?1 || ';' \
+                             AND EXISTS (SELECT 1 FROM control_flags \
+                             WHERE name = 'never-went:' || idempotency_key AND value = 1)"
+                        ),
+                        [replay_key],
+                    )?;
+                }
+                c.execute(
+                    "DELETE FROM control_flags WHERE name > 'never-went:out:' || ?1 || ':' \
+                     AND name < 'never-went:out:' || ?1 || ';'",
+                    [replay_key],
+                )?;
                 // The bound counts the attempts since the last step.
                 let ran_on = crate::journals::ran_on_kept("?2");
                 c.execute(
@@ -870,6 +921,7 @@ impl ArcStore {
                  OR (name > 'unanswered:' AND name < 'unanswered;') \
                  OR (name > 'peer-answered:' AND name < 'peer-answered;') \
                  OR (name > 'gave-way:' AND name < 'gave-way;') \
+                 OR (name > 'never-went:' AND name < 'never-went;') \
                  OR (name > 'unsent:' AND name < 'unsent;') \
                  OR (name > 'wrote:' AND name < 'wrote;'))",
                 params![before],
@@ -1045,7 +1097,9 @@ mod tests {
         }
         let conn = store.lock_conn();
         let mut stmt = conn.prepare(OWED_SQL).unwrap();
-        let mut rows = stmt.query(params![0, REPLY_UNCONFIRMED]).unwrap();
+        let mut rows = stmt
+            .query(params![0, REPLY_UNCONFIRMED, REPLY_NOT_SENT])
+            .unwrap();
         assert!(rows.next().unwrap().is_none(), "nothing failed");
         drop(rows);
         stmt.get_status(StatementStatus::VmStep)
@@ -1324,7 +1378,13 @@ answered AS (
          AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1)
          AND (words OR substr(k, 1, 5) = 'owed:'))))
 )
-SELECT c.k, c.tr, c.conv, c.payload, c.at, CASE WHEN c.lost THEN ?2 ELSE c.last_error END, c.machine_id
+SELECT c.k, c.tr, c.conv, c.payload, c.at, CASE WHEN c.lost
+    OR EXISTS (SELECT 1 FROM side_effect_journal j
+               WHERE j.idempotency_key LIKE 'out:owed:%:' || c.k || ':%' AND j.status = 'unknown'
+               AND NOT EXISTS (SELECT 1 FROM side_effect_journal w
+                               WHERE w.idempotency_key = j.idempotency_key || ':whole'
+                               AND (w.receipt IS NOT NULL OR w.status = 'attempted')))
+  THEN ?2 ELSE c.last_error END, c.machine_id
 FROM chat c
 WHERE substr(c.k, 1, 5) <> 'owed:' AND c.words AND c.conv IS NOT NULL
   AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.last_error IS NOT NULL)))
@@ -1467,7 +1527,9 @@ ORDER BY c.seq";
             let conn = store.lock_conn();
             let read = |sql: &str, since: i64| -> Vec<Vec<rusqlite::types::Value>> {
                 let mut stmt = conn.prepare(sql).unwrap();
-                let rows = stmt.query_map(params![since, REPLY_UNCONFIRMED], |r| {
+                let given: [&dyn rusqlite::ToSql; 3] =
+                    [&since, &REPLY_UNCONFIRMED, &REPLY_NOT_SENT];
+                let rows = stmt.query_map(&given[..stmt.parameter_count()], |r| {
                     (0..7).map(|column| r.get(column)).collect()
                 });
                 rows.unwrap().collect::<rusqlite::Result<_>>().unwrap()
@@ -1544,7 +1606,9 @@ ORDER BY c.seq";
         heard(&store, "failed", "c", 1_000, Some("broke"));
         let conn = store.lock_conn();
         let mut stmt = conn.prepare(OWED_SQL).unwrap();
-        let mut rows = stmt.query(params![1_000, REPLY_UNCONFIRMED]).unwrap();
+        let mut rows = stmt
+            .query(params![1_000, REPLY_UNCONFIRMED, REPLY_NOT_SENT])
+            .unwrap();
         assert!(rows.next().unwrap().is_some(), "one failed");
         assert!(rows.next().unwrap().is_none(), "only one failed");
         drop(rows);
@@ -1594,7 +1658,9 @@ ORDER BY c.seq";
         let mut stmt = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {OWED_SQL}"))
             .unwrap();
-        let steps = stmt.query_map(params![1_000, REPLY_UNCONFIRMED], |r| r.get(3));
+        let steps = stmt.query_map(params![1_000, REPLY_UNCONFIRMED, REPLY_NOT_SENT], |r| {
+            r.get(3)
+        });
         let steps: Vec<String> = steps.unwrap().collect::<rusqlite::Result<_>>().unwrap();
         let by_key = "SEARCH i USING INDEX sqlite_autoindex_inbound_journal_1 \
                       (idempotency_key>? AND idempotency_key<?)";

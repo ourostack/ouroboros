@@ -36,6 +36,18 @@ use ouro_arc::{ArcError, ArcStore, Source};
 use ouro_core::exec::Trust;
 use ouro_core::{OsRng, random_hex};
 
+/// Whether `session` is, or is a sub-agent of, a turn the daemon began by itself for a card's step
+/// or a handed-off job's news. What it has for a chat goes in that chat. The daemon's other turns
+/// write there themselves: some are there because the chat's own turn said nothing.
+pub(crate) fn began_by_itself(session: &str) -> bool {
+    let session = copies::from_abroad(session).unwrap_or(session);
+    hand_off::job_in(session).is_some_and(|id| {
+        left::is_turn(id)
+            || untold::is_turn(id)
+            || id.strip_prefix("wake-").is_some_and(hand_off::is_job)
+    })
+}
+
 /// Where a wake about the session `about` comes from.
 pub(crate) fn wake_source(store: &ArcStore, about: &str, now_ms: u64) -> Source {
     // Which chat of which machine that is can't be told here, and no chat here has that name.

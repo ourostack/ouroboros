@@ -10,7 +10,7 @@
 //! A chat that has worked with a card also hears when another session changes its plan or closes
 //! it, so a person isn't left with a plan that was dropped.
 
-use crate::nerves::opening::{OPENING_TOKENS_LIMIT, prose_tokens};
+use crate::nerves::opening::{OPENING_TOKENS_LIMIT, context_tokens};
 use crate::proprioception::lessons;
 use crate::proprioception::now_board::View;
 use crate::proprioception::peer_board::{Row, boards, is_agent};
@@ -52,9 +52,9 @@ const MORE_HERE: &str = "changed too; before you go by what this chat says of on
 const MORE_THERE: &str = "more on it, which your next turns here show";
 
 /// The most tokens that the open card and the cards named in a chat take in a turn together.
-/// 600: Ari 2026-12-31: about 20k tokens before a person's first word; this is the cards' share;
-/// guess
-const CARD_TOKENS: f64 = 600.0;
+/// 740: Ari 2026-12-31: about 20k tokens before a person's first word; this is the cards' share;
+/// guess. It was 600 while their text was counted as prose, and is the same length of text.
+const CARD_TOKENS: f64 = 740.0;
 
 /// What a turn's context leaves free of a turn's [`OPENING_TOKENS_LIMIT`], for what an estimate misses.
 /// 300: Slugger 2027-01-01, "less 300 to spare"; guess
@@ -68,11 +68,8 @@ pub(crate) fn context_room(fixed: f64, scale: f64) -> f64 {
 
 /// The estimated tokens the cards may take in a turn whose opening has `others` estimated beside
 /// them: what is left of the limit, up to [`CARD_TOKENS`] by the estimate and by the model's count,
-/// which is `scale` for each estimated one. With no count yet, all of those.
-pub(crate) fn cards_room(others: f64, scale: Option<f64>) -> f64 {
-    let Some(scale) = scale else {
-        return CARD_TOKENS;
-    };
+/// which is `scale` for each estimated one.
+pub(crate) fn cards_room(others: f64, scale: f64) -> f64 {
     context_room(others, scale).clamp(0.0, CARD_TOKENS / scale.max(1.0))
 }
 
@@ -308,7 +305,7 @@ pub(crate) struct Cards {
 impl Cards {
     fn tokens(&self) -> f64 {
         let both = self.related.iter().chain(&self.changed);
-        prose_tokens(both.map(String::len).sum())
+        context_tokens(both.map(String::len).sum())
     }
 }
 
@@ -696,7 +693,7 @@ fn introduces(said: &str) -> bool {
 /// The next step that starts `lines`, whether a list or table under it was left out, and how many
 /// lines it took. Such a list is often what was done so far, unless the step introduces it or is
 /// the list: then its open items are the step, and ticked ones count as left out.
-fn step<'a>(lines: &[&'a str]) -> (Vec<&'a str>, bool, usize) {
+pub(crate) fn step<'a>(lines: &[&'a str]) -> (Vec<&'a str>, bool, usize) {
     let mut said: Vec<&str> = Vec::new();
     let (mut list, mut ticked, mut more) = (false, false, false);
     for (at, line) in lines.iter().enumerate() {
@@ -1516,16 +1513,15 @@ mod tests {
     #[test]
     fn the_cards_get_what_the_rest_of_an_opening_leaves_as_the_model_counts_it() {
         for (others, scale, counted) in [
-            (30_000.0, None, 600.0),
-            (10_000.0, Some(1.25), 600.0),
-            (15_600.0, Some(1.25), 200.0),
-            (19_400.0, Some(1.0), 300.0),
-            (25_000.0, Some(1.0), 0.0),
+            (10_000.0, 1.25, 740.0),
+            (15_600.0, 1.25, 200.0),
+            (19_400.0, 1.0, 300.0),
+            (25_000.0, 1.0, 0.0),
             // A provider that counts too little makes them no longer.
-            (10_000.0, Some(0.5), 300.0),
+            (10_000.0, 0.5, 370.0),
         ] {
-            let room = cards_room(others, scale) * scale.unwrap_or(1.0);
-            assert!((room - counted).abs() < 0.01, "{others}, {scale:?}: {room}");
+            let room = cards_room(others, scale) * scale;
+            assert!((room - counted).abs() < 0.01, "{others}, {scale}: {room}");
         }
     }
 

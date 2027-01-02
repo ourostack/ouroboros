@@ -379,7 +379,11 @@ mod tests {
             "this chat's own sends and questions",
         ),
         ("lib.rs", "REMARK", "a fixed line"),
-        ("lib.rs", "&self.redactor.redact(&who)", "who the reader is"),
+        (
+            "lib.rs",
+            "&self.redactor.redact(record)",
+            "who the reader is",
+        ),
         (
             "lib.rs",
             "&self.redactor.redact(&owed)",
@@ -467,6 +471,11 @@ mod tests {
             "what was said of its tools",
         ),
         ("lib.rs", "&row", "what the sender says of themselves"),
+        (
+            "lib.rs",
+            "&line",
+            "this chat's own calls that wait for a yes",
+        ),
         ("lib.rs", "&text", "a newer model is out"),
         ("lib.rs", "&text", "what was said of its tools"),
         ("lib.rs", "&text", "asks: inner::with_desk, by its View"),

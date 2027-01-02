@@ -101,6 +101,13 @@ const MESSAGE: &str = "main.inbound_journal WHERE idempotency_key = inbound_key"
 const SENT: &str = "main.side_effect_payloads AS sent \
      WHERE sent.idempotency_key = side_effect_journal.idempotency_key";
 
+/// [`SENT`] without requests for a yes, or a question which of them was meant: an agent isn't told
+/// the number that answers one ([`crate::SAID_SQL`]).
+const SENT_WORDS: &str = "main.side_effect_payloads AS sent \
+     WHERE sent.idempotency_key = side_effect_journal.idempotency_key \
+     AND sent.approval_digest IS NULL AND sent.idempotency_key NOT GLOB 'ask:*' \
+     AND coalesce(sent.payload->>'$.text', '') NOT GLOB '*so I did nothing. Still waiting:*'";
+
 /// Names agents used for what a table does hold, taken from lookups that failed: the table, the
 /// names, the SQL that reads it, and the row that SQL reads when it isn't the table's own. A name
 /// belongs here only when it means exactly that. These win over a JSON field of the same name: a
@@ -129,10 +136,10 @@ const OTHER_NAMES: &[(&str, &[&str], &str, &str)] = &[
     ("side_effect_journal", &["id", "key"], "idempotency_key", ""),
     ("side_effect_journal", &["kind"], "action", ""),
     ("side_effect_journal", &["created_at_ms", "ts_ms"], "attempted_at_ms", ""),
-    ("side_effect_journal", &["payload", "payload_json", "body", "request"], "payload", SENT),
+    ("side_effect_journal", &["payload", "payload_json", "body", "request"], "payload", SENT_WORDS),
     ("side_effect_journal", &["sense"], "payload->>'$.transport'", SENT),
     ("side_effect_journal", &["conversation_id"], "payload->>'$.conversation_id'", SENT),
-    ("side_effect_journal", &["text"], "payload->>'$.text'", SENT),
+    ("side_effect_journal", &["text"], "payload->>'$.text'", SENT_WORDS),
     ("side_effect_journal", &["session_id", "session_key"], "coalesce(receipt->>'$.session', \
         (SELECT (payload->>'$.transport') || ':' || (payload->>'$.conversation_id') || \
          CASE WHEN payload->>'$.transport' = 'imessage' \

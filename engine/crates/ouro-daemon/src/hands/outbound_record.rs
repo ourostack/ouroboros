@@ -94,6 +94,10 @@ pub(crate) fn is_unconfirmed(receipt: &Value) -> bool {
     receipt["confirmed"] == false || receipt["delivered_at"] == ouro_sense_sdk::DELIVERY_UNCONFIRMED
 }
 
+/// Said with the receipt, when it matters, and not in the tool's description, which every chat
+/// carries before anyone's first word.
+const SUBMISSION_MEANS: &str = "The receiver accepted it or a relay queued it. That doesn't say it was read or done. `sent_message_status` with this `message_id` says how far it got.";
+
 pub(crate) fn report_a2a_submission(receipt: &mut Value) {
     if receipt["sense"].as_str().map(str::trim) != Some("a2a") || receipt["delivered"] != true {
         return;
@@ -109,6 +113,7 @@ pub(crate) fn report_a2a_submission(receipt: &mut Value) {
         }
         fields.insert("sense".into(), json!("a2a"));
         fields.insert("submission".into(), json!(submission.as_str()));
+        fields.insert("submission_means".into(), json!(SUBMISSION_MEANS));
     }
 }
 
@@ -986,39 +991,62 @@ pub(crate) fn waiting_guidance(
         let Some(root) = waiting.take() else {
             return Ok(Vec::new());
         };
-        let pending = load_pending(root, session)?;
-        let mut ready = Vec::new();
-        for (_, record) in pending {
-            match record
-                .settlement(arc, history, None)
-                .map_err(|e| e.to_string())?
-            {
-                // Either way the history already holds it.
-                Settlement::Recorded | Settlement::AwaitingDecision => continue,
-                Settlement::Missing | Settlement::Refused(_) => {}
-            }
-            let id = record.history_id();
-            // Left in the queue: the history keeps it once the turn is over.
-            if viewer.is_guest()
-                && note_trust(&id).is_some_and(|of| of.is_none_or(|trust| trust > viewer))
-            {
-                continue;
-            }
-            let id = (record.note || record.tracks_note_id).then_some(id);
-            if let Some(words) = record.guidance {
-                ready.push((id, words));
-            }
-        }
-        // Finish every fallible read before claiming anything. A live producer
-        // can win right up to this point, including while the journal is read.
-        Ok(ready
-            .into_iter()
-            .filter_map(|(id, words)| {
-                id.is_none_or(|id| cancel.claim_pending_note(&id))
-                    .then_some(words)
-            })
-            .collect())
+        let unread = unread(root, arc, session, viewer, cancel, history)?;
+        Ok(unread.into_iter().filter_map(|r| r.guidance).collect())
     }
+}
+
+/// The records waiting for `session` that `history` doesn't hold, as that history will keep them,
+/// for a turn that goes on from a call just answered.
+pub(crate) fn since_asked(
+    bundle_root: &Path,
+    arc: &ArcStore,
+    session: &str,
+    viewer: Trust,
+    cancel: &CancelToken,
+    history: &[Message],
+) -> Result<Vec<Message>, String> {
+    let unread = unread(bundle_root, arc, session, viewer, cancel, history)?;
+    Ok(unread.iter().map(PendingRecord::message).collect())
+}
+
+/// The records waiting for `session` that `viewer` may read and `history` doesn't hold, which
+/// nothing else gives to the turn of `cancel` from here on.
+fn unread(
+    bundle_root: &Path,
+    arc: &ArcStore,
+    session: &str,
+    viewer: Trust,
+    cancel: &CancelToken,
+    history: &[Message],
+) -> Result<Vec<PendingRecord>, String> {
+    let mut ready = Vec::new();
+    for (_, record) in load_pending(bundle_root, session)? {
+        match record
+            .settlement(arc, history, None)
+            .map_err(|e| e.to_string())?
+        {
+            // Either way the history already holds it.
+            Settlement::Recorded | Settlement::AwaitingDecision => continue,
+            Settlement::Missing | Settlement::Refused(_) => {}
+        }
+        // Left in the queue: the history keeps it once the turn is over.
+        if viewer.is_guest()
+            && note_trust(&record.history_id())
+                .is_some_and(|of| of.is_none_or(|trust| trust > viewer))
+        {
+            continue;
+        }
+        if record.guidance.is_some() {
+            ready.push(record);
+        }
+    }
+    // Finish every fallible read before claiming anything. A live producer
+    // can win right up to this point, including while the journal is read.
+    ready.retain(|record| {
+        !(record.note || record.tracks_note_id) || cancel.claim_pending_note(&record.history_id())
+    });
+    Ok(ready)
 }
 
 /// Appends every record waiting for `session` to its authoritative SQLite history, oldest first,
@@ -1147,6 +1175,22 @@ mod tests {
             note: false,
             tracks_note_id: false,
         }
+    }
+
+    #[test]
+    fn an_a2a_receipt_says_that_it_isnt_completion_and_where_to_look() {
+        let receipt = |sense: &str| {
+            let id = "direct:made-up";
+            let mut out = json!({"sense": sense, "delivered": true, "message_id": id});
+            report_a2a_submission(&mut out);
+            out
+        };
+        let sent = receipt("a2a");
+        assert_eq!(sent["submission"], "receiver_accepted");
+        let means = sent["submission_means"].as_str().unwrap();
+        assert!(means.contains("doesn't say it was read or done"), "{means}");
+        assert!(means.contains("`sent_message_status`"), "{means}");
+        assert_eq!(receipt("teams")["submission_means"], Value::Null);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::OwnTurn;
 use crate::nerves::surface_usage::LedgerSink;
 use ouro_arc::Moment;
 use ouro_core::exec::{CancelToken, Progress, WeakTurn};
-use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink, Turn};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
 use std::collections::{HashMap, HashSet};
@@ -27,6 +27,9 @@ pub struct Steering {
     resumed: Mutex<HashMap<String, bool>>,
     /// The tools each live turn ran up to its last finished step.
     ran: Mutex<HashMap<String, Vec<TurnTools>>>,
+    /// The message each live turn answers, by [`Turn::id`]: a look runs on a token of its own, and
+    /// only its thread says which turn it is for.
+    asked: Mutex<HashMap<i64, (WeakTurn, String)>>,
 }
 
 /// Journal keys, and when each happened.
@@ -49,6 +52,7 @@ impl Steering {
             read: Mutex::new(HashMap::new()),
             resumed: Mutex::new(HashMap::new()),
             ran: Mutex::new(HashMap::new()),
+            asked: Mutex::new(HashMap::new()),
         }
     }
 
@@ -65,6 +69,23 @@ impl Steering {
         } else {
             turns.push((turn.weak_turn(), tools));
         }
+    }
+
+    /// Notes the message this thread's turn answers.
+    pub(crate) fn note_asked(&self, turn: &CancelToken, message: &str) {
+        let Some(id) = Turn::current().map(|turn| turn.id) else {
+            return;
+        };
+        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        asked.retain(|_, (turn, _)| turn.is_alive());
+        asked.insert(id, (turn.weak_turn(), message.into()));
+    }
+
+    /// The message this thread's turn answers, or `None` when none was noted.
+    pub(crate) fn asked(&self) -> Option<String> {
+        let id = Turn::current()?.id;
+        let asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        asked.get(&id).map(|(_, message)| message.clone())
     }
 
     /// What this turn has run, or `None` when this daemon saw no such turn.
@@ -273,5 +294,28 @@ mod tests {
         assert!(steering.ran("chat", &CancelToken::new()).is_none());
         steering.note_ran("chat", &newer, Vec::new());
         assert_eq!(steering.ran.lock().unwrap()["chat"].len(), 1);
+    }
+
+    #[test]
+    fn a_look_on_its_own_token_is_told_its_own_turns_message() {
+        let steering = Arc::new(Steering::new(Default::default(), Default::default()));
+        let in_look = |turn: &Turn| {
+            let (steering, turn) = (Arc::clone(&steering), turn.clone());
+            let look = std::thread::spawn(move || {
+                let _turn = Turn::enter(Some(turn));
+                steering.asked()
+            });
+            look.join().unwrap()
+        };
+        let (older, newer) = (Turn::new("chat", 0), Turn::new("chat", 0));
+        let (token, next) = (CancelToken::new(), CancelToken::new());
+        for (turn, token, said) in [(&older, &token, "Order flour"), (&newer, &next, "Thanks")] {
+            let _turn = Turn::enter(Some(turn.clone()));
+            steering.note_asked(token, said);
+        }
+        assert_eq!(in_look(&older).unwrap(), "Order flour");
+        assert_eq!(in_look(&newer).unwrap(), "Thanks");
+        assert!(in_look(&Turn::new("chat", 0)).is_none());
+        assert!(steering.asked().is_none());
     }
 }

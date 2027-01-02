@@ -22,7 +22,9 @@ mod file;
 mod os;
 mod sealed;
 
-pub use file::{FileKeyStore, KeyMove, copy_key_file, move_key_file, v1_client_identity_file};
+pub use file::{
+    FileKeyStore, KeyMove, copy_key_file, key_file_did, move_key_file, v1_client_identity_file,
+};
 pub use os::{KeychainKind, KeychainTool, OsKeychainKeyStore, SystemKeychainTool, ToolOutput};
 pub use sealed::{MachineIdReader, SealedKeyStore};
 
@@ -53,6 +55,16 @@ const NO_KEYCHAIN_NEXT_STEP: &str = if cfg!(unix) {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a person types to work on the key `identity_id`. An agent's key can have
+/// another name than the agent, which isn't known here; the default key is no agent's.
+fn identity_command(identity_id: &str) -> String {
+    if identity_id == DEFAULT_IDENTITY_ID {
+        format!("sense-a2a identity --identity-id {identity_id}")
+    } else {
+        format!("ouro a2a identity --agent <agent> --identity-id {identity_id}")
+    }
 }
 
 /// Every failure to find, keep or move a key. No variant ever carries key material: the
@@ -88,7 +100,8 @@ pub enum KeyStoreError {
         stored_did: String,
     },
     #[error(
-        "the key for `{identity_id}` ({did}) is still in a plaintext file, {path}, and {store} has none, so no new key was made (it would change this identity's DID). Move the file's key in first, with the same key-store flags as this command: sense-a2a identity --identity-id {identity_id} --move-key-file {path}"
+        "the key for `{identity_id}` ({did}) is still in a plaintext file, {path}, and {store} has none, so no new key was made (it would change this identity's DID). Move the file's key in first, with the same key-store flags as this command: {} --move-key-file {path}",
+        identity_command(.identity_id)
     )]
     UnmovedKeyFile {
         path: String,
@@ -97,7 +110,9 @@ pub enum KeyStoreError {
         did: String,
     },
     #[error(
-        "the key for {did} is missing: {store} has none for `{identity_id}`. No new key was made, because every peer that knows {did} would refuse it. Put the key back with: sense-a2a identity --identity-id {identity_id} --move-key-file <a copy of the key, from the agent's vault or from another machine that runs this agent>. If the agent's vault doesn't open here either, give the agent a new key: sense-a2a identity --identity-id {identity_id} --replace-lost-key <the agent's bundle>. Its peers follow it to the new DID once the vault opens"
+        "the key for {did} is missing: {store} has none for `{identity_id}`. No new key was made, because every peer that knows {did} would refuse it. Put the key back with: {0} --move-key-file <a copy of the key, from the agent's vault or from another machine that runs this agent>. If the agent's vault doesn't open here either, give the agent a new key: {0} --replace-lost-key{1}. Its peers follow it to the new DID once the vault opens",
+        identity_command(.identity_id),
+        if .identity_id == DEFAULT_IDENTITY_ID { " <the agent's bundle>" } else { "" }
     )]
     KnownKeyMissing {
         did: String,
@@ -283,7 +298,8 @@ pub fn choose_store(
         Ok(_) => {
             let hint = match file::key_path(dir, identity_id) {
                 Ok(path) if std::fs::symlink_metadata(&path).is_ok() => format!(
-                    " The directory has a key file for `{identity_id}`: move it into the keychain first with: sense-a2a identity --identity-id {identity_id} --move-key-file {}",
+                    " The directory has a key file for `{identity_id}`: move it into the keychain first with: {} --move-key-file {}",
+                    identity_command(identity_id),
                     path.display()
                 ),
                 _ => String::new(),
@@ -360,6 +376,12 @@ pub fn keep_off_keychain(
         }
     };
     if let Some(store) = canonical_store(home, id)? {
+        // Loading takes a waiting key file in and empties it.
+        if let Some(found) = waiting_did(&store, id)?.filter(|did| did != expected_did) {
+            return Err(KeyStoreError::Backend(format!(
+                "expected A2A DID {expected_did}, found {found} in a key file waiting to be taken in; no key was changed"
+            )));
+        }
         let seed = store.load_seed(id)?.ok_or_else(|| lost_write(&store, id))?;
         verify(&seed)?;
         return Ok(store);
@@ -379,6 +401,15 @@ pub fn keep_off_keychain(
     verify(&kept)?;
     Ok(files)
 }
+
+/// The DID of the key in a plaintext file that `store` uses or would take in, without taking it in.
+pub fn waiting_did(store: &dyn A2AKeyStore, id: &str) -> Result<Option<String>, KeyStoreError> {
+    match store.key_file(id) {
+        Some(path) if path.extension().is_some_and(|e| e == "json") => key_file_did(&path),
+        _ => Ok(None),
+    }
+}
+
 /// An identity loaded from (or newly kept in) its store, with where its key is.
 #[derive(Debug)]
 pub struct OpenedIdentity {
@@ -479,7 +510,8 @@ fn leftover_notice(
     match found {
         Ok(Some(file::KeyFileContent::Key { seed: old, did })) if same_seed(&old, seed) => {
             Some(format!(
-                "a plaintext copy of this key ({did}) is still in {path}; empty it with: sense-a2a identity --identity-id {identity_id} --move-key-file {path}"
+                "a plaintext copy of this key ({did}) is still in {path}; empty it with: {} --move-key-file {path}",
+                identity_command(identity_id)
             ))
         }
         Ok(Some(file::KeyFileContent::Key { did, .. })) => Some(format!(

@@ -935,6 +935,7 @@ struct Ran {
     requested: Vec<TelemetryEvent>,
     /// How many requests in a row had hung by then, each time one was let go for that.
     hung: Vec<u64>,
+    stepped: Vec<Vec<ContentBlock>>,
 }
 
 /// Runs a turn whose first word is due after `within`.
@@ -974,6 +975,37 @@ fn speak_bringing(
     within: Duration,
     words: Vec<Answer>,
     steps: Vec<Answer>,
+) -> Ran {
+    speak_about_bringing(
+        brings,
+        cancel,
+        waiting,
+        within,
+        words,
+        steps,
+        Message::user_text("When is my train?"),
+    )
+}
+
+fn speak_about(
+    cancel: CancelToken,
+    waiting: Waiting,
+    within: Duration,
+    words: Vec<Answer>,
+    steps: Vec<Answer>,
+    go: Message,
+) -> Ran {
+    speak_about_bringing(None, cancel, waiting, within, words, steps, go)
+}
+
+fn speak_about_bringing(
+    brings: Option<Arc<dyn Brings>>,
+    cancel: CancelToken,
+    waiting: Waiting,
+    within: Duration,
+    words: Vec<Answer>,
+    steps: Vec<Answer>,
+    go: Message,
 ) -> Ran {
     let streams = waiting.streams;
     let handed_over = waiting.sense == "imessage";
@@ -1027,7 +1059,6 @@ fn speak_bringing(
         ..waiting
     });
     let (mut history, mut shown) = (Vec::new(), String::new());
-    let go = Message::user_text("When is my train?");
     // A host hands every chat's text over as it is written, also where nobody sees it so.
     let out = if streams || handed_over {
         run_turn_streaming(&deps, &cfg, &mut history, go, &mut |text| {
@@ -1077,6 +1108,7 @@ fn speak_bringing(
         shown,
         ended: ended.0.lock().unwrap().clone(),
         credited: ended.1.lock().unwrap().clone(),
+        stepped: model.stepped.into_inner().unwrap(),
     }
 }
 
@@ -1134,6 +1166,7 @@ fn what_each_words_request_read_from_the_cache_is_on_record() {
         output_tokens: 5,
         cache_read_tokens: 400_000,
         cache_write_tokens: 40,
+        ..Default::default()
     };
     let word = || {
         let mut events = says("Checking the timetable.");
@@ -1153,6 +1186,55 @@ fn what_each_words_request_read_from_the_cache_is_on_record() {
         assert!(number("first_byte_ms").is_some());
         assert!(request.attrs.contains_key("turn_id"));
     }
+}
+
+#[test]
+fn a_repaired_request_that_stays_silent_still_leaves_room_for_a_first_word() {
+    let ran = speak(
+        ari(false),
+        SOON,
+        vec![Says(words_with_more(false).remove(0))],
+        vec![
+            Fails(ModelError::InvalidRequest("invalid thinking".into())),
+            OnceWordBegan(Box::new(Says(says("At 4.")))),
+        ],
+    );
+    assert_eq!(ran.answered, [WORD, STEP]);
+    assert_eq!(names(&ran), ["send_message", "send_message"]);
+    assert_eq!(ran.calls[1].1["text"], "At 4.");
+}
+
+#[test]
+fn a_delayed_picture_refusal_does_not_remember_a_failed_omission() {
+    let go = Message::user(vec![
+        ContentBlock::text("Read the good picture after the damaged one."),
+        ContentBlock::media("good", "image/png", None),
+        ContentBlock::media("damaged", "image/jpeg", None),
+    ]);
+    let ran = speak_about(
+        CancelToken::new(),
+        ari(false),
+        SOON,
+        vec![Says(words_with_more(false).remove(0))],
+        vec![
+            Fails(ModelError::InvalidRequest("bad picture".into())),
+            OnceWordBegan(Box::new(Fails(ModelError::InvalidRequest(
+                "still a bad picture".into(),
+            )))),
+            Says(calls("", &[shell("look")])),
+            Says(rest()),
+        ],
+        go,
+    );
+    let pictures = |blocks: &[ContentBlock]| {
+        Message::user(blocks.to_vec())
+            .media_handles()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pictures(&ran.stepped[1]), ["damaged"]);
+    assert_eq!(pictures(&ran.stepped[2]), ["good"]);
+    assert_eq!(pictures(ran.stepped.last().unwrap()), ["good"]);
 }
 
 /// Each word asked for has one ending on record, with the turn's own id.
@@ -1235,7 +1317,12 @@ fn the_record_says_what_became_of_the_request_beside_the_word() {
         let stopped = told(vec![more()], vec![once_begun(blocked()), whole()]);
         assert_eq!(stopped, ["asked", "stopped"]);
         let invalid = Fails(ModelError::InvalidRequest("no".into()));
-        let failed = told(vec![more()], vec![once_begun(invalid), whole()]);
+        let failed = kinds(speak(
+            ari(streams),
+            SOON,
+            vec![more()],
+            vec![once_begun(invalid), whole()],
+        ));
         assert_eq!(failed, ["asked", "failed"]);
         let silent = once_begun(Says(vec![ModelEvent::Stop(StopReason::EndTurn)]));
         let silent = told(vec![more()], vec![silent, whole()]);
@@ -2013,23 +2100,64 @@ fn an_answer_still_owed_after_the_list_is_asked_for_again_when_it_is_blank() {
     }
 }
 
-/// Work sent off beside a message doesn't wait for it, and a turn that is over reads nothing.
+/// Work sent off beside a message doesn't wait for it, and a turn that was stopped reads nothing.
 #[test]
 fn what_comes_back_with_a_message_waits_for_the_calls_beside_it() {
     let stop = ("s", "shell", json!({"command": "stop"}));
-    let end = ("r", "rest", json!({}));
-    for beside in [vec![stop, end.clone()], vec![end]] {
-        let list = [vec![word("w", false)], beside].concat();
-        let steps = vec![Says(calls("", &list))];
-        let brings = Arc::new(BringsOnce::default());
-        let given = Some(Arc::clone(&brings) as Arc<dyn Brings>);
+    let list = [word("w", false), stop, ("r", "rest", json!({}))];
+    let steps = vec![Says(calls("", &list))];
+    let brings = Arc::new(BringsOnce::default());
+    let given = Some(Arc::clone(&brings) as Arc<dyn Brings>);
+    let hour = Duration::from_secs(3600);
+    let turn = CancelToken::new();
+    let ran = speak_bringing(given, turn, ari(false), hour, Vec::new(), steps);
+    assert_eq!(names(&ran)[0], "send_message");
+    assert!(!brings.0.load(Ordering::SeqCst));
+    assert_eq!(brought(&ran), 0);
+}
+
+/// An agent that answers and rests in one step hasn't read what its answer brought back.
+#[test]
+fn a_rest_beside_a_message_waits_until_what_came_back_is_read() {
+    for nothing_to_read in [false, true] {
+        let whole = calls("", &[word("w", false), ("r", "rest", json!({}))]);
+        let mut steps = vec![Says(whole)];
+        if !nothing_to_read {
+            steps.extend([Says(tells(false)), Says(rest())]);
+        }
+        let brings: Arc<dyn Brings> = Arc::new(BringsOnce(AtomicBool::new(nothing_to_read)));
         let hour = Duration::from_secs(3600);
         let turn = CancelToken::new();
-        let ran = speak_bringing(given, turn, ari(false), hour, Vec::new(), steps);
-        assert_eq!(names(&ran)[0], "send_message");
-        assert!(!brings.0.load(Ordering::SeqCst));
-        assert_eq!(brought(&ran), 0);
+        let ran = speak_bringing(Some(brings), turn, ari(false), hour, Vec::new(), steps);
+        let more = usize::from(!nothing_to_read);
+        assert_eq!(brought(&ran), more);
+        assert_eq!(reached(&ran).len(), 1 + more);
+        // A second rest in one turn fails, so the first mustn't have run.
+        let history = format!("{:?}", ran.history);
+        assert_eq!(history.matches("you hadn't read").count(), more);
     }
+}
+
+/// Nothing to read, but they write while that is being found out.
+#[derive(Debug)]
+struct TheyWriteMeanwhile(CancelToken);
+
+impl Brings for TheyWriteMeanwhile {
+    fn with(&self, _: &str, _: &CancelToken) -> Option<String> {
+        self.0.steer_said("and this", Vec::new(), BEGAN);
+        None
+    }
+}
+
+#[test]
+fn a_rest_that_waited_for_something_to_read_sees_what_they_wrote_meanwhile() {
+    let whole = calls("", &[word("w", false), ("r", "rest", json!({}))]);
+    let steps = vec![Says(whole), Says(rest())];
+    let turn = CancelToken::new();
+    let brings: Arc<dyn Brings> = Arc::new(TheyWriteMeanwhile(turn.clone()));
+    let hour = Duration::from_secs(3600);
+    let ran = speak_bringing(Some(brings), turn, ari(false), hour, Vec::new(), steps);
+    assert!(ran.read.iter().any(|read| read.contains("and this")));
 }
 
 /// A call that begins while a word is written is work, so they still wait for a word. The next

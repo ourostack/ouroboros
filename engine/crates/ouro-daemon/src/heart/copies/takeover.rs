@@ -460,7 +460,7 @@ mod tests {
         clock.advance(SILENT);
         beats(1);
         let told = |from: &str, guest: bool| {
-            here.sent_elsewhere(from, guest, "teams", "guest-01", "Bins out")
+            here.sent_elsewhere(from, guest, "teams", "guest-01", "Bins out", None)
                 .unwrap()
                 .instead("Bins out", None, guest)
         };

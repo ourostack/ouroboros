@@ -6,6 +6,70 @@ pub struct ProcInfo {
     /// Stable for the life of the process; differs for a later process that reuses the pid.
     pub start_token: u64,
     pub zombie: bool,
+    /// macOS kernel start time, in Unix microseconds, not formatted local time.
+    pub start_unix_us: Option<u64>,
+}
+
+/// How close together a process's start and a time written down may be before the clock could have
+/// put them in the wrong order.
+// 60s: agent slugger-mini 2026-12-31, ouroboros#4820, Slugger there: treat a close call as unknown
+// (issuecomment-8176043302); a clock is put right by seconds, a reused pid is hours later; guess
+const CLOSE_CALL_US: u64 = 60_000_000;
+
+impl ProcInfo {
+    /// Whether this is the process that had the pid at `written_us`, when something about it was
+    /// written down. No two processes have a pid at once, so one that started before then is that
+    /// process, and one that started after is another. `None` when that is a close call, when it
+    /// started so long before that a clock may have changed, or when its start isn't known.
+    pub fn matches_written(&self, written_us: u64) -> Option<bool> {
+        let start = self.started_us()?;
+        if start > written_us {
+            return (start - written_us > CLOSE_CALL_US).then_some(false);
+        }
+        (written_us - start <= CLOSE_CALL_US).then_some(true)
+    }
+
+    /// When it started, in Unix microseconds, by the machine's clock as it is now.
+    fn started_us(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        if self.start_unix_us.is_none() {
+            // Linux says how many ticks after the machine did.
+            // SAFETY: `sysconf` takes and returns plain integers.
+            #[allow(unsafe_code)]
+            let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+            let after = self
+                .start_token
+                .checked_mul(1_000_000)?
+                .checked_div(ticks)?;
+            return boot_second()?.checked_mul(1_000_000)?.checked_add(after);
+        }
+        self.start_unix_us
+    }
+
+    /// `None` means the saved evidence cannot establish ownership, not that it changed.
+    pub fn matches_start(&self, saved: u64, native: Option<u64>, mask: u64) -> Option<bool> {
+        if let Some(native) = native {
+            return self
+                .start_unix_us
+                .filter(|live| *live != 0 && native != 0)
+                .map(|live| native == live);
+        }
+        // A legacy Mac hash lost its time zone and locale. Even equality can hide pid reuse.
+        if cfg!(target_os = "macos") || saved == 0 || self.start_token == 0 {
+            None
+        } else {
+            Some(saved == self.start_token & mask)
+        }
+    }
+
+    /// Legacy tokens are left unknown for old readers too, rather than looking like pid reuse.
+    pub fn saved_token(&self) -> u64 {
+        if self.start_unix_us.is_some() {
+            0
+        } else {
+            self.start_token
+        }
+    }
 }
 
 fn fnv(text: &str) -> u64 {
@@ -39,29 +103,27 @@ pub fn inspect(pid: u32) -> std::io::Result<Option<ProcInfo>> {
     let Some(info) = kernel_info(pid)? else {
         return Ok(None);
     };
-    let [a, b, c, d, e, f, g, h, ..] = info.start;
+    let [a, b, c, d, e, f, g, h, i, j, k, l, ..] = info.start;
+    let seconds = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
+    let micros = u32::from_ne_bytes([i, j, k, l]);
     Ok(Some(ProcInfo {
-        start_token: fnv(&ps_start(i64::from_ne_bytes([a, b, c, d, e, f, g, h]))?),
+        start_token: seconds
+            .checked_mul(1_000_000)
+            .and_then(|s| s.checked_add(u64::from(micros)))
+            .filter(|_| micros < 1_000_000)
+            .ok_or(std::io::ErrorKind::InvalidData)?,
         zombie: info.zombie,
+        start_unix_us: seconds
+            .checked_mul(1_000_000)
+            .and_then(|s| s.checked_add(u64::from(micros))),
     }))
 }
 
-/// `inspect` with a token that every process gets the same. On macOS the one from `inspect` also
-/// depends on the locale and time zone of whoever asks, and on Windows it says nothing.
+/// `inspect` with a native token on Windows too, where ordinary inspection says nothing.
 pub fn inspect_exactly(pid: u32) -> std::io::Result<Option<ProcInfo>> {
-    #[cfg(target_os = "macos")]
-    return Ok(kernel_info(pid)?.map(|info| {
-        let [a, b, c, d, e, f, g, h, i, j, k, l, ..] = info.start;
-        let seconds = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
-        let micros = u32::from_ne_bytes([i, j, k, l]);
-        ProcInfo {
-            start_token: seconds.wrapping_mul(1_000_000).wrapping_add(micros.into()),
-            zombie: info.zombie,
-        }
-    }));
     #[cfg(windows)]
     return crate::inspect_job_process(pid);
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(windows))]
     inspect(pid)
 }
 
@@ -118,63 +180,96 @@ pub(crate) fn kernel_info(pid: u32) -> std::io::Result<Option<KernelInfo>> {
     }
 }
 
-/// A start time as `ps -o lstart=` prints it. Saved tokens are hashes of that text, so a job
-/// started before an update is still known after it.
+/// Reads only whether the last argument names this job's exit file. Arguments never leave this
+/// function, and a second native inspection rejects a pid changed during the read.
 #[cfg(target_os = "macos")]
-fn ps_start(seconds: libc::time_t) -> std::io::Result<String> {
-    let locale = ps_locale()?;
-    let mut text = [0u8; 256];
-    // SAFETY: a `tm` may be all zeroes, every pointer is to a live value, `strftime_l` writes at
-    // most the size it is given, and `locale` is null (the C locale) or never freed.
+pub fn job_argument_matches(
+    pid: u32,
+    seen: &ProcInfo,
+    exit: &std::path::Path,
+) -> std::io::Result<Option<bool>> {
+    use std::os::unix::ffi::OsStrExt;
+    let pid_arg = libc::pid_t::try_from(pid).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let mut query = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    let mut argmax: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&argmax);
+    // SAFETY: sysctl writes at most `size` into the live integer, reading the two query integers.
     #[allow(unsafe_code)]
-    let len = unsafe {
-        let mut local: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&seconds, &mut local).is_null() {
-            return Err(std::io::Error::last_os_error());
-        }
-        let buffer = text.as_mut_ptr().cast();
-        libc::strftime_l(buffer, text.len(), c"%c".as_ptr(), &local, locale)
+    let asked = unsafe {
+        libc::sysctl(
+            query.as_mut_ptr(),
+            2,
+            (&mut argmax as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
     };
-    if len == 0 {
+    if asked != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if size != std::mem::size_of_val(&argmax) || argmax <= 0 {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
-    let text = String::from_utf8_lossy(&text[..len]);
-    Ok(text.split_whitespace().collect::<Vec<_>>().join(" "))
-}
-
-/// The locale `ps` prints dates in: the environment's, or C (null) when that one isn't installed.
-#[cfg(target_os = "macos")]
-fn ps_locale() -> std::io::Result<libc::locale_t> {
-    static LOCALE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    if let Some(known) = LOCALE.get() {
-        return Ok(*known as libc::locale_t);
-    }
-    // SAFETY: the name is a C string and there is no base locale to take over.
+    let mut args = vec![0u8; argmax as usize];
+    let mut size = args.len();
+    let mut query = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid_arg];
+    // SAFETY: the query and buffer are live; sysctl writes no more than the given buffer size.
     #[allow(unsafe_code)]
-    let locale = unsafe { libc::newlocale(libc::LC_ALL_MASK, c"".as_ptr(), std::ptr::null_mut()) };
-    if locale.is_null() {
-        let e = std::io::Error::last_os_error();
-        // Taking C for a locale that only couldn't be read now would change every token.
-        if let Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EINTR) = e.raw_os_error() {
-            return Err(e);
-        }
+    let asked = unsafe {
+        libc::sysctl(
+            query.as_mut_ptr(),
+            3,
+            args.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if asked != 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    Ok(*LOCALE.get_or_init(|| locale as usize) as libc::locale_t)
+    let matches = last_mac_argument(args.get(..size).ok_or(std::io::ErrorKind::InvalidData)?)
+        .ok_or(std::io::ErrorKind::InvalidData)?
+        == exit.as_os_str().as_bytes();
+    let after = inspect(pid)?;
+    if seen.start_unix_us.is_none() || after.as_ref() != Some(seen) {
+        return Ok(None);
+    }
+    Ok(Some(matches))
 }
 
-/// [`inspect`], with a token that another process reads the same even in another time zone or
-/// locale. [`inspect`]'s own can't change, because older versions saved it.
+#[cfg(not(target_os = "macos"))]
+pub fn job_argument_matches(
+    _pid: u32,
+    _seen: &ProcInfo,
+    _exit: &std::path::Path,
+) -> std::io::Result<Option<bool>> {
+    Ok(None)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn last_mac_argument(bytes: &[u8]) -> Option<&[u8]> {
+    let argc = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let mut rest = bytes.get(4..)?;
+    rest = rest.get(rest.iter().position(|b| *b == 0)? + 1..)?;
+    rest = rest.get(rest.iter().position(|b| *b != 0)?..)?;
+    let mut last = None;
+    for _ in 0..argc {
+        let end = rest.iter().position(|b| *b == 0)?;
+        last = Some(&rest[..end]);
+        rest = rest.get(end + 1..)?;
+    }
+    last
+}
+
+/// Native inspection shared by process-lock readers.
 #[cfg(target_os = "macos")]
 pub(crate) fn inspect_for_others(pid: u32) -> std::io::Result<Option<ProcInfo>> {
-    Ok(kernel_info(pid)?.map(|info| {
-        let [a, b, c, d, e, f, g, h, i, j, k, l, ..] = info.start;
-        let seconds = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
-        let micros = u64::from(u32::from_ne_bytes([i, j, k, l]));
-        ProcInfo {
-            start_token: seconds.wrapping_mul(1_000_000).wrapping_add(micros),
-            zombie: info.zombie,
-        }
-    }))
+    inspect(pid)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -203,6 +298,7 @@ pub fn inspect(pid: u32) -> std::io::Result<Option<ProcInfo>> {
         WindowsProcess::Running => Ok(Some(ProcInfo {
             start_token: 0,
             zombie: false,
+            start_unix_us: None,
         })),
         WindowsProcess::Gone => Ok(None),
         WindowsProcess::Unknown => Err(std::io::Error::other("Windows couldn't say")),
@@ -220,6 +316,7 @@ pub fn parse_linux_stat(stat: &str) -> Option<ProcInfo> {
         start_token: start,
         // `X` is one being reaped this moment.
         zombie: matches!(*state, "Z" | "X"),
+        start_unix_us: None,
     })
 }
 
@@ -234,6 +331,7 @@ pub fn parse_ps(output: &str) -> Option<ProcInfo> {
     Some(ProcInfo {
         start_token: fnv(&started),
         zombie: stat.starts_with('Z'),
+        start_unix_us: None,
     })
 }
 
@@ -379,9 +477,10 @@ fn linux_file_id(file: &std::path::Path) -> Option<String> {
     ))
 }
 
-// /proc/locks uses the superblock device, but stat on Btrfs names a subvolume. When they
-// disagree, read lock records only for descriptors that stat as this very file. Never open
-// the database or its sidecars.
+// What the process's own descriptors of this very file say of its locks. The kernel lists one
+// file's locks in one piece, so unlike /proc/locks this can't skip one. It also settles which
+// device is meant: /proc/locks uses the superblock's, but stat on Btrfs names a subvolume. Never
+// open the database or its sidecars.
 #[cfg(target_os = "linux")]
 fn descriptor_lock(target: &str, pid: u32, byte: i64) -> Option<bool> {
     let root = std::path::PathBuf::from(format!("/proc/{pid}"));
@@ -390,7 +489,13 @@ fn descriptor_lock(target: &str, pid: u32, byte: i64) -> Option<bool> {
         let entry = entry.ok()?;
         let path = entry.path();
         let Some(id) = linux_file_id(&path) else {
-            absent = None;
+            // Closed since it was listed, so it holds nothing: a busy process does this all the
+            // time, and that must not hide a lock that is really gone.
+            let closed = std::fs::symlink_metadata(&path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if !closed {
+                absent = None;
+            }
             continue;
         };
         if id != target {
@@ -427,28 +532,19 @@ fn linux_holds_lock(
     pid: u32,
     byte: i64,
     mut identity: impl FnMut() -> Option<(u64, String)>,
-    mut read: impl FnMut() -> std::io::Result<String>,
+    read: impl FnOnce() -> std::io::Result<String>,
     confirm: impl FnOnce(&str) -> Option<bool>,
 ) -> Option<bool> {
     let (start, file) = identity()?;
-    let mut ambiguous = false;
-    let mut scan = || {
-        let locks = read().ok()?;
-        for place in locks
-            .lines()
-            .filter_map(|l| lock_place(l, &file, pid, byte))
-        {
-            if place == file {
-                return Some(true);
-            }
-            ambiguous = true;
-        }
-        Some(false)
-    };
-    // /proc/locks resumes by position between reads. If an earlier entry disappears, the
-    // next read can skip our lock. Confirm a miss from the beginning, for the same process
-    // and file; a reused pid or replaced -shm tells us nothing about the original lock.
-    let held = scan()? || scan()? || (ambiguous && confirm(&file)?);
+    let listed = read()
+        .ok()?
+        .lines()
+        .any(|l| lock_place(l, &file, pid, byte) == Some(&file));
+    // /proc/locks resumes by position between reads, so each lock that others let go of meanwhile
+    // can hide ours, in one listing after another on a busy machine. Only the process's own
+    // descriptors show that it is gone. A reused pid or replaced -shm tells us nothing about the
+    // original lock.
+    let held = listed || confirm(&file)?;
     (identity()? == (start, file)).then_some(held)
 }
 
@@ -930,14 +1026,17 @@ mod tests {
         while !exited(&mut ended).unwrap() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        for (pid, zombie) in [(std::process::id(), false), (1, false), (ended.id(), true)] {
+        for (pid, zombie) in [(std::process::id(), false), (ended.id(), true)] {
             let ps = std::process::Command::new("/bin/ps")
                 .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
                 .output()
                 .unwrap();
             let ps = parse_ps(&String::from_utf8_lossy(&ps.stdout)).unwrap();
             assert_eq!(ps.zombie, zombie);
-            assert_eq!(inspect(pid).unwrap(), Some(ps));
+            let native = inspect(pid).unwrap().unwrap();
+            assert_eq!(native.zombie, ps.zombie);
+            assert!(native.start_unix_us.is_some());
+            assert_eq!(inspect(pid).unwrap(), Some(native));
         }
         ended.wait().unwrap();
         assert_eq!(inspect(ended.id()).unwrap(), None);
@@ -963,58 +1062,151 @@ mod tests {
         assert_eq!(groups_under(&all, &[20], 10), [20, 21, 24]);
     }
 
+    #[test]
+    fn process_identity_requires_native_evidence_for_a_legacy_mac_record() {
+        let process = ProcInfo {
+            start_token: 42,
+            start_unix_us: Some(1_798_500_000_123_456),
+            zombie: false,
+        };
+        assert_eq!(
+            process.matches_start(0, process.start_unix_us, u64::MAX),
+            Some(true)
+        );
+        assert_eq!(process.matches_start(0, Some(1), u64::MAX), Some(false));
+        assert_eq!(process.saved_token(), 0);
+        assert_eq!(process.matches_start(0, None, u64::MAX), None);
+        assert_eq!(
+            process.matches_start(42, None, u64::MAX),
+            if cfg!(target_os = "macos") {
+                None
+            } else {
+                Some(true)
+            },
+        );
+        let unknown = ProcInfo {
+            start_unix_us: None,
+            ..process
+        };
+        assert_eq!(unknown.matches_start(42, Some(42), u64::MAX), None);
+    }
+
+    #[test]
+    fn process_identity_from_when_something_was_written_leaves_a_close_call_open() {
+        let start = 1_798_500_000_000_000;
+        let process = ProcInfo {
+            start_token: 42,
+            start_unix_us: Some(start),
+            zombie: false,
+        };
+        for (written, same) in [
+            (start, Some(true)),
+            (start + CLOSE_CALL_US, Some(true)),
+            (start + CLOSE_CALL_US + 1, None),
+            (start - 1, None),
+            (start - CLOSE_CALL_US, None),
+            (start - CLOSE_CALL_US - 1, Some(false)),
+        ] {
+            assert_eq!(process.matches_written(written), same, "{written}");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_identity_knows_when_a_process_started_and_which_start_of_the_machine_this_is() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_micros() as u64;
+        let process = inspect(child.id()).unwrap().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // Linux gives the machine's start in whole seconds.
+        assert!(process.started_us().unwrap().abs_diff(now) < 10_000_000);
+        assert_eq!(boot_session_id().unwrap().len(), 36);
+        assert_eq!(boot_session_id(), boot_session_id());
+    }
+
+    #[test]
+    fn process_identity_reads_only_the_complete_last_mac_argument() {
+        let pack = |argc: i32, text: &[u8]| {
+            let mut bytes = argc.to_ne_bytes().to_vec();
+            bytes.extend_from_slice(text);
+            bytes
+        };
+        let args = pack(3, b"/bin/sh\0\0\0sh\0command\0/job/exit\0PRIVATE=value\0");
+        assert_eq!(last_mac_argument(&args), Some(b"/job/exit".as_slice()));
+        for last in [
+            b"/other/exit".as_slice(),
+            b"/job/exit/suffix",
+            b"prefix/job/exit",
+        ] {
+            let mut text = b"/bin/sh\0sh\0/job/exit\0".to_vec();
+            text.extend_from_slice(last);
+            text.push(0);
+            assert_ne!(
+                last_mac_argument(&pack(3, &text)),
+                Some(b"/job/exit".as_slice())
+            );
+        }
+        for bytes in [
+            vec![],
+            pack(0, b"/bin/sh\0sh\0"),
+            pack(-1, b"/bin/sh\0sh\0"),
+            pack(2, b"/bin/sh\0sh\0truncated"),
+            pack(3, b"/bin/sh\0sh\0last\0"),
+        ] {
+            assert_eq!(last_mac_argument(&bytes), None);
+        }
+    }
+
     const SHM: &str = "08:01:131";
     const HELD: &str = "1: POSIX ADVISORY READ 7625 08:01:131 128 128\n";
     const OTHER: &str = "1: POSIX ADVISORY READ 7660 08:01:131 128 128\n";
 
-    fn probe(scans: &[&str]) -> Option<bool> {
-        probe_with_descriptor(scans, None)
-    }
-
-    fn probe_with_descriptor(scans: &[&str], info: Option<&str>) -> Option<bool> {
-        let mut scans = scans.iter();
+    /// What is found with `listing` in /proc/locks and `info` on the process's own descriptor.
+    fn probe(listing: Option<&str>, info: Option<&str>) -> Option<bool> {
         linux_holds_lock(
             7625,
             128,
             || Some((42, SHM.to_owned())),
-            || match scans.next() {
-                Some(text) => Ok(text.to_string()),
-                None => Err(std::io::ErrorKind::PermissionDenied.into()),
+            || {
+                let unread = || std::io::ErrorKind::PermissionDenied.into();
+                listing.map(str::to_owned).ok_or_else(unread)
             },
             |target| descriptor_holds_byte(info?, target, 7625, 128),
         )
     }
 
     #[test]
-    fn a_missed_lock_in_one_listing_does_not_tell_doctor_to_restart() {
-        assert_eq!(probe(&[OTHER, HELD]), Some(true));
-        assert_eq!(probe(&[HELD]), Some(true));
-        assert_eq!(probe(&[OTHER, OTHER]), Some(false));
-        assert_eq!(probe(&["", ""]), Some(false));
+    fn a_lock_that_proc_locks_skips_does_not_tell_doctor_to_restart() {
+        let held = format!("ino:\t131\nlock:\t{HELD}");
+        assert_eq!(probe(Some(HELD), None), Some(true));
+        for listing in [OTHER, ""] {
+            assert_eq!(probe(Some(listing), Some(&held)), Some(true));
+            assert_eq!(probe(Some(listing), Some("ino:\t131\n")), Some(false));
+            assert_eq!(probe(Some(listing), None), None);
+        }
     }
 
     #[test]
     fn a_failed_lock_read_is_not_evidence_of_loss() {
-        assert_eq!(probe(&[]), None);
-        assert_eq!(probe(&[OTHER]), None);
+        assert_eq!(probe(None, Some("ino:\t131\n")), None);
     }
 
     #[test]
     fn a_different_lock_device_needs_confirmation_from_the_open_file() {
         let superblock = "1: POSIX ADVISORY READ 7625 00:2c:131 128 128\n";
-        let scans = [superblock, superblock];
-        assert_eq!(probe(&scans), None);
+        let probe = |info| probe(Some(superblock), info);
+        assert_eq!(probe(None), None);
         let held = format!("ino:\t131\nlock:\t{superblock}");
-        assert_eq!(probe_with_descriptor(&scans, Some(&held)), Some(true));
+        assert_eq!(probe(Some(&held)), Some(true));
         let older = format!("pos:\t0\nlock:\t{superblock}");
-        assert_eq!(probe_with_descriptor(&scans, Some(&older)), Some(true));
-        assert_eq!(
-            probe_with_descriptor(&scans, Some("ino:\t131\n")),
-            Some(false)
-        );
-        assert_eq!(probe_with_descriptor(&scans, Some("ino:\t132\n")), None);
-        assert_eq!(probe_with_descriptor(&scans, Some("")), None);
-        assert_eq!(probe(&[superblock, HELD]), Some(true));
+        assert_eq!(probe(Some(&older)), Some(true));
+        assert_eq!(probe(Some("ino:\t131\n")), Some(false));
+        assert_eq!(probe(Some("ino:\t132\n")), None);
+        assert_eq!(probe(Some("")), None);
     }
 
     #[test]
@@ -1031,7 +1223,7 @@ mod tests {
                     128,
                     || ids.next().flatten(),
                     || Ok(listing.to_owned()),
-                    |_| None,
+                    |_| Some(false),
                 );
                 assert_eq!(held, None);
             }

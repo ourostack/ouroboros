@@ -149,5 +149,6 @@ pub fn tool_context() -> ToolContext {
         approved: false,
         subagent_depth: 0,
         action_key: None,
+        room_bytes: None,
     }
 }

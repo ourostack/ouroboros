@@ -1,0 +1,3 @@
+When your agent starts by itself on a card step nobody is on, or tells somebody that a card or a long job is finished, it no longer texts them from outside their chat. What it has goes into that chat, where the agent decides what to say and when, or that it isn't worth a message.
+When such a turn is about a question for you, it no longer notes that you were asked before that chat has asked you. It looks again about an hour later and notes what really happened.
+A turn that tells somebody what their chat left out is tried again after a failure, as it was before the agent began to start on card steps by itself.

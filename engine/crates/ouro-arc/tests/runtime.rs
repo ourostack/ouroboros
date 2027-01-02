@@ -128,6 +128,77 @@ fn failed_messages_are_settled_with_their_reader_after_a_restart() {
 }
 
 #[test]
+fn unsettled_turns_with_lists_only_that_chats_open_turns_that_saved_one() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let said = |chat: &str| json!({"params": {"conversation_id": chat}});
+    for (key, chat) in [("a", "c1"), ("b", "c1"), ("c", "c1"), ("d", "c2")] {
+        s.record_inbound(&inbound(key, &said(chat)), 1).unwrap();
+        s.begin_turn(key, 3, 2).unwrap();
+        if key != "c" {
+            let fact = format!("decisions:turn:{key}");
+            s.save_side_effect_payload(&fact, &json!({"of": key}))
+                .unwrap();
+        }
+    }
+    let open = |chat| {
+        s.unsettled_turns_with("test", chat, "decisions:turn:")
+            .unwrap()
+    };
+    let one = |key: &str| (key.to_string(), json!({"of": key}));
+    assert_eq!(open("c1"), [one("a"), one("b")]);
+    assert_eq!(open("c2"), [one("d")]);
+    // One waiting to run again isn't settled; one that is done is.
+    s.fail_turn("a", "cut off", 3).unwrap();
+    s.complete_turn("b").unwrap();
+    assert_eq!(open("c1"), [one("a")]);
+}
+
+#[test]
+fn side_effect_payloads_with_lists_only_those_under_the_prefix_that_hold_the_value() {
+    let b = bundle();
+    let s = store_in(b.path());
+    for (key, chat) in [
+        ("ask:2", "c1"),
+        ("ask:1", "c1"),
+        ("ask:3", "c2"),
+        ("ask_answer:1", "c1"),
+        ("as", "c1"),
+    ] {
+        s.save_side_effect_payload(key, &json!({"of": key, "chat": chat}))
+            .unwrap();
+    }
+    let found = s.side_effect_payloads_with("ask:", "$.chat", "c1").unwrap();
+    let found: Vec<_> = found.iter().map(|p| p["of"].as_str().unwrap()).collect();
+    assert_eq!(found, ["ask:1", "ask:2"]);
+}
+
+#[test]
+fn unsettled_turns_noting_lists_only_that_chats_open_turns_that_noted_text() {
+    let b = bundle();
+    let s = store_in(b.path());
+    for (key, chat, ask) in [
+        ("a", "c1", json!({"answers": ["cp-a", {"approved": true}]})),
+        ("b", "c1", json!({"answers": null})),
+        ("c", "c1", json!(null)),
+        ("d", "c2", json!({"answers": ["cp-d", {"approved": true}]})),
+    ] {
+        let said = json!({"params": {"conversation_id": chat}, "ask": ask});
+        s.record_inbound(&inbound(key, &said), 1).unwrap();
+    }
+    let open = |chat| {
+        s.unsettled_turns_noting("test", chat, "$.ask.answers[0]")
+            .unwrap()
+    };
+    assert_eq!(open("c1"), [("a".to_string(), "cp-a".to_string())]);
+    assert_eq!(open("c2"), [("d".to_string(), "cp-d".to_string())]);
+    s.begin_turn("a", 3, 2).unwrap();
+    assert_eq!(open("c1").len(), 1);
+    s.complete_turn("a").unwrap();
+    assert!(open("c1").is_empty());
+}
+
+#[test]
 fn duplicate_inbound_burst_yields_exactly_one_fresh() {
     let b = bundle();
     let s = store_in(b.path());
@@ -1137,6 +1208,7 @@ fn job(id: &str, pid: u32) -> NewJob {
         pid,
         pgid: Some(pid),
         start_time_ns: 1_000 + u64::from(pid),
+        start_unix_us: Some(1_798_500_000_000_000 + u64::from(pid)),
         command: "sleep 1".into(),
         sandbox_profile: "default".into(),
         log_path: format!("state/jobs/{id}.log"),
@@ -1288,9 +1360,56 @@ fn restart_marks_orphaned_jobs_dead() {
     assert_eq!(s.list_jobs(Some(JobStatus::Running)).unwrap().len(), 1);
     assert!(s.mark_orphans_dead(&|_| false).unwrap() == vec!["job-alive".to_string()]);
     let rec = s.get_job("job-alive").unwrap().unwrap();
+    assert_eq!(rec.start_unix_us, Some(1_798_500_000_000_010));
     assert_eq!(
         (rec.pgid, rec.start_time_ns, rec.sandbox_profile.as_str()),
         (Some(10), 1010, "default")
+    );
+}
+
+#[test]
+fn process_identity_legacy_jobs_are_read_only_until_writable_migration() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.register_job(&job("job-legacy", 10)).unwrap();
+    let path = s.path().to_path_buf();
+    drop(s);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("ALTER TABLE jobs DROP COLUMN start_unix_us")
+        .unwrap();
+    let reader = ArcStore::open_for_status(&path).unwrap().unwrap();
+    assert_eq!(
+        reader.get_job("job-legacy").unwrap().unwrap().start_unix_us,
+        None
+    );
+    assert_eq!(reader.list_jobs(None).unwrap().len(), 1);
+    let native: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='start_unix_us')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!native, "status must not migrate");
+    drop(reader);
+    let migrated = store_in(b.path());
+    assert_eq!(
+        migrated
+            .get_job("job-legacy")
+            .unwrap()
+            .unwrap()
+            .start_unix_us,
+        None
+    );
+    migrated.register_job(&job("job-native", 11)).unwrap();
+    drop(migrated);
+    assert_eq!(
+        store_in(b.path())
+            .get_job("job-native")
+            .unwrap()
+            .unwrap()
+            .start_unix_us,
+        Some(1_798_500_000_000_011),
     );
 }
 

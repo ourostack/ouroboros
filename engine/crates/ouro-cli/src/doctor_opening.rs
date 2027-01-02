@@ -20,9 +20,18 @@ pub(crate) fn line(data: &Value) -> Option<Line> {
     let total = opening.total();
     let age = age_text(data["age_ms"].as_u64().unwrap_or(0));
     let (model, parts) = (&opening.model, by_part(&opening));
+    let on = match opening.engine.as_str() {
+        engine if engine == ouro_core::build::identity() => String::new(),
+        "" => " by an older release".into(),
+        engine => format!(" by {engine}, which isn't this build"),
+    };
     let how = match opening.scale {
-        Some(_) => format!("as {model} counts them, {age} ago"),
-        None => format!("estimated {age} ago, as {model} has counted no short chat yet"),
+        // Those kept a backup's count as the usual model's.
+        Some(_) if opening.engine.is_empty() => {
+            format!("counted {age} ago{on}, maybe as a backup model counts them")
+        }
+        Some(_) => format!("as {model} counts them, {age} ago{on}"),
+        None => format!("estimated {age} ago{on}, as {model} has counted no short chat yet"),
     };
     let says = format!(
         "{} tokens load before a person's first word, {how}: {parts}",
@@ -109,8 +118,21 @@ fn fix(opening: &Opening, over: u64) -> String {
             grouped(left)
         ));
     }
+    let context =
+        |p: &&ouro_daemon::nerves::opening::Part| matches!(p.kind, Kind::Board | Kind::Turn);
+    let context = opening.parts.iter().filter(context).map(|p| p.tokens).sum();
+    // An older release may have left nothing out.
+    let why = match opening.engine.is_empty() {
+        true => String::new(),
+        false => format!(
+            "What can wait is left out where there is no room: the {} that every turn carries \
+             leave too little for the {} of this one's own. ",
+            grouped(opening.total() - context),
+            grouped(context)
+        ),
+    };
     format!(
-        "Nothing is left out of a chat for this. To bring it down: {}. The next chat's count shows the change",
+        "{why}To bring it down: {}. The next chat's count shows the change",
         moves.join("; ")
     )
 }
@@ -138,6 +160,7 @@ mod tests {
             at_ms: 0,
             model: "synthetic-1".into(),
             own_front,
+            engine: ouro_core::build::identity(),
             scale: Some(1.0),
             parts: vec![
                 part(Kind::Own, "psyche/SOUL.md", soul),
@@ -174,11 +197,81 @@ mod tests {
     }
 
     #[test]
+    fn doctor_says_which_model_counted() {
+        use ouro_core::{
+            CancelToken, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+            StopReason, Trust, Usage,
+        };
+        use ouro_providers::{FailoverChain, FailoverEntry};
+        use std::sync::Arc;
+        /// Counts each request as so many tokens, or is out.
+        struct Counts(Option<u64>);
+        impl ModelExecutor for Counts {
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                _: &CancelToken,
+            ) -> Result<ModelStream, ModelError> {
+                let out = || ModelError::Unavailable("made-up outage".into());
+                let usage = Usage {
+                    input_tokens: self.0.ok_or_else(out)?,
+                    ..Usage::default()
+                };
+                let said = [
+                    ModelEvent::TextDelta("Fine.".into()),
+                    ModelEvent::Usage(usage),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ];
+                Ok(Box::new(said.into_iter().map(Ok)))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("kit.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+        let agent = json!({"name": "kit", "outward": lane, "inner": lane});
+        std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "Kind.").unwrap();
+        let daemon = ouro_daemon::Daemon::open(&root).unwrap();
+        let says = |session: &str, usual: Option<u64>| {
+            let entry = |provider: &str, model: &str, counts| {
+                FailoverEntry::new("outward", provider, model, Arc::new(Counts(counts)))
+            };
+            let entries = vec![
+                entry("synthetic", "synthetic-1", usual),
+                entry("other", "stand-in-1", Some(12_000)),
+            ];
+            let sink = Arc::new(ouro_core::telemetry::NullSink);
+            let chain = FailoverChain::new("outward", entries, sink, daemon.clock()).unwrap();
+            let mut request = ouro_daemon::TurnRequest::new(session, "Hi");
+            request.trust = Trust::Family;
+            daemon.run_turn(&request, &chain).unwrap();
+            Some(line(&report(&root, daemon.clock().now_ms())?).unwrap())
+        };
+        assert!(
+            says("cli:a", None).is_none(),
+            "a stand-in's count is no news of the usual model"
+        );
+        for (session, usual) in [("cli:b", Some(22_000)), ("cli:c", None)] {
+            let line = says(session, usual).unwrap();
+            assert!(!line.ok, "{}", line.says);
+            assert!(
+                line.says.contains("as synthetic-1 counts them"),
+                "{}",
+                line.says
+            );
+        }
+    }
+
+    #[test]
     fn an_opening_nobody_counted_is_called_an_estimate() {
         let mut data = data(8_000, false);
         data["scale"] = Value::Null;
         let says = line(&data).unwrap().says;
-        assert!(says.contains("estimated 2 h ago"), "{says}");
+        assert!(
+            says.contains("estimated 2 h ago, as synthetic-1 has counted no short chat yet"),
+            "{says}"
+        );
         assert!(!says.contains("counts them"), "{says}");
     }
 
@@ -209,6 +302,39 @@ mod tests {
         assert!(!default.contains("frontTools"), "{default}");
         assert!(chosen.contains("take shell out of `frontTools`"));
         assert!(!chosen.contains("take find_tools"), "{chosen}");
+    }
+
+    #[test]
+    fn doctor_says_when_its_number_is_from_an_older_release() {
+        let mut data = data(8_000, false);
+        let older = |data: &Value| line(data).unwrap().says;
+        assert!(!older(&data).contains("older"), "{}", older(&data));
+        data["engine"] = json!("2.0.7");
+        assert!(
+            older(&data).contains("2 h ago by 2.0.7, which isn't this build: "),
+            "{}",
+            older(&data)
+        );
+        // One from before the release was kept with it.
+        data.as_object_mut().unwrap().remove("engine");
+        assert!(
+            older(&data)
+                .contains("2 h ago by an older release, maybe as a backup model counts them: "),
+            "{}",
+            older(&data)
+        );
+    }
+
+    #[test]
+    fn doctor_says_when_the_fixed_part_alone_keeps_it_over() {
+        let fix = line(&data(8_600, false)).unwrap().fix.unwrap();
+        assert!(
+            fix.starts_with(
+                "What can wait is left out where there is no room: the 19,100 that every turn \
+                 carries leave too little for the 1,500 of this one's own. To bring it down: "
+            ),
+            "{fix}"
+        );
     }
 
     #[test]

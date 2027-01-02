@@ -23,6 +23,849 @@ fn connected(rig: &Rig, caps: Capabilities) -> (SenseClient, Arc<Recorder>) {
     (client, rec)
 }
 
+#[derive(Debug, Default)]
+struct ChatVault {
+    saved: Mutex<std::collections::BTreeMap<String, String>>,
+    unavailable: std::sync::atomic::AtomicBool,
+    unreadable: std::sync::atomic::AtomicBool,
+}
+
+impl ouro_sense_host::chat_secrets::ChatSecretVault for ChatVault {
+    fn save(&self, item: &str, value: &str, _: &CancelToken) -> Result<(), String> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err("synthetic vault unavailable".into());
+        }
+        self.saved.lock().unwrap().insert(item.into(), value.into());
+        Ok(())
+    }
+
+    fn read(&self, item: &str, _: &CancelToken) -> Result<Option<String>, String> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err("synthetic vault unavailable".into());
+        }
+        if self.unreadable.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        Ok(self.saved.lock().unwrap().get(item).cloned())
+    }
+}
+
+/// The message is taken before its older copies are hidden.
+fn older_copies_hidden(store: &ouro_arc::ArcStore) {
+    wait_for("the older copies hidden", || {
+        !store.chat_cleanup_unfinished().unwrap()
+    });
+}
+
+fn nowhere(dir: &Path, secret: &str) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            nowhere(&path, secret);
+        } else {
+            let bytes = std::fs::read(path).unwrap();
+            assert!(
+                !bytes
+                    .windows(secret.len())
+                    .any(|part| part == secret.as_bytes()),
+                "a synthetic secret remains in an owned file"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pasted_key_is_nowhere_in_the_store_a_minute_later() {
+    let secret = format!("ghp_{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+    let vault = Arc::new(ChatVault::default());
+    let expected = secret.clone();
+    let fake = vault.clone();
+    let clock = Arc::new(ouro_core::exec::ManualClock::new(1_000));
+    let rig = rig_on(
+        clock.clone(),
+        FnRunner::new(move |req, _| {
+            assert!(req.text.contains(&expected), "the key must remain usable");
+            TurnReply::Text("saved".into())
+        }),
+        |config| config.chat_vault = Some(fake),
+    );
+    let (client, rec) = connected(&rig, text_caps());
+    client
+        .send_inbound(&dm("pasted", &format!("Use this key: {secret}")))
+        .unwrap();
+    wait_for("the synthetic vault save", || rec.texts() == ["saved"]);
+    assert!(rig.host.wait_idle(T));
+    client
+        .send_inbound(&dm("pasted", &format!("Use this key: {secret}")))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(vault.saved.lock().unwrap().len(), 1);
+    assert!(vault.saved.lock().unwrap().values().any(|v| v == &secret));
+    clock.advance(60_000);
+    older_copies_hidden(&rig.store);
+    let backup = rig.store.online_backup_at(1, 61_000).unwrap();
+    let bytes = std::fs::read(&backup.backup.path).unwrap();
+    client.shutdown();
+    assert!(
+        !bytes
+            .windows(secret.len())
+            .any(|part| part == secret.as_bytes()),
+        "a confirmed vaulted key remains readable in an agent-managed backup"
+    );
+    older_copies_hidden(&rig.store);
+    nowhere(&rig.dir.path().join("state"), &secret);
+}
+
+#[test]
+fn an_unshaped_password_is_hidden_in_old_copies_and_late_turn_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    let late = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    let secret = format!(
+        "phrase\"{}\\line\nend",
+        ouro_core::random_hex(&ouro_core::OsRng, 12)
+    );
+    let original =
+        json!({"quoted":secret,"image_text":secret,"nested":json!({"text":secret}).to_string()});
+    store.put_record("notes", "before", &original).unwrap();
+    store.online_backup_at(1, 1_000).unwrap();
+    let sessions = dir.path().join("state").join("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    let mirror = sessions.join("synthetic.json");
+    std::fs::write(&mirror, original.to_string()).unwrap();
+    let jsonl = sessions.join("synthetic.jsonl");
+    std::fs::write(&jsonl, format!("{original}\n{original}\n")).unwrap();
+    let utf16 = sessions.join("synthetic-utf16.txt");
+    let mut encoded = vec![255, 254];
+    for unit in secret.encode_utf16() {
+        encoded.extend(unit.to_le_bytes());
+    }
+    std::fs::write(&utf16, encoded).unwrap();
+    let snapshots = dir.path().join("arc");
+    std::fs::create_dir(&snapshots).unwrap();
+    std::fs::write(snapshots.join("note.json"), original.to_string()).unwrap();
+    let vault = ChatVault::default();
+    let redactor = ouro_core::redact::SecretRedactor::new();
+    let result = ouro_sense_host::chat_secrets::keep(
+        &store,
+        &redactor,
+        Some(&vault),
+        &secret,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["hidden"], true);
+    for line in std::fs::read_to_string(&jsonl).unwrap().lines() {
+        let hidden: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(
+            !hidden
+                .to_string()
+                .contains(&serde_json::to_string(&secret).unwrap())
+        );
+    }
+    let bytes = std::fs::read(&utf16).unwrap();
+    let decoded = String::from_utf16(
+        &bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(!decoded.contains(&secret), "an encoded copy remains");
+    assert!(result["note"].as_str().unwrap().contains("chat app"));
+    assert!(!redactor.redact(&secret).contains(&secret));
+    late.put_record("notes", "late", &original).unwrap();
+    late.put_session_history_blob_cas("synthetic", &original.to_string(), 0)
+        .unwrap();
+    ouro_arc::with_hidden_history(&dir.path().join("state"), &original.to_string(), |hidden| {
+        std::fs::write(&mirror, hidden).unwrap()
+    })
+    .unwrap();
+    store.online_backup_at(2, 2_000).unwrap();
+    let item = result["item"].as_str().unwrap();
+    assert!(vault.saved.lock().unwrap().get(item) == Some(&secret));
+    nowhere(dir.path(), &secret);
+    let escaped = serde_json::to_string(&secret).unwrap();
+    nowhere(dir.path(), &escaped[1..escaped.len() - 1]);
+    drop(late);
+    drop(store);
+    let reopened = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    ouro_sense_host::chat_secrets::restore(&reopened, &redactor, Some(&vault), &CancelToken::new())
+        .unwrap();
+    reopened
+        .put_record("notes", "after-restart", &original)
+        .unwrap();
+    nowhere(dir.path(), &secret);
+}
+
+#[test]
+fn a_restart_while_the_vault_is_down_still_takes_messages_and_hides_them_once_it_answers() {
+    let secret = format!("phrase-{}", ouro_core::random_hex(&ouro_core::OsRng, 12));
+    let vault = Arc::new(ChatVault::default());
+    let dir = tempfile::tempdir().unwrap();
+    let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    assert_eq!(
+        capture_chat(&store, vault.as_ref(), &secret)["hidden"],
+        true
+    );
+    drop(store);
+    vault.unavailable.store(true, Ordering::SeqCst);
+    let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    let mut config = ouro_sense_host::config::HostConfig::new(
+        "testagent",
+        ouro_sense_host::media::MediaPolicy::new(&dir.path().join("staging")),
+    );
+    config.chat_vault = Some(vault.clone());
+    config.chat_vault_retry = Duration::from_millis(20);
+    let blocked = dir.path().join("state").join("copy.bin");
+    std::fs::write(&blocked, format!("\0{secret}")).unwrap();
+    let host = ouro_sense_host::host::Host::new(ouro_sense_host::host::HostParts {
+        config,
+        store: store.clone(),
+        friends: Arc::new(ouro_sense_host::friends::StaticFriends(vec![])),
+        runner: echo_runner(),
+        clock: Arc::new(SystemClock),
+        telemetry: Arc::new(ouro_core::telemetry::NullSink),
+    });
+    store
+        .put_record("notes", "again", &json!({"text":secret}))
+        .unwrap();
+    let text = || store.get_record("notes", "again").unwrap().unwrap().body["text"].clone();
+    assert_eq!(text(), secret.as_str(), "nothing knows the value yet");
+    vault.unavailable.store(false, Ordering::SeqCst);
+    wait_for("the value hidden after the vault answered", || {
+        text() != secret.as_str()
+    });
+    let brief = dir.path().join("state").join("brief.md");
+    std::fs::write(&brief, &secret).unwrap();
+    std::fs::remove_file(&blocked).unwrap();
+    wait_for("the cleanup tried again after it failed", || {
+        std::fs::read_to_string(&brief).unwrap() != secret
+    });
+    drop(host);
+}
+
+#[test]
+fn a_vault_failure_keeps_the_original_and_a_retry_hides_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    let secret = format!("wifi-{}", ouro_core::random_hex(&ouro_core::OsRng, 12));
+    let original = json!({"text":secret});
+    store.put_record("notes", "only-copy", &original).unwrap();
+    let vault = ChatVault::default();
+    let redactor = ouro_core::redact::SecretRedactor::new();
+    vault.unavailable.store(true, Ordering::SeqCst);
+    let keep = || {
+        ouro_sense_host::chat_secrets::keep(
+            &store,
+            &redactor,
+            Some(&vault),
+            &secret,
+            &CancelToken::new(),
+        )
+    };
+    assert!(keep().unwrap_err().contains("still usable"));
+    assert!(
+        store
+            .get_record("notes", "only-copy")
+            .unwrap()
+            .unwrap()
+            .body
+            == original
+    );
+    assert!(store.chat_secret_items().unwrap().is_empty());
+    vault.unavailable.store(false, Ordering::SeqCst);
+    vault.unreadable.store(true, Ordering::SeqCst);
+    assert!(keep().unwrap_err().contains("could not be confirmed"));
+    assert!(
+        store
+            .get_record("notes", "only-copy")
+            .unwrap()
+            .unwrap()
+            .body
+            == original
+    );
+    vault.unreadable.store(false, Ordering::SeqCst);
+    assert!(keep().unwrap().contains("\"hidden\":true"));
+    nowhere(dir.path(), &secret);
+}
+
+#[test]
+fn ordinary_identifiers_are_not_saved_or_hidden_and_a_stranger_cannot_fill_the_vault() {
+    let vault = Arc::new(ChatVault::default());
+    let fake = vault.clone();
+    let rig = rig_with(echo_runner(), |c| c.chat_vault = Some(fake));
+    let order = ouro_core::random_hex(&ouro_core::OsRng, 24);
+    let ordinary = format!(
+        "Order {order}; bearer authentication on https://example.com/?key=1; commit {}",
+        ouro_core::random_hex(&ouro_core::OsRng, 20)
+    );
+    let (client, rec) = connected(&rig, text_caps());
+    let mut p = dm("ordinary", &ordinary);
+    p.transport_meta = json!({
+        "message_id":format!("ghp_{}", ouro_core::random_hex(&ouro_core::OsRng, 24)),
+        "message_ids":[format!("ghp_{}", ouro_core::random_hex(&ouro_core::OsRng, 24))],
+    });
+    client.send_inbound(&p).unwrap();
+    wait_for("ordinary reply", || !rec.texts().is_empty());
+    assert!(rig.host.wait_idle(T));
+    assert!(rec.texts()[0].contains(&ordinary));
+    let shape = format!("ghp_{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+    client
+        .send_inbound(&inbound("chat-dm", "outside", "nobody", "shaped", &shape))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert!(vault.saved.lock().unwrap().is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn quote_and_image_text_metadata_are_captured_before_the_quote_is_cut() {
+    let vault = Arc::new(ChatVault::default());
+    let fake = vault.clone();
+    let rig = rig_with(
+        FnRunner::new(|req, _| {
+            assert!(req.text.contains("chat secret custody"));
+            TurnReply::Text("saved".into())
+        }),
+        |c| c.chat_vault = Some(fake),
+    );
+    let secret = format!("ghp_{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+    let quoted = format!("{} {secret}", "ordinary ".repeat(25));
+    let mut p = dm(
+        "quote-image-text",
+        "Use the key from the quoted picture text.",
+    );
+    p.transport_meta = json!({
+        "reply_to":{"message_id":"synthetic-before","text":quoted},
+        "image_text":secret,
+    });
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&p).unwrap();
+    wait_for("custody reply", || rec.texts() == ["saved"]);
+    assert!(rig.host.wait_idle(T));
+    assert!(vault.saved.lock().unwrap().values().any(|v| v == &secret));
+    older_copies_hidden(&rig.store);
+    nowhere(&rig.dir.path().join("state"), &secret);
+    client.shutdown();
+}
+
+#[test]
+fn chat_custody_preserves_binary_bytes_and_reports_incomplete_cleanup() {
+    for prefix in [vec![255, 0], vec![0, 0]] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+        let secret = format!("binary-{}", ouro_core::random_hex(&ouro_core::OsRng, 12));
+        let mut bytes = prefix;
+        bytes.extend(secret.as_bytes());
+        let path = dir.path().join("state").join("synthetic.bin");
+        std::fs::write(&path, &bytes).unwrap();
+        let vault = ChatVault::default();
+        let redactor = ouro_core::redact::SecretRedactor::new();
+        let result = ouro_sense_host::chat_secrets::keep(
+            &store,
+            &redactor,
+            Some(&vault),
+            &secret,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["saved"], true);
+        assert_eq!(result["hidden"], false);
+        assert!(result["note"].as_str().unwrap().contains("incomplete"));
+        assert!(std::fs::read(&path).unwrap() == bytes);
+        assert!(vault.saved.lock().unwrap().values().any(|v| v == &secret));
+    }
+}
+
+#[test]
+fn chat_custody_preserves_runtime_words_scalars_and_identity_fields() {
+    for secret in ["pending", "chat-secrets", "1234", "true", "null"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+        let payload = json!({"text":secret,"status":"pending","order":1234,"role":"assistant","type":"text",
+            "id":"1234","message_id":"1234","reply_to":"1234",
+            "message_ids":["1234",["1234"],{"id":"1234","text":secret}],
+            "senderExternalIds":["1234"]});
+        store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "synthetic",
+                    idempotency_key: "before",
+                    payload: &payload,
+                },
+                1,
+            )
+            .unwrap();
+        let copy = dir.path().join("state").join("copy.txt");
+        std::fs::write(&copy, secret).unwrap();
+        let vault = ChatVault::default();
+        let redactor = ouro_core::redact::SecretRedactor::new();
+        let kept: serde_json::Value = serde_json::from_str(
+            &ouro_sense_host::chat_secrets::keep(
+                &store,
+                &redactor,
+                Some(&vault),
+                secret,
+                &CancelToken::new(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kept["hidden"], true);
+        assert!(std::fs::read_to_string(&copy).unwrap() != secret);
+        let once = store.hide_chat_text(&payload.to_string()).unwrap();
+        let twice = store.hide_chat_text(&once).unwrap();
+        assert!(once == twice, "hiding is not stable");
+        let hidden: serde_json::Value = serde_json::from_str(&twice).unwrap();
+        assert!(hidden["text"] != secret);
+        assert!(
+            hidden["status"] == "pending"
+                && hidden["order"] == 1234
+                && hidden["role"] == "assistant"
+                && hidden["type"] == "text"
+        );
+        assert!(
+            hidden["id"] == "1234"
+                && hidden["message_id"] == "1234"
+                && hidden["reply_to"] == "1234",
+            "structured identities were changed"
+        );
+        assert!(
+            hidden["message_ids"][0] == "1234"
+                && hidden["message_ids"][1][0] == "1234"
+                && hidden["message_ids"][2]["id"] == "1234"
+                && hidden["message_ids"][2]["text"] != secret
+                && hidden["senderExternalIds"][0] == "1234",
+            "identity arrays were changed or their nested content was not hidden"
+        );
+        store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "synthetic",
+                    idempotency_key: "after",
+                    payload: &payload,
+                },
+                2,
+            )
+            .unwrap();
+        assert_eq!(
+            store.turn_attempt("before").unwrap().unwrap().status,
+            TurnStatus::Pending
+        );
+        assert_eq!(
+            store.turn_attempt("after").unwrap().unwrap().status,
+            TurnStatus::Pending
+        );
+        let another = format!("other-{}", ouro_core::random_hex(&ouro_core::OsRng, 12));
+        ouro_sense_host::chat_secrets::keep(
+            &store,
+            &redactor,
+            Some(&vault),
+            &another,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(store.chat_secret_items().unwrap().len(), 2);
+        let item = kept["item"].as_str().unwrap().to_owned();
+        assert!(store.chat_secret_items().unwrap().contains(&item));
+        drop(store);
+        let reopened = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+        ouro_sense_host::chat_secrets::restore(
+            &reopened,
+            &redactor,
+            Some(&vault),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert!(
+            vault
+                .saved
+                .lock()
+                .unwrap()
+                .get(&item)
+                .is_some_and(|v| v == secret)
+        );
+        reopened.put_record("notes", "restored", &payload).unwrap();
+        assert!(
+            reopened
+                .get_record("notes", "restored")
+                .unwrap()
+                .unwrap()
+                .body["text"]
+                != secret
+        );
+    }
+}
+
+fn capture_chat(
+    store: &ouro_arc::ArcStore,
+    vault: &dyn ouro_sense_host::chat_secrets::ChatSecretVault,
+    secret: &str,
+) -> serde_json::Value {
+    serde_json::from_str(
+        &ouro_sense_host::chat_secrets::keep(
+            store,
+            &ouro_core::redact::SecretRedactor::new(),
+            Some(vault),
+            secret,
+            &CancelToken::new(),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn chat_custody_matches_a_leading_bom_inside_the_actual_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    let secret = format!(
+        "\u{feff}phrase-{}",
+        ouro_core::random_hex(&ouro_core::OsRng, 12)
+    );
+    let original = json!({"text":secret});
+    store.put_record("notes", "leading-bom", &original).unwrap();
+    let plain = dir.path().join("state").join("plain.txt");
+    let encoded = dir.path().join("state").join("with-bom.json");
+    std::fs::write(&plain, &secret).unwrap();
+    std::fs::write(&encoded, format!("\u{feff}{original}")).unwrap();
+    let vault = ChatVault::default();
+    assert_eq!(capture_chat(&store, &vault, &secret)["hidden"], true);
+    assert!(
+        store
+            .get_record("notes", "leading-bom")
+            .unwrap()
+            .unwrap()
+            .body["text"]
+            != secret,
+        "a decoded password beginning with U+FEFF was not hidden"
+    );
+    assert!(
+        !std::fs::read_to_string(&plain).unwrap().contains(&secret),
+        "a plain stored password was mistaken for an encoding marker"
+    );
+    let content = std::fs::read_to_string(&encoded).unwrap();
+    assert!(content.starts_with('\u{feff}'), "the file BOM was lost");
+    let content: serde_json::Value =
+        serde_json::from_str(content.strip_prefix('\u{feff}').unwrap()).unwrap();
+    assert!(content["text"] != secret);
+}
+
+#[test]
+fn chat_custody_hides_literal_json_passwords_and_preserves_other_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    let secret = json!({"token":ouro_core::random_hex(&ouro_core::OsRng, 24)}).to_string();
+    let original = json!({"id":"synthetic-before","text":secret});
+    let other = json!({"id":"synthetic-other","text":"ordinary","token":"public"});
+    store.put_record("notes", "before", &original).unwrap();
+    store.put_record("notes", "other", &other).unwrap();
+    let plain = dir.path().join("state").join("plain.txt");
+    std::fs::write(&plain, &secret).unwrap();
+    let vault = ChatVault::default();
+    assert_eq!(capture_chat(&store, &vault, &secret)["hidden"], true);
+    assert!(
+        std::fs::read_to_string(&plain).unwrap() != secret,
+        "the literal JSON-shaped password remains in a text file"
+    );
+    let hidden = store.get_record("notes", "before").unwrap().unwrap().body;
+    assert!(hidden["text"] != secret && hidden["id"] == "synthetic-before");
+    assert!(store.get_record("notes", "other").unwrap().unwrap().body == other);
+    let whole: serde_json::Value = serde_json::from_str(&secret).unwrap();
+    store.put_record("notes", "whole-copy", &whole).unwrap();
+    assert!(
+        store
+            .get_record("notes", "whole-copy")
+            .unwrap()
+            .unwrap()
+            .body
+            != whole,
+        "a late complete JSON-shaped copy remains"
+    );
+}
+
+#[test]
+fn chat_custody_hides_quotes_before_cutting_actual_requests_into_history() {
+    for vault_unavailable in [false, true] {
+        for cached in [false, true] {
+            let secret = format!("ghp_{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+            let observed = Arc::new(Mutex::new(None));
+            let output = observed.clone();
+            let vault = Arc::new(ChatVault::default());
+            vault.unavailable.store(vault_unavailable, Ordering::SeqCst);
+            let fake = vault.clone();
+            let expected = secret.clone();
+            let rig = rig_with(
+                FnRunner::new(move |req, _| {
+                    if !cached {
+                        assert!(
+                            req.text.contains(&expected),
+                            "the current task lost its original key"
+                        );
+                    }
+                    *output.lock().unwrap() = Some(req.text.clone());
+                    TurnReply::Text("usable".into())
+                }),
+                |c| c.chat_vault = Some(fake),
+            );
+            let padding = "ordinary ".repeat(25);
+            let cut = ouro_sense_host::host::QUOTE_SNIPPET_CHARS - padding.len();
+            assert!(cut < secret.len());
+            let prefix = &secret[..cut];
+            let mut p = dm("cut-quote", "Use the key in the quoted reply.");
+            p.transport_meta = json!({
+                "message_id":"synthetic-current",
+                "reply_to":{"message_id":"synthetic-first","text":format!("{padding}{secret}")},
+            });
+            let (client, rec) = connected(&rig, text_caps());
+            if cached {
+                let mut first = dm("cut-source", &format!("{padding}{secret}"));
+                first.transport_meta = json!({"message_id":"synthetic-first"});
+                client.send_inbound(&first).unwrap();
+                wait_for("the actual source request", || rec.texts() == ["usable"]);
+                assert!(rig.host.wait_idle(T));
+                assert!(
+                    observed.lock().unwrap().as_ref().unwrap().contains(&secret),
+                    "the original source turn lost its usable key"
+                );
+                p.transport_meta["reply_to"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("text");
+            }
+            client.send_inbound(&p).unwrap();
+            wait_for("the actual quote request", || {
+                rec.texts().len() == if cached { 2 } else { 1 }
+            });
+            assert!(rig.host.wait_idle(T));
+            let actual = observed.lock().unwrap().take().unwrap();
+            assert!(
+                actual.contains("[REDACTED"),
+                "the quoted source was not projected"
+            );
+            rig.store
+                .put_session_history_blob_cas("synthetic", &json!({"text":actual}).to_string(), 0)
+                .unwrap();
+            if vault_unavailable {
+                let original = if cached {
+                    serde_json::to_string(&rig.store.query_readonly(
+                    "SELECT payload FROM inbound_journal WHERE json_extract(payload, '$.params.transport_meta.message_id') = 'synthetic-first'",
+                        Default::default(),
+                    ).unwrap().rows).unwrap()
+                } else {
+                    rig.store
+                        .session_history_blob("synthetic")
+                        .unwrap()
+                        .unwrap()
+                };
+                assert!(
+                    original.contains(&secret),
+                    "a failed save lost the original usable copy"
+                );
+                vault.unavailable.store(false, Ordering::SeqCst);
+                assert_eq!(
+                    capture_chat(&rig.store, vault.as_ref(), &secret)["hidden"],
+                    true
+                );
+            }
+            rig.store.online_backup_at(2, 2_000).unwrap();
+            let reopened = ouro_arc::ArcStore::open_bundle(rig.dir.path()).unwrap();
+            assert!(
+                !reopened
+                    .session_history_blob("synthetic")
+                    .unwrap()
+                    .unwrap()
+                    .contains(prefix),
+                "the cropped original quote remained in reopened history"
+            );
+            older_copies_hidden(&rig.store);
+            nowhere(&rig.dir.path().join("state"), prefix);
+            client.shutdown();
+        }
+    }
+}
+
+#[test]
+fn chat_custody_covers_owned_friend_notes_care_pages_and_decoded_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    let secret = format!(
+        "phrase\"{}\nend",
+        ouro_core::random_hex(&ouro_core::OsRng, 12)
+    );
+    let original = json!({"text":secret});
+    store
+        .put_record("notes", "nested", &json!({"text":format!("  {original}")}))
+        .unwrap();
+    let friends = dir.path().join("friends");
+    let impressions = friends.join("synthetic").join("_impressions");
+    std::fs::create_dir_all(&impressions).unwrap();
+    std::fs::write(friends.join("synthetic.json"), original.to_string()).unwrap();
+    std::fs::write(impressions.join("note.md"), &secret).unwrap();
+    std::fs::write(dir.path().join("cares.md"), &secret).unwrap();
+    let sessions = dir.path().join("state").join("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    let bom = sessions.join("bom.jsonl");
+    std::fs::write(&bom, format!("\u{feff}{original}\n{original}\n")).unwrap();
+    assert_eq!(
+        capture_chat(&store, &ChatVault::default(), &secret)["hidden"],
+        true
+    );
+    let friend: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(friends.join("synthetic.json")).unwrap())
+            .unwrap();
+    assert!(
+        friend["text"] != secret,
+        "an owned friend note retains the original"
+    );
+    let nested = store.get_record("notes", "nested").unwrap().unwrap().body;
+    let decoded: serde_json::Value =
+        serde_json::from_str(nested["text"].as_str().unwrap().trim()).unwrap();
+    assert!(
+        decoded["text"] != secret,
+        "nested serialized text retains the original"
+    );
+    for line in std::fs::read_to_string(&bom)
+        .unwrap()
+        .trim_start_matches('\u{feff}')
+        .lines()
+    {
+        let decoded: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert!(decoded["text"] != secret, "BOM JSONL retains the original");
+    }
+    nowhere(dir.path(), &secret);
+}
+
+#[test]
+fn chat_custody_preserves_live_quote_use_and_reply_routing() {
+    for shaped in [false, true] {
+        let secret = if shaped {
+            format!("ghp_{}", ouro_core::random_hex(&ouro_core::OsRng, 24))
+        } else {
+            "1234".into()
+        };
+        let expected = secret.clone();
+        let vault = Arc::new(ChatVault::default());
+        let fake = vault.clone();
+        let rig = rig_with(
+            FnRunner::new(move |req, _| {
+                assert!(
+                    req.text.contains(&expected),
+                    "the original quote must remain usable in this turn"
+                );
+                assert!(
+                    req.reply_to.as_ref().unwrap().message_id.as_deref() == Some("1234"),
+                    "the original reply address was changed"
+                );
+                TurnReply::Text("usable".into())
+            }),
+            |c| c.chat_vault = Some(fake),
+        );
+        if !shaped {
+            assert_eq!(
+                capture_chat(&rig.store, vault.as_ref(), &secret)["hidden"],
+                true
+            );
+        }
+        let mut p = dm(
+            "synthetic-quote",
+            if shaped {
+                "Use the key from the quote."
+            } else {
+                "Use 1234 from the quote."
+            },
+        );
+        p.transport_meta = json!({"message_id":"1234","reply_to":{"message_id":"1234","text":format!("{} {secret}", "ordinary ".repeat(25))}});
+        let (client, rec) = connected(&rig, text_caps());
+        client.send_inbound(&p).unwrap();
+        wait_for("a usable quote and reply address", || {
+            rec.texts() == ["usable"]
+        });
+        assert!(rig.host.wait_idle(T));
+        if shaped {
+            older_copies_hidden(&rig.store);
+            nowhere(&rig.dir.path().join("state"), &secret);
+        }
+        client.shutdown();
+    }
+}
+
+#[test]
+fn chat_custody_keeps_a_confirmed_reference_when_scrubbing_fails() {
+    struct DamagedVault {
+        saved: ChatVault,
+        store: ouro_arc::ArcStore,
+    }
+    impl std::fmt::Debug for DamagedVault {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("synthetic damaged store vault")
+        }
+    }
+    impl ouro_sense_host::chat_secrets::ChatSecretVault for DamagedVault {
+        fn save(&self, item: &str, secret: &str, cancel: &CancelToken) -> Result<(), String> {
+            ouro_sense_host::chat_secrets::ChatSecretVault::save(
+                &self.saved,
+                item,
+                secret,
+                cancel,
+            )?;
+            let mut collision = serde_json::Map::new();
+            collision.insert(secret.into(), json!("one"));
+            collision.insert(format!("[REDACTED:{item}]"), json!("two"));
+            self.store
+                .put_record("notes", "collision", &serde_json::Value::Object(collision))
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        fn read(&self, item: &str, cancel: &CancelToken) -> Result<Option<String>, String> {
+            ouro_sense_host::chat_secrets::ChatSecretVault::read(&self.saved, item, cancel)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    let vault = DamagedVault {
+        saved: ChatVault::default(),
+        store: store.clone(),
+    };
+    let secret = format!("fixture-{}", ouro_core::random_hex(&ouro_core::OsRng, 24));
+    let kept = capture_chat(&store, &vault, &secret);
+    assert!(kept["saved"] == true && kept["hidden"] == false);
+    let item = kept["item"].as_str().unwrap();
+    assert!(
+        store.chat_secret_items().unwrap().iter().any(|v| v == item),
+        "confirmed reference was rolled back"
+    );
+    let saved = vault.saved.saved.lock().unwrap().clone();
+    drop(vault);
+    drop(store);
+    let reopened = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    let vault = ChatVault {
+        saved: Mutex::new(saved),
+        ..ChatVault::default()
+    };
+    assert!(
+        ouro_sense_host::chat_secrets::restore(
+            &reopened,
+            &ouro_core::redact::SecretRedactor::new(),
+            Some(&vault),
+            &CancelToken::new()
+        )
+        .is_err()
+    );
+    reopened
+        .put_record("notes", "late", &json!({"text":secret}))
+        .unwrap();
+    assert!(
+        reopened.get_record("notes", "late").unwrap().unwrap().body["text"] != secret,
+        "a reopened store lost its captured write protection"
+    );
+}
+
 #[test]
 fn pause_works_while_the_provider_is_rate_limited() {
     let rig_dir = tempfile::tempdir().unwrap();
@@ -995,7 +1838,10 @@ fn media_is_validated_and_every_attachment_reaches_the_model_with_its_path() {
 }
 
 fn approval_runner() -> Arc<FnRunner> {
-    let mut r = FnRunner::new(|_, _| {
+    let mut r = FnRunner::new(|req, _| {
+        if req.text.contains("Tell them so.]") {
+            return TurnReply::Text(format!("told: {}", req.text));
+        }
         TurnReply::NeedsApproval(ApprovalPrompt {
             checkpoint_id: "cp1".into(),
             digest: "dig1".into(),
@@ -1090,7 +1936,7 @@ fn composed_ui_degrades_to_numbered_text_and_back_to_a_card() {
     }];
     client.send_inbound(&stale).unwrap();
     wait_for("refusal", || rec.texts().len() == 2);
-    assert!(rec.texts()[1].contains("isn't current"));
+    assert!(rec.texts()[1].contains("isn't open here any more"));
     // Card-style answers (Teams/Telegram send action id `"approve"`/`"deny"`, AHP sends `"approval-<out_key>"`)
     // work when bound to the exact digest.
     let mut wrong_id = dm("b2b", "");
@@ -1101,7 +1947,7 @@ fn composed_ui_degrades_to_numbered_text_and_back_to_a_card() {
     }];
     client.send_inbound(&wrong_id).unwrap();
     wait_for("wrong id refused", || rec.texts().len() == 3);
-    assert!(rec.texts()[2].contains("isn't current"));
+    assert!(rec.texts()[2].contains("isn't open here any more"));
     let mut good = dm("b3", "");
     good.content_blocks = vec![ContentBlock::ApprovalAnswer {
         request_id: "deny".into(),
@@ -1236,14 +2082,17 @@ fn low_trust_cannot_approve() {
     p.transport_meta = json!({"admitted": true});
     client.send_inbound(&p).unwrap();
     wait_for("refusal", || rec.texts().len() == 2);
-    assert!(rec.texts()[1].contains("higher trust"));
+    assert!(rec.texts()[1].contains("don't have the trust to"));
     client.shutdown();
 }
 
 #[test]
 fn a_friend_can_take_back_a_call_only_the_owner_can_approve() {
     let mut runner = approval_runner();
-    Arc::get_mut(&mut runner).unwrap().run = Box::new(|_, _| {
+    Arc::get_mut(&mut runner).unwrap().run = Box::new(|req, _| {
+        if req.text.contains("Tell them so.]") {
+            return TurnReply::Text(format!("told: {}", req.text));
+        }
         TurnReply::NeedsApproval(ApprovalPrompt {
             checkpoint_id: "cp1".into(),
             digest: "dig1".into(),
@@ -1257,7 +2106,7 @@ fn a_friend_can_take_back_a_call_only_the_owner_can_approve() {
     let bob = |key: &str, text: &str| inbound("chat-dm", "c1", "bob-ext", key, text);
     for (n, (key, text, said)) in [
         ("f1", "pay Robin", "Approval needs: Family trust"),
-        ("f2", "1", "higher trust"),
+        ("f2", "1", "don't have the trust to"),
         ("f3", "2", "approved=false"),
     ]
     .into_iter()

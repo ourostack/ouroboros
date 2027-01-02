@@ -128,6 +128,7 @@ impl Harness {
                 approved: false,
                 subagent_depth: session.matches("/sub-").count().try_into().unwrap(),
                 action_key: None,
+                room_bytes: None,
             },
             stop,
         );
@@ -1002,6 +1003,7 @@ fn a_guests_search_never_reaches_the_model() {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         },
     );
     // It searched what was kept from its own chat, where nothing was, and not the diary.
@@ -1028,6 +1030,8 @@ fn a_search_with_one_place_says_nothing_was_read() {
 fn a_daemons_own_turn_has_its_inner_model_read() {
     let dir = tempfile::tempdir().unwrap();
     let (h, model) = reading(dir.path(), Some("before ten"));
+    let other = h.root.join("desk/_record/diary/2026-12-05.md");
+    std::fs::write(other, "Mira has the torque tool until spring.\n").unwrap();
     let daemon = Daemon::open(&h.root)
         .unwrap()
         .with_clock(Arc::clone(&h.clock) as Arc<dyn Clock>);
@@ -1043,9 +1047,35 @@ fn a_daemons_own_turn_has_its_inner_model_read() {
     let (raw, is_err) = last_tool_result(&h.root, "cli_owner");
     assert!(!is_err, "{raw}");
     let found: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(model.asked.lock().unwrap().len(), 1, "{found}");
+    let asked = model.asked.lock().unwrap();
+    assert_eq!(asked.len(), 1, "{found}");
+    // It reads for what the turn was told, not only for the words searched for.
+    assert!(
+        asked[0].contains("<message>\n/tool look_up"),
+        "{}",
+        asked[0]
+    );
+    // A line with a word of the message, and none of the search, is among what it reads.
+    assert!(asked[0].contains("torque"), "{}", asked[0]);
     let first = found["hits"][0]["snippet"].as_str().unwrap();
     assert!(first.contains("before ten"), "{found}");
+}
+
+#[test]
+fn a_search_of_some_kinds_says_where_else_it_would_have_found_something() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _) = reading(dir.path(), Some("before ten"));
+    let hint = |query| {
+        let found = h.ok("look_up", json!({"query": query, "kinds": ["friends"]}));
+        assert_eq!(found["hit_count"], 0, "{found}");
+        found["hint"].as_str().unwrap().to_string()
+    };
+    let elsewhere = hint("Cedric interview");
+    assert!(
+        elsewhere.contains("`diary`") && elsewhere.contains("without `kinds`"),
+        "{elsewhere}"
+    );
+    assert!(hint("zeppelin").contains("drop a filter"));
 }
 
 #[test]

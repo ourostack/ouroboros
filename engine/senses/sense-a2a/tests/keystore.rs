@@ -1240,7 +1240,7 @@ fn a_plaintext_key_dir_is_used_only_where_there_is_no_keychain() {
     std::fs::write(keys.join("alice.json"), "{}").unwrap();
     let (_, hint) = refused(secret_service(&fake));
     assert!(
-        hint.contains("--identity-id alice --move-key-file"),
+        hint.contains("ouro a2a identity --agent <agent> --identity-id alice --move-key-file"),
         "{hint}"
     );
     assert!(hint.contains(&keys.join("alice.json").display().to_string()));

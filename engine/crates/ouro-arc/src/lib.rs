@@ -15,6 +15,7 @@
 mod backoff;
 mod backup;
 mod bundle;
+mod chat_secrets;
 pub mod compatibility;
 mod error;
 mod export;
@@ -52,6 +53,7 @@ pub use bundle::{
     ENGINE_V2, RollbackReceipt, assert_state_ignored, mark_engine_v2, rollback_to_v1,
     update_bundle_runtime_version,
 };
+pub use chat_secrets::with_hidden_history;
 pub use error::{ArcError, Result};
 pub use export::{
     DebouncedSnapshotExporter, ExportOptions, ExportReceipt, SUMMARY_FILE, export_snapshots,
@@ -90,12 +92,12 @@ pub use machine::UNKNOWN_MACHINE;
 pub use machine_work::{LEFT_ELSEWHERE, MachineWork, WatchWork};
 pub use model_calls::{CallTokens, JobHour, ModelCallRow, Spent};
 pub use now::{
-    Answer, Mark, Moment, MomentKind, RunningInbound, Span, UNIFIED_THREAD_TRANSPORTS,
-    UnconfirmedSend,
+    Answer, Mark, Moment, MomentKind, RunningInbound, SAID_SQL, Span, UNIFIED_THREAD_TRANSPORTS,
+    UnconfirmedSend, hide_numbers, without_number,
 };
 pub use owed::{
-    HEARD_BY_EVERY_COPY, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
-    SIDE_TURN_PREFIX, answered_sql, answers,
+    ALONE, HEARD_BY_EVERY_COPY, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_NOT_SENT,
+    REPLY_UNCONFIRMED, SIDE_TURN_PREFIX, answered_sql, answers,
 };
 pub use pause::{pause_beside_db, save_pause_beside_db};
 pub use places::{Place, Source};

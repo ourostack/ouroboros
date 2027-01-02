@@ -1,0 +1,1 @@
+`ouro-v2 clone` and `ouro-v2 senses --bring` no longer wait up to four minutes before saying that the agent's vault has nothing to set a channel up with. If another computer that can't be heard yet may have the channel, they say that too.

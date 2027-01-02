@@ -141,7 +141,7 @@ describe("the engine tests that start at once in the merge queue", () => {
   const workflow = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2.yml"), "utf8")
   const jobOf = (name: string) => workflow.split(`\n  ${name}:\n`)[1]!.split(/\n {2}[a-z]/)[0]!
 
-  it.each(["rust", "install", "windows-clippy", "audit"])("%s has a twin that waits for no job and runs the same steps", (name) => {
+  it.each(["rust", "install", "mac-code", "windows-clippy", "audit"])("%s has a twin that waits for no job and runs the same steps", (name) => {
     expect(jobOf(name)).toContain("\n    if: needs.changes.outputs.engine == 'true' && needs.changes.outputs.at_once != 'true'\n")
     const twin = `\n${jobOf(`${name}-at-once`)}\n`
     expect(twin).not.toMatch(/^ {4}needs:/m)
@@ -149,7 +149,7 @@ describe("the engine tests that start at once in the merge queue", () => {
     expect(twin).toContain(`\n    steps: *${name}-steps\n`)
   })
 
-  it.each(["rust", "install", "windows-clippy", "audit"])("every later step of %s asks whether it's needed", (name) => {
+  it.each(["rust", "install", "mac-code", "windows-clippy", "audit"])("every later step of %s asks whether it's needed", (name) => {
     const steps = jobOf(name).split(/^(?= {6}- )/m).slice(1)
     const mine = steps.findIndex((step) => /^ {6}- [&*]mine\b/.test(step))
     expect(steps.slice(0, mine).every((step) => /^ {6}- (?:[&*]checkout|name: Checkout)\b/.test(step))).toBe(true)
@@ -305,8 +305,8 @@ describe("the slices of the engine's tests", () => {
   const conditionOf = (step: string): string =>
     match(new RegExp(`\\n {6}- name: ${step}\\n {8}if: steps\\.mine\\.outputs\\.engine != 'false' && (.*)\\n`))
 
-  const slicesOf = (os: string): number => {
-    const count = match(/\n {6}SLICES: \$\{\{ (.*) \}\}\n/).replaceAll("matrix.os", JSON.stringify(os)).replaceAll("==", "===")
+  const slicesOf = (os: string, name = "SLICES"): number => {
+    const count = match(new RegExp(`\\n {6}${name}: \\$\\{\\{ (.*) \\}\\}\\n`)).replaceAll("matrix.os", JSON.stringify(os)).replaceAll("==", "===")
     return new Function(`return ${count}`)() as number
   }
 
@@ -331,29 +331,48 @@ describe("the slices of the engine's tests", () => {
   // A step that asks for a slice its system hasn't got never runs either. Windows shares these out to stay under ten minutes.
   it.each([
     ["Format", [1], [1], [8]],
-    ["Clippy", [1], [1], []],
-    ["Test the examples in the documentation", [1], [], [2]],
-    ["Run the default-trust shell in a disposable AppContainer", [], [], [2]],
-    ["Concurrent database opening with native locks and no disk syncs", [1], [1], [7]],
-    ["The turn loop and the model clients build without SQLite", [1], [], []],
+    ["Clippy", [], [1], []],
+    ["Test the examples in the documentation", [1], [], [1]],
+    ["Run the default-trust shell in a disposable AppContainer", [], [], [1]],
+    ["Concurrent database opening with native locks and no disk syncs", [1], [1], [4]],
   ])("run %s where they should", (step, ...where) => {
     const condition = conditionOf(step).replaceAll("==", "===").replaceAll("!=", "!==")
-    const runs = new Function("matrix", `return ${condition}`) as (matrix: { os: string; slice: number }) => boolean
+    const runs = new Function("matrix", `const github = { ref: "" }; return ${condition}`) as (matrix: { os: string; slice: number }) => boolean
     const found = ["ubuntu-latest", "macos-latest", "windows-latest"].map((os) =>
       Array.from({ length: slicesOf(os) }, (_, at) => at + 1).filter((slice) => runs({ os, slice })))
     expect(found).toEqual(where)
   })
 
-  // That test has a target folder of its own, which only the job that runs it fills.
-  it("save main's cache from the one that opens databases at once", () => {
+  // That test has a target folder of its own, which only the job that runs it fills. A slice with only the daemon's tests
+  // compiles too little for the others.
+  it("save main's cache from the one that opens databases at once, which compiles every test", () => {
     const slice = conditionOf("Concurrent database opening with native locks and no disk syncs")
+    for (const os of ["ubuntu-latest", "windows-latest"]) {
+      const saves = new Function("matrix", `return ${slice.replaceAll("==", "===")}`) as (matrix: { os: string; slice: number }) => boolean
+      for (let at = slicesOf(os, "REST") + 1; at <= slicesOf(os); at++) expect(saves({ os, slice: at })).toBe(false)
+    }
     for (const step of ["Leave out of the cache what no run can use", "Save main's cargo cache"]) {
       expect(conditionOf(step)).toBe(`github.ref == 'refs/heads/main' && ${slice} && steps.cargo.outputs.cache-hit != 'true'`)
     }
   })
 
-  it("are dealt out by the numbers the jobs have", () => {
-    expect(match(/( cargo nextest run .*--partition.*)\n/)).toBe(' cargo nextest run --workspace --locked --partition "hash:${{ matrix.slice }}/$SLICES"')
+  // A share that no job takes would never run, and nothing would say so.
+  it.each(["ubuntu-latest", "windows-latest"])("%s deals out every share of both halves once", (os) => {
+    const bin = mkdtempSync(join(tmpdir(), "slices-"))
+    writeFileSync(join(bin, "cargo"), '#!/bin/sh\nprintf "%s\\n" "$*"\n', { mode: 0o755 })
+    const [slices, rest] = [slicesOf(os), slicesOf(os, "REST")]
+    const asked = Array.from({ length: slices }, (_, at) => execFileSync("bash", ["-euc", stepScript("rust-v2.yml", "Test")], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { PATH: `${bin}:${process.env.PATH}`, SLICE: `${at + 1}`, SLICES: `${slices}`, REST: `${rest}`, THREADS: "8" },
+    }).trim())
+    rmSync(bin, { recursive: true })
+    const shares = (tests: string, count: number): string[] => Array.from({ length: count }, (_, at) =>
+      `nextest run --workspace --locked ${tests} --partition hash:${at + 1}/${count} --test-threads 8 --no-fail-fast --no-output-indent`)
+    expect(asked).toEqual([
+      ...shares("-E not binary_id(=ouro-daemon::ouro-daemon)", rest),
+      ...shares("--test ouro-daemon -E binary_id(=ouro-daemon::ouro-daemon)", slices - rest),
+    ])
   })
 })
 
@@ -362,7 +381,7 @@ describe("the closing job of rust-v2.yml", () => {
   const text = readFileSync(join(process.cwd(), ".github", "workflows", "rust-v2.yml"), "utf8")
   const gate = text.slice(text.indexOf("\n  failed:\n"))
 
-  const twins = ["rust-at-once", "windows-clippy-at-once", "install-at-once", "audit-at-once"]
+  const twins = ["rust-at-once", "mac-code-at-once", "windows-clippy-at-once", "install-at-once", "audit-at-once"]
   const condition = /\n    if: >-\n((?: {6}.*\n)+)/.exec(gate)![1]!
 
   // `atOnce` has the results of the jobs that started at once, when `changes` left the tests to them.
@@ -406,8 +425,8 @@ describe("the closing job of rust-v2.yml", () => {
 
   it("fails for anything else", () => {
     for (const bad of ["failure", "cancelled", "skipped"]) {
-      tests.forEach((job, at) => {
-        if (job !== "mac-code" || bad !== "skipped") expect(report("success", "true", all("success").with(at, bad))).toBe("fails")
+      tests.forEach((_, at) => {
+        expect(report("success", "true", all("success").with(at, bad))).toBe("fails")
         expect(report("success", "true", all("success").with(at, bad), "pull_request")).toBe("fails")
       })
       expect(report(bad, "", all("skipped"))).toBe("fails")
@@ -418,15 +437,14 @@ describe("the closing job of rust-v2.yml", () => {
     expect(report("success", "", all("skipped"), "pull_request")).toBe("fails")
   })
 
-  const macCode = tests.indexOf("mac-code")
-  it("requires the Mac compile check only on pull requests", () => {
+  it("requires every check on every event", () => {
     expect(report("success", "true", all("success"), "pull_request")).toBe("passes")
     expect(report("success", "false", all("skipped"), "pull_request")).toBe("passes")
     for (const event of ["merge_group", "push", "workflow_dispatch"]) {
-      expect(report("success", "true", all("success").with(macCode, "skipped"), event)).toBe("skipped")
-      expect(report("success", "true", all("success").with(macCode, "failure"), event)).toBe("fails")
-      expect(report("success", "true", all("success").with(macCode, "cancelled"), event)).toBe("fails")
-      expect(report("success", "true", all("success").with(macCode, "skipped").with(0, "failure"), event)).toBe("fails")
+      expect(report("success", "true", all("success"), event)).toBe("skipped")
+      for (const bad of ["failure", "cancelled", "skipped"]) {
+        tests.forEach((_, at) => expect(report("success", "true", all("success").with(at, bad), event)).toBe("fails"))
+      }
     }
   })
 

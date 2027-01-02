@@ -7,11 +7,12 @@
 //! steers a running turn through its [`CancelToken`] and watches it through a [`TurnObserver`].
 
 use crate::breaker::{BreakReason, LoopBreaker};
+use crate::estimate_tokens;
 use crate::exec::{
     Alive, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, EndsTurn, ModelError, ModelExecutor,
-    ModelRequest, ModelResponse, OutputOnceEnded, Rng, StopReason, SystemBlock, ThinkingConfig,
-    ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust, Usage, collect_response,
-    collect_response_streaming, offered_tools, random_hex,
+    ModelRequest, ModelResponse, OutputOnceEnded, PICTURE_REFUSED, Rng, StopReason, SystemBlock,
+    ThinkingConfig, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust, Usage,
+    collect_response, collect_response_streaming, offered_tools, random_hex,
 };
 use crate::going_on::{Became, Heard, Running};
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
@@ -178,7 +179,7 @@ pub trait Remind: std::fmt::Debug + Send + Sync {
 pub trait Brings: std::fmt::Debug + Send + Sync {
     /// `result`, of a message that reached them, with what there is to read added, or `None` when
     /// there is nothing. Asked once every call beside the message has run, so it may take a while,
-    /// but not past `cancel`.
+    /// but not past `cancel`. A `rest` beside the message runs only when there is nothing.
     fn with(&self, result: &str, cancel: &CancelToken) -> Option<String>;
 }
 
@@ -273,6 +274,7 @@ type OnDelta<'a> = &'a mut dyn FnMut(&str);
 type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
 type OnCallEnd<'a> = &'a mut dyn FnMut(&ContentBlock);
 type News<'a> = &'a mut dyn FnMut(&[Message], &mut NewsStep) -> Result<Vec<String>, String>;
+type Unheard<'a> = &'a mut dyn FnMut() -> Result<(), String>;
 
 /// What is arriving with this step, not what is still queued for the next one.
 pub struct NewsStep {
@@ -303,6 +305,10 @@ pub struct TurnObserver<'a> {
     /// Kept at the label of the older model that wrote the turn's latest words, or `None` when
     /// the turn's own model did. A finished reply says it by itself; one cut short doesn't.
     pub taken_over: Option<&'a mut Option<String>>,
+    /// Called before an approved call runs, for as long as it brings more: it queues on the turn's
+    /// token what was written since the call was asked about and the turn hasn't heard, or says
+    /// there that it can't be shown.
+    pub unheard: Option<Unheard<'a>>,
 }
 
 impl TurnObserver<'_> {
@@ -650,8 +656,16 @@ fn process_start(pid: u32) -> Option<String> {
     }
     #[cfg(windows)]
     {
-        let _ = pid;
-        None
+        // `Get-Process` tells an ordinary user nothing of a service's start.
+        let ask = format!(
+            "(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CreationDate.ToFileTimeUtc()"
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ask])
+            .output_once_ended()
+            .ok()?;
+        let started = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        started.parse::<u64>().is_ok().then_some(started)
     }
 }
 
@@ -1117,6 +1131,7 @@ pub fn run_turn_counted(
         turn_start,
         turn_clock,
         prior_tool_effect: false,
+        refused_picture_ids: Vec::new(),
         observer: &mut observer,
         commit_history: &mut no_commit,
         predecessor_id: None,
@@ -1686,6 +1701,14 @@ pub fn resume_turn_durable_with_liveness(
                 Ok(prepared) => prepared,
                 Err(err) => return ResumeReport::failed(None, false, err),
             };
+            // Before the claim, so an outage or a restart leaves it waiting, to be asked again.
+            let unheard = observer.unheard.take();
+            let about = (&checkpoint, answer);
+            let verdict = match may_still_run(deps, cfg, history, about, unheard, &mut usage) {
+                Ok(verdict) => verdict,
+                Err(err) => return ResumeReport::failed(None, false, err),
+            };
+            let approved = verdict.is_ok();
             // Ensure an unambiguous durable `assistant_message_id` BEFORE transitioning
             // Pending -> Executing so a crash at the very next instruction after CAS can
             // never match an earlier completed un-ID'd step in `history`.
@@ -1716,7 +1739,7 @@ pub fn resume_turn_durable_with_liveness(
             let lease_expires_at_ms = deps.clock.now_ms().saturating_add(lease_ms);
             let executing_guard = ActiveClaimGuard::enter(claim_id.clone(), deps.cancel);
             let executing_stage = ApprovalStage::executing(
-                answer.approved,
+                approved,
                 owner_pid,
                 owner_host.clone(),
                 claim_id.clone(),
@@ -1792,7 +1815,7 @@ pub fn resume_turn_durable_with_liveness(
             }
             deps.telemetry.emit(
                 event(deps, cfg, "approval_resolved", Level::Info)
-                    .attr("approved", answer.approved)
+                    .attr("approved", approved)
                     .attr("tool", checkpoint.tool_call.name.as_str()),
             );
             let hcfg = HeartbeatConfig {
@@ -1832,9 +1855,10 @@ pub fn resume_turn_durable_with_liveness(
                         calls: &calls,
                         history,
                         turn_start: current_turn_start(history),
+                        refused_picture_ids: &checkpoint.refused_picture_ids,
                         start: checkpoint.call_index,
                         results: checkpoint.completed.clone(),
-                        forced: Some((checkpoint.tool_call.clone(), answer.approved)),
+                        forced: Some((checkpoint.tool_call.clone(), verdict)),
                         turn_clock: checkpoint.turn_clock.as_ref(),
                         assistant_message: history.last(),
                         assistant_message_id,
@@ -1879,7 +1903,7 @@ pub fn resume_turn_durable_with_liveness(
                 }
             };
             // Derive final disposition strictly from the actual outcome of the gated call.
-            disposition = call_step.forced_disposition.unwrap_or(if answer.approved {
+            disposition = call_step.forced_disposition.unwrap_or(if approved {
                 ApprovalDisposition::InterruptedUnknown
             } else {
                 ApprovalDisposition::Denied
@@ -1887,7 +1911,7 @@ pub fn resume_turn_durable_with_liveness(
             match call_step.step {
                 Step::Done(results) | Step::Steered(results) | Step::Rested(results) => {
                     let next_stage = ApprovalStage::executed(
-                        answer.approved,
+                        approved,
                         results.clone(),
                         false,
                         Some(disposition),
@@ -1953,7 +1977,7 @@ pub fn resume_turn_durable_with_liveness(
                 }
                 Step::Broken(reason, results) => {
                     let next_stage = ApprovalStage::executed(
-                        answer.approved,
+                        approved,
                         results.clone(),
                         false,
                         Some(disposition),
@@ -2043,7 +2067,7 @@ pub fn resume_turn_durable_with_liveness(
                 }
                 Step::Cancelled(results) => {
                     let next_stage = ApprovalStage::executed(
-                        answer.approved,
+                        approved,
                         results.clone(),
                         false,
                         Some(disposition),
@@ -2333,7 +2357,10 @@ pub fn resume_turn_durable_with_liveness(
                 results.push(if approved {
                     ContentBlock::tool_result(id, INTERRUPTED_TOOL_RESULT, true)
                 } else {
-                    ContentBlock::not_run(id, "denied by the approver")
+                    ContentBlock::not_run(
+                        id,
+                        "this did not run: they said no, or what was said after you asked stopped it",
+                    )
                 });
                 skipped(
                     &calls,
@@ -3605,6 +3632,7 @@ fn run_fenced_executed_turn(
             turn_start,
             turn_clock: prepared.or_else(|| checkpoint.turn_clock.clone()),
             prior_tool_effect: true,
+            refused_picture_ids: checkpoint.refused_picture_ids.clone(),
             observer,
             commit_history,
             predecessor_id: Some(checkpoint.id.as_str()),
@@ -6234,12 +6262,200 @@ struct DriveContext<'a, 'b, 'c> {
     turn_start: usize,
     turn_clock: Option<crate::TurnClock>,
     prior_tool_effect: bool,
+    refused_picture_ids: Vec<String>,
     observer: &'a mut TurnObserver<'b>,
     commit_history: &'a mut Option<OnHistoryCommit<'c>>,
     predecessor_id: Option<&'a str>,
     predecessor_disposition: Option<ApprovalDisposition>,
     ownership_fence: Option<&'a OwnershipFence<'a>>,
     suspended_successor_generation: Option<u64>,
+}
+
+/// The daemon saves data URLs as `session-media:<sha256 of bytes>` before approval.
+fn picture_id(handle: &str) -> String {
+    use crate::message::{MediaSource, media_source};
+    use base64::Engine as _;
+    if let Some(id) = handle.strip_prefix("session-media:") {
+        return id.to_owned();
+    }
+    if let Some(MediaSource::Base64 { data, .. }) = media_source(handle, "")
+        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data.trim())
+    {
+        return format!("{:x}", Sha256::digest(bytes));
+    }
+    format!("{:x}", Sha256::digest(handle))
+}
+
+// 8: tooling drain 2026-12-27, covers every subset of three pictures without an unbounded search; guess.
+const MAX_PICTURE_RETRIES: usize = 8;
+
+/// The smallest sets of `all` to leave out, each after every smaller part of it.
+fn small_omissions<'a>(all: &[&'a str]) -> Vec<Vec<&'a str>> {
+    // More than eight go out in groups of neighbours.
+    let groups: Vec<&[&str]> = all
+        .chunks(all.len().div_ceil(MAX_PICTURE_RETRIES).max(1))
+        .collect();
+    let mut sets = vec![Vec::new()];
+    let mut next = 0;
+    while next < sets.len() && sets.len() <= MAX_PICTURE_RETRIES {
+        let from = sets[next].last().map_or(0, |last| last + 1);
+        for i in from..groups.len() {
+            let mut set = sets[next].clone();
+            set.push(i);
+            sets.push(set);
+            if sets.len() > MAX_PICTURE_RETRIES {
+                break;
+            }
+        }
+        next += 1;
+    }
+    sets.into_iter()
+        .skip(1)
+        .map(|set| set.into_iter().flat_map(|i| groups[i].to_vec()).collect())
+        .collect()
+}
+
+/// Which `pictures` (newest first) to leave out, one set a try, ending with all of them. The
+/// first try the provider accepts is the step's reply, so none is paid for or told and then dropped.
+fn picture_omissions(pictures: &[String]) -> Vec<Vec<&str>> {
+    let all: Vec<&str> = pictures.iter().map(String::as_str).collect();
+    let mut omitted = small_omissions(&all);
+    // Several are bad: keep only the newest half, then the newest quarter, down to the words alone.
+    let mut kept = all.len();
+    while kept > 0 {
+        kept /= 2;
+        let rest = all[kept..].to_vec();
+        if !omitted.contains(&rest) {
+            omitted.push(rest);
+        }
+    }
+    omitted
+}
+
+/// Whether the provider took the request in, even if it then wouldn't answer it.
+fn took_in<T>(answer: &Result<T, TurnError>) -> bool {
+    matches!(
+        answer,
+        Ok(_) | Err(TurnError::Model(ModelError::RefusedForNow { .. }))
+    )
+}
+
+struct PendingPictureRepair {
+    original: ModelRequest,
+    candidate: ModelRequest,
+    omitted: Vec<String>,
+    failed: Vec<ModelRequest>,
+}
+
+/// The last request sent, and its answer. Only one the provider took in identifies pictures to
+/// leave out of later steps.
+fn retry_invalid_request<T>(
+    request: &ModelRequest,
+    model: &dyn ModelExecutor,
+    why: &str,
+    refused: &mut Vec<String>,
+    failed: &[ModelRequest],
+    mut send: impl FnMut(&ModelRequest) -> Result<T, TurnError>,
+) -> (ModelRequest, Result<T, TurnError>) {
+    // A saved picture and an inline copy reach the provider as the same bytes.
+    // Identify them once, then omit all copies in the same attempt.
+    let ids: HashMap<_, _> = request
+        .messages
+        .iter()
+        .flat_map(Message::media_handles)
+        .map(|handle| (handle, picture_id(handle)))
+        .collect();
+    let id = |handle: String| {
+        let known = ids.get(handle.as_str()).cloned();
+        known.unwrap_or_else(|| picture_id(&handle))
+    };
+    let mut seen = HashSet::new();
+    let mut pictures: Vec<_> = (model.picture_handles(request).into_iter())
+        .map(id)
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+    // One held back for size wasn't in the refused request, so it is no suspect.
+    let held_back: HashSet<_> = (model.held_back_pictures(request).into_iter())
+        .map(id)
+        .collect();
+    let any = !pictures.is_empty();
+    let mut waiting = pictures.clone();
+    waiting.retain(|id| held_back.contains(id));
+    pictures.retain(|id| !held_back.contains(id));
+    if !any || why.contains("does not support image input") {
+        let repaired = request.repaired();
+        if failed.contains(&repaired) {
+            return (repaired, Err(ModelError::InvalidRequest(why.into()).into()));
+        }
+        let answer = send(&repaired);
+        if took_in(&answer) {
+            refused.extend(pictures);
+        }
+        return (repaired, answer);
+    }
+    let repaired = request.without_thinking();
+    if repaired != *request && !failed.contains(&repaired) {
+        match send(&repaired) {
+            Err(TurnError::Model(ModelError::InvalidRequest(_))) => {}
+            other => return (repaired, other),
+        }
+    }
+    // Leaving a suspect out can make room for one held back, which could be damaged too, so a few
+    // are tried together.
+    let few = !waiting.is_empty() && pictures.len() + waiting.len() <= MAX_PICTURE_RETRIES;
+    let together: Vec<&str> = (pictures.iter().chain(&waiting))
+        .map(String::as_str)
+        .filter(|_| few)
+        .collect();
+    let mut tries: Vec<_> = small_omissions(&together)
+        .into_iter()
+        .filter(|set| set.iter().any(|id| !held_back.contains(*id)))
+        .map(|set| (set, false))
+        .collect();
+    // Then every one held back stays out, and may go out in a later step.
+    tries.extend(
+        picture_omissions(&pictures)
+            .into_iter()
+            .map(|set| (set, true)),
+    );
+    if pictures.is_empty() {
+        tries.push((Vec::new(), true));
+    }
+    let count = tries.len();
+    for (i, (omitted, hold_back)) in tries.into_iter().enumerate() {
+        let last = i + 1 == count;
+        let mut candidate = repaired.clone();
+        candidate.omit_pictures(|handle| {
+            let id = ids.get(handle)?;
+            if hold_back && held_back.contains(id) {
+                Some("newer pictures needed the room")
+            } else {
+                // The last try is words alone, without even those no provider takes.
+                (last || omitted.contains(&id.as_str())).then_some(PICTURE_REFUSED)
+            }
+        });
+        if failed.contains(&candidate) {
+            if last {
+                return (
+                    candidate,
+                    Err(ModelError::InvalidRequest(why.into()).into()),
+                );
+            }
+            continue;
+        }
+        match send(&candidate) {
+            Err(TurnError::Model(ModelError::InvalidRequest(_))) if !last => {}
+            answer => {
+                if took_in(&answer) {
+                    // One held back that is bad is a suspect once a later step sends it.
+                    let suspects = omitted.into_iter().filter(|id| !held_back.contains(*id));
+                    refused.extend(suspects.map(str::to_owned));
+                }
+                return (candidate, answer);
+            }
+        }
+    }
+    unreachable!("the last try leaves every picture out, and returns")
 }
 
 fn drive(
@@ -6280,17 +6496,15 @@ fn still_stands_in(
 ) -> StandIn {
     let steps = crate::effort::turn_steps(history, dctx.turn_start, cfg.goes_on.as_ref());
     let last = steps.into_iter().rfind(|m| m.role == Role::Assistant)?;
-    let to = last.stand_in.as_deref()?;
-    if !to.may_go_on(&cfg.model, &cfg.never_stand_in) {
-        return None;
-    }
+    let to = last.stand_in.as_deref()?.clone();
+    let to = to.going_on(&cfg.model, &cfg.never_stand_in)?;
     let blocked = Blocked {
         category: to.tried.first()?.outcome.clone(),
         at_ms: deps.clock.now_ms(),
         before: turn_so_far(deps, cfg, history, dctx.turn_start).told(false),
         restored: true,
     };
-    Some((to.clone(), blocked))
+    Some((to, blocked))
 }
 
 /// What the turn has already said and done.
@@ -6358,6 +6572,143 @@ fn record_block(
     );
 }
 
+/// Whether the call `answer` is about may run, or why it may not. When the conversation went on
+/// after it was asked about, the turn is first asked whether it still goes, and only an exact yes
+/// counts. Nothing runs when the turn can't be shown all that was said. An outage is an error, so
+/// that nothing is decided by it.
+fn may_still_run(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &[Message],
+    (checkpoint, answer): (&ApprovalCheckpoint, &ApprovalAnswer),
+    mut unheard: Option<Unheard<'_>>,
+    usage: &mut Usage,
+) -> Result<Result<(), &'static str>, TurnError> {
+    if !answer.approved {
+        return Ok(Err("denied by the approver"));
+    }
+    // The request was brought to the end, behind what came after it.
+    let before = history.iter().rfind(|m| m.role == Role::User);
+    let moved = before.is_some_and(crate::effort::answered_later);
+    let mut asked_of = None;
+    loop {
+        if let Some(unheard) = unheard.as_deref_mut() {
+            unheard().map_err(TurnError::HistoryPersist)?;
+        }
+        if deps.cancel.misses_words() {
+            return Ok(Err(crate::waiting::APPROVED_BUT_UNREAD));
+        }
+        let nothing_new = match asked_of {
+            Some(queued) => deps.cancel.steering_len() == queued,
+            None => !moved && !deps.cancel.has_steering(),
+        };
+        if nothing_new {
+            return Ok(Ok(()));
+        }
+        let (queued, _, mut said) = deps.cancel.preview_guidance();
+        said.push(ContentBlock::text(crate::waiting::still_runs(
+            &checkpoint.tool_call,
+        )));
+        let mut asked = history.to_vec();
+        asked.push(Message::user(said));
+        let runs = match ask(deps, cfg, &asked, current_turn_start(history)) {
+            Ok(said) => {
+                usage.add(&said.usage);
+                crate::waiting::runs(&said)
+            }
+            Err(TurnError::Model(ModelError::Refused(_))) => false,
+            Err(err) => return Err(err),
+        };
+        deps.telemetry.emit(
+            event(deps, cfg, "approved_call_checked", Level::Info)
+                .attr("tool", checkpoint.tool_call.name.as_str())
+                .attr("runs", runs),
+        );
+        if !runs {
+            return Ok(Err(crate::waiting::APPROVED_BUT_NOT_RUN));
+        }
+        asked_of = Some(queued);
+    }
+}
+
+/// One answer to `history`, which isn't a step of the turn: nobody is shown it, and no call in it
+/// is run.
+fn ask(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &[Message],
+    turn_start: usize,
+) -> Result<crate::ModelResponse, TurnError> {
+    let (tools, messages) = sendable(deps, cfg, history, turn_start);
+    let mut request = ModelRequest::new(&cfg.lane, &cfg.model, messages);
+    request.system.clone_from(&cfg.system);
+    request.tools = tools;
+    request.max_tokens = cfg.max_tokens;
+    request.thinking = cfg.thinking.clone();
+    request.effort = cfg.effort;
+    request.never_stand_in.clone_from(&cfg.never_stand_in);
+    let before = |cut_start: bool| turn_so_far(deps, cfg, history, turn_start).told(cut_start);
+    let mut fallback = None;
+    loop {
+        deps.cancel.set_models_tried(Vec::new());
+        let sent = match deps.model.complete(&request, deps.cancel) {
+            Err(ModelError::InvalidRequest(_)) if !request.is_handed_over() => {
+                request = request.repaired();
+                deps.cancel.refuse_pictures();
+                deps.model.complete(&request, deps.cancel)
+            }
+            sent => sent,
+        };
+        match sent.and_then(crate::exec::collect_response) {
+            Ok(said) => return Ok(said),
+            Err(ModelError::RefusedForNow {
+                category,
+                fallback: to,
+            }) => take_over(deps, cfg, &mut fallback, category, *to, before(false))?,
+            Err(err) => after_a_stand_in(deps, cfg, &mut fallback, &request, err, false, before)?,
+        }
+        hand_over(&mut request, &cfg.system, &fallback);
+    }
+}
+
+/// The tools and the messages a request carries for `history`.
+fn sendable(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &[Message],
+    turn_start: usize,
+) -> (Vec<crate::ToolDescriptor>, Vec<Message>) {
+    let mut tools = offered_tools(deps.tools, cfg.trust);
+    sort_tool_descriptors(&mut tools);
+    let mut messages = replay_searches(history, &tools).into_owned();
+    for message in &mut messages {
+        message.read_notes.clear();
+        message.group_all_family = None;
+        message.pending_trim = None;
+        message.turn_clock = None;
+        message.wait = None;
+        message.stand_in = None;
+        message.shown = false;
+        for block in &mut message.content {
+            if let ContentBlock::ToolResult {
+                tool_search,
+                not_run,
+                ..
+            } = block
+            {
+                (*tool_search, *not_run) = (false, false);
+            }
+        }
+    }
+    // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
+    // may be signed for another route, which refuses the request.
+    for m in &mut messages[..turn_start] {
+        m.content.retain(|b| !b.is_thinking());
+    }
+    apply_conversation_cache_checkpoint(&mut messages, 1);
+    (tools, messages)
+}
+
 /// Runs the turn's steps. Once the model is blocked, `fallback` holds who answers the rest of the
 /// turn, and the category it was for. A request that goes on beside another runs in `requests`.
 fn drive_on<'scope>(
@@ -6415,6 +6766,7 @@ fn drive_on<'scope>(
     let mut held_up: Option<(u64, u32)> = None;
     // Whether they may have seen the start of an answer that a block or an error cut off.
     let mut cut_start = false;
+    let mut kept_picture_repair: Option<PendingPictureRepair> = None;
     // A resumed reply is streamed again from its start.
     if let (false, Some(so_far), Some(cb)) = (
         wrote || kept_back,
@@ -6482,34 +6834,7 @@ fn drive_on<'scope>(
         if unseen_start && !continuing {
             answer_ended(crate::Reached::Nothing);
         }
-        let mut tools = offered_tools(deps.tools, cfg.trust);
-        sort_tool_descriptors(&mut tools);
-        let mut req_messages = replay_searches(history, &tools).into_owned();
-        for message in &mut req_messages {
-            message.read_notes.clear();
-            message.group_all_family = None;
-            message.pending_trim = None;
-            message.turn_clock = None;
-            message.wait = None;
-            message.stand_in = None;
-            message.shown = false;
-            for block in &mut message.content {
-                if let ContentBlock::ToolResult {
-                    tool_search,
-                    not_run,
-                    ..
-                } = block
-                {
-                    (*tool_search, *not_run) = (false, false);
-                }
-            }
-        }
-        // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
-        // may be signed for another route, which refuses the request.
-        for m in &mut req_messages[..dctx.turn_start] {
-            m.content.retain(|b| !b.is_thinking());
-        }
-        apply_conversation_cache_checkpoint(&mut req_messages, 1);
+        let (tools, mut req_messages) = sendable(deps, cfg, history, dctx.turn_start);
         // The last step there may be writes what goes out, with what they wrote in front of it.
         in_question = in_question.filter(|_| steps_left);
         if let Some((step, _)) = &in_question {
@@ -6619,11 +6944,13 @@ fn drive_on<'scope>(
             cut_off: !steps_left || breaker.is_last_cut(""),
         };
 
-        if let Some(fence) = dctx.ownership_fence {
-            fence.verify_still_owner()?;
+        if !dctx.refused_picture_ids.is_empty() {
+            deps.cancel.refuse_pictures();
+            request.omit_pictures(|handle| {
+                (dctx.refused_picture_ids.contains(&picture_id(handle))).then_some(PICTURE_REFUSED)
+            });
         }
-        // A request the provider refuses outright fails the same way every time, so a stored
-        // block it no longer accepts would sink every later turn: send it repaired, once.
+        let timed_out = || cfg.deadline_ms.is_some_and(|d| deps.clock.now_ms() >= d);
         deps.cancel.set_ready(true);
         // A continuation streams straight on from the cut-off text, with no step separator.
         let mut separate = emitted_prior_step && (!continuing || kept_back);
@@ -6666,7 +6993,6 @@ fn drive_on<'scope>(
         // What a model that takes over is told of the turn so far.
         let before =
             |cut_start: bool| turn_so_far(deps, cfg, history, dctx.turn_start).told(cut_start);
-        let mut repaired = false;
         // Whether this is the answer that a word said was still to come.
         let mut promised;
         // Whether this is a word that the step beside it can't cut off.
@@ -6699,6 +7025,21 @@ fn drive_on<'scope>(
             // A panic while this thread reads a request of its own ends that too.
             let read_here = word_step || asks_first && until.is_none();
             let _ends = read_here.then(|| EndsWith(asking.clone()));
+            let mut picture_ids = Vec::new();
+            let mut repair_original = request.clone();
+            let mut resumed_repair = false;
+            let mut failed_picture_requests = Vec::new();
+            if first.is_some()
+                && let Some(repair) = kept_picture_repair.take()
+            {
+                request = repair.candidate;
+                picture_ids = repair.omitted;
+                repair_original = repair.original;
+                resumed_repair = true;
+                failed_picture_requests = repair.failed;
+            } else if !word_step {
+                kept_picture_repair = None;
+            }
             promised = first.as_ref().is_some_and(|first| first.promised);
             became = first.as_ref().map(Running::became);
             let heard = match (first, until) {
@@ -6731,6 +7072,14 @@ fn drive_on<'scope>(
                     if held && !opened_unasked {
                         first.let_go("first_request_let_go_read_news");
                     } else {
+                        if resumed_repair {
+                            kept_picture_repair = Some(PendingPictureRepair {
+                                original: repair_original,
+                                candidate: request.clone(),
+                                omitted: picture_ids,
+                                failed: failed_picture_requests,
+                            });
+                        }
                         kept = Some(first);
                     }
                     break None;
@@ -6741,26 +7090,89 @@ fn drive_on<'scope>(
             }
             hung = own.hung();
             let goes_on = beside || own.gave_way();
-            let stream = match sent {
-                Ok(stream) => stream,
+            let mut repair_running = None;
+            let sent = match sent {
                 // The older model gets the blocked request as it is or not at all.
-                Err(ModelError::InvalidRequest(why)) if !repaired && !request.is_handed_over() => {
+                Err(ModelError::InvalidRequest(why)) if !request.is_handed_over() => {
                     deps.telemetry.emit(
                         event(deps, cfg, "invalid_request_repaired", Level::Warn)
                             .attr("step", breaker.steps())
-                            .attr("error", why),
+                            .attr("error", why.as_str()),
                     );
-                    // Blocked next, it is this one the older model gets.
-                    request = request.repaired();
-                    repaired = true;
-                    continue;
+                    deps.cancel.refuse_pictures();
+                    if resumed_repair {
+                        failed_picture_requests.push(request.clone());
+                        picture_ids.clear();
+                    }
+                    let (last_sent, answer) = retry_invalid_request(
+                        &repair_original,
+                        deps.model,
+                        &why,
+                        &mut picture_ids,
+                        &failed_picture_requests,
+                        |candidate| {
+                            if let Some(fence) = dctx.ownership_fence {
+                                fence.verify_still_owner()?;
+                            }
+                            if deps.cancel.is_cancelled() || timed_out() {
+                                return Err(ModelError::Cancelled.into());
+                            }
+                            deps.cancel.beat();
+                            let heard = match until {
+                                Some(until) => Running::ask(
+                                    requests,
+                                    deps.model,
+                                    candidate,
+                                    deps.cancel.first_request(),
+                                    until,
+                                    !wrote,
+                                ),
+                                None => Heard::Answer(deps.model.complete(candidate, &asking)),
+                            };
+                            match heard {
+                                Heard::Answer(answer) => Ok(Some(answer?)),
+                                Heard::Silence(first) => {
+                                    first_word.beside.push(first.became());
+                                    repair_running = Some(first);
+                                    Ok(None)
+                                }
+                            }
+                        },
+                    );
+                    request = last_sent;
+                    answer
                 }
-                Err(error) if no_word_came(&error, goes_on) => break None,
-                Err(err @ ModelError::Refused(_)) => return Err(err.into()),
-                Err(ModelError::RefusedForNow {
+                other => other.map(Some).map_err(TurnError::from),
+            };
+            if let Some(mut first) = repair_running {
+                if held {
+                    first.let_go("first_request_let_go_read_news");
+                } else {
+                    kept_picture_repair = Some(PendingPictureRepair {
+                        original: repair_original,
+                        candidate: request.clone(),
+                        omitted: picture_ids,
+                        failed: failed_picture_requests,
+                    });
+                    kept = Some(first);
+                }
+                break None;
+            }
+            if took_in(&sent) {
+                dctx.refused_picture_ids.extend(picture_ids);
+            }
+            let stream = match sent {
+                Ok(Some(stream)) => stream,
+                Ok(None) => unreachable!("a silent repair keeps its running request"),
+                Err(TurnError::Model(error)) if no_word_came(&error, goes_on) => break None,
+                Err(err @ TurnError::Model(ModelError::Refused(_))) => return Err(err),
+                Err(TurnError::Model(ModelError::Cancelled)) if timed_out() => {
+                    return Ok(TurnOutcome::TimedOut { usage: *usage });
+                }
+                Err(TurnError::Model(ModelError::RefusedForNow {
                     category,
                     fallback: to,
-                }) => {
+                })) => {
                     take_over(deps, cfg, fallback, category, *to, before(cut_start))?;
                     if let Some(mut first) = kept.take() {
                         first.let_go("first_request_let_go_turn_handed_over");
@@ -6774,6 +7186,9 @@ fn drive_on<'scope>(
                     {
                         return Err(fence.lost_error());
                     }
+                    let TurnError::Model(err) = err else {
+                        return Err(err);
+                    };
                     after_a_stand_in(deps, cfg, fallback, &request, err, cut_start, before)?;
                     hand_over(&mut request, &system, fallback);
                     continue;
@@ -7383,6 +7798,7 @@ fn drive_on<'scope>(
             turn_start: dctx.turn_start,
             start: results.len(),
             results,
+            refused_picture_ids: &dctx.refused_picture_ids,
             forced: None,
             turn_clock: dctx.turn_clock.as_ref(),
             assistant_message: history.last(),
@@ -7409,6 +7825,9 @@ fn drive_on<'scope>(
             Step::OwnershipLost(_) => &[],
         };
         let sent = (cfg.waiting.as_ref()).is_some_and(|w| spoke_to(w, &calls, results));
+        if let Some(teller) = &cfg.on_backup {
+            teller.0.messages_sent(&calls, results);
+        }
         // With another call beside the word, what comes next builds on its result.
         kept = first.filter(|_| more && calls.len() == 1 && to_them(&calls[0]));
         if sent {
@@ -7654,14 +8073,19 @@ impl FirstWord {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod claim_owner_tests {
     use super::*;
 
     #[test]
     fn a_claim_belongs_to_the_process_that_made_it_and_not_to_a_later_one_with_its_number() {
-        let mut owner = std::process::Command::new("sleep")
-            .arg("60")
+        #[cfg(unix)]
+        let (program, args) = ("sleep", &["60"][..]);
+        #[cfg(windows)]
+        let (program, args) = ("ping", &["-n", "60", "127.0.0.1"][..]);
+        let mut owner = std::process::Command::new(program)
+            .args(args)
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let started = process_start(owner.id()).unwrap();
@@ -8092,6 +8516,10 @@ const NOT_RESTED: &str = "a call beside this one failed or waited for an approva
                           while they ran, so the turn goes on and you can read it. Call rest again \
                           to end it";
 
+/// Why a `rest` beside a message didn't end the turn: the message brought back something to read.
+const MORE_TO_READ: &str = "the result of the message you just sent has something you hadn't read, so \
+                            the turn goes on and you can read it. Call rest again to end it";
+
 /// Why a `rest` in answer to the request for a word didn't end a turn that has read news.
 const NO_WORD: &str = "this call sent nothing and didn't end the turn: you were only asked for a \
                        word, and what another of your sessions handed you is the next thing. If \
@@ -8214,6 +8642,21 @@ fn preflight(
 /// the turn was cancelled first.
 type Ran = (Option<ToolOutcome>, Duration);
 
+/// The fewest bytes of text a token is taken to hold when a tool asks how much fits. Budgets count 4.
+/// 2: Claude 2026-12-31, a dense 385 KB file took 139,000 tokens (2.8 each), and text that turns
+/// out longer than thought gets the chat cut; one file measured, the margin a guess.
+const DENSE_BYTES_PER_TOKEN: usize = 2;
+
+/// About how many bytes of output the step's next calls can add before the chat is cut, after its
+/// own `words` (the message that made the calls) and the `results` so far.
+fn room_bytes(deps: &TurnDeps, words: Option<&Message>, results: &[ContentBlock]) -> Option<usize> {
+    let room = deps.model.room_tokens()? * DENSE_BYTES_PER_TOKEN;
+    let words = words.map_or(0, |m| estimate_tokens(std::slice::from_ref(m)));
+    let results = estimate_tokens(&[Message::user(results.to_vec())]);
+    // An estimated token is 4 bytes.
+    Some(room.saturating_sub((words + results) * 4))
+}
+
 /// Runs a group's calls and returns one entry per member, in order: concurrently when more
 /// than one can run, otherwise on this thread. When an [`OwnershipFence`] is active, EVERY individual worker
 /// verifies ownership synchronously right BEFORE invoking `tools.execute_cancellable(...)`.
@@ -8221,11 +8664,13 @@ fn execute_group(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     group: &[Prepared],
+    room_bytes: Option<usize>,
     ownership_fence: Option<&OwnershipFence<'_>>,
 ) -> Result<Vec<Ran>, TurnError> {
     let tools = deps.tools;
     let cancel = deps.cancel;
     cancel.asked_by(cfg.trust);
+    let runnable = group.iter().filter(|m| m.action.is_ok()).count();
     let base = ToolContext {
         bundle_id: cfg.bundle_id.clone(),
         session_id: cfg.session_id.clone(),
@@ -8233,6 +8678,7 @@ fn execute_group(
         approved: false,
         subagent_depth: cfg.subagent_depth,
         action_key: None,
+        room_bytes: room_bytes.map(|room| room / runnable.max(1)),
     };
     let run = |member: &Prepared| -> Result<Ran, TurnError> {
         let began = Instant::now();
@@ -8276,7 +8722,6 @@ fn execute_group(
             }
         }
     };
-    let runnable = group.iter().filter(|m| m.action.is_ok()).count();
     if runnable < 2 {
         return group.iter().map(run).collect();
     }
@@ -8587,9 +9032,11 @@ struct CallBatch<'a> {
     calls: &'a [ToolCall],
     history: &'a [Message],
     turn_start: usize,
+    refused_picture_ids: &'a [String],
     start: usize,
     results: Vec<ContentBlock>,
-    forced: Option<(ToolCall, bool)>,
+    /// The call that was asked about, and whether it may run, or why not.
+    forced: Option<(ToolCall, Result<(), &'static str>)>,
     turn_clock: Option<&'a crate::TurnClock>,
     assistant_message: Option<&'a Message>,
     assistant_message_id: Option<&'a str>,
@@ -8631,6 +9078,7 @@ fn process_calls(
         calls,
         history,
         turn_start,
+        refused_picture_ids,
         start,
         mut results,
         mut forced,
@@ -8688,7 +9136,7 @@ fn process_calls(
         deps.cancel.wait_while_paused();
         // The daemon stops while the turn stands still. A wait since their yes is the newer word, and
         // their no still counts.
-        let denied = matches!(forced, Some((_, false)));
+        let denied = matches!(forced, Some((_, Err(_))));
         if deps.cancel.is_paused() && !deps.cancel.is_cancelled() && !denied {
             if forced.is_some() {
                 forced_disposition = Some(ApprovalDisposition::Cancelled);
@@ -8708,8 +9156,8 @@ fn process_calls(
             };
         }
         if deps.cancel.is_cancelled() {
-            if let Some((_, approved)) = forced.take() {
-                forced_disposition = Some(if approved {
+            if let Some((_, verdict)) = forced.take() {
+                forced_disposition = Some(if verdict.is_ok() {
                     ApprovalDisposition::Cancelled
                 } else {
                     ApprovalDisposition::Denied
@@ -8721,6 +9169,18 @@ fn process_calls(
                 forced_disposition,
             };
         }
+        // Hanging up a phone call says what `hang_up` holds and nothing else. A blank one is no
+        // hanging up: some models fill in every field.
+        let hangs_up = |call: &ToolCall| {
+            let last_words = call.input["hang_up"].as_str().unwrap_or_default();
+            !last_words.trim().is_empty() || call.input["hang_up_silently"] == true
+        };
+        // Before the rest runs, since one is recorded once a turn and a second would fail. And before
+        // the checks below, since they may write again while this waits.
+        let brought = is_rest(&calls[i])
+            && !hangs_up(&calls[i])
+            && matches!((&cfg.brings, &cfg.waiting), (Some(brings), Some(w))
+                if bring(brings.as_ref(), w, calls, &mut results, deps.cancel));
         // A send beside it may be the answer, and then only another send reaches the chat.
         let lost_words = |results: &[ContentBlock]| {
             let sent = |w: &Waiting| spoke_to(w, calls, results);
@@ -8738,12 +9198,6 @@ fn process_calls(
             skipped(calls, i, &mut results, &why);
             break;
         }
-        // Hanging up a phone call says what `hang_up` holds and nothing else. A blank one is no
-        // hanging up: some models fill in every field.
-        let hangs_up = |call: &ToolCall| {
-            let last_words = call.input["hang_up"].as_str().unwrap_or_default();
-            !last_words.trim().is_empty() || call.input["hang_up_silently"] == true
-        };
         if is_rest(&calls[i])
             && !hangs_up(&calls[i])
             && cut_off_call(&calls[i].input).is_none()
@@ -8756,15 +9210,18 @@ fn process_calls(
             skipped(calls, i, &mut results, NO_WORD);
             break;
         }
+        if brought {
+            skipped(calls, i, &mut results, MORE_TO_READ);
+            break;
+        }
         let mut group: Vec<Prepared> = Vec::new();
         let mut approval: Option<ToolCall> = None;
         let mut group_forced: Option<bool> = None;
-        if let Some((call, approved)) = forced.take() {
-            group_forced = Some(approved);
-            let action = if approved {
-                Ok(Cleared::Approved)
-            } else {
-                Err("denied by the approver".to_string())
+        if let Some((call, verdict)) = forced.take() {
+            group_forced = Some(verdict.is_ok());
+            let action = match verdict {
+                Ok(()) => Ok(Cleared::Approved),
+                Err(why) => Err(why.to_string()),
             };
             let desc = descriptors.iter().find(|d| d.name == call.name);
             group.push(Prepared {
@@ -8853,7 +9310,8 @@ fn process_calls(
                 forced_disposition,
             };
         }
-        let outcomes = match execute_group(deps, cfg, &group, ownership_fence) {
+        let room = room_bytes(deps, assistant_message, &results);
+        let outcomes = match execute_group(deps, cfg, &group, room, ownership_fence) {
             Ok(outcomes) => outcomes,
             Err(err) => {
                 return CallStep {
@@ -8999,6 +9457,7 @@ fn process_calls(
         if let Some(clock) = &mut cp.turn_clock {
             clock.approval_id = Some(cp.id.clone());
         }
+        cp.refused_picture_ids = refused_picture_ids.to_vec();
         cp.assistant_message_id = assistant_message_id
             .map(str::to_string)
             .or_else(|| assistant_message.and_then(|m| m.id.clone()));

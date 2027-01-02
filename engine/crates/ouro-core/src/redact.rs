@@ -101,6 +101,36 @@ impl SecretRedactor {
         }
     }
 
+    /// Values whose shape alone says they are keys, to be hidden for good. What only stands where a
+    /// key may stand ("bearer authentication", `?key=1`) has to look like one as well.
+    pub fn shaped_secrets(&self, input: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for pattern in &self.patterns {
+            for captures in pattern.re.captures_iter(input) {
+                let Some(whole) = captures.get(0) else {
+                    continue;
+                };
+                let start = if pattern.keep_prefix {
+                    captures.get(1).map_or(whole.start(), |prefix| prefix.end())
+                } else {
+                    whole.start()
+                };
+                let value = &input[start..whole.end()];
+                // 20: the shortest key the patterns above take without a prefix of its own.
+                let keylike = value.len() >= 20
+                    && value.contains(|c: char| c.is_ascii_digit())
+                    && value.contains(|c: char| c.is_ascii_alphabetic());
+                if matches!(pattern.class, "bearer" | "url-token") && !keylike {
+                    continue;
+                }
+                if !found.iter().any(|v| v == value) {
+                    found.push(value.to_string());
+                }
+            }
+        }
+        found
+    }
+
     /// Reject an entire identifier rather than storing a partly redacted one.
     pub fn contains_secret(&self, input: &str) -> bool {
         let Ok(values) = self.vault_values.read() else {

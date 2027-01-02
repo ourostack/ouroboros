@@ -130,6 +130,20 @@ fn what_another_computer_has_or_nobody_saved_is_left_alone() {
     assert!(said.contains("ouro connect telegram"), "{said}");
     new.untouched();
 
+    // One that stopped just now may come back with it. That only matters to who can set it up here.
+    let mut new = new;
+    new.copies = json!([{"name": "Old Mac", "here": false, "senses": [], "stopped": true,
+        "seen_s_ago": 5, "alive": false}]);
+    let (said, _) = new.bring(&[&TELEGRAM_BOT], &kept);
+    assert!(said.contains("can't hear its copies"), "{said}");
+    let (said, _) = new.bring(&[&TELEGRAM_BOT], &[]);
+    assert!(said.contains("vault doesn't have it yet"), "{said}");
+    assert!(!said.contains("can't be heard yet"), "{said}");
+    new.hears = false;
+    let (said, _) = new.bring(&[&TELEGRAM_BOT], &[]);
+    assert!(said.contains("can't be heard yet"), "{said}");
+    new.untouched();
+
     let here = Mac::new().alone();
     here.says.replace(vec![working()]);
     let (_, states) = here.bring(&[&TELEGRAM_BOT], &kept);

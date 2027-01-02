@@ -556,6 +556,17 @@ pub trait TurnRunner: Send + Sync {
     ) {
     }
 
+    /// A whole final reply was definitely refused, not merely unconfirmed or partly visible.
+    /// The key identifies the exact outbound, including after recovery.
+    fn reply_not_sent(&self, _key: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// A receipt confirms that this turn's streamed words were actually visible.
+    fn reply_visible(&self, _turn: &str, _bytes: usize) -> Result<(), String> {
+        Ok(())
+    }
+
     /// The host obtained a receipt after the sending turn had already ended.
     fn peer_delivered(
         &self,

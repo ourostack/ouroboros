@@ -292,7 +292,10 @@ jobs:
     timeout-minutes: &rust-timeout-minutes ${{ matrix.os == 'macos-latest' && 80 || 30 }}
     env: &rust-env
       RUSTFLAGS: "-C debuginfo=0"
-      SLICES: ${{ matrix.os == 'windows-latest' && 11 || matrix.os == 'ubuntu-latest' && 4 || 1 }}
+      SLICES: ${{ matrix.os == 'windows-latest' && 12 || matrix.os == 'ubuntu-latest' && 5 || 1 }}
+      # The slices up to this one share every test but those in the daemon's own test program, and the later ones share those.
+      # They hold three fifths of the time, and a slice with only them compiles far less (#6620).
+      REST: ${{ matrix.os == 'windows-latest' && 6 || matrix.os == 'ubuntu-latest' && 2 || 1 }}
       # Windows runs every ouro-sim scenario on 4 seeds, not 16: each SQLite commit flushes to
       # disk (`synchronous=FULL`), about 10 ms there, and the notice storm alone took 160 s at
       # 16 seeds (#2523). rust-v2-sim runs the 16-seed sweep (400 on main) on Linux.
@@ -312,16 +315,16 @@ jobs:
         # process is slow, they take longest. So several machines share a system's tests, each with a slice of them, and a new
         # test falls into one by itself. What isn't an ordinary test runs in slice 1, or on Windows in slices with time to spare, so
         # that none takes ten minutes (#6321, #6620). Macs are scarce, so one runs everything (#3074).
-        # SLICES above says how many each system has.
-        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        # SLICES above says how many each system has, and REST which tests each takes.
+        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         exclude:
-          - { os: ubuntu-latest, slice: 5 }
           - { os: ubuntu-latest, slice: 6 }
           - { os: ubuntu-latest, slice: 7 }
           - { os: ubuntu-latest, slice: 8 }
           - { os: ubuntu-latest, slice: 9 }
           - { os: ubuntu-latest, slice: 10 }
           - { os: ubuntu-latest, slice: 11 }
+          - { os: ubuntu-latest, slice: 12 }
           - { os: macos-latest, slice: 2 }
           - { os: macos-latest, slice: 3 }
           - { os: macos-latest, slice: 4 }
@@ -332,6 +335,7 @@ jobs:
           - { os: macos-latest, slice: 9 }
           - { os: macos-latest, slice: 10 }
           - { os: macos-latest, slice: 11 }
+          - { os: macos-latest, slice: 12 }
     steps: &rust-steps
       - &checkout
         name: Checkout
@@ -409,14 +413,15 @@ jobs:
           test -n "$flags"
           echo "LIBSQLITE3_FLAGS=$flags -DSQLITE_NO_SYNC" >> "$GITHUB_ENV"
 
-      # Windows's slice 1 came close to ten minutes, so slices with time to spare run this and the database opening below (#6620).
+      # On Windows, slices with time to spare run this and the database opening below (#6620).
       - name: Format
         if: steps.mine.outputs.engine != 'false' && matrix.slice == (matrix.os == 'windows-latest' && 8 || 1)
         run: cargo fmt --all --check
 
-      # Windows's runs on Linux, below.
+      # Linux's and Windows's run in a job of their own, below. The one that saves Linux's cache runs it too: cargo-off-host.yml
+      # reads what it compiles from there.
       - name: Clippy
-        if: steps.mine.outputs.engine != 'false' && matrix.os != 'windows-latest' && matrix.slice == 1
+        if: steps.mine.outputs.engine != 'false' && matrix.slice == 1 && (matrix.os == 'macos-latest' || github.ref == 'refs/heads/main' && matrix.os == 'ubuntu-latest' && steps.cargo.outputs.cache-hit != 'true')
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       # Most of the daemon's tests wait for a clock or another process, so a Mac's 3 processors sat idle at the
@@ -447,7 +452,7 @@ jobs:
       # With the whole workspace, as below, so that the tests there use what this compiles. For these packages alone, cargo compiles
       # them and much of what they use again, for over a minute.
       - name: Run the default-trust shell in a disposable AppContainer
-        if: steps.mine.outputs.engine != 'false' && matrix.os == 'windows-latest' && matrix.slice == 2
+        if: steps.mine.outputs.engine != 'false' && matrix.os == 'windows-latest' && matrix.slice == 1
         run: cargo nextest run --workspace --locked --no-fail-fast --no-output-indent -j 1 --run-ignored only -E "(package(ouro-sandbox) | package(ouro-hands) | package(ouro-cli)) & test(windows_shell)"
 
       # Most of these tests wait for a clock, a retry or another process. At one per processor, the
@@ -461,13 +466,22 @@ jobs:
         # test's name (`hash`), which keeps each in its job, all failures are shown, and none is indented, as cargo prints them.
         # On Windows 8 at once was as quick as 16: Ouroboros 12-31, #5909, one run of all the tests at each; measured.
         # At 16, 18 of 35 queue builds failed there on tests that wait for a clock, and at 4, 1 of 36: Slugger 12-31, #4627; measured.
-        run: >-
-          cargo nextest run --workspace --locked --partition "hash:${{ matrix.slice }}/$SLICES"
-          --test-threads ${{ matrix.os == 'ubuntu-latest' && 16 || env.RUST_TEST_THREADS || 8 }} --no-fail-fast --no-output-indent
+        # With `--workspace` both kinds of slice use the same compiled dependencies. Each test is in the daemon's program or isn't,
+        # so none falls between them.
+        env:
+          SLICE: ${{ matrix.slice }}
+          THREADS: ${{ matrix.os == 'ubuntu-latest' && 16 || env.RUST_TEST_THREADS || 8 }}
+        run: |
+          if [ "$SLICE" -le "$REST" ]; then
+            tests=(-E 'not binary_id(=ouro-daemon::ouro-daemon)' --partition "hash:$SLICE/$REST")
+          else
+            tests=(--test ouro-daemon -E 'binary_id(=ouro-daemon::ouro-daemon)' --partition "hash:$((SLICE - REST))/$((SLICES - REST))")
+          fi
+          cargo nextest run --workspace --locked "${tests[@]}" --test-threads "$THREADS" --no-fail-fast --no-output-indent
 
       # cargo-nextest leaves these out.
       - name: Test the examples in the documentation
-        if: steps.mine.outputs.engine != 'false' && (matrix.os == 'ubuntu-latest' && matrix.slice == 1 || matrix.os == 'windows-latest' && matrix.slice == 2)
+        if: steps.mine.outputs.engine != 'false' && matrix.os != 'macos-latest' && matrix.slice == 1
         run: cargo test --workspace --doc --locked
 
       - name: Test on a Mac
@@ -477,7 +491,7 @@ jobs:
       # In the jobs that run this step, only this disposable-database regression uses SQLite's no-sync file layer.
       # A separate target keeps its SQLite object out of ordinary and release builds.
       - name: Concurrent database opening with native locks and no disk syncs
-        if: steps.mine.outputs.engine != 'false' && matrix.slice == (matrix.os == 'windows-latest' && 7 || 1)
+        if: steps.mine.outputs.engine != 'false' && matrix.slice == (matrix.os == 'windows-latest' && 4 || 1)
         shell: bash
         run: >-
           cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"'
@@ -498,35 +512,17 @@ jobs:
         if: steps.mine.outputs.engine != 'false' && matrix.os == 'macos-latest'
         run: cargo test -p ouro-vault --locked -- --ignored
 
-      # Alone, so no other crate turns ouro-core's machine-id on: an app that has its own SQLite can use both.
-      - name: The turn loop and the model clients build without SQLite
-        if: steps.mine.outputs.engine != 'false' && matrix.os == 'ubuntu-latest' && matrix.slice == 1
-        run: |
-          cargo check --locked -p ouro-providers
-          cargo tree --locked -p ouro-providers -e normal > "$RUNNER_TEMP/tree.txt"
-          if grep -E 'rusqlite|libsqlite3-sys' "$RUNNER_TEMP/tree.txt"; then exit 1; fi
-
-      - name: Check which change notes a release carries
-        if: steps.mine.outputs.engine != 'false' && matrix.os == 'ubuntu-latest' && matrix.slice == 1
-        run: python3 tools/test_release_changes.py
-
-      - name: Acyclic layer & public lockfile check
-        if: steps.mine.outputs.engine != 'false' && matrix.os == 'ubuntu-latest' && matrix.slice == 1
-        run: |
-          cargo metadata --locked --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json"
-          python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
-          test -z "$(grep -E '^source =' Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)"
-
-      # The slice that opens databases at once, above, or that test's own target folder would be missing from the cache.
+      # The slice that opens databases at once, above, or that test's own target folder would be missing from the cache. And one that
+      # compiles every test, or what only some of them use would be.
       - name: Leave out of the cache what no run can use
-        if: steps.mine.outputs.engine != 'false' && github.ref == 'refs/heads/main' && matrix.slice == (matrix.os == 'windows-latest' && 7 || 1) && steps.cargo.outputs.cache-hit != 'true'
+        if: steps.mine.outputs.engine != 'false' && github.ref == 'refs/heads/main' && matrix.slice == (matrix.os == 'windows-latest' && 4 || 1) && steps.cargo.outputs.cache-hit != 'true'
         shell: bash # a Mac has only python3
         run: $(command -v python3 || command -v python) tools/trim_cargo_cache.py
 
       # The repository's caches share 10 GB. When every pull request and queue build saved its own, they pushed out
       # main's within minutes, and only main's can be read by all of them (#3074).
       - name: Save main's cargo cache
-        if: steps.mine.outputs.engine != 'false' && github.ref == 'refs/heads/main' && matrix.slice == (matrix.os == 'windows-latest' && 7 || 1) && steps.cargo.outputs.cache-hit != 'true'
+        if: steps.mine.outputs.engine != 'false' && github.ref == 'refs/heads/main' && matrix.slice == (matrix.os == 'windows-latest' && 4 || 1) && steps.cargo.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -567,6 +563,10 @@ jobs:
         if: steps.mine.outputs.engine != 'false'
         run: python3 tools/test_trim_cargo_cache.py
 
+      - name: Check what runs new and edited tests many times
+        if: steps.mine.outputs.engine != 'false'
+        run: python3 tools/test_repeat_tests.py
+
       - name: Check a local install and a running daemon across builds
         if: steps.mine.outputs.engine != 'false'
         run: python3 -u tools/test_v2_install.py -v
@@ -580,34 +580,47 @@ jobs:
     steps: *install-steps
 
   # Pull requests get no Mac, so code that only a Mac compiles was first built in the merge queue, where a mistake in it failed
-  # every build behind it too (#5657). Linux can check that code: only linking and running it need a Mac. The queue has its Macs.
+  # every build behind it too (#5657). Linux can check that code: only linking and running it need a Mac. The queue checks it here
+  # as well: on its Macs, Clippy took over a minute of a piece that came close to ten minutes (#6323).
   mac-code:
     name: rust (compiles for a Mac)
     needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.engine == 'true'
-    runs-on: ubuntu-latest
+    if: needs.changes.outputs.engine == 'true' && needs.changes.outputs.at_once != 'true'
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     # arimendelow, 2026-12-31: the uncached proof took 78 seconds; 15 minutes leaves toolchain/network headroom (provisional).
     timeout-minutes: 15
-    env:
+    env: &mac-code-env
       RUSTFLAGS: "-C debuginfo=0"
       SDKROOT: /
       CC_aarch64_apple_darwin: ${{ github.workspace }}/engine/tools/no-c-compiler.sh
       CXX_aarch64_apple_darwin: ${{ github.workspace }}/engine/tools/no-c-compiler.sh
       AR_aarch64_apple_darwin: ${{ github.workspace }}/engine/tools/no-c-compiler.sh
-    steps:
+    steps: &mac-code-steps
       - *checkout
       - *checkout-again
+      - *mine
 
       - name: Install pinned toolchain
+        if: steps.mine.outputs.engine != 'false'
         run: (rustup show active-toolchain || rustup toolchain install) && rustup target add aarch64-apple-darwin
 
       - name: Clippy for a Mac
+        if: steps.mine.outputs.engine != 'false'
         run: cargo clippy --workspace --all-targets --locked --target aarch64-apple-darwin -- -D warnings
 
-  # Clippy never links or runs the code, so Linux can read what only Windows compiles too. On Windows it took over a minute of
-  # the slice whose tests it shared a machine with, which came close to ten minutes (#6620).
+  mac-code-at-once:
+    name: rust (compiles for a Mac, at once)
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env: *mac-code-env
+    steps: *mac-code-steps
+
+  # Clippy never links or runs the code, so Linux can read what only Windows compiles too. On each system it took about a minute of
+  # the slice whose tests it shared a machine with, which came to ten minutes (#6620). The short checks that need no test
+  # program are here for the same reason.
   windows-clippy:
-    name: rust (Clippy for Windows)
+    name: rust (Clippy for Linux and Windows)
     needs: changes
     if: needs.changes.outputs.engine == 'true' && needs.changes.outputs.at_once != 'true'
     runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
@@ -631,8 +644,31 @@ jobs:
         if: steps.mine.outputs.engine != 'false'
         run: cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
 
+      - name: Clippy for Linux
+        if: steps.mine.outputs.engine != 'false'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Alone, so no other crate turns ouro-core's machine-id on: an app that has its own SQLite can use both.
+      - name: The turn loop and the model clients build without SQLite
+        if: steps.mine.outputs.engine != 'false'
+        run: |
+          cargo check --locked -p ouro-providers
+          cargo tree --locked -p ouro-providers -e normal > "$RUNNER_TEMP/tree.txt"
+          if grep -E 'rusqlite|libsqlite3-sys' "$RUNNER_TEMP/tree.txt"; then exit 1; fi
+
+      - name: Check which change notes a release carries
+        if: steps.mine.outputs.engine != 'false'
+        run: python3 tools/test_release_changes.py
+
+      - name: Acyclic layer & public lockfile check
+        if: steps.mine.outputs.engine != 'false'
+        run: |
+          cargo metadata --locked --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json"
+          python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
+          test -z "$(grep -E '^source =' Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)"
+
   windows-clippy-at-once:
-    name: rust (Clippy for Windows, at once)
+    name: rust (Clippy for Linux and Windows, at once)
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -721,14 +757,14 @@ jobs:
   # test. It takes a machine only to fail. `always()`, because without it one cancelled or failed job would skip this one too.
   failed:
     name: rust-v2 failed
-    needs: [changes, rust, mac-code, windows-clippy, install, audit, rust-at-once, windows-clippy-at-once, install-at-once, audit-at-once]
+    needs: [changes, rust, mac-code, windows-clippy, install, audit, rust-at-once, mac-code-at-once, windows-clippy-at-once, install-at-once, audit-at-once]
     if: >-
       always() && github.event_name != 'pull_request' &&
       !(needs.changes.result == 'success' && (needs.changes.outputs.engine == 'false' ||
       needs.changes.outputs.at_once == 'true' && needs['rust-at-once'].result == 'success' &&
-      needs['windows-clippy-at-once'].result == 'success' && needs['install-at-once'].result == 'success' && needs['audit-at-once'].result == 'success' ||
+      needs['mac-code-at-once'].result == 'success' && needs['windows-clippy-at-once'].result == 'success' && needs['install-at-once'].result == 'success' && needs['audit-at-once'].result == 'success' ||
       needs.changes.outputs.at_once != 'true' && needs.changes.outputs.engine == 'true' && needs.rust.result == 'success' &&
-      (needs['mac-code'].result == 'success' || needs['mac-code'].result == 'skipped') &&
+      needs['mac-code'].result == 'success' &&
       needs['windows-clippy'].result == 'success' && needs.install.result == 'success' && needs.audit.result == 'success'))
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 3
@@ -739,9 +775,9 @@ jobs:
       - name: Say what didn't pass
         env:
           RESULTS: changes=${{ needs.changes.result }} engine=${{ needs.changes.outputs.engine }} rust=${{ needs.rust.result }} mac-code=${{ needs['mac-code'].result }} windows-clippy=${{ needs['windows-clippy'].result }} install=${{ needs.install.result }} audit=${{ needs.audit.result }}
-          AT_ONCE: at_once=${{ needs.changes.outputs.at_once }} rust=${{ needs['rust-at-once'].result }} windows-clippy=${{ needs['windows-clippy-at-once'].result }} install=${{ needs['install-at-once'].result }} audit=${{ needs['audit-at-once'].result }}
+          AT_ONCE: at_once=${{ needs.changes.outputs.at_once }} rust=${{ needs['rust-at-once'].result }} mac-code=${{ needs['mac-code-at-once'].result }} windows-clippy=${{ needs['windows-clippy-at-once'].result }} install=${{ needs['install-at-once'].result }} audit=${{ needs['audit-at-once'].result }}
         run: |
-          echo "::error::rust-v2 needs changes, and then rust, code for a Mac (which may be skipped outside pull requests), Clippy for Windows, install and audit, to succeed: $RESULTS. With at_once=true, the jobs that started at once count instead: $AT_ONCE"
+          echo "::error::rust-v2 needs changes, and then rust, code for a Mac, Clippy for Windows, install and audit, to succeed: $RESULTS. With at_once=true, the jobs that started at once count instead: $AT_ONCE"
           exit 1
 
   # The queue's side of it, on one machine that it asks for while the tests wait for theirs, so nothing waits for a machine once

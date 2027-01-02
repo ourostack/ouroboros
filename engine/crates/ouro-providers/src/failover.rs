@@ -353,9 +353,22 @@ impl Iterator for FailoverStream {
                     self.done = true;
                     return None;
                 }
-                Some(Ok(event)) => {
-                    match &event {
-                        ModelEvent::TextDelta(t) => self.emitted_text.push_str(t),
+                Some(Ok(mut event)) => {
+                    match &mut event {
+                        ModelEvent::Usage(usage) => usage.by_another |= self.index > 0,
+                        ModelEvent::TextDelta(t) => {
+                            if !t.is_empty()
+                                && !self.out.is_empty()
+                                && self.emitted_text.len() == self.wrote_from
+                                && self.original_request.fallback.is_none()
+                                && let Some(teller) = &self.original_request.on_backup
+                            {
+                                teller.0.text_started(
+                                    self.emitted_text[..self.wrote_from].trim_start().len(),
+                                );
+                            }
+                            self.emitted_text.push_str(t);
+                        }
                         ModelEvent::Block(ContentBlock::ToolUse { name, .. }) => {
                             self.emitted_tool_use = true;
                             self.did_something |= name != "rest";
