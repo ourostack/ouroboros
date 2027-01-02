@@ -1430,6 +1430,9 @@ fn nobody_unproven_is_read_by_a_running_turn() {
     (rig.host)
         .put_in_chat("chat", &asked, from, None, "job:1:1", "wait: news")
         .unwrap();
+    // The chat has it, so a fault in a later try of it never reads as "send it again".
+    let why = (rig.host).unsent("chat", "job:1:1", "could not record it", "busy");
+    assert!(why.contains("may have gone out"), "{why}");
     gate.wait_reached(1);
     for (sender, key) in [(PIP, "p-1"), (EMAIL, "k-1")] {
         client

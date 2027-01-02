@@ -273,6 +273,12 @@ fn a_hand_off_joins_the_running_turn_and_goes_out_in_its_one_reply() {
     assert_eq!(relay(&chat.rig, LINK, "h2"), Relayed::Handed);
     // Handing the same item over again does nothing new.
     assert_eq!(relay(&chat.rig, LINK, "h2"), Relayed::AlreadyHanded);
+    // Handed over and not yet sent: a fault now never reads as "send it again".
+    let why = chat
+        .rig
+        .host
+        .unsent("chat", "h2", "could not save the call", "busy");
+    assert!(why.contains("may have gone out"), "{why}");
     let rig = chat.rig.clone();
     let words = handed(LINK, "h2").framed();
     assert_eq!(chat.end(), [format!("covering: {words}")]);

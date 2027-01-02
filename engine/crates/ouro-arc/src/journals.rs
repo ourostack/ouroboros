@@ -1571,6 +1571,18 @@ impl ArcStore {
         self.transaction(|tx| load_turn(tx, inbound_key))
     }
 
+    /// Whether a message with this key was ever journaled here. It only reads, so a busy database
+    /// doesn't hold it up; [`Self::turn_attempt`] waits for a writer under way.
+    pub fn has_turn(&self, inbound_key: &str) -> Result<bool> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM turn_attempts WHERE inbound_key = ?1)",
+                [inbound_key],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// A single A2A sender's turn snapshot, without reading its text, error or other chats.
     pub fn a2a_turn_status(
         &self,
