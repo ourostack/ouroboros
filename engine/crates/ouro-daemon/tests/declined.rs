@@ -19,6 +19,7 @@ use std::time::Duration;
 
 const USUAL: &str = "claude-opus-5.6";
 const STAND_IN: &str = "claude-opus-5.5";
+const NEXT: &str = "claude-opus-5";
 const WORD: &str = "marble";
 const CHAT: &str = "cli:garden";
 /// What the stand-in writes, by how many summaries have failed.
@@ -34,6 +35,10 @@ struct Models {
     picks: Mutex<Value>,
     /// What it says in place of a summary.
     instead: Mutex<Option<Result<String, ModelError>>>,
+    /// Who is asked after the stand-in, in order.
+    then: Mutex<Vec<String>>,
+    /// The stand-ins that won't take what is asked behind the chat, each with its error.
+    unwilling: Mutex<Vec<(&'static str, ModelError)>>,
     /// What its next summaries wait for, one each.
     held: Mutex<VecDeque<Receiver<()>>>,
     /// Whether the usual model stops on the word.
@@ -83,6 +88,35 @@ fn words(request: &ModelRequest) -> String {
     serde_json::to_string(&request.messages).unwrap()
 }
 
+impl Models {
+    /// Names the next one in the list when a stand-in declines, as a provider does.
+    fn takes(&self, request: &ModelRequest) -> Result<(), ModelError> {
+        let asked = request.asked_model();
+        let unwilling = self.unwilling.lock().unwrap();
+        let Some((_, error)) = unwilling.iter().find(|(model, _)| *model == asked) else {
+            return Ok(());
+        };
+        let mut fallback = request.fallback.clone().unwrap();
+        let ModelError::Refused(why) = error else {
+            return Err(error.clone());
+        };
+        if fallback.then.is_empty() {
+            return Err(error.clone());
+        }
+        fallback.tried.push(TriedModel {
+            model: asked.into(),
+            outcome: why.to_string(),
+            said: None,
+        });
+        fallback.to = fallback.then.remove(0);
+        fallback.answered = false;
+        Err(ModelError::RefusedForNow {
+            category: "cyber".into(),
+            fallback: Box::new(fallback),
+        })
+    }
+}
+
 impl ModelExecutor for Models {
     fn complete(
         &self,
@@ -91,6 +125,9 @@ impl ModelExecutor for Models {
     ) -> Result<ModelStream, ModelError> {
         self.seen.lock().unwrap().push(request.clone());
         cancel.dispatch_model(request.asked_model(), None, None);
+        if !is_of_the_chat(request) {
+            self.takes(request)?;
+        }
         if asks_to_pick(request) {
             return says(&self.picks.lock().unwrap().to_string());
         }
@@ -117,7 +154,7 @@ impl ModelExecutor for Models {
                         outcome: "cyber".into(),
                         said: None,
                     }],
-                    then: Vec::new(),
+                    then: self.then.lock().unwrap().clone(),
                 }),
             });
         }
@@ -182,6 +219,8 @@ impl World {
             models: Arc::new(Models {
                 picks: Mutex::new(json!({"first": 2, "last": 3})),
                 instead: Mutex::new(None),
+                then: Mutex::default(),
+                unwilling: Mutex::default(),
                 held: Mutex::default(),
                 strict: Mutex::new(false),
                 always_stops: Mutex::new(false),
@@ -198,6 +237,37 @@ impl World {
         let model = Arc::clone(&self.models) as Arc<dyn ModelExecutor>;
         let report = self.daemon.run_turn_arc(&req, model).unwrap();
         (req, report)
+    }
+
+    /// Saves the chat without who stood in for its last `steps` that a stand-in wrote.
+    fn forgets_who_stood_in(&self, steps: usize) {
+        let arc = self.daemon.arc_store().unwrap();
+        let kept = arc.session_history_blob_with_generation(CHAT).unwrap();
+        let kept = kept.unwrap();
+        let mut chat: Value = serde_json::from_str(&kept.body).unwrap();
+        let messages = chat.as_array_mut().unwrap().iter_mut().rev();
+        let stood_in = messages.filter_map(|m| m.as_object_mut().unwrap().remove("stand_in"));
+        assert_eq!(stood_in.take(steps).count(), steps);
+        arc.put_session_history_blob_cas(CHAT, &chat.to_string(), kept.generation)
+            .unwrap();
+    }
+
+    /// Lets the call that `waits` go ahead, and the turn with it.
+    fn says_yes(&self, req: &TurnRequest, waits: &TurnReport) -> TurnReport {
+        let approval = waits.approval.as_ref().unwrap();
+        let answer = ouro_core::policy::ApprovalAnswer {
+            checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+            digest: approval["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let model = Arc::clone(&self.models) as Arc<dyn ModelExecutor>;
+        let done = self
+            .daemon
+            .resume_with_cancel_arc(req, &answer, model, CancelToken::new())
+            .unwrap();
+        assert_eq!(done.status, "completed");
+        done
     }
 
     fn turn_at(&self, trust: Trust, key: &str, text: &str) -> TurnReport {
@@ -433,7 +503,7 @@ fn each_summary_that_fails_has_less_detail_and_after_three_the_turn_is_left_out(
     let note = &w.notes()[0];
     for part in [
         "2 messages of this chat are left out here",
-        "3 summaries in their place failed",
+        "3 tries at a summary in their place failed",
         "Claude Opus 5.5",
         "`since` k13 and `until` k14",
     ] {
@@ -562,31 +632,146 @@ fn a_summary_that_cannot_be_written_is_a_failed_try() {
 }
 
 #[test]
-fn earlier_declined_turns_get_a_summary_where_the_records_tell() {
+fn the_next_model_writes_the_summary_when_the_stand_in_will_not() {
+    for error in [
+        ModelError::Refused("cyber".into()),
+        ModelError::ContextOverflow("too long".into()),
+    ] {
+        let w = World::new();
+        *w.models.then.lock().unwrap() = vec![NEXT.into()];
+        *w.models.unwilling.lock().unwrap() = vec![(STAND_IN, error)];
+        *w.models.strict.lock().unwrap() = true;
+        w.turn("k1", &format!("Is {WORD} right for the path?"));
+        assert_eq!(w.tries(0, 1), ["turn 1 summary 2"]);
+        assert_eq!(w.parts()[0]["failed"], 0);
+
+        let asked = w.summaries();
+        let models: Vec<_> = asked.iter().map(ModelRequest::asked_model).collect();
+        assert_eq!(models, [STAND_IN, NEXT]);
+        assert_eq!(words(&asked[0]), words(&asked[1]), "the same question");
+        assert_eq!(asked[0].system, asked[1].system);
+
+        w.turn("k2", "And after that?");
+        assert!(w.last_request().fallback.is_none());
+        let note = &w.notes()[0];
+        assert!(note.contains("Claude Opus 5 wrote it"), "{note}");
+    }
+}
+
+#[test]
+fn a_summary_that_every_model_declines_is_one_failed_try_each_time() {
     let w = World::new();
-    w.turn("k1", "Row 1 is weeded.");
+    *w.models.then.lock().unwrap() = vec![NEXT.into()];
+    *w.models.unwilling.lock().unwrap() = [STAND_IN, NEXT]
+        .map(|m| (m, ModelError::Refused("cyber".into())))
+        .into();
     w.stops(true);
-    *w.models.instead.lock().unwrap() = Some(Ok("not now".into()));
-    w.turn("k2", "Question k2");
-    w.tries(0, 1);
-    w.turn("k3", "Question k3");
-    w.tries(1, 2);
-    // As a chat is that was declined before this was kept.
+    for n in 0..3 {
+        w.turn(&format!("k{}", n + 1), "And now?");
+        let tries = w.tries(n, n + 1 + n / 2);
+        assert!(
+            tries.contains(&format!("turn {} refused 2", n + 1)),
+            "{tries:?}"
+        );
+    }
+    let of_first = (w.summaries().iter())
+        .filter(|r| asks_for(r) == Some(2))
+        .map(|r| r.asked_model().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(of_first, [STAND_IN, NEXT], "each once");
+    assert!(w.tries(2, 4).contains(&"turn 3 left_out 2".to_string()));
+    w.turn("k4", "And now?");
+    assert!(w.notes()[0].contains("left out here"), "{:?}", w.notes());
+}
+
+#[test]
+fn the_next_model_picks_the_stretch_when_the_stand_in_will_not() {
+    let w = World::new();
+    w.chat();
+    *w.models.then.lock().unwrap() = vec![NEXT.into()];
+    *w.models.unwilling.lock().unwrap() = vec![(STAND_IN, ModelError::Refused("cyber".into()))];
+    for n in 0..5 {
+        w.turn(&format!("k{}", 13 + n), "What is left to do?");
+        w.tries(n, n + 1);
+    }
+    assert!(w.tries(4, 5).contains(&"stretch 1 summary 4".to_string()));
+    let picks = w.requests(asks_to_pick);
+    let models: Vec<_> = picks.iter().map(ModelRequest::asked_model).collect();
+    assert_eq!(models, [STAND_IN, NEXT]);
+    assert_eq!(words(&picks[0]), words(&picks[1]), "the same question");
+    // Each is told who it is, and only what was true of the turn itself.
+    for (pick, own) in picks
+        .iter()
+        .zip(["You are Claude Opus 5.5,", "You are Claude Opus 5,"])
+    {
+        let system: Vec<_> = pick.system.iter().map(|b| b.text.as_str()).collect();
+        let system = system.join("\n");
+        assert_eq!(system.matches("You are Claude").count(), 1, "{system}");
+        assert!(system.contains(own), "{system}");
+        assert!(!system.contains("Claude Opus 5.5: "), "{system}");
+    }
+}
+
+#[test]
+fn a_turn_the_usual_model_finished_was_not_declined() {
+    let mut w = World::new();
+    w.daemon = w.daemon.with_tools(Box::new(Pays));
+    *w.models.strict.lock().unwrap() = true;
+    let text = format!("Pay for the {WORD}. CALL wire_money {{}}");
+    let (req, waits) = w.asks(Trust::Family, "k1", &text);
+    w.says_yes(&req, &waits);
+    until_some("the summary is written", || {
+        (!w.parts()[0]["note"].is_null()).then_some(())
+    });
+    // As when the agent's settings changed while it waited, and only its first step is a stand-in's.
+    w.forgets_who_stood_in(1);
     let arc = w.daemon.arc_store().unwrap();
     let kept = arc.list("declined_parts").unwrap().remove(0);
     arc.delete_record("declined_parts", &kept.id, kept.generation)
         .unwrap();
-    *w.models.instead.lock().unwrap() = None;
-    w.turn("k4", "Question k4");
-    assert_eq!(w.tries(2, 3), ["turn 1 summary 2"; 3]);
-    w.stops(false);
-    w.turn("k5", "And now?");
-    assert_eq!(w.notes().len(), 3);
-    let sent = words(&w.last_request());
-    assert!(
-        sent.contains("Row 1") && !sent.contains("Question"),
-        "{sent}"
-    );
+    w.stops(true);
+    w.turn("k2", "And after that?");
+    assert_eq!(w.tries(1, 1), ["turn 1 summary 2"], "only of k2");
+}
+
+#[test]
+fn earlier_declined_turns_get_a_summary_where_the_chat_or_the_records_tell() {
+    for the_chat_tells in [true, false] {
+        let w = World::new();
+        w.turn("k1", "Row 1 is weeded.");
+        w.stops(true);
+        *w.models.instead.lock().unwrap() = Some(Ok("not now".into()));
+        w.turn("k2", "Question k2");
+        w.tries(0, 1);
+        w.turn("k3", "Question k3");
+        w.tries(1, 2);
+        // As a chat is that was declined before this was kept.
+        let arc = w.daemon.arc_store().unwrap();
+        let forget = |kind: &str| {
+            for kept in arc.list(kind).unwrap() {
+                arc.delete_record(kind, &kept.id, kept.generation).unwrap();
+            }
+        };
+        forget("declined_parts");
+        let blocks = if the_chat_tells {
+            forget("model_blocks");
+            0
+        } else {
+            w.forgets_who_stood_in(2);
+            2
+        };
+        *w.models.instead.lock().unwrap() = None;
+        w.turn("k4", "Question k4");
+        assert_eq!(w.tries(blocks, 3), ["turn 1 summary 2"; 3]);
+        w.stops(false);
+        w.turn("k5", "And now?");
+        assert_eq!(w.notes().len(), 3);
+        let sent = words(&w.last_request());
+        assert!(
+            sent.contains("Row 1") && !sent.contains("Question"),
+            "{sent}"
+        );
+    }
 }
 
 #[test]
@@ -677,19 +862,7 @@ fn a_declined_turn_that_waited_for_a_yes_gets_a_summary_too() {
     let text = format!("Pay for the {WORD}. CALL wire_money {{}}");
     let (req, waits) = w.asks(Trust::Family, "k1", &text);
     assert_eq!(waits.status, "awaiting_approval");
-    let approval = waits.approval.unwrap();
-    let answer = ouro_core::policy::ApprovalAnswer {
-        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
-        digest: approval["digest"].as_str().unwrap().into(),
-        approved: true,
-        actor_trust: Trust::Family,
-    };
-    let model = Arc::clone(&w.models) as Arc<dyn ModelExecutor>;
-    let done = w
-        .daemon
-        .resume_with_cancel_arc(&req, &answer, model, CancelToken::new())
-        .unwrap();
-    assert_eq!(done.status, "completed");
+    w.says_yes(&req, &waits);
     until_some("the summary is written", || {
         (!w.parts()[0]["note"].is_null()).then_some(())
     });

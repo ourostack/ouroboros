@@ -7760,7 +7760,7 @@ fn take_over(
     before: String,
 ) -> Result<(), TurnError> {
     // Each model is asked once, so this ends.
-    if (fallback.as_ref()).is_some_and(|(last, _)| to.tried.len() <= last.tried.len()) {
+    if (fallback.as_ref()).is_some_and(|(last, _)| !to.comes_after(last)) {
         return Err(ModelError::Refused(category.into()).into());
     }
     let now = event(deps, cfg, "refusal_fallback", Level::Warn);

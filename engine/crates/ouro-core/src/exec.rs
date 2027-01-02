@@ -2648,6 +2648,22 @@ impl ModelFallback {
         (tried, Some(self))
     }
 
+    /// Whether this names who is asked after `last`. Each model is asked once, so asking ends.
+    pub fn comes_after(&self, last: &Self) -> bool {
+        self.tried.len() > last.tried.len()
+    }
+
+    /// Who is asked after `to` gave `error`, if anyone is.
+    pub fn after(self, error: ModelError) -> Option<Self> {
+        match error {
+            ModelError::RefusedForNow { fallback, .. } => {
+                fallback.comes_after(&self).then_some(*fallback)
+            }
+            error if error.passes_over_a_stand_in() => self.passed_over().1,
+            _ => None,
+        }
+    }
+
     /// What whoever reads the answer is told, so that no model speaks for another in silence. When
     /// one gave its own reason, so is what each of them answered: one yes isn't everyone's.
     pub fn label(&self) -> String {
@@ -2674,6 +2690,12 @@ impl ModelFallback {
         same(&self.from, model) && !never.iter().any(|never| same(never, &self.to))
     }
 
+    /// Who a model that stands in is told it is: all of [`Self::note`] that is only for that model.
+    pub fn who(&self) -> String {
+        let (to, from) = (model_name(&self.to), model_name(&self.from));
+        format!("You are {to}, standing in for {from}")
+    }
+
     /// What the model that stands in is told, with what the turn said and did `before` it.
     pub fn note(&self, before: &str) -> String {
         let before = match before {
@@ -2684,12 +2706,11 @@ impl ModelFallback {
             .map(TriedModel::describe_with_notice)
             .collect();
         format!(
-            "[harness: who is answering] You are {to}, standing in for {from}, this agent's usual model, until this turn ends. \
+            "[harness: who is answering] {who}, this agent's usual model, until this turn ends. \
              What happened: the model provider's safety check stopped this turn. Tried so far: {tried}. The request reached you as it was. \
              Whoever reads your answer gets a line with it that says who answered and why, so leave that out. \
              {before} Judge the request yourself, as you would any other.",
-            to = model_name(&self.to),
-            from = model_name(&self.from),
+            who = self.who(),
             tried = tried.join("; "),
         )
     }

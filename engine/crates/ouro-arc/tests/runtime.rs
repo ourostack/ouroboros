@@ -4397,3 +4397,46 @@ fn a_message_that_joined_a_turn_shares_whether_its_answer_went_out() {
     store.mark_wrote("first", 103).unwrap();
     assert_eq!(went_out(), [Some(true); 2]);
 }
+
+/// The times are those of a real declined turn: it was started before the engine took it up, which is
+/// when a block counts from.
+#[test]
+fn a_block_is_matched_to_the_turn_that_started_shortly_before_it_was_taken_up() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let payload = json!({"text": "hi"});
+    for (key, at) in [
+        ("k1", 100_000),
+        ("k2", 199_295),
+        ("k3", 300_000),
+        ("k4", 301_000),
+    ] {
+        store.record_inbound(&inbound(key, &payload), at).unwrap();
+        store.begin_turn(key, 3, at).unwrap();
+    }
+    let keys = ["k1", "k2", "k3", "k4"];
+    let block = |id: &str, began: u64, lane: &str| {
+        let body = json!({
+            "session_id": "chat", "answered_by": "other", "lane": lane,
+            "at_ms": began + 4_000, "turn_ms": 4_000,
+        });
+        store.put_record(KIND_MODEL_BLOCKS, id, &body).unwrap();
+    };
+    let found = || {
+        let mut found: Vec<_> = (store.stood_in_keys("chat", &keys).unwrap())
+            .into_iter()
+            .collect();
+        found.sort();
+        found
+    };
+    // Requests beside a turn are blocked on the inner lane, and say nothing about the turn.
+    block("beside", 100_100, "inner");
+    assert!(found().is_empty());
+    block("one", 200_000, "outward");
+    assert_eq!(found(), ["k2"]);
+    // Two turns fit, so neither is guessed.
+    block("two", 301_500, "outward");
+    assert_eq!(found(), ["k2"]);
+    let others = store.stood_in_keys("another chat", &keys).unwrap();
+    assert!(others.is_empty());
+}
