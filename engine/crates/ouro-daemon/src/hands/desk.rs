@@ -816,6 +816,71 @@ mod tests {
         assert_eq!(fs::read_to_string(desk.join("writes")).unwrap(), writes);
     }
 
+    #[test]
+    fn a_check_that_relinks_a_fictional_offer_is_acted() {
+        use ouro_core::{ToolCall, ToolContext, Trust};
+
+        let (home, desk) = home_with_github();
+        fs::write(desk.join("mode"), "normal").unwrap();
+        let url = "https://github.com/test/harness/issues/1";
+        fs::write(
+            desk.join("issues"),
+            json!({"number":1,"state":"open","html_url":url}).to_string(),
+        )
+        .unwrap();
+        let lane = json!({"provider":"synthetic","model":"synthetic-1"});
+        let bundle = agent(json!({"name":"fictional-fern","outward":lane,"inner":lane}));
+        let daemon = Daemon::open(bundle.path())
+            .unwrap()
+            .with_desk(Some(home.path().into()));
+        let state = daemon.ensure_state().unwrap();
+        state.arc.set_machine("fictional-machine").unwrap();
+        let dir = bundle.path().join("desk").join("_friction");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fp1.json");
+        fs::write(
+            &path,
+            json!({"fingerprint":"fp1","component":"fixture","severity":"low",
+                "symptom":"fictional problem","status":"open","occurrences":1,
+                "first_seen_ms":1,"last_seen_ms":1,"linked_issue":url,
+                "offer":{"id":"deadbeefdeadbeef","title":"Fictional offer",
+                    "machine":"fictional-machine"}})
+            .to_string(),
+        )
+        .unwrap();
+        let mut root = crate::TurnRequest::new(
+            "fictional-family",
+            "/tool report_friction {\"check\":\"deadbeefdeadbeef\"}",
+        );
+        root.trust = Trust::Family;
+        root.inbound_key = Some("fictional-relink-root".into());
+        daemon.run_turn(&root, &crate::SyntheticModel).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(saved["offer"]["issue_url"], url);
+        assert!(saved["linked_issue"].is_null());
+        assert!(saved["offer"]["accepted_by"].is_null());
+        let result = state.base_tools.execute(
+            &ToolCall {
+                id: "fictional-query".into(),
+                name: "arc_query".into(),
+                input: json!({"sql":"SELECT outcome FROM turn_attempts WHERE inbound_key='fictional-relink-root'"}),
+            },
+            &ToolContext {
+                bundle_id: "fictional-fern".into(),
+                session_id: "fictional-reader".into(),
+                trust: Trust::Family,
+                approved: false,
+                subagent_depth: 0,
+                action_key: None,
+            },
+        );
+        assert!(!result.is_error, "{}", result.content);
+        let query: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+        assert_eq!(query["rows"][0]["outcome"], "acted", "{query}");
+        println!("Fictional relinking root: {query}");
+    }
+
     /// A Desk whose filer posts through the runner it is given, as the real one does, to a GitHub
     /// kept in files: `mode` says how it answers a post, `issues` holds a line for each it took.
     fn home_with_github() -> (tempfile::TempDir, PathBuf) {
@@ -882,6 +947,7 @@ mod tests {
                         return {code:0, stdout:`HTTP/2.0 201 Created\nServer: test\r\n\r\n${JSON.stringify(issue)}`, stderr:""}
                     }
                     if (route.includes("/comments")) return {code:0, stdout:"[[]]"}
+                    if (route.includes("/git/ref/")) return {code:1, stdout:"", stderr:"gh: Not Found (HTTP 404)"}
                     const one = /issues\/(\d+)$/.exec(route)
                     if (one) return {code:0, stdout:JSON.stringify(issues()[one[1] - 1])}
                     const marker = /contains\("([^"]+)"\)/.exec(args.join(" "))[1]
