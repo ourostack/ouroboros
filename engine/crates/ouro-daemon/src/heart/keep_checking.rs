@@ -68,11 +68,24 @@ fn check(card: &str) -> Option<Check> {
         return None;
     }
     let lines = card.lines().skip_while(|l| l.trim_end() != SECTION).skip(1);
+    let plain = |l: &str| {
+        l.trim_start_matches(['-', '*', ' '])
+            .replace(['*', '`'], "")
+    };
+    let asks = |l: &str| {
+        let name = plain(l)
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
+        matches!(name.trim(), "every" | "look at" | "compare with")
+    };
     let mut next_step = false;
     let section = lines.take_while(|l| !l.starts_with("## ")).filter(|l| {
         // Desk puts the card's next step at its end, so here when this is the last section. It
         // changes with the work, and would pass for somebody asking for another check.
-        next_step = l.starts_with("**Next step:**") || next_step && !l.trim().is_empty();
+        next_step =
+            l.starts_with("**Next step:**") || next_step && !l.trim().is_empty() && !asks(l);
         !next_step
     });
     let section = section.collect::<Vec<_>>().join("\n");
@@ -80,10 +93,6 @@ fn check(card: &str) -> Option<Check> {
     if section.is_empty() {
         return None;
     }
-    let plain = |l: &str| {
-        l.trim_start_matches(['-', '*', ' '])
-            .replace(['*', '`'], "")
-    };
     let every = section.lines().find_map(|l| {
         // A cron line has `*` of its own.
         let (name, every) = l.split_once(':')?;
