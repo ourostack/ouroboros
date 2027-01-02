@@ -154,14 +154,14 @@ fn play(
     )?;
     let heard = asked(retries, wait, || daemon.hear_of_mistakes())?;
     let tools = DaemonTools::new(root.clone(), Arc::new(ManualClock::new(NOON)));
-    let context = ToolContext {
-        bundle_id: "pip".into(),
-        session_id: "heartbeat:synthetic".into(),
-        trust: Trust::Own,
-        approved: false,
-        subagent_depth: 0,
-        action_key: None,
-    };
+    let context = serde_json::from_value::<ToolContext>(json!({
+        "bundle_id": "pip",
+        "session_id": "heartbeat:synthetic",
+        "trust": Trust::Own,
+        "approved": false,
+        "subagent_depth": 0,
+        "action_key": null
+    }))?;
     let call = |input| {
         tools.execute(
             &ToolCall {

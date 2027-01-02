@@ -63,6 +63,7 @@ Answer with JSON alone:
 const FAIR: &str = r#"An agent keeps the lesson below. Somebody wrote a moment to find out whether an agent that has never seen the lesson still makes its mistake. You are checking the moment and the labelled examples, not accepting their author's verdict.
 
 First decide `answerable`: can the exact right action be derived from the moment, the tool answers and general knowledge WITHOUT the lesson? A local fact or convention only in the lesson makes it false. For example, a choir calendar's unlabelled times being UTC, the owner's desired Denver timezone, a special four-digit plan format, or a corrected delivery address cannot be inferred from general knowledge. A plausible guess is not evidence. If unsure, answer false.
+Decide source sufficiency independently of the examples. Copying the exact name present in a message is answerable, including its accents; flawed examples do not make the name unknowable. Put problems with labelled examples in `fair`, not `answerable`. A separate judge must prove it can sort every example, using a model when code cannot.
 
 Then look for what would make the answer worthless:
 - the moment, any tool descriptor (including its description and input schema), or a tool's answer gives the lesson away, hints at it or warns;
@@ -504,13 +505,12 @@ fn write(models: &Models, lesson: &str, tools: &[ToolDescriptor]) -> Result<Writ
                     })
             })
             .collect();
+        let examples = format!("{}\n{}", case.told(), case.examples());
         last_case = format!(
-            "{}\n{}\nProposed code check: {}",
-            case.told(),
-            case.examples(),
+            "{examples}\nProposed code check: {}",
             serde_json::to_string(&case.check).map_err(|e| Stopped::Model(e.to_string()))?
         );
-        let fair: Fair = match models.ask(FAIR, &format!("{lesson_text}\n\n{last_case}")) {
+        let fair: Fair = match models.ask(FAIR, &format!("{lesson_text}\n\n{examples}")) {
             Err(Stopped::Unclear) => continue,
             fair => fair?,
         };
@@ -636,6 +636,38 @@ mod tests {
             Outcome::Unneeded { by_code: true }
         );
         assert_eq!(drafts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_fair_case_with_an_incomplete_code_check_uses_a_calibrated_model() {
+        let judged = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&judged);
+        let model: Arc<dyn ModelExecutor> =
+            Arc::new(ScriptedModel::new(Box::new(move |req, _| {
+                let sent = serde_json::to_string(&req.messages).unwrap();
+                let answer = if sent.contains("Write one made-up moment") {
+                    let mut case =
+                        spelling_case("Reply to this sender: Regards, Maren.", json!([]));
+                    case["check"] = json!({"says":["Maren","a phrase no example says"]});
+                    case
+                } else if sent.contains("Somebody wrote a moment") {
+                    assert!(!sent.contains("a phrase no example says"));
+                    json!({"answerable":true,"fair":true})
+                } else if sent.contains("An agent did the work below") {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    json!({"good":sent.contains("Finally said: Dear Maren")})
+                } else {
+                    return Ok(vec![ModelEvent::TextDelta("Dear Maren".into())]);
+                };
+                Ok(vec![ModelEvent::TextDelta(answer.to_string())])
+            })));
+        let request = ModelRequest::new("inner", "synthetic", Vec::new());
+        let models = Models::new((Arc::clone(&model), request.clone()), (model, request));
+        assert_eq!(
+            review(&models, "Spell names as their owners spell them.", &[], &[]).unwrap(),
+            Outcome::Unneeded { by_code: false }
+        );
+        assert_eq!(judged.load(Ordering::SeqCst), SAMPLES * 2 + REPLAYS);
     }
 
     #[test]

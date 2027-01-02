@@ -8,3 +8,4 @@ Once a secret has been captured and hidden, an earlier lesson review cannot writ
 When a replay fails, its saved reason now includes the bounded fictional task, what the agent did and the judge's explanation. An unusable task keeps the reason it was rejected instead of hiding why the lesson stayed.
 
 General-skill trials ask for that skill alone, without unrelated advice, protected work or hints that prevent the mistake. A task missing necessary context keeps its actual reason and source material for inspection too.
+Source sufficiency is assessed separately from example quality, and a calibrated model can judge a fair case whose proposed code check is insufficient. Explicit corrections of originally false facts address the printed lesson number even when that lesson is still present.

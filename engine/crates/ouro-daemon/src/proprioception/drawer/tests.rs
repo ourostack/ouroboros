@@ -242,14 +242,15 @@ impl Pip {
     }
 
     fn drawer(&self, input: Value, trust: Trust) -> Result<String, String> {
-        let ctx = ToolContext {
-            bundle_id: "pip".into(),
-            session_id: "cli:1".into(),
-            trust,
-            approved: false,
-            subagent_depth: 0,
-            action_key: None,
-        };
+        let ctx = serde_json::from_value::<ToolContext>(json!({
+            "bundle_id": "pip",
+            "session_id": "cli:1",
+            "trust": trust,
+            "approved": false,
+            "subagent_depth": 0,
+            "action_key": null
+        }))
+        .unwrap();
         let now_ms = self.clock.now_ms();
         open(self.root(), &self.daemon.redactor(), now_ms, &input, &ctx)
     }

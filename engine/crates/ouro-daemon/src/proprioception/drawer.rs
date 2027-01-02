@@ -69,6 +69,7 @@ const AGAIN: &str = r#"An agent keeps the numbered lessons below. Under `new` is
 
 `again`: the lessons whose own mistake was made again there. The same thing has to have gone wrong, by the same rule; sharing a subject, a person or a tool isn't enough. A note that only repeats or rewords a lesson, with nothing that went wrong, isn't one.
 `wrong`: the lessons that it says outright were never right, as when the person denies having asked for it or a fact in it proved false. Not one that merely changed, is over or has an exception.
+Use the printed number before each lesson, exactly, not its position counted from one. A lesson still present can have been false from the start; it need not have gone into the drawer or been applied again. An explicit correction that denies its original factual claim belongs in `wrong`, not only `again`.
 
 Most often both are empty. Answer with JSON alone: {"again":[3],"wrong":[]}."#;
 
