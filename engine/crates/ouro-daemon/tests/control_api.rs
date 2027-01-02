@@ -924,7 +924,9 @@ fn companion_wire_contract_actions_and_responses_work_end_to_end() {
     assert!(senses["senses"][0]["name"].is_string() && senses["senses"][0]["paused"].is_boolean());
 
     // Companion invokes all 6 canonical ouro-v2.actions.mts snake_case actions!
-    assert_ready_or_read_deadline(&client.action("get_status", &json!({})).unwrap());
+    let status = client.action("get_status", &json!({})).unwrap();
+    assert_eq!(status["status"], status["data"]["status"], "{status}");
+    assert_ready_or_read_deadline(&status["data"]);
     assert_eq!(
         client.action("inspect_obligations", &json!({})).unwrap()["count"],
         2
