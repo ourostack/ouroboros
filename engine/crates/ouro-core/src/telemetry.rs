@@ -148,6 +148,15 @@ pub struct NotesRead {
     pub ended: Option<NotesReadEnd>,
 }
 
+impl NotesRead {
+    pub fn failed() -> Self {
+        Self {
+            ended: Some(NotesReadEnd::Failed),
+            ..Self::default()
+        }
+    }
+}
+
 /// After any but `Read`, the turn went on without being sure of the newest notes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
