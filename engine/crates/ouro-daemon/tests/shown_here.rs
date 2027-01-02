@@ -138,6 +138,73 @@ fn what_somebody_asked_to_keep_is_not_shown_where_that_person_reads() {
 }
 
 #[test]
+fn a_limit_comes_with_what_the_one_who_set_it_has_written_since() {
+    let quiet = "don't write me until the boat is fixed";
+    let about_herself = |id: &str, text: &str| {
+        let who = format!("friend-{id}");
+        let mut kept = limit(&who, &who, text, None);
+        kept["evidence"] = json!([{"room": format!("imessage:chat-{id}"), "at": AT}]);
+        kept["secret"] = json!(false);
+        kept
+    };
+    let home = home(|_, _| {
+        json!([
+            about_herself("Mum", quiet),
+            about_herself("Kit", "no calls"),
+            mums("imessage:chat-Mum")
+        ])
+    });
+    let wrote = |id: &str, after: u64, text: &str| {
+        home.clock.advance(T1430 + after - home.d.clock().now_ms());
+        inbound(&home.d, id, "chat-Mum", "Mum@example.com", None, text);
+    };
+    let day = 86_400_000;
+    for (n, text) in ["good morning", "why so quiet?", "tell me things!", "ha"]
+        .iter()
+        .enumerate()
+    {
+        wrote(&format!("since-{n}"), day + n as u64 * 60_000, text);
+    }
+    wrote(
+        "later",
+        2 * day,
+        &format!("film was good {}", "x".repeat(400)),
+    );
+
+    let seen = home.chat("pat");
+    assert!(
+        seen.contains(&format!(
+            "- About Mum, on 2026-12-20T14:30:00Z: \"{quiet}\""
+        )),
+        "{seen}"
+    );
+    // Not the message it was set in, which came the same second.
+    let since = "- Mum has sent you 5 messages on 2 days since 2026-12-20T14:30:00Z. The latest:\n  \
+         - 2026-12-22T14:30:00Z, imessage chat with Mum: \"film was good xx";
+    assert!(seen.contains(since), "{seen}");
+    assert!(
+        seen.contains("x…\"\n") && seen.contains(": \"ha\""),
+        "{seen}"
+    );
+    assert!(!seen.contains("why so quiet?"), "only the latest: {seen}");
+    // Kit has written nothing since, and his limit is there as ever.
+    assert!(
+        seen.contains("- About Kit, on ") && !seen.contains("Kit has sent"),
+        "{seen}"
+    );
+    // Mum's own chat has her words already.
+    let seen = home.chat("Mum");
+    assert!(seen.contains("Mum has sent you 5 messages"), "{seen}");
+    assert!(!seen.contains("The latest:"), "{seen}");
+    // Pia isn't shown the chat where Mum asked to keep something from her.
+    let seen = home.chat("Pia");
+    assert!(
+        seen.contains(quiet) && !seen.contains("Mum has sent"),
+        "{seen}"
+    );
+}
+
+#[test]
 fn the_limit_is_not_shown_there_either() {
     let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
     let with = home.chat("Pia");
