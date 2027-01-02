@@ -6290,6 +6290,21 @@ fn still_stands_in(
     Some((to.clone(), blocked))
 }
 
+/// Who answered the last turn of the chat `before` this one in the usual model's place, when that was
+/// [a moment ago](STOOD_IN_FOR_MS) and it may still do so. The check likely stops this turn too.
+fn stood_in_just_now(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    before: &[Message],
+) -> Option<crate::exec::ModelFallback> {
+    let last = (before.iter()).rfind(|m| m.role == Role::Assistant && !m.proactive_outbound)?;
+    let to = last.stand_in.as_deref()?;
+    let asked = before.iter().rev().find_map(|m| m.turn_clock.as_ref())?;
+    let recent = deps.clock.now_ms().saturating_sub(asked.shown_ms) <= STOOD_IN_FOR_MS;
+    (recent && to.may_go_on(&cfg.model, &cfg.never_stand_in))
+        .then(|| crate::exec::ModelFallback::beside(&cfg.model, &to.to))
+}
+
 /// What the turn has already said and done.
 fn turn_so_far(deps: &TurnDeps, cfg: &TurnConfig, history: &[Message], turn_start: usize) -> SoFar {
     let steps = crate::effort::turn_steps(history, turn_start, cfg.goes_on.as_ref());
@@ -6652,7 +6667,7 @@ fn drive_on<'scope>(
             .then(|| cfg.waiting.as_ref()?.word_late)
             .flatten()
             .map(|late| Instant::now() + late);
-        let until = if word_step { late_at } else { word_due };
+        let mut until = if word_step { late_at } else { word_due };
         // What a model that takes over is told of the turn so far.
         let before =
             |cut_start: bool| turn_so_far(deps, cfg, history, dctx.turn_start).told(cut_start);
@@ -6662,6 +6677,27 @@ fn drive_on<'scope>(
         // Whether this is a word that the step beside it can't cut off.
         let mut stays = false;
         let mut became;
+        // Who answered here a moment ago thinks meanwhile. It is gone once the usual model answers or
+        // a word falls due, so there are never three requests.
+        let mut early = (breaker.steps() == 1 && !word_step && !held)
+            .then(|| stood_in_just_now(deps, cfg, &history[..dctx.turn_start]))
+            .flatten()
+            .filter(|_| until.is_some() && kept.is_none() && fallback.is_none())
+            .and_then(|to| {
+                let mut asks = request.clone();
+                append_uncached_system_note(&mut asks.system, to.note(""));
+                asks.fallback = Some(to.clone());
+                let own = deps.cancel.first_request();
+                Some((
+                    Running::start(requests, deps.model, &asks, own, !wrote)?,
+                    to.to,
+                ))
+            });
+        if early.is_some() {
+            until = until.max(Some(Instant::now() + WORD_BESIDE_STAND_IN));
+            let asked = ("early_stand_in_asked", Instant::now());
+            first_word.early.push(asked);
+        }
         let response = loop {
             let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
             // A tool's own model, such as a memory search, may have left its list there.
@@ -6708,6 +6744,7 @@ fn drive_on<'scope>(
                     break None;
                 }
                 Heard::Silence(mut first) => {
+                    early = None;
                     // A word may promise what it says.
                     deps.cancel.stays();
                     // Somebody already waited when the news came: it is asked about on its own.
@@ -6723,8 +6760,12 @@ fn drive_on<'scope>(
                 asking.take();
             }
             let goes_on = beside || asking.gave_way();
+            let early = early.take();
             let stream = match sent {
-                Ok(stream) => stream,
+                Ok(stream) => {
+                    drop(early);
+                    stream
+                }
                 // The older model gets the blocked request as it is or not at all.
                 Err(ModelError::InvalidRequest(why)) if !repaired && !request.is_handed_over() => {
                     deps.telemetry.emit(
@@ -6738,14 +6779,27 @@ fn drive_on<'scope>(
                     continue;
                 }
                 Err(error) if no_word_came(&error, goes_on) => break None,
-                Err(err @ ModelError::Refused(_)) => return Err(err.into()),
+                Err(ModelError::Refused(why)) => {
+                    tell_who_was_asked(deps, fallback, &why);
+                    return Err(ModelError::Refused(why).into());
+                }
                 Err(ModelError::RefusedForNow {
                     category,
                     fallback: to,
                 }) => {
-                    take_over(deps, cfg, fallback, category, *to, before(cut_start))?;
+                    let mut to = *to;
+                    let early = early.filter(|(_, model)| to.starts_with(model));
+                    take_over(deps, cfg, fallback, category, to, before(cut_start))?;
                     if let Some(mut first) = kept.take() {
                         first.let_go("first_request_let_go_turn_handed_over");
+                    }
+                    if let Some((early, _)) = early {
+                        let now = Instant::now();
+                        first_word.early.push(("early_stand_in_took_over", now));
+                        kept = Some(early);
+                    } else if became.is_some() && until.is_none() {
+                        // Who is next has its own time to answer before a word is due.
+                        break None;
                     }
                     hand_over(&mut request, &system, fallback);
                     continue;
@@ -6873,7 +6927,10 @@ fn drive_on<'scope>(
                     break Some(resp);
                 }
                 Err(error) if no_word_came(&error, goes_on && !shown_some) => break None,
-                Err(err @ ModelError::Refused(_)) => return Err(err.into()),
+                Err(ModelError::Refused(why)) => {
+                    tell_who_was_asked(deps, fallback, &why);
+                    return Err(ModelError::Refused(why).into());
+                }
                 // What it had begun to say isn't kept, as its docs ask.
                 Err(ModelError::RefusedForNow {
                     category,
@@ -7489,6 +7546,15 @@ fn no_word_came(error: &ModelError, goes_on: bool) -> bool {
 /// still gets done. A guess.
 const WORD_TRIES: u32 = 2;
 
+/// How long after a turn that a stand-in answered it is asked beside the usual model.
+// 10 minutes: the lane of #6529, 2027-01-02, for "a few minutes" there; a guess, not measured.
+const STOOD_IN_FOR_MS: u64 = 10 * 60_000;
+
+/// How long the usual model then has before a word is asked for, which ends the other's request.
+// 6 s: the lane of #6529, 2027-01-02. In the real case there the stop came after 4.8 s, and a word
+// asked for at 2 s would throw away what the stand-in had thought by then. One case, so not sure.
+const WORD_BESIDE_STAND_IN: Duration = Duration::from_secs(6);
+
 /// The first word a turn owes the person who waits on it ([`Waiting::word_within`]).
 #[derive(Default)]
 struct FirstWord {
@@ -7513,6 +7579,8 @@ struct FirstWord {
     /// The requests that went on beside a word, until what became of them is put down. That writes
     /// to the database, so like [`StepTimer`] it waits until the step is over.
     beside: Vec<Arc<Became>>,
+    /// The same of who was asked beside the usual model: what, and when.
+    early: Vec<(&'static str, Instant)>,
 }
 
 impl FirstWord {
@@ -7522,6 +7590,9 @@ impl FirstWord {
             for (what, at) in became.rows() {
                 record_at(deps, cfg, what, at);
             }
+        }
+        for (what, at) in self.early.drain(..) {
+            record_at(deps, cfg, what, at);
         }
     }
 
@@ -7776,16 +7847,39 @@ fn hand_over(request: &mut ModelRequest, system: &[SystemBlock], stand_in: &Stan
     }
 }
 
+/// Adds the stand-in that was blocked with `why` to who was asked, when its provider left that to
+/// the turn: one [beside](crate::exec::ModelFallback::is_beside) the usual model knows only itself.
+fn tell_who_was_asked(deps: &TurnDeps, fallback: &StandIn, why: &crate::exec::Refusal) {
+    let Some((to, _)) = fallback.as_ref() else {
+        return;
+    };
+    if deps.cancel.models_tried().is_empty() {
+        let last = crate::exec::TriedModel {
+            model: to.to.clone(),
+            outcome: why.to_string(),
+            said: why.said().cloned(),
+        };
+        deps.cancel.set_models_tried(to.clone().after(last).0);
+    }
+}
+
 /// Hands the rest of a turn whose model was blocked to `to`, also when it goes on after an approval
 /// or a restart ([`still_stands_in`]). It is told so in the request, with what came `before`.
 fn take_over(
     deps: &TurnDeps,
     cfg: &TurnConfig,
     fallback: &mut StandIn,
-    category: String,
-    to: crate::exec::ModelFallback,
+    mut category: String,
+    mut to: crate::exec::ModelFallback,
     before: String,
 ) -> Result<(), TurnError> {
+    // Blocked beside the usual model, it knows nobody else. The usual model's block says who is next.
+    if let (true, Some((asked, blocked))) = (to.to.is_empty(), fallback.as_ref()) {
+        let (tried, next) = asked.clone().after(to.tried.remove(0));
+        deps.cancel.set_models_tried(tried);
+        category.clone_from(&blocked.category);
+        to = next.ok_or_else(|| ModelError::Refused(category.clone().into()))?;
+    }
     // Each model is asked once, so this ends.
     if (fallback.as_ref()).is_some_and(|(last, _)| to.tried.len() <= last.tried.len()) {
         return Err(ModelError::Refused(category.into()).into());

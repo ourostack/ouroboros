@@ -10,6 +10,7 @@ use ouro_core::{
 };
 use ouro_daemon::Daemon;
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -350,6 +351,59 @@ fn a_first_word_whose_rest_is_refused_is_followed_by_word_that_it_ended() {
     let facts = facts.unwrap();
     assert!(facts.contains("- \"Checking the timetable.\"\n"), "{facts}");
     assert!(!facts.contains("when is my train?"), "{facts}");
+}
+
+/// Who answered a stopped turn is asked together with the usual model in the next one (#6529).
+#[test]
+fn after_a_stop_the_next_turn_goes_to_both_and_the_usual_model_still_has_the_say() {
+    const STAND_IN: &str = "claude-opus-5.5";
+    let strict = Arc::new(AtomicBool::new(true));
+    let both = Arc::new(AtomicBool::new(false));
+    let (is_strict, asked_both) = (Arc::clone(&strict), Arc::clone(&both));
+    let model = move |r: &ModelRequest| {
+        if let Some(to) = &r.fallback {
+            asked_both.fetch_or(to.is_beside(), Ordering::SeqCst);
+            return Ok(say("From the stand-in."));
+        }
+        if newest(r).contains("the boat") {
+            crate::patience::until("the stand-in's request", || {
+                asked_both.load(Ordering::SeqCst)
+            });
+        }
+        if !is_strict.load(Ordering::SeqCst) {
+            return Ok(say("From the usual model."));
+        }
+        let tried = ouro_core::TriedModel {
+            model: r.model.clone(),
+            outcome: "cyber".into(),
+            said: None,
+        };
+        let fallback = ouro_core::ModelFallback {
+            from: r.model.clone(),
+            to: STAND_IN.into(),
+            tried: vec![tried],
+            ..Default::default()
+        };
+        Err(ModelError::RefusedForNow {
+            category: "cyber".into(),
+            fallback: Box::new(fallback),
+        })
+    };
+    let w = world(model, |_| rest());
+    let w = &w;
+    let answers = |id: &str, text: &str| {
+        let had = w.sent().len();
+        w.writes(id, text);
+        w.sent().split_off(had).join("\n")
+    };
+    assert!(answers("m1", "when is my train?").starts_with("From the stand-in."));
+    assert!(!both.load(Ordering::SeqCst), "nobody had stood in yet");
+    strict.store(false, Ordering::SeqCst);
+    assert_eq!(answers("m2", "and the boat?"), "From the usual model.");
+    assert!(both.swap(false, Ordering::SeqCst));
+    // That was the usual model's answer, and the chat is as it was.
+    assert_eq!(answers("m3", "and the bus?"), "From the usual model.");
+    assert!(!both.load(Ordering::SeqCst));
 }
 
 const OFFER: &str = "report it with report_friction";

@@ -102,7 +102,6 @@ pub(crate) enum Heard {
 
 impl Running {
     /// Asks `request` under `cancel`, which is its own, and [hears](Self::hear) it `until` then.
-    /// `text_goes_out` says whether they get what it writes without a call.
     pub(crate) fn ask<'scope>(
         scope: &'scope Scope<'scope, '_>,
         model: &'scope dyn ModelExecutor,
@@ -111,6 +110,25 @@ impl Running {
         until: Instant,
         text_goes_out: bool,
     ) -> Heard {
+        match Self::start(scope, model, request, cancel.clone(), text_goes_out) {
+            Some(running) => running.hear(Some(until)),
+            None => {
+                // On this thread, then. Nothing can go on beside it.
+                cancel.take();
+                Heard::Answer(model.complete(request, &cancel))
+            }
+        }
+    }
+
+    /// Asks `request` on a thread of its own, or nothing when there is none to be had.
+    /// `text_goes_out` says whether they get what it writes without a call.
+    pub(crate) fn start<'scope>(
+        scope: &'scope Scope<'scope, '_>,
+        model: &'scope dyn ModelExecutor,
+        request: &ModelRequest,
+        cancel: CancelToken,
+        text_goes_out: bool,
+    ) -> Option<Self> {
         let (out, events) = channel();
         let (mut asks, token) = (request.clone(), cancel.clone());
         let credit = asks.on_backup.take();
@@ -122,6 +140,7 @@ impl Running {
             how: Mutex::default(),
         });
         let knows = Arc::clone(&became);
+        let stands_in = request.fallback.is_some();
         let work = move || {
             let _turn = Turn::enter(turn);
             // What it says once it is given up on isn't how it ended.
@@ -129,8 +148,10 @@ impl Running {
             let (wrote, called) = (RefCell::new(String::new()), Cell::new(false));
             let send = |event: Event| {
                 let began = event.as_ref().is_ok_and(begins);
+                // A stand-in's word would be stopped like its answer, and hold up who is next.
+                let stopped = stands_in && matches!(event, Err(ModelError::RefusedForNow { .. }));
                 // The word beside it is let go at once, not when the turn next looks here.
-                if began {
+                if began || stopped {
                     token.begin();
                 }
                 if began && wanted() {
@@ -174,15 +195,9 @@ impl Running {
             }
             token.end();
         };
-        let started = Builder::new()
-            .name("ouro-model-request".into())
-            .spawn_scoped(scope, work);
-        if started.is_err() {
-            // On this thread, then. Nothing can go on beside it.
-            cancel.take();
-            return Heard::Answer(model.complete(request, &cancel));
-        }
-        let running = Self {
+        let thread = Builder::new().name("ouro-model-request".into());
+        thread.spawn_scoped(scope, work).ok()?;
+        Some(Self {
             rest: Rest {
                 cancel,
                 events,
@@ -192,8 +207,7 @@ impl Running {
             held: Vec::new(),
             promised: false,
             credit,
-        };
-        running.hear(Some(until))
+        })
     }
 
     pub(crate) fn became(&self) -> Arc<Became> {

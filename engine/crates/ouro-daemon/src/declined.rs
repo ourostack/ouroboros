@@ -43,7 +43,7 @@ const REPLY_SENT_MS: u64 = 60_000;
 /// Keeps the last request a stand-in was given, which is the one it answered when the turn is done.
 pub(crate) struct StoodIn<'a> {
     inner: &'a dyn ModelExecutor,
-    asked: Mutex<Option<ModelRequest>>,
+    asked: Mutex<Option<(ModelRequest, CancelToken)>>,
 }
 
 impl<'a> StoodIn<'a> {
@@ -56,7 +56,11 @@ impl<'a> StoodIn<'a> {
 
     pub(crate) fn asked(&self) -> Option<ModelRequest> {
         let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-        asked.take()
+        // One asked beside the usual model counts only if the turn went on with it.
+        let counts = |(request, token): &(ModelRequest, CancelToken)| {
+            !request.is_beside_usual() || token.was_let_go() == Some(false)
+        };
+        asked.take().filter(counts).map(|(request, _)| request)
     }
 }
 
@@ -68,7 +72,7 @@ impl ModelExecutor for StoodIn<'_> {
     ) -> Result<ModelStream, ModelError> {
         if request.fallback.is_some() {
             let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-            *asked = Some(request.clone());
+            *asked = Some((request.clone(), cancel.clone()));
         }
         self.inner.complete(request, cancel)
     }

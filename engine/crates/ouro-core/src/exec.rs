@@ -2634,18 +2634,53 @@ impl TriedModel {
 impl ModelFallback {
     /// Passes over `to`, which could not be reached. Who is asked instead is `None` when nobody is
     /// left.
-    pub fn passed_over(mut self) -> (Vec<TriedModel>, Option<Self>) {
-        self.tried.push(TriedModel {
-            model: std::mem::take(&mut self.to),
+    pub fn passed_over(self) -> (Vec<TriedModel>, Option<Self>) {
+        let passed = TriedModel {
+            model: self.to.clone(),
             outcome: TriedModel::NOT_ASKED.into(),
             said: None,
-        });
+        };
+        self.after(passed)
+    }
+
+    /// The same once `to` came to `outcome`.
+    pub(crate) fn after(mut self, outcome: TriedModel) -> (Vec<TriedModel>, Option<Self>) {
+        self.tried.push(outcome);
         let tried = self.tried.clone();
         if self.then.is_empty() {
             return (tried, None);
         }
         self.to = self.then.remove(0);
         (tried, Some(self))
+    }
+
+    /// `to` asked beside `from`, before anything blocked that.
+    pub fn beside(from: &str, to: &str) -> Self {
+        Self {
+            from: from.into(),
+            to: to.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether `to` is asked beside `from`, so nobody knows yet whether its answer is wanted.
+    pub fn is_beside(&self) -> bool {
+        self.tried.is_empty() && !self.answered
+    }
+
+    /// Puts `model` before the others. False when it isn't one of those that may be asked.
+    pub(crate) fn starts_with(&mut self, model: &str) -> bool {
+        let is_it = |id: &String| model_name(id) == model_name(model);
+        if is_it(&self.to) {
+            return true;
+        }
+        let Some(at) = self.then.iter().position(is_it) else {
+            return false;
+        };
+        let first = self.then.remove(at);
+        let second = std::mem::replace(&mut self.to, first);
+        self.then.insert(0, second);
+        true
     }
 
     /// What whoever reads the answer is told, so that no model speaks for another in silence. When
@@ -2676,6 +2711,18 @@ impl ModelFallback {
 
     /// What the model that stands in is told, with what the turn said and did `before` it.
     pub fn note(&self, before: &str) -> String {
+        if self.is_beside() {
+            return format!(
+                "[harness: who is answering] You are {to}. {from}, this agent's usual model, is being asked this at the same time. \
+                 What happened: the model provider's safety check stopped an earlier turn in this chat a few minutes ago, and you answered it. \
+                 If {from} is stopped again, you stand in for it until this turn ends: what you write goes out and your calls run, \
+                 with a line for whoever reads it that says who answered and why, so leave that out. \
+                 If it isn't, nobody sees what you write here and none of your calls run. \
+                 Judge the request yourself, as you would any other.",
+                to = model_name(&self.to),
+                from = model_name(&self.from),
+            );
+        }
         let before = match before {
             "" => "What was said or done earlier in this turn still stands.",
             before => before,
@@ -2851,6 +2898,11 @@ impl ModelRequest {
     /// Whether this is the blocked request itself, which nothing may shorten.
     pub fn is_handed_over(&self) -> bool {
         self.fallback.as_ref().is_some_and(|f| !f.answered)
+    }
+
+    /// Whether this goes [beside](ModelFallback::is_beside) the usual model's own request.
+    pub fn is_beside_usual(&self) -> bool {
+        self.fallback.as_ref().is_some_and(ModelFallback::is_beside)
     }
 
     /// The model that is to answer this: the older one, once it took over from `model`.
