@@ -5562,6 +5562,11 @@ fn a_peer_only_a_relay_reaches_says_in_its_messages_how_it_is_billed() {
         seen.contains(BY_USE) && !seen.contains(BILLING_UNKNOWN),
         "{seen}"
     );
+    let seen = recipient_says(&d, OWNER_CHAT, Trust::Family);
+    assert!(
+        seen.contains(&format!("somebody pays for: {PEER}.")),
+        "{seen}"
+    );
     // A line somebody else handed to its chat isn't its own word.
     let handed = json!({"modelBilling": "plan", "relay": {"from": "cli"}});
     in_peer_chat(&d, "2", handed);
@@ -5615,6 +5620,72 @@ fn a_peers_card_says_how_it_is_billed_before_its_messages_do() {
     let card = json!({"metadata": {"ouro": {"modelBilling": "plan"}}});
     let seen = peer_chat_after(&d, Ok(card));
     assert!(!seen.contains("billed by use"), "{seen}");
+}
+
+/// What a turn outside the peers' own chats reads where `send_message` takes its recipient.
+fn recipient_says(d: &Daemon, session: &str, trust: Trust) -> String {
+    let seen = asked(d, session, trust, "Tell Biscuit the boat is booked.");
+    let send = seen[0].tools.iter().find(|t| t.name == "send_message");
+    let recipient = &send.unwrap().input_schema["properties"]["conversation_id"];
+    recipient["description"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_peer_billed_by_use_is_shown_to_whoever_picks_it_from_another_chat_or_a_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = watched_peer(&root);
+    let listed = json!([
+        {"name": "Biscuit", "did": PEER, "url": "http://biscuit.example.ts.net:9"},
+        {"name": "Anchor", "did": "did:key:zPlan", "url": "http://anchor.example.ts.net:9"},
+    ]);
+    write(&root, "state/senses/a2a/peers.json", &listed.to_string());
+    let turns = [
+        (OWNER_CHAT, Trust::Family),
+        ("chat-sam", Trust::Friend),
+        ("scheduled:task-boat", Trust::Own),
+    ];
+    let says = |biscuit: &str| {
+        peer_chat_once_asked(&d, &|p| {
+            let billing = if p.did == PEER { biscuit } else { "plan" };
+            Ok(json!({"metadata": {"ouro": {"modelBilling": billing}}}))
+        });
+        turns.map(|(session, trust)| recipient_says(&d, session, trust))
+    };
+
+    for seen in says("by-use") {
+        assert!(
+            seen.contains(&format!("somebody pays for: {PEER}.")),
+            "{seen}"
+        );
+        assert!(
+            !seen.contains("zPlan") && !seen.contains("isn't known"),
+            "{seen}"
+        );
+        assert!(
+            !seen.contains("Biscuit"),
+            "a friend's turn reads it too: {seen}"
+        );
+    }
+    for seen in says("unknown") {
+        assert!(seen.contains("A plan covers: did:key:zPlan."), "{seen}");
+        assert!(
+            seen.contains("It isn't known whether any other peer's model"),
+            "{seen}"
+        );
+        assert!(!seen.contains("somebody pays for"), "{seen}");
+    }
+    for seen in says("plan") {
+        assert!(!seen.contains("billed by use"), "{seen}");
+    }
+    // One reached only through a relay has no card to read, and says it in its messages.
+    let relayed = json!([{"name": "Biscuit", "did": "did:key:zRelayed"}]);
+    write(&root, "state/senses/a2a/peers.json", &relayed.to_string());
+    let seen = recipient_says(&d, OWNER_CHAT, Trust::Family);
+    assert!(
+        seen.contains("It isn't known whether a peer's model"),
+        "{seen}"
+    );
 }
 
 /// Only the words of people both agents serve cross, and nothing else on the line they are on.
