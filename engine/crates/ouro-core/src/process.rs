@@ -156,8 +156,8 @@ fn capture_into(
                 // the drain, even if it writes continuously after the helper exited.
                 let out_left = rustix::io::ioctl_fionread(&out)?;
                 let err_left = rustix::io::ioctl_fionread(&err)?;
-                io::copy(&mut (&mut out).take(out_left), stdout)?;
-                io::copy(&mut (&mut err).take(err_left), &mut stderr)?;
+                io::copy(&mut (&mut out).take(out_left), stdout)?; // unseen: only later writes from surviving processes, not the helper's output
+                io::copy(&mut (&mut err).take(err_left), &mut stderr)?; // unseen: only later writes from surviving processes, not the helper's output
                 return Ok(Output {
                     status,
                     stdout: Vec::new(),
@@ -251,8 +251,8 @@ fn capture_into(
     {
         let out_left = rustix::io::ioctl_fionread(&out)?;
         let err_left = rustix::io::ioctl_fionread(&err)?;
-        io::copy(&mut (&mut out).take(out_left), stdout)?;
-        io::copy(&mut (&mut err).take(err_left), &mut stderr)?;
+        io::copy(&mut (&mut out).take(out_left), stdout)?; // unseen: only later writes from surviving processes, not the helper's output
+        io::copy(&mut (&mut err).take(err_left), &mut stderr)?; // unseen: only later writes from surviving processes, not the helper's output
         *partial = Some(Output {
             status,
             stdout: Vec::new(),
