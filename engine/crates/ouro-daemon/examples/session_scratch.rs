@@ -246,6 +246,9 @@ fn main() -> std::process::ExitCode {
             &["published text", "scratch", "previous work"],
             &flags,
         )?;
+        // Assignment owner, 2027-01-02: failed requests must not be resent.
+        // Replaying this scenario also repeats the other colleague's work.
+        table.max_waits = 0;
         if table.stand_ins() {
             table.round("concurrent descriptions", "stand-in", &|| {
                 play("synthetic", "synthetic-1", Box::new(SyntheticModel), true)
