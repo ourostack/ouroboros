@@ -1,0 +1,7 @@
+- When a job needs a yes, the chat it came from is told, and the agent asks there in its own words. The person gets exactly what would run along with that, and only their answer to it counts. If the agent doesn't ask, nothing is sent, and the job ends without that step.
+- When a job that asked for a yes stops before it's done, the agent tells the chat itself.
+- When the agent is about to phone somebody it doesn't know well, it reads what they write in the chat first, so "please don't call" stops the call.
+- If more was said between a job's request and your yes, the agent reads it before the job goes on. "Only if it's under $50" or "wait until Friday" now keeps the step from running, and the job hears that it was held back. With nothing said in between, it goes on at once.
+- A job whose request couldn't be confirmed as delivered used to sit for up to a minute after you answered it. It now goes on right away.
+- What you write after your yes counts too, while the job can't go on yet. "Wait, don't" used to be missed when the job was busy or its model was down.
+- A job's approved step doesn't run when something sent in the chat since isn't all in front of the agent, such as words it couldn't be shown or a document or video, in any of the chat's threads and wherever the yes was given.
