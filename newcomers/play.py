@@ -56,7 +56,7 @@ BOT: <only once Juniper has told you to make a Telegram bot or do something else
 GITHUB: <only once Juniper has given you a code to type at github.com/login/device and you have a GitHub account: just that code>
 ACCOUNT: <only once Juniper has told you which account or key to get: name the one you go and get. To delete a key you have, or make another, say that here>
 {"PC: <only once Juniper has told you what to do on your own Windows PC: exactly what you type or click there>" + chr(10) if who == "walt" else ""}FILE: <only once Juniper has told you to save something in a file on the Mac: the file's name, then | and exactly what you put in it, or | DELETE to delete it. This is the only way a file gets saved or deleted, so never say you did it unless you used this line>
-ROSA: <what you ask Rosa to do, if Juniper needs something from her: she is around, and does it the same day>
+{"MAC: <only once Juniper has told you to type something in Terminal on the kitchen Mac, or to double-click a file there: one command, exactly as you type it, or OPEN and the file's name. You are then told what the Mac really shows. This is the only way anything is typed, installed or opened there, so never say you did it, or what a screen says, unless you used this line. If someone like you wouldn't do it, tell Juniper so with SAY instead>" + chr(10) if who != "walt" else ""}ROSA: <what you ask Rosa to do, if Juniper needs something from her: she is around, and does it the same day>
 WAIT: <only when Juniper has said it is working on something and will write again: wait for its next message>
 PHONE: <a message you send on your phone, on Telegram, to the bot you made>
 STOP: <you give up or can't go on, or are finished: why, in one sentence>
@@ -90,6 +90,30 @@ def save(asked):
         if not p.is_file(): return f"There is no file {p} on the Mac."
         p.unlink(); return f"{p} is deleted."
     p.parent.mkdir(parents=True, exist_ok=True); p.write_text(text + "\n"); return f"The Mac saved it as {p}."
+# What the newcomer types on the Mac really runs, as the login Juniper is on. Something that waits, such as a sign-in, stays open and its later words are shown with their next line.
+OPEN, TYPED = [], []
+def shown(wait=0):
+    end = time.time() + wait
+    while time.time() < end and any(p.poll() is None for p, *_ in OPEN): time.sleep(.5)
+    new = []
+    for w in OPEN[:]:
+        p, f, at = w; over = p.poll() is not None; f.seek(at); text = f.read(); w[2] = f.tell()
+        if text.strip(): new.append(clean(text.strip())[-3000:])
+        if over: OPEN.remove(w); f.close()
+    return "\n".join(new)
+def mac(asked):
+    import tempfile
+    cmd = asked.strip().strip("`"); TYPED.append(cmd)
+    if m := re.match(r"OPEN[:\s]+(.+)", cmd):
+        name = m[1].strip().strip("\"'"); p = Path(name).expanduser(); p = p if p.is_absolute() else H / name if (H / name).exists() else H / "Desktop" / name
+        if not p.exists(): return f"There is no {name} on the Mac."
+        if p.is_dir(): return "The folder opens. In it: " + (", ".join(sorted(x.name for x in p.iterdir())) or "nothing")
+        if p.suffix != ".command": return "It opens, and says:\n" + clean(p.read_text(errors="replace")[:3000])
+        args = ["/bin/zsh", str(p)]
+    else: args = ["/bin/zsh", "-lc", cmd]
+    f = tempfile.TemporaryFile("w+", errors="replace")
+    OPEN.append([subprocess.Popen(args, cwd=H, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True), f, 0])
+    return "The Mac shows:\n" + (shown(90 if "gh auth login" not in cmd else 5) or "nothing new") + ("\n(It is still going.)" if OPEN else "")
 tg = Telegram(OURO.parent, say, dict(keys=KEYS, model=MODEL, bearer=bearer, headers=HEAD), {ROSAS: "rosa-kitchen", STAND_IN: f"{who}-kitchen", FINE: f"{who}-kitchen"})
 say("the secret's Copilot entry has:", ", ".join(sorted(conf)), "| token kind:", TOKEN[:4] if TOKEN[:4] in ("gho_", "ghu_", "ghp_", "gith") else "another", "| length", len(TOKEN))
 try: say("the player's own model says:", ask([{"role": "user", "content": "Say hi"}]))
@@ -160,6 +184,7 @@ seen = [{"role": "system", "content": RULES}, {"role": "user", "content": "The c
 BOTS = [tg.token]
 started, ended, waited, bot_made, said = time.time(), "", 0, False, 0
 def back(text):
+    more = shown(); text += f"\n\nThe Terminal window on the Mac now also shows: {more}" if more else ""; more and say("   the Mac, later: " + more.replace("\n", "\n   "))
     late = news(); text += f"\n\nJuniper has also written: {late}" if late else ""; late and say("   Juniper, on its own: " + late.replace("\n", "\n   "))
     seen.append({"role": "user", "content": text})
 # 30 lines and 45 minutes: chosen 2026-12-28 for this one run by slugger-mini-ouroboros-4134, to fit the job's hour. A guess.
@@ -177,7 +202,7 @@ while said < 30 and time.time() - started < 45 * 60:
         if "revoke" in rest.lower() and bot_made: tg.token = new_token(); BOTS.append(tg.token); back(f"BotFather answered: Your token for @{tg.username} was replaced with a new one: {tg.token}")
         elif bot_made: back(f"BotFather lists one bot of yours, @{tg.username}. Its API token: {tg.token}")
         else:
-            names = [n for n in re.findall(r"\w+bot\b", rest, re.I) if len(n) > 4]
+            names = [n for n in re.findall(r"\w+bot\b", rest, re.I) if len(n) > 4 and n.lower() != "newbot"]
             tg.username = names[-1] if names else f"{who}_agent_bot"; bot_made = True
             back(f"You did what Juniper told you. BotFather answered: Done! Congratulations on your new bot. You will find it at t.me/{tg.username}. Use this token to access the HTTP API: {tg.token}")
     elif kind == "GITHUB":
@@ -193,6 +218,7 @@ while said < 30 and time.time() - started < 45 * 60:
         else: back("That company's sign-up page isn't working today.")
     elif kind == "PC" and who == "walt":
         back("Your PC shows: " + pc(rest))
+    elif kind == "MAC" and who != "walt": told = mac(rest); say("   the Mac: " + told.replace("\n", "\n   ")); back(told)
     elif kind == "FILE": told = save(rest); say("   the Mac:", told); back(told)
     elif kind == "ROSA":
         back("Rosa: " + rosa(rest))
@@ -207,7 +233,7 @@ while said < 30 and time.time() - started < 45 * 60:
 
 agents = sorted(p.name for p in BUNDLES.glob("*.ouro")); minutes = round((time.time() - started) / 60, 1)
 answered = [t for t in tg.sent if t]
-SKIP, SECRET = {"Library", "AgentBundles", "work", "node_modules", ".cargo", ".rustup", ".git", "newcomer-gh"}, (TOKEN, ROSAS, STAND_IN, FINE, *EVER, *BOTS)
+SKIP, SECRET = {"actions-runner", "Library", "AgentBundles", "work", "node_modules", ".cargo", ".rustup", ".git", "newcomer-gh"}, (TOKEN, ROSAS, STAND_IN, FINE, *EVER, *BOTS)
 def holds(p):
     try: return p.is_file() and p.stat().st_size < 100_000 and any(k in p.read_text(errors="ignore") for k in SECRET)
     except OSError: return False
@@ -217,8 +243,11 @@ for a in new:
     say("\n", a, run(OURO, "status", "--agent", a[:-5])[1][:700])
     say("its settings think with:", json.dumps({k: v for k, v in json.loads((BUNDLES / a / "agent.json").read_text()).items() if k in ("outward", "inner")}))
 say("models asked of the Anthropic stand-in (one claude-sonnet-5 is the trial's own first check):", json.dumps(tg.billed))
-row = f"| {NAME} | {ended or 'ran out of turns or time'} | {', '.join(new) or 'none'} | {'yes: ' + answered[0][:200] if answered else 'no'} | {said} | {minutes} | {round(waited / 60, 1)} | {', '.join(left) or 'none'} |"
-table = "| who | why they stopped | agent made | answered on the phone | lines | minutes | of them waiting for Juniper | files left with a key |\n|---|---|---|---|---|---|---|---|\n" + clean(row).replace("\n", " ") + "\n"
+row = f"| {NAME} | {ended or 'ran out of turns or time'} | {', '.join(new) or 'none'} | {'yes: ' + answered[0][:200] if answered else 'no'} | {said} | {minutes} | {round(waited / 60, 1)} | {', '.join(left) or 'none'} | {len(TYPED)} |"
+table = "| who | why they stopped | agent made | answered on the phone | lines | minutes | of them waiting for Juniper | files left with a key | had to type or open something on the Mac |\n|---|---|---|---|---|---|---|---|---|\n" + clean(row).replace("\n", " ") + "\n"
 say("\nasked GitHub to cancel:", tg.cancelled or "nothing"); say("\n" + table); open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(table)
 for a in agents: run(OURO, "down", "--agent", a[:-5])
+for p, *_ in OPEN:
+    try: os.killpg(p.pid, 15)
+    except ProcessLookupError: pass
 tg.stop()
