@@ -147,19 +147,24 @@ pub(crate) fn naming_fallback(
     let named = move |error| {
         let mut tried = before.as_ref().map_or_else(Vec::new, |f| f.tried.clone());
         let first = tried.first().map(|t| t.outcome.clone());
+        let beside = before.as_ref().is_some_and(ModelFallback::is_beside);
         let (outcome, said) = match (&error, &first) {
             (ModelError::Refused(why), _) => (why.to_string(), why.said().cloned()),
             (
                 ModelError::UnsupportedModel(_)
                 | ModelError::InvalidRequest(_)
                 | ModelError::ContextOverflow(_),
-                Some(_),
+                _,
             ) if handed_over => (TriedModel::NOT_ASKED.to_string(), None),
             _ => return error,
         };
         let refused = outcome != TriedModel::NOT_ASKED;
         // What the usual model's provider said decides who is asked, and stands when nobody answers.
-        let category = first.unwrap_or_else(|| outcome.clone());
+        // Nobody has asked that one yet for a model beside it: `cyber` has the longest list.
+        let category = match beside {
+            true => "cyber".to_string(),
+            false => first.unwrap_or_else(|| outcome.clone()),
+        };
         let asked = before.as_ref().map_or(&from, |f| &f.to).clone();
         let model = plain(&from);
         let documented = permitted(&model, &category);
@@ -171,9 +176,23 @@ pub(crate) fn naming_fallback(
             outcome: outcome.clone(),
             said,
         });
-        cancel.set_models_tried(tried.clone());
+        // The turn has its own list, of the model this was asked beside.
+        if !beside {
+            cancel.set_models_tried(tried.clone());
+        }
         if refused && !may_go_on(&outcome) && !(others_turn && names_no_category(&outcome)) {
             return with_its_words(outcome, tried.last());
+        }
+        if beside {
+            // The usual model's own block says who is next, if there is one.
+            return ModelError::RefusedForNow {
+                category: outcome,
+                fallback: Box::new(ModelFallback {
+                    from: from.clone(),
+                    tried,
+                    ..ModelFallback::default()
+                }),
+            };
         }
         let is_new = |id: &str| !tried.iter().any(|t| plain(&t.model) == plain(id));
         let barred = |id: &str| never.contains(&plain(id));
@@ -336,6 +355,35 @@ mod tests {
         let gone = ModelError::UnsupportedModel("gone".into());
         let (order, end) = asked("claude-opus-5.6", &[cyber(), gone], Some(all()));
         assert_eq!((order.len(), end), (6, cyber()));
+    }
+
+    #[test]
+    fn one_asked_beside_the_usual_model_names_nobody_and_goes_no_further_than_it_would() {
+        let ends = |to: &str, error: ModelError| {
+            let mut request = ModelRequest::new("outward", "claude-opus-5.6", Vec::new());
+            request.fallback = Some(ModelFallback::beside("claude-opus-5.6", to));
+            let cancel = CancelToken::new();
+            let error = naming_fallback(Err(error), &request, Some(all()), &cancel).err();
+            assert!(
+                cancel.models_tried().is_empty(),
+                "the turn has its own list"
+            );
+            error.unwrap()
+        };
+        let gone = ModelError::UnsupportedModel("gone".into());
+        for (error, outcome) in [(cyber(), "cyber"), (gone, TriedModel::NOT_ASKED)] {
+            let ModelError::RefusedForNow { fallback, .. } = ends("claude-opus-5.5", error) else {
+                panic!("the turn was ended");
+            };
+            assert_eq!((fallback.to.as_str(), fallback.then.len()), ("", 0));
+            let [tried] = &fallback.tried[..] else {
+                panic!("{fallback:?}");
+            };
+            let tried = (tried.model.as_str(), tried.outcome.as_str());
+            assert_eq!(tried, ("claude-opus-5.5", outcome));
+        }
+        let kept_back = ModelError::Refused("general_harms".into());
+        assert_eq!(ends("claude-opus-5.5", kept_back.clone()), kept_back);
     }
 
     #[test]
