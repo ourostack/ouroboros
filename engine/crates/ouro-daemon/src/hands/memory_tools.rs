@@ -740,6 +740,7 @@ impl ToolExecutor for MemoryTools {
                     }
                 }),
             )
+            .for_nothing()
             .with_effect(Effect::Read, false),
         ]
     }

@@ -768,10 +768,20 @@ fn what_a_words_request_read_from_the_cache_is_kept_in_numbers() {
             .attr("cache_write_tokens", "a private word")
             .attr("said", "a private word"),
     );
-    let sql = "SELECT turn_id, request FROM daemon_events";
+    for how in ["let_go_after_ms", "failed_after_ms"] {
+        sink.emit(TelemetryEvent::new("engine", "word_request", Level::Info, T0).attr(how, 10_200));
+    }
+    let sql = "SELECT turn_id, request FROM daemon_events ORDER BY seq";
     let found = (store.query_readonly(sql, QueryOptions::default())).unwrap();
-    let request = r#"{"cache_read_tokens":400000,"first_byte_ms":2700,"input_tokens":7}"#;
-    assert_eq!(found.rows, [json!({"turn_id": 42, "request": request})]);
+    let requests = [
+        r#"{"cache_read_tokens":400000,"first_byte_ms":2700,"input_tokens":7}"#,
+        r#"{"let_go_after_ms":10200}"#,
+        r#"{"failed_after_ms":10200}"#,
+    ];
+    assert_eq!(
+        found.rows,
+        requests.map(|request| json!({"turn_id": 42, "request": request}))
+    );
 }
 
 #[test]

@@ -647,25 +647,38 @@ enum Answer {
     AWhileLater(Box<Answer>),
     /// Begins to say it, then hangs while they write.
     HangsOnceBegun(Vec<ModelEvent>),
+    /// A word that begins, and fails once another model takes over from the request beside it.
+    BreaksOffOnceHandedOver(ModelEvent, ModelError),
     /// Hangs, and an answer goes out beside the turn meanwhile.
     HangsAsTheyAreAnswered,
     /// Thinks for this long first.
     After(Duration, Box<Answer>),
+    /// Begins to say it and never gets to its end, until it is let go.
+    Hangs(Vec<ModelEvent>),
+    /// Its provider has heard the request, and it thinks on as the other answer says.
+    Heard(Box<Answer>),
     /// Somebody stops the turn.
     IsStopped,
     /// Panics while the turn reads it, and leaves what it was asked under.
     Panics(Arc<Mutex<CancelToken>>),
     /// Thinks until that many words were asked for.
     OnceAsked(usize, Box<Answer>),
-    /// Thinks until every word asked for has begun, and one at least.
+    /// Thinks until every word asked for is all there, and one at least.
     OnceWordBegan(Box<Answer>),
+    /// With its request, the turn has read what was unread.
+    Reads(Arc<AtomicBool>, Box<Answer>),
+    /// Thinks until that many calls have begun to run.
+    OnceCalled(usize, Box<Answer>),
+    /// Thinks until that many of the turn's requests, but those for a word, were asked for.
+    OnceStepsAsked(usize, Box<Answer>),
     /// A word that thinks until that many other requests have begun, unless it was asked for alone.
     OnceStepsBegan(usize, Box<Answer>),
 }
 use Answer::{
-    AWhileLater, After, BlockedAsTheyWrite, Fails, HangsAsTheyAreAnswered, HangsOnceBegun,
-    IsStopped, OnceAsked, OnceStepsBegan, OnceWordBegan, Panics, Says, SaysAsTheyWrite, SaysSlowly,
-    Silence, TakenAsTheyWrite, ThinksAsTheyWrite,
+    AWhileLater, After, BlockedAsTheyWrite, BreaksOffOnceHandedOver, Fails, Hangs,
+    HangsAsTheyAreAnswered, HangsOnceBegun, Heard, IsStopped, OnceAsked, OnceCalled,
+    OnceStepsAsked, OnceStepsBegan, OnceWordBegan, Panics, Reads, Says, SaysAsTheyWrite,
+    SaysSlowly, Silence, TakenAsTheyWrite, ThinksAsTheyWrite,
 };
 
 /// A model on real time, which answers the request for a first word apart from the turn's others.
@@ -677,6 +690,8 @@ struct Thinker {
     turn: CancelToken,
     words_asked: AtomicUsize,
     words_begun: Arc<AtomicUsize>,
+    /// How many calls have begun to run.
+    called: Arc<AtomicUsize>,
     /// How many requests of the turn's others have, which is once the turn's side knows.
     steps_begun: Arc<AtomicUsize>,
     /// Whether a word is asked for only after a request that had said nothing.
@@ -702,10 +717,17 @@ impl Thinker {
         token: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         let think_until = |enough: &dyn Fn() -> bool| {
+            let asked_at = Instant::now();
             while !enough() {
                 if token.is_cancelled() {
                     return Err(ModelError::Cancelled);
                 }
+                // Longer than any one answer's own patience, which says more.
+                let waited = asked_at.elapsed();
+                assert!(
+                    waited < PATIENCE * 2,
+                    "what this answer waits for never came"
+                );
                 std::thread::sleep(Duration::from_millis(1));
             }
             Ok(())
@@ -720,6 +742,8 @@ impl Thinker {
                 events
             }
             ThinksAsTheyWrite(then) => {
+                // What comes before the turn waits for this is read at once, and nothing hangs.
+                think_until(&|| self.turn.alive_inside() == Alive::ModelOpen)?;
                 token.steer_said("and this", Vec::new(), BEGAN);
                 if token.is_cancelled() {
                     return Err(ModelError::Cancelled);
@@ -760,6 +784,16 @@ impl Thinker {
                 });
                 return Ok(Box::new(events.into_iter().map(Ok).chain(hangs)));
             }
+            BreaksOffOnceHandedOver(begins, error) => {
+                let (token, begun) = (token.clone(), Arc::clone(&self.words_begun));
+                let asked = self.words_asked.load(Ordering::SeqCst);
+                let breaks_off = std::iter::once_with(move || {
+                    begun.store(asked, Ordering::SeqCst);
+                    crate::patience::until("the turn handed over", || !token.leaves_room());
+                    Err(error)
+                });
+                return Ok(Box::new(std::iter::once(Ok(begins)).chain(breaks_off)));
+            }
             HangsAsTheyAreAnswered => {
                 token.steer_note("sent beside you: At 4.", None, false);
                 token.asks_again();
@@ -776,8 +810,36 @@ impl Thinker {
             }
             Silence => {
                 let asked_at = Instant::now();
-                think_until(&|| asked_at.elapsed() >= PATIENCE)?;
+                let over = think_until(&|| asked_at.elapsed() >= PATIENCE);
+                if asked {
+                    self.words_begun.fetch_add(1, Ordering::SeqCst);
+                }
+                over?;
                 panic!("nothing cut this silence short: the word may have been asked for before it")
+            }
+            Hangs(events) => {
+                token.heard();
+                self.answered.lock().unwrap().push((asked, req.effort));
+                let token = token.clone();
+                let hangs = std::iter::from_fn(move || {
+                    while !token.is_cancelled() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    None
+                });
+                return Ok(Box::new(events.into_iter().map(Ok).chain(hangs)));
+            }
+            Heard(then) => {
+                token.heard();
+                return self.answer(*then, asked, req, token);
+            }
+            OnceCalled(calls, then) => {
+                think_until(&|| self.called.load(Ordering::SeqCst) >= calls)?;
+                return self.answer(*then, asked, req, token);
+            }
+            OnceStepsAsked(steps, then) => {
+                think_until(&|| self.stepped.lock().unwrap().len() >= steps)?;
+                return self.answer(*then, asked, req, token);
             }
             OnceAsked(words, then) => {
                 think_until(&|| self.words_asked.load(Ordering::SeqCst) >= words)?;
@@ -786,6 +848,10 @@ impl Thinker {
             OnceStepsBegan(enough, then) => {
                 let begun = || self.steps_begun.load(Ordering::SeqCst) >= enough;
                 think_until(&|| begun() || !req.beside_another)?;
+                return self.answer(*then, asked, req, token);
+            }
+            Reads(unread, then) => {
+                unread.store(false, Ordering::SeqCst);
                 return self.answer(*then, asked, req, token);
             }
             OnceWordBegan(then) => {
@@ -802,26 +868,47 @@ impl Thinker {
             false => &self.steps_begun,
         };
         let (token, begun) = (token.clone(), Arc::clone(begun));
-        Ok(Box::new(events.into_iter().enumerate().map(
-            move |(i, event)| {
-                // The turn has its first event by now, so nothing may cut the rest off.
-                assert!(i == 0 || !token.is_cancelled(), "cut off once it had begun");
-                if written_once_taken && i == 1 {
-                    while token.was_let_go().is_none() {
-                        std::thread::sleep(Duration::from_millis(1));
+        // Asked for what comes after its end, the turn has all of it.
+        let over = asked.then(|| Arc::clone(&begun));
+        let over = std::iter::from_fn(move || {
+            over.iter().for_each(|over| {
+                over.fetch_add(1, Ordering::SeqCst);
+            });
+            None
+        });
+        Ok(Box::new(
+            events
+                .into_iter()
+                .enumerate()
+                .map(move |(i, event)| {
+                    // The turn has its first event by now, so nothing may cut the rest off. A word
+                    // that nobody has seen yet still gives way to the answer.
+                    let cut_off = !asked && i > 0 && token.is_cancelled();
+                    assert!(!cut_off, "cut off once it had begun");
+                    if written_once_taken && i == 1 {
+                        while token.was_let_go().is_none() {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        token.steer_said("and this", Vec::new(), BEGAN);
                     }
-                    token.steer_said("and this", Vec::new(), BEGAN);
-                }
-                if i == 1 {
-                    begun.fetch_add(1, Ordering::SeqCst);
-                }
-                Ok(event)
-            },
-        )))
+                    if i == 1 && !asked {
+                        begun.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(event)
+                })
+                .chain(over),
+        ))
     }
 }
 
+/// The room every chat here has left: 2,000 bytes, at 2 for each token.
+const ROOM_TOKENS: usize = 1_000;
+
 impl ModelExecutor for Thinker {
+    fn room_tokens(&self) -> Option<usize> {
+        Some(ROOM_TOKENS)
+    }
+
     fn complete(&self, req: &ModelRequest, token: &CancelToken) -> Result<ModelStream, ModelError> {
         assert!(Turn::current().is_some(), "asked outside its turn");
         let asked = req.messages.last().unwrap().text().contains(ASKED);
@@ -863,6 +950,8 @@ impl ModelExecutor for Thinker {
             self.words_to.lock().unwrap().push(to);
             self.words_asked.fetch_add(1, Ordering::SeqCst);
         } else {
+            // Less what only this one was told, of a word that was on its way.
+            sent.retain(|block| !format!("{block:?}").contains("being written"));
             let first = (req.asked_model().to_string(), sent);
             self.stepped.lock().unwrap().push(first);
         }
@@ -875,6 +964,7 @@ struct Kept {
     calls: Mutex<Vec<(String, Value)>>,
     turn: CancelToken,
     clock: Arc<ManualClock>,
+    called: Arc<AtomicUsize>,
     sink: MemorySink,
     /// What they were shown or sent, each with how many rows of the first request there were then.
     got: Mutex<Vec<(String, usize)>>,
@@ -894,15 +984,43 @@ impl ToolExecutor for Kept {
         let tool = |name: &str| {
             ToolDescriptor::new(name, "does it", json!({})).with_effect(Effect::Write, false)
         };
-        ["send_message", "set_effort", "shell", "rest"]
+        let mut tools: Vec<_> = ["send_message", "set_effort", "shell", "rest"]
             .map(tool)
-            .into()
+            .into();
+        let looks = |name: &str| ToolDescriptor::new(name, "looks", json!({})).for_nothing();
+        tools.push(looks("look_up"));
+        tools.push(looks("web_look").for_web_lookup());
+        tools
     }
 
-    fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        token: &CancelToken,
+    ) -> ToolOutcome {
+        if call.input["for"] == "ever" {
+            self.called.fetch_add(1, Ordering::SeqCst);
+            while !token.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            return ToolOutcome::error("stopped");
+        }
+        self.execute(call, ctx)
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
         if call.name == "rest" {
             return ToolOutcome::ok("rested");
         }
+        if let Some(size) = call.input["size"].as_u64() {
+            let fits = ctx.room_bytes.is_some_and(|room| room as u64 >= size);
+            return ToolOutcome::ok(match fits {
+                true => "x".repeat(size as usize),
+                false => "doesn't fit".into(),
+            });
+        }
+        self.called.fetch_add(1, Ordering::SeqCst);
         if call.input["command"] == "stop" {
             self.turn.cancel();
         }
@@ -959,6 +1077,8 @@ struct Ran {
     /// How many requests in a row had hung by then, each time one was let go for that.
     hung: Vec<u64>,
     stepped: Vec<(String, Vec<ContentBlock>)>,
+    /// The hooks that ran for its look-ups, in order.
+    hooked: Vec<Value>,
 }
 
 /// Runs a turn whose first word is due after `within`.
@@ -988,19 +1108,19 @@ fn speak_on(
     words: Vec<Answer>,
     steps: Vec<Answer>,
 ) -> Ran {
-    speak_bringing(None, cancel, waiting, within, words, steps)
+    speak_with(|_| (), cancel, waiting, within, words, steps)
 }
 
-fn speak_bringing(
-    brings: Option<Arc<dyn Brings>>,
+fn speak_with(
+    set: impl FnOnce(&mut TurnConfig),
     cancel: CancelToken,
     waiting: Waiting,
     within: Duration,
     words: Vec<Answer>,
     steps: Vec<Answer>,
 ) -> Ran {
-    speak_about_bringing(
-        brings,
+    speak_about_with(
+        set,
         cancel,
         waiting,
         within,
@@ -1018,11 +1138,11 @@ fn speak_about(
     steps: Vec<Answer>,
     go: Message,
 ) -> Ran {
-    speak_about_bringing(None, cancel, waiting, within, words, steps, go)
+    speak_about_with(|_| (), cancel, waiting, within, words, steps, go)
 }
 
-fn speak_about_bringing(
-    brings: Option<Arc<dyn Brings>>,
+fn speak_about_with(
+    set: impl FnOnce(&mut TurnConfig),
     cancel: CancelToken,
     waiting: Waiting,
     within: Duration,
@@ -1032,6 +1152,7 @@ fn speak_about_bringing(
 ) -> Ran {
     let streams = waiting.streams;
     let handed_over = waiting.sense == "imessage";
+    let called = Arc::<AtomicUsize>::default();
     let model = Thinker {
         words: Mutex::new(words.into()),
         steps: Mutex::new(steps.into()),
@@ -1039,6 +1160,7 @@ fn speak_about_bringing(
         turn: cancel.clone(),
         words_asked: AtomicUsize::default(),
         words_begun: Arc::default(),
+        called: Arc::clone(&called),
         steps_begun: Arc::default(),
         word_follows: !within.is_zero(),
         stepped: Mutex::default(),
@@ -1051,11 +1173,19 @@ fn speak_about_bringing(
         calls: Mutex::default(),
         turn: cancel.clone(),
         clock: Arc::clone(&clock),
+        called,
         sink: MemorySink::default(),
         got: Mutex::default(),
     };
     let (hooks, policy, approvals) = (
-        Hooks::empty(),
+        Hooks::from_json(
+            r#"{"hooks":[
+              {"event":"PreToolUse","matcher":"look_up","action":{"decision":"allow"}},
+              {"event":"PostToolUse","matcher":"look_up","action":{"decision":"allow"}}
+            ]}"#,
+            Arc::new(SecretRedactor::new()),
+        )
+        .unwrap(),
         PolicyEngine::default(),
         MemoryApprovalStore::default(),
     );
@@ -1082,7 +1212,7 @@ fn speak_about_bringing(
         budget_tokens: None,
     });
     cfg.rest_enabled = true;
-    cfg.brings = brings;
+    set(&mut cfg);
     cfg.waiting = Some(Waiting {
         word_within: Some(within),
         wait: Wait::since(BEGAN),
@@ -1122,7 +1252,9 @@ fn speak_about_bringing(
     };
     let requested = events.iter().filter(|e| e.name == "word_request");
     let hung = (events.iter()).filter(|e| e.name == "hung_request_let_go");
+    let hooked = events.iter().filter(|e| e.name == "hook_run");
     Ran {
+        hooked: hooked.map(|e| e.attrs["hook_event"].clone()).collect(),
         requested: requested.cloned().collect(),
         hung: hung.filter_map(|e| e.attrs["times"].as_u64()).collect(),
         told: of("first_word_")
@@ -1158,6 +1290,8 @@ const SLOW: Duration = Duration::from_millis(50);
 /// Long enough for a request to fail, or answer, before a word is due.
 const UNHURRIED: Duration = Duration::from_millis(500);
 const SOON: Duration = Duration::from_millis(20);
+/// Long enough for what is on its way to come first, on a busy machine too.
+const A_WHILE: Duration = Duration::from_secs(1);
 const LATER: Duration = Duration::from_secs(600);
 const WORD: (bool, Option<Effort>) = (true, Some(Effort::High));
 const STEP: (bool, Option<Effort>) = (false, Some(Effort::High));
@@ -1262,6 +1396,36 @@ fn a_delayed_picture_refusal_does_not_remember_a_failed_omission() {
     assert_eq!(pictures(&ran.stepped[2]), ["damaged"]);
     assert_eq!(pictures(&ran.stepped[3]), ["good"]);
     assert_eq!(pictures(ran.stepped.last().unwrap()), ["good"]);
+}
+
+/// The line was asked for with both pictures, and is refused once the turn knows which one is
+/// damaged. Only that one stays out.
+#[test]
+fn a_line_refused_after_a_step_blames_no_good_picture() {
+    let invalid = || Fails(ModelError::InvalidRequest("bad picture".into()));
+    let line = Says(words_with_more(false).remove(0));
+    let ran = speak_about_with(
+        |cfg| cfg.thinking = None,
+        CancelToken::new(),
+        ari(false),
+        UNHURRIED,
+        vec![OnceStepsAsked(3, Box::new(invalid())), line],
+        vec![
+            invalid(),
+            OnceAsked(1, Box::new(look_up("l1"))),
+            OnceAsked(2, Box::new(look_up("l2"))),
+            Says(rest()),
+        ],
+        Message::user(vec![
+            ContentBlock::text("Which of these is my train?"),
+            ContentBlock::media("damaged", "image/png", None),
+            ContentBlock::media("good", "image/png", None),
+        ]),
+    );
+    assert_eq!(reached(&ran)[0], "Checking the timetable.");
+    for step in &ran.stepped[1..] {
+        assert_eq!(pictures(step), ["good"]);
+    }
 }
 
 /// The pictures that a request other than a word's was sent.
@@ -1790,6 +1954,34 @@ fn a_hung_request_beside_a_word_is_let_go_too() {
     }
 }
 
+/// The line hangs, and so does the step that a look-up let the turn ask for meanwhile.
+#[test]
+fn a_hung_line_and_the_hung_step_after_a_look_up_are_let_go_too() {
+    let line = Hangs(vec![ModelEvent::TextDelta("Checking".into())]);
+    let hangs = ThinksAsTheyWrite(Box::new(Silence));
+    let looks = OnceAsked(1, Box::new(look_up("l1")));
+    let steps = vec![looks, hangs, Says(tells(false)), Says(rest())];
+    let ran = speak(stuck(ari(false)), SOON, vec![line], steps);
+    assert_eq!(reached(&ran), ["The code is 4711."]);
+    assert_eq!(ran.hung, [1]);
+    let said = format!("{:?}", ran.history);
+    assert_eq!(said.matches("and this").count(), 1);
+}
+
+/// Each time counts once, and the line that hung was a try: there are two.
+#[test]
+fn a_line_and_the_request_beside_it_that_hang_together_count_as_one() {
+    let line = || Hangs(vec![ModelEvent::TextDelta("Checking".into())]);
+    let hangs = |lines| {
+        let hangs = ThinksAsTheyWrite(Box::new(Silence));
+        OnceAsked(lines, Box::new(hangs))
+    };
+    let steps = vec![hangs(1), hangs(2), Says(tells(false)), Says(rest())];
+    let ran = speak(stuck(ari(false)), SOON, vec![line(), line()], steps);
+    assert_eq!(ran.hung, [1, 2]);
+    assert_eq!(reached(&ran), ["The code is 4711."]);
+}
+
 /// A provider can fall silent in the middle of an answer or of a call, before they see any of it.
 #[test]
 fn a_request_that_hangs_once_begun_before_they_see_any_of_it_is_let_go() {
@@ -1820,12 +2012,13 @@ fn a_request_that_hangs_once_begun_before_they_see_any_of_it_is_let_go() {
 /// Else a model that is only slow would never get to its answer while they keep writing.
 #[test]
 fn each_hung_request_in_a_row_gets_longer_whatever_words_they_got_meanwhile() {
-    let hangs = || {
+    let hangs = |sent| {
         let hangs = ThinksAsTheyWrite(Box::new(Silence));
-        OnceWordBegan(Box::new(AWhileLater(Box::new(hangs))))
+        OnceCalled(sent, Box::new(hangs))
     };
     let word = || Says(words_with_more(false).remove(0));
-    let steps = vec![hangs(), hangs(), Says(tells(false)), Says(rest())];
+    let answer = OnceAsked(3, Box::new(Says(tells(false))));
+    let steps = vec![hangs(1), hangs(2), answer, Says(rest())];
     let words = vec![word(), word(), word()];
     let ran = speak(stuck(ari(false)), SOON, words, steps);
     assert_eq!(ran.hung, [1, 2]);
@@ -2115,7 +2308,14 @@ fn what_comes_back_with_a_word_is_read_before_the_answer_is_written() {
     let steps = vec![Silence, Says(tells(false)), Says(rest())];
     let brings: Arc<dyn Brings> = Arc::new(BringsOnce::default());
     let turn = CancelToken::new();
-    let ran = speak_bringing(Some(brings), turn, ari(false), SOON, vec![word], steps);
+    let ran = speak_with(
+        |cfg| cfg.brings = Some(brings),
+        turn,
+        ari(false),
+        SOON,
+        vec![word],
+        steps,
+    );
     assert_eq!(names(&ran), ["send_message", "send_message"]);
     assert_eq!(brought(&ran), 1);
     let let_go = |(what, _): &(String, u64)| what == "let_go_more_to_read";
@@ -2130,7 +2330,14 @@ fn an_answer_still_owed_after_the_list_is_asked_for_again_when_it_is_blank() {
         let steps = vec![Silence, Says(blank), Says(tells(false)), Says(rest())];
         let brings: Arc<dyn Brings> = Arc::new(BringsOnce::default());
         let turn = CancelToken::new();
-        let ran = speak_bringing(Some(brings), turn, ari(false), SOON, vec![word], steps);
+        let ran = speak_with(
+            |cfg| cfg.brings = Some(brings),
+            turn,
+            ari(false),
+            SOON,
+            vec![word],
+            steps,
+        );
         assert_eq!(reached(&ran).len(), 2);
     }
 }
@@ -2145,7 +2352,14 @@ fn what_comes_back_with_a_message_waits_for_the_calls_beside_it() {
     let given = Some(Arc::clone(&brings) as Arc<dyn Brings>);
     let hour = Duration::from_secs(3600);
     let turn = CancelToken::new();
-    let ran = speak_bringing(given, turn, ari(false), hour, Vec::new(), steps);
+    let ran = speak_with(
+        |cfg| cfg.brings = given,
+        turn,
+        ari(false),
+        hour,
+        Vec::new(),
+        steps,
+    );
     assert_eq!(names(&ran)[0], "send_message");
     assert!(!brings.0.load(Ordering::SeqCst));
     assert_eq!(brought(&ran), 0);
@@ -2163,7 +2377,14 @@ fn a_rest_beside_a_message_waits_until_what_came_back_is_read() {
         let brings: Arc<dyn Brings> = Arc::new(BringsOnce(AtomicBool::new(nothing_to_read)));
         let hour = Duration::from_secs(3600);
         let turn = CancelToken::new();
-        let ran = speak_bringing(Some(brings), turn, ari(false), hour, Vec::new(), steps);
+        let ran = speak_with(
+            |cfg| cfg.brings = Some(brings),
+            turn,
+            ari(false),
+            hour,
+            Vec::new(),
+            steps,
+        );
         let more = usize::from(!nothing_to_read);
         assert_eq!(brought(&ran), more);
         assert_eq!(reached(&ran).len(), 1 + more);
@@ -2191,51 +2412,410 @@ fn a_rest_that_waited_for_something_to_read_sees_what_they_wrote_meanwhile() {
     let turn = CancelToken::new();
     let brings: Arc<dyn Brings> = Arc::new(TheyWriteMeanwhile(turn.clone()));
     let hour = Duration::from_secs(3600);
-    let ran = speak_bringing(Some(brings), turn, ari(false), hour, Vec::new(), steps);
+    let ran = speak_with(
+        |cfg| cfg.brings = Some(brings),
+        turn,
+        ari(false),
+        hour,
+        Vec::new(),
+        steps,
+    );
     assert!(ran.read.iter().any(|read| read.contains("and this")));
 }
 
-/// A call that begins while a word is written is work, so they still wait for a word. The next
-/// request is out before that is asked for, and doesn't cut it off again.
+/// A look-up brings them nothing, so they still wait for the word that was under way, and no second
+/// one is asked for.
 #[test]
-fn a_word_that_gave_way_to_work_is_written_beside_the_next_request() {
+fn a_word_under_way_goes_out_when_the_reply_beside_it_is_only_work() {
     for streams in [false, true] {
         let more = Says(words_with_more(streams).remove(0));
-        let words = vec![Silence, OnceStepsBegan(2, Box::new(more))];
-        let work = |id, words| OnceAsked(words, Box::new(Says(calls("", &[shell(id)]))));
-        let steps = vec![work("s1", 1), work("s2", 2), Says(rest())];
-        let ran = speak(ari(streams), SOON, words, steps);
-        let all: &[&str] = match streams {
-            true => &["shell", "shell"],
-            false => &["shell", "send_message", "shell"],
-        };
-        assert_eq!(names(&ran), all);
+        let words = vec![OnceStepsAsked(2, Box::new(more))];
+        let look_up = OnceAsked(1, Box::new(look_up("l1")));
+        let ran = speak(
+            ari(streams),
+            SOON,
+            words,
+            vec![look_up, OnceWordBegan(Box::new(Says(says("At 4."))))],
+        );
+        let all: &[&str] = &["look_up", "send_message", "send_message"];
+        assert_eq!(names(&ran), all[..if streams { 1 } else { 3 }]);
         assert_eq!(reached(&ran)[0], "Checking the timetable.");
-        assert_eq!(ran.answered, [STEP, STEP, WORD, STEP]);
+        assert_eq!(ran.answered, [STEP, WORD, STEP]);
+        assert_eq!(ran.told, ["due", "from_word_step"]);
+    }
+}
+
+fn look_up(id: &str) -> Answer {
+    Says(calls(
+        "",
+        &[(id, "look_up", json!({"for": "the timetable"}))],
+    ))
+}
+
+/// What each message of a turn's history did, in order: words, calls and results.
+fn went(ran: &Ran) -> Vec<String> {
+    let blocks = ran.history.iter().skip(1).flat_map(|m| {
+        let person = m.role == Role::User;
+        m.content.iter().filter_map(move |block| match block {
+            ContentBlock::Text { text, .. } if !person => Some(text.clone()),
+            ContentBlock::ToolUse { name, input, .. } => match input["text"].as_str() {
+                Some(text) => Some(text.into()),
+                None => Some(name.clone()),
+            },
+            _ => None,
+        })
+    });
+    blocks.collect()
+}
+
+/// The look-up runs, and the step after it is asked for, before the line is there at all (#6716).
+#[test]
+fn a_look_up_and_the_step_after_it_start_while_the_line_is_written() {
+    for streams in [false, true] {
+        let more = Says(words_with_more(streams).remove(0));
+        let line = OnceCalled(1, Box::new(OnceStepsAsked(2, Box::new(more))));
+        let steps = vec![
+            OnceAsked(1, Box::new(look_up("l1"))),
+            OnceWordBegan(Box::new(Says(says("At 4.")))),
+        ];
+        let ran = speak(ari(streams), SOON, vec![line], steps);
+        assert_eq!(reached(&ran), ["Checking the timetable.", "At 4."]);
+        assert_eq!(ran.answered, [STEP, WORD, STEP]);
+        // As it happened: the look-up's result was there before the line was.
+        let order = went(&ran);
+        let all = ["look_up", "Checking the timetable.", "At 4."];
+        assert_eq!(order[..3], all.map(String::from));
+        // The step that was asked before the line was there leaves it to that.
+        assert!(ran.read.iter().any(|end| end.contains("being written")));
+        assert!(!format!("{:?}", ran.history).contains("being written"));
+        // Made ahead, it is still one call to its hooks.
+        assert_eq!(ran.hooked, ["preToolUse", "postToolUse"]);
+    }
+}
+
+/// Nothing comes back for it, so the look-up, the step after it and the answer go on alone.
+#[test]
+fn a_line_that_never_comes_holds_nothing_back() {
+    for streams in [false, true] {
+        for line in [
+            Silence,
+            Hangs(vec![ModelEvent::TextDelta("MORE: Che".into())]),
+        ] {
+            let waiting = Waiting {
+                word_late: None,
+                ..ari(streams)
+            };
+            let steps = vec![
+                OnceAsked(1, Box::new(look_up("l1"))),
+                look_up("l2"),
+                Says(says("At 4.")),
+            ];
+            let ran = speak(waiting, SOON, vec![line], steps);
+            assert_eq!(went(&ran), ["look_up", "look_up", "At 4."]);
+            assert!(!format!("{:?}{}", ran.history, ran.shown).contains("Che"));
+        }
+    }
+}
+
+/// It changes something, so it would be wrong beside a line that is all there is to say. Nothing has
+/// come back for the line, so that one gives way and is asked for again.
+#[test]
+fn a_change_waits_for_no_line_that_its_provider_has_not_begun() {
+    for streams in [false, true] {
+        let waiting = Waiting {
+            word_late: None,
+            ..ari(streams)
+        };
+        let steps = vec![
+            OnceAsked(1, Box::new(Says(calls("", &[shell("s1")])))),
+            OnceAsked(2, Box::new(OnceWordBegan(Box::new(Says(says("At 4.")))))),
+        ];
+        let words = vec![Silence, Says(words_with_more(streams).remove(0))];
+        let ran = speak(waiting, SOON, words, steps);
+        assert_eq!(
+            went(&ran)[..3],
+            ["shell", "Checking the timetable.", "At 4."]
+        );
+    }
+}
+
+#[test]
+fn a_change_waits_for_a_line_that_is_on_its_way() {
+    for streams in [false, true] {
+        for (line, ran_it) in [
+            (words_with_more(streams).remove(0), true),
+            (says("At 4."), false),
+        ] {
+            let line = Heard(Box::new(OnceStepsBegan(1, Box::new(Says(line)))));
+            let steps = vec![
+                OnceAsked(1, Box::new(Says(calls("", &[shell("s1")])))),
+                Says(rest()),
+            ];
+            let ran = speak(ari(streams), A_WHILE, vec![line], steps);
+            assert_eq!(names(&ran).contains(&"shell"), ran_it);
+            assert_ne!(went(&ran)[0], "shell");
+        }
+    }
+}
+
+/// The line was the whole answer, so what was looked up for another is let go and told to nobody.
+#[test]
+fn a_look_up_under_way_ends_with_the_line_that_was_the_answer() {
+    for streams in [false, true] {
+        let line = OnceCalled(1, Box::new(Says(says("At 4."))));
+        let goes_on = calls("", &[("l1", "look_up", json!({"for": "ever"}))]);
+        let steps = vec![OnceAsked(1, Box::new(Says(goes_on))), Says(rest())];
+        let ran = speak(ari(streams), SOON, vec![line], steps);
+        assert_eq!(reached(&ran), ["At 4."]);
+        assert!(!went(&ran).contains(&"look_up".to_string()));
+    }
+}
+
+#[derive(Debug)]
+struct SaidOnce;
+
+impl Remind for SaidOnce {
+    fn before(&self, _: &ToolCall, seen: &[&ContentBlock]) -> Option<String> {
+        let told = format!("{seen:?}").contains("not on the web");
+        (!told).then(|| "not on the web".into())
+    }
+}
+
+/// What it asks leaves the machine, so what they said about that is read before it, line or none.
+#[test]
+fn a_web_search_waits_for_what_there_is_to_read_first() {
+    for streams in [false, true] {
+        for reminds in [false, true] {
+            let turn = CancelToken::new();
+            let unread = Arc::new(AtomicBool::new(!reminds));
+            let asks_it = Arc::clone(&unread);
+            turn.before_changes(move || asks_it.load(Ordering::SeqCst));
+            let asks = calls("", &[("w1", "web_look", json!({"for": "her name"}))]);
+            let steps = vec![
+                OnceAsked(1, Box::new(Says(asks))),
+                Reads(
+                    unread,
+                    Box::new(OnceAsked(
+                        2,
+                        Box::new(OnceWordBegan(Box::new(Says(says("I'd rather ask you."))))),
+                    )),
+                ),
+            ];
+            let waiting = Waiting {
+                word_late: None,
+                ..ari(streams)
+            };
+            let set = |cfg: &mut TurnConfig| {
+                cfg.remind = reminds.then(|| Arc::new(SaidOnce) as Arc<dyn Remind>);
+            };
+            let words = vec![Silence, Says(words_with_more(streams).remove(0))];
+            let ran = speak_with(set, turn, waiting, SOON, words, steps);
+            assert!(!names(&ran).contains(&"web_look"));
+            let said = ["web_look", "Checking the timetable.", "I'd rather ask you."];
+            assert_eq!(went(&ran)[..3], said);
+        }
+    }
+}
+
+#[test]
+fn a_web_search_after_other_look_ups_waits_for_what_came_during_them() {
+    for streams in [false, true] {
+        let (turn, asked) = (CancelToken::new(), AtomicUsize::new(0));
+        let unread = Arc::new(AtomicBool::new(true));
+        let asks_it = Arc::clone(&unread);
+        // Nothing when the turn first asks, which is before any of them.
+        turn.before_changes(move || {
+            asked.fetch_add(1, Ordering::SeqCst) > 0 && asks_it.load(Ordering::SeqCst)
+        });
+        let asks = calls(
+            "",
+            &[
+                ("l1", "look_up", json!({})),
+                ("w1", "web_look", json!({"for": "her name"})),
+            ],
+        );
+        let steps = vec![
+            OnceAsked(1, Box::new(Says(asks))),
+            Reads(unread, Box::new(Says(says("I'd rather ask you.")))),
+        ];
+        let line = OnceStepsAsked(2, Box::new(Says(words_with_more(streams).remove(0))));
+        let set = |cfg: &mut TurnConfig| cfg.max_parallel_reads = 1;
+        let ran = speak_with(set, turn, ari(streams), SOON, vec![line], steps);
+        assert!(names(&ran).contains(&"look_up"));
+        assert!(!names(&ran).contains(&"web_look"));
+    }
+}
+
+/// What a look-up beside a line may bring is what the chat has left after the message that asks for
+/// it and the look-ups before it, as in turn.
+#[test]
+fn look_ups_beside_a_line_get_the_room_the_chat_has_left() {
+    let file = |id| (id, "look_up", json!({"size": 1_200}));
+    for (thought, asked, whole) in [
+        (0, vec![file("l1")], vec![true]),
+        (0, vec![file("l1"), file("l2")], vec![true, false]),
+        (900, vec![file("l1")], vec![false]),
+    ] {
+        let mut asks = calls("", &asked);
+        let thinking = ContentBlock::Thinking {
+            thinking: "x".repeat(thought),
+            signature: None,
+        };
+        asks.insert(0, ModelEvent::Block(thinking));
+        let steps = vec![
+            OnceAsked(1, Box::new(Says(asks))),
+            OnceWordBegan(Box::new(Says(says("At 4.")))),
+        ];
+        // The next step is asked for beside the line only once every look-up is back.
+        let line = OnceStepsAsked(2, Box::new(Says(words_with_more(false).remove(0))));
+        let set = |cfg: &mut TurnConfig| cfg.max_parallel_reads = 1;
+        let ran = speak_with(set, CancelToken::new(), ari(false), SOON, vec![line], steps);
+        let results = ran.history.iter().flat_map(|m| &m.content);
+        let came_whole: Vec<_> = results
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => {
+                    Some(content.contains(&"x".repeat(1_200)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            came_whole[..whole.len()],
+            whole,
+            "{thought} {:?}",
+            went(&ran)
+        );
+    }
+}
+
+/// It knew nothing of the look-up beside it, so its `rest` doesn't end the turn.
+#[test]
+fn a_line_that_rests_leaves_the_step_after_a_look_up_to_answer() {
+    for streams in [false, true] {
+        let line = OnceStepsAsked(2, Box::new(Says(rest())));
+        let steps = vec![
+            OnceAsked(1, Box::new(look_up("l1"))),
+            OnceWordBegan(Box::new(Says(says("At 4.")))),
+        ];
+        let ran = speak(ari(streams), SOON, vec![line], steps);
+        assert_eq!(went(&ran), ["look_up", "At 4."]);
+    }
+}
+
+/// A line asked for before they wrote again isn't one on what they wrote.
+#[test]
+fn what_they_write_during_a_look_up_ends_the_line_beside_it() {
+    for streams in [false, true] {
+        let asks = calls(
+            "",
+            &[("l1", "look_up", json!({"cmd": "slow, then they write"}))],
+        );
+        let steps = vec![
+            OnceAsked(1, Box::new(Says(asks))),
+            OnceAsked(2, Box::new(OnceWordBegan(Box::new(Says(says("At 4.")))))),
+        ];
+        let words = vec![Silence, Says(words_with_more(streams).remove(0))];
+        let waiting = Waiting {
+            word_late: None,
+            ..ari(streams)
+        };
+        let ran = speak(waiting, SOON, words, steps);
+        assert_eq!(
+            went(&ran)[..3],
+            ["look_up", "Checking the timetable.", "At 4."]
+        );
+        assert!(format!("{:?}", ran.history).contains("and this"));
+    }
+}
+
+/// The word can't know what the request beside it has begun, so its `rest` ends neither.
+#[test]
+fn a_word_that_rests_leaves_what_the_other_request_began() {
+    let rests = || vec![OnceStepsBegan(1, Box::new(Says(rest())))];
+    for streams in [false, true] {
+        let work = OnceAsked(1, Box::new(look_up("l1")));
+        let ran = speak(ari(streams), SOON, rests(), vec![work, Says(rest())]);
+        assert_eq!(names(&ran), ["look_up"]);
+
+        let answer = OnceAsked(1, Box::new(SaysSlowly(SLOW, says("At 4."))));
+        let ran = speak(ari(streams), SOON, rests(), vec![answer]);
+        assert_eq!(ran.history.last().unwrap().text(), "At 4.");
+
+        // The next request reads what the word said, and does the work that is still to do.
+        let said = calls("Noted.", &[("r1", "rest", json!({}))]);
+        let words = vec![Heard(Box::new(OnceStepsBegan(1, Box::new(Says(said)))))];
+        let work = || Says(calls("", &[shell("s1")]));
+        let steps = vec![OnceAsked(1, Box::new(work())), work(), Says(rest())];
+        let ran = speak(ari(streams), A_WHILE, words, steps);
+        assert_eq!(reached(&ran), ["Noted."]);
+        assert_eq!(
+            names(&ran).iter().filter(|name| **name == "shell").count(),
+            1
+        );
+    }
+}
+
+/// The news had opened the turn, so a step that says nothing would end it with their message unread.
+#[test]
+fn who_writes_into_a_turn_with_news_is_answered_after_a_word_that_rests() {
+    let more = "MORE: Checking the timetable.";
+    for said in ["", more] {
+        let word_rests = calls(said, &[("r1", "rest", json!({}))]);
+        let steps = vec![
+            thinks_about_a_note(),
+            Silence,
+            Says(calls("", &[word("w2", false)])),
+            Says(rest()),
+        ];
+        let ran = speak_on(on_news(), ari(false), SOON, vec![Says(word_rests)], steps);
+        assert_eq!(reached(&ran), ["on it"], "{said}");
     }
 }
 
 /// The answer is there, so nobody waits for a line that says it is coming.
 #[test]
-fn an_answer_that_is_ready_goes_out_without_a_late_word() {
-    for streams in [false, true] {
-        let work = |id, words| OnceAsked(words, Box::new(Says(calls("", &[shell(id)]))));
-        let steps = vec![
-            work("s1", 1),
-            work("s2", 2),
-            OnceAsked(3, Box::new(Says(says("It leaves at 4.")))),
-        ];
-        // A call doesn't cut a late word off. The answer does.
-        let late = OnceStepsBegan(2, Box::new(Fails(ModelError::Unavailable("busy".into()))));
-        let ran = speak(ari(streams), SOON, vec![Silence, late, Silence], steps);
-        assert_eq!(ran.history.last().unwrap().text(), "It leaves at 4.");
-        assert_eq!(names(&ran), ["shell", "shell"]);
+fn an_answer_that_is_ready_goes_out_without_a_word() {
+    let beside_word = |answer| OnceAsked(1, Box::new(Says(answer)));
+    let answer = || {
+        (
+            "w",
+            "send_message",
+            json!({"sense": "teams", "conversation_id": "c1", "text": "At 4."}),
+        )
+    };
+    let sent = || calls("", &[answer()]);
+    let and_work = || calls("", &[shell("s1"), answer()]);
+    for (streams, reply) in [
+        (false, says("At 4.")),
+        (true, says("At 4.")),
+        (false, sent()),
+        (true, sent()),
+        (false, and_work()),
+        // They read this as it is written, so it is their first word.
+        (true, calls("At 4.", &[shell("s1")])),
+    ] {
+        let what = format!("{streams} {reply:?}");
+        let mut steps = vec![beside_word(reply)];
+        if what.contains("ToolUse") {
+            steps.push(Says(rest()));
+        }
+        let ran = speak(ari(streams), SOON, vec![Silence], steps);
+        // Where text isn't shown live, the chat sends the turn's last words itself.
+        let last = ran.history.last().unwrap().text();
+        assert_eq!(reached(&ran).first().unwrap_or(&last), "At 4.", "{what}");
+        assert_eq!(ran.told, ["due", "from_turn"], "{what}");
+        // That it was asked for, and how long for nothing, is on record all the same.
+        let [request] = &ran.requested[..] else {
+            panic!("{what}: {:?}", ran.requested);
+        };
+        assert!(request.attrs["let_go_after_ms"].is_u64(), "{what}");
+        assert!(!request.attrs.contains_key("first_byte_ms"), "{what}");
     }
 }
 
 /// A reply that won't reach them is no reason to drop the line that would.
 #[test]
-fn a_late_word_goes_out_beside_a_reply_that_reaches_nobody() {
+fn a_word_goes_out_beside_a_reply_that_reaches_nobody() {
     let label = "[Answered by other/model, because a safety check stopped our/model.]";
     let mut label_then_thought = says("\nNO_REPLY");
     let thought = ModelEvent::Block(ContentBlock::Thinking {
@@ -2244,9 +2824,8 @@ fn a_late_word_goes_out_beside_a_reply_that_reaches_nobody() {
         signature: None,
     });
     label_then_thought.splice(0..0, [ModelEvent::TextDelta(label.into()), thought]);
-    let mut with_call = calls("Let me see.", &[shell("s3")]);
+    let mut with_call = calls("Let me see.", &[("l1", "look_up", json!({}))]);
     *with_call.last_mut().unwrap() = ModelEvent::Stop(StopReason::EndTurn);
-    let work = |id, words| OnceAsked(words, Box::new(Says(calls("", &[shell(id)]))));
     for (sent_before, reply) in [
         (false, says("NO_REPLY")),
         (false, says(label)),
@@ -2257,26 +2836,25 @@ fn a_late_word_goes_out_beside_a_reply_that_reaches_nobody() {
         (true, says("It leaves at 4.")),
     ] {
         let what = format!("{reply:?}");
-        let mut steps = vec![
-            work("s1", 1),
-            work("s2", 2),
-            OnceAsked(3, Box::new(Says(reply))),
-        ];
-        let answer = if sent_before {
-            steps.insert(0, SaysAsTheyWrite(tells(false)));
-            "It leaves at 4."
-        } else {
-            steps.extend([Says(tells(false)), Says(rest())]);
-            "The code is 4711."
-        };
         let line = SaysSlowly(SLOW, words_with_more(false).remove(0));
-        let more = usize::from(sent_before);
-        let fails = Fails(ModelError::Unavailable("busy".into()));
-        let words = vec![
-            Silence,
-            OnceStepsBegan(2 + more, Box::new(fails)),
-            OnceStepsBegan(3 + more, Box::new(line)),
-        ];
+        let (words, steps, answer) = if sent_before {
+            // What it sends takes the place of the first line.
+            let words = vec![Silence, OnceStepsBegan(3, Box::new(line))];
+            let steps = vec![
+                OnceAsked(1, Box::new(Says(tells(false)))),
+                SaysAsTheyWrite(calls("", &[("l1", "look_up", json!({}))])),
+                OnceAsked(2, Box::new(Says(reply))),
+            ];
+            (words, steps, "It leaves at 4.")
+        } else {
+            let words = vec![OnceStepsBegan(1, Box::new(line))];
+            let steps = vec![
+                OnceAsked(1, Box::new(Says(reply))),
+                OnceWordBegan(Box::new(Says(tells(false)))),
+                Says(rest()),
+            ];
+            (words, steps, "The code is 4711.")
+        };
         let ran = speak(ari(false), SOON, words, steps);
         let both = ["Checking the timetable.", answer];
         assert!(reached(&ran).ends_with(&both.map(String::from)), "{what}");
@@ -2289,36 +2867,38 @@ fn a_word_for_who_wrote_into_a_turn_nobody_asked_for_is_written_to_its_end() {
     let turn = CancelToken::new();
     turn.opens_unasked();
     let more = Says(words_with_more(false).remove(0));
-    let words = vec![Silence, OnceStepsBegan(2, Box::new(more))];
+    let words = vec![OnceStepsAsked(3, Box::new(more))];
     let work = |id, words| {
-        let call = calls("", &[(id, "shell", json!({"cmd": "a second"}))]);
+        let call = calls("", &[(id, "look_up", json!({"cmd": "a second"}))]);
         OnceAsked(words, Box::new(Says(call)))
     };
     let steps = vec![
         thinks_about_a_note(),
         work("s1", 1),
-        work("s2", 2),
-        Says(rest()),
+        OnceWordBegan(Box::new(Says(says("At 4.")))),
     ];
     let ran = speak_on(turn, ari(false), SOON, words, steps);
-    assert_eq!(names(&ran), ["shell", "send_message", "shell"]);
-    assert_eq!(ran.answered, [STEP, STEP, WORD, STEP]);
+    assert_eq!(names(&ran), ["look_up", "send_message", "send_message"]);
+    assert_eq!(ran.answered, [STEP, WORD, STEP]);
 }
 
 /// The step began, but that isn't why these words didn't come.
 #[test]
-fn a_late_word_that_fails_is_asked_for_twice_at_most() {
+fn a_word_that_fails_is_asked_for_twice_at_most() {
     let fails = || Box::new(Fails(ModelError::Unavailable("busy".into())));
-    let words = vec![
-        Silence,
-        OnceStepsBegan(2, fails()),
-        OnceStepsBegan(3, fails()),
-    ];
-    let work = |id, words| OnceAsked(words, Box::new(Says(calls("", &[shell(id)]))));
-    let steps = vec![work("s1", 1), work("s2", 2), work("s3", 3), Says(rest())];
+    let words = vec![OnceStepsBegan(1, fails()), OnceStepsBegan(2, fails())];
+    let work = |id, words| {
+        OnceAsked(
+            words,
+            Box::new(Says(calls("", &[(id, "look_up", json!({}))]))),
+        )
+    };
+    let steps = vec![work("s1", 1), work("s2", 2), Says(rest())];
     let ran = speak(ari(false), SOON, words, steps);
-    assert_eq!(names(&ran), ["shell", "shell", "shell"]);
-    assert_eq!(ran.answered, [STEP; 4]);
+    assert_eq!(names(&ran), ["look_up", "look_up"]);
+    assert_eq!(ran.answered, [STEP; 3]);
+    let failed = |e: &TelemetryEvent| e.attrs["failed_after_ms"].is_u64();
+    assert!(ran.requested.len() == 2 && ran.requested.iter().all(failed));
 }
 
 #[test]
@@ -2436,10 +3016,10 @@ fn whoever_takes_over_starts_on_the_answer_at_once_with_an_overdue_word_beside_i
         for streams in [false, true] {
             let blocked = After(stopped_after, Box::new(Fails(blocked_for_now())));
             let blocked = OnceAsked(1, Box::new(blocked));
-            // A call doesn't cut off a word that was already late.
+            // A call waits for a word that its provider has heard.
             let work = OnceAsked(2, Box::new(Says(calls("", &[shell("s1")]))));
             let line = Says(words_with_more(streams).remove(0));
-            let line = OnceStepsBegan(1, Box::new(line));
+            let line = Heard(Box::new(OnceStepsBegan(1, Box::new(line))));
             let steps = vec![blocked, work, Says(rest())];
             let ran = speak(ari(streams), SOON, vec![Silence, line], steps);
             assert_eq!(ran.words_to, [TO_THE_USUAL_MODEL, TO_A_STAND_IN]);
@@ -2462,6 +3042,25 @@ fn a_stand_ins_answer_that_is_ready_before_its_word_goes_out_alone() {
         assert_eq!(ran.answered, [STEP]);
         assert_eq!(ran.told, ["due", "from_turn"]);
     }
+}
+
+/// A line that breaks off once another model takes over was no try: that one still gets a line
+/// beside it, also where one had failed before.
+#[test]
+fn a_line_that_breaks_off_once_the_answer_is_handed_over_was_no_try() {
+    let busy = || ModelError::Unavailable("busy".into());
+    let line = Says(words_with_more(false).remove(0));
+    let words = vec![
+        Fails(busy()),
+        BreaksOffOnceHandedOver(ModelEvent::TextDelta("Checking".into()), busy()),
+        Heard(Box::new(OnceStepsBegan(1, Box::new(line)))),
+    ];
+    let blocked = OnceWordBegan(Box::new(Fails(blocked_for_now())));
+    let work = OnceAsked(3, Box::new(Says(calls("", &[shell("s1")]))));
+    let steps = vec![OnceAsked(2, Box::new(blocked)), work, Says(rest())];
+    let ran = speak(ari(false), SOON, words, steps);
+    let usual = TO_THE_USUAL_MODEL;
+    assert_eq!(ran.words_to, [usual, usual, TO_A_STAND_IN]);
 }
 
 /// Whichever of its two requests is stopped, the next one gets both, the answer first.
@@ -2704,8 +3303,8 @@ fn a_word_that_stays_silent_gives_way_to_an_answer_that_is_there() {
             stuck.cancel();
         });
         let work = OnceAsked(1, Box::new(Says(calls("", &[shell("s1")]))));
-        let steps = vec![work, OnceAsked(2, Box::new(Says(says("At 4."))))];
-        let ran = speak_on(turn, waiting, SOON, vec![Silence, Silence], steps);
+        let steps = vec![work, Says(says("At 4."))];
+        let ran = speak_on(turn, waiting, SOON, vec![Silence], steps);
         assert_eq!(ran.history.last().unwrap().text(), "At 4.");
         assert_eq!(ran.answered, [STEP, STEP]);
     }
@@ -2772,7 +3371,6 @@ fn a_word_given_up_as_it_begins_leaves_the_first_request_free_to_be_asked_twice(
         let turn = CancelToken::new();
         let first = turn.first_request();
         let late = turn.word_beside(&first);
-        assert!(late.stay());
         if begins_before {
             assert!(late.begin());
         }
@@ -2782,10 +3380,10 @@ fn a_word_given_up_as_it_begins_leaves_the_first_request_free_to_be_asked_twice(
         let next = turn.word_beside(&first);
         assert!(next.begin() && !first.may_ask_twice());
         // What it writes is no answer of the first request's, which would end a late one after it.
-        next.answered();
+        next.reaches_them();
         next.give_up();
         let last = turn.word_beside(&first);
-        assert!(last.stay() && !last.is_cancelled());
+        assert!(!last.is_cancelled());
         assert!(first.may_ask_twice());
     }
 }
@@ -2798,10 +3396,18 @@ fn the_word_and_the_request_beside_it_give_way_to_each_other() {
     let word = turn.word_beside(&first);
     assert!(word.begin() && first.begin() && !word.is_cancelled());
 
+    // Work begins, which brings them nothing. An answer does, unless the word has begun.
     let first = turn.first_request();
     let word = turn.word_beside(&first);
     assert!(first.leaves_room() && first.begin() && !first.leaves_room());
+    assert!(!word.is_cancelled());
+    first.reaches_them();
     assert!(word.is_cancelled() && !word.begin() && !turn.is_cancelled());
+    let first = turn.first_request();
+    let word = turn.word_beside(&first);
+    assert!(first.begin() && word.begin());
+    first.reaches_them();
+    assert!(!word.is_cancelled());
 
     // Asked a second time, it takes the place of a word that hasn't begun.
     let first = turn.first_request();
@@ -2814,27 +3420,6 @@ fn the_word_and_the_request_beside_it_give_way_to_each_other() {
     word.take();
     assert!(first.may_ask_twice());
 
-    // A late word outlasts the first answer, but not a second try at a request that hangs.
-    let first = turn.first_request();
-    let word = turn.word_beside(&first);
-    assert!(word.stay() && first.begin() && !word.is_cancelled() && word.begin());
-    let first = turn.first_request();
-    let word = turn.word_beside(&first);
-    assert!(word.stay() && first.may_ask_twice() && word.is_cancelled() && !word.begin());
-    // The whole answer does cut it off, unless the word has begun.
-    let first = turn.first_request();
-    let word = turn.word_beside(&first);
-    assert!(word.stay() && first.begin() && !word.is_cancelled());
-    first.answered();
-    assert!(word.is_cancelled() && !word.begin());
-    let first = turn.first_request();
-    let word = turn.word_beside(&first);
-    assert!(word.stay() && first.begin() && word.begin());
-    first.answered();
-    assert!(!word.is_cancelled());
-    let first = turn.first_request();
-    assert!(first.begin() && !turn.word_beside(&first).stay());
-
     turn.cancel();
     assert!(first.is_cancelled() && !first.is_dropped());
 }
@@ -2842,13 +3427,17 @@ fn the_word_and_the_request_beside_it_give_way_to_each_other() {
 /// What waits on that request, as the silent-chat race does, would otherwise never end.
 #[test]
 fn a_panic_while_a_word_is_read_ends_its_request() {
-    for (within, steps) in [(SOON, vec![Silence]), (Duration::ZERO, vec![])] {
-        let under = Arc::new(Mutex::new(CancelToken::new()));
-        let word = vec![Panics(Arc::clone(&under))];
-        let read = std::panic::AssertUnwindSafe(|| speak(ari(false), within, word, steps));
-        assert!(std::panic::catch_unwind(read).is_err());
-        assert!(under.lock().unwrap().is_cancelled(), "{within:?}");
-    }
+    let under = Arc::new(Mutex::new(CancelToken::new()));
+    let word = || Panics(Arc::clone(&under));
+    let read = || speak(ari(false), Duration::ZERO, vec![word()], vec![]);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).is_err());
+    assert!(under.lock().unwrap().is_cancelled());
+
+    // Beside another request it ends nothing else: it failed, and is asked for again.
+    let step = OnceAsked(2, Box::new(Says(says("At 4."))));
+    let ran = speak(ari(false), SOON, vec![word(), Silence], vec![step]);
+    assert_eq!(went(&ran), ["At 4."]);
+    assert!(under.lock().unwrap().is_cancelled());
 }
 
 /// So would what waits on a request that gives way to what they write.

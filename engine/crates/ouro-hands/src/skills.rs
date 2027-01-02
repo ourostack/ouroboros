@@ -934,6 +934,7 @@ impl ToolExecutor for SkillTools {
                     }
                 }),
             )
+            .for_nothing()
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "load_skill",
@@ -948,6 +949,7 @@ impl ToolExecutor for SkillTools {
                     }
                 }),
             )
+            .for_nothing()
             .with_effect(Effect::Read, false),
         ]
     }

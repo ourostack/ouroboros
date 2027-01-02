@@ -14087,6 +14087,52 @@ mod waiting_tests {
         }
     }
 
+    /// Answers with `self`, as its provider counted the prompt.
+    struct Counts(Mutex<Vec<u64>>);
+
+    impl ModelExecutor for Counts {
+        fn complete(
+            &self,
+            _: &ModelRequest,
+            _: &CancelToken,
+        ) -> std::result::Result<ModelStream, ModelError> {
+            let usage = ouro_core::Usage {
+                input_tokens: self.0.lock().unwrap().remove(0),
+                ..Default::default()
+            };
+            Ok(Box::new([Ok(ModelEvent::Usage(usage))].into_iter()))
+        }
+    }
+
+    #[test]
+    fn a_word_never_makes_the_chat_look_roomier_than_the_turns_own_request_found_it() {
+        let model = Counts(Mutex::new(vec![100_000, 100_050, 150_000, 100_060, 90_000]));
+        let (sink, clock) = (MemorySink::default(), ManualClock::new(0));
+        let dir = tempfile::tempdir().unwrap();
+        let media =
+            SessionMediaExecutor::new(&model, dir.path(), &sink, &clock, Default::default());
+        let own = ModelRequest::new("outward", "o3", vec![Message::user_text("When?")]);
+        let mut word = own.clone();
+        word.beside_another = true;
+        let turn = CancelToken::new();
+        let room = || media.room_tokens().unwrap();
+        let asks = |request| media.complete(request, &turn).unwrap();
+
+        asks(&own).for_each(drop);
+        let left = room();
+        let written = asks(&word);
+        assert_eq!(room(), left, "the word is only estimated yet");
+        written.for_each(drop);
+        assert_eq!(room(), left - 50);
+        // The step after a look-up, and a word counted only after it.
+        asks(&own).for_each(drop);
+        asks(&word).for_each(drop);
+        assert_eq!(room(), left - 50_000);
+        // The turn's own next request may be of a chat that was cut.
+        asks(&own).for_each(drop);
+        assert_eq!(room(), left + 10_000);
+    }
+
     #[test]
     fn a_word_isnt_held_up_by_the_request_it_goes_out_beside_and_its_cut_stays() {
         let (model, sink) = (SilentFirst::default(), MemorySink::default());
