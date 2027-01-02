@@ -1954,6 +1954,12 @@ impl CredentialManager {
         }
     }
 
+    /// What a turn on `provider` is told when its steps add to somebody's bill.
+    pub(crate) fn who_pays(&self, provider: &str) -> Option<String> {
+        self.billed_by_use(provider)
+            .then(|| format!("Your model {}", crate::providers::BILLED_BY_USE))
+    }
+
     /// The providers whose credential this process holds in memory, by name only.
     pub fn held_providers(&self) -> Vec<String> {
         let mut held: Vec<String> = self

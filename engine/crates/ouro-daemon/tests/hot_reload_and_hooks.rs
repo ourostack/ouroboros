@@ -5,11 +5,13 @@
 //! bundle when an edit is broken, and runs `turnStart`, `preToolUse` and plugin hooks.
 
 use ouro_arc::parse_iso8601_utc_ms;
+use ouro_core::exec::Alive;
 use ouro_core::{
     CancelToken, ManualClock, Message, ModelError, ModelExecutor, ModelRequest, ModelStream, Trust,
 };
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use ouro_hands::plugins::tree_digest;
+use ouro_mind::LaneName;
 use ouro_mind::bundle::BUNDLE_RELOAD_REJECTED;
 use ouro_mind::prompt::turn_context_of;
 use serde_json::json;
@@ -880,6 +882,78 @@ fn a_turn_running_when_its_lane_changes_finishes_on_the_model_it_started_with() 
         .collect();
     assert!(models.len() >= 2, "{models:?}");
     assert!(models.iter().all(|m| m == "synthetic-1"), "{models:?}");
+}
+
+/// What a turn on a model that somebody's API key pays for is told.
+const WHO_PAYS: &str = "Your model is billed by use";
+
+#[test]
+fn a_habit_started_by_hand_is_told_who_pays() {
+    for (provider, billed) in [("anthropic", true), ("github-copilot", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let lane = json!({"provider": provider, "model": "claude-x"});
+        let mut agent = agent_json();
+        agent["humanFacing"] = lane.clone();
+        agent["agentFacing"] = lane;
+        write(&root, "agent.json", &agent.to_string());
+        let habit = "---\ntitle: File\ncadence: 1h\nstatus: active\n---\nFile expenses.\n";
+        write(&root, "habits/file.md", habit);
+        let d = Daemon::open(&root).unwrap();
+        let model = Arc::new(Capturing::default());
+        let mut req = TurnRequest::new("s", r#"/tool run_habit_now {"id":"file"}"#);
+        req.trust = Trust::Family;
+        let turn = d.run_turn_unjournaled_arc(&req, model.clone(), CancelToken::new());
+        let said = turn.unwrap().text;
+        assert!(said.contains("completed"), "{said}");
+        let seen = model.seen.lock().unwrap();
+        let of_habit = |m: &&Message| m.text().contains("File expenses.");
+        let asked = (seen.iter()).find_map(|r| r.messages.iter().find(of_habit));
+        let told = asked.and_then(turn_context_of).expect("the habit ran");
+        assert_eq!(told.contains(WHO_PAYS), billed, "{provider}: {told}");
+    }
+}
+
+/// The turn has its model before it waits for its chat, so that model's provider decides who pays.
+#[test]
+fn the_billing_line_follows_the_pinned_model() {
+    let billed = json!({"provider": "anthropic", "model": "claude-x"});
+    let free = json!({"provider": "synthetic", "model": "synthetic-1"});
+    for (before, after, pays) in [(&billed, &free, true), (&free, &billed, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let mut agent = agent_json();
+        agent["humanFacing"] = before.clone();
+        write(&root, "agent.json", &agent.to_string());
+        let d = Daemon::open(&root).unwrap();
+        let model = Capturing::default();
+        let cancel = CancelToken::new();
+        let chat = d.session_lock("s");
+        let busy = chat.lock().unwrap();
+        std::thread::scope(|threads| {
+            let waits = threads.spawn(|| {
+                let req = TurnRequest::new("s", "hello");
+                d.run_turn_unjournaled(&req, &model, cancel.clone())
+            });
+            crate::patience::until("the turn to wait for its chat", || {
+                cancel.alive_inside() == Alive::WaitingFor("the chat's other turn")
+            });
+            agent["humanFacing"] = after.clone();
+            write(&root, "agent.json", &agent.to_string());
+            // Another chat's turn reads the edit.
+            let mut other = TurnRequest::new("other", "hello");
+            other.lane = LaneName::Inner;
+            d.run_turn(&other, &SyntheticModel).unwrap();
+            let lane = d.bundle().agent.lane(LaneName::Outward).clone();
+            assert_eq!(lane.provider.as_deref(), after["provider"].as_str());
+            drop(busy);
+            waits.join().unwrap().unwrap();
+        });
+        let seen = model.seen.lock().unwrap();
+        assert_eq!(seen[0].model, before["model"].as_str().unwrap());
+        let told = seen[0].messages.last().and_then(turn_context_of).unwrap();
+        assert_eq!(told.contains(WHO_PAYS), pays, "{told}");
+    }
 }
 
 /// Nobody else says that a friend has become a stranger, and the agent has to keep answering.
