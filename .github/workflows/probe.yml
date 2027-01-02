@@ -1,0 +1,26 @@
+name: probe 6625 live checks
+on: { push: { branches: ["probe/6625-live-checks"] } }
+permissions: { contents: read }
+jobs:
+  claude:
+    strategy: { fail-fast: false, matrix: { engine: [v1, v2] } }
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env: { GH_TOKEN: "${{ github.token }}" }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with: { node-version: 22 }
+      - run: bash install.sh
+      - run: npm install --silent --prefix "$RUNNER_TEMP/cc" @anthropic-ai/claude-code
+      - run: bash claude.sh ${{ matrix.engine }}
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env: { GH_TOKEN: "${{ github.token }}" }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with: { node-version: 22 }
+      - run: bash install.sh
+      - run: python3 sync.py
