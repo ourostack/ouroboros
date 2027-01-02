@@ -171,5 +171,5 @@ ls -la ~/.local/bin/ouro-v2
 for c in $(ouro help --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s);console.log((j.commands||j.data.commands).map(c=>c.name.replace(/ /g,"_")).join(" "))})'); do run ouro ${c//_/ } --help; done
 say "answers that name an ouro-v2 command or --bundle"
 grep -nE 'ouro-v2 [a-z]|--bundle' "$W"/out/*.txt | sed "s#$W/out/##" | while IFS= read -r l; do f=${l%%:*}; echo "$(head -1 "$W/out/$f") :: ${l#*:}"; done | cut -c1-420 | sort | uniq > "$W/all"; grep -v -- "--help ::" "$W/all" | grep -E 'ouro-v2 (sessions|obligations|memory|ax|bundle|flight|peer-board|backup|restart|mind|undo-later|cancel|models|senses|approvals|run-turn|time-turns|friction|db|migrate-arc|mcp|mcp-serve|acp-serve|auth|chat|clone|connect-messages|doctor|down|up|status|update|rollback|hatch|help) ?|--bundle'; say "help pages"; grep -- "--help ::" "$W/all" | grep -E '`ouro-v2 |--bundle'
-say "everything"; for f in "$W"/out/*.txt; do head -c 20000 "$f"; echo; done
+say "everything"; for f in "$W"/out/*.txt; do head -c 400000 "$f"; echo; done
 ~/.local/bin/ouro-v2 down --agent Ada >/dev/null 2>&1; true
