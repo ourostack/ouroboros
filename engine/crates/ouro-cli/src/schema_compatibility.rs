@@ -656,5 +656,6 @@ mod tests {
         rollback_compatibility_preserves_the_actual_build_and_saved_work_after_migration();
         crate::auto_update::tests::recovery_compatibility_checks_real_installed_files_and_saved_data();
         crate::minder::tests::minder_compatibility_keeps_the_build_that_can_read_saved_work();
+        crate::auto_update::tests::marked_bad_compatibility_preserves_the_build_data_hold_and_mark_after_migration();
     }
 }

@@ -3631,7 +3631,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn marked_bad_compatibility_preserves_the_build_data_hold_and_mark_after_migration() {
+    pub(crate) fn marked_bad_compatibility_preserves_the_build_data_hold_and_mark_after_migration()
+    {
         for migrated in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let db = data::prepare(dir.path(), migrated);
