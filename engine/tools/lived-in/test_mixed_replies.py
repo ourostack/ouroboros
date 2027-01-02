@@ -11,7 +11,7 @@ from pathlib import Path
 
 from mixed_replies import (
     CHAT_GUID, IN_TURN_WAIT_SECONDS, LiveSession, MomentBubbles, MomentModel, Patience,
-    bearer, cases,
+    bare, bearer, cases,
     delivered_events, delivery_receipts, discover_models, first_words, joined_message, limit_seconds,
     live_request, main, outcome, play_through_limits, provider_headers, seed_originals,
     targets, unpack, version_in_profile,
@@ -245,8 +245,13 @@ class MixedMomentTests(unittest.TestCase):
         def streamed(*parts):
             return "".join(f"data: {json.dumps({'choices': [{'delta': {'content': p}}]})}\n\n"
                            for p in parts) + "data: [DONE]\n\n"
-        self.assertEqual(first_words([streamed("MO", "RE: Looking ", "first."), streamed("Done.")]),
-                         {"Looking first."})
+        calls = [{"index": 0, "function": {"arguments": part}}
+                 for part in ('{"text": "MORE: On', ' it."}')]
+        sent = "".join(f"data: {json.dumps({'choices': [{'delta': {'tool_calls': [call]}}]})}\n\n"
+                       for call in calls)
+        said = streamed("MO", "RE: Looking at the **clock** ", "first.")
+        self.assertEqual(first_words([said, streamed("Done."), sent]),
+                         {bare("Looking at the clock first."), bare("On it.")})
 
     def test_failed_send_and_failed_call_are_errors_not_misses(self):
         messages = cases()["thread_then_plain"][1]
