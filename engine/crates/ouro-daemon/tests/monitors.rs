@@ -48,6 +48,7 @@ struct Prompts {
     context: Mutex<String>,
     refuses: AtomicBool,
     fails: AtomicBool,
+    resumes_questions: AtomicBool,
 }
 
 impl Prompts {
@@ -70,10 +71,55 @@ impl ModelExecutor for Prompts {
         let text = last.map(|m| m.text()).unwrap_or_default();
         let context = last.and_then(turn_context_of).unwrap_or_default();
         *self.context.lock().unwrap() = context.to_string();
-        self.prompts
-            .lock()
-            .unwrap()
-            .push(text.strip_prefix(context).unwrap_or(&text).to_string());
+        let review = self.resumes_questions.load(Ordering::Relaxed)
+            && text.contains("Review the watches paused for");
+        let opening = req
+            .messages
+            .last()
+            .is_some_and(|m| m.role == ouro_core::Role::User);
+        if !review || opening {
+            self.prompts
+                .lock()
+                .unwrap()
+                .push(text.strip_prefix(context).unwrap_or(&text).to_string());
+        }
+        if review && opening {
+            let ids: Vec<_> = text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|line| {
+                    line["listens_for"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("Questions from people"))
+                })
+                .map(|line| line["id"].clone())
+                .collect();
+            assert_eq!(ids.len(), 1, "{text}");
+            return Ok(Box::new(
+                [
+                    Ok(ModelEvent::Block(ContentBlock::tool_use(
+                        "resume-question-listener",
+                        "tune_watch",
+                        json!({"ids":ids,"status":"watching"}),
+                    ))),
+                    Ok(ModelEvent::Stop(StopReason::ToolUse)),
+                ]
+                .into_iter(),
+            ));
+        }
+        if self.resumes_questions.load(Ordering::Relaxed)
+            && text.contains("question Can the boat leave?")
+        {
+            return Ok(Box::new(
+                [
+                    Ok(ModelEvent::Block(ContentBlock::text(
+                        "Yes, the fictional boat can leave.",
+                    ))),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ]
+                .into_iter(),
+            ));
+        }
         if self.refuses.load(Ordering::Relaxed) {
             return Err(ModelError::Refused("not this".into()));
         }
@@ -594,6 +640,304 @@ fn a_paused_watch_neither_runs_its_command_nor_wakes_after_restart_and_job_loss(
         "start\nstart\n"
     );
     assert_eq!(w.job(&id).status, JobStatus::Killed);
+}
+
+#[test]
+fn a_stop_keeps_only_its_own_five_watch_decisions_and_asks_once_after_go_ahead() {
+    let w = world();
+    let mut ids = Vec::new();
+    for (title, pattern) in [
+        ("Questions from people", "^question "),
+        ("Build results", "^build "),
+        ("Finished work", "^finished "),
+        ("Waiting for a separate approval", "^approval "),
+        ("An older unexplained pause", "^older "),
+    ] {
+        let (reply, failed) = w.call(
+            "schedule_task",
+            json!({"title":title,"prompt":title,"on_event":pattern,"max_wakes":3}),
+        );
+        assert!(!failed, "{reply}");
+        ids.push(reply["watch_id"].as_str().unwrap().to_string());
+    }
+    let (reply, failed) = w.call(
+        "tune_watch",
+        json!({"id":ids[3],"status":"paused",
+        "pause_reason":"Waiting for a separate approval","pause_until":"permanent"}),
+    );
+    assert!(!failed, "{reply}");
+    w.tune(&ids[4], "paused");
+    w.daemon.set_paused(true).unwrap();
+    let (reply, failed) = w.call(
+        "tune_watch",
+        json!({"ids":ids,"status":"paused","pause_reason":"The person said stop",
+            "pause_until":"permanent"}),
+    );
+    assert!(!failed, "{reply}");
+    assert_eq!(reply["changed_ids"], json!(&ids[..3]));
+    assert_eq!(reply["already_paused_ids"], json!(&ids[3..]));
+    let (list, failed) = w.call("list_scheduled_tasks", json!({}));
+    assert!(!failed, "{list}");
+    let task = |id: &str| {
+        list["scheduled_tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["id"] == id)
+            .unwrap()
+    };
+    assert_eq!(
+        task(&ids[0])["pause"]["pause_reason"],
+        "The person said stop"
+    );
+    assert_eq!(
+        task(&ids[3])["pause"]["pause_reason"],
+        "Waiting for a separate approval"
+    );
+    assert_eq!(task(&ids[4])["pause"]["pause_reason"], "no reason saved");
+    let observer = Arc::new(Prompts::default());
+    let mut request = TurnRequest::new("observer", "What is happening?");
+    request.trust = Trust::Family;
+    w.daemon.run_turn_arc(&request, observer.clone()).unwrap();
+    let board = observer.context.lock().unwrap().clone();
+    assert!(
+        board.contains("paused watches: 3 since") && board.contains("The person said stop"),
+        "{board}"
+    );
+    assert!(
+        board.contains("Waiting for a separate approval") && board.contains("no reason saved"),
+        "{board}"
+    );
+    assert!(
+        board.contains(task(&ids[0])["pause"]["paused_at_utc"].as_str().unwrap()),
+        "{board}"
+    );
+    ouro_daemon::senses::events::append(&w.root, &["question Can the boat leave?".into()]).unwrap();
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    assert!(w.model.all().is_empty());
+    w.model.resumes_questions.store(true, Ordering::Relaxed);
+    w.daemon.set_paused(false).unwrap();
+    w.scheduler.tick();
+    w.scheduler.tick();
+    let reviews: Vec<_> = w
+        .model
+        .all()
+        .into_iter()
+        .filter(|p| p.contains("Review the watches paused for"))
+        .collect();
+    assert_eq!(reviews.len(), 1, "{reviews:?}");
+    assert!(reviews[0].contains(&ids[0]));
+    assert!(reviews[0].find(&ids[0]) < reviews[0].find(&ids[1]));
+    assert!(!reviews[0].contains(&ids[3]) && !reviews[0].contains(&ids[4]));
+    assert_eq!(w.status(&ids[0]), "watching");
+    assert!(ids[1..].iter().all(|id| w.status(id) == "paused"));
+    w.daemon.set_paused(false).unwrap();
+    let w = restarted(w);
+    w.scheduler.tick();
+    assert_eq!(
+        w.model
+            .all()
+            .iter()
+            .filter(|p| p.contains("Review the watches paused for"))
+            .count(),
+        1
+    );
+    w.scheduler.tick();
+    w.scheduler.tick();
+    assert_eq!(
+        w.model
+            .all()
+            .iter()
+            .filter(|p| p.contains("question Can the boat leave?"))
+            .count(),
+        1
+    );
+    assert_eq!(w.status(&ids[0]), "watching");
+    assert!(ids[1..].iter().all(|id| w.status(id) == "paused"));
+    let history = w
+        .arc()
+        .session_history_blob(&format!("scheduled:{}", ids[0]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        history
+            .matches("Yes, the fictional boat can leave.")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn invalid_watch_batches_change_no_member_and_a_new_pause_does_not_belong_to_the_old_review() {
+    let w = world();
+    let mut ids = Vec::new();
+    for title in ["Questions", "Builds"] {
+        let (reply, failed) = w.call(
+            "schedule_task",
+            json!({"title":title,"prompt":title,"on_event":title}),
+        );
+        assert!(!failed, "{reply}");
+        ids.push(reply["watch_id"].as_str().unwrap().to_string());
+    }
+    for input in [
+        json!({"ids":[],"status":"paused"}),
+        json!({"ids":[ids[0],ids[0]],"status":"watching"}),
+        json!({"id":ids[0],"ids":[ids[1]],"status":"watching"}),
+        json!({"ids":[ids[0],"missing"],"status":"paused","pause_reason":"Stop","pause_until":"permanent"}),
+        json!({"ids":ids,"status":"paused","pause_reason":"Two\nlines","pause_until":"permanent"}),
+        json!({"ids":ids,"status":"paused","pause_reason":"Stop","pause_until":"2020-01-01T00:00:00Z"}),
+        json!({"ids":ids,"status":"paused"}),
+    ] {
+        let (reply, failed) = w.call("tune_watch", input);
+        assert!(failed, "{reply}");
+        assert!(ids.iter().all(|id| w.status(id) == "watching"));
+    }
+    let until = ouro_arc::format_iso8601_utc(w.daemon.clock().now_ms() + 60_000);
+    let (reply, failed) = w.call(
+        "tune_watch",
+        json!({"ids":ids,"status":"paused","pause_reason":"Old stop","pause_until":until}),
+    );
+    assert!(!failed, "{reply}");
+    w.clock.advance(60_000);
+    w.scheduler.tick();
+    let (changed, failed) = w.call(
+        "tune_watch",
+        json!({"id":ids[0],"status":"paused",
+        "pause_reason":"Separate approval","pause_until":"permanent"}),
+    );
+    assert!(!failed && changed["changed"] == true, "{changed}");
+    let (_, failed) = w.call("cancel_scheduled_task", json!({"id":ids[1]}));
+    assert!(!failed);
+    w.scheduler.tick();
+    assert!(w.model.all().is_empty(), "{:?}", w.model.all());
+    assert_ne!(
+        w.record(&ids[0]).paused_from.unwrap().pause_group.unwrap(),
+        reply["pause_group"].as_str().unwrap()
+    );
+}
+
+#[test]
+fn a_review_cannot_resume_a_pause_replaced_after_the_model_saw_its_list() {
+    struct ReplacesPause {
+        daemon: Arc<Daemon>,
+        id: String,
+        seen: AtomicBool,
+    }
+    impl ModelExecutor for ReplacesPause {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            if !self.seen.swap(true, Ordering::SeqCst) {
+                let mut replacement = TurnRequest::new(
+                    "separate-decision",
+                    &format!(
+                        "/tool tune_watch {}",
+                        json!({"id":self.id,"status":"paused",
+                        "pause_reason":"Separate approval","pause_until":"permanent"})
+                    ),
+                );
+                replacement.trust = Trust::Family;
+                self.daemon
+                    .run_turn_arc(&replacement, Arc::new(SyntheticModel))
+                    .unwrap();
+                return Ok(Box::new(
+                    [
+                        Ok(ModelEvent::Block(ContentBlock::tool_use(
+                            "old-decision",
+                            "tune_watch",
+                            json!({"ids":[self.id],"status":"watching"}),
+                        ))),
+                        Ok(ModelEvent::Stop(StopReason::ToolUse)),
+                    ]
+                    .into_iter(),
+                ));
+            }
+            SyntheticModel.complete(req, cancel)
+        }
+    }
+    let mut w = world();
+    let (set, failed) = w.call(
+        "schedule_task",
+        json!({"title":"Questions","prompt":"Answer people","on_event":"question"}),
+    );
+    assert!(!failed);
+    let id = set["watch_id"].as_str().unwrap().to_string();
+    w.daemon.set_paused(true).unwrap();
+    let (stopped, failed) = w.call(
+        "tune_watch",
+        json!({"ids":[id],"status":"paused",
+        "pause_reason":"The person said stop","pause_until":"permanent"}),
+    );
+    assert!(!failed);
+    let model = Arc::new(ReplacesPause {
+        daemon: w.daemon.clone(),
+        id: id.clone(),
+        seen: AtomicBool::new(false),
+    });
+    w.scheduler =
+        BackgroundScheduler::new(w.daemon.clone(), model.clone(), SchedulerConfig::default());
+    w.daemon.set_paused(false).unwrap();
+    w.scheduler.tick();
+    w.scheduler.tick();
+    assert!(model.seen.load(Ordering::SeqCst));
+    assert_eq!(w.status(&id), "paused");
+    let task = format!(
+        "scheduled:watch-pause-{}",
+        stopped["pause_group"].as_str().unwrap()
+    );
+    let history = w.arc().session_history_blob(&task).unwrap().unwrap();
+    assert!(
+        history.contains("changed or this stop review ended"),
+        "{history}"
+    );
+}
+
+#[test]
+fn simultaneous_pause_calls_join_one_agent_stop() {
+    let w = world();
+    let mut ids = Vec::new();
+    for title in ["Questions", "Build"] {
+        let (set, failed) = w.call(
+            "schedule_task",
+            json!({"title":title,"prompt":title,"on_event":title}),
+        );
+        assert!(!failed);
+        ids.push(set["watch_id"].as_str().unwrap().to_string());
+    }
+    w.daemon.set_paused(true).unwrap();
+    std::thread::scope(|scope| {
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let threads: Vec<_> = ids.iter().enumerate().map(|(n, id)| {
+            let daemon = w.daemon.clone();
+            let barrier = barrier.clone();
+            scope.spawn(move || {
+                let mut request = TurnRequest::new(&format!("stop-{n}"), &format!("/tool tune_watch {}",
+                    json!({"id":id,"status":"paused","pause_reason":"The person said stop","pause_until":"permanent"})));
+                request.trust = Trust::Family;
+                barrier.wait();
+                daemon.run_turn_arc(&request, Arc::new(SyntheticModel)).unwrap();
+            })
+        }).collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    });
+    let groups = w.arc().list("watch_pauses").unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].body["watches"].as_array().unwrap().len(), 2);
+    w.daemon.set_paused(false).unwrap();
+    w.scheduler.tick();
+    w.scheduler.tick();
+    assert_eq!(
+        w.model
+            .all()
+            .iter()
+            .filter(|p| p.contains("Review the watches paused for"))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -4661,7 +5005,10 @@ fn shell_says_briefly_what_a_watch_can_be_set_to_and_tune_watch_says_it_whole() 
         // A reader of `shell` alone meets every one, as a field or by name.
         assert_ne!(of(shell, key).is_object(), wake_on.contains(key), "{key}");
     }
-    assert_eq!(tune.input_schema["required"], json!(["id"]));
+    assert_eq!(
+        tune.input_schema["oneOf"],
+        json!([{"required":["id"]},{"required":["ids"]}])
+    );
     let brief = of(shell, "portable")["description"].to_string();
     for condition in [
         "just reads",
