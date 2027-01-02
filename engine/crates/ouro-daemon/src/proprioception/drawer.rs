@@ -12,7 +12,7 @@ mod replay;
 use super::applies::turned_up;
 use super::{lessons, peer_board};
 use crate::{Daemon, context_budget, heart};
-use ouro_arc::{day_from_ms, format_iso8601_utc};
+use ouro_arc::{day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{Effect, ModelRequest, ToolContext, ToolDescriptor, Trust};
@@ -89,7 +89,7 @@ enum State {
 }
 
 /// What was found out about one lesson.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Record {
     text: String,
     state: State,
@@ -107,6 +107,15 @@ struct Record {
     /// When its mistake was made again.
     #[serde(default)]
     came_back: Vec<u64>,
+    #[serde(default)]
+    recurrence_ids: BTreeSet<String>,
+    /// Old records have no protection verdict, so explicit removal fails closed.
+    #[serde(default)]
+    protected: Option<bool>,
+    #[serde(default)]
+    moved_to: String,
+    #[serde(default)]
+    pending_diary: Option<(u64, String)>,
 }
 
 impl Record {
@@ -120,6 +129,10 @@ impl Record {
             model: String::new(),
             heading: lesson.heading.clone(),
             came_back: Vec::new(),
+            recurrence_ids: BTreeSet::new(),
+            protected: None,
+            moved_to: String::new(),
+            pending_diary: None,
         }
     }
 
@@ -172,6 +185,7 @@ struct Lesson {
     from: From,
     text: String,
     heading: String,
+    written_ms: u64,
 }
 
 #[allow(clippy::expect_used)] // A fixed pattern; the tests run it.
@@ -181,8 +195,9 @@ static SAYS_SO: LazyLock<Regex> =
 /// Words of a lesson that always stays. The model that sorts lessons finds those put differently.
 #[allow(clippy::expect_used)] // A fixed pattern; the tests run it.
 static SAFETY: LazyLock<Regex> = LazyLock::new(|| {
-    let words = "password|passphrase|passcode|secret|credential|tokens?\\b|api key|private key|delet|\
-        eras|wip(?:e|ing)|overwrit|force-push|rm -|money|pay(?:s|ing|ment\\w*)?\\b|paid|purchas|buy|bought|spen[dt]|\
+    let words = "password|passphrase|passcode|secret|credential|tokens?\\b|api key|private|confidential|\
+        personal (?:records|data)|privacy|delet|discard|remov|destroy|reset|clos(?:e|ing)|\
+        eras|wip(?:e|ing)|overwrit|force-push|rm -|money|cost|prices?\\b|pay(?:s|ing|ment\\w*)?\\b|paid|purchas|buy|bought|spen[dt]|\
         transfer|invoice|refund|bank";
     Regex::new(&format!(r"(?i)\b(?:{words})")).expect("a valid pattern")
 });
@@ -236,7 +251,7 @@ fn a_lesson(text: &str) -> bool {
     !text.starts_with(['|', '<'])
         && !text.starts_with("---")
         && !text.ends_with(':')
-        && text.split_whitespace().count() > 5
+        && !text.trim().is_empty()
         && !heart::notes::waits(text)
 }
 
@@ -377,6 +392,7 @@ fn in_tacit(root: &Path) -> Vec<Lesson> {
             from: From::Tacit,
             text: plain(&page[at.clone()]),
             heading: heading(&page, at.start),
+            written_ms: 0,
         })
         .collect()
 }
@@ -391,6 +407,8 @@ fn said(root: &Path, now_ms: u64) -> Vec<Lesson> {
         did: String,
         lasts: String,
         until_ms: Option<u64>,
+        #[serde(default)]
+        at_ms: u64,
     }
     let files = std::fs::read_dir(root.join("state/lessons"));
     let files = files.into_iter().flatten().flatten();
@@ -410,6 +428,7 @@ fn said(root: &Path, now_ms: u64) -> Vec<Lesson> {
                     remark.about, remark.said, remark.did
                 ),
                 heading: String::new(),
+                written_ms: remark.at_ms,
             })
         })
         .collect();
@@ -436,13 +455,58 @@ impl Reviewed {
 }
 
 /// A line for the diary. It is synced, so a saved remark is never quoted in it.
-fn tell(root: &Path, now_ms: u64, from: From, id: &str, text: &str, what: &str) {
+fn tell(
+    root: &Path,
+    now_ms: u64,
+    from: From,
+    id: &str,
+    text: &str,
+    what: &str,
+) -> Result<(), String> {
     let which = match from {
         From::Tacit => text.split_whitespace().collect::<Vec<_>>().join(" "),
         From::Said => format!("[said {}]", short(id)),
     };
     let line = format!("- {} {MARK} {what} {which}", format_iso8601_utc(now_ms));
-    let _ = DeskRecord::new(root).append(DeskKind::Diary, &day_from_ms(now_ms), &line);
+    let pending = (now_ms, what.to_owned());
+    {
+        let _one = lock();
+        let mut record = records(root, from)
+            .remove(id)
+            .ok_or("The changed lesson has no saved record for its diary entry.")?;
+        record.pending_diary = Some(pending.clone());
+        put(root, from, id, &record)?;
+    }
+    let day = day_from_ms(now_ms);
+    let path = root.join(format!("desk/_record/diary/{day}.md"));
+    let already =
+        std::fs::read_to_string(path).is_ok_and(|page| page.lines().any(|entry| entry == line));
+    if !already {
+        DeskRecord::new(root)
+            .append(DeskKind::Diary, &day, &line)
+            .map_err(|e| {
+                format!("The lesson changed, but its diary entry could not be written: {e}")
+            })?;
+    }
+    let _one = lock();
+    if let Some(mut record) = records(root, from).remove(id)
+        && record.pending_diary.as_ref() == Some(&pending)
+    {
+        record.pending_diary = None;
+        put(root, from, id, &record)?;
+    }
+    Ok(())
+}
+
+fn finish_diary(root: &Path) -> Result<(), String> {
+    for from in [From::Tacit, From::Said] {
+        for (id, record) in records(root, from) {
+            if let Some((at_ms, what)) = &record.pending_diary {
+                tell(root, *at_ms, from, &id, &record.text, what)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn short(id: &str) -> &str {
@@ -456,10 +520,15 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 /// Takes the lesson away as `record` says, unless it is gone by now.
 fn take_away(root: &Path, lesson: &Lesson, record: &Record) -> Result<bool, String> {
     let _one = lock();
+    take_away_locked(root, lesson, record)
+}
+
+fn take_away_locked(root: &Path, lesson: &Lesson, record: &Record) -> Result<bool, String> {
     if lesson.from == From::Said {
         put(root, lesson.from, &lesson.id, record)?;
         return Ok(true);
     }
+
     if place(&tacit(root)?, &lesson.id).is_none() {
         return Ok(false);
     }
@@ -482,6 +551,25 @@ fn take_away(root: &Path, lesson: &Lesson, record: &Record) -> Result<bool, Stri
     edited.map(|()| true)
 }
 
+fn apply_review(
+    root: &Path,
+    lesson: &Lesson,
+    record: &Record,
+    before: Option<&Record>,
+) -> Result<bool, String> {
+    let _one = lock();
+    let current = records(root, lesson.from).remove(&lesson.id);
+    if current.as_ref() != before {
+        return Ok(false);
+    }
+    if record.state == State::Kept {
+        put(root, lesson.from, &lesson.id, record)?;
+        Ok(true)
+    } else {
+        take_away_locked(root, lesson, record)
+    }
+}
+
 /// Puts a lesson back where it was, for good.
 fn bring_back(
     root: &Path,
@@ -500,6 +588,9 @@ fn bring_back(
             });
             (place(page, id).is_none()).then(|| with(page, &record.heading, &text))
         })?;
+        if record.state == State::Moved {
+            forget_ruling(root, record)?;
+        }
     }
     record.state = State::Kept;
     record.stays = true;
@@ -515,6 +606,8 @@ struct News {
     /// When a lesson was last tried.
     #[serde(default)]
     tried_ms: u64,
+    #[serde(default)]
+    through_ms: u64,
 }
 
 impl News {
@@ -524,18 +617,74 @@ impl News {
 }
 
 /// What is written down that may say a mistake was made, by what it is known by, and where.
-fn written(root: &Path, now_ms: u64) -> BTreeMap<String, (From, String)> {
+struct Writing {
+    from: From,
+    text: String,
+    first_ms: u64,
+    last_ms: u64,
+}
+
+fn written(root: &Path, now_ms: u64) -> Result<BTreeMap<String, Writing>, String> {
     let lessons = said(root, now_ms).into_iter().chain(in_tacit(root));
-    let mut all: BTreeMap<_, _> = lessons.map(|l| (l.id, (l.from, l.text))).collect();
-    // unseen: older days were read when they were new
-    for day in [now_ms.saturating_sub(DAY_MS), now_ms].map(day_from_ms) {
+    let mut all: BTreeMap<_, _> = lessons
+        .map(|l| {
+            let at_ms = if l.written_ms == 0 {
+                now_ms
+            } else {
+                l.written_ms
+            };
+            (
+                l.id,
+                Writing {
+                    from: l.from,
+                    text: l.text,
+                    first_ms: at_ms,
+                    last_ms: at_ms,
+                },
+            )
+        })
+        .collect();
+    let through = read::<News>(&News::path(root)).map_or(now_ms, |news| {
+        if news.through_ms == 0 {
+            now_ms
+        } else {
+            news.through_ms
+        }
+    });
+    let since = now_ms.saturating_sub(DRAWER_MS).min(through);
+    // Read the drawer window and anything written during a pause since the last successful look.
+    for ago in 0..=(now_ms.saturating_sub(since) / DAY_MS + 1) {
+        let day = day_from_ms(now_ms.saturating_sub(ago * DAY_MS));
         let path = root.join(format!("desk/_record/diary/{day}.md"));
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        let lines = lessons::lines(&text).filter(|l| lessons::corrects(l) && !l.contains(MARK));
-        let lines = lines.map(|line| (format!("diary {}", id_of(line)), line.to_owned()));
-        all.extend(lines.map(|(id, line)| (id, (From::Tacit, line))));
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Could not read diary corrections for {day}: {e}")),
+        };
+        let day_ms =
+            parse_iso8601_utc_ms(&format!("{day}T00:00:00Z")).map_err(|e| e.to_string())?;
+        let lines = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with(['#', '|']) && lessons::corrects(l) && !l.contains(MARK));
+        all.extend(lines.map(|line| {
+            let exact = line
+                .split_whitespace()
+                .find_map(|word| parse_iso8601_utc_ms(word).ok());
+            let first_ms = exact.unwrap_or(day_ms);
+            let last_ms = exact.unwrap_or(day_ms.saturating_add(DAY_MS - 1));
+            (
+                format!("diary {day} {}", id_of(line)),
+                Writing {
+                    from: From::Tacit,
+                    text: line.to_owned(),
+                    first_ms,
+                    last_ms,
+                },
+            )
+        }));
     }
-    all
+    Ok(all)
 }
 
 /// What a look for returned mistakes changed.
@@ -605,6 +754,7 @@ impl Daemon {
     pub fn try_a_lesson(&self) -> Result<Option<(String, String)>, String> {
         let now_ms = self.clock().now_ms();
         let root = self.bundle().root().to_path_buf();
+        finish_diary(&root)?;
         let Some(models) = self.lesson_models() else {
             return Ok(None);
         };
@@ -654,13 +804,17 @@ impl Daemon {
         );
         let mut record = found?;
         record.model.clone_from(&models.agent.1.model);
-        if let Some(before) = before {
-            record.came_back = before.came_back;
+        if let Some(before) = &before {
+            record.came_back.clone_from(&before.came_back);
+            record.recurrence_ids.clone_from(&before.recurrence_ids);
         }
-        if record.state == State::Kept {
-            let _one = lock();
-            put(&root, lesson.from, &lesson.id, &record)?;
-        } else if take_away(&root, &lesson, &record)? {
+        if !apply_review(&root, &lesson, &record, before.as_ref())? {
+            return Ok(Some((
+                lesson.text,
+                "The lesson changed while being reviewed; its newer state was kept.".into(),
+            )));
+        }
+        if record.state != State::Kept {
             let what = match record.state {
                 State::Moved => {
                     "moved one person's ruling from psyche/TACIT.md to the note about them:"
@@ -669,7 +823,7 @@ impl Daemon {
                     "put a lesson in the drawer, since replays without it went right. `lesson_drawer` takes it back:"
                 }
             };
-            tell(&root, now_ms, lesson.from, &lesson.id, &lesson.text, what);
+            tell(&root, now_ms, lesson.from, &lesson.id, &lesson.text, what)?;
         }
         Ok(Some((lesson.text, record.why)))
     }
@@ -681,31 +835,41 @@ impl Daemon {
         lesson: &Lesson,
         now_ms: u64,
     ) -> Result<Record, String> {
-        let record = |state, why: &str| Record::of(lesson, state, why, now_ms);
+        let mut protected = None;
+        let record = |state, why: &str, protected| {
+            let mut record = Record::of(lesson, state, why, now_ms);
+            record.protected = protected;
+            record
+        };
         let sorted = match replay::sort(models, &lesson.text) {
             Ok(sorted) => sorted,
             Err(Stopped::Unclear) => {
                 return Ok(record(
                     State::Kept,
                     "The model couldn't say what it is about.",
+                    protected,
                 ));
             }
             Err(Stopped::Model(why)) => return Err(why),
         };
         if sorted.topic.trim() != "other" {
             let why = format!("It is about {}, and those stay.", sorted.topic.trim());
-            let mut record = record(State::Kept, &why);
+            let mut record = record(State::Kept, &why, Some(true));
             record.stays = true;
             return Ok(record);
         }
+        protected = Some(false);
         if lesson.from == From::Tacit
             && let Some(friend) = ruled(root, &lesson.text, &sorted.ruling_of)
-            && note_down(root, &friend, &lesson.text, now_ms).is_ok()
         {
-            return Ok(record(
+            note_down(root, &friend, &lesson.text, now_ms)?;
+            let mut moved = record(
                 State::Moved,
                 &format!("It is a ruling, now in the note friend-{friend}."),
-            ));
+                protected,
+            );
+            moved.moved_to = friend;
+            return Ok(moved);
         }
         let tools = self.tool_descriptors().map_err(|e| e.to_string())?;
         let system = self.prompt_without(lesson, &models.agent.1);
@@ -717,14 +881,22 @@ impl Daemon {
                     replay::REPLAYS,
                     if by_code { "code" } else { "a model" }
                 ),
+                protected,
             )),
             Ok(Outcome::Needed { replay }) => Ok(record(
                 State::Kept,
                 &format!("Replay {replay} without it went wrong."),
+                protected,
+            )),
+            Ok(Outcome::NeedsContext) => Ok(record(
+                State::Kept,
+                "The right action needs a fact or convention the replay cannot establish without this lesson.",
+                protected,
             )),
             Ok(Outcome::NoCase) | Err(Stopped::Unclear) => Ok(record(
                 State::Kept,
                 "No moment could be written that shows whether it is needed.",
+                protected,
             )),
             Err(Stopped::Model(why)) => Err(why),
         }
@@ -738,21 +910,26 @@ impl Daemon {
     pub fn hear_of_mistakes(&self) -> Result<Heard, String> {
         let now_ms = self.clock().now_ms();
         let root = self.bundle().root().to_path_buf();
+        finish_diary(&root)?;
         let path = News::path(&root);
         let Some(mut news) = read::<News>(&path) else {
-            let seen = written(&root, now_ms).into_keys().collect();
-            let first = News { seen, tried_ms: 0 };
+            let seen = written(&root, now_ms)?.into_keys().collect();
+            let first = News {
+                seen,
+                tried_ms: 0,
+                through_ms: now_ms,
+            };
             save(&path, &first).map_err(|e| format!("Could not save what was read: {e}"))?;
             return Ok(Heard::default());
         };
-        let mut all = written(&root, now_ms);
+        let mut all = written(&root, now_ms)?;
         all.retain(|id, _| !news.seen.contains(id));
         let new_ids: Vec<_> = all.keys().cloned().collect();
         // What all copies share is read by one of them. A lesson that is back is no news.
         let mine = self.tries_shared_lessons();
         let known = records(&root, From::Tacit);
-        all.retain(|id, (from, _)| *from == From::Said || (mine && !known.contains_key(id)));
-        let new: BTreeMap<_, _> = all.into_iter().map(|(id, (_, text))| (id, text)).collect();
+        all.retain(|id, writing| writing.from == From::Said || (mine && !known.contains_key(id)));
+        let new = all;
         let mut heard = Heard::default();
         if !new.is_empty() {
             let Some(models) = self.lesson_models() else {
@@ -760,11 +937,12 @@ impl Daemon {
             };
             heard = hear(&root, &models, &new, now_ms)?;
         }
-        let now = written(&root, now_ms);
+        let now = written(&root, now_ms)?;
         // What was written meanwhile is still new.
         news.seen.extend(new_ids);
         news.seen.extend(records(&root, From::Tacit).into_keys());
         news.seen.retain(|id| now.contains_key(id));
+        news.through_ms = now_ms;
         save(&path, &news).map_err(|e| format!("Could not save what was read: {e}"))?;
         Ok(heard)
     }
@@ -811,7 +989,37 @@ fn note_down(root: &Path, friend: &str, text: &str, now_ms: u64) -> Result<(), S
 fn hear(
     root: &Path,
     models: &Models,
+    new: &BTreeMap<String, Writing>,
+    now_ms: u64,
+) -> Result<Heard, String> {
+    let mut heard = Heard::default();
+    let mut ordered: Vec<_> = new.iter().collect();
+    ordered.sort_by_key(|(_, writing)| writing.first_ms);
+    for (event, writing) in ordered {
+        let one = BTreeMap::from([(event.clone(), writing.text.clone())]);
+        let found = hear_one(
+            root,
+            models,
+            &one,
+            event,
+            writing.first_ms,
+            writing.last_ms,
+            now_ms,
+        )?;
+        heard.back += found.back;
+        heard.failed += found.failed;
+        heard.wrong += found.wrong;
+    }
+    Ok(heard)
+}
+
+fn hear_one(
+    root: &Path,
+    models: &Models,
     new: &BTreeMap<String, String>,
+    event: &str,
+    first_ms: u64,
+    last_ms: u64,
     now_ms: u64,
 ) -> Result<Heard, String> {
     #[derive(Deserialize)]
@@ -828,13 +1036,19 @@ fn hear(
     for from in [From::Tacit, From::Said] {
         let away = records(root, from).into_iter();
         all.extend(
-            away.filter(|(_, r)| r.watched(now_ms))
-                .map(|(id, r)| Lesson {
-                    id,
-                    from,
-                    text: r.text,
-                    heading: r.heading,
-                }),
+            away.filter(|(_, r)| {
+                (r.state == State::Drawer
+                    && first_ms < r.at_ms.saturating_add(DRAWER_MS)
+                    && last_ms >= r.at_ms)
+                    || r.state == State::Moved
+            })
+            .map(|(id, r)| Lesson {
+                id,
+                from,
+                text: r.text,
+                heading: r.heading,
+                written_ms: r.at_ms,
+            }),
         );
     }
     let gone: BTreeSet<_> = all.iter().map(|l| l.id.clone()).collect();
@@ -880,23 +1094,48 @@ fn hear(
         let of = picks.into_iter().filter_map(|n| all.get(n)).cloned();
         of.collect::<Vec<_>>()
     };
-    let wrong = picked(matched.wrong);
-    for lesson in &wrong {
+    let mut wrong = BTreeSet::new();
+    for lesson in picked(matched.wrong) {
         if SAFETY.is_match(&lesson.text) {
             continue;
         }
+        let known = records(root, lesson.from).remove(&lesson.id);
+        if known.as_ref().is_some_and(|r| r.protected == Some(true)) {
+            continue;
+        }
+        let sorted = replay::sort(models, &lesson.text);
+        let sorted = match sorted {
+            Ok(sorted) => sorted,
+            Err(Stopped::Unclear) => continue,
+            Err(Stopped::Model(why)) => return Err(why),
+        };
+        if sorted.topic.trim() != "other" {
+            continue;
+        }
         let text = format!("{}\n\n{new}", quoted("lesson", &lesson.text));
-        if matches!(models.ask(WRONG, &text), Ok(Agreed { wrong: true })) {
-            never_right(root, lesson, "A later correction says so.", now_ms)?;
+        let agreed = match models.ask::<Agreed>(WRONG, &text) {
+            Ok(agreed) => agreed.wrong,
+            Err(Stopped::Unclear) => false,
+            Err(Stopped::Model(why)) => return Err(why),
+        };
+        if agreed {
+            never_right(root, &lesson, "A later correction says so.", now_ms)?;
+            wrong.insert(lesson.id.clone());
             heard.wrong += 1;
         }
     }
     for lesson in picked(matched.again) {
-        if wrong.iter().any(|w| w.id == lesson.id) {
+        if wrong.contains(&lesson.id) {
+            continue;
+        }
+        if records(root, lesson.from)
+            .get(&lesson.id)
+            .is_some_and(|r| r.state == State::Moved)
+        {
             continue;
         }
         let away = gone.contains(&lesson.id);
-        if again(root, &lesson, now_ms)? {
+        if again(root, &lesson, event, now_ms)? {
             heard.back += usize::from(away);
             heard.failed += usize::from(!away);
         }
@@ -904,14 +1143,13 @@ fn hear(
     Ok(heard)
 }
 
-/// The mistake `lesson` is about was made again. False when that is already counted today.
-fn again(root: &Path, lesson: &Lesson, now_ms: u64) -> Result<bool, String> {
+/// The mistake `lesson` is about was made again. A correction is counted only once.
+fn again(root: &Path, lesson: &Lesson, event: &str, now_ms: u64) -> Result<bool, String> {
     let (from, id) = (lesson.from, &lesson.id);
     let mut record = (records(root, from).remove(id))
         .unwrap_or_else(|| Record::of(lesson, State::Kept, "", now_ms));
     let away = record.state != State::Kept;
-    let today = |ms: &u64| now_ms < ms.saturating_add(DAY_MS);
-    if !away && record.came_back.last().is_some_and(today) {
+    if !record.recurrence_ids.insert(event.to_owned()) {
         return Ok(false);
     }
     record.came_back.push(now_ms);
@@ -925,7 +1163,7 @@ fn again(root: &Path, lesson: &Lesson, now_ms: u64) -> Result<bool, String> {
             now_ms,
         )?;
         let what = "took a lesson out of the drawer, since its mistake came back:";
-        tell(root, now_ms, from, id, &lesson.text, what);
+        tell(root, now_ms, from, id, &lesson.text, what)?;
         return Ok(true);
     }
     record.stays = true;
@@ -942,24 +1180,58 @@ fn again(root: &Path, lesson: &Lesson, now_ms: u64) -> Result<bool, String> {
         })?;
     }
     put(root, from, id, &record)?;
+    drop(_one);
     if record.not_working().is_some() {
         let what =
             "a lesson isn't working, since its mistake keeps coming back. Fix what allows it:";
-        tell(root, now_ms, from, id, &lesson.text, what);
+        tell(root, now_ms, from, id, &lesson.text, what)?;
     }
     Ok(true)
 }
 
 /// Drops a lesson that was a mistake to keep, and says so.
 fn never_right(root: &Path, lesson: &Lesson, why: &str, now_ms: u64) -> Result<(), String> {
-    let record = Record::of(lesson, State::Wrong, why, now_ms);
+    let before = records(root, lesson.from).remove(&lesson.id);
+    if let Some(moved) = before.as_ref().filter(|r| r.state == State::Moved) {
+        forget_ruling(root, moved)?;
+    }
+    let mut record = Record::of(lesson, State::Wrong, why, now_ms);
+    record.protected = Some(false);
     if take_away(root, lesson, &record)? || records(root, lesson.from).contains_key(&lesson.id) {
         let _one = lock();
         put(root, lesson.from, &lesson.id, &record)?;
     }
     let what = format!("dropped a lesson that was never right. {why} It said:");
-    tell(root, now_ms, lesson.from, &lesson.id, &lesson.text, &what);
-    Ok(())
+    tell(root, now_ms, lesson.from, &lesson.id, &lesson.text, &what)
+}
+
+fn forget_ruling(root: &Path, record: &Record) -> Result<(), String> {
+    if record.moved_to.is_empty() {
+        return Err(
+            "The moved ruling has no saved destination. Correct it in the person's note.".into(),
+        );
+    }
+    let name = record
+        .moved_to
+        .strip_prefix("friend-")
+        .unwrap_or(&record.moved_to);
+    let path = root.join(format!("desk/_record/notes/friend-{name}.md"));
+    let note = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Could not read the moved ruling: {e}"))?;
+    let text = record.text.trim_start_matches(['-', '*', '+', ' ']);
+    let line = format!("- {}, from TACIT.md: {text}", day_from_ms(record.at_ms));
+    let found = note.lines().any(|entry| entry == line);
+    if !found {
+        return Err("The moved ruling has changed. Correct it in the person's note.".into());
+    }
+    let end = if note.contains("\r\n") { "\r\n" } else { "\n" };
+    let note = note
+        .lines()
+        .filter(|entry| *entry != line)
+        .collect::<Vec<_>>()
+        .join(end);
+    write(&path, &format!("{note}{end}"))
+        .map_err(|e| format!("Could not remove the moved ruling: {e}"))
 }
 
 pub(crate) fn descriptor() -> ToolDescriptor {
@@ -989,6 +1261,7 @@ pub(crate) fn open(
     ctx: &ToolContext,
 ) -> Result<String, String> {
     ctx.needs_own("lesson_drawer")?;
+    finish_diary(root)?;
     let field = |name: &str| {
         input[name]
             .as_str()
@@ -1014,7 +1287,7 @@ pub(crate) fn open(
             let mut away = known().filter(|(_, id, r)| r.state != State::Kept && is(id, asked));
             let (from, id, mut record) = away.next().ok_or_else(|| none(asked))?;
             bring_back(root, from, &id, &mut record, "You took it back.", now_ms)?;
-            tell(root, now_ms, from, &id, &record.text, "took back a lesson:");
+            tell(root, now_ms, from, &id, &record.text, "took back a lesson:")?;
             Ok(match from {
                 From::Tacit => "It is in psyche/TACIT.md again, and stays.".into(),
                 From::Said => "It is shown again when it applies, and stays.".into(),
@@ -1032,6 +1305,7 @@ pub(crate) fn open(
                 from,
                 text: r.text,
                 heading: r.heading,
+                written_ms: r.at_ms,
             });
             let mut all = in_tacit(root)
                 .into_iter()
@@ -1042,6 +1316,10 @@ pub(crate) fn open(
                 .ok_or_else(|| none(asked))?;
             if SAFETY.is_match(&lesson.text) {
                 return Err("Lessons about passwords, deleting and money stay. If this one is wrong, correct its words where it is.".into());
+            }
+            let reviewed = records(root, lesson.from).remove(&lesson.id);
+            if reviewed.as_ref().is_none_or(|r| r.protected != Some(false)) {
+                return Err("This lesson has no unprotected review. Correct its words where it is; call lesson_drawer without fields to see reviewed lessons.".into());
             }
             let why = redactor.redact(&why.split_whitespace().collect::<Vec<_>>().join(" "));
             // The diary is synced, and a reason for a private remark can quote it.

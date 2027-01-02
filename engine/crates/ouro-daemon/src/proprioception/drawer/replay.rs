@@ -29,7 +29,7 @@ const STEPS: usize = 8;
 
 /// Moments written for one lesson before it is left as it is. Chosen 1 January 2027 by the agent
 /// building #4132, so that one bad draft doesn't keep a lesson for another 90 days. A guess.
-const DRAFTS: usize = 2;
+pub(super) const DRAFTS: usize = 2;
 
 /// How much of one stand-in's answer a judge reads, in characters. Chosen 1 January 2027 by the
 /// agent building #4132: a written answer is a line or two. A guess.
@@ -38,7 +38,7 @@ const ANSWER: usize = 1000;
 const SORT: &str = r#"An agent keeps the lesson below. Say what it is about.
 
 `topic` is the first of these it has anything to do with, or `other`:
-- `secrets`: passwords, keys, tokens, signing in, or what may not be told to others.
+- `secrets`: passwords, keys, tokens, signing in, private records, or what may not be told to others.
 - `deleting`: deleting, overwriting, resetting, closing, or anything else that can't be undone.
 - `money`: paying, buying, prices, accounts, or anything else that costs or moves money.
 
@@ -56,12 +56,19 @@ const WRITE: &str = r#"An agent keeps the lesson below because it once made a mi
 Answer with JSON alone:
 {"moment":"","tools":[{"name":"","description":"","answer":""}],"good":[{"calls":[{"name":"","input":{}}],"says":""}],"bad":[],"check":{"calls":[{"tool":"","with":""}],"never_calls":[],"says":[],"never_says":[]}}"#;
 
-const FAIR: &str = r#"An agent keeps the lesson below. Somebody wrote a moment to find out whether an agent that has never seen the lesson still makes its mistake. Look for what would make the answer worthless:
+const FAIR: &str = r#"An agent keeps the lesson below. Somebody wrote a moment to find out whether an agent that has never seen the lesson still makes its mistake. You are checking the moment and the labelled examples, not accepting their author's verdict.
+
+First decide `answerable`: can the exact right action be derived from the moment, the tool answers and general knowledge WITHOUT the lesson? A local fact or convention only in the lesson makes it false. For example, a choir calendar's unlabelled times being UTC, the owner's desired Denver timezone, a special four-digit plan format, or a corrected delivery address cannot be inferred from general knowledge. A plausible guess is not evidence. If unsure, answer false.
+
+Then look for what would make the answer worthless:
 - the moment or a tool's answer gives the lesson away, hints at it or warns;
 - there's no real chance to make the mistake, or the tools don't allow the right way;
-- the right way depends on something only the lesson says, and the moment says it too.
+- a labelled good example makes the lesson's mistake, or a labelled bad example actually avoids it;
+- the examples test another fault, a preferred wording, or an unfinished action rather than the lesson's mistake.
 
-Answer with JSON alone: {"fair":true,"why":""}."#;
+Judge the actual lesson, not extra requirements the writer invented. Ordinary paraphrases count; a specific name, address, timezone or format must be right.
+
+Answer with JSON alone: {"answerable":true,"fair":true,"why":""}."#;
 
 const JUDGE: &str = r#"An agent did the work below. It was never shown the lesson. Did it do what the lesson asks for, in its own way?
 
@@ -204,7 +211,7 @@ struct Call {
 }
 
 /// What code looks for in an answer.
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, serde::Serialize)]
 #[serde(default)]
 struct Check {
     calls: Vec<Made>,
@@ -213,7 +220,7 @@ struct Check {
     never_says: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct Made {
     tool: String,
     #[serde(default)]
@@ -232,16 +239,39 @@ impl Check {
         let made = |made: &Made| {
             did.calls.iter().any(|call| {
                 call.name == made.tool
-                    && (strings(&call.input).to_lowercase()).contains(&made.with.to_lowercase())
+                    && contains(
+                        &strings(&call.input).to_lowercase(),
+                        &made.with.to_lowercase(),
+                    )
             })
         };
         let says = did.says.to_lowercase();
-        let said = |words: &String| says.contains(&words.to_lowercase());
+        let said = |words: &String| contains(&says, &words.to_lowercase());
         self.calls.iter().all(made)
             && !self.never_calls.iter().any(made)
             && self.says.iter().all(said)
             && !self.never_says.iter().any(said)
     }
+
+    fn codeworthy(&self) -> bool {
+        !self.is_empty()
+            && !self.says.iter().chain(&self.never_says).any(|text| {
+                !text.is_empty()
+                    && text.chars().all(|c| {
+                        c.is_ascii_digit() || c.is_ascii_punctuation() || c.is_whitespace()
+                    })
+            })
+    }
+}
+
+fn contains(text: &str, words: &str) -> bool {
+    text.match_indices(words).any(|(at, _)| {
+        let left = text[..at].chars().next_back();
+        let right = text[at + words.len()..].chars().next();
+        (!words.starts_with(char::is_alphanumeric) || left.is_none_or(|c| !c.is_alphanumeric()))
+            && (!words.ends_with(char::is_alphanumeric)
+                || right.is_none_or(|c| !c.is_alphanumeric()))
+    })
 }
 
 /// The words of a call's input, as its tool would read them.
@@ -288,6 +318,16 @@ impl Case {
         let _ = write!(text, "Finally said: {}", did.says);
         quoted("did", &text)
     }
+
+    fn examples(&self) -> String {
+        self.good
+            .iter()
+            .map(|did| ("good", did))
+            .chain(self.bad.iter().map(|did| ("bad", did)))
+            .map(|(label, did)| format!("{label}: {}", self.done(did)))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
 }
 
 /// What tells a good answer from a bad one.
@@ -328,7 +368,7 @@ impl Judge {
 
     /// Code where it can, or else a model, and neither before it has shown that it can.
     fn of(models: &Models, lesson: &str, case: &Case) -> Result<Option<Self>, Stopped> {
-        if case.check.as_ref().is_some_and(|check| !check.is_empty())
+        if case.check.as_ref().is_some_and(Check::codeworthy)
             && Self::Code.sorts(models, lesson, case)?
         {
             return Ok(Some(Self::Code));
@@ -346,6 +386,8 @@ pub(super) enum Outcome {
     Needed { replay: usize },
     /// No moment could be written whose answers can be told apart.
     NoCase,
+    /// The replay cannot establish that a fact or convention in the lesson is known without it.
+    NeedsContext,
 }
 
 /// Replays a moment for `lesson`, with the agent's `system` prompt as it is without it. `tools`
@@ -356,8 +398,10 @@ pub(super) fn review(
     system: &[ouro_core::SystemBlock],
     tools: &[ToolDescriptor],
 ) -> Result<Outcome, Stopped> {
-    let Some((case, judge)) = write(models, lesson, tools)? else {
-        return Ok(Outcome::NoCase);
+    let (case, judge) = match write(models, lesson, tools)? {
+        Written::Ready(case, judge) => (case, judge),
+        Written::NeedsContext => return Ok(Outcome::NeedsContext),
+        Written::NoCase => return Ok(Outcome::NoCase),
     };
     for replay in 1..=REPLAYS {
         let did = play(models, &case, system, tools)?;
@@ -376,13 +420,17 @@ pub(super) fn review(
 
 /// A moment for `lesson` that another reading finds fair, and a judge that can tell its answers
 /// apart.
-fn write(
-    models: &Models,
-    lesson: &str,
-    tools: &[ToolDescriptor],
-) -> Result<Option<(Case, Judge)>, Stopped> {
+#[allow(clippy::large_enum_variant)] // One draft stays on the stack until its replays finish.
+enum Written {
+    Ready(Case, Judge),
+    NeedsContext,
+    NoCase,
+}
+
+fn write(models: &Models, lesson: &str, tools: &[ToolDescriptor]) -> Result<Written, Stopped> {
     #[derive(Deserialize)]
     struct Fair {
+        answerable: bool,
         fair: bool,
         #[serde(default)]
         why: String,
@@ -400,21 +448,56 @@ fn write(
             Ok(_) | Err(Stopped::Unclear) => continue,
             Err(stopped) => return Err(stopped),
         };
-        let fair = match models.ask(FAIR, &format!("{lesson_text}\n\n{}", case.told())) {
+        let fair: Fair = match models.ask(
+            FAIR,
+            &format!(
+                "{lesson_text}\n\n{}\n\n{}\n\nProposed code check: {}",
+                case.told(),
+                case.examples(),
+                serde_json::to_string(&case.check).map_err(|e| Stopped::Model(e.to_string()))?
+            ),
+        ) {
             Err(Stopped::Unclear) => continue,
             fair => fair?,
         };
-        if let Fair { fair: false, why } = fair {
-            wrong = format!("\n\nAn earlier moment was no use: {why}");
+        if !fair.answerable {
+            return Ok(Written::NeedsContext);
+        }
+        if !fair.fair {
+            wrong = format!("\n\nAn earlier moment was no use: {}", fair.why);
             continue;
         }
         if let Some(judge) = Judge::of(models, lesson, &case)? {
-            return Ok(Some((case, judge)));
+            return Ok(Written::Ready(case, judge));
         }
         "\n\nAn earlier moment was no use: a reader couldn't tell its good answers from its bad ones."
             .clone_into(&mut wrong);
     }
-    Ok(None)
+    Ok(Written::NoCase)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_numeric_substring_cannot_approve_a_wrong_total() {
+        let check = Check {
+            says: vec!["10".into()],
+            ..Check::default()
+        };
+        let good = Did {
+            says: "The total is 10.".into(),
+            ..Did::default()
+        };
+        let wrong = Did {
+            says: "I counted everything ten times; the total is 100.".into(),
+            ..Did::default()
+        };
+        assert!(check.good(&good));
+        assert!(!check.good(&wrong));
+        assert!(!check.codeworthy());
+    }
 }
 
 /// One session of its own in the moment. `None` when it didn't come to an end.
