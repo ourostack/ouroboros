@@ -527,6 +527,7 @@ mod tests {
                 approved: true,
                 subagent_depth: 0,
                 action_key: Some("forward".into()),
+                room_bytes: None,
             };
             let call = ToolCall {
                 id: "forward".into(),
@@ -583,6 +584,7 @@ mod tests {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         };
         let resume = ToolCall {
             id: "resume".into(),

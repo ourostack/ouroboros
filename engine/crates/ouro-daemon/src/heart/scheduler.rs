@@ -5182,6 +5182,7 @@ mod pause_comparison {
             approved: false,
             subagent_depth: 0,
             action_key: None,
+            room_bytes: None,
         };
         let due = "2026-12-26T22:17:00Z";
         for (id, until) in
