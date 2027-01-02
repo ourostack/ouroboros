@@ -650,8 +650,16 @@ fn process_start(pid: u32) -> Option<String> {
     }
     #[cfg(windows)]
     {
-        let _ = pid;
-        None
+        // `Get-Process` tells an ordinary user nothing of a service's start.
+        let ask = format!(
+            "(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CreationDate.ToFileTimeUtc()"
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ask])
+            .output_once_ended()
+            .ok()?;
+        let started = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        started.parse::<u64>().is_ok().then_some(started)
     }
 }
 
@@ -7654,14 +7662,19 @@ impl FirstWord {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod claim_owner_tests {
     use super::*;
 
     #[test]
     fn a_claim_belongs_to_the_process_that_made_it_and_not_to_a_later_one_with_its_number() {
-        let mut owner = std::process::Command::new("sleep")
-            .arg("60")
+        #[cfg(unix)]
+        let (program, args) = ("sleep", &["60"][..]);
+        #[cfg(windows)]
+        let (program, args) = ("ping", &["-n", "60", "127.0.0.1"][..]);
+        let mut owner = std::process::Command::new(program)
+            .args(args)
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let started = process_start(owner.id()).unwrap();

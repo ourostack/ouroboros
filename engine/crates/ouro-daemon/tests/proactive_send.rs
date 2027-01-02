@@ -4418,11 +4418,15 @@ fn a_job_whose_daemon_stopped_during_the_approved_call_goes_on() {
     check_goes_on_after(&json!({"stage": "executing", "approved": true}));
 }
 
-#[cfg(unix)]
 #[test]
 fn a_job_goes_on_when_another_program_has_its_stopped_daemons_number() {
-    let mut other = std::process::Command::new("sleep")
-        .arg("60")
+    #[cfg(unix)]
+    let (program, args) = ("sleep", &["60"][..]);
+    #[cfg(windows)]
+    let (program, args) = ("ping", &["-n", "60", "127.0.0.1"][..]);
+    let mut other = std::process::Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
     check_goes_on_after(&json!({
