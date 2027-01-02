@@ -879,7 +879,7 @@ mod related_alarms {
         let unrelated = set(
             json!({"title":"Separate", "prompt":"deploy/ready-soon boats/dock#420 other/dock#7", "in_minutes":1}),
         );
-        assert_eq!(unrelated.as_object().unwrap().len(), 3);
+        assert!(unrelated.get("related_alarms").is_none());
         let exit = run(
             json!({"command":"echo finished", "wake_on":"exit", "prompt":"Check boats/dock#4"}),
         );
@@ -966,7 +966,7 @@ mod related_alarms {
                      https://github.com/Hidden/Harbor/pull/8";
         let first = set(&format!("{words} boats/dock#42 release/v2.1"));
         let next = set(&format!("{words} boats/dock#43 release/v2.10"));
-        assert_eq!(next.as_object().unwrap().len(), 3);
+        assert!(next.get("related_alarms").is_none());
         for prompt in [
             "Read task:release/v2.1.",
             "Read card:release/v2.1",
@@ -1138,7 +1138,7 @@ mod related_alarms {
         let ctx = caller("cli", Trust::Own);
         let input = json!({"title":"Check", "prompt":"Check boats/dock#7", "in_minutes":1});
         let first = call(&tools, &ctx, "schedule_task", input.clone());
-        assert_eq!(first.as_object().unwrap().len(), 3);
+        assert!(first.get("related_alarms").is_none());
         let second = call(&tools, &ctx, "schedule_task", input);
         assert_eq!(second["scheduled"], true);
         assert_eq!(second["related_alarms"].as_array().unwrap().len(), 1);
@@ -1224,7 +1224,7 @@ mod related_alarms {
         set("private", Trust::Own, "private");
         set("other", Trust::Friend, "other");
         let own = set("chat", Trust::Friend, "ours");
-        assert_eq!(own.as_object().unwrap().len(), 3);
+        assert!(own.get("related_alarms").is_none());
         let next = set("chat", Trust::Friend, "another");
         let related = next["related_alarms"].as_array().unwrap();
         assert_eq!(related.len(), 1);
@@ -1246,12 +1246,10 @@ mod related_alarms {
         store
             .cancel_scheduled_task(next["task"]["id"].as_str().unwrap())
             .unwrap();
-        assert_eq!(
+        assert!(
             set("chat", Trust::Friend, "last")
-                .as_object()
-                .unwrap()
-                .len(),
-            3
+                .get("related_alarms")
+                .is_none()
         );
     }
 }

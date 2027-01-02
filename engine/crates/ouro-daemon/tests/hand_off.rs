@@ -1114,7 +1114,6 @@ fn a_retry_that_goes_quiet_is_not_said_to_be_still_to_come() {
 }
 
 /// A job that waits: its first turn makes `tool`'s call and ends, and the turn told `news` is done.
-#[cfg(unix)]
 fn waiter(tool: &'static str, input: Value, news: &'static str) -> Arc<ScriptedModel> {
     model(move |prompt, request| {
         Ok(match (prompt.contains(news), has_result(request)) {
@@ -1283,6 +1282,98 @@ fn a_job_that_waits_for_its_one_time_task_goes_on_when_it_is_due() {
     w.clock.advance(30 * MINUTE);
     let resumed = w.resumes();
     assert!(resumed[0].contains("Check CI"), "{resumed:#?}");
+}
+
+/// What the tool call in the job's first turn was answered.
+fn answered_in_job(w: &World) -> String {
+    w.hand_off(&comparison());
+    w.settle();
+    let requests = w.model.requests();
+    let request = requests.iter().find(|r| has_result(r)).unwrap();
+    serde_json::to_string(&request.messages).unwrap()
+}
+
+#[test]
+fn a_job_is_told_whom_each_thing_it_schedules_will_wake() {
+    let task = |more: Value| {
+        let mut task = json!({"title": "Issue 7", "prompt": "Fix issue 7."});
+        let fields = task.as_object_mut().unwrap();
+        fields.extend(more.as_object().unwrap().clone());
+        task
+    };
+    let chat =
+        json!({"in_minutes": 5, "target_sense": "teams", "target_conversation_id": "conv-nora"});
+    for (input, wakes) in [
+        (json!({"in_minutes": 5}), "this handed-off job (`handoff-"),
+        (
+            json!({"on_event": "issue 7"}),
+            "this handed-off job (`handoff-",
+        ),
+        (
+            json!({"on_event": "issue 7", "max_wakes": 3}),
+            "this handed-off job (`handoff-",
+        ),
+        (
+            json!({"every_minutes": 5}),
+            "a turn of its own, in session `scheduled:task-",
+        ),
+        (chat, "a turn of its own, in session `scheduled:task-"),
+    ] {
+        let w = world(waiter(
+            "schedule_task",
+            task(input.clone()),
+            "nothing says this",
+        ));
+        let answer = answered_in_job(&w);
+        assert!(answer.contains(wakes), "{input}: {answer}");
+        let own = wakes.starts_with("this");
+        assert_eq!(
+            answer.contains("starts no separate work"),
+            own,
+            "{input}: {answer}"
+        );
+        if input.get("target_sense").is_some() {
+            assert!(answer.contains("conv-nora"), "{answer}");
+            assert!(answer.contains("teams"), "{answer}");
+        }
+    }
+}
+
+#[test]
+fn a_chat_is_told_that_its_task_runs_on_its_own_and_reaches_nobody_by_itself() {
+    let w = world(model(|_, _| Ok(say("unused"))));
+    let task = json!({"title": "Look", "prompt": "Look.", "in_minutes": 5});
+    let (text, is_error) = w.tool(Trust::Family, "schedule_task", &task);
+    assert!(!is_error, "{text}");
+    let made: Value = serde_json::from_str(&text).unwrap();
+    let (wakes, id) = (
+        made["wakes"].as_str().unwrap(),
+        made["task"]["id"].as_str().unwrap(),
+    );
+    assert!(
+        wakes.contains(&format!("a turn of its own, in session `scheduled:{id}`")),
+        "{wakes}"
+    );
+    assert!(wakes.contains("reaches nobody"), "{wakes}");
+}
+
+#[test]
+fn a_job_that_hands_off_another_hears_that_nothing_started_and_what_to_do() {
+    let w = world(waiter("hand_off", comparison(), "nothing says this"));
+    let answer = answered_in_job(&w);
+    assert!(answer.contains("nothing was started"), "{answer}");
+    assert!(
+        answer.contains("List separate work in your result"),
+        "{answer}"
+    );
+    assert!(answer.contains("Use a sub-agent"), "{answer}");
+    assert!(answer.contains("not started"), "{answer}");
+    let tasks = w.arc().list_scheduled_tasks().unwrap();
+    let jobs = tasks
+        .iter()
+        .filter(|t| t.id.starts_with("handoff-"))
+        .count();
+    assert_eq!(jobs, 1);
 }
 
 #[cfg(unix)]
