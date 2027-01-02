@@ -14,7 +14,7 @@ use ouro_core::{
 };
 use ouro_mind::testing::ScriptedModel;
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
-use ouro_sense_host::host::{Copies, Said, Say, Told};
+use ouro_sense_host::host::{Copies, Refusal, Said, Say, Told};
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, CoreTurnRunner, TurnReply, TurnRequest, TurnRunner,
 };
@@ -3038,4 +3038,73 @@ fn a_restart_gives_a_flooded_chat_no_more_room() {
     assert!(again.wait_idle(T));
     stranger(&client, "s3").expect("room again");
     client.shutdown();
+}
+
+/// Another copy of the agent, which takes the chat's channel when told to.
+#[derive(Default)]
+struct TakesTheChannel(AtomicBool);
+
+impl Copies for TakesTheChannel {
+    fn refuses(&self, _: &str) -> Option<Refusal> {
+        (self.0.load(Ordering::SeqCst)).then(|| Refusal::Has("studio".into()))
+    }
+    fn alone(&self) -> bool {
+        true
+    }
+    fn done(&self, _: &str) -> bool {
+        false
+    }
+    fn given(&self, _: &str) -> Say {
+        Say::Act
+    }
+    fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        Say::Act
+    }
+    fn nobody_on(&self, _: &str, _: u64) -> bool {
+        true
+    }
+}
+
+/// The send itself is the first to find out that the channel moved.
+#[test]
+fn an_answer_held_back_because_its_channel_moved_counts_as_never_sent() {
+    let other = Arc::new(TakesTheChannel::default());
+    let moves = other.clone();
+    let rig = rig_with(
+        Scripted::new(move |_, _| {
+            moves.0.store(true, Ordering::SeqCst);
+            TurnReply::Text("an answer".into())
+        }),
+        |_| {},
+    );
+    rig.host.set_copies(other);
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("m1", "hello")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let turns = rig.store.recent_turns(0, 9).unwrap();
+    assert_eq!(turns[0].went_out, Some(false));
+    assert!(rec.texts().is_empty());
+    client.shutdown();
+}
+
+/// Another computer that takes the channel back must not answer again.
+#[test]
+fn an_answer_written_with_send_message_counts_as_sent() {
+    let refused = TurnReply::Refused {
+        reason: "refusal".into(),
+        already_sent: true,
+    };
+    for (reply, went_out) in [
+        (TurnReply::Sent, Some(true)),
+        (refused, Some(true)),
+        (TurnReply::Silent, None),
+    ] {
+        let rig = rig_with(Scripted::new(move |_, _| reply.clone()), |_| {});
+        let (client, _) = connected(&rig, text_caps());
+        client.send_inbound(&dm("m1", "hello")).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let turns = rig.store.recent_turns(0, 9).unwrap();
+        assert_eq!(turns[0].went_out, went_out);
+        client.shutdown();
+    }
 }
