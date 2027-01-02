@@ -461,9 +461,9 @@ describe("the job that waits for Linux and Windows in the merge queue", () => {
       const jobs = answer.split(", ").map((job) => {
         const [name, conclusion] = job.split(": ")
         const link = name!.startsWith("posted ") ? "https://github.com/o/r/runs/2" : "https://github.com/o/r/actions/runs/1/job/2"
-        // `changes` has a step for each thing it can say, and "at once: success" is that job saying the first.
+        // `changes` has a step for each thing it can say, and "at once: success" is that job saying the first. It says so before it ends.
         const says = { "at once": "The jobs that started at once count", nothing: "Nothing to test" }
-        const steps = Object.entries(says).map(([said, step]) => ({ name: step, conclusion: said === name ? conclusion : "skipped" }))
+        const steps = Object.entries(says).map(([said, step]) => ({ name: step, conclusion: said === name ? "success" : "skipped" }))
         return { name: name! in says || name === "changes" ? "rust-v2 changes" : name!.replace("posted ", ""), steps, conclusion: conclusion === "going" ? null : conclusion, html_url: link }
       })
       const own = { name: "rust-v2 on Linux and Windows", conclusion: null, html_url: "https://github.com/o/r/actions/runs/1/job/1" }
@@ -491,6 +491,7 @@ exec jq -r "$2" "${dir}/answer-$n"
     ["fails at the first failure, while others go on", ["at once: success, slice 1 (at once): failure, slice 2 (at once): going"], "failure", 1],
     ["fails for one that was cancelled", ["at once: success, slice 1 (at once): cancelled, rust-v2 failed: going"], "failure", 1],
     ["fails when `changes` did", ["changes: timed_out, slice 1 (at once): going"], "failure", 1],
+    ["fails when `changes` did after it found nothing to test", ["nothing: timed_out, slice 1 (at once): success, rust-v2 failed: going"], "failure", 1],
     ["never passes beside a failure", ["changes: success, slice 1: timed_out, rust-v2 failed: skipped"], "failure", 1],
     ["goes by the other jobs when they count", ["changes: going, slice 1 (at once): failure", "changes: success, slice 1 (at once): failure, slice 1: going", "changes: success, slice 1 (at once): failure, slice 1: failure"], "failure", 3],
     ["isn't failed by a Mac's check, which GitHub lists here too", ["at once: success, posted rust-v2 on macOS: neutral, slice 1 (at once): going", "at once: success, posted rust-v2 on macOS: failure, slice 1 (at once): success, rust-v2 failed: skipped"], "success", 2],

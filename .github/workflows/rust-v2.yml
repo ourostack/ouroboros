@@ -811,6 +811,7 @@ jobs:
               | [$changes.steps[]? | select(.conclusion == "success") | .name] as $said
               | if $said | index("The jobs that started at once count") then . else map(select(.name | test("at once\\)$") | not)) end
               | if $changes == null then empty
+                elif $changes.conclusion != "success" then "failure"
                 elif $said | index("Nothing to test") then "success"
                 elif any(.conclusion | IN(null, "success", "skipped") | not) then "failure"
                 elif any(.name == "rust-v2 failed" and .conclusion == "skipped") then "success"
