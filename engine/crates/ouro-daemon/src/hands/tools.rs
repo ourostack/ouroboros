@@ -1577,13 +1577,11 @@ impl DaemonTools {
     /// `left` where it can still be asked about: making it again brings its receipt, whatever else
     /// went there. `left` is told whether one of them was this very call, by its key. Where one may
     /// have arrived, the chat itself is asked, and the agent told what it shows (#6455).
-    #[allow(clippy::too_many_arguments)]
     fn not_sent_by_a_copy(
         &self,
         copies: &Copies,
         ctx: &ToolContext,
         to: &Destination<'_>,
-        text: &str,
         said: &str,
         this: &str,
         left: impl FnOnce(bool) -> Result<bool, String>,
@@ -1596,16 +1594,20 @@ impl DaemonTools {
         if left(there.keys.iter().any(|key| key == this))? {
             return Ok(());
         }
-        let call = (
-            session.to_string(),
-            format!("copy\0{}\0{said}", sent_content(to, text)),
-        );
+        let place = format!("copy\0{}\0", sent_content(to, ""));
         {
             let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
-            let known = told.get(&call);
-            if known.is_some_and(|known| there.keys.iter().all(|key| known.contains(key))) {
+            // The same message again, or with words added such as that it may be a repeat.
+            let again = told.iter().any(|((from, message), known)| {
+                let held = message.strip_prefix(&place);
+                from == session
+                    && held.is_some_and(|held| said.contains(held))
+                    && there.keys.iter().all(|key| known.contains(key))
+            });
+            if again {
                 return Ok(());
             }
+            let call = (session.to_string(), format!("{place}{said}"));
             told.insert(call, there.keys.clone());
         }
         let shown = there.unsure_since.and_then(|since| {
@@ -1701,7 +1703,7 @@ impl DaemonTools {
                         // A copy whose turn this one took over may have left this same call.
                         let (session, key) = (&ctx.session_id, &idempotency_key);
                         let left = |this| copies.was_left(session, key, &input, this, cancel);
-                        self.not_sent_by_a_copy(copies, ctx, &to, text, &said, key, left)?;
+                        self.not_sent_by_a_copy(copies, ctx, &to, &said, key, left)?;
                     }
                     let from = &ctx.session_id;
                     again |= copies.may_be_out(from, &idempotency_key, &input);

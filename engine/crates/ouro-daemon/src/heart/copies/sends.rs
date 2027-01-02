@@ -525,8 +525,8 @@ impl SentElsewhere {
             (None, _) if self.wait => "To send anyway, make the same call again.".to_string(),
             (None, _) => "To send it anyway, make the same call again.".to_string(),
             (Some(_), None) => "The chat can't be read from here, so nothing more can be found \
-                                out. To send anyway, make the same call again, and say in the \
-                                message that it may be a repeat."
+                                out. To send anyway, make the same call again with a few words \
+                                added to say that it may be a repeat."
                 .to_string(),
             (Some(_), Some([])) => "The chat was just read: it shows nothing from you since just \
                                     before then, so most likely that never arrived. To send yours, \
