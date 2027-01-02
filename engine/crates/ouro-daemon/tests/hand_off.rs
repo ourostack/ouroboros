@@ -6930,7 +6930,10 @@ impl World {
 
     /// Has Nora hand a job off from her chat, and returns its id.
     fn nora_hands_off(&self, meta: &Value) -> String {
-        let input = comparison();
+        self.nora_hands_off_with(meta, comparison())
+    }
+
+    fn nora_hands_off_with(&self, meta: &Value, input: Value) -> String {
         self.writes(
             "nora",
             "conv-nora",
@@ -7161,6 +7164,11 @@ fn in_a_group_a_message_is_weighed_only_for_the_agent_and_what_that_person_asked
 
 #[test]
 fn a_hold_that_comes_after_the_chats_turn_is_told_there_once() {
+    late_hold("conv-nora");
+    late_hold("conv-fares");
+}
+
+fn late_hold(destination: &str) {
     let (model, job) = two_steps();
     let mut w = world(model);
     with_friends(&mut w);
@@ -7171,7 +7179,9 @@ fn a_hold_that_comes_after_the_chats_turn_is_told_there_once() {
         let _ = answer.recv_timeout(Duration::from_secs(60));
         Ok(say("WAIT"))
     });
-    let id = w.nora_hands_off(&Value::Null);
+    let mut input = comparison();
+    input["answer_to"]["conversation_id"] = json!(destination);
+    let id = w.nora_hands_off_with(&Value::Null, input);
     let told = || {
         let history = w.arc().session_history_blob("teams:conv-nora");
         let history = history.unwrap().unwrap_or_default();
@@ -7192,6 +7202,7 @@ fn a_hold_that_comes_after_the_chats_turn_is_told_there_once() {
             w.teams.as_ref().unwrap().idle();
         }
         assert_eq!(told(), 1);
+        assert_eq!(w.trams_answer_to()["conversation_id"], destination);
         w.writes("nora", "conv-nora", "go on", Value::Null);
         assert_eq!(w.stands_still(&id), Value::Null);
         w.writes("nora", "conv-nora", "/stop", Value::Null);
