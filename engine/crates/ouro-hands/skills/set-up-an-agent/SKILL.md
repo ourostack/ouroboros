@@ -63,12 +63,14 @@ Talk, don't hand over a form. Use what you already know, and ask for the rest:
      then gives the token, but `shell` hides it from you, so don't copy what
      you see: write it into the answers file with one command that doesn't
      print it. If `gh` already had an account there, go back to it with
-     `gh auth switch` once the token is in the file. If others use that
-     computer's login too, or it's yours, sign them out of `gh` again then, and
-     only with `gh auth logout --no-revoke`: a plain logout cancels the token,
-     and their agent can't answer any more. A `gh` that doesn't know that flag
-     is old and cancels nothing. On a computer you can't reach,
-     they do this in a terminal, so say that before they choose Copilot.
+     `gh auth switch --user <it>` once the token is in the file. If others use
+     that computer's login too, or it's yours, then also sign out the account
+     you had them sign in, and only that one:
+     `gh auth logout --hostname github.com --user <theirs> --no-revoke`. Without
+     `--no-revoke` GitHub cancels the token and their agent can't answer any
+     more; a `gh` that doesn't know that flag is old and cancels nothing. On a
+     computer you can't reach, they do this in a terminal, so say that before
+     they choose Copilot.
    - MiniMax: an API key from platform.minimax.io.
 
    Each sells several models, at very different prices. If you talk about what
@@ -84,13 +86,13 @@ Talk, don't hand over a form. Use what you already know, and ask for the rest:
 6. If the computer is a Mac, whether they want to talk to it on Telegram. They
    message @BotFather, send `/newbot` and give you the token it answers with,
    then send their new bot any message. If they are talking to you on
-   Telegram, their id is the one you know them by. Otherwise, or if they say
-   that the Telegram they write to you from is somebody else's, it is `from.id`
-   at `https://api.telegram.org/bot<token>/getUpdates`. Read it before you make
-   the agent, which takes those messages itself. That id settles it: if it's
-   the one you know them by, that account is theirs, whoever's phone they say
-   it's on, so go on with it and ask nobody to compare phones. If it's the one
-   you know somebody else by, ask them to write to the bot from their own.
+   Telegram, their id is the one you know them by. Otherwise it is `from.id`
+   at `https://api.telegram.org/bot<token>/getUpdates`. If they say that the
+   Telegram they write to you from is somebody else's, have them write to the
+   bot from their own account, and read `from.id` there before you make the
+   agent. If that is still the id you know them by, this chat was their own
+   account all along: go on with it, and ask nobody to compare phones. If it's
+   the id you know somebody else by, ask them again.
 
 Take keys only in a private chat with them, never in a group.
 
