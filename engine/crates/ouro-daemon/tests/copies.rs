@@ -8899,7 +8899,12 @@ fn send_message_reaches_the_a2a_thread_named_by_peek_session() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|m| m["kind"] == "received" && m["text"] == thread)
+            .find(|m| {
+                m["kind"] == "received"
+                    && m["text"]
+                        .as_str()
+                        .is_some_and(|text| ouro_core::outside::shown(text) == thread)
+            })
             .unwrap();
         let session = received["session"].as_str().unwrap();
         assert_eq!(session, format!("a2a:{peer}#{thread}"));
