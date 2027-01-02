@@ -621,13 +621,16 @@ impl Host {
         Ok(owed)
     }
 
-    /// Whether the reply of `turn`, in `p`'s chat, was refused and its message gets another.
+    /// Whether the reply of `turn`, in `p`'s chat, was refused and its message gets another. It may
+    /// while that can't be read.
     pub(super) fn writes_again(&self, p: &InboundParams, turn: &str) -> bool {
         let (store, build) = (&self.inner.store, &self.inner.config.build);
-        let owed = self.owed_to_answer(p, turn).unwrap_or_default();
+        let Ok(owed) = self.owed_to_answer(p, turn) else {
+            return true;
+        };
         owed.last().is_some_and(|m| {
             m.last_error.as_deref() == Some(REPLY_NOT_SENT)
-                && matches!(store.left_unanswered(build, &m.inbound_key), Ok(false))
+                && !matches!(store.left_unanswered(build, &m.inbound_key), Ok(true))
         })
     }
 
