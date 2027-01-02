@@ -86,7 +86,6 @@ impl Remote {
             input: json!({"sense":"teams","conversation_id":"synthetic","text":"synthetic"}),
             digest: None,
             key: format!("key-{n}"),
-            reminder: None,
             wake: None,
             at_ms: 20,
             left_ms: 20,
@@ -784,16 +783,16 @@ fn a_tidy_up_leaves_a_note_that_is_on_its_way() {
 
 /// What a slow read brings is old by then, so waiting for a fresh one could go on for ever.
 #[test]
-fn a_line_goes_out_though_every_read_is_slow() {
+fn news_in_a_chat_goes_on_though_every_read_is_slow() {
     let mut remote = up();
     remote.copy.git_limit = Duration::from_secs(1);
     remote.slow();
     remote.clock.advance(10 * MINUTE);
     remote.copy.read(&[], HELD_LIMIT).unwrap();
     assert!(lock(&remote.copy.state).blind_since.is_none());
-    let handed = remote.clock.now_ms();
+    let brought = remote.clock.now_ms();
     remote.clock.advance(SETTLE);
-    assert_eq!(remote.copy.line("synthetic", handed), Say::Act);
+    assert!(!remote.copy.lost_touch(brought));
 }
 
 /// Runs `body` with a git of its own, for the test named `test` here.

@@ -1218,6 +1218,7 @@ fn a_cut_follow_up_read_again_alone_is_answered_once() {
             None,
             "job:1:1",
             "news",
+            &[],
         )
         .unwrap();
     continue_tx.send(()).unwrap();
@@ -4012,7 +4013,7 @@ fn refused_reply(
     if news {
         let from = ("scheduled:job-1", Trust::Family);
         let host = &d.rig.host;
-        (host.put_in_chat("chat", &about, from, None, "job:1:1", "Cake news")).unwrap();
+        (host.put_in_chat("chat", &about, from, None, "job:1:1", "Cake news", &[])).unwrap();
         assert!(host.wait_idle(T));
     } else {
         send(&d, &client, &about);

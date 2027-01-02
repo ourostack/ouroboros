@@ -1,0 +1,1 @@
+When your agent's model stops answering and you write again, and the model still says nothing for about 30 seconds, your agent now tells you once that it is stuck and still trying. Before, you heard nothing until the model came back. It keeps waiting for the model meanwhile, so a slow answer still reaches you.

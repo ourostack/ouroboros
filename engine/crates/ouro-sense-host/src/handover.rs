@@ -241,7 +241,6 @@ impl Host {
             so_far.sending |= own || sending && so_far.shown.is_none();
             let wrote = wrote.into_iter().map(|w| (w.text, w.confirmed));
             so_far.wrote.extend(wrote);
-            so_far.wrote.extend(self.sent_past_turn(&key));
             Unfinished {
                 key,
                 payload,
@@ -431,26 +430,6 @@ impl Host {
             }
             std::thread::sleep(TELL_LOOK);
         }
-    }
-
-    /// What other sessions sent the chat past the stuck turn of the message `key`, and whether it
-    /// is known to have arrived. It may answer the message or not, so the message stays open.
-    fn sent_past_turn(&self, key: &str) -> Vec<(String, bool)> {
-        let question = super::side::question(ouro_arc::answers(key));
-        let sends = lock(&self.inner.direct_answers).clone();
-        let of_it =
-            |send: &super::DirectAnswer| send.direct && send.question.as_deref() == Some(question);
-        let sent = sends.into_iter().filter(of_it).filter_map(|send| {
-            match self.answer_status(&send.key) {
-                Ok(Some("receipt")) => {
-                    let arrived = !self.arrival_unknown(&send.key).unwrap_or(true);
-                    Some((send.text, arrived))
-                }
-                Ok(Some("attempted" | "unknown")) | Err(_) => Some((send.text, false)),
-                Ok(_) => None,
-            }
-        });
-        sent.collect()
     }
 
     /// Whether this copy may show an answer to `job`: not while another may be giving it.

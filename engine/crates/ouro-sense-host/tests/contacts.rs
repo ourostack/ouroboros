@@ -1428,7 +1428,7 @@ fn nobody_unproven_is_read_by_a_running_turn() {
     let asked = kit_and_pip(EMAIL, "k-0", "");
     let from = ("scheduled:job-1", Trust::Friend);
     (rig.host)
-        .put_in_chat("chat", &asked, from, None, "job:1:1", "wait: news")
+        .put_in_chat("chat", &asked, from, None, "job:1:1", "wait: news", &[])
         .unwrap();
     gate.wait_reached(1);
     for (sender, key) in [(PIP, "p-1"), (EMAIL, "k-1")] {

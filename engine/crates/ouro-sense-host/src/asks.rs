@@ -247,7 +247,6 @@ pub fn bears_on_a_yes(key: &str, said: &serde_json::Value, somebody_else: bool) 
         || said["unknown"] == true
         || said["ask"]["answers"][1]["approved"] == true
         || crate::relay::is_relay(&p.transport_meta)
-        || crate::relay::Handed::of(&p).is_some()
         || super::owed::is_owed_replay(key))
 }
 

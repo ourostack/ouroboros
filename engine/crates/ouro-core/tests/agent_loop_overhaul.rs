@@ -764,6 +764,54 @@ fn guidance_queued_before_the_turn_reaches_the_first_request() {
     assert!(!rig.cancel.has_steering());
 }
 
+#[derive(Debug)]
+struct AskFirst;
+
+impl Remind for AskFirst {
+    fn before(&self, _: &ToolCall, seen: &[&ContentBlock]) -> Option<String> {
+        seen.is_empty().then(|| "Ask Oli first.".into())
+    }
+}
+
+#[test]
+fn a_call_made_again_waits_for_what_holds_any_other() {
+    let call = ToolCall {
+        id: "w1".into(),
+        name: "write_note".into(),
+        input: json!({}),
+    };
+    let again = |rig: &Rig, cfg: &TurnConfig, safe: bool| {
+        let made = make_again(&rig.deps(), cfg, &[], &call, |_| safe);
+        let ran = rig
+            .tools
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l == "start:w1");
+        let said = made.map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => content,
+            other => panic!("{other:?}"),
+        });
+        (ran, said)
+    };
+    let rig = || Rig::new(Scripted::new(Vec::new()));
+    let (ran, said) = again(&rig(), &cfg(), true);
+    assert_eq!((ran, said.as_deref()), (true, Some("written")));
+
+    let warned = rig();
+    warned.cancel.steer_warning("Oli knows already.", "warning");
+    let (ran, said) = again(&warned, &cfg(), true);
+    assert!(!ran && said.unwrap().starts_with("skipped"));
+
+    let mut reminded = cfg();
+    reminded.remind = Some(Arc::new(AskFirst));
+    let (ran, said) = again(&rig(), &reminded, true);
+    assert!(!ran && said.unwrap().contains("Ask Oli first."));
+
+    assert_eq!(again(&rig(), &cfg(), false), (false, None));
+}
+
 #[test]
 fn news_is_asked_for_with_the_guidance_that_just_came() {
     let rig = Rig::new(Scripted::new(vec![
@@ -1208,6 +1256,7 @@ fn a_running_turn_keeps_its_thinking_when_the_harness_adds_text() {
                 word_within: None,
                 word_late: None,
                 lets_go_after: None,
+                stuck_after: None,
             });
         }
         let mut news = |_: &[Message], _: &mut NewsStep| match added {
@@ -2812,6 +2861,7 @@ fn words_beside_a_rest_that_waited_for_an_approval_are_handed_back() {
             word_within: None,
             word_late: None,
             lets_go_after: None,
+            stuck_after: None,
         });
         let mut history = Vec::new();
         let mut on_delta = |_: &str| {};

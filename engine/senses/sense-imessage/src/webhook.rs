@@ -279,6 +279,7 @@ impl Webhook {
         // have got comes again, and its files wait for it.
         let booked =
             (!pending_attachments.is_empty()).then(|| self.late.book(&params, late, now_ms()));
+        self.api.names.heard(&params.conversation_id);
         let outcome = self.sink.send_inbound(&params);
         if let (Some(booked), Ok(ack)) = (booked, &outcome) {
             let guids: Vec<&str> = pending_attachments

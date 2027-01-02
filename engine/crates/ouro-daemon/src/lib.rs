@@ -23,6 +23,7 @@ pub mod local_time;
 pub mod mcp_bridge;
 pub mod models;
 pub mod nerves;
+mod one_chat;
 pub mod process_files;
 pub mod proprioception;
 pub mod providers;
@@ -317,7 +318,7 @@ const WORD_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 const WORD_LATE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// How long a chat's turn waits for a silent model or a tool call once there is something for it to
-/// read.
+/// read, and how long somebody who wrote again waits for a silent model before they are told.
 // 30 s: agent ouroboros 2027-01-02, as long as another session waited before it wrote past a stuck turn (#6153); fairly sure
 const LETS_GO_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -348,6 +349,7 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         word_late: Some(WORD_LATE),
         // A call's provider looks whether it is still wanted only when more comes.
         lets_go_after: (chat.is_some() && to.sense != "voice").then_some(LETS_GO_AFTER),
+        stuck_after: (waits && to.sense != "voice").then_some(LETS_GO_AFTER),
     })
 }
 
@@ -671,7 +673,9 @@ pub struct TurnReport {
     pub approval: Option<Value>,
     pub inbound_key: String,
     pub events: Vec<String>,
-    /// Messages this turn sent, including A2A relay submissions that must not be sent again.
+    /// Messages this turn sent with `send_message`, each confirmed by the tool's receipt. One
+    /// put in its chat for the turn there is among them, marked [`Delivered::handed`], and so is
+    /// one an A2A relay queued, which must not be sent again.
     pub delivered: Vec<Delivered>,
     /// Present only for a deliberate, recorded rest, including the legacy marker.
     pub rest: Option<RestDecision>,
@@ -695,6 +699,10 @@ fn replies(report: &TurnReport) -> bool {
 
 impl TurnReport {
     pub fn to_json(&self) -> Value {
+        let sent = |handed: bool| -> Vec<Value> {
+            let those = (self.delivered.iter()).filter(|d| d.handed == handed && !d.relay_queued());
+            those.map(Delivered::to_json).collect()
+        };
         let mut out = json!({
             "status": self.status,
             "text": self.text,
@@ -710,7 +718,8 @@ impl TurnReport {
             "approval": self.approval,
             "inbound_key": self.inbound_key,
             "events": self.events,
-            "delivered": self.delivered.iter().filter(|send| !send.relay_queued()).map(Delivered::to_json).collect::<Vec<_>>(),
+            "delivered": sent(false),
+            "handed": sent(true),
             "rest": self.rest,
             "undelivered_guidance": self.undelivered_guidance,
             "call_ran": self.call_ran,
@@ -728,7 +737,8 @@ impl TurnReport {
     }
 }
 
-/// One message a turn sent with `send_message`, read from the successful submission or delivery receipt.
+/// One message a turn sent with `send_message`, or put in its chat for the turn there to say, read
+/// from the tool's successful submission or delivery receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delivered {
     pub sense: String,
@@ -739,10 +749,13 @@ pub struct Delivered {
     /// When its sense delivered it, if the receipt says.
     pub at_ms: Option<u64>,
     pub submission: Option<ouro_sense_sdk::A2aSubmission>,
+    /// Whether it went to the chat's own turn, so nobody there has read these words.
+    pub handed: bool,
 }
 
 impl Delivered {
     fn from_receipt(input: &Value, receipt: &Value) -> Option<Self> {
+        let handed = receipt["handed"] == true;
         let field = |key: &str| {
             receipt
                 .get(key)
@@ -760,7 +773,8 @@ impl Delivered {
         } else {
             None
         };
-        if receipt["delivered"] != true
+        if !handed
+            && receipt["delivered"] != true
             && submission.is_none_or(|s| receipt["submission"] != s.as_str())
         {
             return None;
@@ -780,6 +794,7 @@ impl Delivered {
                 .as_u64()
                 .or_else(|| receipt["submitted_at"].as_u64()),
             submission,
+            handed,
         })
     }
 
@@ -791,9 +806,15 @@ impl Delivered {
         }
     }
 
-    /// Whether this delivery went to `sense`'s conversation `conversation_id`.
+    /// Whether these words were said in `sense`'s conversation `conversation_id`.
     pub fn is_to(&self, sense: &str, conversation_id: &str) -> bool {
-        self.sense == sense.trim() && self.conversation_id == conversation_id.trim()
+        !self.handed && self.went_to(sense, conversation_id)
+    }
+
+    /// The same, or whether they were handed to that conversation's own turn.
+    fn went_to(&self, sense: &str, conversation_id: &str) -> bool {
+        self.sense == sense.trim()
+            && ouro_core::chat_names::one_chat(&self.conversation_id, conversation_id.trim())
     }
 
     fn relay_queued(&self) -> bool {
@@ -801,15 +822,17 @@ impl Delivered {
     }
 
     fn to_json(&self) -> Value {
-        let mut out = json!({
+        let mut to = json!({
             "sense": self.sense,
             "conversation_id": self.conversation_id,
-            "message_id": self.message_id,
         });
-        if let Some(submission) = self.submission {
-            out["submission"] = json!(submission.as_str());
+        if !self.handed {
+            to["message_id"] = json!(self.message_id);
         }
-        out
+        if let Some(submission) = self.submission {
+            to["submission"] = json!(submission.as_str());
+        }
+        to
     }
 }
 
@@ -847,7 +870,9 @@ fn still_waiting(
         .collect())
 }
 
-/// The messages a turn sent, including ones an A2A relay accepted for later collection.
+/// What `turn` (the messages one turn added to history) sent: every `send_message` call whose
+/// result is a receipt that it was delivered, submitted or handed over. A failed send returns an
+/// error result, so it never counts.
 fn deliveries(turn: &[Message]) -> Vec<Delivered> {
     send_results(turn)
         .filter(|(_, _, error)| !error)
@@ -2178,7 +2203,8 @@ fn history_load_error(path: PathBuf, error: HistoryLoadError) -> DaemonError {
 ///   CAS to `authoritative = 1`, and fails closed without mutating SQLite or disk on divergence.
 /// - If SQLite has no row yet, falls back to reading the on-disk JSON file at generation `0`.
 ///
-/// A chat with a peer that changed its key goes on from what was said under the key before.
+/// A chat with a peer that changed its key goes on from what was said under the key before, and an
+/// iMessage chat with two names from what was said under both ([`one_chat`]).
 pub(crate) fn load_session_history_authoritative(
     arc: &ArcStore,
     session: &str,
@@ -2216,7 +2242,39 @@ fn session_history(
             }
         }
     }
-    Ok(loaded)
+    let Some(other) = one_chat::other_session(arc, session)? else {
+        return Ok(loaded);
+    };
+    let old = load(&other)?.messages;
+    // A turn that waits for an approval goes on in the session it asked in, and is joined after.
+    let approvals = arc.list_approvals(None).map_err(|e| e.to_string())?;
+    if old.is_empty() || approvals.iter().any(|cp| cp.session_id == other) {
+        return Ok(loaded);
+    }
+    let messages = one_chat::joined(old, loaded.messages.clone());
+    if matches!(access, HistoryAccess::Inspect(_)) {
+        loaded.messages = messages;
+        return Ok(loaded);
+    }
+    let text = serde_json::to_string(&messages).map_err(|e| e.to_string())?;
+    let saved =
+        arc.put_session_history_blob_cas_if_no_active_approval(session, &text, loaded.generation)?;
+    match saved {
+        ouro_arc::OutboundHistoryCommit::Committed { generation } => {
+            arc.set_flag(&one_chat::joined_flag(session), true, SystemClock.now_ms())
+                .map_err(|e| e.to_string())?;
+            let _ = write_session_history_raw(&session_history_path(bundle_root, session), &text);
+            Ok(LoadedHistory {
+                messages,
+                generation,
+            })
+        }
+        // The approval goes on from the history it was asked in, so that stays as it is.
+        ouro_arc::OutboundHistoryCommit::DeferredActiveApproval => Ok(loaded),
+        ouro_arc::OutboundHistoryCommit::StaleGeneration => {
+            session_history(arc, session, bundle_root, access)
+        }
+    }
 }
 
 /// The sessions the chat `session` ran in while its peer signed with earlier keys, newest first.
@@ -7442,21 +7500,6 @@ impl Daemon {
             .map_or_else(|_| Vec::new(), |history| resume::delivered(&history, key))
     }
 
-    /// The chats, as sense and conversation, whose own running turn was given a message of turn
-    /// `key` on `session` to say, read from the saved history.
-    pub(crate) fn saved_turn_handed(&self, session: &str, key: &str) -> Vec<(String, String)> {
-        let history = self.load_history(session).unwrap_or_default();
-        let turn: Vec<Message> = resume::own(&history, key).cloned().collect();
-        let handed = send_results(&turn).filter(|(.., error)| !error);
-        handed
-            .filter_map(|(_, content, _)| {
-                let receipt: Value = serde_json::from_str(content).ok()?;
-                let to = |key: &str| receipt[key].as_str().map(str::to_string);
-                (receipt["handed"] == true).then(|| Some((to("sense")?, to("conversation_id")?)))?
-            })
-            .collect()
-    }
-
     /// The hooks a turn runs: `<bundle>/hooks.json`, then each plugin's hooks file. A broken
     /// `hooks.json` stops the turn; a plugin hooks file that does not load is skipped with a
     /// `plugin_hooks_skipped` warning.
@@ -8050,7 +8093,8 @@ impl Daemon {
             .friend_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            // What is noted about somebody no longer known stays out of what they may be told.
+            .filter(|s| !s.is_empty() && req.trust > Trust::Stranger);
         if let Some(friend_id) = friend {
             // What is owed to others is the agent's own.
             let own = arc_ref.filter(|_| !req.trust.is_guest());
@@ -8477,6 +8521,7 @@ impl Daemon {
             cfg.waiting =
                 waiting(req, self.asked_at(req)).map(|chat| ouro_core::waiting::Waiting {
                     lets_go_after: chat.lets_go_after.map(|_| self.lets_go_after),
+                    stuck_after: chat.stuck_after.map(|_| self.lets_go_after),
                     ..chat
                 });
             if let (Some(waiting), Some(chat)) = (&mut cfg.waiting, rest::Chat::of(self, req)) {
@@ -9758,6 +9803,22 @@ impl Daemon {
             Some((first, also)) => (first.as_str(), also),
             None => (key, &[][..]),
         };
+        // Whether any try at this message, whichever build ran it, told them that the model is
+        // stuck. Read before the history is trimmed. What else is still owed there doesn't count:
+        // a line about that says nothing to somebody who asks something new.
+        if let Some(waiting) = &mut cfg.waiting {
+            let saved = if req.clean_context { &kept } else { &history };
+            let before = self.goes_on(saved, key, None, saved.len());
+            let mut asked = before.map_or_else(Vec::new, |before| before.keys);
+            asked.extend([key.to_string(), answers.to_string()]);
+            let ours = |turn: &str| {
+                let about = ouro_arc::answers(turn);
+                asked.iter().any(|key| ouro_arc::answers(key) == about)
+            };
+            if ouro_core::turn::told_stuck(saved, ours) {
+                waiting.stuck_after = None;
+            }
+        }
         let answering = if req.clean_context {
             Answering::afresh(answers, hands::unanswered::fresh_key())
         } else {
@@ -9825,7 +9886,13 @@ impl Daemon {
         let active_tools: Arc<dyn ToolExecutor> = Arc::new(hands::last_calls::LastCalls::new(
             active_tools,
             self.leaving.clone(),
+            {
+                let (host, token) = (self.sense_host(), cancel.clone());
+                move || host.as_ref().is_some_and(|h| h.was_handed_files(&token))
+            },
         ));
+        let host = self.sense_host();
+        let sends = resume::cut_off_sends(host.as_ref(), &cfg, &mut history, unsaved);
         if cut_off.is_some() {
             resume::restore_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
@@ -9896,6 +9963,22 @@ impl Daemon {
             report.undelivered_guidance = undelivered;
             return Ok(self.finish(&cfg, report));
         }
+        // Before the turn reads what others ask of its job.
+        if let Some(message) = &cfg.message {
+            cancel.answers(Arc::clone(message));
+        }
+        self.stands_still_when_told(&shared.arc, &req.session, &cancel);
+        let handed_off = InTurn::begin(
+            &shared.arc,
+            &self.redactor,
+            &req.session,
+            &cancel,
+            req.trust,
+            req.inbound_key.as_deref(),
+            heart::asks::goes_on(req.inbound_key.as_deref()),
+        );
+        handed_off.heeds_its_chat_again(&history, &cancel);
+        resume::settle_sends(sends, host.as_ref(), &opening, &cfg, &mut history);
         if !apart {
             push_line(&mut evidence, &started.injected_context.join("\n"));
         }
@@ -10262,21 +10345,6 @@ impl Daemon {
                     .saved(self.clock.now_ms());
             }
         };
-        // Before the turn reads what others ask of its job.
-        if let Some(message) = &cfg.message {
-            cancel.answers(Arc::clone(message));
-        }
-        self.stands_still_when_told(&shared.arc, &req.session, &cancel);
-        let handed_off = InTurn::begin(
-            &shared.arc,
-            &self.redactor,
-            &req.session,
-            &cancel,
-            req.trust,
-            req.inbound_key.as_deref(),
-            heart::asks::goes_on(req.inbound_key.as_deref()),
-        );
-        handed_off.heeds_its_chat(&cancel);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -10834,6 +10902,7 @@ impl Daemon {
             turn: turn.cloned(),
             max_depth: 2,
             asked,
+            host: self.sense_host(),
             leaving: self.leaving.clone(),
         })
     }

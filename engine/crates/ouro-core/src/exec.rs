@@ -1376,6 +1376,20 @@ impl CancelToken {
         }
     }
 
+    /// Since when this request's provider has sent nothing, unless it has begun to answer or ended.
+    pub(crate) fn quiet_since(&self) -> Option<Instant> {
+        let beside = self.beside()?;
+        let begun = match beside.is_word {
+            true => WORD_BEGAN,
+            false => FIRST_BEGAN | FIRST_ENDED,
+        };
+        let heard_at = *beside
+            .heard_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (beside.stands() & begun == 0).then_some(heard_at)
+    }
+
     /// Whether this first request was let go because there was something to read.
     pub(crate) fn gave_way(&self) -> bool {
         self.hung()
@@ -1966,11 +1980,6 @@ impl CancelToken {
         self.queue(Voice::Harness, text.into(), pictures, true, None, None);
     }
 
-    /// [`Self::steer_with`], for what another of the agent's sessions brought.
-    pub fn steer_news(&self, text: impl Into<String>, pictures: Vec<ContentBlock>) {
-        self.queue(Voice::News, text.into(), pictures, true, None, None);
-    }
-
     /// [`Self::steer`], for what somebody wrote in the chat that gets a turn of its own.
     pub fn steer_overheard(&self, text: impl Into<String>) {
         self.queue(Voice::Person, text.into(), Vec::new(), true, None, None);
@@ -1986,6 +1995,12 @@ impl CancelToken {
             None,
             Some(sent_ms),
         );
+    }
+
+    /// [`Self::steer_with`], for what another of the agent's sessions brought: the turn makes the
+    /// calls it has decided on first.
+    pub fn steer_news(&self, text: impl Into<String>, pictures: Vec<ContentBlock>) {
+        self.queue(Voice::News, text.into(), pictures, false, None, None);
     }
 
     /// Says that something written since the request this turn resumes with can't be shown to it,
@@ -2041,14 +2056,6 @@ impl CancelToken {
         self.queue(Voice::Harness, text.into(), Vec::new(), urgent, id, None)
     }
 
-    /// Lets the request under way in a chat's turn go unless it has begun to answer. For a host
-    /// that has told the turn of an answer that went out beside it, which the request doesn't know.
-    pub fn asks_again(&self) {
-        if let Some(request) = self.steering().under_way.take() {
-            request.mark(GAVE_WAY, FIRST_BEGAN);
-        }
-    }
-
     /// An urgent [`Self::steer_note`] that also skips messages and other writes, for news that
     /// what the turn is about to do may already have been done.
     pub fn steer_warning(&self, text: &str, id: &str) -> bool {
@@ -2061,11 +2068,6 @@ impl CancelToken {
             urgent: true,
             holds_changes: true,
         })
-    }
-
-    /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
-    pub fn note(&self, text: impl Into<String>) {
-        self.queue(Voice::Harness, text.into(), Vec::new(), false, None, None);
     }
 
     fn queue(
@@ -2107,18 +2109,6 @@ impl CancelToken {
         true
     }
 
-    /// Puts `new` where the first piece of guidance not yet delivered that starts with `old` has
-    /// that. False when none does: the turn has read it.
-    pub fn reword(&self, old: &str, new: &str) -> bool {
-        let mut steering = self.steering();
-        let mut unread = steering.queued.iter_mut();
-        let Some(piece) = unread.find(|piece| piece.text.starts_with(old)) else {
-            return false;
-        };
-        piece.text.replace_range(..old.len(), new);
-        true
-    }
-
     /// True while guidance that should change what the turn is about to do is not yet delivered:
     /// a person's words, or an urgent note.
     pub fn has_steering(&self) -> bool {
@@ -2138,11 +2128,9 @@ impl CancelToken {
         steering.queued.iter().any(|piece| piece.holds_changes)
     }
 
-    /// [`Self::has_steering`], or a note from another session the turn should read before it rests or waits on.
+    /// True while anything is queued that the turn should read before it rests or waits on.
     pub(crate) fn has_unread(&self) -> bool {
-        let steering = self.steering();
-        let mut queued = steering.queued.iter();
-        queued.any(|piece| piece.urgent || piece.note_id.is_some())
+        !self.steering().queued.is_empty()
     }
 
     /// How many pieces of guidance are queued and not yet delivered.
@@ -4129,6 +4117,24 @@ mod lets_go_tests {
         sends.lets_go_after(Duration::from_secs(600));
         sends.heard();
         assert!(!done.is_cancelled() && !sends.is_cancelled());
+    }
+
+    /// Asked a second time for its silence, it is as quiet as before.
+    #[test]
+    fn a_request_is_quiet_until_it_begins_and_from_when_its_provider_last_sent() {
+        let turn = CancelToken::new();
+        let request = turn.first_request();
+        let asked = request.quiet_since().unwrap();
+        assert!(request.may_ask_twice());
+        assert_eq!(request.quiet_since(), Some(asked));
+        while Instant::now() == asked {}
+        request.heard();
+        assert!(request.quiet_since().unwrap() > asked);
+        assert!(request.begin());
+        assert_eq!(request.quiet_since(), None);
+        let failed = turn.first_request();
+        failed.end();
+        assert_eq!(failed.quiet_since(), None);
     }
 
     #[test]

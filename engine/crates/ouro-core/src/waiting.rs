@@ -12,8 +12,10 @@
 //! have gone [`Waiting::word_within`] without one, the turn loop asks for that word beside the
 //! request that has said nothing yet ([`Waiting::ask`]). That one goes on: what it says is the
 //! turn's next step, unless the word was the whole answer. Only a word that opens with [`MORE`]
-//! isn't, so an answer never goes out twice.
+//! isn't, so an answer never goes out twice. A model that is stuck can't write that word either, so
+//! somebody who wrote again is then told [`STUCK`] by the turn itself.
 
+use crate::chat_names::one_chat;
 use crate::exec::{ModelResponse, StopReason, ToolCall};
 use crate::message::{AS_SAID, ContentBlock, SILENT_REPLY};
 use serde::{Deserialize, Serialize};
@@ -37,6 +39,14 @@ pub const OVERTAKEN: &str = "[Not sent: they wrote in this chat before that answ
 
 /// What a word opens with when the answer is still to come. They never see it.
 pub const MORE: &str = "MORE:";
+
+/// What the turn itself tells somebody who waits when the model goes on saying nothing
+/// ([`Waiting::stuck_after`]). It is true of a model that is only slow as well, and asks nothing.
+pub const STUCK: &str = "Sorry, I'm stuck: the model I think with isn't answering right now. I'm still trying, so you don't have to write again.";
+
+/// What the result of a `send_message` starts with when it certainly reached nobody and the same call
+/// made again goes out.
+pub const NOT_SENT_YET: &str = "not sent yet";
 
 /// The rest of a word that opens with [`MORE`].
 pub fn after_more(text: &str) -> Option<&str> {
@@ -169,6 +179,9 @@ pub struct Waiting {
     /// How long a model request may say nothing, or a tool call go on, before the turn goes on
     /// without it once there is something it hasn't read. `None` waits to the end.
     pub lets_go_after: Option<Duration>,
+    /// How long the model may say nothing to somebody who wrote again, or whose turn has been stuck
+    /// before, until the turn tells them so itself ([`STUCK`]), once. `None` never does.
+    pub stuck_after: Option<Duration>,
 }
 
 /// How long the person has waited, and when the agent last wrote to them. Kept with the turn's
@@ -357,8 +370,11 @@ impl Waiting {
             && arg("conversation_id").is_some_and(|id| {
                 // `send_message` also takes the session id, `<sense>:<conversation>`.
                 let bare = id.strip_prefix(&self.sense);
-                id == self.conversation_id
-                    || bare.and_then(|b| b.strip_prefix(':')) == Some(&self.conversation_id)
+                let bare = bare.and_then(|b| b.strip_prefix(':'));
+                [Some(id), bare]
+                    .into_iter()
+                    .flatten()
+                    .any(|id| one_chat(id, &self.conversation_id))
             })
     }
 
@@ -550,6 +566,7 @@ mod tests {
             word_within: None,
             word_late: None,
             lets_go_after: None,
+            stuck_after: None,
         }
     }
 
@@ -625,6 +642,14 @@ mod tests {
         assert!(ari().reaches_them(&send(" teams ", " chat-1 ")));
         assert!(!ari().reaches_them(&send("teams", "chat-2")));
         assert!(!ari().reaches_them(&send("telegram", "chat-1")));
+        let in_messages = Waiting {
+            sense: "imessage".into(),
+            conversation_id: "any;-;+15550100".into(),
+            ..ari()
+        };
+        for chat in ["iMessage;-;+15550100", "imessage:iMessage;-;+15550100"] {
+            assert!(in_messages.reaches_them(&send("imessage", chat)), "{chat}");
+        }
         let mut shell = send("teams", "chat-1");
         shell.name = "shell".into();
         assert!(!ari().reaches_them(&shell));
