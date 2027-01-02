@@ -1515,7 +1515,12 @@ fn call_as(
     req.inbound_key = Some(format!("call-{}", CALLS.fetch_add(1, Ordering::SeqCst)));
     d.run_turn(&req, &model).unwrap();
     let seen = model.0.lock().unwrap();
-    let content = seen[1]
+    tool_result(&seen[1])
+}
+
+/// The newest tool result that `req` carries.
+fn tool_result(req: &ModelRequest) -> serde_json::Value {
+    let content = req
         .messages
         .iter()
         .rev()
@@ -4263,10 +4268,12 @@ const CHAT_TOKENS: f64 = 2_300.0;
 /// counts of it: the fixed part, then the turn's context. `said` replaces
 /// what Pat said on the open card.
 fn busy_chat(chat: &str, chats: usize, own: f64, counted: bool, said: &str) -> (String, f64, f64) {
-    busy_chat_after(chat, chats, own, counted, said, |_| {})
+    let (seen, _, fixed, context) = busy_chat_after(chat, chats, own, counted, said, |_| {});
+    (seen, fixed, context)
 }
 
-/// The same, with `before` run once the model's count is known.
+/// The same, with `before` run once the model's count is known. After what the turn is given comes
+/// what its call of `peek_session {}` gives back of the lines left out.
 fn busy_chat_after(
     chat: &str,
     chats: usize,
@@ -4274,7 +4281,7 @@ fn busy_chat_after(
     counted: bool,
     said: &str,
     before: impl Fn(&Daemon),
-) -> (String, f64, f64) {
+) -> (String, String, f64, f64) {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     desk(&root);
@@ -4365,7 +4372,7 @@ fn busy_chat_after(
     let (models, signals): (Vec<_>, Vec<_>) =
         lanes.into_iter().map(|(m, s, r)| (m, (s, r))).unzip();
     let (d, long) = (&d, &long);
-    let seen = std::thread::scope(|s| {
+    let (seen, left_out) = std::thread::scope(|s| {
         for (n, model) in models.iter().enumerate() {
             // As the scheduler writes a handed-off job.
             let goal = match n {
@@ -4384,13 +4391,27 @@ fn busy_chat_after(
         }
         let ask = "home/boat and home/shed can wait. Calibrate the lighthouse telescope lens now?";
         let req = asks(ask);
-        let model = Recording(Mutex::default());
+        let asked: Mutex<Vec<ModelRequest>> = Mutex::default();
+        let model = ouro_mind::testing::ScriptedModel::new(Box::new(|req, step| {
+            asked.lock().unwrap().push(req.clone());
+            let (said, stop) = match step {
+                0 => {
+                    let peek = ContentBlock::tool_use("look", "peek_session", json!({}));
+                    (ModelEvent::Block(peek), StopReason::ToolUse)
+                }
+                _ => (ModelEvent::TextDelta("Yes.".into()), StopReason::EndTurn),
+            };
+            Ok(vec![said, ModelEvent::Stop(stop)])
+        }));
         let ran = d.run_turn(&req, &model);
         for (_, release) in &signals {
             release.send(()).unwrap();
         }
         ran.unwrap();
-        turn_context(&model.0.into_inner().unwrap()[0])
+        let asked = asked.lock().unwrap();
+        let peeked = tool_result(&asked[1]);
+        let left_out = peeked["left_out_of_this_turn"].as_str().unwrap_or("");
+        (turn_context(&asked[0]), left_out.to_string())
     });
     let context = |kind| matches!(kind, Kind::Board | Kind::Turn);
     let parts = Opening::read(&root).unwrap().parts;
@@ -4400,7 +4421,7 @@ fn busy_chat_after(
             .sum()
     };
     let fixed = counts(&|kind| !context(kind)) as f64;
-    (seen, fixed, counts(&context) as f64)
+    (seen, left_out, fixed, counts(&context) as f64)
 }
 
 const NO_CALLS: &str = "no calls after nine in the evening";
@@ -4449,7 +4470,8 @@ fn what_can_wait_takes_only_the_room_that_the_rest_of_a_turn_leaves() {
         ];
         for room in [20_700.0 - whole, 17_200.0, 18_000.0, 19_000.0, 25_000.0] {
             let own = room - (fixed - 1_000.0);
-            let (seen, fixed, context) = busy_chat(chat, CHATS, own, true, "");
+            let (seen, left_out, fixed, context) =
+                busy_chat_after(chat, CHATS, own, true, "", |_| {});
             let total = fixed + context;
             println!(
                 "{chat}, {room:.0} fixed: {total:.0} in all, {:.0} with all of it",
@@ -4471,8 +4493,20 @@ fn what_can_wait_takes_only_the_room_that_the_rest_of_a_turn_leaves() {
             ] {
                 assert!(seen.contains(stays), "{stays}: {seen}");
             }
-            // Each line that is gone is in the count, and only those.
+            // One call gives back each line that is gone, whole, and only those.
+            let gone: Vec<&str> = all.lines().filter(|l| !seen.contains(*l)).collect();
+            assert_eq!(left_out.lines().collect::<Vec<_>>(), gone, "{room}: {seen}");
+            // Each is in the count, which gives that call and no other.
             let said = seen.lines().find(|l| l.starts_with(left)).unwrap_or("");
+            assert_eq!(
+                said.matches('`').count(),
+                if said.is_empty() { 0 } else { 2 }
+            );
+            assert_eq!(
+                said.contains("`peek_session {}`"),
+                !said.is_empty(),
+                "{said}"
+            );
             for (line, counted) in
                 waits
                     .iter()
@@ -4570,7 +4604,7 @@ fn the_cap_still_holds_after_a_stand_in_answered_a_short_chat() {
     let chat = "imessage:chat-owner";
     let (_, least, _) = busy_chat(chat, 21, 1_000.0, true, "");
     let own = 17_200.0 - (least - 1_000.0);
-    let (seen, fixed, context) = busy_chat_after(chat, 21, own, true, "", |d| {
+    let (seen, _, fixed, context) = busy_chat_after(chat, 21, own, true, "", |d| {
         let mut req = TurnRequest::new("cli:short", "How are you?");
         req.trust = Trust::Family;
         d.run_turn(&req, &chain).unwrap();

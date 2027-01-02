@@ -41,6 +41,7 @@ use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::moments;
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part, told_by};
 use crate::proprioception::receipts;
+use crate::proprioception::room_left;
 use crate::proprioception::steering::Steering;
 use crate::resume::Found as Before;
 use crate::sense_bridge::voice_note_transcriber;
@@ -1490,7 +1491,16 @@ impl DaemonTools {
                 Ok(entry)
             })
             .collect::<Result<_, String>>()?;
-        let mut out = json!({"newest_first": entries});
+        let mut out = json!({});
+        let fields = ["session", "message", "since", "until", "on"];
+        if fields.iter().all(|field| blank_field(&input[*field]))
+            && let Ok(text) =
+                std::fs::read_to_string(room_left::path(&self.bundle_root, &ctx.session_id))
+        {
+            // First, as a result cut short loses its end.
+            out["left_out_of_this_turn"] = json!(text);
+        }
+        out["newest_first"] = json!(entries);
         if hides {
             out["to_open"] = json!(
                 "A model refused the entries marked `refused`, so their words are left out here. \
