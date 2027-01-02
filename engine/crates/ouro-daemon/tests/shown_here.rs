@@ -531,6 +531,60 @@ fn an_approved_turn_after_a_restart_is_shown_nothing_kept() {
 }
 
 #[test]
+fn an_approval_in_the_owners_terminal_hides_nothing_from_them() {
+    let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+    let root = home.d.bundle().root().to_path_buf();
+    drop(home.d);
+    let start = || {
+        let asks = crate::boot::Danger(Arc::default());
+        let d = Daemon::open(&root).unwrap().with_tools(Box::new(asks));
+        d.with_clock(home.clock.clone())
+    };
+    let sees = |d: &Daemon, chat: &str, goes_on: Option<&ApprovalAnswer>| {
+        let mut req = TurnRequest::new(chat, "anything new?");
+        req.trust = Trust::Family;
+        let model = Recording(Mutex::new(Vec::new()));
+        match goes_on {
+            Some(answer) => d.resume(&req, answer, &model).unwrap(),
+            None => d.run_turn(&req, &model).unwrap(),
+        };
+        let seen = format!("{:?}", model.0.into_inner().unwrap()[0]);
+        seen.contains(SECRET) && seen.contains(LIMIT)
+    };
+    for (chat, restarts) in [("cli:main", false), ("cli:again", true)] {
+        let mut d = start();
+        let mut req = TurnRequest::new(chat, r#"/tool wire_money {"amount":5}"#);
+        req.trust = Trust::Family;
+        let waits = d.run_turn(&req, &SyntheticModel).unwrap();
+        let approval = waits.approval.unwrap();
+        if restarts {
+            drop(d);
+            d = start();
+        }
+        let answer = ApprovalAnswer {
+            checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+            digest: approval["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        sees(&d, chat, Some(&answer));
+        home.clock.advance(1);
+        assert!(sees(&d, chat, None), "restarts: {restarts}");
+    }
+}
+
+#[test]
+fn another_machine_that_does_not_say_who_reads_is_answered_as_for_a_stranger() {
+    let home = home(|_, _| json!([mums("imessage:chat-Mum")]));
+    for session in ["imessage:chat-pat", "scheduled:known-only-there"] {
+        let session = format!("{session} on another machine");
+        let input = json!({"session": "imessage:chat-Kit"});
+        let seen = called(&home, &session, "owner", "peek_session", input);
+        assert!(!seen.contains(SECRET), "{session}: {seen}");
+    }
+}
+
+#[test]
 fn a_friends_profile_leaves_out_what_was_learned_in_a_held_chat() {
     let home = home(|root, _| {
         let learned = |text: &str, chat: &str| {

@@ -6815,6 +6815,15 @@ impl Daemon {
 
     /// What this thread reports until the scope is dropped is of a new turn of `req`'s chat.
     fn begin_turn(&self, req: &TurnRequest) -> TurnScope {
+        if req.friend_id.is_none() && req.group.is_none() {
+            let session = self.canonical_session(&req.session);
+            self.steering.note_nobody_named(&session);
+        }
+        self.enter_turn(req)
+    }
+
+    /// [`Self::begin_turn`] for one that goes on from an approval, which says nothing of who reads.
+    fn enter_turn(&self, req: &TurnRequest) -> TurnScope {
         let session = self.canonical_session(&req.session);
         Turn::enter(Some(Turn::new(&session, self.clock.now_ms())))
     }
@@ -10834,7 +10843,7 @@ impl Daemon {
             checkpoint_retired: false,
             result: Err(err),
         };
-        let _turn = self.begin_turn(req);
+        let _turn = self.enter_turn(req);
         self.refresh_bundle();
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;

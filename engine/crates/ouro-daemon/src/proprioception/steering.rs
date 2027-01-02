@@ -150,6 +150,16 @@ impl Steering {
         }
     }
 
+    /// Notes that a turn of `session` named nobody, unless an earlier one did. It settles what
+    /// [`Self::note_a_reader`] couldn't know.
+    pub(crate) fn note_nobody_named(&self, session: &str) {
+        let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        let said = readers.entry(session.into()).or_default();
+        if *said == (None, Some(GroupChat::default())) {
+            *said = SaidReaders::default();
+        }
+    }
+
     /// Notes that somebody reads `session`, unless it is known who: an approved turn that goes on
     /// after a restart doesn't say.
     pub(crate) fn note_a_reader(&self, session: &str) {
