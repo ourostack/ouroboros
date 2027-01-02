@@ -299,8 +299,8 @@ fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them
     }
 }
 
-#[test]
-fn a_guest_turn_answers_from_its_own_chat() {
+/// Each kind of guest has a test of its own, because asking everything takes minutes on a Mac (#6323).
+fn answers_only_from_its_own_chat(trust: Trust) {
     let w = world();
     let offered = Offered::default();
     // Asked of every tool there is, even one a guest isn't shown and has to name for itself.
@@ -311,21 +311,29 @@ fn a_guest_turn_answers_from_its_own_chat() {
     // These ask the internet, not the agent.
     tools.retain(|tool| !tool.name.starts_with("web_"));
     let (mut asked, mut told) = (0, BTreeSet::new());
-    for trust in GUESTS {
-        for tool in &tools {
-            for input in questions(tool, &w.root) {
-                let (said, _) = w.call(SAM, trust, &tool.name, input.clone());
-                // A refusal may repeat the path it was asked for, so `robin` counts only in a list.
-                let listed = input["pattern"] == "**/*robin*" && said.contains("robin.");
-                asked += 1;
-                if said.contains(PRIVATE) || listed {
-                    told.insert(format!("{} {input}", tool.name));
-                }
+    for tool in &tools {
+        for input in questions(tool, &w.root) {
+            let (said, _) = w.call(SAM, trust, &tool.name, input.clone());
+            // A refusal may repeat the path it was asked for, so `robin` counts only in a list.
+            let listed = input["pattern"] == "**/*robin*" && said.contains("robin.");
+            asked += 1;
+            if said.contains(PRIVATE) || listed {
+                told.insert(format!("{} {input}", tool.name));
             }
         }
     }
-    assert!(asked > 100, "only {asked} questions");
+    assert!(asked > 50, "only {asked} questions");
     assert!(told.is_empty(), "{told:#?}");
+}
+
+#[test]
+fn a_guest_acquaintance_reads_only_its_own_chat() {
+    answers_only_from_its_own_chat(Trust::Acquaintance);
+}
+
+#[test]
+fn a_guest_friend_reads_only_its_own_chat() {
+    answers_only_from_its_own_chat(Trust::Friend);
 }
 
 #[test]

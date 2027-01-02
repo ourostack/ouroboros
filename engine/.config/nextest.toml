@@ -1,7 +1,7 @@
 # The longest tests go first, so none is left running alone at the end of a slice. `copies` tests run two whole agents, and
 # `teams_endpoint` tests sync several copies through git for minutes of simulated time.
 [[profile.default.overrides]]
-filter = 'test(/^copies::/) | test(/^search_pile::/) | test(/^teams_endpoint::/) | test(=guest_reads::a_guest_turn_answers_from_its_own_chat)'
+filter = 'test(/^copies::/) | test(/^search_pile::/) | test(/^teams_endpoint::/) | test(/^guest_reads::a_guest_(acquaintance|friend)_reads_only_its_own_chat$/)'
 priority = 50
 
 # It searches on four threads, so it takes the place of four tests and doesn't slow the ones beside it.
