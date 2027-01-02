@@ -122,6 +122,8 @@ pub(super) struct Outgoing<'a> {
     pub(super) commit: String,
     /// This copy's last one.
     pub(super) stopped: bool,
+    /// Whether it may be this copy's first ([`NoteFor::Answered`]).
+    pub(super) counts: bool,
     /// The commit with what was said in the chats.
     pub(super) words: Option<String>,
     pub(super) claims: Vec<(String, u64)>,
@@ -465,7 +467,9 @@ impl Copies {
         }
         state.note_out = note.number;
         state.on_remote = note.commit;
-        state.noted_ms = note.now;
+        if note.counts || state.noted_ms > 0 {
+            state.noted_ms = note.now;
+        }
         let mut waits = !note.claims.is_empty();
         state.move_claims(note.claims, Stage::Told);
         state.told_teams = note.teams;

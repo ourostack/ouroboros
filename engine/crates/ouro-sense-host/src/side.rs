@@ -4,7 +4,7 @@
 //! joins the running turn, or gets the next one.
 //!
 //! One that ran when its daemon stopped for an update has left rows in the journal. A message it
-//! had taken is there a second time, as one of its own ([`BACK`]), and the turn that reads that one
+//! had taken is there a second time, as one of its own ([`HANDED_BACK_PREFIX`]), and the turn that reads that one
 //! is told what the side turn wrote and did.
 //!
 //! Also here: who in a chat has heard nothing yet ([`Unheard`]), which [`Host::relay`] asks before it
@@ -12,7 +12,7 @@
 //! chat ([`Host::pass_on`]).
 
 use super::*;
-use ouro_arc::SIDE_TURN_PREFIX as SIDE;
+use ouro_arc::{HANDED_BACK_PREFIX, SIDE_TURN_PREFIX as SIDE};
 use ouro_core::waiting::BESIDE;
 
 /// How the note on a message a side turn hands back starts and ends.
@@ -29,17 +29,14 @@ pub(super) const ANSWER_AFTER: Duration = Duration::from_secs(30);
 /// How what a side turn is asked starts.
 pub const BRIEF: &str = "[You are answering beside yourself.";
 
-/// Starts the journal key of a message a side turn took, followed by the message's own.
-const BACK: &str = "back:";
-
 /// The journal key a message comes in again under once the side turn that took it ends.
 pub(super) fn back_key(key: &str) -> String {
-    format!("{BACK}{key}")
+    format!("{HANDED_BACK_PREFIX}{key}")
 }
 
 /// The journal key of the message as it first came in.
 pub(super) fn question(key: &str) -> &str {
-    key.trim_start_matches(BACK)
+    key.trim_start_matches(HANDED_BACK_PREFIX)
 }
 
 /// The key of the message that the side turn sending as `key` starts from.
@@ -54,7 +51,7 @@ pub(super) fn answered_beside(key: &str) -> Option<&str> {
 /// back what a side turn had, has a key of its own.
 pub(super) fn asked_in(key: &str) -> &str {
     let key = ouro_arc::answers(key);
-    key.strip_prefix(BACK).unwrap_or(key)
+    key.strip_prefix(HANDED_BACK_PREFIX).unwrap_or(key)
 }
 
 /// The session a chat's side turns run in.
@@ -186,7 +183,7 @@ impl Host {
                 Some((first, at)) if at.bytes().all(|b| b.is_ascii_digit()) => first,
                 _ => first,
             };
-            let first = first.strip_prefix(BACK).unwrap_or(first);
+            let first = first.strip_prefix(HANDED_BACK_PREFIX).unwrap_or(first);
             sides.extend([
                 format!("{SIDE}{first}"),
                 format!("{SIDE}{}", back_key(first)),
@@ -245,7 +242,7 @@ impl Host {
             message_id: None,
             in_reply_to: None,
         };
-        let message = (m.inbound_key.strip_prefix(BACK)).unwrap_or(&m.inbound_key);
+        let message = (m.inbound_key.strip_prefix(HANDED_BACK_PREFIX)).unwrap_or(&m.inbound_key);
         (self.sides_of(message).into_iter())
             .filter_map(|side| match self.side_words(&side) {
                 Some((arrived, words)) => Some(Some((arrived, clip(&words, RECOVERY_SEND_CHARS)))),
@@ -268,7 +265,7 @@ impl Host {
         conversation_id: &str,
     ) -> Option<(bool, String)> {
         let message = ouro_arc::answers(key);
-        let message = message.strip_prefix(BACK).unwrap_or(message);
+        let message = message.strip_prefix(HANDED_BACK_PREFIX).unwrap_or(message);
         let to = ReplyTo {
             sense: sense_id.to_string(),
             conversation_id: conversation_id.to_string(),

@@ -1009,6 +1009,107 @@ fn a_refusal_after_an_approval_is_told_to_somebody_it_had_written_to() {
     client.shutdown();
 }
 
+/// What the agent's other machines hear of the message `key` of [`dm`].
+fn told_of(rig: &Rig, key: &str) -> (String, Option<bool>) {
+    let key = format!("chat:chat-dm:{key}");
+    let turns = rig.store.recent_turns(0, 20).unwrap();
+    let turn = turns.into_iter().find(|turn| turn.key == key).unwrap();
+    (turn.state, turn.went_out)
+}
+
+/// No turn of its own tells of it, as nothing it wrote can have promised more.
+#[test]
+fn a_refusal_after_an_approval_with_nothing_written_is_said_at_once() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let kept = told.clone();
+    let mut runner = approval_runner();
+    let r = Arc::get_mut(&mut runner).unwrap();
+    let asks = std::mem::replace(&mut r.run, Box::new(|_, _| TurnReply::Silent));
+    r.run = Box::new(move |req, on_delta| match req.text.as_str() {
+        "ship it" => asks(req, on_delta),
+        text => {
+            kept.lock().unwrap().push(text.to_string());
+            TurnReply::Silent
+        }
+    });
+    r.resume = Box::new(|_| TurnReply::Refused {
+        reason: "safety".into(),
+        already_sent: false,
+    });
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("asks", "ship it")).unwrap();
+    wait_for("card", || rec.texts().len() == 1);
+    assert!(rig.host.wait_idle(T));
+    let card = rec.texts()[0].clone();
+    client.send_inbound(&dm("yes", "1")).unwrap();
+    wait_for("the line", || rec.texts().len() > 1);
+    assert!(rig.host.wait_idle(T));
+    assert_ne!(*rec.texts().last().unwrap(), card);
+    assert!(told.lock().unwrap().is_empty());
+    assert!(rig.store.turn_refused("chat:chat-dm:asks").unwrap());
+    assert_eq!(told_of(&rig, "asks"), ("done".into(), Some(true)));
+    client.shutdown();
+}
+
+/// Also when the answer was sent after a yes, which has a turn of its own.
+#[test]
+fn a_question_answered_with_a_tool_before_its_refusal_counts_as_answered_at_once() {
+    for approves in [false, true] {
+        let gate = Arc::new(Gate::default());
+        let held = gate.clone();
+        let made: Arc<std::sync::OnceLock<(ouro_sense_host::host::Host, ouro_arc::ArcStore)>> =
+            Arc::default();
+        let late = made.clone();
+        let answers = Arc::new(move |turn: &str| {
+            let (host, store) = late.get().unwrap();
+            host.note_answer(turn, "chat", "c1", "tool:send_message:1");
+            let sent = ouro_arc::SideEffectAttempt {
+                idempotency_key: "tool:send_message:1",
+                action: "sense.outbound",
+                digest: "digest",
+                supports_idempotency: false,
+                can_reconcile: false,
+            };
+            store.begin_side_effect(&sent, 1).unwrap();
+            TurnReply::Refused {
+                reason: "safety".into(),
+                already_sent: true,
+            }
+        });
+        let after_a_yes = answers.clone();
+        let mut runner = approval_runner();
+        let r = Arc::get_mut(&mut runner).unwrap();
+        let asks = std::mem::replace(&mut r.run, Box::new(|_, _| TurnReply::Silent));
+        r.run = Box::new(move |req, on_delta| match req.text.as_str() {
+            "ship it" if approves => asks(req, on_delta),
+            "ship it" => answers("chat:chat-dm:asks"),
+            _ => {
+                held.pass();
+                TurnReply::Rested
+            }
+        });
+        r.resume = Box::new(move |_| after_a_yes("chat:chat-dm:yes"));
+        *r.wrote.get_mut() = true;
+        *r.wrote_as.get_mut().unwrap() = Some("chat:chat-dm:asks".into());
+        let rig = rig_with(runner, |_| {});
+        assert!(made.set((rig.host.clone(), rig.store.clone())).is_ok());
+        let (client, rec) = connected(&rig, text_caps());
+        client.send_inbound(&dm("asks", "ship it")).unwrap();
+        if approves {
+            wait_for("card", || rec.texts().len() == 1);
+            assert!(rig.host.wait_idle(T));
+            client.send_inbound(&dm("yes", "1")).unwrap();
+        }
+        gate.wait_reached(1);
+        assert!(rig.store.turn_refused("chat:chat-dm:asks").unwrap());
+        assert_eq!(told_of(&rig, "asks"), ("done".into(), Some(true)));
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+        client.shutdown();
+    }
+}
+
 /// After an approval, what the turn sends is kept under the turn that asked. A failure after that
 /// finds it there, so nobody is told that there was no answer. It may have been only a note, so the
 /// answer is still owed.

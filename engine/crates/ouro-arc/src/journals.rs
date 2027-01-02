@@ -250,18 +250,249 @@ pub struct RecentTurn {
     #[serde(default)]
     pub limit_ms: u64,
     /// Whether an answer of its, or of the turn it joined, may have reached the chat: `false` when
-    /// each certainly never left ([`ArcStore::mark_unsent`]), `None` when there was none or its
-    /// build doesn't say. One written with `send_message` counts ([`ArcStore::mark_wrote`]). For a
-    /// line handed to the chat, `true` once the person has it ([`ArcStore::confirm_relay`]).
+    /// each certainly never left ([`ArcStore::mark_unsent`]), waits for a busy peer, or is still to
+    /// come after a refusal. `None` when there was none or its build doesn't say. One written with
+    /// `send_message` counts ([`ArcStore::mark_wrote`], [`ArcStore::note_answer`]). For a line
+    /// handed to the chat, `true` once the person has it ([`ArcStore::confirm_relay`]).
     #[serde(default)]
     pub went_out: Option<bool>,
+    /// The machine whose turn gave the answer, which for a turn in a copied database is the one it
+    /// was copied from. `None` when that isn't known or its build doesn't say.
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// Whether it is done here only because another machine answered.
+    #[serde(default)]
+    pub elsewhere: bool,
 }
 
-/// `which` picks the messages, by the journal row `i`.
-fn recent_turns_sql(which: &str) -> String {
+/// SQL that is 0 when all that the turn of the inbound row `row` sent its peer certainly hasn't
+/// arrived: each waits until the peer is free, or was given up. NULL otherwise.
+fn kept_from_peer_sql(row: &str) -> String {
+    let kept = kept_back_sql();
+    format!(
+        "(SELECT CASE WHEN count(*) > 0 AND min(
+              j.status = 'cleared' OR {kept})
+            THEN 0 END
+          FROM json_each({row}.payload, '$.peer_sends') s
+          JOIN side_effect_journal j ON j.idempotency_key = s.value
+          JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
+          WHERE json_extract(p.payload, '$.conversation_id')
+            = json_extract({row}.payload, '$.params.conversation_id'))"
+    )
+}
+
+/// SQL that says whether the send `j` was refused for good, or waits for a busy peer that has turned
+/// away each try so far.
+fn kept_back_sql() -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM control_flags f
+                 WHERE f.name = 'refused:' || j.idempotency_key AND f.value = 1)
+          OR (j.status = 'attempted'
+            AND EXISTS (SELECT 1 FROM arc_records w
+                        WHERE w.kind = '{PEER_WAITS}' AND w.id = j.digest
+                        AND json_extract(w.body, '$.key') = j.idempotency_key
+                        AND json_extract(w.body, '$.may_have_arrived') IS NOT 1)))"
+    )
+}
+
+/// SQL that says whether a message sent with a tool as an answer to the inbound row `row` arrived,
+/// or may have ([`ArcStore::note_answer`]). NULL when none was. One that another machine was asked
+/// to post has no row here before its receipt, and may be out for as long as that is open.
+fn answered_with_tool_sql(row: &str) -> String {
+    let kept = kept_back_sql();
+    format!(
+        "(SELECT max(CASE WHEN j.idempotency_key IS NULL
+              THEN EXISTS (SELECT 1 FROM arc_records w WHERE w.kind = '{CALLS_TO_COPIES}'
+                           AND json_extract(w.body, '$.key') = s.value)
+              ELSE NOT (j.receipt IS NULL AND ({kept} OR (j.attempts = 1
+                AND (j.status = 'cleared'
+                  OR EXISTS (SELECT 1 FROM control_flags u
+                             WHERE u.name = 'unsent:' || j.idempotency_key AND u.value = 1))))) END)
+          FROM json_each({row}.payload, '$.tool_answers') s
+          LEFT JOIN side_effect_journal j ON j.idempotency_key = s.value)"
+    )
+}
+
+/// SQL for the key that what follows a refusal of the inbound row `row` starts with: the message's
+/// own, also when the row is a later try at it.
+fn refused_key_sql(row: &str) -> String {
+    format!(
+        "coalesce(json_extract({row}.payload, '$.sense_id') || ':'
+            || json_extract({row}.payload, '$.params.transport') || ':'
+            || json_extract({row}.payload, '$.params.idempotency_key'), {row}.idempotency_key)"
+    )
+}
+
+/// How the keys end of the turns that follow a refused one: to tell the chat, or to read the
+/// message again by itself, which may be refused too. The one with the last word comes first.
+const AFTER_REFUSAL: [&str; 3] = ["#refused", "#alone#refused", "#alone"];
+
+/// What a turn's row says of refusals, beside [`RecentTurn`].
+struct Told {
+    /// For a refused message, the key its following turns start with ([`refused_key_sql`]).
+    own: Option<String>,
+    /// The same of the turn that read it.
+    reader: Option<String>,
+    /// For a turn that tells of a refusal, the messages it is about. After an approval its key is
+    /// the yes's, and so says nothing of what was asked.
+    about: Vec<String>,
+    /// Whether an answer to it that was sent with a tool may have arrived
+    /// ([`answered_with_tool_sql`]).
+    sent: bool,
+}
+
+/// Has each refused turn say whether the word on it went out. Until the turn that follows it has
+/// said something nobody has heard, unless an answer had gone out before the refusal, and this
+/// machine may stop before that. `told` has one for each of `turns`.
+fn follow_refusals(turns: &mut [RecentTurn], told: &[Told]) {
+    if told.iter().all(|told| told.own.is_none()) {
+        return;
+    }
+    let known: std::collections::HashMap<&str, (&RecentTurn, &Told)> = (turns.iter().zip(told))
+        .map(|(turn, told)| (turn.key.as_str(), (turn, told)))
+        .collect();
+    let mut tellers: std::collections::HashMap<&str, &str> = Default::default();
+    for (turn, told) in turns.iter().zip(told) {
+        for message in &told.about {
+            tellers.insert(message, &turn.key);
+        }
+    }
+    let word = |(turn, told): (&RecentTurn, &Told)| -> Option<Option<bool>> {
+        // What the turn had read before it asked for the approval was done by then, not refused.
+        let teller = (tellers.get(crate::answers(&turn.key)).copied())
+            .filter(|_| told.own.is_some() || turn.state == "done");
+        if turn.went_out == Some(true) || (told.own.is_none() && teller.is_none()) {
+            return None;
+        }
+        let own = (told.own.iter()).flat_map(|own| AFTER_REFUSAL.map(|end| format!("{own}{end}")));
+        // What the reader left to be read again alone is another message.
+        let reader = (told.reader.iter()).map(|key| format!("{key}{}", AFTER_REFUSAL[0]));
+        let keys: Vec<String> = own.chain(reader).chain(teller.map(String::from)).collect();
+        let after: Vec<&(&RecentTurn, &Told)> =
+            (keys.iter().filter_map(|key| known.get(key.as_str()))).collect();
+        if told.sent || after.iter().any(|(_, told)| told.sent) {
+            return Some(Some(true));
+        }
+        let (next, _) = after.first()?;
+        Some((next.went_out).or((next.state != "done").then_some(false)))
+    };
+    let words: Vec<_> = turns.iter().zip(told).map(word).collect();
+    for (turn, word) in turns.iter_mut().zip(words) {
+        if let Some(went_out) = word {
+            turn.went_out = went_out;
+        }
+    }
+}
+
+/// `which` picks the messages, by the journal row `i`. With `by_others`, a turn also says what the
+/// turns that read or later answered its message did, given what is owed here as `?3`.
+fn recent_turns_sql(which: &str, by_others: bool) -> String {
     let answered = crate::owed::answered_sql("i.idempotency_key");
-    let wrote =
-        "EXISTS (SELECT 1 FROM control_flags w WHERE w.name = 'wrote:' || a.key AND w.value = 1)";
+    let was_refused = "EXISTS (SELECT 1 FROM control_flags \
+                       WHERE name = 'turn-refused:' || i.idempotency_key AND value = 1)";
+    // Whether an answer of `turn`, or of the turns `readers` adds, may have reached the chat.
+    let went_out = |turn: &str, readers: &str, wrote: &str| {
+        format!(
+            "(SELECT max({wrote}
+                   OR NOT (j.receipt IS NULL AND j.attempts = 1
+                           AND EXISTS (SELECT 1 FROM control_flags f
+                                       WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1)))
+        FROM (SELECT {turn} AS key {readers}) a
+        LEFT JOIN side_effect_journal j ON j.idempotency_key > 'out:' || a.key || ':'
+        AND j.idempotency_key < 'out:' || a.key || ';'
+        WHERE j.idempotency_key IS NOT NULL OR {wrote})"
+        )
+    };
+    // What is noted of each send says more than that its turn wrote: whether it arrived, and for a
+    // refused turn which messages it answered.
+    let (sent, kept) = (answered_with_tool_sql("i"), kept_from_peer_sql("i"));
+    let wrote = format!(
+        "EXISTS (SELECT 1 FROM control_flags w WHERE w.name = 'wrote:' || a.key AND w.value = 1
+                 AND coalesce({sent}, {kept}) IS NOT 0
+                 AND NOT ({was_refused}
+                          AND EXISTS (SELECT 1 FROM inbound_journal n
+                                      WHERE n.idempotency_key = a.key
+                                      AND json_extract(n.payload, '$.tool_answers') IS NOT NULL)))"
+    );
+    // A message another turn took in was answered by that turn's answer. One handed over from
+    // another session may have been left out of it, and so may one that turn wasn't shown whole.
+    let readers_of = |flag: &str, whole: &str| {
+        format!(
+            "SELECT substr(r.name, length('{flag}:' || i.idempotency_key) + 2)
+              FROM control_flags r
+              WHERE r.name >= '{flag}:' || i.idempotency_key || char(10)
+              AND r.name < '{flag}:' || i.idempotency_key || char(11)
+              {whole}"
+        )
+    };
+    let reader_of =
+        |flag: &str, whole: &str| format!("({} ORDER BY r.name LIMIT 1)", readers_of(flag, whole));
+    let whole = |flag: &str| {
+        format!(
+            "AND NOT EXISTS (SELECT 1 FROM control_flags u
+                             WHERE u.name = 'unshown:' || substr(r.name, length('{flag}:') + 1)
+                             AND u.value = 1)"
+        )
+    };
+    let reader = |flag: &str| reader_of(flag, &whole(flag));
+    let (waiter, joiner) = (reader("waited"), reader("joined"));
+    let readers = ["waited", "joined"]
+        .map(|flag| format!("UNION {}", readers_of(flag, &whole(flag))))
+        .join(" ");
+    let own = went_out("i.idempotency_key", "", &wrote);
+    let or_readers = went_out("i.idempotency_key", &readers, &wrote);
+    let machine_of = |turn: &str| {
+        format!("(SELECT m.machine_id FROM turn_attempts m WHERE m.inbound_key = {turn})")
+    };
+    let (waited_on, joined_on) = (machine_of(&waiter), machine_of(&joiner));
+    // This machine's own list of what it owes has the last word.
+    let not_owed = match by_others {
+        true => "i.idempotency_key NOT IN (SELECT value FROM json_each(?3))",
+        false => "0",
+    };
+    // An answer to the only part of a message that its turn was shown leaves the rest to answer.
+    // Of what every copy hears, this one's partial answer still holds the others back.
+    let every = crate::owed::HEARD_BY_EVERY_COPY.join("', '");
+    let any_joiner = reader_of("joined", "");
+    let in_part = match by_others {
+        true => format!(
+            "(coalesce(json_extract(i.payload, '$.sense_id'), '') NOT IN ('{every}')
+              AND i.idempotency_key IN (SELECT value FROM json_each(?3))
+              AND EXISTS (SELECT 1 FROM control_flags u WHERE u.value = 1
+                          AND u.name = 'unshown:' || i.idempotency_key || char(10)
+                            || coalesce(CASE WHEN t.attempts = 0 THEN {any_joiner} END,
+                                        i.idempotency_key)))"
+        ),
+        false => "0".into(),
+    };
+    let later_went = format!(
+        "coalesce({}, {})",
+        went_out("l.idempotency_key", "", "0"),
+        kept_from_peer_sql("l")
+    );
+    let later = format!(
+        "({not_owed} AND {})",
+        crate::owed::answered_later_sql(&later_went)
+    );
+    let later_by = crate::owed::answered_later_by_sql(&later_went);
+    let null = || "NULL".to_string();
+    let (kept, refused_as, read_as, about, sent) = match by_others {
+        true => (
+            kept,
+            format!("CASE WHEN {was_refused} THEN {} END", refused_key_sql("i")),
+            format!(
+                "CASE WHEN {was_refused} THEN (SELECT {} FROM inbound_journal q
+                     WHERE q.idempotency_key = coalesce({any_joiner}, {})) END",
+                refused_key_sql("q"),
+                reader_of("waited", "")
+            ),
+            "json_extract(i.payload, '$.params.transport_meta.relay.refused.about')".into(),
+            sent,
+        ),
+        false => (null(), null(), null(), null(), null()),
+    };
+    let here = crate::owed::answered_here_sql("i.idempotency_key");
+    let elsewhere = crate::owed::flagged_sql("answered-elsewhere:", "i.idempotency_key");
     format!(
         "\
 SELECT i.idempotency_key,
@@ -269,8 +500,9 @@ SELECT i.idempotency_key,
                 json_extract(i.payload, '$.session'), ''),
        t.last_started_ms,
        CASE
-         WHEN (t.status = 'completed' AND t.last_error IS NULL) OR {answered}
-           OR EXISTS (SELECT 1 FROM control_flags WHERE name = 'turn-refused:' || t.inbound_key AND value = 1)
+         WHEN NOT {in_part}
+           AND ((t.status = 'completed' AND t.last_error IS NULL) OR {answered} OR {was_refused}
+             OR {later})
            THEN 'done'
          WHEN t.status = 'running' THEN 'running'
          WHEN t.status = 'pending' AND t.attempts = 0 THEN 'queued'
@@ -280,20 +512,17 @@ SELECT i.idempotency_key,
                  'session_history:' || json_extract(i.payload, '$.session')), 0),
        coalesce((SELECT 1 FROM control_flags
                  WHERE name = 'relay-sent:' || i.idempotency_key AND value = 1),
-       (SELECT max({wrote}
-                   OR NOT (j.receipt IS NULL AND j.attempts = 1
-                           AND EXISTS (SELECT 1 FROM control_flags f
-                                       WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1)))
-        FROM (SELECT i.idempotency_key AS key
-              UNION SELECT substr(name, instr(name, char(10)) + 1) FROM control_flags
-                WHERE name > 'joined:' || i.idempotency_key || char(10)
-                AND name < 'joined:' || i.idempotency_key || char(11)
-              UNION SELECT substr(name, instr(name, char(10)) + 1) FROM control_flags
-                WHERE name > 'waited:' || i.idempotency_key || char(10)
-                AND name < 'waited:' || i.idempotency_key || char(11)) a
-        LEFT JOIN side_effect_journal j ON j.idempotency_key > 'out:' || a.key || ':'
-        AND j.idempotency_key < 'out:' || a.key || ';'
-        WHERE j.idempotency_key IS NOT NULL OR {wrote}))
+       -- That its own answer stayed here says nothing of the later turn's.
+       CASE WHEN {in_part} THEN NULL
+            WHEN {later} THEN nullif({own}, 0)
+            WHEN json_extract(i.payload, '$.params.transport_meta.relay') IS NULL
+            THEN coalesce({or_readers}, {kept}) ELSE {own} END),
+       CASE WHEN {here} THEN t.machine_id
+            ELSE coalesce(CASE WHEN {not_owed} THEN {later_by} END,
+                          CASE WHEN t.attempts = 0 THEN coalesce({waited_on}, {joined_on}) END,
+                          t.machine_id) END,
+       {elsewhere} AND NOT {here},
+       {refused_as}, {read_as}, {about}, {sent}
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
 WHERE {which}
 ORDER BY i.seq DESC LIMIT ?1"
@@ -383,6 +612,9 @@ pub struct PeerWait {
 }
 
 const PEER_WAITS: &str = "busy_peer_sends";
+
+/// The record kind of what this copy asked another machine to do and has no answer to yet.
+pub const CALLS_TO_COPIES: &str = "calls_to_copies";
 
 impl PeerWait {
     /// Not a `refusal-` id: those wakes get only `rest`, and this one asks the agent to act.
@@ -925,11 +1157,12 @@ impl ArcStore {
     /// the agent needs to know them.
     pub fn recent_turns(&self, since_ms: u64, limit: u32) -> Result<Vec<RecentTurn>> {
         let since = to_i64(since_ms, "since_ms")?;
-        self.turns_where("i.received_at_ms >= ?2", &[&limit, &since])
+        self.turns_where("i.received_at_ms >= ?2", &[&limit, &since], Some(since))
     }
 
     /// The newest turns of one chat that ran here, newest first and at most `limit`. A message
-    /// another copy answered, or that joined a running turn, never ran.
+    /// another copy answered, or that joined a running turn, never ran. Each says what it did
+    /// itself: one that failed stays `open` though a later turn answered its message.
     pub fn recent_chat_turns(
         &self,
         transport: &str,
@@ -938,7 +1171,7 @@ impl ArcStore {
     ) -> Result<Vec<RecentTurn>> {
         let which = "i.transport = ?2 AND json_extract(i.payload, '$.params.conversation_id') = ?3
                      AND t.last_started_ms IS NOT NULL";
-        self.turns_where(which, &[&limit, &transport, &conversation_id])
+        self.turns_where(which, &[&limit, &transport, &conversation_id], None)
     }
 
     /// The transport and conversation id of every chat that had a turn here, and how many it had,
@@ -962,11 +1195,27 @@ impl ArcStore {
         })
     }
 
-    fn turns_where(&self, which: &str, bind: &[&dyn rusqlite::ToSql]) -> Result<Vec<RecentTurn>> {
+    /// Those since `owed_since` say what became of each message, by what this machine owes since
+    /// then, which goes in after `bind`. Without that, each turn says only what it did itself.
+    fn turns_where(
+        &self,
+        which: &str,
+        bind: &[&dyn rusqlite::ToSql],
+        owed_since: Option<i64>,
+    ) -> Result<Vec<RecentTurn>> {
         self.read_transaction(|tx| {
-            let mut stmt = tx.conn().prepare(&recent_turns_sql(which))?;
-            let rows = stmt.query_map(bind, |r| {
-                Ok(RecentTurn {
+            let owed = owed_since.map(|since| {
+                let owed = crate::owed::owed_keys(tx.conn(), since)?;
+                Ok::<_, ArcError>(serde_json::to_string(&owed)?)
+            });
+            let owed = owed.transpose()?;
+            let mut bind: Vec<&dyn rusqlite::ToSql> = bind.to_vec();
+            bind.extend(owed.iter().map(|owed| owed as &dyn rusqlite::ToSql));
+            let mut stmt = tx
+                .conn()
+                .prepare(&recent_turns_sql(which, owed.is_some()))?;
+            let rows = stmt.query_map(bind.as_slice(), |r| {
+                let turn = RecentTurn {
                     key: r.get(0)?,
                     chat: r.get(1)?,
                     started_ms: r
@@ -977,9 +1226,24 @@ impl ArcStore {
                     call: 0,
                     limit_ms: 0,
                     went_out: r.get(5)?,
-                })
+                    machine: r.get(6)?,
+                    elsewhere: r.get(7)?,
+                };
+                let about: Option<String> = r.get(10)?;
+                let told = Told {
+                    own: r.get(8)?,
+                    reader: r.get(9)?,
+                    about: (about.as_deref())
+                        .and_then(|about| serde_json::from_str(about).ok())
+                        .unwrap_or_default(),
+                    sent: r.get::<_, Option<bool>>(11)? == Some(true),
+                };
+                Ok((turn, told))
             })?;
-            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            let rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+            let (mut turns, told): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+            follow_refusals(&mut turns, &told);
+            Ok(turns)
         })
     }
 
@@ -1995,6 +2259,25 @@ impl ArcStore {
             for member in covered {
                 tx.conn()
                     .execute(&note, params![entry.to_string(), member])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Notes before it goes that the send `key` to `chat` answers those of the messages `keys` that
+    /// came in there, for what the other machines hear of them should their turn be refused after.
+    pub fn note_answer(&self, keys: &[String], sense: &str, chat: &str, key: &str) -> Result<()> {
+        self.transaction(|tx| {
+            for message in keys {
+                tx.conn().execute(
+                    "UPDATE inbound_journal SET payload = json_insert( \
+                       json_insert(payload, '$.tool_answers', json('[]')), '$.tool_answers[#]', ?1) \
+                     WHERE idempotency_key = ?2 AND json_extract(payload, '$.sense_id') = ?3 \
+                     AND json_extract(payload, '$.params.conversation_id') = ?4 \
+                     AND NOT EXISTS (SELECT 1 FROM json_each(payload, '$.tool_answers') \
+                                     WHERE value = ?1)",
+                    params![key, message, sense, chat],
+                )?;
             }
             Ok(())
         })
@@ -4067,6 +4350,602 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn other_copies_hear_that_an_unsent_answer_left_every_message_of_its_turn_unanswered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["one", "two", "three", "handed"] {
+            let meta = if key == "handed" {
+                json!({"relay": {}})
+            } else {
+                json!({})
+            };
+            let event = InboundEvent {
+                transport: "teams",
+                idempotency_key: key,
+                payload: &json!({"params": {"conversation_id": "a:chat", "transport_meta": meta}}),
+            };
+            store.record_inbound(&event, 1).unwrap();
+            store.begin_turn(key, 3, 2).unwrap();
+        }
+        store.join_turn("one", "two", 3).unwrap();
+        store.join_turn("one", "handed", 3).unwrap();
+        let went_out = |key: &str| {
+            let turns = store.recent_turns(0, 10).unwrap();
+            turns.into_iter().find(|t| t.key == key).unwrap().went_out
+        };
+        assert_eq!(went_out("two"), None);
+        let answer = SideEffectAttempt {
+            idempotency_key: "out:one:1",
+            action: "send_message",
+            digest: "digest",
+            supports_idempotency: false,
+            can_reconcile: false,
+        };
+        store.begin_side_effect(&answer, 4).unwrap();
+        store.mark_unsent("out:one:1", 5).unwrap();
+        assert_eq!(
+            (went_out("one"), went_out("two")),
+            (Some(false), Some(false))
+        );
+        store.record_receipt("out:one:1", &json!({}), 6).unwrap();
+        assert_eq!((went_out("one"), went_out("two")), (Some(true), Some(true)));
+        assert_eq!(went_out("three"), None);
+        assert_eq!(went_out("handed"), None, "the answer may have left it out");
+    }
+
+    #[test]
+    fn other_copies_hear_that_a_later_turn_answered_a_message_that_had_failed() {
+        // Whether another machine gave the later answer, whether the failed one may have arrived,
+        // whether the later turn was shown the message, and what the other copies hear.
+        for (elsewhere, sent, shown, state, went_out) in [
+            (false, false, true, "done", None),
+            (false, true, true, "done", Some(true)),
+            (true, false, true, "open", None),
+            (false, false, false, "open", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ArcStore::open_bundle(dir.path()).unwrap();
+            for key in ["one", "two"] {
+                let text = json!([{"kind": "text", "text": "Hello"}]);
+                let event = InboundEvent {
+                    transport: "teams",
+                    idempotency_key: key,
+                    payload: &json!({"params": {"conversation_id": "a:chat", "content_blocks": text}}),
+                };
+                store.record_inbound(&event, 1).unwrap();
+            }
+            store.begin_turn("one", 1, 2).unwrap();
+            if sent {
+                let answer = SideEffectAttempt {
+                    idempotency_key: "out:one:1",
+                    action: "send_message",
+                    digest: "digest",
+                    supports_idempotency: false,
+                    can_reconcile: false,
+                };
+                store.begin_side_effect(&answer, 3).unwrap();
+            }
+            if !shown {
+                store.note_unshown("two", &[], true, 0, 3).unwrap();
+            }
+            store.fail_turn("one", "the provider is down", 1).unwrap();
+            store.begin_turn("two", 1, 5).unwrap();
+            if elsewhere {
+                store.settle_elsewhere(&["two".into()], 6).unwrap();
+            }
+            store.complete_turn("two").unwrap();
+            let turns = store.recent_turns(0, 10).unwrap();
+            let one = turns.into_iter().find(|t| t.key == "one").unwrap();
+            assert_eq!((one.state.as_str(), one.went_out), (state, went_out));
+        }
+    }
+
+    #[test]
+    fn a_stopped_approval_answer_does_not_tell_other_copies_an_earlier_message_is_done() {
+        // Whether the failed message's own answer may have arrived, so that it isn't owed here yet.
+        for sent in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ArcStore::open_bundle(dir.path()).unwrap();
+            for key in ["one", "two"] {
+                let text = json!([{"kind": "text", "text": "Hello"}]);
+                let event = InboundEvent {
+                    transport: "teams",
+                    idempotency_key: key,
+                    payload: &json!({"params": {"conversation_id": "a:chat", "content_blocks": text}}),
+                };
+                store.record_inbound(&event, 1).unwrap();
+            }
+            store.begin_turn("one", 1, 2).unwrap();
+            if sent {
+                let answer = SideEffectAttempt {
+                    idempotency_key: "out:one:1",
+                    action: "send_message",
+                    digest: "digest",
+                    supports_idempotency: false,
+                    can_reconcile: false,
+                };
+                store.begin_side_effect(&answer, 3).unwrap();
+            }
+            store.fail_turn("one", "the provider is down", 1).unwrap();
+            store.begin_turn("two", 1, 5).unwrap();
+            store.stop_refused_answer("two", 1, &[]).unwrap();
+            store.complete_turn("two").unwrap();
+            assert_eq!(store.owed_inbound(0).unwrap().is_empty(), sent);
+            let turns = store.recent_turns(0, 10).unwrap();
+            let one = turns.iter().find(|t| t.key == "one").unwrap();
+            assert_eq!(one.state, "open");
+        }
+    }
+
+    #[test]
+    fn other_copies_hear_which_machine_gave_each_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let come = |key: &str, sense: &str| {
+            let text = json!([{"kind": "text", "text": "Hello"}]);
+            let params = json!({"conversation_id": "a:chat", "content_blocks": text});
+            let event = InboundEvent {
+                transport: sense,
+                idempotency_key: key,
+                payload: &json!({"sense_id": sense, "params": params}),
+            };
+            store.record_inbound(&event, 1).unwrap();
+        };
+        let heard = |key: &str| {
+            let turns = store.recent_turns(0, 10).unwrap();
+            let turn = turns.into_iter().find(|t| t.key == key).unwrap();
+            (turn.state, turn.machine, turn.elsewhere)
+        };
+        let done_by = |machine: &str| ("done".to_string(), Some(machine.to_string()), false);
+        store.set_machine("old").unwrap();
+        for (one, sense) in [("teams-1", "teams"), ("text-1", "imessage")] {
+            come(one, sense);
+            store.begin_turn(one, 1, 2).unwrap();
+            let sent = SideEffectAttempt {
+                idempotency_key: &format!("out:{one}:1"),
+                action: "send_message",
+                digest: "digest",
+                supports_idempotency: false,
+                can_reconcile: false,
+            };
+            store.begin_side_effect(&sent, 3).unwrap();
+            store
+                .quarantine_side_effect(&format!("out:{one}:1"), 3)
+                .unwrap();
+            store.complete_turn(one).unwrap();
+        }
+        come("failed", "teams");
+        store.begin_turn("failed", 1, 4).unwrap();
+        store.fail_turn("failed", "down", 1).unwrap();
+        // The database is copied to another machine, which hears the next messages.
+        store.set_machine("new").unwrap();
+        assert_eq!(heard("teams-1"), done_by("old"));
+        assert_eq!(heard("text-1"), done_by("old"));
+        for (two, sense) in [("teams-2", "teams"), ("text-2", "imessage")] {
+            come(two, sense);
+            store.begin_turn(two, 1, 5).unwrap();
+            store.complete_turn(two).unwrap();
+        }
+        assert_eq!(heard("failed"), done_by("new"));
+        assert_eq!(heard("text-1"), done_by("new"), "it was shown that one too");
+        assert_eq!(heard("teams-1"), done_by("old"), "it never saw that one");
+        // One that another machine answered.
+        come("teams-3", "teams");
+        store.settle_elsewhere(&["teams-3".into()], 6).unwrap();
+        store.complete_turn("teams-3").unwrap();
+        let (state, _, elsewhere) = heard("teams-3");
+        assert_eq!((state.as_str(), elsewhere), ("done", true));
+    }
+
+    #[test]
+    fn other_copies_hear_that_a_later_turn_answered_what_a_side_turn_handed_back() {
+        // The later turn's key, its chat, when the handed back message's own turn starts, whether
+        // the later answer never left, and what the other copies hear.
+        for (later, chat, starts, unsent, state) in [
+            ("owed:build:back:three", "a:chat", 2, false, "done"),
+            ("four", "a:chat", 2, false, "done"),
+            ("four", "a:other", 2, false, "open"),
+            ("four", "a:chat", 9, false, "open"),
+            ("four", "a:chat", 2, true, "open"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ArcStore::open_bundle(dir.path()).unwrap();
+            let come = |key: &str, chat: &str| {
+                let text = json!([{"kind": "text", "text": "Hello"}]);
+                let payload = json!({"params": {"conversation_id": chat, "content_blocks": text}});
+                let event = InboundEvent {
+                    transport: "teams",
+                    idempotency_key: key,
+                    payload: &payload,
+                };
+                store.record_inbound(&event, 1).unwrap();
+            };
+            come("back:two", "a:chat");
+            if crate::owed::answers(later) != later {
+                come(crate::owed::answers(later), chat);
+            }
+            come(later, chat);
+            store.begin_turn("back:two", 1, starts).unwrap();
+            store
+                .fail_turn("back:two", "the provider is down", 1)
+                .unwrap();
+            let heard = || {
+                let turns = store.recent_turns(0, 10).unwrap();
+                turns
+                    .into_iter()
+                    .find(|t| t.key == "back:two")
+                    .unwrap()
+                    .state
+            };
+            assert_eq!(heard(), "open");
+            store.begin_turn(later, 1, 5).unwrap();
+            assert_eq!(heard(), "open", "{later} is still running");
+            if unsent {
+                let answer = SideEffectAttempt {
+                    idempotency_key: "out:four:1",
+                    action: "send_message",
+                    digest: "digest",
+                    supports_idempotency: false,
+                    can_reconcile: false,
+                };
+                store.begin_side_effect(&answer, 6).unwrap();
+                store.mark_unsent("out:four:1", 6).unwrap();
+            }
+            store.complete_turn(later).unwrap();
+            assert_eq!(heard(), state, "{later} in {chat}, {starts}, {unsent}");
+        }
+    }
+
+    /// Records a message `id` of the chat `a:chat`, as a sense host does, and gives its key.
+    fn chat_message(store: &ArcStore, sense: &str, id: &str) -> String {
+        let key = format!("{sense}:{sense}:{id}");
+        let payload = json!({"sense_id": sense, "params": {
+            "transport": sense, "idempotency_key": id, "conversation_id": "a:chat",
+            "content_blocks": [{"kind": "text", "text": "Hello"}],
+        }});
+        let event = InboundEvent {
+            transport: sense,
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        store.record_inbound(&event, 1).unwrap();
+        key
+    }
+
+    fn told_of(store: &ArcStore, key: &str) -> (String, Option<bool>) {
+        let turns = store.recent_turns(0, 20).unwrap();
+        let turn = turns.into_iter().find(|t| t.key == key).unwrap();
+        (turn.state, turn.went_out)
+    }
+
+    fn answer_arrives(store: &ArcStore, turn: &str) {
+        let key = format!("out:{turn}:1");
+        let answer = SideEffectAttempt {
+            idempotency_key: &key,
+            action: "send_message",
+            digest: "digest",
+            supports_idempotency: false,
+            can_reconcile: false,
+        };
+        store.begin_side_effect(&answer, 6).unwrap();
+        store.record_receipt(&key, &json!({}), 7).unwrap();
+    }
+
+    #[test]
+    fn other_copies_hear_that_nobody_was_told_of_a_refusal_until_its_word_is_out() {
+        // How the next turn's key ends, whether it writes, and what the other copies then hear.
+        for (next, writes, told) in [
+            ("#refused", true, Some(true)),
+            ("#alone", true, Some(true)),
+            ("#alone", false, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ArcStore::open_bundle(dir.path()).unwrap();
+            let one = chat_message(&store, "teams", "one");
+            store.begin_turn(&one, 3, 2).unwrap();
+            let next = chat_message(&store, "teams", &format!("one{next}"));
+            store
+                .refuse_turn(&one, "safety", None, &[], &Default::default(), 3)
+                .unwrap();
+            let heard = || {
+                let (state, went_out) = told_of(&store, &one);
+                assert_eq!(state, "done", "it is not tried again here");
+                went_out
+            };
+            assert_eq!(heard(), Some(false), "{next} waits");
+            store.begin_turn(&next, 3, 4).unwrap();
+            assert_eq!(heard(), Some(false), "{next} runs");
+            if writes {
+                answer_arrives(&store, &next);
+            }
+            store.complete_turn(&next).unwrap();
+            assert_eq!(heard(), told, "{next} is over");
+        }
+    }
+
+    /// Notes that `message` is answered with a tool as `key`, which goes out.
+    fn answers_with_tool(store: &ArcStore, message: &str, key: &str) {
+        let noted = [message.to_string()];
+        store.note_answer(&noted, "teams", "a:chat", key).unwrap();
+        let sent = SideEffectAttempt {
+            idempotency_key: key,
+            action: "sense.outbound",
+            digest: "digest",
+            supports_idempotency: false,
+            can_reconcile: false,
+        };
+        store.begin_side_effect(&sent, 3).unwrap();
+    }
+
+    #[test]
+    fn other_copies_hear_that_a_question_answered_before_its_refusal_has_its_answer() {
+        const SENT: &str = "tool:send_message:1";
+        type Ends = fn(&ArcStore);
+        // What became of the answer, and what the other copies hear while nobody was told of the
+        // refusal.
+        let arrives: Ends = |store| {
+            store.record_receipt(SENT, &json!({}), 4).unwrap();
+        };
+        let in_doubt: Ends = |store| {
+            store.quarantine_side_effect(SENT, 4).unwrap();
+        };
+        let on_its_way: Ends = |_| {};
+        let never_left: Ends = |store| {
+            store.mark_unsent(SENT, 4).unwrap();
+        };
+        let turned_away: Ends = |store| {
+            let refused = store.record_failed_send(SENT, Some(1), "no such chat", 4);
+            assert!(refused.unwrap());
+        };
+        for (ends, told) in [
+            (arrives, true),
+            (in_doubt, true),
+            (on_its_way, true),
+            (never_left, false),
+            (turned_away, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ArcStore::open_bundle(dir.path()).unwrap();
+            let [one, late] = ["one", "late"].map(|id| chat_message(&store, "teams", id));
+            store.begin_turn(&one, 3, 2).unwrap();
+            answers_with_tool(&store, &one, SENT);
+            ends(&store);
+            // Read after the answer, so that was none to it.
+            store.join_turn(&one, &late, 5).unwrap();
+            // What the host says of the whole turn as it ends.
+            store.mark_wrote(&one, 5).unwrap();
+            let tells = chat_message(&store, "teams", "one#refused");
+            store
+                .refuse_turn(
+                    &one,
+                    "safety",
+                    None,
+                    std::slice::from_ref(&late),
+                    &Default::default(),
+                    6,
+                )
+                .unwrap();
+            let heard = || [&one, &late].map(|key| told_of(&store, key));
+            let done = |went_out| ("done".to_string(), Some(went_out));
+            assert_eq!(heard(), [done(told), done(false)]);
+            store.begin_turn(&tells, 3, 7).unwrap();
+            assert_eq!(heard(), [done(told), done(false)]);
+            answer_arrives(&store, &tells);
+            store.complete_turn(&tells).unwrap();
+            assert_eq!(heard(), [done(true), done(true)]);
+        }
+    }
+
+    /// The machine that has the chat was asked to post it, and hasn't said whether it did.
+    #[test]
+    fn other_copies_hear_that_an_answer_left_with_another_machine_may_be_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let one = chat_message(&store, "teams", "one");
+        store.begin_turn(&one, 3, 2).unwrap();
+        let noted = [one.clone()];
+        store
+            .note_answer(&noted, "teams", "a:chat", "sent")
+            .unwrap();
+        // One to another chat answers nothing here.
+        store
+            .note_answer(&noted, "teams", "b:chat", "other")
+            .unwrap();
+        chat_message(&store, "teams", "one#refused");
+        store
+            .refuse_turn(&one, "safety", None, &[], &Default::default(), 3)
+            .unwrap();
+        for (left, told) in [("other", false), ("sent", true)] {
+            store
+                .put_record(CALLS_TO_COPIES, left, &json!({"key": left}))
+                .unwrap();
+            assert_eq!(told_of(&store, &one).1, Some(told), "{left}");
+        }
+    }
+
+    #[test]
+    fn other_copies_hear_that_a_question_read_again_alone_was_answered_while_its_turn_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let one = chat_message(&store, "teams", "one");
+        store.begin_turn(&one, 3, 2).unwrap();
+        let alone = chat_message(&store, "teams", "one#alone");
+        store
+            .refuse_turn(&one, "safety", None, &[], &Default::default(), 3)
+            .unwrap();
+        store.begin_turn(&alone, 3, 4).unwrap();
+        assert_eq!(told_of(&store, &one).1, Some(false));
+        answers_with_tool(&store, &alone, "sent");
+        store.record_receipt("sent", &json!({}), 5).unwrap();
+        assert_eq!(told_of(&store, &one).1, Some(true));
+        // Refused after that, it is still answered.
+        chat_message(&store, "teams", "one#alone#refused");
+        store
+            .refuse_turn(&alone, "safety", None, &[], &Default::default(), 6)
+            .unwrap();
+        assert_eq!(told_of(&store, &one).1, Some(true));
+    }
+
+    /// The turn that tells of it then has the yes's key, and says itself what it is about.
+    #[test]
+    fn other_copies_hear_that_nobody_was_told_of_a_refusal_after_an_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let [one, two] = ["one", "two"].map(|id| chat_message(&store, "teams", id));
+        store.begin_turn(&one, 3, 2).unwrap();
+        store.join_turn(&one, &two, 2).unwrap();
+        // It asks, and what it had read is settled with it.
+        store.complete_turn(&one).unwrap();
+        store.complete_turn(&two).unwrap();
+        let yes = chat_message(&store, "teams", "yes");
+        store.begin_turn(&yes, 3, 3).unwrap();
+        let tells = "teams:teams:yes#refused";
+        let about = json!({"refused": {"about": [&one, &two]}});
+        let payload = json!({"sense_id": "teams", "params": {
+            "transport": "teams", "idempotency_key": "yes#refused", "conversation_id": "a:chat",
+            "content_blocks": [{"kind": "text", "text": "Tell them"}],
+            "transport_meta": {"relay": about},
+        }});
+        let event = InboundEvent {
+            transport: "teams",
+            idempotency_key: tells,
+            payload: &payload,
+        };
+        store.record_inbound(&event, 4).unwrap();
+        let heard = || [&one, &two].map(|key| told_of(&store, key));
+        let done = |went_out| [(); 2].map(|()| ("done".to_string(), went_out));
+        assert_eq!(heard(), done(None), "nothing is refused yet");
+        let joined = [yes];
+        store
+            .refuse_turn(&one, "safety", None, &joined, &Default::default(), 5)
+            .unwrap();
+        assert_eq!(heard(), done(Some(false)));
+        store.begin_turn(tells, 3, 6).unwrap();
+        answer_arrives(&store, tells);
+        store.complete_turn(tells).unwrap();
+        assert_eq!(heard(), done(Some(true)));
+    }
+
+    #[test]
+    fn other_copies_hear_of_each_message_a_refused_turn_had_read_whether_its_word_is_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let [one, two, three] = ["one", "two", "three"].map(|id| chat_message(&store, "teams", id));
+        store.begin_turn(&one, 3, 2).unwrap();
+        store.join_turn(&one, &two, 2).unwrap();
+        store.join_turn(&one, &three, 2).unwrap();
+        // The last is read again alone, and refused once more.
+        let alone = chat_message(&store, "teams", "three#alone");
+        let tells = chat_message(&store, "teams", "one#refused");
+        let joined = [two.clone(), three.clone()];
+        store
+            .refuse_turn(&one, "safety", None, &joined, &Default::default(), 3)
+            .unwrap();
+        let heard = || [&one, &two, &three].map(|key| told_of(&store, key).1);
+        assert_eq!(heard(), [Some(false); 3]);
+        store.begin_turn(&tells, 3, 4).unwrap();
+        answer_arrives(&store, &tells);
+        store.complete_turn(&tells).unwrap();
+        assert_eq!(heard(), [Some(true), Some(true), Some(false)]);
+        store.begin_turn(&alone, 3, 5).unwrap();
+        let tells = chat_message(&store, "teams", "three#alone#refused");
+        store
+            .refuse_turn(&alone, "safety", None, &[], &Default::default(), 6)
+            .unwrap();
+        assert_eq!(told_of(&store, &three).1, Some(false));
+        store.begin_turn(&tells, 3, 7).unwrap();
+        answer_arrives(&store, &tells);
+        store.complete_turn(&tells).unwrap();
+        assert_eq!(told_of(&store, &three).1, Some(true));
+    }
+
+    #[test]
+    fn a_turn_that_wrote_answered_what_joined_it_but_not_what_it_saw_in_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let [one, two, cut] = ["one", "two", "cut"].map(|id| chat_message(&store, "teams", id));
+        store.begin_turn(&one, 3, 2).unwrap();
+        store.join_turn(&one, &two, 2).unwrap();
+        store.join_turn(&one, &cut, 2).unwrap();
+        store.note_cut(&one, std::slice::from_ref(&cut), 3).unwrap();
+        store.mark_wrote(&one, 4).unwrap();
+        let heard = [&one, &two, &cut].map(|key| told_of(&store, key).1);
+        assert_eq!(heard, [Some(true), Some(true), None]);
+    }
+
+    #[test]
+    fn other_copies_hear_that_an_answer_which_waits_for_a_busy_peer_has_not_gone_out() {
+        // Whether an earlier try may have arrived, and what the other copies hear meanwhile.
+        // The host also says of the turn that it wrote, which is all that is known of an older send.
+        for (may_have_arrived, wrote, meanwhile) in [
+            (false, false, Some(false)),
+            (true, false, None),
+            (false, true, Some(false)),
+            (true, true, Some(true)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ArcStore::open_bundle(dir.path()).unwrap();
+            let one = chat_message(&store, "a2a", "one");
+            store.begin_turn(&one, 3, 2).unwrap();
+            let sent = SideEffectAttempt {
+                idempotency_key: "tool:send_message:1",
+                action: "sense.outbound",
+                digest: "digest",
+                supports_idempotency: false,
+                can_reconcile: true,
+            };
+            let payload = json!({"transport": "a2a", "conversation_id": "a:chat", "text": "Yes."});
+            store
+                .begin_side_effect_with_payload(&sent, &payload, None, 3)
+                .unwrap();
+            store
+                .bind_peer_send(&one, sent.idempotency_key, &[])
+                .unwrap();
+            let wait = PeerWait {
+                key: sent.idempotency_key.into(),
+                digest: sent.digest.into(),
+                attempt: 1,
+                machine: store.machine(),
+                due_ms: 10,
+                until_ms: 100,
+                from_session: None,
+                may_have_arrived,
+            };
+            let id = PeerWait::notice_id(sent.digest);
+            let notice = store.wake_task(id, "Busy".into(), "Busy".into(), "friend", 100);
+            store.wait_for_peer(&wait, &notice, 4).unwrap();
+            if wrote {
+                store.mark_wrote(&one, 5).unwrap();
+            }
+            store.complete_turn(&one).unwrap();
+            assert_eq!(told_of(&store, &one), ("done".into(), meanwhile));
+            store
+                .record_receipt(sent.idempotency_key, &json!({}), 11)
+                .unwrap();
+            assert_eq!(
+                told_of(&store, &one),
+                ("done".into(), wrote.then_some(true))
+            );
+        }
+    }
+
+    #[test]
+    fn other_copies_hear_that_a_message_answered_in_part_is_still_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let one = chat_message(&store, "teams", "one");
+        store.begin_turn(&one, 1, 2).unwrap();
+        store.fail_turn(&one, "the provider is down", 1).unwrap();
+        // Its recovery is shown only both ends of it, and answers those.
+        store.note_cut(&one, std::slice::from_ref(&one), 3).unwrap();
+        answer_arrives(&store, &one);
+        assert_eq!(store.owed_inbound(0).unwrap().len(), 1);
+        assert_eq!(told_of(&store, &one), ("open".into(), None));
+        store.settle_owed(&one, 8).unwrap();
+        assert_eq!(told_of(&store, &one), ("done".into(), Some(true)));
     }
 
     #[test]

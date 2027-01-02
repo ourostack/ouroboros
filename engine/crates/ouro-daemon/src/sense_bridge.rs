@@ -400,6 +400,7 @@ impl DaemonTurnRunner {
         turn.clean_context = req.clean_context;
         turn.answers = req.answers.clone();
         turn.askers.clone_from(&req.askers);
+        turn.owed.clone_from(&req.owed);
         turn.inbound_key = req.inbound_key.clone();
         turn
     }
@@ -703,6 +704,17 @@ impl TurnRunner for DaemonTurnRunner {
 
     fn model_refused(&self) -> bool {
         self.daemon.sign_in_refused(self.lane)
+    }
+
+    fn shows_owed_again(&self, session: &str, key: &str, owed: &[String]) -> Result<bool, String> {
+        let history = self.daemon.load_history(session);
+        let history = history.map_err(|e| e.to_string())?;
+        let Some(arc) = self.daemon.open_arc_readonly().map_err(|e| e.to_string())? else {
+            return Ok(false);
+        };
+        let session = self.daemon.canonical_session(session);
+        crate::resume::shows_owed_again(&arc, &session, &history, key, owed)
+            .map_err(|e| e.to_string())
     }
 
     fn already_sent(&self, session: &str, key: &str, to: &ReplyTo) -> Result<bool, String> {

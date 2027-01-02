@@ -80,8 +80,8 @@ pub use jobs::{
     MonitorWake, NewJob, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, events_log_path,
 };
 pub use journals::{
-    ApprovalStop, AttemptOutcome, CallMade, ForwardedReminder, HAS_STEPPED, InboundEvent,
-    InboundOutcome, PeerWait, RecentTurn, ReconcileResult, RecoveryDecision, Refusal,
+    ApprovalStop, AttemptOutcome, CALLS_TO_COPIES, CallMade, ForwardedReminder, HAS_STEPPED,
+    InboundEvent, InboundOutcome, PeerWait, RecentTurn, ReconcileResult, RecoveryDecision, Refusal,
     ReminderHandoffs, ReminderRelay, ReplayTurn, SENT_ELSEWHERE, SideEffectAttempt,
     SideEffectRecord, SideEffectRecovery, SideEffectStatus, SideEffectWithPayloadOutcome,
     TurnAttempt, TurnRecovery, TurnStart, TurnStatus, chat_id,
@@ -94,8 +94,9 @@ pub use now::{
     UnconfirmedSend,
 };
 pub use owed::{
-    HEARD_BY_EVERY_COPY, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
-    SIDE_TURN_PREFIX, answered_sql, answers,
+    HANDED_BACK_PREFIX, HEARD_BY_EVERY_COPY, OWED_REPLAY_PREFIX, OwedChat, OwedMessage,
+    REPLY_UNCONFIRMED, SIDE_TURN_PREFIX, answered_in, answered_sql, answers, message_of,
+    settled_in,
 };
 pub use pause::{pause_beside_db, save_pause_beside_db};
 pub use places::{Place, Source};

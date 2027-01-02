@@ -638,6 +638,10 @@ pub(crate) enum Found {
     },
 }
 
+/// Asks a turn on owed messages to go on once some that it showed are not for it to answer: they
+/// have been answered, or an open card holds them.
+const FEWER_TO_ANSWER: &str = "[Some of the messages this turn was shown are not for it to answer any more: each has been answered since, or still waits for something else, such as an open approval card. A reply you wrote above was not sent, unless a result there says so, and this turn goes on. What it is still to answer is below. Reply to that alone, and leave the others out.]";
+
 /// What turn `key` was handed that the host still leaves to it, as it read it.
 fn left_with(store: &ArcStore, key: &str) -> ouro_arc::Result<Vec<String>> {
     let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
@@ -682,6 +686,53 @@ pub(crate) fn goes_on(history: &[Message], key: &str) -> bool {
     })
 }
 
+/// Whether some of the messages `shown`, an opening of a turn on owed messages, showed it are not
+/// among those still `owed`.
+fn answered_since(shown: &Message, owed: &[String]) -> bool {
+    shown.owed.iter().any(|key| !owed.contains(key))
+}
+
+/// The last message of `steps` that isn't a send of the agent's own, when it makes calls.
+fn last_calls(steps: &[Message]) -> Option<usize> {
+    let last = steps.iter().rposition(|m| !m.proactive_outbound)?;
+    steps[last].has_tool_use().then_some(last)
+}
+
+/// The approval that one of `asked`'s calls waits for in `session`.
+fn waiting_approval(
+    store: &ArcStore,
+    session: &str,
+    asked: &Message,
+) -> ouro_arc::Result<Option<ApprovalCheckpoint>> {
+    let calls = asked.tool_uses();
+    Ok(store
+        .list_approvals(None)?
+        .into_iter()
+        .find(|cp| cp.session_id == session && calls.iter().any(|(id, ..)| *id == cp.tool_call.id)))
+}
+
+/// Whether turn `key` goes on from saved steps and is shown `owed` again, since some it was shown
+/// before have been answered. One that waits for an approval is shown nothing ([`find`]).
+pub(crate) fn shows_owed_again(
+    store: &ArcStore,
+    session: &str,
+    history: &[Message],
+    key: &str,
+    owed: &[String],
+) -> ouro_arc::Result<bool> {
+    let Some((_, latest, end)) = span(history, key) else {
+        return Ok(false);
+    };
+    if !answered_since(&history[latest], owed) {
+        return Ok(false);
+    }
+    let steps = &history[latest + 1..end];
+    Ok(match last_calls(steps) {
+        Some(at) => waiting_approval(store, session, &steps[at])?.is_none(),
+        None => true,
+    })
+}
+
 /// Finds what an earlier attempt of turn `key` left in `history`, answering in place the calls
 /// it was cut off in. `is_read` says which tools only read, and so can run beside each other. It
 /// only chooses what the agent is told of a call without a result.
@@ -716,15 +767,11 @@ pub(crate) fn find_with(
     let mut added = None;
     // Whether the restart cut nothing off.
     let mut whole = let_go;
-    let last = history[..end].iter().rposition(|m| !m.proactive_outbound);
-    if let Some(at) = last.filter(|at| *at > latest && history[*at].has_tool_use()) {
-        let calls = history[at].tool_uses_in_execution_order();
-        let waiting = store.list_approvals(None)?.into_iter().find(|cp| {
-            cp.session_id == req.session && calls.iter().any(|(id, ..)| *id == cp.tool_call.id)
-        });
-        if let Some(checkpoint) = waiting {
+    if let Some(at) = last_calls(&history[latest + 1..end]).map(|at| latest + 1 + at) {
+        if let Some(checkpoint) = waiting_approval(store, &req.session, &history[at])? {
             return Ok(Found::Approval(Box::new(checkpoint)));
         }
+        let calls = history[at].tool_uses_in_execution_order();
         let kept = kept()?;
         let all = kept.len();
         let mut kept: Vec<ContentBlock> = kept
@@ -793,13 +840,21 @@ pub(crate) fn find_with(
         whole = known;
         end += 1;
     }
-    if let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end]) {
+    let answered_since = answered_since(&history[latest], &req.owed);
+    if !answered_since
+        && let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end])
+    {
         return Ok(Found::Reply(reply));
     }
-    let opens = if whole { LET_GO } else { GO_ON };
     // A second look owes no reply, unless they wrote while it ran.
-    let looks = ouro_core::waiting::is_look(&req.message) && !they_joined(store, key)?;
-    let mut ask = format!("{opens}{}", if looks { ".]" } else { UNTIL_REPLIED });
+    let looks =
+        !answered_since && ouro_core::waiting::is_look(&req.message) && !they_joined(store, key)?;
+    let mut ask = if answered_since {
+        format!("{FEWER_TO_ANSWER}\n\n{}", req.message)
+    } else {
+        let opens = if whole { LET_GO } else { GO_ON };
+        format!("{opens}{}", if looks { ".]" } else { UNTIL_REPLIED })
+    };
     // Only this line depends on it, so a turn goes on without it when it can't be read.
     let ran_on = store.turn_ran_on(key).ok().flatten();
     if let Some(said) = moved(ran_on.as_deref(), crate::ENGINE_VERSION) {
@@ -828,7 +883,7 @@ pub(crate) fn find_with(
     }
     if looks {
         ask = format!("{ask}\n\n{}", req.message);
-    } else if others_ran(&history[end..]) {
+    } else if !answered_since && others_ran(&history[end..]) {
         ask = format!("{ask}\n\nThe message you were answering:\n{}", req.message);
     }
     Ok(Found::Steps { start, ask, added })
@@ -1105,6 +1160,45 @@ mod tests {
         );
         assert!(told[1].contains("`shell` did not run"), "{told:?}");
         assert!(ask.contains(LET_GO), "nothing was lost");
+    }
+
+    #[test]
+    fn a_reply_to_owed_messages_is_written_again_once_one_of_them_was_answered() {
+        let (_dir, store) = store();
+        let owed = |keys: &[&str]| keys.iter().map(|k| (*k).to_string()).collect::<Vec<_>>();
+        let shown = |text: &str, keys: &[&str]| Message {
+            owed: owed(keys),
+            ..opening(text, "k")
+        };
+        let find = |history: &[Message], still: &[&str]| {
+            let mut req = TurnRequest::new("desk", "still owed: one");
+            req.owed = owed(still);
+            find(&store, &req, "k", &mut history.to_vec(), &|_| true).unwrap()
+        };
+        let mut history = vec![
+            shown("owed: zero, one", &["zero", "one"]),
+            Message::assistant_text("Zero and one."),
+        ];
+        assert!(
+            matches!(find(&history, &["zero", "one"]), Found::Reply(r) if r == "Zero and one.")
+        );
+        let Found::Steps { ask, .. } = find(&history, &["one"]) else {
+            panic!("it sent the reply to both");
+        };
+        assert!(ask.contains("still owed: one"), "{ask}");
+        assert!(goes_on(&history, "k"));
+        let again =
+            |still: &[&str]| shows_owed_again(&store, "desk", &history, "k", &owed(still)).unwrap();
+        assert!(again(&["one"]));
+        assert!(!again(&["zero", "one", "two"]));
+        // Cut off again before it wrote, and then after.
+        history.push(shown(&ask, &["one"]));
+        assert!(matches!(find(&history, &["one"]), Found::Steps { .. }));
+        history.push(Message::assistant_text("One."));
+        assert!(matches!(find(&history, &["one"]), Found::Reply(r) if r == "One."));
+        // An older build didn't say what it showed.
+        history[0].owed.clear();
+        assert!(matches!(find(&history[..2], &["one"]), Found::Reply(_)));
     }
 
     fn store() -> (tempfile::TempDir, ArcStore) {
@@ -1613,10 +1707,16 @@ mod tests {
         .unwrap();
         store.put(&checkpoint).unwrap();
         let mut history = vec![opening("book it", "k"), call("call_0", "note", json!({}))];
+        history[0].owed = vec!["zero".into(), "one".into()];
         assert!(matches!(
             found(&store, &mut history),
             Found::Approval(cp) if cp.id == "cp"
         ));
+        let again = |session| {
+            shows_owed_again(&store, session, &history, "k", &["one".to_string()]).unwrap()
+        };
+        assert!(!again("desk"), "it is shown nothing while it waits");
+        assert!(again("elsewhere"));
         assert_eq!(
             history.len(),
             2,

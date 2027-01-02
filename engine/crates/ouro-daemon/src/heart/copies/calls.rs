@@ -14,14 +14,14 @@
 
 use super::*;
 use crate::hands::tools::{
-    destination, is_same_message, key_is_of, phone_key, phoned_by, replayed_elsewhere,
-    said_receipt, says_the_same, sent_key,
+    SECOND_ANSWER, destination, is_same_message, key_is_of, phone_key, phoned_by,
+    replayed_elsewhere, said_receipt, says_the_same, sent_key,
 };
 use crate::heart::monitors::ANOTHER_MACHINE;
 use crate::heart::scheduler::is_occurrence;
 use ouro_arc::{SENT_ELSEWHERE, SideEffectRecord, SideEffectStatus};
 use ouro_core::{Alive, CancelToken, OsRng, Trust, random_hex};
-use ouro_sense_host::host::Host;
+use ouro_sense_host::host::{Answering, Host};
 use ouro_sense_host::media::OutboundMedia;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -41,7 +41,7 @@ const FILES_LIMIT: Duration = Duration::from_millis(SILENT);
 /// 74 MiB: Claude 12-24, GitHub refuses a file over 100 MB, and sealing adds a third; derived
 const LARGEST: u64 = 74 * 1024 * 1024;
 /// The calls this copy hasn't had an answer to.
-const KIND_CALLS: &str = "calls_to_copies";
+const KIND_CALLS: &str = ouro_arc::CALLS_TO_COPIES;
 /// The sends this copy said may have gone out, as it couldn't see whether another had made them.
 const KIND_DOUBTS: &str = "sends_in_doubt";
 /// How often a copy looks for calls: a person is waiting, and a look is one small fetch. Chosen by
@@ -84,6 +84,9 @@ pub struct Call {
     /// The run of a habit or scheduled task that asks. Older builds don't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wake: Option<String>,
+    /// What the turn that sends this answers in the chat it is for. Older builds don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answers: Option<Answering>,
     at_ms: u64,
     /// When it was last left for the other machine.
     left_ms: u64,
@@ -236,6 +239,7 @@ impl For {
         NoReceipt {
             why: format!("{why}. {nothing}."),
             never_sent: true,
+            answered: Vec::new(),
         }
     }
 
@@ -259,6 +263,7 @@ impl For {
         NoReceipt {
             why: format!("{why}, {rest}"),
             never_sent: false,
+            answered: Vec::new(),
         }
     }
 
@@ -271,6 +276,7 @@ impl For {
         NoReceipt {
             why: format!("Stopped: {why}; {check}."),
             never_sent: false,
+            answered: Vec::new(),
         }
     }
 
@@ -439,6 +445,10 @@ pub struct NoReceipt {
     pub why: String,
     /// The message certainly didn't go out, or nobody's phone rang.
     pub never_sent: bool,
+    /// The messages it was an answer to that the other machine had answered itself, when that is
+    /// why it didn't go out.
+    #[serde(default)]
+    pub answered: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1148,6 +1158,7 @@ impl Copies {
         key: &str,
         input: &Value,
         files: &[OutboundMedia],
+        answers: Option<Answering>,
         cancel: &CancelToken,
     ) -> Result<String, NoReceipt> {
         let going_up = FILES_LIMIT * u32::from(!files.is_empty());
@@ -1210,11 +1221,16 @@ impl Copies {
         }
         let now = self.clock.now_ms();
         let mut call = match waiting {
-            Some(call) => call,
+            // The turn may answer more by now than when it first tried.
+            Some(call) => Call {
+                answers: answers.or(call.answers),
+                ..call
+            },
             None => {
-                let (call, left_before) =
+                let (mut call, left_before) =
                     self.new_call(tool, sense, session, trust, key, input, now, cancel)?;
                 asked = left_before;
+                call.answers = answers;
                 let not_saved = |why: String| {
                     if asked {
                         tool.unknown(why)
@@ -1262,10 +1278,13 @@ impl Copies {
             End::Said(Ok(receipt)) => self.keep_receipt(&call, key, &receipt),
             // Only once that machine can't find it again.
             End::Said(Err(e)) if e.never_sent && self.withdraw(&call) => Err(e),
-            End::Said(Err(e)) if e.never_sent => Err(tool.unknown(format!(
-                "could not withdraw the request from {}",
-                call.to_name
-            ))),
+            End::Said(Err(e)) if e.never_sent => Err(NoReceipt {
+                answered: e.answered,
+                ..tool.unknown(format!(
+                    "could not withdraw the request from {}",
+                    call.to_name
+                ))
+            }),
             End::Said(Err(e)) => Err(e),
             End::Never(why) if !asked && self.withdraw(&call) => Err(self.refused_before_handoff(
                 tool,
@@ -1516,6 +1535,7 @@ impl Copies {
             key: String::new(),
             reminder: None,
             wake: None,
+            answers: None,
             at_ms: now,
             left_ms: now,
         };
@@ -2158,6 +2178,7 @@ impl Copies {
             key: key.into(),
             reminder,
             wake: self.wake_of(session),
+            answers: None,
             at_ms: now,
             left_ms: now,
         };
@@ -2297,6 +2318,25 @@ impl Copies {
         }
     }
 
+    /// Which of the messages `answers` names this machine itself answered, once those settle it.
+    /// Unread, it answered none: a message sent twice is better than one lost.
+    fn gave(&self, answers: &Answering) -> Option<Vec<String>> {
+        let since = self.clock.now_ms().saturating_sub(NOTE_WINDOW);
+        let turns = self.store.recent_turns(since, u32::MAX).unwrap_or_default();
+        let gave = |key: &str| {
+            ouro_arc::settled_in(&turns, key, |t| {
+                t.state == "done"
+                    && t.went_out != Some(false)
+                    && !t.elsewhere
+                    && t.machine.as_ref() == Some(&self.place.machine)
+            })
+        };
+        answers.is_settled(gave).then(|| {
+            let named = answers.any_of.iter().chain(&answers.all_of);
+            named.filter(|key| gave(key)).cloned().collect()
+        })
+    }
+
     /// Makes `call` and returns its answer, or `None` when it can't be made yet, or has none.
     fn make(&self, daemon: &Arc<Daemon>, mut call: Call) -> Option<Answer> {
         let sense = call.input["sense"].as_str().unwrap_or_default();
@@ -2319,6 +2359,20 @@ impl Copies {
         }
         let too_old = |call: &Call| self.clock.now_ms().saturating_sub(call.left_ms) >= SILENT;
         let made_before = self.made_before(host.as_ref(), sense, &call);
+        if connected
+            && made_before.is_none()
+            && let Some(answered) = call.answers.as_ref().and_then(|a| self.gave(a))
+        {
+            return Some(Answer {
+                id: call.id,
+                left_ms: call.left_ms,
+                said: Err(NoReceipt {
+                    why: SECOND_ANSWER.into(),
+                    never_sent: true,
+                    answered,
+                }),
+            });
+        }
         // Kept until the message has gone.
         let mut files = None;
         if connected && made_before.is_none() && has_files(&call.input) && !too_old(&call) {
@@ -2386,6 +2440,7 @@ impl Copies {
                     return NoReceipt {
                         why,
                         never_sent: false,
+                        answered: Vec::new(),
                     };
                 }
                 let why = why.trim_end_matches('.');
@@ -2887,6 +2942,7 @@ mod tests {
             key,
             reminder: None,
             wake: None,
+            answers: None,
             input,
             digest: None,
             at_ms: 10,
@@ -2938,6 +2994,7 @@ mod tests {
             key,
             input,
             &[],
+            None,
             &CancelToken::new(),
         )
     }
@@ -3224,7 +3281,7 @@ mod tests {
             first.store.set_flag("paused", true, 12).unwrap();
             let said = |copy: &Copies, key: &str| {
                 let (family, cancel) = (Trust::Family, CancelToken::new());
-                copy.send_through_another(tool, "cli:test", family, key, &input, &[], &cancel)
+                copy.send_through_another(tool, "cli:test", family, key, &input, &[], None, &cancel)
                     .map(|said| serde_json::from_str::<Value>(&said).unwrap())
             };
             let note = |said: &Value| said["receipt_of"].as_str().unwrap_or_default().to_string();

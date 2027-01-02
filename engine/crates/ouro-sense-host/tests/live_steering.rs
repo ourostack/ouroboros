@@ -2773,7 +2773,7 @@ impl Copies for AnswersLater {
     fn alone(&self) -> bool {
         false
     }
-    fn done(&self, _: &str) -> bool {
+    fn done(&self, _: &str, _: &str) -> bool {
         false
     }
     fn given(&self, _: &str) -> Say {
@@ -3051,7 +3051,7 @@ impl Copies for TakesTheChannel {
     fn alone(&self) -> bool {
         true
     }
-    fn done(&self, _: &str) -> bool {
+    fn done(&self, _: &str, _: &str) -> bool {
         false
     }
     fn given(&self, _: &str) -> Say {

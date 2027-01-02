@@ -300,7 +300,7 @@ impl Copies for Answered {
     fn alone(&self) -> bool {
         false
     }
-    fn done(&self, key: &str) -> bool {
+    fn done(&self, key: &str, _: &str) -> bool {
         self.0.lock().unwrap().iter().any(|done| done == key)
     }
     fn given(&self, _: &str) -> Say {

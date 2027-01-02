@@ -463,6 +463,7 @@ pub struct FnRunner {
     pub resume: Box<ResumeFn>,
     /// Whether its retried turns go on from saved steps.
     pub goes_on: std::sync::atomic::AtomicBool,
+    pub shows_owed_again: std::sync::atomic::AtomicBool,
     /// What the host recorded as friction.
     pub friction: Mutex<Vec<FrictionNote>>,
     pub left_out: Mutex<Vec<LeftOut>>,
@@ -498,6 +499,7 @@ impl FnRunner {
             run: Box::new(run),
             resume: Box::new(|_| TurnReply::Silent),
             goes_on: false.into(),
+            shows_owed_again: false.into(),
             friction: Mutex::default(),
             left_out: Mutex::default(),
             unplaced: Mutex::default(),
@@ -533,6 +535,12 @@ impl TurnRunner for FnRunner {
 
     fn model_refused(&self) -> bool {
         self.refused.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn shows_owed_again(&self, _: &str, _: &str, _: &[String]) -> Result<bool, String> {
+        Ok(self
+            .shows_owed_again
+            .load(std::sync::atomic::Ordering::SeqCst))
     }
     fn already_sent(
         &self,

@@ -574,6 +574,9 @@ pub struct TurnRequest {
     /// Run without the session's stored history and append the turn's messages to it
     /// (see `ouro_sense_host::runner::TurnRequest::clean_context`).
     pub clean_context: bool,
+    /// The keys of the owed messages `message` shows, when the turn answers those.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed: Vec<String>,
     /// A handed-off job owes a result; only its scheduler binds this, not the job's model.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     expects_result: bool,
@@ -616,6 +619,7 @@ impl TurnRequest {
             reply_to: None,
             habit_origin: None,
             clean_context: false,
+            owed: Vec::new(),
             expects_result: false,
             answers: Vec::new(),
             askers: Vec::new(),
@@ -9402,6 +9406,7 @@ impl Daemon {
         let before_cards = std::mem::take(&mut evidence);
         let message = user_message.clone();
         let mut user_message = resume::mark(user_message, key);
+        user_message.owed.clone_from(&req.owed);
         user_message.group_all_family = req.group.as_ref().map(|_| view.whole);
         preparation.next(Phase::TurnStartHooks);
         user_message.turn_clock = Some(self.turn_clock(req, shown_ms));

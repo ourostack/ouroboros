@@ -2436,7 +2436,7 @@ impl Copies for OtherCopy {
         false
     }
 
-    fn done(&self, key: &str) -> bool {
+    fn done(&self, key: &str, _: &str) -> bool {
         self.0
             .turn_attempt(ouro_arc::answers(key))
             .unwrap()
@@ -2444,7 +2444,11 @@ impl Copies for OtherCopy {
     }
 
     fn given(&self, key: &str) -> Say {
-        if self.done(key) { Say::Done } else { Say::Act }
+        if self.done(key, "") {
+            Say::Done
+        } else {
+            Say::Act
+        }
     }
 
     fn say(&self, key: &str, _: &str, _: &str, _: Option<&str>) -> Say {
@@ -2647,7 +2651,7 @@ impl Copies for UnreadableAfterAdmission {
         false
     }
 
-    fn done(&self, key: &str) -> bool {
+    fn done(&self, key: &str, _: &str) -> bool {
         if self.checks.fetch_add(1, Ordering::SeqCst) < self.after {
             return false;
         }

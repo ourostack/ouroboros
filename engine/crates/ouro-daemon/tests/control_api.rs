@@ -768,6 +768,7 @@ fn sense_runner_runs_unified_turn_without_double_journaling_and_mcp_driver_searc
             clean_context: false,
             answers: Vec::new(),
             askers: Vec::new(),
+            owed: Vec::new(),
             inbound_key: None,
         },
         &mut |_| {},

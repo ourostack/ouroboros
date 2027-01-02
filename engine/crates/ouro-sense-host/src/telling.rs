@@ -122,6 +122,7 @@ impl Host {
         line: &str,
     ) -> bool {
         ctx.tells = true;
+        let _ = self.inner.store.mark_aside(&ctx.job.key, self.now());
         // One turn to tell somebody, never a second: this one was cut off by a restart.
         if ctx.attempt > 1 {
             return self.after_restart(ctx, ck, line);
@@ -184,7 +185,8 @@ impl Host {
     /// Runs the turn that tells the owner about another chat, unless they have paused since.
     pub(super) fn tell_queued(&self, ctx: &mut Ctx<'_>, ck: &str, line: &str) -> bool {
         ctx.tells = true;
-        let told = (self.inner.copies.get()).is_some_and(|copies| copies.done(&ctx.job.key));
+        let told = (self.inner.copies.get())
+            .is_some_and(|copies| copies.done(&ctx.job.key, &ctx.job.sense_id));
         if told || self.held_back(ctx) {
             self.give_back_read(ctx, ck);
             return true;

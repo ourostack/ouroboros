@@ -686,7 +686,7 @@ impl Copies for Other {
     fn alone(&self) -> bool {
         false
     }
-    fn done(&self, key: &str) -> bool {
+    fn done(&self, key: &str, _: &str) -> bool {
         self.0
             .lock()
             .unwrap()

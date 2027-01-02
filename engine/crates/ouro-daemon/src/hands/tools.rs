@@ -161,6 +161,9 @@ const LOCATE_WAIT: Duration = Duration::from_secs(80);
 /// The sense that reads and sends the agent's mail.
 const MAIL_SENSE: &str = "mail";
 
+/// What a turn is told whose message another of the agent's machines has answered.
+pub(crate) const SECOND_ANSWER: &str = "not sent: you already answered this message from your other machine, \
+     so this would be a second answer. This turn ends here.";
 /// How far the clock of the machine a message went from may be ahead of its chat's.
 // 1 min: agent 2027-01-02, #6455, far more than clocks set over the network differ; guess
 const CLOCKS_APART: u64 = 60_000;
@@ -1717,7 +1720,7 @@ impl DaemonTools {
                 }
                 return Ok(send_receipt(receipt, None));
             }
-            let here = host.is_some_and(|h| h.is_connected(sense));
+            let here = host.as_ref().is_some_and(|h| h.is_connected(sense));
             // The files by what they hold, since their paths mean nothing there.
             let mut input = deed("send_message", input).into_owned();
             if !attachments.is_empty() {
@@ -1727,6 +1730,18 @@ impl DaemonTools {
                     .collect();
             }
             if copies.carries(here, &ctx.session_id, &idempotency_key, &input) {
+                // What this send answers, if it is this turn's own answer.
+                let host = host.filter(|_| ctx.subagent_depth == 0);
+                let answers =
+                    (host.as_ref()).and_then(|h| h.turn_answers(cancel, sense, conversation_id));
+                // One that was left before only asks what became of it.
+                if answers.is_some()
+                    && !copies.carries(true, &ctx.session_id, &idempotency_key, &input)
+                    && (host.as_ref())
+                        .is_some_and(|h| h.turn_answered_elsewhere(cancel, sense, conversation_id))
+                {
+                    return Err(SECOND_ANSWER.into());
+                }
                 let mut unannounced = None;
                 if let Some(copies) = told {
                     let mut again = copies.announced(&idempotency_key);
@@ -1746,6 +1761,11 @@ impl DaemonTools {
                     still_stands(copies, ctx, &idempotency_key, again, cancel)?;
                     self.no_longer_held(&ctx.session_id, &to, text, &said);
                 }
+                if let Some(host) = &host
+                    && let Some(turn) = host.mailbox_turn(cancel)
+                {
+                    host.note_answer(&turn, sense, conversation_id, &idempotency_key);
+                }
                 let sent = copies.send_through_another(
                     For::SendMessage,
                     &ctx.session_id,
@@ -1753,12 +1773,18 @@ impl DaemonTools {
                     &idempotency_key,
                     &input,
                     &attachments,
+                    answers,
                     cancel,
                 );
                 if let Some(copies) = told {
                     copies.after_send_elsewhere(&idempotency_key, &sent);
                 }
-                let sent = sent.map_err(|e| e.why)?;
+                let sent = sent.map_err(|e| {
+                    if let Some(host) = host.filter(|_| !e.answered.is_empty()) {
+                        host.turn_was_answered(cancel, sense, conversation_id, &e.answered);
+                    }
+                    e.why
+                })?;
                 return match unannounced {
                     None => Ok(sent),
                     Some(why) => {
@@ -1952,6 +1978,15 @@ impl DaemonTools {
                 return Ok(send_receipt(receipt, unannounced));
             }
         }
+        if made_here
+            && ctx.subagent_depth == 0
+            && host.turn_answered_elsewhere(cancel, sense, conversation_id)
+        {
+            if let Some(copies) = copies {
+                copies.after_send(&idempotency_key, true);
+            }
+            return Err(SECOND_ANSWER.into());
+        }
         if attachments.is_empty() && made_here {
             host.reserve_turn_answer(
                 sense,
@@ -1964,6 +1999,12 @@ impl DaemonTools {
                 },
                 cancel,
             )?;
+        }
+        if made_here
+            && ctx.subagent_depth == 0
+            && let Some(turn) = host.mailbox_turn(cancel)
+        {
+            host.note_answer(&turn, sense, conversation_id, &idempotency_key);
         }
         let recorder = self.recorder();
         let result = if made_here && sense == receipts::PEERS && attachments.is_empty() {
@@ -2365,6 +2406,7 @@ impl DaemonTools {
                         &key,
                         &input,
                         &[],
+                        None,
                         cancel,
                     )
                     .map_err(|e| e.why);

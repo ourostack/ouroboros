@@ -791,7 +791,16 @@ impl Copies {
     /// Reads the notes for someone who waits. A beat may be on its way with them, but may have
     /// begun before the newest reply came, so its read doesn't do.
     fn read_for_chat(&self, spent: &mut NotesRead, unwanted: &AtomicBool) -> bool {
-        let until = Instant::now() + CHAT_READ_LIMIT;
+        self.read_within(CHAT_READ_LIMIT, spent, unwanted)
+    }
+
+    /// The same before an answer goes out, for `limit` at most.
+    pub(super) fn read_for_answer(&self, limit: Duration) -> bool {
+        self.read_within(limit, &mut NotesRead::default(), &AtomicBool::new(false))
+    }
+
+    fn read_within(&self, limit: Duration, spent: &mut NotesRead, unwanted: &AtomicBool) -> bool {
+        let until = Instant::now() + limit;
         self.chats_waiting.fetch_add(1, Ordering::SeqCst);
         let read = self.read_until(until, spent, unwanted);
         self.chats_waiting.fetch_sub(1, Ordering::SeqCst);

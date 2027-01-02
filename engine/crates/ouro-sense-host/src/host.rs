@@ -67,7 +67,7 @@ use std::time::{Duration, Instant};
 // The host's own store of approvals and the decisions turns made on them.
 #[path = "copies.rs"]
 mod copies;
-pub use copies::{Copies, Refusal, Say};
+pub use copies::{Answering, Copies, Refusal, Say};
 
 #[path = "asks.rs"]
 mod asks;
@@ -482,6 +482,12 @@ impl Job {
         self.params.transport_meta[relay::RELAY_META]["refused"].is_object()
     }
 
+    /// The messages whose refusal it tells. None when an older build wrote it.
+    fn refused_messages(&self) -> Vec<String> {
+        let about = &self.params.transport_meta[relay::RELAY_META]["refused"]["about"];
+        serde_json::from_value(about.clone()).unwrap_or_default()
+    }
+
     /// Whether what it tells was refused is what another session had for the chat.
     fn tells_news_refused(&self) -> bool {
         self.params.transport_meta[relay::RELAY_META]["refused"]["news"] == true
@@ -552,6 +558,11 @@ impl Job {
     fn link_to_ring(&self) -> Option<Arc<SenseLink>> {
         self.rings()
             .map(|_| Arc::new(SenseLink::gone(&self.sense_id)))
+    }
+
+    /// Whether it runs again after it was cut off or failed.
+    fn is_cut_off(&self) -> bool {
+        self.burst.as_ref().is_some_and(|turn| !turn.is_empty())
     }
 
     /// Whether it only brings what is in a file sent before (see [`Host::later`]).
@@ -938,6 +949,10 @@ struct Turn {
     early: Option<Early>,
     /// What [`Host::steer_active_note`] gave it meanwhile, which goes in as its mailbox opens.
     passed: Vec<(String, Option<String>, bool)>,
+    /// Another copy of the agent answered it ([`Host::answered_meanwhile`]).
+    answered_elsewhere: bool,
+    /// The owed messages it was shown, when it is the one that answers those.
+    owed: Vec<String>,
 }
 
 /// A turn that gets ready before its burst is over. The rest of the burst stays in the queue
@@ -1066,6 +1081,8 @@ impl Turn {
             held: false,
             early: None,
             passed: Vec::new(),
+            answered_elsewhere: false,
+            owed: Vec::new(),
             notes: Default::default(),
             overheard: HashSet::new(),
             mixed: false,
@@ -1095,6 +1112,13 @@ impl Turn {
             mailbox.steers.iter_mut().take(read).flatten()
         });
         self.absorbed.iter_mut().chain(steers)
+    }
+
+    /// Every message it answers by now. What it hasn't read yet gets a turn of its own.
+    fn keys(&mut self) -> Vec<String> {
+        let mut keys = vec![self.key.clone()];
+        keys.extend(self.read().map(|job| job.key.clone()));
+        keys
     }
 
     /// Tells whoever listens each message it has read and not told of yet.
@@ -3153,6 +3177,7 @@ impl Host {
             (_, false) => relay::On::Message(job.params.sent_at),
         };
         let asked = !news && !owed::is_owed_replay(&job.key);
+        let refused = self.refused_with(ctx, again, ck);
         let mut params = relay::asked(&job.params);
         params.idempotency_key = job.params.idempotency_key.clone() + TELLS;
         params.sent_at = self.now();
@@ -3161,12 +3186,38 @@ impl Host {
             "trust": ctx.sender.effective.as_str(),
             "about": about,
             "refused": {"said": said, "asked": asked, "news": news, "sent": sent,
-                "later": later > 0},
+                "later": later > 0, "about": refused},
         });
         params.content_blocks = vec![ContentBlock::Text {
             text: relay::refused(why, said.as_deref(), &on, sent.then_some(&got)),
         }];
         self.journal_own(&job.sense_id, params)
+    }
+
+    /// The messages that the refusal of the turn of `ctx` leaves unanswered: what it was asked, also
+    /// before an approval, and what it had read. Not those `again` reads alone, nor those it was
+    /// shown only in part, which stay owed.
+    fn refused_with(&self, ctx: &Ctx<'_>, again: &[Job], ck: &str) -> Vec<String> {
+        let asked = &ctx.origin.key;
+        let mut keys = vec![asked.clone()];
+        keys.extend(self.inner.store.joined_to(asked).unwrap_or_default());
+        let cut = self.on_conv(ck, |conv| {
+            let read = conv.turn.absorbed.iter().filter(|job| !job.is_handed());
+            keys.extend(read.map(|job| job.key.clone()));
+            conv.turn.cut.clone()
+        });
+        let cut = cut.unwrap_or_default();
+        keys.retain(|key| {
+            let mut alone = again.iter().filter_map(|job| job.key.strip_suffix(ALONE));
+            (key == asked || !cut.contains(key)) && !alone.any(|read| read == key)
+        });
+        for key in &mut keys {
+            let message = ouro_arc::answers(key);
+            *key = message.strip_suffix(ALONE).unwrap_or(message).to_string();
+        }
+        keys.sort();
+        keys.dedup();
+        keys
     }
 
     /// Journals what the harness itself has for a chat's next turn.
@@ -5070,8 +5121,13 @@ impl Host {
                 return;
             };
             let key = job.key.clone();
+            // Asked of each message by itself: the next one may not have been answered.
+            let answered = self.answered_while_away(&job);
             let opening = job.clone();
             let outcome = loop {
+                if answered {
+                    break Ok(true);
+                }
                 let early = self.ready_early(&mut job, &ck);
                 if early.is_none() {
                     self.gather(&mut job, &ck);
@@ -5111,6 +5167,9 @@ impl Host {
             if !absorbed.is_empty() {
                 self.settle_absorbed(&key, settled, &absorbed);
             }
+            if settled && !answered {
+                self.tell_answered(&job, &absorbed);
+            }
             let _settling = self.inner.looks.join(Looker::Settles(key.clone()));
             let (goes_on, stopped, following) = self.finish_turn(&ck, &unseen);
             if stopped && self.stop_waiting(&key) {
@@ -5141,6 +5200,11 @@ impl Host {
             // key, still at work.
             if !job.is_handed() && !goes_on {
                 self.release(&key);
+            }
+            // What the chat owed from before was left to that turn, and it answered nothing. A
+            // turn that waits in the chat has it now.
+            if !goes_on && !owed::is_owed_replay(&key) && self.settled_elsewhere(&key) {
+                self.replay_owed(&job.sense_id);
             }
             next = following;
         }
@@ -6091,7 +6155,7 @@ impl Host {
         }
         if owed::is_owed_replay(&ctx.job.key) {
             // The turn that answers the chat's owed messages: nothing of its own to classify.
-            let owed = match self.owed_to_answer(p, &ctx.job.key) {
+            let owed = match self.owed_to_answer(ctx.job) {
                 Ok(owed) => owed,
                 Err(e) => {
                     // Unread isn't answered: `process` books it again.
@@ -6103,7 +6167,13 @@ impl Host {
                 // Answered since it was queued.
                 return true;
             }
-            if ctx.afresh {
+            let shown_again = || {
+                let keys: Vec<String> = owed.iter().map(|m| m.inbound_key.clone()).collect();
+                let (runner, session) = (&self.inner.runner, session_of(&ck, p));
+                runner.shows_owed_again(&session, &ctx.job.key, &keys)
+            };
+            if ctx.afresh || shown_again().unwrap_or(false) {
+                self.note_left_out(ctx.job, &owed);
                 self.note_shown(&ctx.job.key, &owed::quoted_whole(&owed, true));
             }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
@@ -6112,7 +6182,12 @@ impl Host {
                 + &self.owed_replay_brief(&owed, self.tried_here(&ctx.job.key));
             let session_id = ctx.session_id.clone();
             let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
-            if finished && !ctx.recovering && (ctx.rested || ctx.unsure) {
+            let keys: Vec<String> = owed::quoted(&owed)
+                .iter()
+                .map(|m| m.inbound_key.clone())
+                .collect();
+            let chosen = self.chose_silence(ctx.job, &keys);
+            if finished && chosen && !ctx.recovering && (ctx.rested || ctx.unsure) {
                 // Shown them, it chose silence, or its answer may not have arrived: another try on
                 // this build could say it twice. One that goes on from saved steps may have been
                 // shown only its own.
@@ -6396,6 +6471,11 @@ impl Host {
             answers,
             askers: ctx.askers.clone(),
             inbound_key: Some(job.key.clone()),
+            owed: if owed::is_owed_replay(&job.key) {
+                self.shown_owed(job)
+            } else {
+                Vec::new()
+            },
         };
         let mut stream = StreamState::default();
         self.on_conv(ck, |conv| conv.stream = Some(stream.seen.clone()));
@@ -6608,6 +6688,13 @@ impl Host {
         {
             return;
         }
+        if stream.held || self.answered_meanwhile(ctx.job, stream.id.is_some()) {
+            return;
+        }
+        if stream.id.is_none() && self.answered_in_parallel(ctx.job) {
+            stream.held = true;
+            return;
+        }
         let kind = if stream.id.is_none() {
             if let Some(typing) = group_typing {
                 self.typing(ctx.link, &ctx.job.params, TypingState::Start);
@@ -6665,6 +6752,7 @@ impl Host {
                 Ok((receipt, _, _)) => {
                     // A stream RPC can acknowledge buffered words; only its final confirms them.
                     shown.seen = Some(answer);
+                    stream.shown.clone_from(&stream.buffer);
                     if !receipt.external_message_id.trim().is_empty()
                         && receipt.delivered_at != ouro_sense_sdk::DELIVERY_UNCONFIRMED
                     {
@@ -6714,6 +6802,12 @@ impl Host {
             }
         }
         if !competing && (!shows.typing || !shows.streaming_edits) {
+            return;
+        }
+        if !stream.buffer.trim().is_empty()
+            && !ouro_core::is_silent_reply(&stream.buffer)
+            && self.answered_meanwhile(ctx.job, false)
+        {
             return;
         }
         let said = stream.take();
@@ -6805,13 +6899,56 @@ impl Host {
         reply: TurnReply,
         stream: Option<StreamState>,
     ) -> bool {
-        let elsewhere = if matches!(reply, TurnReply::Refused { .. }) {
+        let on_owed = owed::is_owed_replay(&ctx.job.key);
+        let refused = matches!(reply, TurnReply::Refused { .. });
+        let mut elsewhere = if refused {
             self.answered_elsewhere(ctx.job)
         } else {
             Say::Act
         };
         if elsewhere == Say::Wait {
             return self.wait_for_copy_decision(ctx);
+        }
+        // A refusal is this machine's only word on what no other one answered. The others' notes
+        // are read again for this, and all the turn answers counts.
+        let all_elsewhere = refused
+            && !(on_owed
+                && matches!(
+                    reply,
+                    TurnReply::Refused {
+                        already_sent: true,
+                        ..
+                    }
+                ))
+            && self.answered_meanwhile(ctx.job, false)
+            && (!on_owed || self.settled_elsewhere(ouro_arc::answers(&ctx.job.key)));
+        if all_elsewhere {
+            elsewhere = Say::Done;
+            // The other machine has told them.
+            ctx.telling = None;
+        }
+        let answers = matches!(
+            reply,
+            TurnReply::Text(_) | TurnReply::NeedsApproval(_) | TurnReply::Failed { .. }
+        ) || (ctx.job.tells_refused()
+            // The fixed line would say what it left out.
+            && matches!(reply, TurnReply::Silent | TurnReply::Rested));
+        let stopped = matches!(reply, TurnReply::Silent | TurnReply::Sent)
+            && self.was_answered(ck, &ctx.job.key);
+        if stopped || answers && self.answered_meanwhile(ctx.job, false) {
+            ctx.telling = None;
+            if let Some(started) = stream
+                && let Some(id) = started.id
+            {
+                // What the person already saw of this answer stays, finished.
+                let _ = self.send_outbound_unjournaled(
+                    ctx,
+                    OutboundKind::StreamFinal,
+                    Some(id),
+                    &started.shown,
+                );
+            }
+            return self.settle_stopped(ctx.job);
         }
         if let Some(ended) = self.line_instead(ctx, ck, &reply, stream.as_ref()) {
             if ctx.refusal_settled {
@@ -6938,7 +7075,12 @@ impl Host {
                 let now = self.now();
                 // An answer to an approval is used up, so it isn't read again.
                 let decided = ctx.job.key != key;
-                let mut again = match self.read_alone(ck, !already_sent && !decided) {
+                // Nor is any of it once another machine answered all of it.
+                let read = match all_elsewhere {
+                    true => Ok(Vec::new()),
+                    false => self.read_alone(ck, !already_sent && !decided),
+                };
+                let mut again = match read {
                     Ok(again) => again,
                     Err(e) => {
                         self.alert("refusal_not_recorded", &key, &e);
@@ -6987,7 +7129,7 @@ impl Host {
                     self.alert("refusal_not_told", &key, &e);
                     None
                 });
-                let notice = (!receipt && !split && !look && tell.is_none())
+                let notice = (!receipt && !split && !all_elsewhere && !look && tell.is_none())
                     .then(|| {
                         crate::runner::refusal_notice(
                             store,
@@ -7001,13 +7143,14 @@ impl Host {
                     })
                     .transpose();
                 let text = ctx.job.refusal_line(now, reason.asked());
-                let says_line = (untold
-                    || !(already_sent
-                        || ctx.peer_has_it == Some(true)
-                        || split
-                        || overheard
-                        || tell.is_some()
-                        || receipt))
+                let says_line = !all_elsewhere
+                    && (untold
+                        || !(already_sent
+                            || ctx.peer_has_it == Some(true)
+                            || split
+                            || overheard
+                            || tell.is_some()
+                            || receipt))
                     && (ctx.job.sense_id != "a2a" || ctx.job.params.transport_meta["peer"] == true);
                 let kind = match stream_id {
                     Some(_) => OutboundKind::StreamFinal,
@@ -7381,7 +7524,11 @@ impl Host {
     /// The turn that was to tell the chat of a refusal failed for good, so the fixed line does,
     /// unless it had written there already.
     fn say_refused_after_failure(&self, ctx: &mut Ctx<'_>) {
-        if ctx.job.tells_refused() && ctx.sent == 0 && !ctx.wrote {
+        if ctx.job.tells_refused()
+            && ctx.sent == 0
+            && !ctx.wrote
+            && !self.answered_meanwhile(ctx.job, false)
+        {
             let text = ctx.job.refusal_line(self.now(), None);
             self.deliver(ctx, OutboundKind::Message, None, &text, None);
         }
@@ -7469,7 +7616,9 @@ impl Host {
         self.note_unshown(p, &ctx.job.key, true);
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
-        let (asked, earlier, check_first) = self.recovery_owed(ctx);
+        let Some((asked, earlier, check_first)) = self.recovery_owed(ctx) else {
+            return;
+        };
         ctx.owes(&earlier);
         // All it read is from the one person whose message it opened with.
         ctx.also_answers.extend(self.read_by_turn(&ck));
@@ -7547,13 +7696,15 @@ impl Host {
         let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
         let answered = !ctx.recovery_failed
             && ctx.sent > 0
-            && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent));
+            && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent))
+            && !self.settled_elsewhere(&ctx.job.key);
+        let by_choice = self.chose_silence(ctx.job, &shown);
         // It was told of all the failed turn had read and of what it sent, so what it decided holds
         // for all of it. What the failed turn wrote may have been only a promise, so on its own it
         // settles nothing (ouroboros#5475).
         let decided = !ctx.recovery_failed
             && !ctx.cut_off
-            && (answered || ctx.sent == 0 && (ctx.wrote || ctx.rested));
+            && (answered || ctx.sent == 0 && by_choice && (ctx.wrote || ctx.rested));
         // An answer of its own that isn't known to have arrived leaves the message owed.
         let after = if ctx.wrote {
             self.written(ctx)
@@ -7569,7 +7720,7 @@ impl Host {
         let silence = quiet && wrote_before && arrived && own_whole && !self.owes_older(ctx);
         if finished && decided && (answered || wrote_now || silence) {
             self.settle_read(&ck, &ctx.job.key);
-        } else if finished && !ctx.recovery_failed && ctx.sent == 0 && ctx.rested {
+        } else if finished && !ctx.recovery_failed && ctx.sent == 0 && ctx.rested && by_choice {
             shown.extend(self.read_whole(&ck, &ctx.job.key));
             shown.iter().for_each(|key| self.note_left_unanswered(key));
         }
@@ -11660,6 +11811,27 @@ impl Host {
         }))
     }
 
+    /// Notes before it goes that the send `key` to `chat` answers what the running turn `turn` has
+    /// read by now ([`ArcStore::note_answer`]). After an approval that is what was asked before it
+    /// too. Unnoted, it still goes, and another machine may answer again.
+    pub fn note_answer(&self, turn: &str, sense: &str, chat: &str, key: &str) {
+        let read = self.on_turn(turn, |turn| {
+            let read = turn.read().filter(|job| !job.is_handed());
+            read.map(|job| job.key.clone()).collect::<Vec<_>>()
+        });
+        let mut keys = read.unwrap_or_default();
+        for turn in (self.answered_for(turn).into_iter()).chain([turn.to_string()]) {
+            keys.extend(self.inner.store.joined_to(&turn).unwrap_or_default());
+            let message = ouro_arc::answers(&turn).to_string();
+            keys.extend([turn, message]);
+        }
+        keys.sort();
+        keys.dedup();
+        if let Err(e) = self.inner.store.note_answer(&keys, sense, chat, key) {
+            self.alert("answer_not_noted", key, &e.to_string());
+        }
+    }
+
     /// Completes the pre-journal reservation, also when delivery failed before journaling.
     pub fn reserve_turn_answer(
         &self,
@@ -13838,6 +14010,10 @@ impl Ctx<'_> {
 struct StreamState {
     id: Option<String>,
     buffer: String,
+    /// What of it the person can see.
+    shown: String,
+    /// It is shown only once it is whole ([`Host::answered_in_parallel`]).
+    held: bool,
     direct_answer: Option<String>,
     seen: VisibleStreamSlot,
     failed: bool,
