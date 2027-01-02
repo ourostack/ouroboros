@@ -629,7 +629,8 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
         });
         let input = json!({"sense":" a2a ", "conversation_id":receiver.did, "text":"Synthetic relay submission"});
         let mut req = TurnRequest::new("cli:relay-fixture", "Submit once.");
-        req.trust = Trust::Friend;
+        // Nobody else's ask, like the direct calls below: a repeat is only one for the same person.
+        req.trust = Trust::Family;
         let report = daemon
             .run_turn(
                 &req,
