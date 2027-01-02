@@ -29,7 +29,7 @@ use ouro_arc::{ArcStore, bundle_db_path};
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{
     CancelToken, ContentBlock, Effort, Message, ModelError, ModelEvent, ModelExecutor,
-    ModelRequest, ModelStream, Trust, estimate_tokens,
+    ModelRequest, ModelStream, OsRng, Trust, estimate_tokens, random_hex,
 };
 use ouro_daemon::control_api::{TurnStream, TurnStreamEvent};
 use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
@@ -1094,6 +1094,8 @@ struct ToolRow {
 struct Running {
     seq: u64,
     job: Job,
+    /// The key the daemon knows this chat's own turn by, so Ctrl-C stops that turn and no other.
+    key: String,
     started: Instant,
     /// Reply text streamed so far.
     streamed: bool,
@@ -1562,6 +1564,7 @@ impl<'e> Chat<'e> {
         let mut run = Running {
             seq,
             job: job.clone(),
+            key: format!("cli:chat:{}", random_hex(&OsRng, 8)),
             started: Instant::now(),
             streamed: false,
             tools: Vec::new(),
@@ -1630,6 +1633,7 @@ impl<'e> Chat<'e> {
             (ChatBackend::Live { client, .. }, _) => {
                 let client = client.clone();
                 let streams = self.daemon_turns != DaemonTurns::Whole;
+                let key = run.key.clone();
                 // Not scoped: Ctrl-C stops waiting for a turn the daemon cannot stop, and
                 // leaving the chat must not wait for the daemon to finish one.
                 thread::spawn(move || {
@@ -1644,6 +1648,7 @@ impl<'e> Chat<'e> {
                                 "message": message,
                                 "lane": lane.as_str(),
                                 "trust": trust.as_str(),
+                                "inbound_key": key,
                             }),
                             streams,
                         ),
@@ -1653,10 +1658,11 @@ impl<'e> Chat<'e> {
                             digest,
                             approved,
                             ..
-                        } => client.decide_approval(
-                            &checkpoint,
-                            &decision_body(&digest, approved, &session, lane, trust),
-                        ),
+                        } => {
+                            let mut body = decision_body(&digest, approved, &session, lane, trust);
+                            body["inbound_key"] = json!(key);
+                            client.decide_approval(&checkpoint, &body)
+                        }
                     };
                     done.send(result);
                 });
@@ -1937,7 +1943,7 @@ impl<'e> Chat<'e> {
                     run.stop_when_taken = true;
                 }
                 ChatBackend::Live { client, .. } => {
-                    if let Err(why) = self.ask_daemon_to_stop(client, run.job.session()) {
+                    if let Err(why) = self.ask_daemon_to_stop(client, run) {
                         if let Some(why) = why {
                             self.out.quiet(&format!("↳ {why}"));
                         }
@@ -1961,7 +1967,7 @@ impl<'e> Chat<'e> {
         if self.waits_only() {
             return Some(Waited::Detached);
         }
-        match self.ask_daemon_to_stop(client, run.job.session()) {
+        match self.ask_daemon_to_stop(client, run) {
             Ok(()) => None,
             Err(why) => {
                 if let Some(why) = why {
@@ -1972,15 +1978,15 @@ impl<'e> Chat<'e> {
         }
     }
 
-    /// Asks the daemon to stop the turn running in `session`. `Err` says why it will not stop
+    /// Asks the daemon to stop this chat's turn, running or still waiting. `Err` says why it will not stop
     /// (nothing, when the daemon predates stopping turns), so the chat stops waiting instead.
     fn ask_daemon_to_stop(
         &mut self,
         client: &ControlClient,
-        session: &str,
+        run: &Running,
     ) -> Result<(), Option<String>> {
-        let path = format!("/v1/turns/{}/cancel", encode_segment(session));
-        match client.post(&path, &json!({})) {
+        let path = format!("/v1/turns/{}/cancel", encode_segment(run.job.session()));
+        match client.post(&path, &json!({ "inbound_key": run.key })) {
             Ok((code, v)) if (200..300).contains(&code) && v["cancelled"] == json!(true) => Ok(()),
             Ok((code, v)) if (200..300).contains(&code) => {
                 let why = v["summary"].as_str().unwrap_or("it found no turn to stop");
@@ -3136,13 +3142,18 @@ fn running_line(active: &[Value], now_ms: u64) -> String {
         .map(|t| {
             let transport = t["transport"].as_str().unwrap_or("?");
             let session = t["session_id"].as_str().unwrap_or("?");
-            match t["started_ms"].as_u64() {
+            let ran = match t["started_ms"].as_u64() {
                 Some(at) => format!(
-                    "{transport} `{session}` for {}",
+                    " for {}",
                     elapsed(Duration::from_millis(now_ms.saturating_sub(at)))
                 ),
-                None => format!("{transport} `{session}`"),
-            }
+                None => String::new(),
+            };
+            let behind = match t["queued_count"].as_u64() {
+                None | Some(0) => String::new(),
+                Some(n) => format!(" ({n} waiting behind it)"),
+            };
+            format!("{transport} `{session}`{ran}{behind}")
         })
         .collect();
     if active.len() > 3 {
@@ -3698,12 +3709,12 @@ should-not-run
         let active = vec![
             turn("cli", "chat", 7_000),
             turn("teams", "conv-1", 0),
-            json!({"transport": "imessage", "session_id": "dm"}),
+            json!({"transport": "imessage", "session_id": "dm", "queued_count": 2}),
             turn("cli", "late", 9_000),
         ];
         assert_eq!(
             running_line(&active, 10_000),
-            "cli `chat` for 3.0s, teams `conv-1` for 10s, imessage `dm`, 1 more"
+            "cli `chat` for 3.0s, teams `conv-1` for 10s, imessage `dm` (2 waiting behind it), 1 more"
         );
     }
 

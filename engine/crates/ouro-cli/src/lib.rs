@@ -554,7 +554,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "cancel",
         aliases: &[],
-        summary: "Stop the turn running in one session at its current step; the daemon and every other turn keep going",
+        summary: "Stop the turn running in one session at its current step, whoever started it; messages waiting there are answered next, and the daemon and every other turn keep going",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -564,7 +564,7 @@ const COMMANDS: &[Command] = &[
             AGENT,
             Flag::str_req(
                 "session",
-                "The session whose turn to stop; `ouro-v2 status` lists the turns running now",
+                "The session whose turn to stop; `ouro-v2 status` lists the turns running now, each with how many messages wait behind it (`queued_count`)",
             ),
         ],
         refusals: &["bundle_unreadable", "turn_not_stopped", "control_api_error"],

@@ -651,12 +651,19 @@ fn the_cancel_endpoint_stops_a_held_turn_promptly_and_says_what_it_did() {
     });
     started.recv_timeout(PATIENCE).unwrap();
     let asked = Instant::now();
+    let running = served.daemon.active_turns(None);
+    let mut said = client.cancel_turn("held").unwrap();
+    let stopped = said["stopped"].take();
+    assert_eq!(stopped["session_id"], "held");
+    assert_eq!(stopped["started_ms"], running[0].started_ms);
     assert_eq!(
-        client.cancel_turn("held").unwrap(),
+        said,
         json!({
             "ok": true,
             "session": "held",
             "cancelled": true,
+            "stopped": null,
+            "waiting": 0,
             "summary": "Stopping the turn in session `held`: it ends at its current step.",
         })
     );
@@ -697,7 +704,7 @@ fn a_turn_waiting_for_its_session_is_stopped_before_it_reaches_the_model() {
     let client = served.server.client();
     let stream = |message: &str| {
         let opened = client
-            .stream_turn(&json!({"session": "busy", "message": message}))
+            .stream_turn(&json!({"session": "busy", "message": message, "inbound_key": message}))
             .unwrap();
         let TurnStream::Events(events) = opened else {
             panic!("a current daemon streams turns: {opened:?}");
@@ -708,21 +715,35 @@ fn a_turn_waiting_for_its_session_is_stopped_before_it_reaches_the_model() {
     started.recv_timeout(PATIENCE).unwrap();
     // Its stream is open, so the daemon has it, waiting behind the first for the session.
     let second = stream("the second job");
+    // Whoever sent it takes it back. The turn ahead of it runs on.
+    let (_, said) = client
+        .post(
+            "/v1/turns/busy/cancel",
+            &json!({"inbound_key": "the second job"}),
+        )
+        .unwrap();
     assert_eq!(
-        client.cancel_turn("busy").unwrap()["summary"],
-        "Stopping the turn in session `busy` at its current step, and the 1 turn waiting behind it."
+        said["summary"],
+        "Your message waiting for session `busy` is taken back. Nothing else there was stopped."
     );
-    for turn in [first, second] {
+    let cancelled = |turn: std::thread::JoinHandle<Vec<TurnStreamEvent>>| {
         let events = turn.join().unwrap();
         let last = events.last().unwrap();
         assert_eq!(last.event, "error", "{events:?}");
         assert_eq!(last.data["error"]["code"], "cancelled", "{events:?}");
-    }
-    // The daemon wakes the agent about the message it dropped, so a turn of the scheduler's own
-    // may be running, and asking the model, by now: nothing else may be.
-    let active = served.daemon.active_turns(None);
-    let woken = |t: &str| t.starts_with("scheduled:");
-    assert!(active.iter().all(|t| woken(&t.session_id)), "{active:?}");
+    };
+    cancelled(second);
+    assert!(!model.saw_the_stop(), "the first is still at work");
+
+    // One that waits while the running turn is stopped is answered.
+    let third = stream("the third job");
+    assert_eq!(
+        client.cancel_turn("busy").unwrap()["summary"],
+        "Stopping the turn in session `busy`: it ends at its current step. The message waiting behind it is kept and answered next."
+    );
+    cancelled(first);
+    let events = third.join().unwrap();
+    assert_eq!(events.last().unwrap().event, "done", "{events:?}");
     let asked = model.asked.lock().unwrap();
     let times = |job: &str| asked.iter().filter(|a| a.contains(job)).count();
     assert_eq!(times("the first job"), 1, "{asked:?}");
@@ -981,8 +1002,17 @@ fn an_older_daemon_gets_each_turn_once_the_old_way_and_ctrl_c_only_stops_waiting
     let asked = |message: &str| json!({"message": message, "lane": "outward", "trust": "family"});
     let mut streamed = asked("hello");
     streamed["session"] = json!("old");
+    let mut posts = older.posts();
+    let mut keys = posts.iter_mut().map(|(_, body)| {
+        let key = body.as_object_mut().unwrap().remove("inbound_key");
+        key.unwrap()
+    });
+    let (stream, resent, next) = (keys.next(), keys.next(), keys.next());
+    drop(keys);
+    assert_eq!(stream, resent, "one message keeps its key");
+    assert_ne!(stream, next);
     assert_eq!(
-        older.posts(),
+        posts,
         [
             ("/v1/turns/stream".to_string(), streamed),
             ("/v1/conversations/old/messages".to_string(), asked("hello")),

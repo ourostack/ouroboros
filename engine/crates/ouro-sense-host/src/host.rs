@@ -33,7 +33,7 @@ use crate::runner::{
     ApprovalDecision, ApprovalPrompt, FrictionNote, Hears, Omission, ReplyTo, ResumeReply,
     TurnReply, TurnRequest, TurnRunner, Unplaced, Wrote, is_already_claimed_approval_reply,
 };
-use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
+use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt, StoppedTurn};
 use crate::transcribe;
 use ouro_arc::{
     ALONE, ApprovalStop, ArcStore, CallMade, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS,
@@ -1031,6 +1031,8 @@ struct Turn {
     talked_over: bool,
     /// It died and is about to wait before its next attempt (see [`Host::waits_after`]).
     waits: bool,
+    /// It was cut off, by a stop or by being talked over, so its step may still run.
+    cut_off: bool,
     /// The person stopped it by its message (see [`Conv::stop`]).
     stopped: bool,
     /// It answers owed messages and a pause holds that answer, so a message that comes now gets a
@@ -1165,6 +1167,7 @@ impl Turn {
             carries_on: false,
             talked_over: false,
             waits: false,
+            cut_off: false,
             stopped: false,
             held: false,
             early: None,
@@ -1537,6 +1540,7 @@ impl Conv {
             ..Unseen::default()
         };
         self.turn.closed = true;
+        self.turn.cut_off = false;
         self.turn.recovery_reads.clear();
         let Some(mailbox) = self.turn.mailbox.take() else {
             return unseen;
@@ -1603,7 +1607,9 @@ impl Conv {
             return (self.turn.goes_on || self.turn.carries_on).then(Unseen::default);
         };
         mailbox.token.cancel();
-        Some(self.close())
+        let unseen = self.close();
+        self.turn.cut_off = true;
+        Some(unseen)
     }
 
     /// Stops the turn that answers the message `key`, and no other: the running one is cancelled
@@ -1629,6 +1635,15 @@ impl Conv {
         }
     }
 
+    /// How many messages the turn was given and hasn't read. They go back to the queue as it ends.
+    fn unread(&self) -> usize {
+        self.turn.mailbox.as_ref().map_or(0, |mailbox| {
+            let steers = mailbox.steers.iter().rev();
+            // unseen: it only counts the newest ones, which the turn has yet to read
+            steers.take(mailbox.token.steering_len()).flatten().count()
+        })
+    }
+
     fn snapshot(&self, now_ms: u64) -> ActiveTurn {
         let t = &self.turn;
         let early = t.early.as_ref().filter(|early| early.asks);
@@ -1646,7 +1661,7 @@ impl Conv {
             recovery_reads: token
                 .filter(|token| !token.is_cancelled())
                 .map_or_else(Vec::new, |_| t.recovery_reads.clone()),
-            queued_count: self.queue.len(),
+            queued_count: self.queue.len() + self.unread(),
             steerable: token.is_some_and(|token| !token.is_cancelled()),
         }
     }
@@ -2923,6 +2938,45 @@ impl Host {
             ))
         });
         turns
+    }
+
+    /// Stops the turn that works in `session_id`, at its current step and with no model asked: the
+    /// one that answers the message `key`, else the one that began first. Its reply is never
+    /// delivered. The messages waiting behind it stay, and are answered next. `None` when no
+    /// conversation works there.
+    pub fn stop_turn(&self, session_id: &str, key: Option<&str>) -> Option<StoppedTurn> {
+        let (stopped, unseen, call) = {
+            let mut convs = lock(&self.inner.convs);
+            let here = convs.running.values_mut();
+            let conv = here
+                .filter(|conv| conv.turn.session_id == session_id)
+                .min_by_key(|conv| {
+                    let asked = key.is_some_and(|key| conv.turn.holds(key));
+                    (!asked, conv.turn.started_ms)
+                })?;
+            let turn = &conv.turn;
+            let more = turn.goes_on || turn.waits || turn.cut_off;
+            let over = turn.closed && turn.mailbox.is_none() && !more;
+            let own = turn.key.clone();
+            let unseen = (!over).then(|| conv.stop(&own).unseen).flatten();
+            let turn = &conv.turn;
+            let call = (!over && turn.transport == "voice")
+                .then(|| (turn.sense_id.clone(), turn.conversation_id.clone()));
+            let stopped = StoppedTurn {
+                turn: conv.snapshot(self.now()),
+                cancelled: !over,
+            };
+            (stopped, unseen, call)
+        };
+        if let Some((sense_id, call_id)) = call {
+            // What it was saying stops too. The call itself goes on.
+            let args = json!({"call_id": call_id});
+            let _ = self.request_action(&sense_id, ActionName::ResponseCancel, args);
+        }
+        if let Some(unseen) = unseen {
+            self.report_unseen(&unseen);
+        }
+        Some(stopped)
     }
 
     /// Whether someone's turn is still getting ready to ask its model, `within_ms` of when the host

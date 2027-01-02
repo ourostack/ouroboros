@@ -27,12 +27,12 @@ use ouro_core::{
 };
 use ouro_mind::LaneName;
 use ouro_sense_host::host::Host;
-use ouro_sense_host::steer::SteerError;
+use ouro_sense_host::steer::{ActiveTurn, SteerError};
 use ouro_sense_sdk::polled::PolledStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
-use turns::{ApiTurn, ApiTurns, TurnHandle};
+use turns::{ApiTurn, ApiTurns, TurnHandle, Which};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -1348,7 +1348,9 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                         obj.insert("sense_socket".into(), json!(sock));
                     }
                     let now_ms = state.daemon.clock().now_ms();
-                    let active = state.daemon.active_turns(state.sense_host.as_ref());
+                    let mut active = state.daemon.active_turns(state.sense_host.as_ref());
+                    count_waiting(state, &mut active);
+                    obj.insert("active_turns".into(), json!(active));
                     obj.insert(
                         "detached_turns".into(),
                         json!(state.turns.detached(&active, now_ms)),
@@ -1462,7 +1464,10 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
         ("POST", ["v1", "turns", session, "cancel"]) => {
             let asked = percent_decode(session);
             let session = state.daemon.canonical_session(&asked).into_owned();
-            HttpResp::json(200, "OK", &cancel_turn(state, &session))
+            // A client that names no turn may send no body.
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let only = body["inbound_key"].as_str();
+            HttpResp::json(200, "OK", &cancel_turn(state, &session, only))
         }
         ("POST", ["v1", "usage"]) => {
             let body = match parse_json_body(&req.body) {
@@ -1821,7 +1826,9 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                 approved,
                 actor_trust: trust,
             };
-            let ran = decide_listed(state, client, &answer, session_override.as_deref(), lane);
+            let key = body.get("inbound_key").and_then(Value::as_str);
+            let session = session_override.as_deref();
+            let ran = decide_listed(state, client, &answer, session, key, lane);
             match ran {
                 Ok(report) => {
                     let payload = report.to_json();
@@ -1932,7 +1939,9 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
                 state.sense_host.as_ref(),
                 &state.lanes,
                 state.default_lane,
-                |answer, session| decide_listed(state, client, answer, session, state.default_lane),
+                |answer, session| {
+                    decide_listed(state, client, answer, session, None, state.default_lane)
+                },
             );
             #[cfg(not(windows))]
             let executed = state.daemon.execute_action_with_lanes(
@@ -2162,16 +2171,19 @@ fn decide_listed(
     client: &Arc<TcpStream>,
     answer: &ApprovalAnswer,
     session_override: Option<&str>,
+    key: Option<&str>,
     lane: LaneName,
 ) -> crate::Result<TurnReport> {
     let session = state
         .daemon
         .resolve_approval_session(answer, session_override)?;
-    let turn = listed(state, &TurnRequest::new(&session, ""), client);
+    let mut req = TurnRequest::new(&session, "");
+    req.inbound_key = key.map(str::to_owned);
+    let turn = listed(state, &req, client);
     let model = turn_model(&turn, state.lanes.executor(lane), None);
     let ran = state
         .daemon
-        .resume_approval(answer, &session, lane, model, |_mailbox| {
+        .resume_approval(answer, &session, key, lane, model, |_mailbox| {
             #[cfg(windows)]
             turn.watch_admission(_mailbox.cancel_token());
         });
@@ -2482,38 +2494,89 @@ fn write_frames(mut stream: &TcpStream, frames: &Receiver<Frame>) -> bool {
     }
 }
 
-/// `POST /v1/turns/{session}/cancel`: stops the turn running in `session` (its canonical id).
-/// That is a Control API turn (streamed or not, even one still waiting for the session) or a
-/// turn the daemon runs itself, such as a habit or an approval's resumed turn; it ends at its
-/// current step. A sense's turn cannot be stopped this way yet. Always answers `ok`, with
-/// `cancelled` saying whether a turn was stopped and `summary` what happened.
-fn cancel_turn(state: &ServerState, session: &str) -> Value {
+/// What a cancel found.
+enum Found {
+    /// The turn that has the session stops. Its entry in `active_turns`, unless it had none yet.
+    Stopped(Option<ActiveTurn>),
+    /// The client took back its own turn, which waited.
+    Withdrawn,
+    /// The turn has its answer and is handing it over.
+    Over,
+    Nothing,
+}
+
+/// `POST /v1/turns/{session}/cancel`: stops the turn running in `session` (its canonical id) at its
+/// current step, whoever started it: the Control API, the daemon itself (a habit, an approval's
+/// resumed turn) or a sense. It stops that one turn. The messages that wait behind it stay, and are
+/// answered next. With `only`, the key a client sent its own turn under, it stops that turn, and
+/// leaves one that somebody else has running.
+///
+/// Always answers `ok`, with `cancelled` saying whether a turn was stopped and `summary` what
+/// happened. When one was, `stopped` is its entry in `active_turns`, to watch it end by, and
+/// `waiting` how many messages wait behind it.
+fn cancel_turn(state: &ServerState, session: &str, only: Option<&str>) -> Value {
     let now = state.daemon.clock().now_ms();
-    // The daemon lists the turns it runs on tokens of its own by session; this module, inside
-    // the crate, reaches the token directly.
-    let own = state
-        .daemon
-        .steering
-        .own()
-        .get(session)
-        .map(|turn| (turn.token.clone(), turn.transport.clone()));
-    // Register the reason before waking a model that can finish on another thread.
-    let (started, waiting) = state.turns.cancel(
-        session,
-        own.as_ref().map(|(_, transport)| transport.as_str()),
-        now,
-    );
-    if let Some((token, _)) = &own {
-        token.cancel();
-    }
-    #[cfg(windows)]
-    if started || waiting > 0 {
-        state.daemon.foreground_exits.wake_cancelled();
-    }
-    let running = started || own.is_some();
-    let cancelled = running || waiting > 0;
+    let holder = state.daemon.steering.holder(session);
     let active = state.daemon.active_turns(state.sense_host.as_ref());
-    let summary = if cancelled {
+    let host = state.daemon.steering.host(state.sense_host.as_ref());
+    let found = match (only, &holder) {
+        (Some(key), holder) if holder.as_ref().and_then(|h| h.key.as_deref()) != Some(key) => {
+            match state.turns.stop(session, Which::Sent(key), now) {
+                true => {
+                    // It may have got the session meanwhile.
+                    let now_has = state.daemon.steering.holder(session);
+                    if let Some(own) = now_has.filter(|now| now.key.as_deref() == Some(key)) {
+                        own.token.cancel();
+                    }
+                    Found::Withdrawn
+                }
+                false => Found::Nothing,
+            }
+        }
+        (_, Some(holder)) => match &holder.own {
+            Some(transport) => {
+                // Register the reason before waking a model that can finish on another thread.
+                if let Some(which) = Which::holding(holder) {
+                    state.turns.stop(session, which, now);
+                }
+                holder.token.cancel();
+                let listed = |turn: &&ActiveTurn| is_own(turn, session, transport);
+                Found::Stopped(active.iter().find(listed).cloned())
+            }
+            None => {
+                let key = holder.key.as_deref();
+                let told = host.as_ref().and_then(|host| host.stop_turn(session, key));
+                // An editor's turn is on a token of its own, which no host knows.
+                holder.token.cancel();
+                match told {
+                    Some(stop) if !stop.cancelled => Found::Over,
+                    told => Found::Stopped(told.map(|stop| stop.turn)),
+                }
+            }
+        },
+        // Nothing has the session: what there is waits for a sign-in, or has just answered.
+        (_, None) => {
+            let chat = active.iter().find(|turn| turn.session_id == session);
+            match (chat, state.turns.first(session)) {
+                (Some(chat), listed) if listed.is_none_or(|at| chat.started_ms <= at) => {
+                    match host.as_ref().and_then(|host| host.stop_turn(session, None)) {
+                        Some(stop) if stop.cancelled => Found::Stopped(Some(stop.turn)),
+                        Some(_) => Found::Over,
+                        None => Found::Nothing,
+                    }
+                }
+                (_, Some(_)) => {
+                    state.turns.stop(session, Which::First, now);
+                    Found::Stopped(None)
+                }
+                (_, None) => Found::Nothing,
+            }
+        }
+    };
+    let cancelled = matches!(found, Found::Stopped(_) | Found::Withdrawn);
+    if cancelled {
+        #[cfg(windows)]
+        state.daemon.foreground_exits.wake_cancelled();
         state.daemon.telemetry_sink().emit(
             TelemetryEvent::new("control_api", "turn_cancelled", Level::Info, now)
                 .attr("session_id", session),
@@ -2521,34 +2584,82 @@ fn cancel_turn(state: &ServerState, session: &str) -> Value {
         state
             .events
             .publish("turn_cancelled", json!({"session": session}), now);
-        let turns = if waiting == 1 { "turn" } else { "turns" };
-        match (running, waiting) {
-            (true, 0) => {
-                format!("Stopping the turn in session `{session}`: it ends at its current step.")
-            }
-            (true, n) => format!(
-                "Stopping the turn in session `{session}` at its current step, and the {n} {turns} waiting behind it."
-            ),
-            (false, n) => format!("Stopping the {n} {turns} waiting for session `{session}`."),
+    }
+    let mut answer = json!({"ok": true, "session": session, "cancelled": cancelled});
+    let summary = match found {
+        Found::Stopped(turn) => {
+            let chats = host.map_or_else(Vec::new, |host| host.active_turns_snapshot());
+            let chats = chats.iter().filter(|chat| chat.session_id == session);
+            let of_chats: usize = chats
+                .map(|chat| {
+                    let stopped = turn.as_ref().is_some_and(|turn| same_turn(turn, chat));
+                    usize::from(!stopped) + chat.queued_count
+                })
+                .sum();
+            let waiting = of_chats + state.turns.waiting(session, holder.as_ref());
+            answer["stopped"] = json!(turn);
+            answer["waiting"] = json!(waiting);
+            let kept = match waiting {
+                0 => String::new(),
+                1 => " The message waiting behind it is kept and answered next.".into(),
+                n => format!(" The {n} messages waiting behind it are kept and answered next."),
+            };
+            format!("Stopping the turn in session `{session}`: it ends at its current step.{kept}")
         }
-    } else if let Some(turn) = active.iter().find(|t| t.session_id == session) {
-        format!(
-            "The turn in session `{session}` runs in the `{}` sense, which the Control API \
-             cannot stop yet; POST /v1/turns/{{session}}/steer can still guide it.",
-            turn.transport
-        )
-    } else {
-        let others: Vec<String> = active
-            .iter()
-            .map(|t| format!("`{}`", t.session_id))
-            .collect();
-        let running = match others.is_empty() {
-            true => String::new(),
-            false => format!(" Turns are running in {}.", others.join(", ")),
-        };
-        format!("No turn is running in session `{session}`, so there was nothing to stop.{running}")
+        Found::Withdrawn => format!(
+            "Your message waiting for session `{session}` is taken back. Nothing else there was stopped."
+        ),
+        Found::Over => {
+            answer["finished"] = json!(true);
+            format!(
+                "The turn in session `{session}` has finished and is handing over its answer, so there was nothing to stop."
+            )
+        }
+        Found::Nothing if only.is_some() && holder.is_some() => format!(
+            "Your turn in session `{session}` isn't running, so there was nothing to stop. Another turn runs there."
+        ),
+        Found::Nothing => {
+            let others: Vec<String> = active
+                .iter()
+                .map(|t| format!("`{}`", t.session_id))
+                .collect();
+            let running = match others.is_empty() {
+                true => String::new(),
+                false => format!(" Turns are running in {}.", others.join(", ")),
+            };
+            format!(
+                "No turn is running in session `{session}`, so there was nothing to stop.{running}"
+            )
+        }
     };
-    json!({"ok": true, "session": session, "cancelled": cancelled, "summary": summary})
+    answer["summary"] = json!(summary);
+    answer
+}
+
+/// Whether `turn` is the entry of the turn the daemon runs itself in `session`.
+fn is_own(turn: &ActiveTurn, session: &str, transport: &str) -> bool {
+    turn.session_id == session && turn.conversation_id == session && turn.transport == transport
+}
+
+fn same_turn(a: &ActiveTurn, b: &ActiveTurn) -> bool {
+    (a.started_ms, &a.transport, &a.conversation_id)
+        == (b.started_ms, &b.transport, &b.conversation_id)
+}
+
+/// Adds the Control API's waiting messages to the count of the turn that each waits behind.
+fn count_waiting(state: &ServerState, active: &mut [ActiveTurn]) {
+    let sessions: BTreeSet<String> = active.iter().map(|t| t.session_id.clone()).collect();
+    for session in sessions {
+        let holder = state.daemon.steering.holder(&session);
+        let waiting = state.turns.waiting(&session, holder.as_ref());
+        let own = holder.as_ref().and_then(|holder| holder.own.as_deref());
+        let runs = own
+            .and_then(|by| active.iter().position(|t| is_own(t, &session, by)))
+            .or_else(|| active.iter().position(|t| t.session_id == session));
+        if let Some(at) = runs {
+            active[at].queued_count += waiting;
+        }
+    }
 }
 
 /// Where a streamed turn's tool calls are told: only calls from the thread the turn runs on,
@@ -3185,9 +3296,9 @@ impl ControlClient {
         }
     }
 
-    /// Stops the turn running in `session` (`POST /v1/turns/{session}/cancel`): a turn the
-    /// Control API runs, or one the daemon runs itself, ends at its current step. The answer's
-    /// `cancelled` says whether one was running; `summary` says what happened.
+    /// Stops the turn running in `session` (`POST /v1/turns/{session}/cancel`), whoever started it:
+    /// it ends at its current step, and the messages waiting behind it are answered next. The
+    /// answer's `cancelled` says whether one was running; `summary` says what happened.
     pub fn cancel_turn(&self, session: &str) -> std::result::Result<Value, String> {
         expect_200(self.post(
             &format!("/v1/turns/{}/cancel", percent_encode_segment(session)),
@@ -4556,9 +4667,9 @@ mod tests {
         let request = ModelRequest::new("outward", "synthetic-1", Vec::new());
         let made = CancelToken::new();
         assert!(model.complete(&request, &made).is_ok());
-        assert_eq!(turns.cancel("elsewhere", None, T0), (false, 0));
+        assert!(!turns.stop("elsewhere", Which::First, T0));
         assert!(!made.is_cancelled());
-        assert_eq!(turns.cancel("desk", None, T0), (true, 0));
+        assert!(turns.stop("desk", Which::First, T0));
         assert!(made.is_cancelled(), "the call it made is cancelled");
         let next = CancelToken::new();
         assert!(matches!(
@@ -4566,12 +4677,8 @@ mod tests {
             Err(ModelError::Cancelled)
         ));
         assert!(next.is_cancelled(), "and the next is refused");
-        let queued = turns.register("desk", None, None, None, T0);
-        assert_eq!(
-            turns.cancel("desk", None, T0),
-            (true, 1),
-            "and the one waiting"
-        );
+        let queued = turns.register("desk", Some("q".into()), None, None, T0);
+        assert!(turns.stop("desk", Which::Sent("q"), T0));
         let dir = tempfile::tempdir().unwrap();
         let (_root, _clock, daemon, _server) = serve(dir.path());
         turn.ended(&daemon, false);
@@ -4580,9 +4687,8 @@ mod tests {
             model.complete(&request, &CancelToken::new()).is_err(),
             "a sub-agent that outlives the turn is refused too"
         );
-        assert_eq!(
-            turns.cancel("desk", None, T0),
-            (false, 0),
+        assert!(
+            !turns.stop("desk", Which::First, T0),
             "finished turns are off the list"
         );
         assert_eq!(
@@ -5334,33 +5440,80 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_still_waiting_for_its_session_is_stopped_on_its_own() {
+    fn a_client_takes_back_its_own_turn_while_it_waits_and_nobody_is_told() {
         let dir = tempfile::tempdir().unwrap();
         let (model, _clock, daemon, server, _client) = stalled(dir.path());
         let lock = daemon.session_lock("queue");
         let held = super::lock(&lock);
         let api = server.client();
-        let waiting =
-            std::thread::spawn(move || api.post_message("queue", &json!({"message": "later"})));
+        let waiting = std::thread::spawn(move || {
+            let body = json!({"message": "later", "inbound_key": "mine"});
+            api.post_message("queue", &body)
+        });
         until("the waiting turn", || {
             server.state.turns.steps("queue") == Some(0)
         });
+        let body = json!({"inbound_key": "mine"});
+        let (_, said) = server
+            .client()
+            .post("/v1/turns/queue/cancel", &body)
+            .unwrap();
         assert_eq!(
-            server.client().cancel_turn("queue").unwrap()["summary"],
-            "Stopping the 1 turn waiting for session `queue`."
+            said["summary"],
+            "Your message waiting for session `queue` is taken back. Nothing else there was stopped."
         );
-        drop(held);
         assert!(waiting.join().unwrap().is_err(), "it never ran");
-        let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
-        assert_eq!(tasks.len(), 1, "the agent hears once: {tasks:?}");
-        let told = &tasks[0].prompt;
-        assert!(told.starts_with("A message from cli waiting for session `queue` was dropped"));
-        assert!(
-            told.contains("`cli:queue:"),
-            "it names the journal entry: {told}"
-        );
+        drop(held);
+        let arc = daemon.arc_store().unwrap();
+        assert!(arc.list_scheduled_tasks().unwrap().is_empty());
+        let ended = arc.turn_attempt("mine").unwrap().unwrap();
+        let why = Some(crate::imessage_health::STOPPED_ON_REQUEST);
+        assert_eq!(ended.last_error.as_deref(), why);
         // As above: shutting down waits for the task that tells the agent.
         model.go.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_client_takes_back_its_yes_while_it_waits_and_the_tool_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("keeper.ouro");
+        write_bundle(&root);
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tool = crate::approval_durability_tests::DeployOnceTool(Arc::clone(&runs));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_tools(Box::new(tool)));
+        let model = Arc::new(SyntheticModel);
+        let config = ControlConfig {
+            write_descriptor: false,
+            ..ControlConfig::default()
+        };
+        let server = ControlServer::start(Arc::clone(&daemon), model, None, config).unwrap();
+        let client = server.client();
+        let asks = json!({"message": "/tool deploy {}", "trust": "family"});
+        let asked = client.post_message("desk", &asks).unwrap();
+        let wanted = &asked["approval"];
+        let id = wanted["checkpoint_id"].as_str().unwrap().to_string();
+        let yes = json!({"digest": wanted["digest"], "approved": true, "trust": "family",
+            "session": "desk", "inbound_key": "yes-1"});
+
+        let lock = daemon.session_lock("desk");
+        let held = super::lock(&lock);
+        let waiting = std::thread::spawn(move || client.decide_approval(&id, &yes));
+        until("the waiting yes", || {
+            server.state.turns.steps("desk") == Some(0)
+        });
+        let mine = json!({"inbound_key": "yes-1"});
+        let cancel = "/v1/turns/desk/cancel";
+        let (_, said) = server.client().post(cancel, &mine).unwrap();
+        assert_eq!(said["cancelled"], true, "{said}");
+        assert!(waiting.join().unwrap().is_err());
+        drop(held);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        let store = daemon.arc_store().unwrap();
+        assert_eq!(
+            store.list_approvals(None).unwrap().len(),
+            1,
+            "it can still be given"
+        );
     }
 
     /// On 2026-12-27 a watch took the queued one for a turn that had stalled.
@@ -5452,17 +5605,22 @@ mod tests {
     }
 
     #[test]
-    fn a_running_turn_with_no_step_yet_is_not_told_as_a_dropped_message() {
+    fn only_the_turn_that_holds_the_session_is_stopped() {
         let dir = tempfile::tempdir().unwrap();
         let (_model, _clock, _daemon, server, _client) = stalled(dir.path());
         let turns = &server.state.turns;
         let _running = turns.register("s", Some("a".into()), Some("mcp"), None, 0);
         let _approval = turns.register("s", None, None, None, 0);
         let _waiting = turns.register("s", Some("b".into()), Some("mcp"), None, 0);
-        assert_eq!(turns.cancel("s", Some("mcp"), 1), (true, 2));
-        let told = turns.notes();
-        assert_eq!(told.len(), 1, "{told:?}");
-        assert!(told[0].contains("under `b`"), "{told:?}");
+        let holder = crate::proprioception::steering::Holder {
+            key: Some("b".into()),
+            token: CancelToken::new(),
+            own: Some("mcp".into()),
+        };
+        assert_eq!(turns.waiting("s", Some(&holder)), 2);
+        assert!(turns.stop("s", Which::holding(&holder).unwrap(), 1));
+        assert_eq!(turns.waiting("s", None), 2, "the two others wait on");
+        assert!(!turns.stop("s", Which::Sent("c"), 1));
     }
 
     /// Records the latest user message each model call sees, then answers as `SyntheticModel`.

@@ -3,8 +3,8 @@
 //! [`crate::Daemon::steer_turn`] and the `steer_session` tool reach either through [`Steering`],
 //! so one session can tap another's running turn on the shoulder.
 
-use crate::OwnTurn;
 use crate::nerves::surface_usage::LedgerSink;
+use crate::{OwnTurn, TurnMailbox};
 use ouro_arc::Moment;
 use ouro_core::exec::{CancelToken, Progress, WeakTurn};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink, Turn};
@@ -18,6 +18,9 @@ type TurnTools = (WeakTurn, Vec<String>);
 pub struct Steering {
     /// The turns running on tokens the daemon made, by canonical session.
     own: Mutex<HashMap<String, OwnTurn>>,
+    /// The turn that holds each session's lock, so that a stop reaches that one and none waiting
+    /// for the lock.
+    holders: Mutex<HashMap<String, Holder>>,
     sense_host: Arc<Mutex<Option<Host>>>,
     sink: Arc<LedgerSink>,
     /// What each session has read of the others, whole and as the gist. Kept in memory: after a
@@ -30,6 +33,35 @@ pub struct Steering {
     /// The message each live turn answers, by [`Turn::id`]: a look runs on a token of its own, and
     /// only its thread says which turn it is for.
     asked: Mutex<HashMap<i64, (WeakTurn, String)>>,
+}
+
+/// The turn that holds a session's lock.
+#[derive(Clone)]
+pub(crate) struct Holder {
+    /// The `inbound_key` it was asked with.
+    pub(crate) key: Option<String>,
+    pub(crate) token: CancelToken,
+    /// How it arrived, when the daemon runs it itself. `None` for one on its caller's token, such
+    /// as a sense's.
+    pub(crate) own: Option<String>,
+}
+
+/// Keeps a [`Holder`] listed while its turn has the session's lock.
+pub(crate) struct Held<'s> {
+    steering: &'s Steering,
+    session: String,
+    token: CancelToken,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let mut holders = self.steering.holders();
+        // A turn left behind may end after another took the session.
+        let mine = |holder: &Holder| holder.token.weak_turn().matches(&self.token);
+        if holders.get(&self.session).is_some_and(mine) {
+            holders.remove(&self.session);
+        }
+    }
 }
 
 /// Journal keys, and when each happened.
@@ -47,6 +79,7 @@ impl Steering {
     pub(crate) fn new(sense_host: Arc<Mutex<Option<Host>>>, sink: Arc<LedgerSink>) -> Self {
         Self {
             own: Mutex::new(HashMap::new()),
+            holders: Mutex::new(HashMap::new()),
             sense_host,
             sink,
             read: Mutex::new(HashMap::new()),
@@ -161,6 +194,34 @@ impl Steering {
         self.own.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Lists the turn on `mailbox`, which has just taken `session`'s lock.
+    pub(crate) fn hold(&self, session: &str, key: Option<&str>, mailbox: &TurnMailbox) -> Held<'_> {
+        let token = mailbox.cancel_token().clone();
+        let own = match mailbox {
+            TurnMailbox::Own { transport, .. } => Some(transport.clone()),
+            TurnMailbox::Caller(_) => None,
+        };
+        let holder = Holder {
+            key: key.map(str::to_owned),
+            token: token.clone(),
+            own,
+        };
+        self.holders().insert(session.to_string(), holder);
+        Held {
+            steering: self,
+            session: session.to_string(),
+            token,
+        }
+    }
+
+    pub(crate) fn holder(&self, session: &str) -> Option<Holder> {
+        self.holders().get(session).cloned()
+    }
+
+    fn holders(&self) -> MutexGuard<'_, HashMap<String, Holder>> {
+        self.holders.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// How far each turn the daemon runs itself is, by session.
     pub(crate) fn progress(&self) -> HashMap<String, Progress> {
         let own = self.own();
@@ -169,7 +230,7 @@ impl Steering {
             .collect()
     }
 
-    fn host(&self, given: Option<&Host>) -> Option<Host> {
+    pub(crate) fn host(&self, given: Option<&Host>) -> Option<Host> {
         given.cloned().or_else(|| {
             self.sense_host
                 .lock()
@@ -185,19 +246,27 @@ impl Steering {
             .host(sense_host)
             .map(|h| h.active_turns_snapshot())
             .unwrap_or_default();
-        turns.extend(self.own().iter().map(|(session, turn)| ActiveTurn {
-            transport: turn.transport.clone(),
-            conversation_id: session.clone(),
-            session_id: session.clone(),
-            attempt: turn.attempt,
-            started_ms: turn.started_ms,
-            still_ms: turn.token.still().as_millis() as u64,
-            since_progress_ms: turn.token.since_beat().as_millis() as u64,
-            waits: turn.token.waits(),
-            recovery_reads: Vec::new(),
-            queued_count: 0,
-            steerable: !turn.token.is_cancelled(),
-        }));
+        // A chat whose session the daemon's own turn has waits behind it, with its queue.
+        let behind = |session: &str| {
+            let chats = turns.iter().filter(|turn| turn.session_id == session);
+            chats.map(|turn| 1 + turn.queued_count).sum()
+        };
+        let own: Vec<ActiveTurn> = (self.own().iter())
+            .map(|(session, turn)| ActiveTurn {
+                transport: turn.transport.clone(),
+                conversation_id: session.clone(),
+                session_id: session.clone(),
+                attempt: turn.attempt,
+                started_ms: turn.started_ms,
+                still_ms: turn.token.still().as_millis() as u64,
+                since_progress_ms: turn.token.since_beat().as_millis() as u64,
+                waits: turn.token.waits(),
+                recovery_reads: Vec::new(),
+                queued_count: behind(session),
+                steerable: !turn.token.is_cancelled(),
+            })
+            .collect();
+        turns.extend(own);
         turns.sort_by(|a, b| {
             (a.started_ms, &a.transport, &a.session_id).cmp(&(
                 b.started_ms,

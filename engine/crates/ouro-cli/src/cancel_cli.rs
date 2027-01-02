@@ -4,7 +4,7 @@ use crate::ax::{AxRef, OutcomeBuilder, OutcomeState, Postcondition};
 use crate::backup_cli::reply;
 use crate::{ExecResult, Parsed, TOOL_NAME, daemon_for, failure, flag, next_step};
 use ouro_daemon::{ControlClient, Daemon};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 /// How long a stopped turn is watched: most end at once, one in a tool call when that answers.
@@ -33,9 +33,12 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
     let session = answer["session"].as_str().unwrap_or(session);
     let summary = answer["summary"].as_str().unwrap_or_default().to_string();
     if answer["cancelled"] != json!(true) {
-        return match running(&client, session) {
+        if answer["finished"] == json!(true) {
+            return done(session, summary, false);
+        }
+        return match running(&client, session, &Value::Null) {
             Ok(false) => done(session, summary, false),
-            // A sense's turn is running, and this cannot stop it.
+            // A sense's turn is running, and an older daemon cannot stop it.
             Ok(true) => {
                 let fix = "write in that chat to steer it, or let it finish".to_string();
                 failed("turn_not_stopped", summary, fix)
@@ -44,10 +47,11 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
         };
     }
     let give_up = Instant::now() + WATCH;
-    let mut still = running(&client, session);
+    let stopped = &answer["stopped"];
+    let mut still = running(&client, session, stopped);
     while still == Ok(true) && Instant::now() < give_up {
         std::thread::sleep(Duration::from_millis(50));
-        still = running(&client, session);
+        still = running(&client, session, stopped);
     }
     // Unknown is not ended.
     if still != Ok(false) {
@@ -59,20 +63,37 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
             outcome: Box::new(out),
         };
     }
+    let kept = match answer["waiting"].as_u64() {
+        None | Some(0) => String::new(),
+        Some(1) => " The message waiting behind it is answered next.".into(),
+        Some(n) => format!(" The {n} messages waiting behind it are answered next."),
+    };
     let summary = format!(
-        "Stopped the turn in session `{session}`. The daemon is still running, and the steps the turn finished are saved."
+        "Stopped the turn in session `{session}`. The daemon is still running, and the steps the turn finished are saved.{kept}"
     );
-    done(session, summary, true)
+    let mut out = outcome(session, &summary, true, true);
+    if let (Some(data), Some(n)) = (&mut out.data, answer["waiting"].as_u64()) {
+        data["waiting"] = json!(n);
+    }
+    ExecResult::Outcome {
+        outcome: Box::new(out),
+        text: summary,
+    }
 }
 
-/// Whether a turn runs in `session` now. One queued behind it takes its place, so this may stay
-/// true after the turn that was stopped has ended.
-fn running(client: &ControlClient, session: &str) -> Result<bool, String> {
+/// Whether the turn `stopped` runs in `session` now: one queued behind it may have its place. An
+/// older daemon doesn't say which it stopped, so there any turn counts.
+fn running(client: &ControlClient, session: &str, stopped: &Value) -> Result<bool, String> {
     let status = client.status()?;
     let turns = status["active_turns"]
         .as_array()
         .ok_or("the daemon's reply doesn't list its running turns")?;
-    Ok(turns.iter().any(|t| t["session_id"] == session))
+    let it = |t: &Value| {
+        ["transport", "conversation_id", "started_ms"]
+            .iter()
+            .all(|name| stopped.is_null() || t[name] == stopped[name])
+    };
+    Ok(turns.iter().any(|t| t["session_id"] == session && it(t)))
 }
 
 fn failed(code: &str, problem: String, fix: String) -> ExecResult {

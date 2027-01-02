@@ -1439,7 +1439,12 @@ fn detached_line(turn: &Value) -> Line {
     } else {
         (
             format!(
-                "{runs}. Stop it with `ouro-v2 cancel --agent {agent} --session {}`",
+                "{runs}. Stop {} with `ouro-v2 cancel --agent {agent} --session {}`",
+                if turn["state"] == "queued" {
+                    "the running one"
+                } else {
+                    "it"
+                },
                 shell_word(&session)
             ),
             None,
@@ -5686,6 +5691,7 @@ for line in sys.stdin:
             "{}",
             queued.says
         );
+        assert!(queued.says.contains("Stop the running one with `ouro-v2"));
         waits["state"] = json!("waiting");
         let waiting = line(&json!({"detached_turns": [waits]}));
         assert!(waiting.ok);

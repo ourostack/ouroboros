@@ -102,7 +102,7 @@ fn cancel_stops_one_turn_and_leaves_the_daemon_running() {
     assert_eq!(out.exit, 0);
     assert_eq!(
         v["data"],
-        json!({"session": "cli", "cancelled": true, "ended": true})
+        json!({"session": "cli", "cancelled": true, "ended": true, "waiting": 0})
     );
     assert_eq!(v["postcondition"]["holds"], true);
     assert!(turn.join().unwrap().is_err(), "the waiting client hears it");
@@ -170,6 +170,43 @@ fn stand_in(root: &Path, answer: (u16, Value), status: (u16, Value)) {
             .unwrap();
         }
     });
+}
+
+#[test]
+fn the_turn_that_takes_the_stopped_ones_place_is_not_mistaken_for_it() {
+    let turn = |started: u64| json!({"session_id": "cli", "transport": "a2a", "conversation_id": "c", "started_ms": started});
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let answer = json!({"ok": true, "session": "cli", "cancelled": true, "stopped": turn(1),
+        "waiting": 1, "summary": "Stopping"});
+    stand_in(
+        &root,
+        (200, answer),
+        (200, json!({"active_turns": [turn(2)]})),
+    );
+    let (out, v) = cancel(&root, "cli");
+    assert_eq!(out.exit, 0);
+    assert_eq!(
+        v["summary"],
+        "Stopped the turn in session `cli`. The daemon is still running, and the steps the turn finished are saved. The message waiting behind it is answered next."
+    );
+    assert_eq!(v["data"]["waiting"], 1);
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let over = json!({"ok": true, "session": "cli", "cancelled": false, "finished": true,
+        "summary": "The turn has finished"});
+    stand_in(
+        &root,
+        (200, over),
+        (200, json!({"active_turns": [turn(1)]})),
+    );
+    let (out, v) = cancel(&root, "cli");
+    assert_eq!(
+        out.exit, 0,
+        "a turn handing over its answer is no failure: {v}"
+    );
+    assert_eq!(v["data"]["cancelled"], false);
 }
 
 const NOT_FOUND: &str =

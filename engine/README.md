@@ -281,7 +281,7 @@ ouro-v2 sessions --agent <agent> --show <session-id>
 ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --message "status check" --json   # one real turn on the live model, kept in the agent's record
 ouro-v2 time-turns --count 100 --json   # time the engine on a throwaway agent; no real agent, no paid model
 ouro-v2 restart --agent <agent> --json   # restart the daemon, and each sense whose code or settings changed
-ouro-v2 cancel --agent <agent> --session <session> --json   # stop one running turn
+ouro-v2 cancel --agent <agent> --session <session> --json   # stop one running turn, whoever started it
 ouro-v2 flight XY123 2027-03-04 --agent <agent>   # where a flight stands, and the call that watches it
 ouro-v2 models --agent <agent> --json   # models the agent's credential can use, and which are newer than its lanes
 ouro-v2 models --agent <agent> --test --json   # ask each model the lanes have, live, and say how to fix one that doesn't answer
