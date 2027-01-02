@@ -3368,7 +3368,7 @@ fn a_stuck_reply_ending_after_a_newer_reply_started_leaves_job_news_in_the_newer
         let _ = older.join().unwrap();
         let result = newer.join().unwrap().unwrap();
         assert!(
-            result.reply.contains("The newer reply handled its job."),
+            result.text.contains("The newer reply handled its job."),
             "{result:?}"
         );
     });
