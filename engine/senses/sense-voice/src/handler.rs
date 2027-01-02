@@ -12,7 +12,9 @@ use crate::capabilities_of;
 use crate::dial::{Dialer, OUTCOME_WAIT, PlacedCall};
 use crate::opening::{Called, Due, LIMIT, Opening};
 use crate::outbox::{HOST_WAIT, Outbox};
-use crate::talk::{Act, THEM, Talk, WRITTEN, is_own, own_id, strings};
+use crate::talk::{
+    Act, THEM, Talk, WHO_ANSWERED, WRITTEN, is_own, is_recording, own_id, strings, who_answered,
+};
 use crate::twilio::{ROUTE_PROBE_FIELD, compute_twilio_signature, their_words, voice_says};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
@@ -455,7 +457,9 @@ impl VoiceHandler {
                 self.they_talk(call_id, item, audio_start_ms);
             }
             "input_audio_buffer.speech_stopped" => {
-                self.on_caller_stopped(call_id);
+                if self.stopped(call_id, true) {
+                    let _ = self.control.tell_model(call_id, who_answered(item));
+                }
                 self.talk(call_id, |talk| talk.they_stop(now));
             }
             "conversation.item.input_audio_transcription.completed" => {
@@ -469,6 +473,9 @@ impl VoiceHandler {
                 self.talk(call_id, |talk| talk.written(item, None));
                 self.words_queued(call_id, item);
             }
+            "response.done" if event["response"]["metadata"][WHO_ANSWERED].is_string() => {
+                self.looked(call_id, &event["response"], now);
+            }
             kind => {
                 // Before its mark can come back.
                 if kind == "response.output_audio.delta" {
@@ -480,6 +487,27 @@ impl VoiceHandler {
             }
         }
         true
+    }
+
+    /// The model has looked at who answered. Nobody hears an opening said to a recording, so it
+    /// isn't said, and the model goes on from there by itself.
+    fn looked(&self, call_id: &str, response: &Value, now: Instant) {
+        let item = response["metadata"][WHO_ANSWERED].as_str();
+        let recording = is_recording(response);
+        let unsaid = lock(&self.calls).get_mut(call_id).is_some_and(|call| {
+            call.opening
+                .take_if(|o| o.looked(item.unwrap_or_default(), recording))
+                .is_some()
+        });
+        if unsaid {
+            self.talk(call_id, |talk| talk.meets_recording(now));
+        }
+        self.telemetry.emit(
+            TelemetryEvent::new("sense_voice", "who_answered", Level::Info, now_ms())
+                .attr("call_id", call_id)
+                .attr("recording", recording)
+                .attr("opening_unsaid", unsaid),
+        );
     }
 
     /// The model's own reply `id` makes a sound, `waited` after they last said anything.
@@ -534,8 +562,19 @@ impl VoiceHandler {
                 Act::Tell(frame) => {
                     let _ = self.control.tell_model(call_id, frame);
                 }
-                Act::Press(keys) => {
-                    let _ = self.control.send_dtmf(call_id, &keys);
+                Act::Press { call, keys } => {
+                    let sent = self.control.send_dtmf(call_id, &keys);
+                    let why = sent.as_ref().err().map(|e| e.message.as_str());
+                    // Not which ones: they can be a PIN.
+                    self.telemetry.emit(
+                        TelemetryEvent::new("sense_voice", "own_keys", Level::Info, now_ms())
+                            .attr("call_id", call_id)
+                            .attr("count", keys.len() as u64)
+                            .attr("sent", why.is_none()),
+                    );
+                    self.talk(call_id, |talk| {
+                        talk.keys_sent(call.as_deref(), &keys, why, Instant::now())
+                    });
                 }
                 // It waits until they've heard the goodbye, and the line's audio can't.
                 Act::HangUp => {
@@ -1254,11 +1293,14 @@ impl VoiceHandler {
 
     /// The model heard the caller stop talking.
     pub(crate) fn on_caller_stopped(&self, call_id: &str) {
-        if let Some(call) = lock(&self.calls).get_mut(call_id)
-            && let Some(opening) = &mut call.opening
-        {
-            opening.stops();
-        }
+        self.stopped(call_id, false);
+    }
+
+    /// The same. Returns whether the model, if it `can`, is to say who answered.
+    fn stopped(&self, call_id: &str, can: bool) -> bool {
+        let mut calls = lock(&self.calls);
+        let opening = calls.get_mut(call_id).and_then(|c| c.opening.as_mut());
+        opening.is_some_and(|opening| opening.stops(can))
     }
 
     pub fn caller_external_id(&self, call_id: &str) -> Option<String> {
@@ -1399,7 +1441,7 @@ impl VoiceHandler {
         call.unsent.clear();
         // The next session never says that they stopped.
         if let Some(opening) = &mut call.opening {
-            opening.stops();
+            opening.stops(false);
         }
         let link = call.link.state();
         drop(calls);

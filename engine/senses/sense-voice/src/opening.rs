@@ -14,6 +14,14 @@ pub(crate) const HELLO_WAIT: Duration = Duration::from_millis(1_500);
 /// second the model takes to hear that they stopped. It lets a greeting have a pause in it. Chosen
 /// by the agent on issue 5606 on 2026-12-31; a guess, to be heard on real calls.
 pub(crate) const PAUSE: Duration = Duration::from_millis(300);
+/// How long the opening can wait, once they've stopped, to hear whether a recording answered.
+/// Chosen by the agent on issue 6576 on 2027-01-02; fairly sure: on 105 trials the model said so
+/// within 0.9 s of it 104 times, and a person who waits longer wonders whether anyone is there.
+pub(crate) const LOOK_WAIT: Duration = Duration::from_secs(1);
+/// First words that end sooner than this are a person's "Hello?", and answered without that wait. It
+/// includes the half second the model takes to hear that they stopped. Chosen by the agent on issue
+/// 6576 on 2027-01-02; fairly sure: a recording's first sentence lasts longer.
+const A_HELLO: Duration = Duration::from_millis(1_500);
 /// How long they can say nothing after the opening before the agent is told. Chosen by the agent on
 /// issue 5606 on 2026-12-31; a guess.
 pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(6);
@@ -74,6 +82,10 @@ pub(crate) struct Opening {
     quiet_since: Instant,
     /// What they're saying now, as the model's item.
     talking: Option<String>,
+    /// When they began to say it.
+    began: Instant,
+    /// The item whose sound the model is asked about: see [`Self::stops`].
+    looking: Option<String>,
     /// What they began to say before the opening. It can be written down after it has started.
     hello: Vec<String>,
     /// The message that says the call connected, held until there is an answer to go with it.
@@ -92,6 +104,8 @@ impl Opening {
             state: State::Waiting(None),
             quiet_since: Instant::now(),
             talking: None,
+            began: Instant::now(),
+            looking: None,
             hello: vec![],
             connected: None,
             before: vec![],
@@ -131,6 +145,7 @@ impl Opening {
     /// meanwhile is their answer.
     pub fn talks(&mut self, item: &str) -> bool {
         self.talking = Some(item.into());
+        self.began = Instant::now();
         if let State::Waiting(due) = &mut self.state {
             *due = None;
             self.hello.push(item.into());
@@ -138,14 +153,33 @@ impl Opening {
         matches!(self.state, State::Playing(_))
     }
 
-    pub fn stops(&mut self) {
-        self.talking = None;
+    /// They stopped talking. Returns whether to ask the model if it was a recording, when it `can`
+    /// say: the opening then waits for [`Self::looked`].
+    pub fn stops(&mut self, can: bool) -> bool {
+        let item = self.talking.take();
         self.quiet_since = Instant::now();
+        let long = self.hello.len() > 1 || self.began.elapsed() > A_HELLO;
         if let State::Waiting(due) = &mut self.state
             && self.connected.is_some()
         {
+            self.looking = item.filter(|_| can && self.called.is_some() && long);
+            let wait = self.looking.as_ref().map_or(PAUSE, |_| LOOK_WAIT);
+            *due = Some(self.quiet_since + wait);
+            return self.looking.is_some();
+        }
+        false
+    }
+
+    /// The model has said whether `item` was a `recording`. Returns whether the opening is to stay
+    /// unsaid, because nobody is there to hear it.
+    pub fn looked(&mut self, item: &str, recording: bool) -> bool {
+        let State::Waiting(due) = &mut self.state else {
+            return false;
+        };
+        if self.looking.as_deref() == Some(item) && self.talking.is_none() {
             *due = Some(self.quiet_since + PAUSE);
         }
+        recording
     }
 
     /// Whether they began to say `item` before the opening, which answers it.
@@ -281,6 +315,31 @@ impl Opening {
 mod tests {
     use super::*;
     use crate::handler::is_opening;
+
+    #[test]
+    fn a_person_waits_no_longer_than_it_takes_to_hear_that_they_are_one() {
+        let sam = Called {
+            to: "Sam".into(),
+            purpose: None,
+        };
+        let mut opening = Opening::new("Hi!".into(), Some(sam));
+        let connected = serde_json::json!({"idempotency_key": "k", "transport": "voice", "sent_at": 0,
+            "conversation_id": "c", "sender_external_id": "+15550142", "content_blocks": []});
+        opening.hold(serde_json::from_value(connected).unwrap());
+        // The second thing they say is asked about however short it is.
+        opening.talks("a");
+        opening.talks("b");
+        assert!(opening.stops(true));
+        let due = |opening: &Opening| match opening.state {
+            State::Waiting(Some(at)) => at - opening.quiet_since,
+            _ => panic!("it isn't waiting"),
+        };
+        assert_eq!(due(&opening), LOOK_WAIT);
+        assert!(!opening.looked("a", false));
+        assert_eq!(due(&opening), LOOK_WAIT);
+        assert!(!opening.looked("b", false));
+        assert_eq!(due(&opening), PAUSE);
+    }
 
     #[test]
     fn a_call_is_answered_with_the_agents_name() {

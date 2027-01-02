@@ -4112,6 +4112,59 @@ fn after_the_opening_the_model_answers_by_itself() {
     sense.stop();
 }
 
+impl FakeCloud {
+    /// They say `item` for longer than anyone says hello, and the model says `who` that was.
+    fn is_heard_as(&self, item: &str, who: &str) {
+        self.starts_talking(item);
+        // A sentence, where "Hello?" is over by then.
+        std::thread::sleep(Duration::from_millis(1_600));
+        self.stops_talking(item);
+        assert!(wait_until(WAIT, || !self
+            .frames_of("response.create")
+            .is_empty()));
+        let asked = self.frames_of("response.create").remove(0);
+        assert_eq!(asked["response"]["conversation"], "none");
+        let metadata = asked["response"]["metadata"].clone();
+        for kind in ["response.created", "response.done"] {
+            self.push(json!({"type": kind, "response": {"id": "look", "status": "completed",
+                "metadata": metadata, "output": [{"content": [{"type": "output_text", "text": who}]}]}}));
+        }
+    }
+}
+
+#[test]
+fn a_recording_gets_no_opening_and_the_keys_the_model_presses() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let asked = json!({"to": "+15550142", "opening": OPENING, "follow": true});
+    let (mut callee, _) = they_pick_up_when_asked(&host, &sense, asked);
+    cloud.has_read(3);
+    cloud.is_heard_as("menu", "RECORDING");
+    cloud.writes_down("menu", "For the front desk, press 5.");
+    assert!(wait_until(WAIT, || cloud.frames_of("session.update").len() == 2));
+    assert_eq!(hears_us(&mut callee, Duration::from_millis(1_500)), None);
+    cloud.calls("r1", "press_keys", r#"{"keys": "5"}"#);
+    assert!(hears_us(&mut callee, WAIT).is_some());
+    let outputs = || cloud.frames_of("conversation.item.create");
+    assert!(wait_until(WAIT, || !outputs().is_empty()));
+    callee.send(&json!({"event": "stop", "streamSid": "MZ1"}));
+    let over = news(&host, Value::Null);
+    let said = json!(["They: For the front desk, press 5.", "You: [pressed 5]"]);
+    assert_eq!(over["said"], said);
+    sense.stop();
+}
+
+#[test]
+fn a_person_who_says_a_whole_sentence_hears_the_opening() {
+    let (cloud, host, sense, _audio) = a_line_that_talks();
+    let asked = json!({"to": "+15550142", "opening": OPENING, "follow": true});
+    let (mut callee, _) = they_pick_up_when_asked(&host, &sense, asked);
+    cloud.has_read(3);
+    cloud.is_heard_as("hello", "PERSON");
+    assert!(hears_us(&mut callee, WAIT).is_some());
+    hears_it_out(&mut callee, "open:CA-OUT1");
+    sense.stop();
+}
+
 /// Their answer over the opening is one the model never got to give a reply to.
 #[test]
 fn an_answer_over_the_opening_is_answered() {
