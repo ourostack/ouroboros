@@ -7,7 +7,7 @@
 use crate::patience::{PATIENCE as WAIT, until as wait_for};
 use crate::quiet_looks::build_sense_host;
 use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ScheduledTask};
-use ouro_core::telemetry::{Level, TelemetryEvent};
+use ouro_core::telemetry::{BeforeReady, Late, Level, TelemetryEvent};
 use ouro_core::{
     CancelToken, Clock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
     StopReason, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
@@ -661,6 +661,11 @@ fn time_the_host_took_before_the_engine_had_the_turn_is_counted() {
     let cancel = CancelToken::new();
     let took = Duration::from_secs(5);
     cancel.set_taken_at(Instant::now().checked_sub(took).unwrap());
+    cancel.set_before_ready(BeforeReady {
+        held_ms: 2_000,
+        quiet_ms: 3_000,
+        late: Some(Late::OpenCard),
+    });
     let model: Arc<dyn ModelExecutor> = Arc::new(quick_model());
     let turn = TurnRequest::new("terminal", "hello");
     (w.daemon
@@ -670,6 +675,10 @@ fn time_the_host_took_before_the_engine_had_the_turn_is_counted() {
     assert_eq!(ready.len(), 1);
     assert!(ready[0].attrs["phases_ms"]["host"].as_u64().unwrap() >= 5_000);
     assert!(ready[0].attrs["elapsed_ms"].as_u64().unwrap() >= 5_000);
+    assert_eq!(
+        ready[0].attrs["before_ready"],
+        json!({"held_ms": 2_000, "quiet_ms": 3_000, "late": "open_card"})
+    );
 }
 
 fn quick_model() -> ScriptedModel {

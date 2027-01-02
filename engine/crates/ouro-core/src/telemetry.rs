@@ -193,6 +193,42 @@ pub struct EvidenceParts {
     pub limits_ms: u64,
 }
 
+/// What a chat's turn waited for before its host took it up, which the other times of its row
+/// don't count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeforeReady {
+    /// Held while another copy of the agent might be the one to answer.
+    pub held_ms: u64,
+    /// Waiting for its sender to stop writing, when `late` kept it from getting ready meanwhile.
+    pub quiet_ms: u64,
+    /// `None` when it did get ready meanwhile.
+    pub late: Option<Late>,
+}
+
+/// Why a turn didn't get ready while its sender might still be writing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Late {
+    /// The host is set not to wait for more messages.
+    NoWait,
+    /// Its sense doesn't show typing, so nobody waits for more there.
+    NoTyping,
+    /// It is what another session had for the chat.
+    News,
+    /// The agent doesn't know who wrote.
+    UnknownSender,
+    /// It may answer a question the agent asked.
+    Question,
+    /// An approval is open in the chat, whether or not its card is out yet.
+    OpenCard,
+    /// What they write next can't be part of it, as when it asked for a turn of its own.
+    OnItsOwn,
+    /// It was put back to be answered, as after a restart, whether or not a try of it had begun.
+    CameBack,
+    /// Whether an earlier try began couldn't be read.
+    StoreFailed,
+}
+
 const MODEL_BLOCKED: &str = "model_blocked";
 const BLOCK_TRY: &str = "model_block_try";
 /// What a request for a first word ([`crate::waiting`]) used.
@@ -307,6 +343,11 @@ impl TelemetryEvent {
             .and_then(|parts| serde_json::from_value::<EvidenceParts>(parts.clone()).ok());
         if let Some(parts) = evidence_parts {
             safe = safe.attr("evidence_parts", json!(parts));
+        }
+        let before = (self.attrs.get("before_ready"))
+            .and_then(|before| serde_json::from_value::<BeforeReady>(before.clone()).ok());
+        if let Some(before) = before {
+            safe = safe.attr("before_ready", json!(before));
         }
         Some(safe.attr("phases_ms", json!(phases)))
     }

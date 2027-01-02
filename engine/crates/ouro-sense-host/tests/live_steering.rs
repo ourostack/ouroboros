@@ -2900,7 +2900,7 @@ fn a_refusal_is_told_under_no_cause_it_did_not_have() {
 
 /// Another copy of the agent that may be answering, until this is another word. The `bool` is
 /// whether it says that it gets no iMessage.
-struct AnswersLater(Mutex<Say>, bool);
+pub(crate) struct AnswersLater(pub(crate) Mutex<Say>, pub(crate) bool);
 
 impl Default for AnswersLater {
     fn default() -> Self {

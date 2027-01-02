@@ -284,10 +284,13 @@ impl Host {
                     say = Say::Act;
                 }
                 if say == Say::Act {
-                    let let_go = Job {
+                    let mut let_go = Job {
                         ask_again: false,
                         ..job.clone()
                     };
+                    let now = self.inner.clock.instant();
+                    let held = now.saturating_duration_since(job.at);
+                    let_go.before.held_ms += held.as_millis() as u64;
                     let same_chat = |held: &&Job| {
                         conv_key(&held.params.transport, &held.params.conversation_id) == chat
                     };
@@ -504,7 +507,10 @@ impl Host {
             let Some(job) = asked else {
                 return Some((ck, first));
             };
+            let since = Instant::now();
             let say = self.may_take(copies.as_ref(), &job, &ck);
+            let held = since.elapsed().as_millis() as u64;
+            self.on_conv(&ck, |conv| conv.turn.opening.before.held_ms += held);
             if say == Say::Act {
                 if let Some(conv) = lock(&self.inner.convs).running.get_mut(&ck) {
                     for taken in conv.jobs().filter(|j| j.key == job.key) {

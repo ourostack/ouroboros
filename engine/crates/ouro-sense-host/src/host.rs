@@ -46,7 +46,7 @@ use ouro_core::message::{request_pointer, stored_item};
 use ouro_core::outside::mark_inline;
 use ouro_core::policy::{ApprovalDisposition, ApprovalStage, answer_needs};
 use ouro_core::redact::SecretRedactor;
-use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{BeforeReady, Late, Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
     A2aInboundStatusParams, A2aMessageState, A2aMessageStatus, A2aSubmission, ActionAuthorize,
@@ -477,6 +477,8 @@ struct Job {
     unknown: bool,
     /// What a turn that read news is told of it while it waits for a turn of its own.
     overheard: Option<String>,
+    /// What it waited for before the turn it opens was taken up.
+    before: BeforeReady,
 }
 
 /// What the agent gets of one attachment.
@@ -1601,6 +1603,8 @@ impl Conv {
         self.give_back(|_, _| false);
         let mut again = self.turn.opening.clone();
         again.burst = own;
+        // The try that died has said what it waited for.
+        again.before = BeforeReady::default();
         self.queue.push_front(again);
     }
 
@@ -3352,6 +3356,7 @@ impl Host {
             ask_again: false,
             unknown: false,
             overheard: None,
+            before: BeforeReady::default(),
         }
     }
 
@@ -3612,6 +3617,7 @@ impl Host {
             ask_again: false,
             unknown: false,
             overheard: None,
+            before: BeforeReady::default(),
         };
         // While another copy may be answering there, only the turn itself asks before it writes.
         let opening = self.on_conv(&ck, |conv| conv.turn.opening.clone());
@@ -5359,6 +5365,7 @@ impl Host {
             ask_again: false,
             unknown,
             overheard: None,
+            before: BeforeReady::default(),
         };
         // Before its turn gets ready, which takes a while: should this machine stop now, only its
         // note can tell another of the message.
@@ -5662,10 +5669,16 @@ impl Host {
             let key = job.key.clone();
             let opening = job.clone();
             let outcome = loop {
-                let early = self.ready_early(&mut job, &ck);
-                if early.is_none() {
-                    self.gather(&mut job, &ck);
-                }
+                let early = match self.ready_early(&mut job, &ck) {
+                    Ok(turn) => Some(turn),
+                    Err(late) => {
+                        let since = Instant::now();
+                        self.gather(&mut job, &ck);
+                        job.before.quiet_ms = since.elapsed().as_millis() as u64;
+                        job.before.late = Some(late);
+                        None
+                    }
+                };
                 let outcome = ouro_core::panics::catch(|| self.process(&job, &ck, early.clone()));
                 if early.is_none_or(|turn| turn.may_ask()) {
                     break outcome;
@@ -5797,30 +5810,36 @@ impl Host {
     /// Has the turn `job` starts get ready while its sender may still be writing, with what they
     /// have written by now: puts that in `job`, and returns the token whose model is asked only
     /// once they have been quiet for `settle_ms`. If more of the burst comes, the turn is
-    /// cancelled and starts again with it, so what it looked up is for all they wrote. `None`
-    /// leaves it to [`Self::gather`]: where the whole burst decides what the message is (it may
+    /// cancelled and starts again with it, so what it looked up is for all they wrote. An error
+    /// says why it is left to [`Self::gather`]: where the whole burst decides what the message is (it may
     /// answer a card or a question, or come from someone unknown), and on a later try, which may
     /// go on from what an earlier one did.
-    fn ready_early(&self, job: &mut Job, ck: &str) -> Option<CancelToken> {
+    fn ready_early(&self, job: &mut Job, ck: &str) -> Result<CancelToken, Late> {
         let settle = Duration::from_millis(self.inner.config.settle_ms);
-        let plain = job.burst.as_ref().is_some_and(String::is_empty)
-            && job.ask.is_none()
-            && !job.unknown
-            && !job.is_news()
-            && matches!(job.bound_approval, IngressApprovalContext::NoneOpen);
-        let has_card = lock(&self.inner.approvals).contains_key(ck);
-        if settle.is_zero() || !plain || !self.types(job) || has_card {
-            return None;
+        let has_card = !matches!(job.bound_approval, IngressApprovalContext::NoneOpen)
+            || lock(&self.inner.approvals).contains_key(ck);
+        let late = match &job.burst {
+            _ if settle.is_zero() => Some(Late::NoWait),
+            _ if !self.types(job) => Some(Late::NoTyping),
+            _ if job.is_news() => Some(Late::News),
+            _ if job.unknown => Some(Late::UnknownSender),
+            _ if job.ask.is_some() => Some(Late::Question),
+            _ if has_card => Some(Late::OpenCard),
+            None => Some(Late::OnItsOwn),
+            Some(turn) => (!turn.is_empty()).then_some(Late::CameBack),
+        };
+        if let Some(late) = late {
+            return Err(late);
         }
-        let tried = self.inner.store.turn_attempt(&job.key).ok()??.attempts;
+        let turn = self.inner.store.turn_attempt(&job.key).ok().flatten();
+        let tried = turn.ok_or(Late::StoreFailed)?.attempts;
         let token = CancelToken::new();
         let (over, ended) = std::sync::mpsc::channel();
         let waiting = {
             let mut convs = lock(&self.inner.convs);
-            let conv = convs.running.get_mut(ck)?;
-            if tried != conv.turn.attempt.unwrap_or(0) {
-                return None;
-            }
+            let conv = (convs.running.get_mut(ck))
+                .filter(|conv| tried == conv.turn.attempt.unwrap_or(0))
+                .ok_or(Late::CameBack)?;
             let (waiting, _) = conv.more(job.burst.as_ref(), ck);
             conv.turn.early = Some(Early {
                 with: waiting.iter().map(|job| job.key.clone()).collect(),
@@ -5834,7 +5853,7 @@ impl Host {
         let (host, chat, first) = (self.clone(), ck.to_string(), job.clone());
         token.hold_until(move || host.quiet(&chat, &first, &ended));
         self.merge(job, waiting);
-        Some(token)
+        Ok(token)
     }
 
     /// Waits until the person who wrote `first`, whose turn gets ready early, has been quiet for
@@ -6931,6 +6950,7 @@ impl Host {
         let cancel = early.clone().unwrap_or_default();
         if let Some(began) = ctx.began.take() {
             cancel.set_taken_at(began);
+            cancel.set_before_ready(job.before);
         }
         if early.is_none() {
             self.open_mailbox(ck, session_id, &cancel);
@@ -9817,6 +9837,7 @@ impl Host {
             payload["key"] = json!(job.key);
             payload["params"]["idempotency_key"] = json!(job.params.idempotency_key);
             (job.saved, job.told) = (false, false);
+            job.before = BeforeReady::default();
             // A photo and its question stay together.
             let (opened, burst) = first.get_or_insert_with(|| (was, job.key.clone()));
             if job.burst.is_some() {
@@ -14125,6 +14146,7 @@ impl Host {
             params,
             unknown: t.payload["unknown"] == true,
             overheard: None,
+            before: BeforeReady::default(),
             burst: None,
             at: Instant::now(),
             bound_approval,
@@ -15409,12 +15431,16 @@ mod card_tests {
             ask_again: false,
             unknown: false,
             overheard: None,
+            before: BeforeReady::default(),
         };
         let mut conv = Conv::new(&job("m1"), "chat-dm:c1", 0);
         conv.queue.push_back(job("m2"));
         conv.turn.goes_on = true;
         conv.close();
+        conv.turn.opening.before.held_ms = 45_000;
         conv.go_on();
+        let again = conv.queue[0].before;
+        assert_eq!(again, BeforeReady::default(), "the first try has said that");
 
         let stopped = conv.stop("m1");
         assert!(stopped.running && stopped.queued.is_empty());

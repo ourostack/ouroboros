@@ -3,7 +3,9 @@
 use crate::Daemon;
 use ouro_core::CancelToken;
 pub(crate) use ouro_core::telemetry::PreparationPhase as Phase;
-use ouro_core::telemetry::{EvidenceParts, Level, NotesRead, TelemetryEvent, TelemetrySink};
+use ouro_core::telemetry::{
+    BeforeReady, EvidenceParts, Level, NotesRead, TelemetryEvent, TelemetrySink,
+};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,7 @@ pub(crate) struct Preparation<'a> {
     elapsed: BTreeMap<&'static str, u64>,
     notes_read: NotesRead,
     evidence_parts: EvidenceParts,
+    before_ready: BeforeReady,
     finished: bool,
     discarded: bool,
 }
@@ -39,7 +42,9 @@ impl<'a> Preparation<'a> {
     /// [`Self::new`] for a turn its host may have taken up before the engine had it.
     pub(crate) fn hosted(daemon: &'a Daemon, cancel: &CancelToken) -> Self {
         let told_friends = cancel.told_friends().unwrap_or_default();
-        Self::taken_up(daemon, cancel.taken_at(), told_friends)
+        let mut hosted = Self::taken_up(daemon, cancel.taken_at(), told_friends);
+        hosted.before_ready = cancel.before_ready().unwrap_or_default();
+        hosted
     }
 
     fn taken_up(daemon: &'a Daemon, taken: Option<Instant>, told_friends: Duration) -> Self {
@@ -59,6 +64,7 @@ impl<'a> Preparation<'a> {
             elapsed,
             notes_read: NotesRead::default(),
             evidence_parts: EvidenceParts::default(),
+            before_ready: BeforeReady::default(),
             finished: false,
             discarded: false,
         }
@@ -111,6 +117,9 @@ impl Drop for Preparation<'_> {
         }
         if self.evidence_parts != EvidenceParts::default() {
             event = event.attr("evidence_parts", serde_json::json!(self.evidence_parts));
+        }
+        if self.before_ready != BeforeReady::default() {
+            event = event.attr("before_ready", serde_json::json!(self.before_ready));
         }
         self.daemon.sink.emit(event.in_turn());
     }

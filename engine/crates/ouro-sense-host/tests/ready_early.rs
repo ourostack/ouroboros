@@ -3,11 +3,16 @@
 
 use crate::common::*;
 use crate::live_steering::{
-    BurstClock, burst_rig, connected, counts, dm, host_events, photo, status, typing_caps,
+    AnswersLater, BurstClock, burst_rig, connected, counts, dm, host_events, photo, status,
+    typing_caps,
 };
 use ouro_arc::TurnStatus;
 use ouro_core::exec::{CancelToken, Clock, Trust};
+use ouro_core::telemetry::{BeforeReady, Late};
+use ouro_sense_host::config::{SenseBinding, TransportBinding};
+use ouro_sense_host::host::{Copies, Say};
 use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner};
+use ouro_sense_host::steer::QUEUE_MODE;
 use ouro_sense_sdk::{BargeIn, InboundParams, SenseClient};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -29,11 +34,15 @@ struct Readies {
     prepare: Box<Prepare>,
     readied: Mutex<Vec<String>>,
     asked: Mutex<Vec<Asked>>,
+    /// What each waited for before it was taken up.
+    before: Mutex<Vec<BeforeReady>>,
 }
 
 impl TurnRunner for Readies {
     fn run(&self, req: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
         self.readied.lock().unwrap().push(req.text.clone());
+        let before = req.cancel.before_ready();
+        self.before.lock().unwrap().extend(before);
         if let Some(ended) = (self.prepare)(req) {
             return ended;
         }
@@ -52,6 +61,22 @@ impl TurnRunner for Readies {
     fn resume(&self, _: &str, _: &ApprovalDecision, _: &CancelToken) -> TurnReply {
         TurnReply::Silent
     }
+}
+
+impl Readies {
+    fn late(&self) -> Vec<Option<Late>> {
+        let before = self.before.lock().unwrap();
+        before.iter().map(|before| before.late).collect()
+    }
+}
+
+fn readies() -> Arc<Readies> {
+    Arc::new(Readies {
+        prepare: Box::new(|_| None),
+        readied: Mutex::default(),
+        asked: Mutex::default(),
+        before: Mutex::default(),
+    })
 }
 
 struct Chat {
@@ -74,6 +99,7 @@ impl Chat {
             prepare: Box::new(prepare),
             readied: Mutex::default(),
             asked: Mutex::default(),
+            before: Mutex::default(),
         });
         let clock = Arc::new(BurstClock::new());
         let rig = burst_rig(clock.clone(), runner.clone());
@@ -366,15 +392,8 @@ fn waits_first(rig: &Rig, key: &str, tries: u32) {
 /// gathered first, as it was before turns got ready early.
 #[test]
 fn a_strangers_burst_and_one_tried_before_are_gathered_first() {
-    let runner = || {
-        Arc::new(Readies {
-            prepare: Box::new(|_| None),
-            readied: Mutex::default(),
-            asked: Mutex::default(),
-        })
-    };
     let clock = Arc::new(BurstClock::new());
-    let tried = runner();
+    let tried = readies();
     let rig = burst_rig(clock.clone(), tried.clone());
     let now = clock.now_ms();
     // The last run began a turn with both of these, and ended before it asked.
@@ -403,10 +422,11 @@ fn a_strangers_burst_and_one_tried_before_are_gathered_first() {
     let all = tried.asked.lock().unwrap().clone();
     assert_eq!(all.len(), 1, "{all:?}");
     assert_eq!((all[0].attempt, rec.texts().len()), (2, 1));
+    assert_eq!(tried.late(), [Some(Late::CameBack)]);
     assert!(all[0].text.contains("one") && all[0].text.contains("two"));
     client.shutdown();
 
-    let (clock, asks) = (Arc::new(BurstClock::new()), runner());
+    let (clock, asks) = (Arc::new(BurstClock::new()), readies());
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("staging")).unwrap();
     let mut known = friends();
@@ -423,5 +443,221 @@ fn a_strangers_burst_and_one_tried_before_are_gathered_first() {
     assert!(rig.host.wait_idle(T));
     assert_eq!(*asks.readied.lock().unwrap(), Vec::<String>::new());
     assert_eq!(counts(&host_events(&rig, "turn_steered")).len(), 0);
+    client.shutdown();
+}
+
+#[test]
+fn a_turn_that_gets_ready_early_waited_for_nothing() {
+    let chat = Chat::new();
+    chat.says(&dm("k1", "one"));
+    chat.readies_with("one");
+    chat.goes_quiet();
+    let before = chat.runner.before.lock().unwrap().clone();
+    assert_eq!(before, [BeforeReady::default()]);
+}
+
+/// Every reason the message itself gives, so a turn that took longer says which it was (#6757).
+#[test]
+fn a_turn_that_gets_ready_late_says_why() {
+    let card = json!({"checkpoint_id": "cp1", "digest": "dig1"});
+    let news = json!({"relay": {"from": "another session"}});
+    let cases = [
+        (json!({"unknown": true}), json!({}), Late::UnknownSender),
+        (
+            json!({"ask": {"answers": null, "note": "a note"}}),
+            json!({}),
+            Late::Question,
+        ),
+        (json!({"bound_approval": card}), json!({}), Late::OpenCard),
+        (json!({}), news, Late::News),
+    ];
+    for (more, meta, late) in cases {
+        let (clock, runner) = (Arc::new(BurstClock::new()), readies());
+        let rig = burst_rig(clock.clone(), runner.clone());
+        let mut params = dm("k1", "one");
+        params.transport_meta = meta;
+        let mut payload =
+            json!({"sense_id": "chat", "key": ONE, "params": params, "bound_approval": null});
+        let fields = payload.as_object_mut().unwrap();
+        fields.extend(more.as_object().unwrap().clone());
+        let event = ouro_arc::InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: ONE,
+            payload: &payload,
+        };
+        rig.store.record_inbound(&event, clock.now_ms()).unwrap();
+        let (client, _rec) = connected(&rig, typing_caps());
+        wait_for(&format!("a turn that says {late:?}"), || {
+            clock.settle();
+            runner.late().first() == Some(&Some(late))
+        });
+        client.shutdown();
+    }
+}
+
+#[test]
+fn a_queued_message_and_a_host_or_sense_that_waits_for_nobody_say_so() {
+    let mut queued = dm("k1", "one");
+    queued.transport_meta = json!({"mode": QUEUE_MODE});
+    for (settle_ms, caps, message, late) in [
+        (10, typing_caps(), queued, Late::OnItsOwn),
+        (10, text_caps(), dm("k1", "one"), Late::NoTyping),
+        (0, typing_caps(), dm("k1", "one"), Late::NoWait),
+    ] {
+        let runner = readies();
+        let rig = rig_on(Arc::new(BurstClock::new()), runner.clone(), |c| {
+            c.settle_ms = settle_ms;
+        });
+        let (client, _rec) = connected(&rig, caps);
+        client.send_inbound(&message).unwrap();
+        wait_for(&format!("a turn that says {late:?}"), || {
+            runner.late() == [Some(late)]
+        });
+        client.shutdown();
+    }
+}
+
+/// A clock that does `then` the first time a chat's own thread asks it, which a turn that isn't
+/// ready early does as it begins to wait for its sender.
+struct AsItWaits {
+    clock: BurstClock,
+    then: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Clock for AsItWaits {
+    fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    fn instant(&self) -> std::time::Instant {
+        if std::thread::current().name() == Some("ouro-chat")
+            && let Some(then) = self.then.lock().unwrap().take()
+        {
+            then();
+        }
+        self.clock.instant()
+    }
+}
+
+/// A message held for another copy says for how long, and one whose row can't be read as it is let
+/// go says that.
+#[test]
+fn a_held_message_says_how_long_and_an_unreadable_row_says_so() {
+    for unreadable in [false, true] {
+        let clock = Arc::new(AsItWaits {
+            clock: BurstClock::new(),
+            then: Mutex::default(),
+        });
+        let runner = readies();
+        let rig = rig_on(clock.clone(), runner.clone(), |c| {
+            c.settle_ms = 10;
+            let transports = vec![TransportBinding {
+                transport: "imessage".into(),
+                trust_ceiling: Trust::Family,
+            }];
+            (c.senses).push(SenseBinding::new("imessage", "tok-im", transports, true));
+        });
+        let other = Arc::new(AnswersLater(Mutex::new(Say::Wait), true));
+        rig.host.set_copies(other.clone());
+        let (client, _rec) = connect(&rig.host, "imessage", "tok-im", typing_caps());
+        assert!(client.wait_connected(T));
+        let text = inbound("imessage", "c1", "dana-ext", "h1", "is it done?");
+        client.send_inbound(&text).unwrap();
+        if unreadable {
+            let db = rusqlite::Connection::open(rig.store.path()).unwrap();
+            db.execute_batch("ALTER TABLE turn_attempts RENAME TO unreadable")
+                .unwrap();
+            *clock.then.lock().unwrap() = Some(Box::new(move || {
+                db.execute_batch("ALTER TABLE unreadable RENAME TO turn_attempts")
+                    .unwrap();
+            }));
+        }
+        clock.clock.settle();
+        *other.0.lock().unwrap() = Say::Act;
+        wait_for("its turn", || !runner.before.lock().unwrap().is_empty());
+        let before = runner.before.lock().unwrap()[0];
+        assert!(before.held_ms >= 10, "{before:?}");
+        let late = unreadable.then_some(Late::StoreFailed);
+        assert_eq!(before.late, late, "{before:?}");
+        client.shutdown();
+    }
+}
+
+/// Another copy that answers "theirs", and that takes a while to say so and to let "slow" go.
+#[derive(Default)]
+struct SlowToSay(Mutex<u32>);
+
+impl Copies for SlowToSay {
+    fn alone(&self) -> bool {
+        false
+    }
+    fn done(&self, _: &str) -> bool {
+        false
+    }
+    fn given(&self, _: &str) -> Say {
+        Say::Act
+    }
+    fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        Say::Act
+    }
+    fn nobody_on(&self, _: &str, _: u64) -> bool {
+        true
+    }
+    fn take(&self, key: &str, _: &str, _: &str, _: Option<&str>) -> Option<Say> {
+        let say = match key.rsplit(':').next() {
+            Some("slow") => Say::Act,
+            Some("theirs") => Say::Done,
+            _ => return Some(Say::Act),
+        };
+        let mut asked = self.0.lock().unwrap();
+        *asked += 1;
+        asked.is_multiple_of(6).then_some(say)
+    }
+}
+
+/// Chats that waited for a place each say how long their own message was held, and not how long the
+/// one before it in line was.
+#[test]
+fn a_hold_is_counted_for_the_chat_that_was_held() {
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let runner = Arc::new(Readies {
+        prepare: Box::new(move |req| {
+            if req.text.contains("busy") {
+                gate.lock().unwrap().recv_timeout(T).unwrap();
+            }
+            None
+        }),
+        readied: Mutex::default(),
+        asked: Mutex::default(),
+        before: Mutex::default(),
+    });
+    let rig = rig_on(Arc::new(BurstClock::new()), runner.clone(), |c| {
+        c.max_queued_turns = 1;
+        c.settle_ms = 0;
+        let transports = vec![TransportBinding {
+            transport: "imessage".into(),
+            trust_ceiling: Trust::Family,
+        }];
+        (c.senses).push(SenseBinding::new("imessage", "tok-im", transports, true));
+    });
+    rig.host.set_copies(Arc::new(SlowToSay::default()));
+    let (client, _rec) = connect(&rig.host, "imessage", "tok-im", typing_caps());
+    assert!(client.wait_connected(T));
+    for (at, key) in ["busy", "slow", "theirs", "quick"].into_iter().enumerate() {
+        let text = inbound("imessage", key, "dana-ext", key, key);
+        client.send_inbound(&text).unwrap();
+        wait_for("it to be in line", || {
+            let intake = rig.host.intake_snapshot();
+            (&intake["running"], &intake["waiting"]) == (&json!(1), &json!(at))
+        });
+    }
+    go.send(()).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let held: Vec<_> = (runner.before.lock().unwrap().iter())
+        .map(|before| before.held_ms)
+        .collect();
+    assert_eq!(held.len(), 3, "{held:?}");
+    assert!(held[1] >= 500 && held[2] < 500, "{held:?}");
     client.shutdown();
 }
