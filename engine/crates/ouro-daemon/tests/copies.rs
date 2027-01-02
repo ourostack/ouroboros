@@ -13474,7 +13474,8 @@ fn a_note_only_watch_detail_keeps_the_owners_daemon_pause() {
     w.pass(2 * MINUTE, &up);
     let card = observer.daemon.bundle().root().join("desk/build/proof");
     std::fs::create_dir_all(&card).unwrap();
-    std::fs::write(card.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+    // A draft stays open without the idle-step starter taking it when its watch is held.
+    std::fs::write(card.join("task.md"), "---\nstatus: drafting\n---\n").unwrap();
     let made = tool_on(
         &owner,
         "schedule_task",

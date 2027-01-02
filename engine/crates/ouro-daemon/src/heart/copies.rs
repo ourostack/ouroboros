@@ -4170,8 +4170,9 @@ fn a_peers_watch_covers_the_card_it_names_until_expiry_and_notes_from_older_copi
     let prompt = "Print trips/boat\nPromise-Step: proof#2";
     let task = json!({"id":"print", "title":"Watch", "prompt":prompt, "schedule":"once",
         "enabled":true, "one_shot":true, "status":ouro_arc::TASK_WATCHING});
+    // A pending restart can expire; an untold exit still wakes after expiry.
     let monitor = json!({"job_id":"j", "command":"wait", "cwd":"/", "wake_on":"exit",
-        "expires_at_ms":now+1, "max_wakes":1});
+        "expires_at_ms":now+1, "max_wakes":1, "resume_job":true});
     peer.store
         .put_record(KIND_SCHEDULED_TASKS, "print", &task)
         .unwrap();
@@ -4210,7 +4211,7 @@ fn a_peers_watch_covers_the_card_it_names_until_expiry_and_notes_from_older_copi
     note["watching"][0]["steps"] = json!(["proof#2"]);
     hear(note.clone());
     assert!(!idle(now));
-    assert!(idle(now + 1));
+    assert!(idle(now + 1), "{:#?}", view.board(now + 1, None));
     // A desk or card kept only on this machine still counts, whatever part of the watch names it
     // and though its own machine sent no cards.
     let covered = |watch: Value| {

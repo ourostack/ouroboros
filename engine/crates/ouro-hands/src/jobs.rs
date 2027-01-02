@@ -5,6 +5,7 @@
 
 use crate::fs::chat_folder;
 use ouro_arc::{ArcError, ArcStore, JobRecord, JobStatus, NewJob};
+use ouro_core::exec::OutputOnceEnded;
 use ouro_core::{Clock, OsRng, SystemClock, ToolContext, Trust, random_hex};
 #[cfg(windows)]
 use ouro_sandbox::inspect_job_process as inspect_process;
@@ -237,7 +238,7 @@ impl JobGroups {
     fn read() -> Option<HashMap<u32, Group>> {
         let output = std::process::Command::new("ps")
             .args(["-A", "-o", "pid=,pgid=,stat="])
-            .output()
+            .output_once_ended()
             .ok()?;
         if !output.status.success() {
             return None;
