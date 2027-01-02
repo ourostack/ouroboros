@@ -293,7 +293,8 @@ impl Waiting {
                 crate::so_far::quoted(sent)
             ),
         };
-        let places = match wait.joined {
+        // A word that leaves the answer for later has no whole answer to place.
+        let places = match wait.joined && (goes_on || !news) {
             true => {
                 " If messages with different reply_to addresses wait on you, never answer them in one text: a whole answer then means a send_message of its own to each address."
             }
@@ -609,9 +610,11 @@ mod tests {
     fn a_word_to_messages_from_two_places_is_not_one_text_for_both() {
         let mut wait = ari().wait;
         let asks = |wait: &Wait| ari().ask(48_000, wait, false, true, &[]);
+        let on_news = |wait: &Wait| ari().ask(48_000, wait, true, false, &[]);
         assert!(!asks(&wait).contains("different reply_to"));
         wait.read(5_000);
         assert!(asks(&wait).contains("a send_message of its own to each address. It reaches"));
+        assert!(!on_news(&wait).contains("whole answer"));
     }
 
     #[test]
