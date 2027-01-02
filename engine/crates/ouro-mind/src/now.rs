@@ -1686,17 +1686,12 @@ mod tests {
         );
         assert!(text.contains(&over), "{text}");
         assert_eq!(text.lines().count(), 6, "{text}");
-        // Left out, each counts every send it told of, back to when the first can have been.
+        // Left out, each counts every send it told of.
         let left: Vec<_> = (board.lines().into_iter())
             .filter_map(|line| line.waits)
-            .map(|w| (w.count, w.ago_ms.unwrap()))
+            .map(|w| w.count)
             .collect();
-        let (window, last) = (3 * 60 * 60_000, 40 * 60_000);
-        let some = |n| (n, (window, last));
-        assert_eq!(
-            left,
-            [some(4), some(2), some(6), (1, (last, last)), some(12)]
-        );
+        assert_eq!(left, [4, 2, 6, 1, 12]);
         let news = board.render_news().unwrap();
         assert!(news.contains(&over), "{news}");
         assert_eq!(

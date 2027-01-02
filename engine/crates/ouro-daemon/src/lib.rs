@@ -7175,25 +7175,40 @@ impl Daemon {
         }
     }
 
-    /// Keeps what the context of `session`'s turn leaves out, for `peek_session` to give back.
-    fn save_left_out(&self, session: &str, text: &str) {
-        let path = room_left::path(self.bundle().root(), session);
-        let saved = match text {
-            "" => match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            },
-            _ => std::fs::create_dir_all(path.parent().unwrap_or(&path))
-                .and_then(|()| std::fs::write(&path, text)),
-        };
-        if let Err(e) = saved {
+    /// Keeps what a turn's context leaves out at `path`, and says whether it did.
+    fn save_left_out(&self, path: &Path, text: &str) -> bool {
+        let saved = room_left::save(path, text);
+        if let Err(e) = &saved {
             let at = self.clock.now_ms();
             self.sink.emit(
                 TelemetryEvent::new("daemon", "left_out_unsaved", Level::Warn, at)
-                    .attr("session_id", session)
+                    .attr("path", path.display().to_string())
                     .attr("error", e.to_string()),
             );
         }
+        saved.is_ok()
+    }
+
+    /// Another turn of `session` can run before the yes, and leaves its own lines out.
+    fn left_out_pauses(&self, arc: &ArcStore, session: &str, outcome: &TurnOutcome) {
+        let TurnOutcome::AwaitingApproval(cp) = outcome else {
+            return;
+        };
+        let root = self.bundle().root();
+        // An approval that ended without an answer leaves its copy behind. The copies are read
+        // first, as a turn that pauses meanwhile saves its approval before its copy.
+        let mut over = room_left::all_paused(root);
+        if let Ok(waiting) = arc.list_approvals(None) {
+            over.retain(|copy| {
+                !waiting
+                    .iter()
+                    .any(|cp| *copy == room_left::paused(root, &cp.id))
+            });
+            over.iter()
+                .for_each(|copy| drop(std::fs::remove_file(copy)));
+        }
+        let text = std::fs::read_to_string(room_left::path(root, session));
+        self.save_left_out(&room_left::paused(root, &cp.id), &text.unwrap_or_default());
     }
 
     /// The estimates for what a turn carries before the person's message. `context` is the now
@@ -10064,7 +10079,10 @@ impl Daemon {
             can_wait.hide();
         }
         can_wait.show(What::Sent..=What::Promises, fits, whole);
-        self.save_left_out(&req.session, &can_wait.left_out_of(&evidence));
+        let left_out = room_left::path(self.bundle().root(), &req.session);
+        if !self.save_left_out(&left_out, &can_wait.left_out_of(&evidence)) {
+            can_wait.read.clear();
+        }
         let board_bytes = can_wait.apply(&mut evidence, before_cards);
         push_line(&mut evidence, after_cards.trim_start_matches('\n'));
         let turn_evidence = evidence;
@@ -10501,6 +10519,7 @@ impl Daemon {
                 since.iter().any(|m| m.role == Role::Assistant),
             )
         });
+        self.left_out_pauses(&shared.arc, &req.session, &outcome);
         #[cfg(test)]
         run_test_before_final_history_save(&req.session);
         match self.save_history_cas(&req.session, &saved, history_gen.get(), told) {
@@ -11600,6 +11619,10 @@ impl Daemon {
         if let Some(key) = original_key.as_deref() {
             resume::restore_read_notes(&history, key, &cancel);
         }
+        let root = self.bundle().root();
+        let paused = room_left::paused(root, &answer.checkpoint_id);
+        let left_out = std::fs::read_to_string(&paused).unwrap_or_default();
+        self.save_left_out(&room_left::path(root, &req.session), &left_out);
         let resume = resume_turn_durable(
             &deps,
             &cfg,
@@ -11608,6 +11631,12 @@ impl Daemon {
             observer,
             Some(&mut commit_history),
         );
+        if resume.checkpoint_retired {
+            let _ = std::fs::remove_file(&paused);
+        }
+        if let Ok(outcome) = &resume.result {
+            self.left_out_pauses(&shared.arc, &req.session, outcome);
+        }
         #[cfg(test)]
         if resume.checkpoint_retired
             && matches!(

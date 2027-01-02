@@ -422,6 +422,7 @@ pub(crate) fn picture(result: &Value, refused: Option<u64>, now_ms: u64) -> Opti
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use ouro_mind::now::Waits;
     use ouro_sense_host::identity::GroupChat;
     use ouro_sense_host::runner::ReplyTo;
 

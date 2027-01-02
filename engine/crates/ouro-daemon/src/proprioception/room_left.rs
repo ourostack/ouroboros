@@ -169,10 +169,37 @@ impl CanWait {
     }
 }
 
+/// Keeps `text` at `path`, whole or not at all: an older turn's lines never pass for this one's.
+pub(crate) fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    use ouro_core::private_files;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ if text.is_empty() => return Ok(()),
+        _ => private_files::create_dir(path.parent().unwrap_or(path))?,
+    }
+    private_files::write(path, text).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
 /// Where what the last turn of `session` left out is kept, for `peek_session`.
 pub(crate) fn path(bundle_root: &Path, session: &str) -> PathBuf {
     let name = format!("{}.txt", crate::sanitize(session));
     bundle_root.join("state").join("left-out").join(name)
+}
+
+/// Where a turn that waits for the answer to `approval` keeps it until then.
+pub(crate) fn paused(bundle_root: &Path, approval: &str) -> PathBuf {
+    let name = format!("{}.txt", crate::sanitize(approval));
+    bundle_root.join("state/left-out/paused").join(name)
+}
+
+/// Every copy a turn keeps for its approval, as [`paused`] names them.
+pub(crate) fn all_paused(bundle_root: &Path) -> Vec<PathBuf> {
+    let kept = std::fs::read_dir(bundle_root.join("state/left-out/paused"));
+    (kept.into_iter().flatten().flatten())
+        .map(|file| file.path())
+        .collect()
 }
 
 fn counted(what: What, n: usize) -> String {
