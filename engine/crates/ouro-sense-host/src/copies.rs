@@ -121,6 +121,11 @@ pub trait Copies: Send + Sync {
     fn still_mine(&self, _key: &str, _taken: bool) -> Say {
         Say::Act
     }
+    /// The same for the message `key` a model refused here, asked before its chat is told of that:
+    /// a copy whose model refused it too, and that has yet to tell of it, didn't answer it.
+    fn still_to_tell(&self, key: &str, taken: bool) -> Say {
+        self.still_mine(key, taken)
+    }
     /// Whether the copy on `machine` is up and has `sense`.
     fn is_up(&self, _machine: &str, _sense: &str) -> bool {
         false
@@ -414,7 +419,7 @@ impl Host {
     /// The turn `key` is over here without an answer of its own. Should it have run before, older
     /// owed messages it was shown stay owed: the copy that answered may never have heard of them.
     pub(super) fn answers_no_other(&self, key: &str) {
-        if self.may_be_others(ouro_arc::answers(key))
+        if self.asks_others(ouro_arc::answers(key))
             && let Err(e) = self.inner.store.mark_unanswered(key, self.now())
         {
             self.alert("turn_not_settled", key, &e.to_string());
@@ -425,7 +430,7 @@ impl Host {
     /// too only where every copy hears them all.
     pub(super) fn answered_there(&self, key: &str) {
         let (store, message) = (&self.inner.store, ouro_arc::answers(key));
-        let noted = match self.may_be_others(message) {
+        let noted = match self.asks_others(message) {
             true => store.note_peer_answered(message, self.now()),
             false => store.settle_owed(key, self.now()),
         };
@@ -675,6 +680,9 @@ impl Host {
                 true => Say::Done,
                 false => Say::Act,
             };
+        }
+        if self.taken_over(job) {
+            return Say::Done;
         }
         let Some(copies) = self.inner.copies.get().filter(|copies| {
             (job.is_heard_by_all() || owed::is_owed_replay(&job.key)) && !copies.alone()

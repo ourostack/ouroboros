@@ -1992,7 +1992,7 @@ const ALONE: &str = "#alone";
 pub const WORDS_LEFT_OUT: &str = "[words left out: the model refused the turn on this message]";
 
 /// Ends the key of the turn that tells a chat a model refused what was there ([`Host::tell_refused`]).
-const TELLS: &str = "#refused";
+pub const TELLS: &str = "#refused";
 
 /// Ends the key of a second look ([`Host::look_again`]).
 const LOOKS: &str = "#look";
@@ -6147,6 +6147,9 @@ impl Host {
         if let Some(line) = telling::line_of(p) {
             return self.tell_queued(ctx, &ck, line);
         }
+        if ctx.job.tells_refused() && self.taken_over(ctx.job) {
+            return true;
+        }
         if owed::is_owed_replay(&ctx.job.key) {
             // The turn that answers the chat's owed messages: nothing of its own to classify.
             let owed = match self.owed_to_answer(p, &ctx.job.key) {
@@ -7061,17 +7064,24 @@ impl Host {
                 // it had already sent may have promised the rest or been all of it, and nothing here
                 // can tell which, so that turn reads those words and judges.
                 let wrote = already_sent || look && self.wrote_before_a_tool(&ctx.job.key);
+                let refused = self.refused_messages(ctx, ck, already_sent, &again);
+                // Another copy may have answered this one and never got what joined it.
+                let untold = elsewhere == Say::Act
+                    || (self.inner.copies.get()).is_some_and(|copies| {
+                        !refused.is_empty()
+                            && self.say_of_each(copies.as_ref(), &refused) != Say::Done
+                    });
                 let tells = (wrote || !(split || decided || overheard) && stream_id.is_none())
                     && !ctx.job.tells_refused()
                     && !["a2a", "voice"].contains(&ctx.job.sense_id.as_str())
-                    && elsewhere == Say::Act;
+                    && untold;
                 let tell = tells
                     .then(|| {
                         let part = stream_id.is_some();
                         self.tell_refused(ctx, &reason, already_sent, part, &again, ck)
                     })
                     .transpose();
-                let untold = tell.is_err();
+                let not_journaled = tell.is_err();
                 let tell = tell.unwrap_or_else(|e| {
                     self.alert("refusal_not_told", &key, &e);
                     None
@@ -7090,7 +7100,7 @@ impl Host {
                     })
                     .transpose();
                 let text = ctx.job.refusal_line(now, reason.asked());
-                let says_line = (untold
+                let says_line = (not_journaled
                     || !(already_sent
                         || ctx.peer_has_it == Some(true)
                         || split
@@ -7132,6 +7142,13 @@ impl Host {
                     .unwrap_or_default();
                 if ctx.job.key != key {
                     joined.push(ctx.job.key.clone());
+                }
+                let teller = tell.as_ref().map(|tell| &tell.key);
+                let teller = teller.or_else(|| says_line.then_some(&ctx.job.key));
+                if let Some(teller) = teller.filter(|_| untold && !refused.is_empty())
+                    && let Err(e) = store.note_refused(teller, &refused, now)
+                {
+                    self.alert("refusal_not_noted", &key, &e.to_string());
                 }
                 if let Err(e) = notice.and_then(|task| {
                     store.refuse_turn(&key, reason, task.as_ref(), &joined, &notes, now)

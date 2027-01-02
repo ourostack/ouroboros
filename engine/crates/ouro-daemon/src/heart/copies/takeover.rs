@@ -399,6 +399,39 @@ mod tests {
         state.peers.insert("first".into(), peer);
     }
 
+    /// Both machines wrote "on it" and were refused: were each to take the other's word for the
+    /// answer, neither would tell the person.
+    #[test]
+    fn a_copy_that_was_refused_after_a_word_of_its_own_has_answered_once_it_told_of_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(NOW));
+        let (here, first) = (
+            copy(dir.path(), "second", &clock),
+            copy(dir.path(), "first", &clock),
+        );
+        let (chat, key) = ("teams:a:chat", "teams:teams:one");
+        hears(&here, &first, run(key, chat, "done", NOW));
+        assert_eq!(here.still_to_tell(key, false), Say::Done, "it answered");
+        let cases = [
+            ("queued", None, Say::Act),
+            ("running", None, Say::Act),
+            ("open", None, Say::Act),
+            ("done", Some(false), Say::Act),
+            ("done", Some(true), Say::Done),
+            ("done", None, Say::Done),
+        ];
+        for (state, went_out, says) in cases {
+            hears(&here, &first, run(key, chat, "done", NOW));
+            let mut tells = run("teams:teams:one#refused", chat, state, NOW);
+            tells.went_out = went_out;
+            (lock(&here.state).peers.get_mut("first").unwrap().note.turns).push(tells);
+            let now = here.still_to_tell(key, false);
+            assert_eq!(now, says, "{state} {went_out:?}");
+            // A machine that only comes back to the question leaves it, as after any answer.
+            assert_eq!(here.still_mine(key, false), Say::Done);
+        }
+    }
+
     fn request(session: &str, key: &str) -> TurnRequest {
         let mut req = TurnRequest::new(session, "Check results");
         req.inbound_key = Some(key.into());

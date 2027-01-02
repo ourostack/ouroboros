@@ -3571,6 +3571,13 @@ impl OtherCopies for Copies {
         self.left_to_me(key, taken)
     }
 
+    fn still_to_tell(&self, key: &str, taken: bool) -> Say {
+        match self.left_to_me(key, taken) {
+            Say::Done if !lock(&self.state).left_is_told(key) => Say::Act,
+            say => say,
+        }
+    }
+
     fn noted_lately(&self) -> bool {
         let (now, state) = (self.clock.now_ms(), lock(&self.state));
         now.saturating_sub(state.out_ms) < 2 * BEAT || !state.peers.values().any(|p| p.alive(now))

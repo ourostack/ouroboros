@@ -73,7 +73,21 @@ impl State {
     /// Whether a copy answered the message `key`, which another told of as open. One that still tells
     /// of it doesn't know that its own answer arrived.
     pub(super) fn left_is_answered(&self, key: &str) -> bool {
-        self.peers.values().map(|p| &p.note).any(|n| {
+        self.left_answered_by(key).next().is_some()
+    }
+
+    /// Whether the chat of a message [`Self::left_is_answered`] has all that copy had to say of it.
+    /// After a word of its own, a refused message reads as answered before its refusal is told.
+    pub(super) fn left_is_told(&self, key: &str) -> bool {
+        let tells = format!("{}{}", answers(key), ouro_sense_host::host::TELLS);
+        self.left_answered_by(key).any(|n| {
+            let mut turns = n.turns.iter().filter(|t| answers(&t.key) == tells);
+            turns.all(|t| t.state == "done" && t.went_out != Some(false))
+        })
+    }
+
+    fn left_answered_by(&self, key: &str) -> impl Iterator<Item = &Note> {
+        self.peers.values().map(|p| &p.note).filter(move |n| {
             let mut turns = n.turns.iter().filter(|t| answers(&t.key) == answers(key));
             let unsent = |t: &RecentTurn| t.went_out == Some(false);
             !n.unfinished.iter().any(|u| u.key == key)
@@ -100,8 +114,10 @@ impl State {
             }
             let took = p.note.unfinished.iter().any(|u| u.key == key);
             // Or it is trying again after its first turn failed.
+            // Or to tell the person that it was refused.
             let gets_on = p.trails.iter().any(|(on, t)| {
-                answers(on) == answers(key)
+                let on = answers(on);
+                on.strip_suffix(ouro_sense_host::host::TELLS).unwrap_or(on) == answers(key)
                     && now.saturating_sub(t.grew_ms.max(t.until_ms)) < SILENT
             });
             took && gets_on

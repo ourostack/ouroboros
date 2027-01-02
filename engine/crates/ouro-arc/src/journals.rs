@@ -300,6 +300,34 @@ ORDER BY i.seq DESC LIMIT ?1"
     )
 }
 
+/// Only what the turn that tells of the refusal sent counts as the word of it: an approval card, or
+/// anything else the refused turn sent, says nothing of that. A send of its own that certainly never
+/// left is none either. A later try of that turn speaks for it, under a key of its own.
+const REFUSED_UNTOLD_SQL: &str = "\
+SELECT i.idempotency_key, i.payload, t.inbound_key,
+       t.status IN ('pending', 'running')
+       OR EXISTS (SELECT 1 FROM control_flags r
+                  WHERE r.name = 'turn-refused:' || t.inbound_key AND r.value = 1)
+       OR EXISTS (SELECT 1 FROM side_effect_journal j
+                  WHERE j.idempotency_key > 'out:' || t.inbound_key || ':'
+                  AND j.idempotency_key < 'out:' || t.inbound_key || ';'
+                  AND j.status = 'attempted')
+FROM control_flags f
+JOIN inbound_journal i
+  ON i.idempotency_key = substr(f.name, 8, instr(f.name, char(10)) - 8)
+JOIN turn_attempts t ON t.inbound_key = substr(f.name, instr(f.name, char(10)) + 1)
+WHERE f.name > 'untold:' AND f.name < 'untold;' AND f.value = 1 AND i.received_at_ms >= ?1
+AND NOT EXISTS (SELECT 1 FROM side_effect_journal j
+                WHERE (j.idempotency_key > 'out:' || t.inbound_key || ':'
+                       AND j.idempotency_key < 'out:' || t.inbound_key || ';'
+                       OR j.idempotency_key > 'out:owed:' AND j.idempotency_key < 'out:owed;'
+                       AND instr(j.idempotency_key, ':' || t.inbound_key || ':') > 0)
+                AND j.status <> 'cleared'
+                AND NOT (j.receipt IS NULL AND j.attempts = 1
+                         AND EXISTS (SELECT 1 FROM control_flags u
+                                     WHERE u.name = 'unsent:' || j.idempotency_key AND u.value = 1)))
+ORDER BY i.seq";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SideEffectStatus {
     Attempted,
@@ -966,6 +994,56 @@ impl ArcStore {
         let parsed = rows.into_iter().rev().map(|(key, raw, sending)| {
             let payload = serde_json::from_str(&raw)?;
             Ok((key, payload, sending))
+        });
+        parsed.collect()
+    }
+
+    /// Notes the messages `refused` that a model refused, for the other machines: the turn `teller`
+    /// tells their chat of it, which an approval can give a key that doesn't say what it is about.
+    /// Each comes with whether nobody has answered it.
+    pub fn note_refused(
+        &self,
+        teller: &str,
+        refused: &[(String, bool)],
+        now_ms: u64,
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            (refused.iter()).try_for_each(|(key, open)| {
+                set_flag(tx, &format!("untold:{key}\n{teller}"), *open, now_ms)
+            })
+        })
+    }
+
+    /// The messages the turn `teller` tells its chat were refused, as [`Self::note_refused`] has
+    /// them.
+    pub fn refused_for(&self, teller: &str) -> Result<Vec<(String, bool)>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT substr(name, 8, length(name) - 8 - length(?1)), value FROM control_flags
+                 WHERE name > 'untold:' AND name < 'untold;'
+                   AND substr(name, -length(?1) - 1) = char(10) || ?1",
+            )?;
+            let rows = stmt.query_map([teller], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    /// The refused messages that came in since `since_ms`, that nobody answered and whose chat got
+    /// no word of it, each with its key, its journaled payload and the turn that tells of it,
+    /// oldest first. One comes with `false` when that turn is over, so its chat may have had its
+    /// word unless that turn is still owed.
+    pub fn refused_untold(&self, since_ms: u64) -> Result<Vec<(String, Value, String, bool)>> {
+        let since = to_i64(since_ms, "since_ms")?;
+        let rows: Vec<(String, String, String, bool)> = self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(REFUSED_UNTOLD_SQL)?;
+            let rows = stmt.query_map([since], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })?;
+        let parsed = rows.into_iter().map(|(key, raw, teller, waits)| {
+            let payload = serde_json::from_str(&raw)?;
+            Ok((key, payload, teller, waits))
         });
         parsed.collect()
     }
@@ -3954,6 +4032,96 @@ fn set_turn(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_message_is_untold_until_the_turn_that_tells_of_it_may_have_reached_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["one", "answered", "yes#refused"] {
+            let event = InboundEvent {
+                transport: "teams",
+                idempotency_key: key,
+                payload: &json!({"params": {}}),
+            };
+            store.record_inbound(&event, 1).unwrap();
+        }
+        let sends = |key: &str| {
+            let send = SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: "digest",
+                supports_idempotency: false,
+                can_reconcile: false,
+            };
+            store.begin_side_effect(&send, 2).unwrap();
+        };
+        // The card the refused turn had asked with.
+        sends("out:one:1");
+        store.record_receipt("out:one:1", &json!({}), 2).unwrap();
+        let refused = [("one".to_string(), true), ("answered".to_string(), false)];
+        store.note_refused("yes#refused", &refused, 2).unwrap();
+        assert_eq!(store.refused_for("yes#refused").unwrap().len(), 2);
+        assert!(store.refused_for("refused").unwrap().is_empty());
+        let untold = || {
+            let untold = store.refused_untold(0).unwrap().into_iter();
+            untold
+                .map(|(key, _, _, waits)| (key, waits))
+                .collect::<Vec<_>>()
+        };
+        let one = |waits| vec![("one".to_string(), waits)];
+        assert_eq!(untold(), one(true), "its turn waits");
+        store.begin_turn("yes#refused", 3, 3).unwrap();
+        assert_eq!(untold(), one(true), "it runs");
+        sends("out:yes#refused:1");
+        assert_eq!(untold(), [], "its word may be out");
+        store.mark_unsent("out:yes#refused:1", 4).unwrap();
+        assert_eq!(untold(), one(true), "it never left");
+        store.complete_turn("yes#refused").unwrap();
+        assert_eq!(untold(), one(true), "nor since");
+        store
+            .record_receipt("out:yes#refused:1", &json!({}), 5)
+            .unwrap();
+        assert_eq!(untold(), []);
+    }
+
+    #[test]
+    fn a_refused_message_is_told_by_a_later_try_of_the_turn_that_tells_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for key in ["teams:one", "teams:one#refused"] {
+            let event = InboundEvent {
+                transport: "teams",
+                idempotency_key: key,
+                payload: &json!({"params": {}}),
+            };
+            store.record_inbound(&event, 1).unwrap();
+        }
+        let refused = [("teams:one".to_string(), true)];
+        store
+            .note_refused("teams:one#refused", &refused, 2)
+            .unwrap();
+        // That turn failed, and its later try was refused, which ends both.
+        let notes = ouro_core::SteerNotes::default();
+        store
+            .refuse_turn("teams:one#refused", "refusal", None, &[], &notes, 3)
+            .unwrap();
+        let untold = || store.refused_untold(0).unwrap().len();
+        let sends = |key: &str| {
+            let send = SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: "digest",
+                supports_idempotency: false,
+                can_reconcile: false,
+            };
+            store.begin_side_effect(&send, 4).unwrap();
+        };
+        assert_eq!(untold(), 1);
+        sends("out:owed:build:teams:two#refused:1");
+        assert_eq!(untold(), 1, "that one tells of another message");
+        sends("out:owed:build:teams:one#refused:1");
+        assert_eq!(untold(), 0, "the host's own line may be out");
+    }
 
     #[test]
     fn a_group_read_sees_only_committed_members_while_settlement_sees_its_own_writes() {

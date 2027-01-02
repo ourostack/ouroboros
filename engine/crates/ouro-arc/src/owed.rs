@@ -871,6 +871,7 @@ impl ArcStore {
                  OR (name > 'peer-answered:' AND name < 'peer-answered;') \
                  OR (name > 'gave-way:' AND name < 'gave-way;') \
                  OR (name > 'unsent:' AND name < 'unsent;') \
+                 OR (name > 'untold:' AND name < 'untold;') \
                  OR (name > 'wrote:' AND name < 'wrote;'))",
                 params![before],
             )?)

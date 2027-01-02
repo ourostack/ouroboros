@@ -82,6 +82,8 @@ struct Model {
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// The turns whose call here took it, each with what it took and what lets the call go.
     hung: Mutex<Vec<(String, Arc<AtomicBool>, CancelToken)>>,
+    /// The same as `hang`, for the next call that no habit makes.
+    chat_hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
     /// Asked this, it calls [`LookUp`] before it answers.
     looks_up: Option<&'static str>,
@@ -96,6 +98,17 @@ struct Model {
     unready: AtomicBool,
     /// It refuses the next turn for what was written to it.
     refuses_words: AtomicBool,
+    /// The same of the next call that no habit makes: one once a tool has answered, if `true`.
+    refuses_in_chat: Mutex<Option<bool>>,
+    /// Once it has, the next such call hangs while this is set.
+    hangs_once_refused: Mutex<Option<Arc<AtomicBool>>>,
+    /// The next such call once a tool has answered hangs while this is set.
+    hangs_after_a_tool: Mutex<Option<Arc<AtomicBool>>>,
+    /// What its calls that no habit makes call until a tool has answered: a request can be let go
+    /// for news and made again, and nobody hears what the first one came to.
+    chat_tool: Mutex<Option<(&'static str, Value)>>,
+    /// It refuses to answer what this copy asks.
+    declines: AtomicBool,
 }
 
 /// Counts its calls on every copy.
@@ -185,7 +198,32 @@ impl ModelExecutor for Model {
         if self.fails.load(SeqCst) && self.tool.lock().unwrap().is_none() {
             return Err(ModelError::Invalid("a stand-in failure".into()));
         }
+        let mut ids = request.messages.iter().filter_map(|m| m.id.as_deref());
+        let habit = ids.any(|id| id.starts_with("turn:habit:"));
+        let of_a_tool = |m: &ouro_core::Message| {
+            let mut blocks = m.content.iter();
+            blocks.any(|b| matches!(b, ouro_core::ContentBlock::ToolResult { .. }))
+        };
+        if !habit {
+            let after_a_tool = request.messages.iter().any(of_a_tool);
+            if after_a_tool {
+                *self.chat_tool.lock().unwrap() = None;
+                if let Some(hangs) = self.hangs_after_a_tool.lock().unwrap().take() {
+                    *self.chat_hang.lock().unwrap() = Some(hangs);
+                }
+            }
+            let mut refuses = self.refuses_in_chat.lock().unwrap();
+            if *refuses == Some(after_a_tool) {
+                *refuses = None;
+                if let Some(hangs) = self.hangs_once_refused.lock().unwrap().take() {
+                    *self.chat_hang.lock().unwrap() = Some(hangs);
+                }
+                return Err(ModelError::Refused("not this".into()));
+            }
+        }
         let hang = stuck.map(|(_, hangs, _)| hangs);
+        let in_chat = || (!habit).then(|| self.chat_hang.lock().unwrap().take())?;
+        let hang = hang.or_else(in_chat);
         let hang = hang.or_else(|| self.hang.lock().unwrap().take());
         if let (Some(key), Some(hang)) = (key, &hang) {
             let hung = (key.to_string(), Arc::clone(hang), cancel.clone());
@@ -199,11 +237,17 @@ impl ModelExecutor for Model {
         if hang.is_some() && cancel.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
+        if self.declines.load(SeqCst) {
+            return Err(ModelError::Refused("refusal".into()));
+        }
         let last = request.messages.last();
         let looks_up = (self.looks_up)
             .filter(|what| last.is_some_and(|m| says(m, what)))
             .map(|_| ("look_up", json!({})));
-        if let Some((tool, input)) = self.tool.lock().unwrap().take().or(looks_up) {
+        let in_chat = (!habit).then(|| self.chat_tool.lock().unwrap().clone());
+        let tool = in_chat.flatten();
+        let tool = tool.or_else(|| self.tool.lock().unwrap().take());
+        if let Some((tool, input)) = tool.or(looks_up) {
             let call = ouro_core::ContentBlock::tool_use("call-1", tool, input);
             let events = [
                 ModelEvent::Block(call),
@@ -328,6 +372,7 @@ struct World {
     overlap: Option<Overlap>,
     chat: Chat,
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    chat_hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// The tool call the next model call on any copy makes; it takes it.
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
     /// What the copies' models look up first, and how often they did.
@@ -377,6 +422,7 @@ impl World {
             overlap: None,
             chat: Arc::default(),
             hang: Arc::default(),
+            chat_hang: Arc::default(),
             tool: Arc::default(),
             looks_up: None,
             looked_up: Arc::default(),
@@ -533,6 +579,7 @@ impl World {
             trace_turns: Default::default(),
             hang: Arc::clone(&self.hang),
             hung: Mutex::default(),
+            chat_hang: Arc::clone(&self.chat_hang),
             tool: Arc::clone(&self.tool),
             looks_up: self.looks_up,
             says: Arc::clone(&self.says),
@@ -541,6 +588,11 @@ impl World {
             fails: AtomicBool::new(false),
             unready: AtomicBool::new(false),
             refuses_words: AtomicBool::new(false),
+            refuses_in_chat: Mutex::default(),
+            hangs_once_refused: Mutex::default(),
+            hangs_after_a_tool: Mutex::default(),
+            chat_tool: Mutex::default(),
+            declines: AtomicBool::new(false),
         });
         let executor: Arc<dyn ModelExecutor> = model.clone();
         let host = if self.one_turn == Some(machine) {
@@ -10379,6 +10431,8 @@ fn a_text_cut_off_by_a_restart_is_answered_once_when_the_other_copy_has_imessage
     assert_eq!(restarted_while_answering_a_text(true, false).1, 1);
 }
 
+#[cfg(unix)]
+mod one_of_them_was_refused;
 #[cfg(unix)]
 mod slow_git;
 #[cfg(unix)]

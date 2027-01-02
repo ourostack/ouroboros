@@ -191,6 +191,15 @@ impl Host {
         let known: HashSet<String> = open.iter().map(|(key, ..)| key.clone()).collect();
         let owed = self.inner.store.owed_inbound(since_ms)?;
         let owed = owed.into_iter().flat_map(|chat| chat.messages);
+        let owed: Vec<_> = owed.collect();
+        // Nor is one a model refused, until its chat has the word of that.
+        let mut untold = self.inner.store.refused_untold(since_ms)?;
+        untold.retain(|(key, payload, teller, waits)| {
+            (*waits || owed.iter().any(|m| m.inbound_key == *teller))
+                && !known.contains(key)
+                && self.wrote_to(teller, payload).is_empty()
+        });
+        let owed = owed.into_iter();
         open.extend(
             owed.map(|m| {
                 let unsure = m.last_error.as_deref() == Some(ouro_arc::REPLY_UNCONFIRMED);
@@ -200,6 +209,7 @@ impl Host {
             .filter(|(_, payload, unsure)| *unsure || !payload["came_from"].is_null())
             .filter(|(key, payload, _)| !known.contains(key) && can_be_handed_over(key, payload)),
         );
+        open.extend((untold.into_iter()).map(|(key, payload, ..)| (key, payload, false)));
         {
             let active = lock(&self.inner.active_keys);
             lock(&self.inner.showing).retain(|key, _| {
@@ -383,6 +393,9 @@ impl Host {
     /// them after that: one that takes over then writes it there, or says that it may be a repeat,
     /// and of two that are on it at once, at least one knows of the other.
     pub(super) fn tell_first(&self, job: &Job, kind: OutboundKind) {
+        if !self.refused_of(job).is_empty() {
+            self.tell_and_hear(self.now());
+        }
         if !job.is_handed_over() {
             return;
         }
@@ -439,8 +452,13 @@ impl Host {
 
     /// Whether this copy may show an answer to `job`: not while another may be giving it.
     pub(super) fn may_show(&self, job: &Job) -> bool {
-        let copies = self.inner.copies.get().filter(|_| job.is_handed_over());
+        let refused = self.refused_of(job);
+        let asks = job.is_handed_over() || !refused.is_empty();
+        let copies = self.inner.copies.get().filter(|_| asks);
         copies.is_none_or(|c| {
+            if !refused.is_empty() {
+                return c.noted_lately() && self.say_of_each(c.as_ref(), &refused) == Say::Act;
+            }
             // A later try gives way to the message's own machine until the last moment, and words
             // that are out can't be taken back.
             let gives_way = owed::is_owed_replay(&job.key) && job.left.is_some();
@@ -453,17 +471,26 @@ impl Host {
     /// Whether another copy answered `job`, asked just before its answer goes out. Waits for as
     /// long as one is on it.
     pub(super) fn taken_over(&self, job: &Job) -> bool {
-        let Some(copies) = self.inner.copies.get().filter(|_| job.is_handed_over()) else {
+        let Some(copies) = self.inner.copies.get() else {
             return false;
         };
-        if owed::is_owed_replay(&job.key) {
+        let refused = self.refused_of(job);
+        let tells = !refused.is_empty();
+        if !tells && !job.is_handed_over() {
+            return false;
+        }
+        if !tells && owed::is_owed_replay(&job.key) {
             return self.owed_to_other(copies.as_ref(), job);
         }
         let chat = conv_key(&job.params.transport, &job.params.conversation_id);
         let looking = self.inner.looks.join(Looker::Chat(chat));
         loop {
             let look = looking.begin();
-            match copies.still_mine(&job.key, job.left.is_some()) {
+            let say = match tells {
+                true => self.say_of_each(copies.as_ref(), &refused),
+                false => copies.still_mine(&job.key, job.left.is_some()),
+            };
+            match say {
                 Say::Act => return false,
                 Say::Wait if self.inner.closed.load(Ordering::SeqCst) => return false,
                 Say::Wait => {
@@ -474,6 +501,13 @@ impl Host {
                     lock(&self.inner.given_way).insert(job.key.clone());
                     self.heard_elsewhere(&job.key);
                     self.answers_no_other(&job.key);
+                    if tells {
+                        for (key, _) in &refused {
+                            self.heard_elsewhere(key);
+                        }
+                        // Nobody needs its word any more.
+                        self.answered_there(&job.key);
+                    }
                     self.emit(
                         "answered_by_another_copy",
                         Level::Info,
@@ -483,6 +517,77 @@ impl Host {
                 }
             }
         }
+    }
+
+    /// What the refused turn of `ctx` had read that another copy can finish, without what is read
+    /// `again` alone, and whether nobody has answered it. What the turn sent with a tool answers
+    /// what it had read by then, also when that may have arrived. A card it asked with answers
+    /// nothing.
+    pub(super) fn refused_messages(
+        &self,
+        ctx: &Ctx<'_>,
+        ck: &str,
+        already_sent: bool,
+        again: &[Job],
+    ) -> Vec<(String, bool)> {
+        let origin = &ctx.origin.key;
+        if self.inner.copies.get().is_none() || ctx.job.tells_refused() {
+            return Vec::new();
+        }
+        let sends = lock(&self.inner.showing)
+            .get(ctx.job.message())
+            .map_or(0, |on| on.own_sends);
+        let wrote = already_sent || sends > 0 || !self.written(ctx).is_empty();
+        let mut read = vec![ouro_arc::answers(origin).to_string()];
+        if ctx.job.key != *origin {
+            // Before it asked for the approval. The card settled those.
+            read.extend(self.inner.store.joined_to(origin).unwrap_or_default());
+        }
+        let mut read: Vec<_> = read.into_iter().map(|key| (key, !wrote)).collect();
+        let absorbed = self.on_conv(ck, |conv| {
+            let turn = &conv.turn;
+            let through = turn.written_through.max(turn.opened_with);
+            let all = turn.absorbed.iter().enumerate();
+            all.filter(|(_, job)| !job.is_handed() && !turn.cut.contains(&job.key))
+                .map(|(at, job)| (job.key.clone(), !wrote || at >= through))
+                .collect::<Vec<_>>()
+        });
+        read.extend(absorbed.unwrap_or_default());
+        let alone = |key: &str| {
+            let mut again = again.iter();
+            again.any(|job| job.key.strip_suffix(super::ALONE) == Some(key))
+        };
+        read.retain(|(key, _)| !alone(key) && self.may_be_others(key));
+        read
+    }
+
+    /// What the other copies say of `refused`: `Done` once each was answered there. What the refused
+    /// turn had sent itself changes nothing of that.
+    pub(super) fn say_of_each(&self, copies: &dyn Copies, refused: &[(String, bool)]) -> Say {
+        let store = &self.inner.store;
+        let mut all = Say::Done;
+        for (key, _) in refused {
+            let taken = store.is_taken_over(key).unwrap_or(false);
+            match copies.still_to_tell(key, taken) {
+                Say::Act => return Say::Act,
+                Say::Wait => all = Say::Wait,
+                Say::Done => {}
+            }
+        }
+        all
+    }
+
+    /// What the turn `job` tells its chat was refused, of what another copy can answer.
+    fn refused_of(&self, job: &Job) -> Vec<(String, bool)> {
+        match job.tells_refused() {
+            true => self.refused_for(&job.key),
+            false => Vec::new(),
+        }
+    }
+
+    fn refused_for(&self, key: &str) -> Vec<(String, bool)> {
+        let refused = self.inner.store.refused_for(ouro_arc::answers(key));
+        refused.unwrap_or_default()
     }
 
     /// Whether the turn `key` left its answer to another copy.
@@ -583,6 +688,10 @@ impl Host {
     /// What the other copies' notes say of the send `key` of a turn one of them can have taken over.
     pub(super) fn says_of_handed_over(&self, key: &str) -> Say {
         let turn = turn_of_send(key).map(ouro_arc::answers);
+        let refused = turn.map(|turn| self.refused_for(turn)).unwrap_or_default();
+        if let Some(copies) = self.inner.copies.get().filter(|_| !refused.is_empty()) {
+            return self.say_of_each(copies.as_ref(), &refused);
+        }
         let turn = turn.filter(|turn| self.may_be_others(turn));
         let Some((turn, copies)) = turn.zip(self.inner.copies.get()) else {
             return Say::Act;
@@ -598,6 +707,11 @@ impl Host {
             .is_some_and(|payload| can_be_handed_over(key, &payload))
     }
 
+    /// Whether the turn `key` answers such a message, or tells that one was refused.
+    pub(super) fn asks_others(&self, key: &str) -> bool {
+        self.may_be_others(key) || !self.refused_for(key).is_empty()
+    }
+
     fn payload_of(&self, key: &str) -> Option<Value> {
         let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
         self.recall_payload(sql, &[key])
@@ -606,7 +720,7 @@ impl Host {
     /// Whether the send `key`, about to be tried again, is left because another copy answered.
     pub(super) fn left_to_other(&self, key: &str) -> bool {
         let turn = turn_of_send(key);
-        let Some(turn) = turn.filter(|turn| self.may_be_others(ouro_arc::answers(turn))) else {
+        let Some(turn) = turn.filter(|turn| self.asks_others(ouro_arc::answers(turn))) else {
             return false;
         };
         loop {
@@ -632,6 +746,9 @@ impl Host {
         sense_id: &str,
         conversation_id: &str,
     ) -> Result<(), String> {
+        const NOT_SENT: &str = "not sent: your copy on another machine has answered this message \
+             meanwhile, or is answering it, so the person gets that answer. End this turn without \
+             writing to them.";
         let job = lock(&self.inner.convs).running.values().find_map(|conv| {
             let mailbox = conv.turn.mailbox.as_ref()?;
             let here = conv.turn.sense_id == sense_id
@@ -639,6 +756,13 @@ impl Host {
                 && mailbox.token.shares_mailbox(token);
             here.then(|| conv.turn.opening.clone())
         });
+        if let Some(job) = job.as_ref().filter(|job| !self.refused_of(job).is_empty()) {
+            self.tell_and_hear(self.now());
+            return match self.taken_over(job) {
+                true => Err(NOT_SENT.into()),
+                false => Ok(()),
+            };
+        }
         let Some(job) = job.filter(Job::is_handed_over) else {
             return Ok(());
         };
@@ -661,10 +785,6 @@ impl Host {
         if let Some(now) = lock(&self.inner.showing).get_mut(job.message()) {
             now.own_sends = now.own_sends.saturating_sub(1);
         }
-        Err(
-            "not sent: your copy on another machine has answered this message meanwhile, or is \
-             answering it, so the person gets that answer. End this turn without writing to them."
-                .into(),
-        )
+        Err(NOT_SENT.into())
     }
 }
