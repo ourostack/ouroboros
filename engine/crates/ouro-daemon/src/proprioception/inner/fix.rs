@@ -183,6 +183,9 @@ pub(crate) fn dispatch(
     let found = streaks(arc, daemon.bundle().root(), &chats)?;
     let (new, looked_at): (Vec<_>, Vec<_>) = found.into_iter().partition(|s| s.handoff.is_none());
     let mut paid = false;
+    if !stops() && new.iter().any(|s| s.report["fingerprint"].is_string()) {
+        same_fault::read_again(daemon, arc, cached)?;
+    }
     for streak in new {
         let incident = &key(&[&streak.id])[..12];
         let id = receipt_id(&streak.id);
@@ -305,7 +308,9 @@ fn came_back(
         return Ok(Back::No);
     };
     let seen = fault["seen"].as_u64().unwrap_or_default();
-    if streak.last_seen <= fault["seen_ms"].as_u64().unwrap_or_default()
+    let again = streak.last_seen > fault["seen_ms"].as_u64().unwrap_or_default();
+    // Until who has the issue could be read, they haven't heard of this case.
+    if (!again && fault["owner_unread"] != true)
         || (fault["diagnosed_closed"] == true && streak.count < seen.saturating_mul(2))
     {
         return Ok(Back::No);
@@ -328,6 +333,12 @@ fn came_back(
     fault["seen_ms"] = json!(streak.last_seen);
     fault["seen"] = json!(streak.count);
     fault["unread"] = json!(false);
+    if !open && !again {
+        fault["owner_unread"] = json!(false);
+        fault["closed"] = json!(true);
+        arc.cas_update(KIND_HABIT_RECEIPTS, id, earlier.generation, &earlier.body)?;
+        return Ok(Back::No);
+    }
     if !open {
         let report = streak.report["fingerprint"].as_str().unwrap_or_default();
         friction::drop_same_fault(daemon.bundle().root(), report);
@@ -338,12 +349,23 @@ fn came_back(
                 "seen_ms": streak.last_seen, "seen": streak.count}),
         ));
     }
-    let owner = std::mem::replace(&mut fault["claimed_by"], claim["claimed_by"].clone());
+    fault["closed"] = json!(false);
+    // Who had it stands until GitHub says otherwise.
+    let owner = fault["claimed_by"].clone();
+    let unread = claim["claim"] == "unknown";
+    if !unread {
+        fault["claimed_by"] = claim["claimed_by"].clone();
+    }
+    fault["owner_unread"] = json!(joined && unread);
     let fault = fault.clone();
     arc.cas_update(KIND_HABIT_RECEIPTS, id, earlier.generation, &earlier.body)?;
     if joined && owner != fault["claimed_by"] {
         let incident = &key(&[&streak.id])[..12];
         same_fault::tell(daemon, arc, &fault, (incident, &streak.report));
+    }
+    if unread {
+        same_fault::asked(daemon, arc, &issue, &claim);
+        return Ok(Back::Unknown);
     }
     Ok(Back::No)
 }

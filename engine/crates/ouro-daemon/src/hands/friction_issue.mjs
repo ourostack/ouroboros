@@ -83,6 +83,8 @@ async function committed({ repo, number }) {
 const marker = /^<!-- ouro-claim(-release)?: ([\w.-]+) -->$/u
 
 async function claim({ repo, number, route }) {
+  // Who has it can stay unread when the issue itself was read.
+  let unsure = unknown
   try {
     const issue = await read(route).catch(error => {
       if (error.gone) return { state: "gone" }
@@ -91,6 +93,7 @@ async function claim({ repo, number, route }) {
     if (issue.state === "gone") return { claim: "gone", claim_note: "GitHub shows no such issue to this account. Check its link." }
     if (issue.state === "closed") return { claim: "closed" }
     if (issue.state !== "open") return unknown
+    unsure = { ...unknown, open: true }
     let owner, since
     const said = [...await read(`${route}/comments?per_page=100`, true), ...await committed({ repo, number })]
     for (const comment of said.sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))) {
@@ -105,7 +108,7 @@ async function claim({ repo, number, route }) {
         continue
       }
       const at = Date.parse(comment.created_at)
-      if (!Number.isFinite(at)) return unknown
+      if (!Number.isFinite(at)) return unsure
       if (!owner || owner === name || from === owner || at - since > lapse) {
         owner = name
         since = at
@@ -117,18 +120,18 @@ async function claim({ repo, number, route }) {
       for (const pull of await read(`repos/${repo}/pulls?state=open&per_page=100`, true)) {
         if (!cites.test(pull.body) || !pull.head.repo) continue
         const head = pull.head.repo.full_name
-        if (!/^[\w.-]+\/[\w.-]+$/u.test(head)) return unknown
+        if (!/^[\w.-]+\/[\w.-]+$/u.test(head)) return unsure
         const ref = encodeURIComponent(`refs/heads/${pull.head.ref}`)
         const activity = await read(`repos/${head}/activity?ref=${ref}&per_page=1`)
-        if (!Array.isArray(activity)) return unknown
+        if (!Array.isArray(activity)) return unsure
         if (activity.length) since = Math.max(since, Date.parse(activity[0].timestamp))
       }
-      if (!Number.isFinite(since)) return unknown
+      if (!Number.isFinite(since)) return unsure
       if (Date.now() - since > lapse) return { claim: "unclaimed" }
     }
     return { claim: "claimed", claimed_by: owner }
   } catch {
-    return unknown
+    return unsure
   }
 }
 
@@ -179,9 +182,11 @@ async function checked(url) {
   const issue = target(url)
   if (!issue) return { url, claim: "gone", claim_note: "Its repository has no queue that this reads. Check its link." }
   let found = await claim(issue)
-  if (found === unknown || found.claim === "gone") {
+  if (found.claim === "unknown" || found.claim === "gone") {
+    const { open } = found
     await signIn(issue.repo)
     found = await claim(issue)
+    if (open && found.claim === "unknown") found = { ...found, open }
   }
   return { url, ...found }
 }
