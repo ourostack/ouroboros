@@ -625,6 +625,43 @@ fn shell_session_id_identifies_the_caller_even_with_a_stale_parent() {
     assert_eq!(std::env::var("OURO_SESSION_ID").unwrap(), STALE);
 }
 
+#[cfg(unix)]
+#[test]
+fn only_a_handed_off_jobs_commands_are_told_where_to_note_claims() {
+    let work = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let sandbox = Arc::new(Sandbox::detect());
+    let jobs = manager(state.path(), sandbox.clone());
+    let shell = ShellTools::new(work.path(), spec(), sandbox, jobs);
+    let told = |session: &str, trust: Trust| {
+        let caller = ToolContext {
+            trust,
+            session_id: session.into(),
+            ..ctx()
+        };
+        let call = ToolCall {
+            id: "call".into(),
+            name: "shell".into(),
+            input: json!({"command": r#"echo "$OURO_CLAIMS""#}),
+        };
+        let out = shell.execute(&call, &caller);
+        let body: Value = serde_json::from_str(&out.content).unwrap();
+        body["stdout"].as_str().unwrap().trim().to_string()
+    };
+    let notes = state.path().join("claims/handoff-1-ab.tsv");
+    for session in ["scheduled:handoff-1-ab", "scheduled:handoff-1-ab/sub-2"] {
+        assert_eq!(Path::new(&told(session, Trust::Family)), notes);
+    }
+    assert!(notes.parent().unwrap().is_dir());
+    for session in [
+        "teams:chat",
+        "scheduled:task-1-ab",
+        "scheduled:handoff-/../x",
+    ] {
+        assert_eq!(told(session, Trust::Family), "", "{session}");
+    }
+}
+
 #[test]
 fn a_shell_passes_on_its_turns_trust_until_its_time_limit() {
     let work = tempfile::tempdir().unwrap();

@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
+/// Names the file in which `gh ouro-pr` notes the claims a handed-off job makes.
+pub const CLAIM_NOTES: &str = "OURO_CLAIMS";
+
 #[derive(Debug, thiserror::Error)]
 pub enum JobError {
     #[error(transparent)]
@@ -389,10 +392,28 @@ impl JobManager {
         }
         let until_ms = limit_ms.map(|limit| SystemClock.now_ms().saturating_add(limit));
         cmd.env.push(("OURO_SESSION_ID".into(), id));
+        if let Some(notes) = self.claim_notes(ctx) {
+            cmd.env
+                .push((CLAIM_NOTES.into(), notes.to_string_lossy().into_owned()));
+        }
         cmd.env
             .push((Trust::SHELL_ENV.into(), ctx.trust.for_shell(until_ms)));
         cmd.held = exit.is_some_and(|(_, held)| held) && !cfg!(windows);
         Ok(cmd)
+    }
+
+    /// Where `gh ouro-pr` notes the claims that a handed-off job, or a sub-agent of it, makes: the
+    /// daemon looks after those. Only a Family turn's commands can write there.
+    fn claim_notes(&self, ctx: &ToolContext) -> Option<PathBuf> {
+        let job = ctx.session_id.strip_prefix("scheduled:")?;
+        let job = job.split("/sub-").next()?;
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        if ctx.trust != Trust::Family || !job.starts_with("handoff-") || !job.chars().all(plain) {
+            return None;
+        }
+        let folder = self.dir.parent()?.join("claims");
+        std::fs::create_dir_all(&folder).ok()?;
+        Some(folder.join(format!("{job}.tsv")))
     }
 
     /// Starts `command` in the background under `spec` and returns its job id. Of the job's
