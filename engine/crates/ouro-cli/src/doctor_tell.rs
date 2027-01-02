@@ -287,6 +287,10 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
                     .zip(told)
                     .is_some_and(|(now, told)| crate::doctor_custody::may_still_be(now, told))
             })
+            || lines
+                .iter()
+                .flat_map(|l| &l.unasked)
+                .any(|entry| peers::covers(entry, line))
     })
 }
 
@@ -1073,7 +1077,8 @@ pub(crate) fn tell(
                 let missing = lines
                     .iter()
                     .filter(|l| l.unread && (!l.ok || left_alone(l) || l.problem.is_none()))
-                    .map(|l| peers::unread_scope(&l.area, l.problem.as_deref(), l.ok));
+                    .map(|l| peers::unread_scope(&l.area, l.problem.as_deref(), l.ok))
+                    .chain(lines.iter().flat_map(|l| l.unasked.clone()));
                 reads.observe(&m.agent, run.read_ms, red, missing, |k| unread(k, results));
             }
         }
@@ -2190,6 +2195,82 @@ mod tests {
         let mut cut_short = crate::doctor_report::lines(&json!({"lanes": {}}));
         cut_short.push(line("doctor", false, "ran out of time"));
         assert_eq!(cleared(cut_short), ["infra site: down"]);
+    }
+
+    #[test]
+    fn a_tool_server_is_told_once_across_an_unread_daemon_status() {
+        let mut runs = runs();
+        let read = |runtime: Value| {
+            let mut data = runtime;
+            data["lanes"] = json!({});
+            vec![(member("slugger"), crate::doctor_report::lines(&data))]
+        };
+        let red = read(json!({"mcp": {"servers": [
+            {"name": "web", "status": "failed", "error": "could not start"}
+        ]}}));
+        assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
+        let before = std::fs::read(said(runs.home.path())).unwrap();
+        for status in [None, Some(json!({"status": "ok", "senses": []}))] {
+            runs = Runs {
+                home: runs.home,
+                ..self::runs()
+            };
+            let mut data = json!({"mcp": {"unlisted": ["web"]}});
+            crate::doctor_report::add_unasked(status.as_ref(), &[], &mut data);
+            let down = read(data);
+            let unavailable = runs.run(None, &down, &down);
+            assert_eq!(unavailable["cleared"], 0);
+            assert_eq!(unavailable["sent"], false);
+            assert_eq!(std::fs::read(said(runs.home.path())).unwrap(), before);
+            assert!(runs.sent.borrow().is_empty());
+        }
+        runs = Runs {
+            home: runs.home,
+            ..self::runs()
+        };
+        let back = runs.run(None, &red, &red);
+        assert_eq!(back["new_red"], 0);
+        assert_eq!(back["cleared"], 0);
+        assert!(runs.sent.borrow().is_empty());
+
+        runs = Runs {
+            home: runs.home,
+            ..self::runs()
+        };
+        let green = read(json!({"mcp": {"servers": [
+            {"name": "web", "status": "connected"}
+        ]}}));
+        assert_eq!(settled(&runs, &green)["cleared"], 1);
+        assert_eq!(runs.sent.borrow().len(), 1);
+        assert!(
+            runs.sent.borrow()[0].contains("green now"),
+            "{:?}",
+            runs.sent.borrow()
+        );
+        runs = Runs {
+            home: runs.home,
+            ..self::runs()
+        };
+        assert_eq!(runs.run(None, &green, &green)["sent"], false);
+        assert!(runs.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn unread_runtime_areas_keep_their_faults_without_hiding_other_recoveries() {
+        let areas = ["mcp", "waiting", "turns", "macos", "desk"];
+        let told = areas
+            .into_iter()
+            .chain(["lanes"])
+            .map(|area| {
+                let red = line(area, false, "broken");
+                (key("slugger", &red), red.says)
+            })
+            .collect();
+        let data = json!({"lanes": {}, "unread_areas": areas});
+        let down = vec![(member("slugger"), crate::doctor_report::lines(&data))];
+        let (fresh, cleared) = news(&down, &told);
+        assert!(fresh.is_empty());
+        assert_eq!(cleared, ["slugger lanes: broken"]);
     }
 
     #[test]
@@ -4252,6 +4333,43 @@ mod tests {
             assert!(lines.iter().all(|l| l.area != "mcp"), "{lines:?}");
             assert_eq!(cleared(lines).len(), told.len());
         }
+    }
+
+    /// #5366: these areas come only from the running daemon.
+    #[test]
+    fn what_only_the_daemon_can_say_stays_told_until_it_answers_in_full() {
+        let full = json!({"mcp_servers": {"servers": [{"name": "desk", "connected": true}]}});
+        let health = json!({"status": "ok", "senses": []});
+        let areas = [
+            "build", "copilot", "desk", "lanes", "macos", "turns", "waiting",
+        ];
+        let told: BTreeMap<String, String> = areas
+            .into_iter()
+            .chain(["work"])
+            .map(|area| format!("slugger {area}: it was broken"))
+            // Another problem of an area that is only partly unread.
+            .chain(["slugger copilot: it ends soon".to_string()])
+            .map(|key| (key, "red".to_string()))
+            .collect();
+        let cleared = |status: Option<Value>| {
+            let mut data = json!({"lanes": {}, "desk": {"version": "1", "skills": 1,
+                "servers": status.as_ref().map(|s| &s["mcp_servers"]["servers"])}});
+            let unsettled = ["lanes", "copilot: it was broken"].map(String::from);
+            crate::doctor_report::add_unasked(status.as_ref(), &unsettled, &mut data);
+            news(
+                &[(member("slugger"), crate::doctor_report::lines(&data))],
+                &told,
+            )
+            .1
+        };
+        let mac = cfg!(target_os = "macos");
+        for partial in [None, Some(health)] {
+            let cleared = cleared(partial);
+            assert!(cleared.contains(&"slugger work: it was broken".to_string()));
+            assert!(cleared.contains(&"slugger copilot: it ends soon".to_string()));
+            assert_eq!(cleared.len(), if mac { 2 } else { 3 }, "{cleared:?}");
+        }
+        assert_eq!(cleared(Some(full)).len(), told.len());
     }
 
     #[test]

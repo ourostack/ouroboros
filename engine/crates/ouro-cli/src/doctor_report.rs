@@ -24,7 +24,7 @@ use ouro_daemon::{
     Daemon, HABIT_CANNOT_RUN, HABIT_LATE, PLUGIN_CHECK,
     nerves::{imessage_health, plugin_health},
 };
-use ouro_mind::{Diagnostic, RepairActor, Severity};
+use ouro_mind::{Diagnostic, LaneName, RepairActor, Severity};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -210,12 +210,20 @@ pub(super) fn report_with(
     let held = status.as_ref().map(|s| &s["credentials_held"]);
     let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
     checking("which models are offered", &data);
+    // Areas with a finding only the running daemon can settle.
+    let mut unsettled = Vec::new();
+    let mut unheld = |d: &Diagnostic| {
+        if held.is_none_or(|h| !h.is_array()) {
+            unsettled = vec!["lanes".to_string()];
+        }
+        unheld(held, d)
+    };
     let unoffered: Vec<_> = offers(daemon)
         .into_iter()
         .filter(|d| match d.code.as_str() {
-            "lane_credential_not_stored" => probe || unheld(held, d),
+            "lane_credential_not_stored" => probe || unheld(d),
             // An ssh login can't open the login keychain, whatever the daemon can.
-            "lane_credential_unreadable" => !over_ssh || unheld(held, d),
+            "lane_credential_unreadable" => !over_ssh || unheld(d),
             _ => true,
         })
         .collect();
@@ -512,6 +520,21 @@ pub(super) fn report_with(
     let checked = daemon.check_sign_ins_with_context(sign_ins);
     let here = daemon.credentials().sign_ins(daemon.clock().now_ms());
     let running = status.as_ref().map(|s| &s["sign_ins"]);
+    let lanes = [LaneName::Outward, LaneName::Inner].into_iter();
+    let mut used = lanes.flat_map(|lane| {
+        let others = ouro_daemon::parse_lane_fallbacks(agent_cfg, lane);
+        let first = agent_cfg.lane(lane).provider.clone();
+        first
+            .into_iter()
+            .chain(others.into_iter().map(|f| f.provider))
+    });
+    let copilot = used.any(|p| matches!(p.as_str(), "github-copilot" | "copilot"));
+    // An ssh login can't tell whether there are two.
+    let maybe_two = copilot && (over_ssh || checked.maybe_two);
+    if checked.both.is_some() || maybe_two {
+        unsettled.extend(unsettled_refusals(&here));
+    }
+    add_unasked(status.as_ref(), &unsettled, &mut data);
     if let Some(sign_ins) = copilot_sign_ins(checked.both.as_deref(), &here, running, &folder) {
         if copilot_lines(&sign_ins).iter().any(|line| !line.ok) {
             data["ok"] = json!(false);
@@ -943,6 +966,8 @@ pub(crate) struct Line {
     /// Problems that may still be there though no line is red for them: what they are about hasn't
     /// been tried yet.
     pub untried: Vec<String>,
+    /// Other areas, or single problems of one (`area: problem`), this line says couldn't be read.
+    pub unasked: Vec<String>,
     /// Traffic alone can't prove delivery. Unlike an unread check, it doesn't keep a
     /// previous fault open after the sense has recovered.
     pub incoming_unproven: bool,
@@ -1040,6 +1065,9 @@ impl Line {
         }
         if self.settles {
             line["settles"] = json!(true);
+        }
+        if !self.unasked.is_empty() {
+            line["unasked"] = json!(self.unasked);
         }
         line
     }
@@ -1217,7 +1245,7 @@ fn copilot_lines(sign_ins: &Value) -> Vec<Line> {
                 format!("sign in again: {again}")
             }),
             actor: (!ok).then(|| "agent-runnable".into()),
-            problem: Some(format!("sign_in_refused {name}")),
+            problem: Some(format!("{SIGN_IN_REFUSED}{name}")),
             unread: ok && s["listed"] != true && s["answered_ms_ago"].is_null(),
             ..Line::default()
         }
@@ -2678,7 +2706,13 @@ fn desk_line(desk: &Value) -> Option<Line> {
         format!("{why}; the daemon fetches it when a turn next needs it")
     });
     let Some(servers) = desk["servers"].as_array() else {
-        return Some(Line::green("desk", has));
+        return Some(Line {
+            unread: true,
+            ..Line::green(
+                "desk",
+                format!("{has}; tool servers not checked: daemon status could not be read"),
+            )
+        });
     };
     let name = |s: &Value| text(&s["name"]);
     let desks: Vec<&Value> = servers
@@ -2801,11 +2835,81 @@ fn package_line(server: &Value) -> Option<Line> {
     Some(line)
 }
 
+/// Whether this is a daemon's full status.
+fn lists_servers(status: Option<&Value>) -> bool {
+    status.is_some_and(|s| s["mcp_servers"]["servers"].is_array())
+}
+
+/// The refusals of a Copilot sign-in that this process didn't settle. A turn met them, and only a
+/// model's answer ends one, not a listing.
+fn unsettled_refusals(here: &[Value]) -> impl Iterator<Item = String> {
+    let answered = |name: &str| {
+        let own = here.iter().find(|s| s["credential"] == name);
+        own.is_some_and(|s| !s["answered_ms_ago"].is_null())
+    };
+    ["github-copilot", SECOND_COPILOT]
+        .into_iter()
+        .filter(move |name| !answered(name))
+        .map(|name| format!("copilot: {SIGN_IN_REFUSED}{name}"))
+}
+
+/// Names what only a daemon's full status says, when `status` isn't one: `/health` answers without
+/// it when the daemon can't read its own status. `unsettled` are the areas that only sometimes
+/// need it.
+pub(super) fn add_unasked(status: Option<&Value>, unsettled: &[String], data: &mut Value) {
+    if !lists_servers(status) {
+        let mac = cfg!(target_os = "macos").then_some("macos");
+        let areas = ["waiting", "turns"].into_iter().chain(mac);
+        let areas = areas
+            .chain(["build"])
+            .chain(unsettled.iter().map(String::as_str));
+        data["unread_areas"] = json!(areas.collect::<Vec<_>>());
+    }
+}
+
+/// Starts the problem of a Copilot sign-in that GitHub refuses, before its name.
+const SIGN_IN_REFUSED: &str = "sign_in_refused ";
+
+/// The area of the line that says which others couldn't be read.
+pub(crate) const UNASKED: &str = "daemon";
+
+/// What doctor asks only the running daemon, when it didn't get its full status. What was red
+/// there has not cleared.
+fn unasked_line(areas: &Value) -> Option<Line> {
+    let areas: Vec<String> = areas.as_array()?.iter().map(text).collect();
+    let mut named: Vec<&str> = areas
+        .iter()
+        .map(|area| match area.as_str() {
+            "waiting" => "messages waiting for an answer",
+            "turns" => "running turns",
+            "macos" => "macOS access",
+            "build" => "installed senses",
+            "lanes" => "whether turns have the lane credential that doctor couldn't read",
+            other => match other.strip_prefix("copilot: ") {
+                Some(_) => "whether models refuse a Copilot sign-in",
+                None => other,
+            },
+        })
+        .collect();
+    named.dedup();
+    Some(Line {
+        unread: true,
+        unasked: areas.clone(),
+        ..Line::green(
+            UNASKED,
+            format!(
+                "couldn't check {}: the daemon isn't running, or didn't give its full status; run `ouro-v2 doctor` again once the daemon answers",
+                named.join(", ")
+            ),
+        )
+    })
+}
+
 /// The names of the tool servers this agent has, when `status` doesn't list how they are: no
 /// daemon answered, as while one starts, or it couldn't read its own status. What they were red
 /// for has not cleared. `configured` leaves out an entry it can't read, which `named` still has.
 fn unlisted_servers(status: Option<&Value>, configured: &Value, named: &[String]) -> Option<Value> {
-    if status.is_some_and(|s| s["mcp_servers"]["servers"].is_array()) {
+    if lists_servers(status) {
         return None;
     }
     let servers = configured["servers"].as_array()?;
@@ -3389,6 +3493,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let kills = data["macos_kills"].as_str();
     out.extend(kills.map(|says| Line::green(crate::launchd_check::MACOS_KILLS, says)));
     out.extend(mcp_lines(&data["mcp"]));
+    out.extend(unasked_line(&data["unread_areas"]));
     let custody = |d: &Value| text(&d["code"]).starts_with("custody_");
     out.extend(
         diagnostics
@@ -3839,6 +3944,47 @@ mod tests {
         ] {
             let found = lines(&json!({"sandbox": quiet}));
             assert!(found.iter().all(|l| l.area != "shell"), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn missing_daemon_status_leaves_runtime_areas_unproven_not_green() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ada.ouro");
+        std::fs::create_dir(&root).unwrap();
+        for desk in [true, false] {
+            std::fs::write(
+                root.join("agent.json"),
+                json!({"name": "ada", "desk": desk}).to_string(),
+            )
+            .unwrap();
+            let daemon = Daemon::open(&root).unwrap();
+            let health = json!({"status": "ok", "senses": []});
+            for status in [None, Some(&health)] {
+                let mut report = bundle_report(&daemon, status, None);
+                add_unasked(status, &[], &mut report);
+                let found = lines(&report);
+                let line = found.iter().find(|l| l.area == UNASKED).unwrap();
+                assert!(line.unread && line.unproven(), "{line:?}");
+                assert_eq!(line.to_json()["unasked"], report["unread_areas"]);
+                assert!(line.unasked.iter().any(|area| area == "waiting"));
+                assert!(line.unasked.iter().any(|area| area == "turns"));
+                assert_eq!(
+                    line.unasked.iter().any(|area| area == "macos"),
+                    cfg!(target_os = "macos")
+                );
+                let rendered = row(line, 0);
+                assert!(rendered.contains("unproven"), "{rendered}");
+                assert!(rendered.contains("couldn't check"), "{rendered}");
+                assert!(rendered.contains("run `ouro-v2 doctor`"), "{rendered}");
+                if !desk {
+                    assert!(!found.iter().any(|l| l.area == "desk" && l.unread));
+                }
+            }
+            let full = json!({"mcp_servers": {"servers": []}});
+            let mut read = bundle_report(&daemon, Some(&full), None);
+            add_unasked(Some(&full), &[], &mut read);
+            assert!(read["unread_areas"].is_null());
         }
     }
 
@@ -5266,9 +5412,15 @@ for line in sys.stdin:
         );
         let desk = |servers: Value| json!({"version": "3.2.953", "skills": 51, "servers": servers});
         let has = "Desk 3.2.953, 51 skills";
+        assert!(desk_line(&desk(Value::Null)).unwrap().unproven());
+        assert!(!desk_line(&json!({"off": true})).unwrap().unproven());
         assert_eq!(
             line(desk(Value::Null)),
-            Some((true, has.into(), String::new()))
+            Some((
+                true,
+                format!("{has}; tool servers not checked: daemon status could not be read"),
+                String::new()
+            ))
         );
         let served = json!([{"name": "desk", "connected": true}, {"name": "desk-ari", "connected": false}, {"name": "gh"}]);
         let says = format!("{has}, served as desk, desk-ari");
@@ -5292,7 +5444,14 @@ for line in sys.stdin:
         let missing =
             |servers: Value| line(json!({"error": "not here yet", "servers": servers})).unwrap();
         let coming = "not here yet; the daemon fetches it when a turn next needs it";
-        assert_eq!(missing(Value::Null), (true, coming.into(), String::new()));
+        assert_eq!(
+            missing(Value::Null),
+            (
+                true,
+                format!("{coming}; tool servers not checked: daemon status could not be read"),
+                String::new()
+            )
+        );
         let stopped = json!([{"name": "desk", "connected": false}]);
         let (ok, says, _) = missing(stopped);
         assert!(ok && says.starts_with(coming), "{says}");
@@ -5497,6 +5656,21 @@ for line in sys.stdin:
             "not known when these end: `anthropic` (w); no end date: `github-copilot` (w)"
         );
         assert!(!says(json!([both[0]])).unwrap().unread);
+    }
+
+    #[test]
+    fn only_a_models_answer_settles_what_a_turn_was_refused() {
+        let here = [
+            json!({"credential": "github-copilot", "listed_ms_ago": 0, "answered_ms_ago": 5}),
+            json!({"credential": SECOND_COPILOT, "listed_ms_ago": 0, "answered_ms_ago": null}),
+        ];
+        let left = |here: &[Value]| unsettled_refusals(here).collect::<Vec<_>>();
+        assert_eq!(
+            left(&here),
+            ["copilot: sign_in_refused github-copilot-second"]
+        );
+        let says = unasked_line(&json!(left(&[]))).unwrap().says;
+        assert_eq!(says.matches("a Copilot sign-in").count(), 1, "{says}");
     }
 
     #[test]

@@ -118,14 +118,26 @@ fn doctor_prints_one_line_per_sense_and_says_who_fixes_a_red_one() {
         lines[2],
         "  lanes   green  outward synthetic/m1, inner synthetic/m1"
     );
+    let macos = if cfg!(target_os = "macos") {
+        ", macOS access"
+    } else {
+        ""
+    };
+    assert_eq!(
+        lines[3],
+        format!(
+            "  daemon  unproven  couldn't check messages waiting for an answer, running turns{macos}, installed senses: the daemon isn't running, or didn't give its full status; run `ouro-v2 doctor --bundle {}` again once the daemon answers",
+            shown(&root)
+        )
+    );
     // On one machine, the copies line is the other red one.
     assert!(
-        lines[3].starts_with("  copies  red    `sync` is off in agent.json"),
+        lines[4].starts_with("  copies  red    `sync` is off in agent.json"),
         "{}",
         text.stdout
     );
-    assert_eq!(lines[4], "  work    green  nothing stuck");
-    assert!(lines[5].starts_with("  bundle  green"), "{}", text.stdout);
+    assert_eq!(lines[5], "  work    green  nothing stuck");
+    assert!(lines[6].starts_with("  bundle  green"), "{}", text.stdout);
 
     let v = json_of(&call(&["doctor", "--bundle", b, "--json"]));
     assert_eq!(v["data"]["ok"], false);
@@ -135,6 +147,10 @@ fn doctor_prints_one_line_per_sense_and_says_who_fixes_a_red_one() {
     assert_eq!(teams["code"], "daemon_not_running");
     assert_eq!(teams["actor"], "agent-runnable");
     assert_eq!(v["data"]["lines"][0]["area"], "teams");
+    let unasked = &v["data"]["lines"][2];
+    assert_eq!(unasked["area"], "daemon");
+    assert_eq!(unasked["unproven"], true);
+    assert_eq!(unasked["unasked"], v["data"]["unread_areas"]);
     assert_eq!(v["data"]["self_healing"]["senses"]["teams"]["ok"], false);
 }
 

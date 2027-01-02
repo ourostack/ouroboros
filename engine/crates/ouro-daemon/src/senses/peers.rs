@@ -1015,7 +1015,7 @@ pub fn unread_scope(area: &str, id: Option<&str>, ok: bool) -> String {
 }
 
 /// Whether `part`, a problem or a scope, lies in `scope`.
-fn within(part: &str, scope: &str) -> bool {
+pub fn covers(scope: &str, part: &str) -> bool {
     part.strip_prefix(scope)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
 }
@@ -1028,7 +1028,7 @@ fn last_read(
 ) -> Option<u64> {
     unread
         .iter()
-        .filter(|(scope, _)| within(what, scope))
+        .filter(|(scope, _)| covers(scope, what))
         .map(|(_, at)| *at)
         .min()
         .unwrap_or(read_ms)
@@ -1049,7 +1049,7 @@ fn still_unread(
         .collect();
     let narrower: Vec<_> = before
         .iter()
-        .filter(|(part, _)| now.keys().any(|scope| within(part, scope)))
+        .filter(|(part, _)| now.keys().any(|scope| covers(scope, part)))
         .collect();
     for (part, at) in narrower {
         now.entry(part.clone()).or_insert(*at);
@@ -1551,6 +1551,11 @@ fn red_notices(
         kept(&|k| k == key);
     }
     let mut scopes = Vec::new();
+    let named = lines.iter().filter_map(|l| l["unasked"].as_array());
+    for area in named.flatten().filter_map(Value::as_str) {
+        scopes.push(area.to_string());
+        kept(&|k| covers(area, k));
+    }
     for line in lines.iter().filter(|l| l["unread"] == true) {
         let (area, id) = (
             line["area"].as_str().unwrap_or_default(),
@@ -3011,6 +3016,44 @@ mod tests {
         }
         let red = [json!({"area":"mail","ok":false,"says":"offline"})];
         assert!(red_notices(&mut seen, &red, &Value::Null, 40, "other", &heard).is_empty());
+    }
+
+    #[test]
+    fn an_area_another_line_says_was_not_read_keeps_what_was_red_in_it() {
+        let red = [json!({"area": "turns", "ok": false, "says": "one is stuck"})];
+        let down = [
+            json!({"area": "daemon", "ok": true, "says": "", "unread": true, "unasked": ["turns"]}),
+        ];
+        let mut seen = Doctor::default();
+        assert_eq!(turned_red(&mut seen, &red, &Value::Null, 0).len(), 1);
+        assert!(turned_red(&mut seen, &down, &Value::Null, 1).is_empty());
+        assert!(
+            turned_red(&mut seen, &red, &Value::Null, 2).is_empty(),
+            "it never cleared"
+        );
+        turned_red(&mut seen, &[], &Value::Null, 3);
+        let stable = STAYS_GREEN.as_millis() as u64;
+        assert_eq!(
+            turned_red(&mut seen, &red, &Value::Null, 3 + stable).len(),
+            1,
+            "it had cleared"
+        );
+
+        // Only the problem it names, when it names one.
+        let mut seen = Doctor::default();
+        let red = ["refused", "ends"]
+            .map(|problem| json!({"area": "copilot", "ok": false, "says": "", "problem": problem}));
+        let down = [
+            json!({"area": "daemon", "ok": true, "says": "", "unread": true,
+            "unasked": ["copilot: refused"]}),
+        ];
+        assert_eq!(turned_red(&mut seen, &red, &Value::Null, 0).len(), 2);
+        turned_red(&mut seen, &down, &Value::Null, 1);
+        assert_eq!(
+            turned_red(&mut seen, &red, &Value::Null, 1 + stable).len(),
+            1,
+            "only `ends` had"
+        );
     }
 
     #[test]
