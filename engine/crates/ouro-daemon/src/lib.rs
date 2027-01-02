@@ -7175,6 +7175,27 @@ impl Daemon {
         }
     }
 
+    /// Keeps what the context of `session`'s turn leaves out, for `peek_session` to give back.
+    fn save_left_out(&self, session: &str, text: &str) {
+        let path = room_left::path(self.bundle().root(), session);
+        let saved = match text {
+            "" => match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+            _ => std::fs::create_dir_all(path.parent().unwrap_or(&path))
+                .and_then(|()| std::fs::write(&path, text)),
+        };
+        if let Err(e) = saved {
+            let at = self.clock.now_ms();
+            self.sink.emit(
+                TelemetryEvent::new("daemon", "left_out_unsaved", Level::Warn, at)
+                    .attr("session_id", session)
+                    .attr("error", e.to_string()),
+            );
+        }
+    }
+
     /// The estimates for what a turn carries before the person's message. `context` is the now
     /// board's bytes and the rest of the turn's own.
     fn opening_parts(
@@ -8101,6 +8122,8 @@ impl Daemon {
                 .unwrap_or_default();
             let pieces = room_left::redacted(pieces, |text| self.redactor.redact(text));
             can_wait.push(&mut evidence, pieces);
+            let room = serde_json::json!({"room": friends_living::room_of(req)});
+            can_wait.read = format!("`mcp__friends__perceive {room}` reads them");
         }
         // What other copies sent from this chat, shown only here and never to a guest.
         let sessions = [req.session.as_str(), &self.canonical_session(&req.session)];
@@ -8261,7 +8284,6 @@ impl Daemon {
     /// friends' picture of the room this turn happened in, when the bundle runs a `friends` server.
     fn social_picture(&self, req: &TurnRequest, who: &who_wrote::Who) -> Option<Vec<Piece>> {
         let (result, asked_ms) = who.picture.as_ref()?;
-        let room = friends_living::room_of(req)?;
         let reply = req.reply_to.as_ref()?;
         let transport = req.transport.as_deref().unwrap_or(&reply.sense);
         let arc = self.arc_store().ok();
@@ -8269,7 +8291,7 @@ impl Daemon {
         let refused = arc
             .and_then(|arc| arc.last_refusal(transport, &reply.conversation_id).ok())
             .unwrap_or(Some(*asked_ms));
-        friends_living::picture(result, &room, refused, *asked_ms)
+        friends_living::picture(result, refused, *asked_ms)
     }
 
     /// Tells friends what the person said in a sense turn's room, one event for each message.
@@ -9730,6 +9752,11 @@ impl Daemon {
             }
             let hide = |text: &str| self.redactor.redact_elsewhere(text);
             can_wait.push_board(&mut evidence, room_left::redacted(lines, hide));
+            // Where somebody below Family reads too, this chat isn't sent to read every other.
+            if board.all_family {
+                can_wait.read = "`peek_session {}` gives them first".into();
+                can_wait.room = friends_living::room_of(req);
+            }
         }
         cancel.beat();
         preparation.next(Phase::Tools);
@@ -10021,8 +10048,8 @@ impl Daemon {
             // What they show however little room there is comes first, then the sends.
             let room = |least: f64| {
                 let least = nerves::opening::context_bytes(least);
-                can_wait.show(What::Sent..=What::Sent, now_ms, fits, whole + least);
-                let others = can_wait.bytes(whole, now_ms);
+                can_wait.show(What::Sent..=What::Sent, fits, whole + least);
+                let others = can_wait.bytes(whole);
                 cards_room(fixed + nerves::opening::context_tokens(others), scale)
             };
             let cards = desk.cards(&topic, &history, Some(&message), room, &self.redactor);
@@ -10033,11 +10060,12 @@ impl Daemon {
         }
         let whole = evidence.len() + after;
         // What the cards show whatever the room can be more than the sends left for it.
-        if !fits(can_wait.bytes(whole, now_ms)) {
+        if !fits(can_wait.bytes(whole)) {
             can_wait.hide();
         }
-        can_wait.show(What::Sent..=What::Backlog, now_ms, fits, whole);
-        let board_bytes = can_wait.apply(&mut evidence, before_cards, now_ms);
+        can_wait.show(What::Sent..=What::Promises, fits, whole);
+        self.save_left_out(&req.session, &can_wait.left_out_of(&evidence));
+        let board_bytes = can_wait.apply(&mut evidence, before_cards);
         push_line(&mut evidence, after_cards.trim_start_matches('\n'));
         let turn_evidence = evidence;
         let with_late_skills = |history: &[Message]| {

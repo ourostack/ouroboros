@@ -26,17 +26,16 @@ pub enum What {
     Rested,
     Alive,
     Backlog,
+    /// How many more norms and promises friends has than it shows.
+    Norms,
+    Promises,
 }
 
 /// What a line tells, for a turn that has no room for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Waits {
     pub what: What,
     pub count: usize,
-    /// The call that reads it.
-    pub read: String,
-    /// How long ago the first and the last of it happened, where its call reads a span of time.
-    pub ago_ms: Option<(u64, u64)>,
 }
 
 /// A piece of a turn's context. One that can't wait is always shown.
@@ -47,16 +46,10 @@ pub struct Piece {
 }
 
 impl Piece {
-    pub fn waits(text: String, what: What, count: usize, read: impl Into<String>) -> Self {
-        let read = read.into();
+    pub fn waits(text: String, what: What, count: usize) -> Self {
         Self {
             text,
-            waits: Some(Waits {
-                what,
-                count,
-                read,
-                ago_ms: None,
-            }),
+            waits: Some(Waits { what, count }),
         }
     }
 }
@@ -142,16 +135,11 @@ fn first_to_name<'a>(
 }
 
 /// A line about `count` turns in flight, which never waits for one that `fits` what was asked.
-fn running(line: String, fits: bool, count: usize, read: impl Into<String>) -> Piece {
+fn running(line: String, fits: bool, count: usize) -> Piece {
     match fits {
         true => line.into(),
-        false => Piece::waits(line, What::Running, count, read),
+        false => Piece::waits(line, What::Running, count),
     }
-}
-
-/// The call that lists what the machine `on` last said of its sessions.
-fn read_on(on: &str) -> String {
-    format!("`peek_session {}`", serde_json::json!({"on": on}))
 }
 
 /// A message delivered to a chat.
@@ -283,14 +271,14 @@ impl Elsewhere {
                 ),
                 true => format!("- on {on} {heard} ago, maybe not now: {}", w.line()),
             };
-            running(line, fits, 1, read_on(&self.on))
+            running(line, fits, 1)
         });
         let more = (more > 0).then(|| {
             let line = match quiet {
                 false => format!("- on {on}, in flight too: {more} more"),
                 true => format!("- on {on} {heard} ago, maybe not now: {more} more"),
             };
-            running(line, fits, more, read_on(&self.on))
+            running(line, fits, more)
         });
         silence.into_iter().chain(shown).chain(more).collect()
     }
@@ -312,7 +300,7 @@ impl Elsewhere {
                 serde_json::json!({"on": self.on, "session": news.last.id})
             );
             Some(match waits {
-                true => Piece::waits(line, What::Rested, news.sessions, read_on(&self.on)),
+                true => Piece::waits(line, What::Rested, news.sessions),
                 false => line.into(),
             })
         })
@@ -436,7 +424,7 @@ impl NowBoard {
             self.count_backlog(&mut out);
             out.extend(self.people.iter().map(|p| {
                 let line = format!("- {}", clean(p));
-                Piece::waits(line, What::Clock, 1, "friends/_rhythms/")
+                Piece::waits(line, What::Clock, 1)
             }));
         } else {
             out.extend(self.said());
@@ -451,12 +439,12 @@ impl NowBoard {
         let (shown, (fits, more)) = first_to_name(&self.working, asked);
         out.extend(shown.map(|(fits, w)| {
             let line = format!("- in flight {}: {}", ago(w.running_ms), w.line());
-            running(line, fits, 1, RUNNING)
+            running(line, fits, 1)
         }));
         if more > 0 {
             let line =
                 format!("- in flight too: {more} more. {RUNNING} names each under `running`.");
-            out.push(running(line, fits, more, RUNNING));
+            out.push(running(line, fits, more));
         }
     }
 
@@ -605,14 +593,13 @@ impl NowBoard {
             out.push(line.into());
         }
         let mut kinds = Vec::new();
-        let (mut things, mut reads) = (0, Vec::new());
+        let mut things = 0;
         if self.idle > 0 && !self.work_unknown {
             kinds.push(format!(
                 "{} idle cards (`desk_ready {{\"limit\":100}}`)",
                 self.idle
             ));
             things += self.idle;
-            reads.push("`desk_ready {\"limit\":100}`".to_owned());
         }
         let offers: Vec<&Named> = unclaimed.iter().chain(filed).collect();
         let reports = offers.len() + self.problems.local_only + self.problems.elsewhere;
@@ -622,7 +609,6 @@ impl NowBoard {
             });
             kinds.push(format!("{reports} problem reports ({read})"));
             things += reports;
-            reads.push("desk/_friction/".into());
         }
         if let Some(oldest) = self.waiting.iter().max_by_key(|w| w.oldest_ms) {
             let count: usize = self.waiting.iter().map(|w| w.count).sum();
@@ -631,11 +617,10 @@ impl NowBoard {
                 "{count} unread notes in other chats (`peek_session {call}`)"
             ));
             things += count;
-            reads.push(format!("`peek_session {call}`"));
         }
         if !kinds.is_empty() {
             let line = format!("- backlog, not about this chat: {}.", kinds.join(", "));
-            out.push(Piece::waits(line, What::Backlog, things, reads.join(", ")));
+            out.push(Piece::waits(line, What::Backlog, things));
         }
     }
 
@@ -742,13 +727,12 @@ impl NowBoard {
         .filter_map(|(news, what, reads, waits)| {
             let news = news.as_ref().filter(|_| self.all_family)?;
             let call = serde_json::json!({"since": news.since});
-            let call = format!("`peek_session {call}`");
             let line = format!(
-                "- {what} since you last looked: {}. {call} {reads}.",
+                "- {what} since you last looked: {}. `peek_session {call}` {reads}.",
                 news.sessions
             );
             Some(match waits {
-                true => Piece::waits(line, What::Rested, news.sessions, call),
+                true => Piece::waits(line, What::Rested, news.sessions),
                 false => line.into(),
             })
         })
@@ -769,18 +753,14 @@ impl NowBoard {
                 .map(Piece::from)
                 .collect();
         }
-        let window = self.hours.saturating_mul(60 * 60 * 1000);
         let there = self.elsewhere.iter();
-        said_lines(None, &self.sent, window)
+        said_lines(None, &self.sent)
             .into_iter()
             .chain(there.flat_map(|e| {
                 // This history doesn't hold what another machine sent to this very chat.
-                let here = said_lines(Some(&e.on), &e.here, window).into_iter();
-                here.map(|line| Piece::from(line.text)).chain(said_lines(
-                    Some(&e.on),
-                    &e.sent,
-                    window,
-                ))
+                let here = said_lines(Some(&e.on), &e.here).into_iter();
+                here.map(|line| Piece::from(line.text))
+                    .chain(said_lines(Some(&e.on), &e.sent))
             }))
             .collect()
     }
@@ -822,26 +802,13 @@ impl NowBoard {
     }
 }
 
-/// What one machine's sessions said; `on` names it when it is another one. This machine's board
-/// reads `window` back.
-fn said_lines(on: Option<&str>, sent: &[Sent], window: u64) -> Vec<Piece> {
+/// What one machine's sessions said; `on` names it when it is another one.
+fn said_lines(on: Option<&str>, sent: &[Sent]) -> Vec<Piece> {
     let place = on.map_or_else(String::new, |on| format!("on {}, ", clean(on)));
     let (over, living): (Vec<_>, Vec<_>) = sent.iter().partition(|s| s.over);
     let waits = |line, sent: &[&Sent]| {
         let sends = sent.iter().map(|s| s.earlier + 1).sum();
-        let read = on.map(read_on).unwrap_or_default();
-        let mut line = Piece::waits(line, What::Sent, sends, read);
-        if let (None, Some(waits)) = (on, &mut line.waits) {
-            // Only the newest send's time is known here, so what came before it takes the whole
-            // window.
-            let first = |s: &&Sent| match s.earlier {
-                0 => s.ago_ms,
-                _ => window.max(s.ago_ms),
-            };
-            let last = sent.iter().map(|s| s.ago_ms).min();
-            waits.ago_ms = sent.iter().map(first).max().zip(last);
-        }
-        line
+        Piece::waits(line, What::Sent, sends)
     };
     let sent = living.into_iter().map(|s| {
         // A chat's own session sent it unless the line says who did.
@@ -1166,16 +1133,12 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part}: {text}");
         }
-        // Each that waits is read there, and says how many it stands for.
+        // Each that waits says how many it stands for.
         let waiting: usize = board
             .lines()
             .iter()
             .filter_map(|l| l.waits.as_ref())
-            .map(|w| {
-                assert_eq!(w.read, r#"`peek_session {"on":"mini"}`"#);
-                assert_eq!(w.ago_ms, None);
-                w.count
-            })
+            .map(|w| w.count)
             .sum();
         assert_eq!(waiting, 150);
         // The turn that may have what was asked never waits, however long it runs.
