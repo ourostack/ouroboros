@@ -611,7 +611,7 @@ impl Copies for SlowToSay {
         };
         let mut asked = self.0.lock().unwrap();
         *asked += 1;
-        (*asked % 6 == 0).then_some(say)
+        asked.is_multiple_of(6).then_some(say)
     }
 }
 
