@@ -821,6 +821,8 @@ impl std::fmt::Debug for Ask {
 struct Beside {
     both: Arc<AtomicU8>,
     is_word: bool,
+    asked: Instant,
+    first_byte: OnceLock<Duration>,
 }
 
 /// The first request began to answer.
@@ -1204,6 +1206,8 @@ impl CancelToken {
         self.requesting(Beside {
             both: Arc::default(),
             is_word: false,
+            asked: Instant::now(),
+            first_byte: OnceLock::new(),
         })
     }
 
@@ -1214,8 +1218,10 @@ impl CancelToken {
             return self.child();
         };
         self.requesting(Beside {
+            both: Arc::clone(&beside.both),
             is_word: true,
-            ..beside.clone()
+            asked: Instant::now(),
+            first_byte: OnceLock::new(),
         })
     }
 
@@ -1503,8 +1509,17 @@ impl CancelToken {
             if let Some(request) = self.0.request() {
                 request.heard.fetch_add(1, Ordering::SeqCst);
             }
+            if let Some(beside) = self.beside() {
+                beside.first_byte.get_or_init(|| beside.asked.elapsed());
+            }
             self.beat();
         }
+    }
+
+    /// How long this request, which may have another beside it, waited until its provider first
+    /// sent anything back, were it only a refusal.
+    pub fn first_byte(&self) -> Option<Duration> {
+        self.beside()?.first_byte.get().copied()
     }
 
     /// How many times the turn has heard from a model's provider. For a request that may have

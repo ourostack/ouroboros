@@ -171,6 +171,8 @@ pub enum NotesReadEnd {
 
 const MODEL_BLOCKED: &str = "model_blocked";
 const BLOCK_TRY: &str = "model_block_try";
+/// What a request for a first word ([`crate::waiting`]) used.
+pub(crate) const WORD_REQUEST: &str = "word_request";
 
 thread_local! {
     static TURN: RefCell<Option<Turn>> = const { RefCell::new(None) };
@@ -278,6 +280,25 @@ impl TelemetryEvent {
             safe = safe.attr("notes_read", json!(read));
         }
         Some(safe.attr("phases_ms", json!(phases)))
+    }
+
+    /// Only the times and counts of a [`WORD_REQUEST`].
+    pub fn request_summary(&self) -> Option<Self> {
+        if self.component != "engine" || self.name != WORD_REQUEST {
+            return None;
+        }
+        let mut safe = Self::new("engine", WORD_REQUEST, Level::Info, self.ts_ms);
+        for key in [
+            "first_byte_ms",
+            "input_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+        ] {
+            if let Some(number) = self.attrs.get(key).and_then(Value::as_u64) {
+                safe = safe.attr(key, number);
+            }
+        }
+        Some(safe)
     }
 
     /// One model provider's block, however it ended: who was asked with what result, and who

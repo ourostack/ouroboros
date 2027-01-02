@@ -1566,7 +1566,7 @@ impl ArcStore {
     }
 
     /// Records the events `take` gives, in order: only their diagnostic metadata, never their
-    /// arbitrary attribute maps. Startup measurements and blocks pass the core's content-free
+    /// arbitrary attribute maps. Startup measurements, a word's request and blocks pass the core's content-free
     /// schema. A block is also kept for good, as a [`KIND_MODEL_BLOCKS`] record, and its
     /// `tries` say what was done to let the usual model go on.
     /// An event can come from inside a transaction of this store, so while the
@@ -1595,9 +1595,13 @@ impl ArcStore {
                 .preparation_summary()
                 .map(|safe| serde_json::to_string(&safe.attrs))
                 .transpose()?;
+            let request = event
+                .request_summary()
+                .map(|safe| serde_json::to_string(&safe.attrs))
+                .transpose()?;
             tx.prepare_cached(
-                "INSERT OR REPLACE INTO daemon_events (ts_ms, level, component, kind, turn_id, preparation, session_id, turn_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT OR REPLACE INTO daemon_events (ts_ms, level, component, kind, turn_id, preparation, session_id, turn_ms, request) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?
             .execute(params![
                 to_i64(event.ts_ms, "ts_ms")?,
@@ -1607,7 +1611,8 @@ impl ArcStore {
                 number("turn_id"),
                 preparation,
                 session,
-                number("turn_ms")
+                number("turn_ms"),
+                request
             ])?;
             // The ring above forgets within hours, and blocks are counted over weeks.
             if let Some(block) = event.block_summary() {
