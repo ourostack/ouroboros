@@ -99,7 +99,7 @@ pub(super) fn file(
     if take("prior_closed").is_some()
         && issue["url"].is_null()
         && let Some(url) = &previous
-        && let Err(why) = friction::unlink_issue(bundle, recorded, url)
+        && let Err(why) = friction::unlink_issue(bundle, recorded, url, || {})
     {
         issue["link_error"] = json!(format!("Could not remove the closed {url}: {why}."));
     }
@@ -132,7 +132,7 @@ pub(super) fn file(
     }
     if let Some(url) = issue["url"].as_str()
         && issue["result"] != "unknown"
-        && let Err(why) = friction::link_issue(bundle, recorded, url)
+        && let Err(why) = friction::link_issue(bundle, recorded, url, || {})
     {
         issue["link_error"] = json!(format!(
             "Could not save the issue link: {why}. Check the issue before reporting again."
@@ -211,7 +211,12 @@ pub(super) fn check(home: Option<&Path>, url: &str) -> Value {
 
 /// A problem was reported again. Keeps it linked to the issue it was handed to only if that, or
 /// the issue it was closed as a duplicate of, is still open.
-pub(super) fn returned(bundle: &Path, recorded: &mut Value, home: Option<&Path>) -> Option<Value> {
+pub(super) fn returned(
+    bundle: &Path,
+    recorded: &mut Value,
+    home: Option<&Path>,
+    on_changed: impl FnOnce(),
+) -> Option<Value> {
     let earlier = recorded
         .as_object_mut()?
         .remove("linked_issue")
@@ -224,7 +229,7 @@ pub(super) fn returned(bundle: &Path, recorded: &mut Value, home: Option<&Path>)
     match issue["claim"].as_str() {
         Some("closed") => {
             recorded.as_object_mut()?.remove("issue_url");
-            let why = friction::unlink_issue(bundle, recorded, url).err()?;
+            let why = friction::unlink_issue(bundle, recorded, url, on_changed).err()?;
             return Some(
                 json!({"note":format!("{url} is closed, but its link could not be removed: {why}.")}),
             );
@@ -238,7 +243,9 @@ pub(super) fn returned(bundle: &Path, recorded: &mut Value, home: Option<&Path>)
     }
     issue["result"] = json!("known");
     issue["note"] = json!("The issue that has this problem is still open. No new text sent.");
-    if let Err(why) = friction::link_issue(bundle, recorded, issue["url"].as_str()?) {
+    if let Err(why) =
+        friction::link_issue(bundle, recorded, issue["url"].as_str()?, on_changed)
+    {
         issue["link_error"] = json!(format!("Could not save the issue link: {why}."));
     }
     Some(issue)

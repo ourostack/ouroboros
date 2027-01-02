@@ -470,17 +470,29 @@ pub(crate) fn hold_filings(root: &Path, recorded: &Value, until_ms: u64) {
 
 /// A worker may have accepted or closed it while Desk was talking to the repository. A closed one
 /// takes the link too, so a problem that comes back finds its issue.
-pub(crate) fn link_issue(root: &Path, recorded: &Value, url: &str) -> Result<(), String> {
+pub(crate) fn link_issue(
+    root: &Path,
+    recorded: &Value,
+    url: &str,
+    on_linked: impl FnOnce(),
+) -> Result<(), String> {
     let _writer = writer(root)?;
     let (name, mut entry) = same_offer(root, recorded)?;
     entry["offer"]["issue_url"] = json!(url);
     entry["offer"].as_object_mut().map(|o| o.remove("filing"));
     entry.as_object_mut().map(|e| e.remove("linked_issue"));
-    write_entry(&friction_dir(root), &name, &entry)
+    write_entry(&friction_dir(root), &name, &entry)?;
+    on_linked();
+    Ok(())
 }
 
 /// The issue closed, so it covers nothing, but a later filing still follows where it led.
-pub(crate) fn unlink_issue(root: &Path, recorded: &Value, url: &str) -> Result<(), String> {
+pub(crate) fn unlink_issue(
+    root: &Path,
+    recorded: &Value,
+    url: &str,
+    on_unlinked: impl FnOnce(),
+) -> Result<(), String> {
     let _writer = writer(root)?;
     let (name, mut entry) = open_offer(root, recorded)?;
     if entry["offer"]["issue_url"] != url {
@@ -490,7 +502,9 @@ pub(crate) fn unlink_issue(root: &Path, recorded: &Value, url: &str) -> Result<(
         .as_object_mut()
         .map(|o| o.remove("issue_url"));
     entry["linked_issue"] = json!(url);
-    write_entry(&friction_dir(root), &name, &entry)
+    write_entry(&friction_dir(root), &name, &entry)?;
+    on_unlinked();
+    Ok(())
 }
 
 /// An explicit worker action on one open occurrence series, never on a stale, reopened offer.
@@ -932,7 +946,7 @@ mod tests {
             assert_ne!(one["receipt"], two["receipt"]);
             one["owner"].as_str().unwrap().to_owned()
         });
-        link_issue(root, &first, "https://github.com/test/harness/issues/17").unwrap();
+        link_issue(root, &first, "https://github.com/test/harness/issues/17", || {}).unwrap();
         let retried = respond(root, "here", id, Some(&winner), 3, || {}).unwrap();
         assert_eq!(
             retried["issue_url"],
@@ -957,11 +971,13 @@ mod tests {
         record(root, unoffered, "reporter", 5).unwrap();
         let reopened = record(root, job(), "reporter", 6).unwrap();
         assert_eq!(reopened["ownership"], "unclaimed");
-        assert!(link_issue(root, &first, "https://github.com/test/harness/issues/18").is_err());
+        assert!(
+            link_issue(root, &first, "https://github.com/test/harness/issues/18", || {}).is_err()
+        );
         assert!(read(root, fp)["offer"]["issue_url"].is_null());
         let earlier = "https://github.com/test/harness/issues/17";
         assert_eq!(filing(root, &reopened).unwrap().1.unwrap(), earlier);
-        link_issue(root, &reopened, earlier).unwrap();
+        link_issue(root, &reopened, earlier, || {}).unwrap();
         assert_eq!(read(root, fp)["offer"]["issue_url"], earlier);
         assert!(read(root, fp)["linked_issue"].is_null());
         assert_ne!(reopened["offer"], id);

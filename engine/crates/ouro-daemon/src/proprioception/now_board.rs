@@ -1522,6 +1522,7 @@ mod tests {
             root.path(),
             &second,
             "https://github.com/test/harness/issues/17",
+            || {},
         )
         .unwrap();
         let filed = board("cli:reader", true);
