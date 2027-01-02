@@ -82,7 +82,13 @@ pub(crate) fn inbound(
     let Some(mut payload) = arc.find_payload(sql, &[key])? else {
         return Ok(None);
     };
-    let params: ouro_sense_sdk::InboundParams = serde_json::from_value(payload["params"].take())?;
+    let mut params: ouro_sense_sdk::InboundParams =
+        serde_json::from_value(payload["params"].take())?;
+    if let Some(count) = payload.get("original_block_count") {
+        params
+            .content_blocks
+            .truncate(serde_json::from_value(count.clone())?);
+    }
     let sense = payload["sense_id"].as_str().unwrap_or(&params.transport);
     if !HANDS_OFF_IN.contains(&sense) {
         return Ok(None);

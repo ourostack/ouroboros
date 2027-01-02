@@ -400,10 +400,19 @@ fn a_taken_over_attachment_notice_is_not_the_persons_request() {
         let host = w.daemon.sense_host().unwrap();
         assert!(host.finish_for(left, "other", "Other").unwrap());
         w.teams().idle();
+        let arc = w.arc();
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        let received = arc.find_payload(sql, &[key]).unwrap().unwrap();
+        let blocks = received["params"]["content_blocks"].as_array().unwrap();
+        assert!(
+            blocks.last().unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .contains("ticket.png")
+        );
         let mut req = noras_message("Hand off the comparison.");
         req.answers = vec![key.into()];
         w.daemon.run_turn_arc(&req, w.model.clone()).unwrap();
-        let arc = w.arc();
         let tasks = arc.list_scheduled_tasks().unwrap();
         let job = tasks
             .iter()

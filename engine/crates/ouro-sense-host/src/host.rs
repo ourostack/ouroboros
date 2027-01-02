@@ -14201,16 +14201,10 @@ impl Host {
     /// its own, for its steps are its own, and so does one that may answer an approval card. A
     /// handed message goes out as written: the turn it was meant for is gone.
     fn replay_job(&self, sense_id: &str, t: ReplayTurn) -> Option<Job> {
-        let mut params = t
+        let params = t
             .payload
             .get("params")
             .and_then(|v| serde_json::from_value::<InboundParams>(v.clone()).ok())?;
-        // The notice belongs in the turn, not in the journaled words a job quotes.
-        if let Some(names) = t.payload["files_elsewhere"].as_str() {
-            params.content_blocks.push(ContentBlock::Text {
-                text: format!("[It came with files that can't be opened here: {names}]"),
-            });
-        }
         let bound_approval = IngressApprovalContext::from_journal(t.payload.get("bound_approval"));
         let handed = is_handed(&params);
         let left = serde_json::from_value::<handover::Left>(t.payload["left"].clone()).ok();
