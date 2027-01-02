@@ -43,6 +43,9 @@ const GIVE_UP: Duration = Duration::from_secs(600);
 /// the half second's pause that ends it, but hold music and a noisy line do, and then the model has
 /// to be able to act. Chosen by the agent on issue 5606 on 2026-12-31; fairly sure.
 const ONE_BREATH: Duration = Duration::from_secs(30);
+/// The same while only a longer pause ends it: a price list read out slowly has none that long.
+/// Chosen by the agent on 2027-01-02; a guess.
+const ONE_LONG_BREATH: Duration = Duration::from_secs(60);
 /// How long the model gets to begin a response, and how long after it refused one it is asked
 /// again. Its own answer to what they said can be on the way. Chosen by the agent on issue 5606 on
 /// 2026-12-31; fairly sure: it began within two seconds on every trial call.
@@ -390,6 +393,8 @@ pub(crate) struct Talk {
     /// How long a pause ends what they say now: see [`PAUSE_MS`], [`LONG_PAUSE_MS`] and
     /// [`PIECES_PAUSE_MS`].
     pause_ms: u64,
+    /// The replies under way as the model chose to keep quiet: hearing those out ends no longer pause.
+    before_quiet: Vec<String>,
     leaving: Option<Leaving>,
     /// The agent is saying its own last words and hanging up. The model says nothing till then.
     last_words: bool,
@@ -441,6 +446,7 @@ impl Talk {
             nudges: 0,
             their_turn: None,
             pause_ms: PAUSE_MS,
+            before_quiet: vec![],
             leaving: None,
             last_words: false,
             wordless: false,
@@ -539,9 +545,14 @@ impl Talk {
         }
     }
 
-    /// Whether they are talking, as far as anyone can tell: see [`ONE_BREATH`].
+    /// Whether they are talking, as far as anyone can tell: see [`ONE_BREATH`] and
+    /// [`ONE_LONG_BREATH`].
     fn they_talk(&self, now: Instant) -> bool {
-        self.talking.is_some() && now - self.they_last_spoke <= ONE_BREATH
+        let breath = match self.pause_ms {
+            PAUSE_MS => ONE_BREATH,
+            _ => ONE_LONG_BREATH,
+        };
+        self.talking.is_some() && now - self.they_last_spoke <= breath
     }
 
     /// Tells the model something nobody on the line said, and has it answer.
@@ -606,8 +617,12 @@ impl Talk {
         self.their_turn = None;
         let sent: usize = self.playing.iter().map(|sound| sound.bytes).sum();
         let at_once = sent.saturating_sub(unplayed) < AT_ONCE_MS * BYTES_PER_MS;
-        if self.talks && unplayed > 0 && sent > 0 && self.pause_ms != PIECES_PAUSE_MS {
-            self.pauses_end_at(if at_once { LONG_PAUSE_MS } else { PAUSE_MS });
+        if self.talks && unplayed > 0 && sent > 0 {
+            self.pauses_end_at(if at_once {
+                LONG_PAUSE_MS.max(self.pause_ms)
+            } else {
+                PAUSE_MS
+            });
         }
         let mut unheard = unplayed;
         for sound in std::mem::take(&mut self.playing).into_iter().rev() {
@@ -857,6 +872,9 @@ impl Talk {
                         LONG_PAUSE_MS
                     };
                     self.pauses_end_at(pause.max(self.pause_ms));
+                    let playing = self.playing.iter().map(|sound| sound.reply.clone());
+                    let running = self.running.iter().map(|id| own_id(id));
+                    self.before_quiet = playing.chain(running).collect();
                     return self.output(call, if rang_us { "All right." } else { ALL_RIGHT });
                 }
                 let what = what_of(unsaid.iter().map(|owed| &**owed));
@@ -1200,7 +1218,9 @@ impl Talk {
         self.quiet_since = now;
         if whole {
             self.their_turn = Some(now);
-            self.pauses_end_at(PAUSE_MS);
+            if !self.before_quiet.iter().any(|before| before == id) {
+                self.pauses_end_at(PAUSE_MS);
+            }
         }
         let heard: Vec<Playing> = self.playing.drain(..=last).collect();
         self.played(|item| heard.iter().any(|sound| sound.item == *item), whole);
@@ -2321,6 +2341,40 @@ mod tests {
         replies_unheard(&mut talk, "r7", now);
         talk.heard(&own_id("r7"), true, now);
         assert_eq!(pause(&mut talk, now), Some(PAUSE_MS));
+    }
+
+    /// "Take your time" and then quiet, in one response: they hear the words after the choice.
+    #[test]
+    fn the_words_it_goes_quiet_with_do_not_end_the_longer_pause() {
+        let (mut talk, now) = rang();
+        let look = json!({ "why": THEY_LOOK }).to_string();
+        begins(&mut talk, "r1", now);
+        let long = |id: &str| {
+            json!({"type": "response.output_audio.delta", "response_id": id, "item_id": id,
+                "bytes": 2 * AT_ONCE_MS * BYTES_PER_MS})
+        };
+        talk.model(&long("r1"), now);
+        calls(&mut talk, "stay_quiet", &look, now);
+        talk.model(&json!({"type": "response.done"}), now);
+        talk.heard(&own_id("r1"), true, now);
+        assert_eq!(talk.pause_ms, PIECES_PAUSE_MS);
+        // They heard most of the next before they cut in, so that isn't both at once.
+        begins(&mut talk, "r2", now);
+        talk.model(&long("r2"), now);
+        talk.they_start("eleven", 800, now);
+        assert_eq!(talk.pause_ms, PAUSE_MS);
+    }
+
+    #[test]
+    fn a_list_read_out_slowly_is_not_taken_for_music() {
+        let (mut talk, start) = talking();
+        let look = json!({ "why": THEY_LOOK }).to_string();
+        calls(&mut talk, "stay_quiet", &look, start);
+        talk.model(&json!({"type": "response.done"}), start);
+        talk.they_start("a king is 129", 0, start + SECOND);
+        let _ = all(&mut talk, start + SECOND);
+        assert!(!told(&mut talk, start + 50 * SECOND).1);
+        assert!(told(&mut talk, start + 62 * SECOND).1);
     }
 
     /// It was asked before the goodbye, and comes while they hear that.
