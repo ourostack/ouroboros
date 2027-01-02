@@ -4,7 +4,8 @@
 //! first turn, so that turn sees it. What is over, and the commit, can take minutes on a busy
 //! machine, so they go once the engine is open. The receipt says which records are on a card, as of
 //! which change, and when it is all done. The records stay as they are, for `look_up` and
-//! `ouro-v2 obligations`.
+//! `ouro-v2 obligations`. Content-addressed placement receipts travel with the snapshots, so
+//! rebuilding the local database cannot bring back a card its owner has since deleted.
 
 use super::cards::{Card, card_field, card_files, find_card};
 use super::git::{address, git_in, run_until};
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -145,6 +147,13 @@ impl Drop for OneAtATime {
 /// A record by its table and id, and which change of it.
 type Asked = (String, u64);
 
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct Placement {
+    record: String,
+    sha256: String,
+    at: Option<u64>,
+}
+
 /// How far earlier tries got, as the receipt keeps it.
 struct SoFar {
     files: Written,
@@ -267,7 +276,7 @@ impl Import<'_> {
         let files: Option<Written> = serde_json::from_value(receipt["files"].clone()).ok();
         let files = files.unwrap_or_default();
         let at = created_ms(&json!({"createdAt": receipt["at"]}));
-        let on = match on {
+        let mut on = match on {
             Some(on) => on,
             // 2.0.775 kept no such list: it had put on cards what was there by then.
             None if at.is_some() => {
@@ -283,6 +292,12 @@ impl Import<'_> {
             }
             None => BTreeMap::new(),
         };
+        self.remember(&on, &records)?;
+        for (asked, _, record) in &records {
+            if self.placed(record, &asked.0)? {
+                on.insert(asked.0.clone(), asked.1);
+            }
+        }
         let had = |(asked, ..): &(Asked, _, _)| on.get(&asked.0) == Some(&asked.1);
         if done && records.iter().all(had) {
             return Ok(None);
@@ -341,6 +356,104 @@ impl Import<'_> {
             }
         }
         Ok(records)
+    }
+
+    fn placement(&self, record: &Record, key: &str) -> Result<(PathBuf, Placement), String> {
+        let body = serde_json::to_string(&record.body).map_err(|e| e.to_string())?;
+        let digest = hash(body);
+        let path = self
+            .bundle
+            .join("arc")
+            .join(RECEIPT)
+            .join(hash(key))
+            .join(format!("{digest}.json"));
+        let at = [
+            record_time_ms(&record.body),
+            created_ms(&record.body),
+            closed_ms(&record.body),
+        ]
+        .into_iter()
+        .max()
+        .flatten();
+        Ok((
+            path,
+            Placement {
+                record: key.into(),
+                sha256: digest,
+                at,
+            },
+        ))
+    }
+
+    fn placed(&self, record: &Record, key: &str) -> Result<bool, String> {
+        let (path, expected) = self.placement(record, key)?;
+        let dir = path.parent().ok_or("old ask receipt has no folder")?;
+        let files = match std::fs::read_dir(dir) {
+            Ok(files) => files,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        };
+        let mut placed = false;
+        for file in files {
+            let file = file.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+            if file.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let text =
+                std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let value: Placement =
+                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+            if value.record != key
+                || file.file_stem().and_then(|s| s.to_str()) != Some(&value.sha256)
+                || file == path && value != expected
+            {
+                return Err(format!("{} does not match its old ask", file.display()));
+            }
+            placed |= file == path
+                || expected
+                    .at
+                    .zip(value.at)
+                    .is_some_and(|(ours, known)| ours < known);
+        }
+        Ok(placed)
+    }
+
+    /// Only successfully placed versions are acknowledged. Generations belong to one database;
+    /// the content hash also identifies that version after a rebuild or an edit followed by undo.
+    fn remember(
+        &self,
+        on: &BTreeMap<String, u64>,
+        records: &[(Asked, &'static str, Record)],
+    ) -> Result<(), String> {
+        for ((key, generation), _, record) in records {
+            if on.get(key) != Some(generation) || self.placed(record, key)? {
+                continue;
+            }
+            let (path, value) = self.placement(record, key)?;
+            let dir = path.parent().ok_or("old ask receipt has no folder")?;
+            let failed = |e| format!("{}: {e}", path.display());
+            std::fs::create_dir_all(dir).map_err(failed)?;
+            let mut file = tempfile::NamedTempFile::new_in(dir).map_err(failed)?;
+            file.write_all(
+                serde_json::to_string(&value)
+                    .map_err(|e| e.to_string())?
+                    .as_bytes(),
+            )
+            .map_err(failed)?;
+            match file.persist_noclobber(&path) {
+                Ok(_) => {}
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !self.placed(record, key)? {
+                        return Err(format!(
+                            "{} disappeared while being written",
+                            path.display()
+                        ));
+                    }
+                }
+                Err(e) => return Err(failed(e.error)),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -560,10 +673,15 @@ impl Import<'_> {
             }
             pages.insert(file, fresh(ask.page(), vec![asked.clone()]));
         }
-        self.write_down(pages, so_far)
+        self.write_down(pages, so_far, &records)
     }
 
-    fn write_down(&self, pages: BTreeMap<PathBuf, Page>, so_far: &mut SoFar) -> Result<(), String> {
+    fn write_down(
+        &self,
+        pages: BTreeMap<PathBuf, Page>,
+        so_far: &mut SoFar,
+        records: &[(Asked, &'static str, Record)],
+    ) -> Result<(), String> {
         // What Git would commit of the files that are there, before this writes to them.
         let mut there: BTreeMap<&Path, Vec<String>> = BTreeMap::new();
         for (file, page) in &pages {
@@ -628,6 +746,7 @@ impl Import<'_> {
         so_far.asks += new.count();
         so_far.on.extend(took);
         so_far.keep(self.arc)?;
+        self.remember(&so_far.on, records)?;
         all
     }
 }
@@ -3057,6 +3176,10 @@ mod tests {
         agent.ask(id, open_ask());
         agent.import(NOW).start().unwrap();
         let receipt = agent.arc.migration_receipt(RECEIPT).unwrap().unwrap();
+        let record = agent.arc.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap();
+        let key = format!("{KIND_OBLIGATIONS}/{id}");
+        let (portable, _) = agent.import(NOW).placement(&record, &key).unwrap();
+        std::fs::remove_file(portable).unwrap();
         let (at, _) = agent.card(id);
         std::fs::remove_dir_all(agent.desk().join(at).parent().unwrap()).unwrap();
         keep(
@@ -3085,6 +3208,219 @@ mod tests {
         keep(&agent.arc, placed).unwrap();
         agent.run().unwrap();
         assert_eq!(card_files(&agent.desk()).len(), before);
+    }
+
+    #[test]
+    fn a_deleted_card_stays_deleted_after_rebuilding_from_shared_files() {
+        let agent = Agent::with_desk(false);
+        let id = "1764579600001-aa";
+        agent.ask(id, open_ask());
+        ouro_arc::export_snapshots(&agent.arc, agent.dir.path()).unwrap();
+        agent.run().unwrap();
+        let record = agent.arc.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap();
+        let key = format!("{KIND_OBLIGATIONS}/{id}");
+        let (portable, _) = agent.import(NOW).placement(&record, &key).unwrap();
+        std::fs::remove_file(&portable).unwrap();
+        let (at, card) = agent.card(id);
+        std::fs::write(
+            agent.desk().join(&at),
+            card.replace("status: processing", "status: done"),
+        )
+        .unwrap();
+        std::fs::remove_file(agent.desk().join(at)).unwrap();
+        assert_eq!(agent.run(), Ok(None));
+        assert!(
+            portable.exists(),
+            "an older local receipt must become portable"
+        );
+
+        let fresh = Agent::with_desk(false);
+        fn copy(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    copy(&entry.path(), &to.join(entry.file_name()));
+                } else {
+                    std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+                }
+            }
+        }
+        copy(&agent.dir.path().join("arc"), &fresh.dir.path().join("arc"));
+        copy(&agent.desk(), &fresh.desk());
+        ouro_arc::rebuild_from_snapshots(fresh.dir.path(), &fresh.arc).unwrap();
+        assert_eq!(
+            fresh
+                .arc
+                .get_record(KIND_OBLIGATIONS, id)
+                .unwrap()
+                .unwrap()
+                .generation,
+            1
+        );
+        fresh.run().unwrap();
+        assert!(card_files(&fresh.desk()).is_empty());
+        assert_eq!(fresh.run(), Ok(None));
+    }
+
+    #[test]
+    fn portable_placements_keep_old_versions_but_accept_new_asks_and_changes() {
+        let agent = Agent::with_desk(false);
+        let id = "1764579600001-aa";
+        agent.ask(id, open_ask());
+        agent.run().unwrap();
+        let (at, card) = agent.card(id);
+        let card = card.replace("status: processing", "status: done");
+        std::fs::write(agent.desk().join(&at), &card).unwrap();
+        keep(&agent.arc, json!({})).unwrap();
+        agent.run().unwrap();
+        assert_eq!(agent.read(&at), card);
+
+        std::fs::write(
+            agent.desk().join(&at),
+            card.replace("status: done", "status: processing").replace(
+                "| sort-lunch | — | — | pending | — |",
+                "| sort-lunch | — | — | delivered | Lunch is at one |",
+            ),
+        )
+        .unwrap();
+        let mut newer = open_ask();
+        newer["steps"].as_array_mut().unwrap().push(json!({
+            "step": "Find the tent", "done": "It is in the loft"
+        }));
+        newer["updatedAt"] = "2027-01-03T09:00:00.000Z".into();
+        agent.ask(id, newer);
+        agent.run().unwrap();
+        assert_eq!(cells(&agent.read(&at), "sort-lunch").1, "Lunch is at one");
+        assert_eq!(
+            cells(&agent.read(&at), "find-the-tent").1,
+            "It is in the loft"
+        );
+
+        agent.ask(id, open_ask());
+        keep(&agent.arc, json!({})).unwrap();
+        agent.run().unwrap();
+        assert_eq!(cells(&agent.read(&at), "sort-lunch").1, "Lunch is at one");
+
+        agent.ask("1764579600002-bb", finished_ask());
+        agent.ask("1764579600003-cc", open_ask());
+        agent.run().unwrap();
+        assert!(agent.card("1764579600002-bb").1.contains("status: done"));
+        assert!(
+            agent
+                .card("1764579600003-cc")
+                .1
+                .contains("status: processing")
+        );
+        assert_eq!(agent.run(), Ok(None));
+    }
+
+    #[test]
+    fn a_failed_placement_has_no_portable_receipt_and_bad_receipts_are_reported() {
+        let agent = Agent::with_desk(false);
+        let id = "1764579600001-aa";
+        agent.ask(id, open_ask());
+        let blocked = agent.desk().join(TRACK);
+        std::fs::write(&blocked, "not a folder").unwrap();
+        assert!(agent.run().is_err());
+        let import = agent.import(NOW);
+        let record = agent.arc.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap();
+        let key = format!("{KIND_OBLIGATIONS}/{id}");
+        let (receipt, _) = import.placement(&record, &key).unwrap();
+        assert!(!receipt.exists());
+        std::fs::remove_file(&blocked).unwrap();
+        agent.run().unwrap();
+        assert!(receipt.exists());
+        std::fs::write(&receipt, "{broken").unwrap();
+        let why = agent.run().unwrap_err();
+        assert!(why.contains(&receipt.display().to_string()), "{why}");
+    }
+
+    #[test]
+    fn two_copies_can_acknowledge_the_same_placement_together() {
+        let agent = Agent::with_desk(false);
+        let id = "1764579600001-aa";
+        agent.ask(id, open_ask());
+        let record = agent.arc.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap();
+        let key = format!("{KIND_OBLIGATIONS}/{id}");
+        let records = vec![((key.clone(), record.generation), KIND_OBLIGATIONS, record)];
+        let on = BTreeMap::from([(key, 1)]);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| agent.import(NOW).remember(&on, &records));
+            let second = scope.spawn(|| agent.import(NOW).remember(&on, &records));
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+        let (path, _) = agent
+            .import(NOW)
+            .placement(&records[0].2, &records[0].0.0)
+            .unwrap();
+        let files = std::fs::read_dir(path.parent().unwrap()).unwrap();
+        assert_eq!(files.count(), 1);
+        assert!(
+            agent
+                .import(NOW)
+                .placed(&records[0].2, &records[0].0.0)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn portable_receipts_cover_an_unseen_older_version_of_deleted_work() {
+        let agent = Agent::with_desk(false);
+        let id = "1764579600001-aa";
+        let older = open_ask();
+        let mut newer = older.clone();
+        newer["updatedAt"] = "2027-01-03T09:00:00.000Z".into();
+        newer["steps"][1]["done"] = "Lunch is at one".into();
+        agent.ask(id, newer);
+        agent.run().unwrap();
+        let (at, _) = agent.card(id);
+        std::fs::remove_file(agent.desk().join(at)).unwrap();
+        agent.ask(id, older);
+        keep(&agent.arc, json!({})).unwrap();
+        agent.run().unwrap();
+        assert!(card_files(&agent.desk()).is_empty());
+        let mut latest = open_ask();
+        latest["updatedAt"] = "2027-01-04T09:00:00.000Z".into();
+        latest["steps"][1]["done"] = "Lunch moved to two".into();
+        agent.ask(id, latest);
+        agent.run().unwrap();
+        assert_eq!(
+            cells(&agent.card(id).1, "sort-lunch").1,
+            "Lunch moved to two"
+        );
+    }
+
+    #[test]
+    fn portable_receipts_follow_the_version_placed_during_a_concurrent_update() {
+        let agent = Agent::with_desk(false);
+        let id = "1764579600001-aa";
+        agent.ask(id, open_ask());
+        let import = agent.import(NOW);
+        let record = agent.arc.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap();
+        let key = format!("{KIND_OBLIGATIONS}/{id}");
+        let (receipt, _) = import.placement(&record, &key).unwrap();
+        let mut page = Page::new(&agent.desk(), String::new());
+        page.own = true;
+        page.after = "successfully placed".into();
+        page.asks.push((key, record.generation));
+        let mut so_far = import.so_far().unwrap().unwrap();
+        let records = vec![(page.asks[0].clone(), KIND_OBLIGATIONS, record)];
+        let mut newer = open_ask();
+        newer["updatedAt"] = "2027-01-03T09:00:00.000Z".into();
+        agent.ask(id, newer);
+        import
+            .write_down(
+                BTreeMap::from([(agent.desk().join("task.md"), page)]),
+                &mut so_far,
+                &records,
+            )
+            .unwrap();
+        assert!(
+            receipt.exists(),
+            "the successfully written old version needs its receipt"
+        );
     }
 
     /// 2.0.775 wrote the cards and was stopped before it committed them.
