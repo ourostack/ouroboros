@@ -150,10 +150,10 @@ pub fn tokens(n: usize) -> String {
     }
 }
 
-/// One line naming every configured sense and its live state, e.g. `cli configured, teams
-/// connected`, from a status payload's `senses` block.
+/// One line naming every configured sense and its live state, and the agent's own apps, e.g. `cli
+/// configured, teams connected, the app Porch working`, from a status payload's `senses` block.
 pub fn senses_line(status: &Value) -> String {
-    let list: Vec<String> = status
+    let mut list: Vec<String> = status
         .pointer("/senses/senses")
         .and_then(Value::as_array)
         .map(|senses| {
@@ -172,6 +172,15 @@ pub fn senses_line(status: &Value) -> String {
                 .collect()
         })
         .unwrap_or_default();
+    let apps = status.pointer("/senses/apps").and_then(Value::as_object);
+    list.extend(
+        apps.into_iter()
+            .flatten()
+            .map(|(name, app)| match app["why"].as_str() {
+                Some(why) => format!("the app {name} not working ({why})"),
+                None => format!("the app {name} working"),
+            }),
+    );
     if list.is_empty() {
         "none configured".into()
     } else {
@@ -3675,6 +3684,12 @@ should-not-run
                 {"id": "cli", "status": "configured"}
             ]}})),
             "teams connected, paused, cli configured"
+        );
+        assert_eq!(
+            senses_line(&json!({"senses": {"senses": [], "apps": {
+                "Lodge": {"works": false, "why": "no page"}, "Porch": {"works": true}
+            }}})),
+            "the app Lodge not working (no page), the app Porch working"
         );
         assert_eq!(
             cache_line(None, TurnUsage::default()),

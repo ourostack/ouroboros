@@ -6525,6 +6525,84 @@ fn copy_readiness_requires_a_way_to_answer_on_each_machine() {
     assert_eq!(studio["senses"], json!(["a2a"]), "{studio}");
 }
 
+use ouro_daemon::heart::apps::{APP_NOT_YET, APP_QUIET, App};
+
+/// How `machine`'s app Porch is, as doctor reads it on mini.
+fn porch(w: &World, machine: &str) -> Value {
+    let seen = w.report("mini");
+    let mut copies = seen.as_array().unwrap().iter();
+    copies.find(|c| c["name"] == machine).unwrap()["apps"]["Porch"].clone()
+}
+
+/// People may have no other way to the agent than an app of its own on each machine.
+#[test]
+fn a_machine_whose_own_app_works_can_answer_without_a_sense_for_people() {
+    let w = World::with_remote();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    for copy in [&a, &b] {
+        copy.sense.stop();
+        until_gone(copy, "imessage");
+    }
+    let says = |copy: &Copy, app: App| {
+        let now = std::time::Instant::now();
+        copy.daemon.apps().say("Porch", app, now);
+    };
+    let ready = |expected: usize| {
+        w.clock.advance(SECOND);
+        b.copies.beat();
+        a.copies.beat();
+        let mut seen = w.report("mini");
+        assert_eq!(health(&seen).ready_hosts, expected, "{seen}");
+        // A build that doesn't know of apps comes to the same.
+        for copy in seen.as_array_mut().unwrap() {
+            copy.as_object_mut().unwrap().remove("apps");
+        }
+        assert_eq!(health(&seen).ready_hosts, expected, "{seen}");
+    };
+    ready(0);
+    says(&a, App::works());
+    ready(1);
+    says(&b, App::works());
+    ready(2);
+    says(&b, App::fails("the page is paused"));
+    ready(1);
+    assert_eq!(porch(&w, "studio"), json!(App::fails("the page is paused")));
+    says(&b, App::works());
+    ready(2);
+    b.daemon.set_paused(true).unwrap();
+    ready(1);
+}
+
+/// What apps said is gone with the daemon that heard it. One that worked is missed by its name.
+#[test]
+fn an_app_that_worked_before_a_restart_is_missed_until_it_speaks_again() {
+    let w = World::with_remote();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let now = std::time::Instant::now();
+    b.daemon.apps().say("Porch", App::works(), now);
+    b.copies.beat();
+    a.copies.beat();
+    assert_eq!(porch(&w, "studio"), json!(App::works()));
+    let again = |apps_to_come: bool| {
+        let here = move || Here {
+            apps_to_come,
+            ..Here::default()
+        };
+        let place = w.place("studio", "studio", "host-studio");
+        let sink = b.daemon.telemetry_sink();
+        let clock = w.clock.clone();
+        Copies::new(place, b.store.clone(), clock, Box::new(here), sink).beat();
+        a.copies.beat();
+        porch(&w, "studio")
+    };
+    w.clock.advance(SECOND);
+    assert_eq!(again(true), json!(App::fails(APP_NOT_YET)));
+    w.clock.advance(SECOND);
+    assert_eq!(again(false), json!(App::fails(APP_QUIET)));
+    w.clock.advance(7 * 24 * 60 * MINUTE);
+    assert_eq!(again(false), Value::Null);
+}
+
 /// The read it cuts off itself doesn't mean that its last note can't get through.
 #[test]
 fn a_copy_stopped_while_it_reads_the_notes_still_says_that_it_stopped() {

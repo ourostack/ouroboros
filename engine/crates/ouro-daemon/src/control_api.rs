@@ -1579,6 +1579,16 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream
             "OK",
             &state.daemon.senses_snapshot(state.sense_host.as_ref()),
         ),
+        ("POST", ["v1", "apps", name]) => {
+            let body = match parse_json_body(&req.body) {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            match state.daemon.app_says(&percent_decode(name), &body) {
+                Ok(reply) => HttpResp::json(200, "OK", &reply),
+                Err((code, why)) => HttpResp::err(400, "Bad Request", code, &why),
+            }
+        }
         ("POST", ["v1", "senses", id, verb @ ("probe" | "repair")]) => {
             let host = state
                 .sense_host
@@ -3881,6 +3891,49 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()
+    }
+
+    #[test]
+    fn an_app_says_whether_it_works_and_senses_speak_for_themselves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_root, _clock, daemon, mut server) = serve(dir.path());
+        let client = server.client();
+        let says = |path: &str, body: Value| client.post(path, &body).unwrap();
+        let (status, reply) = says("/v1/apps/Front%20porch", json!({"works": true}));
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(
+            reply,
+            json!({"ok": true, "app": "Front porch", "works": true, "counts_for_s": 180})
+        );
+        let (_, senses) = client.get("/v1/senses").unwrap();
+        assert_eq!(senses["apps"], json!({"Front porch": {"works": true}}));
+        let broken = json!({"works": false, "why": "  no page\nanswers "});
+        for _ in 0..2 {
+            assert_eq!(says("/v1/apps/Front%20porch", broken.clone()).0, 200);
+        }
+        let (_, senses) = client.get("/v1/senses").unwrap();
+        assert_eq!(senses["apps"]["Front porch"]["why"], "no page answers");
+
+        for (name, body, code) in [
+            ("%20", json!({"works": true}), "invalid_app"),
+            ("iMessage", json!({"works": true}), "is_a_sense"),
+            ("CLI", json!({"works": true}), "is_a_sense"),
+            ("Porch", json!({}), "invalid_app"),
+            ("Porch", json!({"works": "yes"}), "invalid_app"),
+            ("Porch", json!({"works": false}), "invalid_app"),
+            ("Porch", json!({"works": false, "why": " "}), "invalid_app"),
+            (
+                "Porch",
+                json!({"works": true, "why": "broken"}),
+                "invalid_app",
+            ),
+        ] {
+            let (status, reply) = says(&format!("/v1/apps/{name}"), body);
+            assert_eq!(status, 400, "{reply}");
+            assert_eq!(reply["error"]["code"], code, "{reply}");
+        }
+        assert_eq!(daemon.apps().seen(daemon.clock().instant()).len(), 1);
+        server.shutdown();
     }
 
     /// The next `backup_created` frame on the event bus.

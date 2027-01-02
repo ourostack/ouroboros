@@ -8,6 +8,7 @@
 
 use crate::auto_update::Doctor;
 use crate::doctor_report::{ANSWERING, HABITS, Line};
+use ouro_daemon::heart::apps::APP_NOT_YET;
 use ouro_daemon::heart::copies::{
     COPIES_TOO_FEW, COPY_NOT_HEARD, NOTES_OUT_OF_REACH, NOTES_UNREAD, Readiness, readiness,
 };
@@ -83,8 +84,9 @@ pub(crate) fn settles(line: &Line, data: &Value) -> bool {
     }
 }
 
-/// Whether the copy here is all that is missing, and only for want of time: its first note isn't
-/// out, or a sense for people or the first look at the Teams bot has yet to come back.
+/// Whether all that is missing is missing for want of time. Here: the first note isn't out, or a
+/// sense or app for people or the first look at the Teams bot has yet to come back. On another
+/// machine: an app that hasn't said anything since the daemon there started.
 fn answering_settles(data: &Value) -> bool {
     let Some(copies) = data["copies"].as_array() else {
         return false;
@@ -92,11 +94,23 @@ fn answering_settles(data: &Value) -> bool {
     let Some(here) = copies.iter().find(|c| c["here"] == true) else {
         return false;
     };
-    let another = copies
+    let app_to_come = |c: &Value| {
+        let mut apps = c["apps"].as_object().into_iter().flatten();
+        matches!(
+            readiness(c),
+            Readiness::NoSense
+                | Readiness::Standby
+                | Readiness::TeamsUnclear
+                | Readiness::TeamsUnproved
+        ) && apps.any(|(_, app)| app["why"] == APP_NOT_YET)
+    };
+    copies
         .iter()
-        .any(|c| c["host"] != here["host"] && readiness(c) == Readiness::Ready);
-    another
+        .any(|c| c["host"] != here["host"] && (readiness(c) == Readiness::Ready || app_to_come(c)))
         && match readiness(here) {
+            // So another one isn't.
+            Readiness::Ready => true,
+            _ if app_to_come(here) => true,
             Readiness::Stale => here["clock_ahead"] != true,
             Readiness::NoSense => data["senses"].as_array().is_some_and(|senses| {
                 // One that has yet to connect here has no code while another copy has it too, nor has
@@ -342,7 +356,27 @@ mod tests {
             let seen = json!({"copies": [none("mini"), ready("studio")], "senses": [sense]});
             assert!(holds(&split(seen).0, ANSWERING));
         }
+        // An app on either machine that hasn't spoken since a restart has yet to.
+        let missed = |name: &str, why: &str| {
+            let mut copy = none(name);
+            copy["apps"] = json!({"Porch": {"works": false, "why": why}});
+            copy
+        };
+        let mut beside_teams = missed("studio", APP_NOT_YET);
+        beside_teams["people_senses"] = json!(["teams"]);
+        beside_teams["teams"] = json!({"verdict": {"kind": "held"}});
+        for (here, there) in [
+            (ready("mini"), beside_teams),
+            (missed("mini", APP_NOT_YET), ready("studio")),
+            (ready("mini"), missed("studio", APP_NOT_YET)),
+            (missed("mini", APP_NOT_YET), missed("studio", APP_NOT_YET)),
+        ] {
+            let other = "sense_reports_error";
+            assert!(holds(&split(report(here, there, other)).0, ANSWERING));
+        }
         for (here, there, code) in [
+            (ready("mini"), missed("studio", "no page"), gone),
+            (missed("mini", APP_NOT_YET), none("studio"), gone),
             (none("mini"), ready("studio"), "sense_reports_error"),
             (with("mini", "paused", json!(true)), ready("studio"), gone),
             (ready("mini"), none("studio"), gone),

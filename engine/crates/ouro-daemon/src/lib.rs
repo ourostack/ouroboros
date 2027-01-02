@@ -1616,6 +1616,8 @@ pub struct Daemon {
     starters: Mutex<heart::Starters>,
     /// The cards something here was on at that look, for the agent's other copies.
     on_cards: Mutex<Vec<String>>,
+    /// What the agent's own apps last said of themselves.
+    apps: heart::apps::Apps,
     /// Downloads plugins; tests put their own here. A download that runs holds a second count.
     plugin_fetcher: PluginFetcher,
     /// [`STATIC_INSTRUCTIONS`], [`PSYCHE`], and how to use Desk when the agent has its tools.
@@ -3645,6 +3647,7 @@ impl Daemon {
             work_home: heart::work_home(),
             starters: Mutex::default(),
             on_cards: Mutex::default(),
+            apps: heart::apps::Apps::default(),
             plugin_fetcher: Arc::new(hands::desk::fetch_plugins),
             instructions: hands::desk::instructions(&[]),
             clock,
@@ -4399,6 +4402,11 @@ impl Daemon {
     /// The agent's other copies, when its bundle is synced.
     pub fn copies(&self) -> Option<&heart::copies::Copies> {
         self.copies.get().map(Arc::as_ref)
+    }
+
+    /// What the agent's own apps last said of themselves.
+    pub fn apps(&self) -> &heart::apps::Apps {
+        &self.apps
     }
 
     /// Tells the scheduler about the agent's other copies.
