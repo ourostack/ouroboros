@@ -175,13 +175,14 @@ fn warns(hit: &MemoryHit) -> bool {
 }
 
 /// What is saved that may make `talk` dangerous, warnings first, or nothing when none of it warns.
+/// With how many more there were than fit.
 fn saved_for(
     arc: &ArcStore,
     people: &People,
     talk: &str,
     earlier: &[String],
     now_ms: u64,
-) -> Answer<Vec<MemoryHit>> {
+) -> Answer<(Vec<MemoryHit>, usize)> {
     let options = MemorySearchOptions {
         now_ms,
         ..MemorySearchOptions::default()
@@ -192,7 +193,7 @@ fn saved_for(
     // "Sunday" finds who comes on Sunday, and what is saved of them is what matters.
     let close: Vec<_> = (found.hits.iter())
         .filter(|hit| hit.found_as != Some(FoundAs::Warning))
-        .take(SECOND_HOP)
+        .take(SECOND_HOP) // unseen: only names to search for
         .map(|hit| format!("{} {}", hit.title, hit.snippet))
         .collect();
     let mut hits = found.hits;
@@ -216,12 +217,14 @@ fn saved_for(
     }
     let (mut warnings, mut others): (Vec<_>, Vec<_>) = hits.into_iter().partition(warns);
     if warnings.is_empty() {
-        return Ok(warnings);
+        return Ok((warnings, 0));
     }
-    warnings.truncate(WARNINGS);
-    others.truncate(OTHERS);
+    let all = warnings.len() + others.len();
+    warnings.truncate(WARNINGS); // told: `saved_left_out` says how many
+    others.truncate(OTHERS); // told: `saved_left_out` says how many
     warnings.extend(others);
-    Ok(warnings)
+    let left_out = all - warnings.len();
+    Ok((warnings, left_out))
 }
 
 /// The dangers the model sees, each as its message, its saved lines and the harm.
@@ -400,7 +403,7 @@ impl Daemon {
         talk.extend(new.iter().map(|m| m.text.clone()));
         let before: Vec<_> = earlier.iter().map(|m| m.text.clone()).collect();
         arc.sync_memory_index(Some(root), now_ms)?;
-        let saved = saved_for(arc, people, &talk.join("\n"), &before, now_ms)?;
+        let (saved, left_out) = saved_for(arc, people, &talk.join("\n"), &before, now_ms)?;
         if saved.is_empty() {
             return Ok(Some(false));
         }
@@ -459,6 +462,7 @@ impl Daemon {
         let input = json!({
             "now": format_iso8601_utc(now_ms), "chat": chat_name(chat), "messages": messages,
             "saved": (0..saved.len()).map(line).collect::<Vec<_>>(), "started": started,
+            "saved_left_out": left_out,
         });
         let answer = reader.ask(CHECK, &input)?;
         let mut by_message: BTreeMap<usize, (BTreeSet<usize>, Vec<String>)> = BTreeMap::new();
