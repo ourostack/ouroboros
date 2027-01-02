@@ -621,6 +621,16 @@ impl Host {
         Ok(owed)
     }
 
+    /// Whether the reply of `turn`, in `p`'s chat, was refused and its message gets another.
+    pub(super) fn writes_again(&self, p: &InboundParams, turn: &str) -> bool {
+        let (store, build) = (&self.inner.store, &self.inner.config.build);
+        let owed = self.owed_to_answer(p, turn).unwrap_or_default();
+        owed.last().is_some_and(|m| {
+            m.last_error.as_deref() == Some(REPLY_NOT_SENT)
+                && matches!(store.left_unanswered(build, &m.inbound_key), Ok(false))
+        })
+    }
+
     /// For a recovery turn: the message that failed and the chat's other owed messages. A
     /// replay of owed messages has no message of its own, so the one it answers stands in. If
     /// that had a reply, it stays among the owed ones too, which are quoted with theirs.

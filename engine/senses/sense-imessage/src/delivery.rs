@@ -273,6 +273,11 @@ impl Book {
             .map_err(storage)?;
         let mut not_started = false;
         let (plan, receipt) = match saved {
+            Some((asked, _, None))
+                if asked != request && !recovering && self.forget_unsent(&key)? =>
+            {
+                (None, None)
+            }
             Some((asked, plan, None)) if asked == request && plan == NOT_STARTED => {
                 not_started = true;
                 (None, None)
@@ -307,6 +312,26 @@ impl Book {
             delivery.receipt = Some(saved.receipt);
         }
         Ok(delivery)
+    }
+
+    /// Drops the record of a send of which no part went or may have, so its key can carry other
+    /// words: a reply that was refused is written anew. Returns whether it did.
+    fn forget_unsent(&self, key: &str) -> Result<bool, RpcError> {
+        let db = lock(&self.db);
+        let tx = db.unchecked_transaction().map_err(storage)?;
+        let forgot = tx
+            .execute(
+                "DELETE FROM sends WHERE key=?1 AND receipt IS NULL AND NOT EXISTS \
+                 (SELECT 1 FROM parts WHERE parts.key=?1 AND since IS NOT NULL)",
+                [key],
+            )
+            .map_err(storage)?;
+        if forgot == 1 {
+            tx.execute("DELETE FROM parts WHERE key=?1", [key])
+                .map_err(storage)?;
+        }
+        tx.commit().map_err(storage)?;
+        Ok(forgot == 1)
     }
 }
 
