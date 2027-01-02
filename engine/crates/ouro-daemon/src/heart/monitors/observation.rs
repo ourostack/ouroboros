@@ -282,6 +282,7 @@ mod tests {
             pid: 1,
             pgid: None,
             start_time_ns: 1,
+            start_unix_us: None,
             command: String::new(),
             sandbox_profile: String::new(),
             log_path: log.to_string_lossy().into(),
