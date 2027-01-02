@@ -1752,6 +1752,7 @@ mod tests {
             token: "t".into(),
             agent: "nobody".into(),
             started_at_ms: 7,
+            process_start_token: None,
             sense_socket: None,
             sense_socket_id: None,
         };
