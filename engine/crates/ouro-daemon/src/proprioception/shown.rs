@@ -257,7 +257,11 @@ impl Shown {
             turn.rsplit_once('/').map_or(turn, |(parent, _)| parent)
         });
         let (friend, mut group) = steering.map(|s| s.readers(turn)).unwrap_or_default();
-        if let Some(who) = steering.and_then(|s| s.read_by(turn)) {
+        let read_by = steering.and_then(|s| s.read_by(turn));
+        // One nobody has a record of, when that machine doesn't say: the chat behind the call may
+        // be known here, and not who else its answer goes to.
+        let unsaid = || from_abroad(turn).map(|_| vec!["somebody it didn't name".to_owned()]);
+        if let Some(who) = read_by.or_else(unsaid) {
             if who.is_empty() {
                 return Self::default();
             }
@@ -269,8 +273,6 @@ impl Shown {
                 participants: participants.collect(),
                 ..GroupChat::default()
             });
-        } else if from_abroad(turn).is_some() {
-            group = group.or_else(|| Some(GroupChat::default()));
         }
         Self::to(arc, root, turn, friend.as_deref(), group.as_ref(), now_ms)
     }
