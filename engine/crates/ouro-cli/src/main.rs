@@ -13,6 +13,16 @@ fn main() {
         }
         return;
     }
+    // Before this login's own files are looked at: it may be one that has no Ouro.
+    #[cfg(target_os = "macos")]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some((first, rest)) = args.split_first()
+            && first == ouro_cli::BLUEBUBBLES_HELPER
+        {
+            std::process::exit(ouro_cli::bluebubbles_helper(rest));
+        }
+    }
     ouro_core::panics::end_process_on_panic();
     if let Err(error) = ouro_cli::track_installation() {
         eprintln!("{error}");

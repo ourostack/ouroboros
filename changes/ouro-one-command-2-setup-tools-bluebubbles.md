@@ -1,0 +1,1 @@
+`ouro-v2 bluebubbles host install`, `status`, `repair` and `remove` look after the launchd job that keeps the BlueBubbles app running on a Mac, without the Node program. When BlueBubbles runs in another login, they give the one line to run there, which needs no Node in that login either, and `bluebubbles host collect` reads what came of it.

@@ -8,6 +8,7 @@ mod windows_vault_auth;
 mod acp_workspace;
 mod ax_conformance;
 mod backup_cli;
+mod bluebubbles_host;
 mod cancel_cli;
 mod chat_repl_streaming;
 #[cfg(unix)]

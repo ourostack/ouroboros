@@ -16,6 +16,7 @@ mod auto_update;
 pub mod ax;
 mod backup_cli;
 pub mod bad_release;
+mod bluebubbles_host;
 mod can_answer;
 mod cancel_cli;
 pub mod chat;
@@ -66,6 +67,9 @@ mod time_turns;
 mod tryout;
 mod undo;
 pub mod updater;
+pub use bluebubbles_host::HELPER as BLUEBUBBLES_HELPER;
+#[cfg(target_os = "macos")]
+pub use bluebubbles_host::helper as bluebubbles_helper;
 #[cfg(unix)]
 pub use messages_door::messages_door;
 
@@ -287,6 +291,21 @@ const SERVE_MCP_FLAGS: &[Flag] = &[
 ];
 
 const SERVE_ACP_FLAGS: &[Flag] = &[BUNDLE, AGENT, LANE, TRUST, SYNTHETIC, CRED_FILE, ALLOW_ENV];
+
+/// Another login on this Mac, named by all three.
+const OTHER_LOGIN: &[Flag] = &[
+    Flag::str_opt(
+        "username",
+        "Another login on this Mac that runs BlueBubbles, by its short name; with --uid and --home",
+    ),
+    Flag::number(
+        "uid",
+        500,
+        4_294_967_294,
+        "That login's number, as `id -u` prints it there",
+    ),
+    Flag::str_opt("home", "That login's home folder"),
+];
 
 const COMMANDS: &[Command] = &[
     Command {
@@ -1302,6 +1321,76 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 mcp call desk desk_status --agent me",
     },
     Command {
+        name: "bluebubbles host install",
+        aliases: &[],
+        summary: "Keep the BlueBubbles app running on this Mac, which the iMessage sense needs: put its launchd job in and start it. For another login it says what to run there",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: OTHER_LOGIN,
+        refusals: &["needs_mac", "no_home", "login_invalid", "bluebubbles_host_failed", "bluebubbles_missing", "not_imessage_host"],
+        example: "ouro-v2 bluebubbles host install",
+    },
+    Command {
+        name: "bluebubbles host status",
+        aliases: &[],
+        summary: "Show whether the BlueBubbles app is here, kept running by launchd, running now and answering",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: OTHER_LOGIN,
+        refusals: &["needs_mac", "no_home", "login_invalid", "bluebubbles_host_failed"],
+        example: "ouro-v2 bluebubbles host status",
+    },
+    Command {
+        name: "bluebubbles host repair",
+        aliases: &[],
+        summary: "Put the BlueBubbles job right and start it again, unless it is as it should be",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: OTHER_LOGIN,
+        refusals: &["needs_mac", "no_home", "login_invalid", "bluebubbles_host_failed", "bluebubbles_missing", "not_imessage_host"],
+        example: "ouro-v2 bluebubbles host repair",
+    },
+    Command {
+        name: "bluebubbles host remove",
+        aliases: &[],
+        summary: "Stop the BlueBubbles app and take its launchd job away. The app itself stays",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: OTHER_LOGIN,
+        refusals: &["needs_mac", "no_home", "login_invalid", "bluebubbles_host_failed"],
+        example: "ouro-v2 bluebubbles host remove",
+    },
+    Command {
+        name: "bluebubbles host collect",
+        aliases: &[],
+        summary: "Read what came of a request to another login, once the person has run its line there",
+        effect: AxEffect::Private,
+        read_only: true,
+        protocol: false,
+        args: &[],
+        flags: &[Flag::str_req(
+            "request-id",
+            "The id the request was given, as the command that made it printed",
+        )
+        .shown_as("id")],
+        refusals: &[
+            "needs_mac",
+            "no_home",
+            "request_unusable",
+            "request_not_done",
+            "bluebubbles_host_failed",
+        ],
+        example: "ouro-v2 bluebubbles host collect --request-id 502-<the rest of the id>",
+    },
+    Command {
         name: "friction add",
         aliases: &[],
         summary: "Record friction locally in desk/_friction/ as the agent's report_friction tool does. A maintainer is not guaranteed to receive it; the receipt says whether a worker accepted it.",
@@ -1743,21 +1832,18 @@ fn all_command_names() -> Vec<&'static str> {
         .collect()
 }
 
+/// The most words in a command's name, as in `bluebubbles host install`.
+const MOST_WORDS: usize = 3;
+
+/// The command with the longest name that `words` begin with, and how many of them that is.
 fn lookup(words: &[&str]) -> Option<(&'static Command, usize)> {
-    if words.len() >= 2 {
-        let two = format!("{} {}", words[0], words[1]);
-        if let Some(c) = COMMANDS
+    (1..=words.len().min(MOST_WORDS)).rev().find_map(|count| {
+        let name = words[..count].join(" ");
+        COMMANDS
             .iter()
-            .find(|c| c.name == two || c.aliases.contains(&two.as_str()))
-        {
-            return Some((c, 2));
-        }
-    }
-    let first = *words.first()?;
-    COMMANDS
-        .iter()
-        .find(|c| c.name == first || c.aliases.contains(&first))
-        .map(|c| (c, 1))
+            .find(|c| c.name == name || c.aliases.contains(&name.as_str()))
+            .map(|c| (c, count))
+    })
 }
 
 fn unknown_command(words: &[&str]) -> Usage {
@@ -6042,6 +6128,11 @@ fn execute(
     // Its bundle isn't here yet.
     if p.command == "clone" {
         return clone_cli::run(p);
+    }
+
+    // The app is the Mac's, for whichever agents use it: no bundle needed.
+    if p.command.starts_with("bluebubbles host ") {
+        return bluebubbles_host::run(p);
     }
 
     // The reader serves every agent on the Mac: no bundle needed.
