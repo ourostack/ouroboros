@@ -349,6 +349,171 @@ fn a_jobs_returned_message_owes_no_result_after_an_approval() {
     assert_eq!(got.iter().filter(|text| *text == new).count(), 1, "{got:?}");
 }
 
+#[test]
+fn a_returned_message_leaves_its_jobs_watch_news_for_the_retry() {
+    const WATCH_NEWS: &str = "a job this turn started woke you (watch `original-watch`";
+    for approval in [false, true] {
+        let new = "Which platform?";
+        let mut back = vec![Ok(to_sam("again", new)), Ok(says("Asked that instead."))];
+        if approval {
+            back.insert(0, Ok(uses("p", "pay", json!({}))));
+        }
+        let held = Held::busy(back);
+        let (daemon, store) = (&held.w.daemon, held.w.daemon.arc_store().unwrap());
+        let writer = held.a_job_from("cli");
+        let job_id = writer.strip_prefix("scheduled:").unwrap();
+        let record = store.get_scheduled_task(job_id).unwrap().unwrap();
+        let mut job = record.body;
+        job.status = "active".into();
+        job.enabled = true;
+        let retry_at = held.clock.now_ms() + u64::try_from(WAIT.as_millis()).unwrap();
+        job.next_run_ms = Some(retry_at);
+        store
+            .cas_update(
+                "scheduled_tasks",
+                job_id,
+                record.generation,
+                &serde_json::to_value(job).unwrap(),
+            )
+            .unwrap();
+        let mut watch = store.wake_task(
+            "original-watch".into(),
+            "Watch".into(),
+            "Report the command's result.".into(),
+            "family",
+            held.clock.now_ms(),
+        );
+        watch.status = "watching".into();
+        watch.created_by_session = Some(writer.clone());
+        watch.next_run_ms = None;
+        store.create_scheduled_task(&watch).unwrap();
+        let monitor: ouro_arc::JobMonitor = serde_json::from_value(json!({
+            "job_id": "finished-command", "command": "synthetic completed command",
+            "cwd": held.w.dir.path(), "wake_on": "exit",
+            "expires_at_ms": retry_at, "max_wakes": 1, "wakes": 1,
+            "wake": {"reason": "exited", "exit_code": 0, "last": true,
+                "at_ms": held.clock.now_ms()},
+        }))
+        .unwrap();
+        let wake = serde_json::to_value(&monitor.wake).unwrap();
+        store
+            .put_record(
+                "job_monitors",
+                "original-watch",
+                &serde_json::to_value(monitor).unwrap(),
+            )
+            .unwrap();
+        let pending = || {
+            assert_eq!(
+                store
+                    .get_record("job_monitors", "original-watch")
+                    .unwrap()
+                    .unwrap()
+                    .body["wake"],
+                wake,
+                "approval={approval}"
+            );
+            assert_eq!(
+                store
+                    .get_scheduled_task("original-watch")
+                    .unwrap()
+                    .unwrap()
+                    .body
+                    .status,
+                "watching"
+            );
+            assert!(held.w.model.requests().iter().all(|request| {
+                request
+                    .messages
+                    .iter()
+                    .all(|message| !own_words(message).contains(WATCH_NEWS))
+            }));
+        };
+        let handed = Handed {
+            from: &writer,
+            text: ASK,
+            in_reply_to: None,
+            key: "train",
+        };
+        assert_eq!(
+            held.w
+                .host
+                .relay("imessage", SAM_CHAT, &handed, Trust::Family),
+            Ok(Relayed::Handed)
+        );
+        held.sam_writes("answer", ANSWER);
+        held.sam_is_free();
+        held.tick();
+        pending();
+        if approval {
+            let waiting = store.list_approvals(None).unwrap();
+            let [cp] = &waiting[..] else {
+                panic!("one approval expected, got {waiting:?}");
+            };
+            let answer = ApprovalAnswer {
+                checkpoint_id: cp.id.clone(),
+                digest: cp.digest.clone(),
+                approved: true,
+                actor_trust: Trust::Family,
+            };
+            let mut req = TurnRequest::new(&writer, "");
+            req.trust = Trust::Family;
+            daemon.resume(&req, &answer, held.w.model.as_ref()).unwrap();
+            pending();
+        }
+        assert_eq!(held.end().unwrap()["outcome"], "sent");
+        assert_eq!(held.sam_got().iter().filter(|text| *text == new).count(), 1);
+        let record = store.get_scheduled_task(job_id).unwrap().unwrap();
+        let mut job = record.body;
+        job.next_run_ms = Some(held.clock.now_ms());
+        store
+            .cas_update(
+                "scheduled_tasks",
+                job_id,
+                record.generation,
+                &serde_json::to_value(job).unwrap(),
+            )
+            .unwrap();
+        let steps = Mutex::new(VecDeque::from([false, true]));
+        let retry = Arc::new(ScriptedModel::new(Box::new(move |request, _| {
+            let heard = request
+                .messages
+                .iter()
+                .any(|message| own_words(message).contains(WATCH_NEWS));
+            let ends = steps
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("the job retry asked once too often");
+            Ok(if ends {
+                assert!(heard, "the original job did not hear its watch's news");
+                says("The watched command ended.")
+            } else {
+                uses("list", "list_scheduled_tasks", json!({}))
+            })
+        })));
+        let scheduler =
+            BackgroundScheduler::new(daemon.clone(), retry.clone(), SchedulerConfig::default());
+        let ran = scheduler.tick();
+        assert!(ran.errors.is_empty(), "{:?}", ran.errors);
+        assert!(ran.tasks_ran.iter().any(|id| id == job_id), "{ran:?}");
+        assert!(retry.requests().iter().any(|request| {
+            request
+                .messages
+                .iter()
+                .any(|message| own_words(message).contains(WATCH_NEWS))
+        }));
+        assert_eq!(
+            store
+                .get_record("job_monitors", "original-watch")
+                .unwrap()
+                .unwrap()
+                .body["wake"],
+            Value::Null
+        );
+    }
+}
+
 /// Nobody answers it, and the job whose session the turn ran in has nothing to do with that: it
 /// isn't told to go on, and the message is reported.
 #[test]

@@ -10170,13 +10170,15 @@ impl Daemon {
             heart::asks::goes_on(req.inbound_key.as_deref()),
         );
         handed_off.heeds_its_chat(&cancel);
-        let own_jobs = OwnJobs::of_turn(
-            &shared.arc,
-            &self.redactor,
-            &req.session,
-            &cancel,
-            self.clock.now_ms(),
-        );
+        let own_jobs = handed_off.does_job().then(|| {
+            OwnJobs::of_turn(
+                &shared.arc,
+                &self.redactor,
+                &req.session,
+                &cancel,
+                self.clock.now_ms(),
+            )
+        });
         let mut waiting = outbound_record::waiting_guidance(
             self.bundle().root(),
             &shared.arc,
@@ -10206,7 +10208,9 @@ impl Daemon {
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
             news.extend(jobs);
             news.extend(related.into_iter().flatten());
-            news.extend(own_jobs.news(history));
+            if let Some(own_jobs) = &own_jobs {
+                news.extend(own_jobs.news(history));
+            }
             news.extend(cost.news());
             news.extend(picks.as_ref().and_then(|applies| {
                 applies.after_step(&shared.picker, history, &offered_names, &cancel)
@@ -10295,7 +10299,9 @@ impl Daemon {
             }
             _ => None,
         };
-        own_jobs.end(&history);
+        if let Some(own_jobs) = own_jobs {
+            own_jobs.end(&history);
+        }
         handed_off.end(
             &history,
             outcome.as_ref(),
@@ -11372,13 +11378,15 @@ impl Daemon {
             true,
         );
         handed_off.heeds_its_chat_again(&history, &cancel);
-        let own_jobs = OwnJobs::of_turn(
-            &shared.arc,
-            &self.redactor,
-            &req.session,
-            &cancel,
-            self.clock.now_ms(),
-        );
+        let own_jobs = handed_off.does_job().then(|| {
+            OwnJobs::of_turn(
+                &shared.arc,
+                &self.redactor,
+                &req.session,
+                &cancel,
+                self.clock.now_ms(),
+            )
+        });
         let mut waiting = outbound_record::waiting_guidance(
             self.bundle().root(),
             &shared.arc,
@@ -11402,7 +11410,9 @@ impl Daemon {
             news.extend(picks.as_ref().and_then(|applies| {
                 applies.after_step(&shared.picker, history, &offered_names, &cancel)
             }));
-            news.extend(own_jobs.news(history));
+            if let Some(own_jobs) = &own_jobs {
+                news.extend(own_jobs.news(history));
+            }
             news.extend(cost.news());
             news.extend(said.map(|text| self.redactor.redact(&text)));
             news.extend(self.news_clock(step, from_peer));
@@ -11490,7 +11500,9 @@ impl Daemon {
         if let Some(key) = original_key.as_deref() {
             self.went_on_with(&shared.arc, key, &resume.result);
         }
-        own_jobs.end(&history);
+        if let Some(own_jobs) = own_jobs {
+            own_jobs.end(&history);
+        }
         handed_off.end(
             &history,
             resume.result.as_ref(),

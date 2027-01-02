@@ -4232,6 +4232,10 @@ impl<'a> InTurn<'a> {
         own.filter(|_| self.does_job)
     }
 
+    pub(crate) fn does_job(&self) -> bool {
+        self.does_job
+    }
+
     /// The news held for this turn that `history` doesn't show yet, to call at each step.
     pub(crate) fn news(&self, history: &[Message]) -> Vec<String> {
         // First, so that words which come meanwhile count as unread.
