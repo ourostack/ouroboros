@@ -1942,8 +1942,238 @@ describe("Telegram sense", () => {
       const heldDetail = "Held while the owner's chat is handed off; the owner has not been sent this message."
       const sentDetail = "Sent to the owner; the owner may not have seen it yet."
       const refused = () => flaky(new TelegramApiError("Too Many Requests", { status: 429, errorCode: 429 }))
+      const receiveHandoff = (f: ReturnType<typeof fixture>) => f.getOnMessage()({ updateId: 80, messageId: "81", userId: "42", chatId: "42", text: "I'm going to hand you to my neighbor. Say hi to them!" })
+      const relationship = async () => ({})
       beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(Date.parse("2026-03-04T10:00:00.000Z")) })
       afterEach(() => { vi.useRealTimers() })
+
+      it("does not release a refused notice or a held notice on the handoff message itself", async () => {
+        const telegram = refused()
+        const f = fixture({ api: telegram.api, resolveRelationshipAuthorization: relationship })
+        await expect(decide(f, 0, "Books and media are down.")).rejects.toThrow("Too Many Requests")
+        telegram.state.failing = false
+        const dir = path.join(f.agentRoot, "state", "telegram")
+        fs.writeFileSync(path.join(dir, "held-owner-notices.json"), JSON.stringify([{ key: "owner-notice:held", text: "A held notice." }]))
+        await receiveHandoff(f)
+        expect(telegram.texts()).toEqual(["Books and media are down.", "All systems nominal."])
+        await f.getOnMessage()({ updateId: 82, messageId: "83", userId: "42", chatId: "42", text: "Hello!" })
+        expect(telegram.texts()).toEqual(["Books and media are down.", "All systems nominal.", "All systems nominal."])
+        vi.setSystemTime(Date.now() + afterwards)
+        await f.getOnMessage()({ updateId: 84, messageId: "85", userId: "42", chatId: "42", text: "I'm back." })
+        expect(telegram.texts()).toEqual(["Books and media are down.", "All systems nominal.", "All systems nominal.", "Books and media are down.", "A held notice.", "All systems nominal."])
+      })
+
+      it("resets failed probes when the route recovers before an outage alert", async () => {
+        let up = false
+        const ownerRoute = Object.assign(vi.fn(), { probe: vi.fn(async () => up ? { status: "delivered" as const } : { status: "unreachable" as const, detail: "offline" }) })
+        const f = fixture({ ownerRoute })
+        await f.app.checkOwnerRoute()
+        await f.app.checkOwnerRoute()
+        up = true
+        await f.app.checkOwnerRoute()
+        expect(sent(f.api.request)).toHaveLength(0)
+        up = false
+        await f.app.checkOwnerRoute()
+        await f.app.checkOwnerRoute()
+        expect(sent(f.api.request)).toHaveLength(0)
+        await f.app.checkOwnerRoute()
+        await f.app.checkOwnerRoute()
+        expect(sent(f.api.request)).toHaveLength(1)
+        expect(sent(f.api.request)[0]?.[1]).toMatchObject({ text: expect.stringContaining("unreachable for 15 min") })
+        up = true
+        await f.app.checkOwnerRoute()
+        await f.app.checkOwnerRoute()
+        expect(sent(f.api.request)).toHaveLength(2)
+        expect(sent(f.api.request)[1]?.[1]).toMatchObject({ text: expect.stringContaining("reachable again"), disable_notification: true })
+      })
+
+      it("does not send an outage alert that first comes due during a handoff", async () => {
+        const ownerRoute = Object.assign(vi.fn(), { probe: vi.fn(async () => ({ status: "unreachable" as const, detail: "offline" })) })
+        const f = fixture({ ownerRoute, resolveRelationshipAuthorization: relationship })
+        await f.app.checkOwnerRoute()
+        await f.app.checkOwnerRoute()
+        await receiveHandoff(f)
+        await f.app.checkOwnerRoute()
+        expect(sent(f.api.request)).toHaveLength(1)
+        vi.setSystemTime(Date.now() + afterwards)
+        await f.app.checkOwnerRoute()
+        await f.app.checkOwnerRoute()
+        expect(sent(f.api.request)).toHaveLength(2)
+      })
+
+      it("defers a back alert first due during a handoff, even across a restart", async () => {
+        let up = false
+        const ownerRoute = Object.assign(vi.fn(), { probe: vi.fn(async () => up ? { status: "delivered" as const } : { status: "unreachable" as const, detail: "offline" }) })
+        const f = fixture({ ownerRoute, resolveRelationshipAuthorization: relationship })
+        for (let i = 0; i < 3; i++) await f.app.checkOwnerRoute()
+        await receiveHandoff(f)
+        up = true
+        await f.app.checkOwnerRoute()
+        expect(sent(f.api.request)).toHaveLength(2)
+        vi.setSystemTime(Date.now() + afterwards)
+        const restarted = fixture({ ownerRoute, agentRoot: f.agentRoot })
+        await restarted.app.checkOwnerRoute()
+        await restarted.app.checkOwnerRoute()
+        expect(sent(restarted.api.request)).toHaveLength(1)
+        expect(sent(restarted.api.request)[0]?.[1]).toMatchObject({ text: expect.stringContaining("reachable again"), disable_notification: true })
+      })
+
+      it("preserves both alerts when an outage starts and ends during the handoff", async () => {
+        let up = false
+        const ownerRoute = Object.assign(vi.fn(), { probe: vi.fn(async () => up ? { status: "delivered" as const } : { status: "unreachable" as const, detail: "offline" }) })
+        const f = fixture({ ownerRoute, resolveRelationshipAuthorization: relationship })
+        await receiveHandoff(f)
+        for (let i = 0; i < 3; i++) await f.app.checkOwnerRoute()
+        vi.setSystemTime(Date.now() + 1_000)
+        up = true
+        await f.app.checkOwnerRoute()
+        expect(sent(f.api.request)).toHaveLength(1)
+        vi.setSystemTime(Date.now() + afterwards)
+        await f.app.checkOwnerRoute()
+        await f.app.checkOwnerRoute()
+        const alerts = sent(f.api.request).slice(1).map(([, body]) => body)
+        expect(alerts).toEqual([
+          expect.objectContaining({ text: expect.stringContaining("unreachable for 15 min") }),
+          expect.objectContaining({ text: expect.stringContaining("reachable again"), disable_notification: true }),
+        ])
+      })
+
+      it.each(["down", "back"] as const)("holds a refused %s alert and retries it once after the handoff", async (kind) => {
+        let up = false
+        let failing = kind === "down"
+        const requests: any[] = []
+        const api = { request: vi.fn(async (method: string, body: any) => {
+          if (method === "sendMessage") {
+            requests.push(body)
+            if (failing) throw new TelegramApiError("Too Many Requests", { status: 429, errorCode: 429 })
+          }
+          return { message_id: 74 }
+        }), stop: vi.fn() }
+        const ownerRoute = Object.assign(vi.fn(), { probe: vi.fn(async () => up ? { status: "delivered" as const } : { status: "unreachable" as const, detail: "offline" }) })
+        const f = fixture({ ownerRoute, api, resolveRelationshipAuthorization: relationship })
+        await f.app.checkOwnerRoute()
+        await f.app.checkOwnerRoute()
+        if (kind === "down") await expect(f.app.checkOwnerRoute()).rejects.toThrow("Too Many Requests")
+        else {
+          await f.app.checkOwnerRoute()
+          up = true
+          failing = true
+          await expect(f.app.checkOwnerRoute()).rejects.toThrow("Too Many Requests")
+        }
+        failing = false
+        await receiveHandoff(f)
+        await f.getOnMessage()({ updateId: 86, messageId: "87", userId: "42", chatId: "42", text: "Hello!" })
+        await f.app.checkOwnerRoute()
+        const before = requests.length
+        vi.setSystemTime(Date.now() + afterwards)
+        await f.app.checkOwnerRoute()
+        await f.app.checkOwnerRoute()
+        expect(requests).toHaveLength(before + 1)
+        expect(requests.at(-1)).toMatchObject(kind === "back"
+          ? { text: expect.stringContaining("reachable again"), disable_notification: true }
+          : { text: expect.stringContaining("unreachable for 15 min") })
+      })
+
+      it.each(["down", "back"] as const)("never repeats a %s alert with an unknown outcome", async (kind) => {
+        let up = false
+        let failing = kind === "down"
+        const api = { request: vi.fn(async (method: string) => {
+          if (method === "sendMessage" && failing) throw new Error("connection lost")
+          return { message_id: 74 }
+        }), stop: vi.fn() }
+        const ownerRoute = Object.assign(vi.fn(), { probe: vi.fn(async () => up ? { status: "delivered" as const } : { status: "unreachable" as const, detail: "offline" }) })
+        const f = fixture({ ownerRoute, api, resolveRelationshipAuthorization: relationship })
+        await f.app.checkOwnerRoute()
+        await f.app.checkOwnerRoute()
+        if (kind === "down") await expect(f.app.checkOwnerRoute()).rejects.toThrow("connection lost")
+        else {
+          await f.app.checkOwnerRoute()
+          up = true
+          failing = true
+          await expect(f.app.checkOwnerRoute()).rejects.toThrow("connection lost")
+        }
+        failing = false
+        await receiveHandoff(f)
+        const count = sent(api.request).length
+        await f.app.checkOwnerRoute()
+        vi.setSystemTime(Date.now() + afterwards)
+        await f.app.checkOwnerRoute()
+        await f.app.checkOwnerRoute()
+        expect(sent(api.request)).toHaveLength(count)
+      })
+
+      it("retries a refused reply during the handoff without releasing a refused notice", async () => {
+        const telegram = refused()
+        const f = fixture({ api: telegram.api, resolveRelationshipAuthorization: relationship })
+        await expect(decide(f, 0, "Books and media are down.")).rejects.toThrow("Too Many Requests")
+        telegram.state.failing = false
+        await receiveHandoff(f)
+        telegram.state.failing = true
+        await expect(f.getOnMessage()({ updateId: 90, messageId: "91", userId: "42", chatId: "42", text: "Hello!" })).rejects.toThrow("Too Many Requests")
+        telegram.state.failing = false
+        const before = telegram.texts().length
+        await f.getOnMessage()({ updateId: 92, messageId: "93", userId: "42", chatId: "42", text: "Are you there?" })
+        expect(telegram.texts().slice(before).filter((text: string) => text === "All systems nominal.")).toHaveLength(2)
+        expect(telegram.texts().slice(before)).not.toContain("Books and media are down.")
+      })
+
+      it("retries a refused notice immediately on an ordinary owner message", async () => {
+        const telegram = refused()
+        const f = fixture({ api: telegram.api })
+        await expect(decide(f, 0, "Books and media are down.")).rejects.toThrow("Too Many Requests")
+        telegram.state.failing = false
+        await f.getOnMessage()({ updateId: 94, messageId: "95", userId: "42", chatId: "42", text: "Hello!" })
+        expect(telegram.texts()).toEqual(["Books and media are down.", "Books and media are down.", "All systems nominal."])
+      })
+
+      it("stops a notice whose authorization finishes after the handoff arrives", async () => {
+        let resume!: () => void
+        let entered!: () => void
+        const waiting = new Promise<void>((resolve) => { entered = resolve })
+        const blocked = new Promise<void>((resolve) => { resume = resolve })
+        const authorizeEffect = vi.fn(async (input: any) => {
+          if (input.phase === "send" && input.idempotencyKey === "owner-notice:race") {
+            entered()
+            await blocked
+          }
+          return { allowed: true, receiptId: "test", expiresAt: new Date(Date.now() + 60_000).toISOString(), transport: { chatId: "42" } }
+        })
+        const f = fixture({ authorizeEffect, resolveRelationshipAuthorization: relationship })
+        const notice = f.app.sendOwnerNotice({ noticeId: "race", text: "Private notice." })
+        await waiting
+        await receiveHandoff(f)
+        resume()
+        await expect(notice).rejects.toThrow("handed off")
+        expect(sent(f.api.request).map(([, body]: any) => body.text)).toEqual(["All systems nominal."])
+        vi.setSystemTime(Date.now() + afterwards)
+        await f.getOnMessage()({ updateId: 96, messageId: "97", userId: "42", chatId: "42", text: "I'm back." })
+        expect(sent(f.api.request).map(([, body]: any) => body.text)).toEqual(["All systems nominal.", "Private notice.", "All systems nominal."])
+      })
+
+      it("restores a pending outage alert if preparation was refused before its journal entry", async () => {
+        let deny = true
+        const authorizeEffect = vi.fn(async (input: any) => {
+          if (deny && input.phase === "prepare" && input.idempotencyKey.startsWith("owner-route-watch:")) return { allowed: false, reason: "temporarily unavailable" }
+          return { allowed: true, receiptId: "test", expiresAt: new Date(Date.now() + 60_000).toISOString(), transport: { chatId: "42" } }
+        })
+        const ownerRoute = Object.assign(vi.fn(), { probe: vi.fn(async () => ({ status: "unreachable" as const, detail: "offline" })) })
+        const f = fixture({ ownerRoute, authorizeEffect })
+        await f.app.checkOwnerRoute()
+        await f.app.checkOwnerRoute()
+        await expect(f.app.checkOwnerRoute()).rejects.toThrow("temporarily unavailable")
+        deny = false
+        const restarted = fixture({ ownerRoute, authorizeEffect, agentRoot: f.agentRoot })
+        await restarted.app.checkOwnerRoute()
+        await restarted.app.checkOwnerRoute()
+        expect(sent(restarted.api.request)).toHaveLength(1)
+      })
+
+      it("serializes overlapping route checks into one outage alert", async () => {
+        const ownerRoute = Object.assign(vi.fn(), { probe: vi.fn(async () => ({ status: "unreachable" as const, detail: "offline" })) })
+        const f = fixture({ ownerRoute })
+        await Promise.all(Array.from({ length: 5 }, () => f.app.checkOwnerRoute()))
+        expect(sent(f.api.request)).toHaveLength(1)
+      })
 
       it.each([["the refused event", 0, "saved"], ["another event of its batch", 1, "covered"]] as const)("holds a refused message when %s is reported, and sends it once afterwards", async (_who, index, status) => {
         const telegram = refused()
