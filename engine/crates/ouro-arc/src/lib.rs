@@ -125,3 +125,11 @@ pub use store::{
 };
 pub use store::{KIND_DECLINED_PARTS, KIND_MODEL_BLOCKS, PRIVATE_STATE, close_state};
 pub use util::day_from_ms;
+
+#[cfg(test)]
+mod probe_5727 {
+    #[test]
+    fn fails_one_time_in_eight() {
+        assert!(!std::process::id().is_multiple_of(8), "on purpose");
+    }
+}
